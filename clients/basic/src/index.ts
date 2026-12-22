@@ -16,6 +16,15 @@ import {
 } from "./mcp";
 import { isSudoGateInvocation, runSudoGate } from "./sudo-gate";
 import { Tool } from "./tools";
+import {
+  BrowserActTool,
+  BrowserCloseTool,
+  BrowserFillSecretTool,
+  BrowserNavigateTool,
+  BrowserOpenTool,
+  BrowserScreenshotTool,
+  BrowserSnapshotTool,
+} from "./tools/browser";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
 import { GetPlainSecretTool } from "./tools/plain";
@@ -173,6 +182,16 @@ function getState() {
       new GetPlainSecretTool(api),
       new ListSecretsTool(api),
       new InjectSecretTool(api),
+      // Browser tools are always listed (static catalog, like the secrets
+      // tools). A Hub without the browser.* capabilities rejects the calls
+      // locally; a disabled feature answers browser_disabled. Fail-closed.
+      new BrowserOpenTool(api),
+      new BrowserNavigateTool(api),
+      new BrowserSnapshotTool(api),
+      new BrowserActTool(api),
+      new BrowserFillSecretTool(api),
+      new BrowserScreenshotTool(api),
+      new BrowserCloseTool(api),
     ];
     // Linux-only: every other platform has no executor socket, so the tool
     // is absent from `tools/list` entirely and the catalog stays static.
@@ -195,7 +214,7 @@ function getState() {
 
 // Bootstrap: the WS session connects (and retries) in the background while
 // stdio stays free to answer initialize/tools immediately.
-const { config, session, tools, updater, runtime } = getState();
+const { api, config, session, tools, updater, runtime } = getState();
 const handler: McpHandler = createMcpHandler({
   tools,
   log,
@@ -250,7 +269,11 @@ async function tryActivate(): Promise<void> {
       tools
         .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
         .map((tool) => tool.drainPendingReports()),
-    stopSession: () => session.stop(),
+    stopSession: () => {
+      // Self-update: no egress tunnel may outlive this image.
+      api.stopAllEgress?.("self-update");
+      return session.stop();
+    },
     abortPending: (reason) => handler.abortAll(reason),
     // Polls rather than awaits one snapshot: a call that arrives after the
     // abort is still a call the exec must not replace, and it fails fast on the
@@ -360,6 +383,7 @@ for await (const line of readLines(Bun.stdin.stream(), {
 // leave the kernel before exiting.
 clearInterval(activationTimer);
 updater?.stop();
+api.stopAllEgress?.("stdin_closed");
 handler.abortAll("stdin_closed");
 // The grace matches the executor's own SIGTERM→SIGKILL window plus the
 // abort backstop, so a cancelled sudo_exec can still be reaped (and its

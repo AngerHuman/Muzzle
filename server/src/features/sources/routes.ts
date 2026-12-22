@@ -38,6 +38,16 @@ export interface SourceRouteDeps {
    * next periodic pass. Failures are swallowed by the route, not the probe.
    */
   onProbeOk?: (sourceId: string) => Promise<void>;
+  /**
+   * Called after a browser-relevant credential change (external source
+   * create/update/delete — imported secret values feed browser.fill_secret).
+   * Sources are global, so the scope is global ({}); the composition root
+   * force-terminates affected browser sessions. Deliberately NOT wired to
+   * /api/sources/:id/probe or the periodic reconcile: fill_secret
+   * re-resolves the live value at fill time and fails closed
+   * (secret_pending) while an import is stale.
+   */
+  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
 }
 
 export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): void {
@@ -61,6 +71,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       const input = validateSourceCreate(await readJsonObject(req));
       const record = createSource(deps.db, input);
       deps.events.broadcast({ type: "source.created", source: record });
+      await deps.onBrowserPolicyChanged?.({}, "external source created");
       return json(record, 201);
     },
   });
@@ -86,6 +97,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       const patch = validateSourcePatch(row.kind, await readJsonObject(req));
       const record = updateSource(deps.db, row, patch, deps.registry);
       deps.events.broadcast({ type: "source.updated", source: record });
+      await deps.onBrowserPolicyChanged?.({}, "external source updated");
       return json(record);
     },
     DELETE: async (req, ctx) => {
@@ -97,6 +109,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
         onForceUnbind: deps.onForceUnbind,
       });
       deps.events.broadcast({ type: "source.deleted", source: result });
+      await deps.onBrowserPolicyChanged?.({}, "external source deleted");
       return json(result);
     },
   });

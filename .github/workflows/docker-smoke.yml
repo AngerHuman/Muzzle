@@ -13,7 +13,7 @@ jobs:
       # `docker build` alone is not enough: the runtime stage can be missing
       # source files (protocol package, seed fixtures) and still build green.
       - name: Build runtime image
-        run: docker build -t muzzle-smoke .
+        run: docker build -f server/Dockerfile -t muzzle-smoke .
 
       - name: Boot and probe /api/health
         run: |
@@ -38,6 +38,62 @@ jobs:
       - name: Build an exclave artifact inside the image
         run: docker run --rm muzzle-smoke sh clients/basic/build.sh
 
+      # Navigator image (browser profile): build + boot smoke (R3). The
+      # navigator fails closed without TLS certs for BOTH the control channel
+      # and the egress ingress, and needs NET_ADMIN for the entrypoint's
+      # egress lockdown. The Camoucat browser cache is only needed to launch
+      # a session, which this smoke does not do.
+      - name: Build navigator image
+        run: docker build -f navigator/Dockerfile -t muzzle-navigator-smoke .
+
+      - name: Boot navigator and probe the control API (fail-closed auth)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nav-smoke-tls /tmp/nav-smoke-cache/browsers/smoke
+          openssl req -x509 -newkey rsa:2048 \
+            -keyout /tmp/nav-smoke-tls/navigator.key \
+            -out /tmp/nav-smoke-tls/navigator.crt \
+            -days 1 -nodes -subj /CN=localhost
+          # The navigator refuses a key readable by browser uid 1001. The
+          # runner uid can be 1001, so make the source root-owned 0600; the
+          # fake cache entry satisfies the wrapper-preparation fail-closed
+          # check without shipping the ~2.5 GB Camoucat cache.
+          sudo chown root:root /tmp/nav-smoke-tls/navigator.key
+          sudo chmod 0600 /tmp/nav-smoke-tls/navigator.key
+          touch /tmp/nav-smoke-cache/browsers/smoke/camoucat-bin
+          docker run -d --name muzzle-navigator-smoke \
+            --cap-add NET_ADMIN \
+            -e NAVIGATOR_CONTROL_TOKEN=smoke-token \
+            -e NAVIGATOR_TLS_KEY=/run/navigator-tls/navigator.key \
+            -e NAVIGATOR_TLS_CERT=/run/navigator-tls/navigator.crt \
+            -e NAVIGATOR_CONTROL_HOST=0.0.0.0 \
+            -v /tmp/nav-smoke-tls:/run/navigator-tls:ro \
+            -v /tmp/nav-smoke-cache:/home/bun/.cache/camoucat:ro \
+            -p 19300:9300 \
+            muzzle-navigator-smoke
+          for _ in $(seq 1 30); do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:19300/health || true)
+            if [ "$code" = "401" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ "${code:-}" != "401" ]; then
+            echo "navigator control API did not come up fail-closed (last code: ${code:-none})"
+            docker logs muzzle-navigator-smoke
+            exit 1
+          fi
+          authed=$(curl -sk -o /dev/null -w '%{http_code}' \
+            -H "authorization: Bearer smoke-token" https://127.0.0.1:19300/health || true)
+          if [ "$authed" != "200" ]; then
+            echo "navigator control API rejected the shared secret (code: $authed)"
+            docker logs muzzle-navigator-smoke
+            exit 1
+          fi
+          echo "navigator up: unauthenticated 401, shared secret 200"
+
       - name: Dump container logs on failure
         if: failure()
-        run: docker logs muzzle-smoke || true
+        run: |
+          docker logs muzzle-smoke || true
+          docker logs muzzle-navigator-smoke || true

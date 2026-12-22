@@ -112,12 +112,17 @@ jobs:
             type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' && steps.version.outputs.release == 'false' }}
             type=sha,enable=${{ steps.version.outputs.release == 'false' }}
 
-      # Multi-stage Dockerfile at the repo root: the web stage builds the
-      # console into web/dist, the runtime stage bundles it into the image.
+      # Multi-stage Hub Dockerfile (server/Dockerfile, build context = repo
+      # root): the web stage builds the console into web/dist, the runtime
+      # stage bundles it into the image with a filtered workspace install.
+      #
+      # The Hub and navigator builds share this repository's type=gha cache
+      # backend, so each needs its own cache scope — without one, either
+      # build can poison the other's cache entries.
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
+          file: server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -130,5 +135,19 @@ jobs:
           build-args: |
             MUZZLE_VERSION=${{ steps.version.outputs.value }}
             MUZZLE_COMMIT=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=hub
+          cache-to: type=gha,mode=max,scope=hub
+
+      # Navigator image (browser profile) — build verification only.
+      # The navigator is deployed through the compose "browser" profile, not
+      # as a versioned GHCR artifact, so this builds but does not push.
+      # Separate cache scope from the Hub build (see above).
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: navigator/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: muzzle-navigator-ci:build-only
+          cache-from: type=gha,scope=navigator
+          cache-to: type=gha,mode=max,scope=navigator

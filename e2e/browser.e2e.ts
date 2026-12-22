@@ -1,0 +1,1011 @@
+/**
+ * Browser e2e suite (POC ticket
+ * bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpcdqfbcyy6mikb6hm5usqbpm).
+ *
+ * Brings the compose stack up (root docker-compose.yml + the test-only
+ * e2e/browser/compose.override.yml overlay: Hub + navigator + exclave egress
+ * agent + HTTPS login target), drives the real agent->Hub ops contour
+ * (exclave mTLS TCP wire protocol — the same path the exclave client uses)
+ * through a full browser login flow over the PER-STREAM TLS egress path:
+ *
+ *   Camoucat (navigator) --CONNECT--> navigator loopback proxy
+ *     --HTTP CONNECT over the READY pool--> navigator egress ingress :9444
+ *     <--outbound TLS (SPKI-pinned, HTTP upgrade + CONNECT)--> exclave agent
+ *     (real EgressManager) --policy dialer--> target :443
+ *     (target sees ONLY the exclave IP)
+ *
+ * The host-side driver receives the grant inside the internal browser.open
+ * op result and hands it to the exclave agent container via the shared state
+ * dir (production: the grant travels the ops wire straight into the client's
+ * TcpApi, which waits for the first READY before answering — unit-tested in
+ * clients/basic/src/api).
+ *
+ * Run from the repo root: bun run test:e2e:browser
+ *
+ * Env overrides:
+ *   MUZZLE_WEB_PASSWORD            Hub web password (default browser-e2e-web-password)
+ *   MUZZLE_NAVIGATOR_TOKEN         Hub<->navigator shared secret
+ *   MUZZLE_HTTP_PORT/MUZZLE_TCP_PORT  published host ports (default 18081/18443)
+ *   CAMOUCAT_ENTRY                 camoucat ESM entry for the host-side fpgen
+ *                                  fetch (default navigator/node_modules/...)
+ *   CAMOUCAT_CACHE_DIR             host browser cache mounted into the navigator
+ *   KEEP_STATE=1                   keep e2e/.browser-state after the run
+ *
+ * The suite never touches the host Camoucat cache (mounted read-only into the
+ * navigator) and removes e2e/.browser-state unless KEEP_STATE=1. The test Hub's
+ * persistent state lives in e2e/.browser-state/data (the overlay replaces the
+ * root compose's ./data mount), so runs are repeatable and never touch the
+ * repo ./data. Teardown (compose down -v) runs in afterAll; no background
+ * processes are left behind.
+ */
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  certsDir,
+  compose,
+  composeExec,
+  DISALLOWED_URL,
+  EXCLAVE_TARGET_IP,
+  fpgenDir,
+  HUB,
+  HUB_PORT,
+  hubToNavigatorHealthStatus,
+  ingressSpkiPins,
+  navigatorProxyPort,
+  prepFpgenModel,
+  prepState,
+  readyMarkerExists,
+  removeGrant,
+  removeState,
+  sleep,
+  stackDown,
+  stackUp,
+  TARGET_PASSWORD,
+  TARGET_URL,
+  WEB_PASSWORD,
+  waitFor,
+  waitForTunnelDown,
+  waitForTunnelReady,
+  writeGrant,
+} from "./browser/stack";
+import {
+  callOp,
+  connectExclave,
+  createLoginSecret,
+  hubApi,
+  mintExclave,
+  setHubToken,
+  type WireConn,
+} from "./browser/wire";
+
+interface Ctx {
+  conn: WireConn;
+  exclaveId: string;
+  capabilities: string[];
+  hubToNavigator: string;
+  opResponses: string[];
+  sessionId: string;
+  grantToken: string;
+  snapshot1: string;
+  session3: string;
+}
+
+const ctx = {} as Ctx;
+let stackStarted = false;
+
+/** browser.open + grant handoff + wait for the exclave agent's READY marker. */
+async function openSession(): Promise<{ sessionId: string; grantToken: string }> {
+  const open = await callOp(ctx.conn, "browser.open", {});
+  ctx.opResponses.push(open.raw);
+  if (!open.ok) {
+    console.log("---- hub logs (tail) ----");
+    console.log(compose("logs", "--no-color", "--tail", "30", "muzzle"));
+    console.log("---- navigator logs (tail) ----");
+    console.log(compose("logs", "--no-color", "--tail", "30", "navigator"));
+    console.log("---- exclave agent logs (tail) ----");
+    console.log(compose("logs", "--no-color", "--tail", "30", "exclave"));
+  }
+  expect(open.ok).toBe(true);
+  const sessionId = open.result?.sessionId as string;
+  expect(typeof sessionId).toBe("string");
+  // The grant rides only inside this internal op result.
+  const grant = open.result?.grant as Record<string, unknown> | undefined;
+  expect(grant).toBeDefined();
+  expect(grant?.sessionId).toBe(sessionId);
+  expect(grant?.exclaveId).toBe(ctx.exclaveId);
+  expect(String(grant?.token)).toMatch(/^[0-9a-f]{64}$/);
+  expect(grant?.ingressPort).toBe(9444);
+  // The grant carries the accepted-pin LIST (current + a non-matching
+  // next pin in this stack — proves the plural model end-to-end).
+  expect(JSON.stringify(grant?.ingressSpkiPins)).toBe(JSON.stringify(ingressSpkiPins()));
+  expect(JSON.stringify(grant?.allowedPorts)).toBe("[443]");
+  expect(JSON.stringify(grant?.allowlist)).toBe('["login.poc.test"]');
+  const grantToken = String(grant?.token);
+  // Hand the grant to the exclave agent container and wait for its READY
+  // pool (the e2e equivalent of the client's fail-closed waitReady).
+  writeGrant(sessionId, grant);
+  await waitForTunnelReady(sessionId, 90_000);
+  return { sessionId, grantToken };
+}
+
+beforeAll(async () => {
+  console.log("== prep ==");
+  prepState();
+  prepFpgenModel();
+
+  console.log("== compose up ==");
+  stackUp();
+  stackStarted = true;
+  await waitFor(async () => (await fetch(`${HUB}/api/health`)).ok, 180_000, "hub health");
+  // The navigator boots slower than the Hub (bun + camoucat import): wait for
+  // its control API before the first browser.open.
+  await waitFor(
+    async () => hubToNavigatorHealthStatus() === "200",
+    120_000,
+    "navigator control API",
+  );
+  ctx.hubToNavigator = hubToNavigatorHealthStatus();
+
+  const login = await fetch(`${HUB}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ password: WEB_PASSWORD }),
+  });
+  if (login.status !== 200) throw new Error(`hub login failed: ${login.status}`);
+  setHubToken(((await login.json()) as { token: string }).token);
+
+  const creds = await mintExclave();
+  ctx.exclaveId = creds.exclaveId;
+  await createLoginSecret();
+
+  const { conn, capabilities } = await connectExclave(creds);
+  ctx.conn = conn;
+  ctx.capabilities = capabilities;
+  ctx.opResponses = [];
+}, 900_000);
+
+afterAll(async () => {
+  console.log("== teardown ==");
+  try {
+    ctx.conn?.close();
+  } catch {}
+  if (stackStarted) {
+    try {
+      stackDown();
+    } catch (e) {
+      console.log(`compose down failed: ${(e as Error).message}`);
+    }
+  }
+  if (process.env.KEEP_STATE !== "1") removeState();
+}, 180_000);
+
+// ---------------------------------------------------------------------------
+// Bring-up evidence
+// ---------------------------------------------------------------------------
+
+test("state: certs generated (CA, navigator, target, ingress SPKI pin)", () => {
+  for (const f of [
+    "ca.crt",
+    "navigator.crt",
+    "navigator.key",
+    "target.crt",
+    "target.key",
+    "ingress.spki.pin",
+  ]) {
+    expect(fs.existsSync(path.join(certsDir, f))).toBe(true);
+  }
+  for (const pin of ingressSpkiPins()) {
+    expect(pin).toMatch(/^sha256\//);
+  }
+});
+
+test("state: fpgen model pre-provisioned into e2e/.browser-state/fpgen", () => {
+  expect(fs.readdirSync(fpgenDir).length).toBeGreaterThan(0);
+});
+
+test(`compose: hub healthy on :${HUB_PORT}`, async () => {
+  expect((await fetch(`${HUB}/api/health`)).ok).toBe(true);
+});
+
+test("compose: navigator control API healthy", () => {
+  expect(hubToNavigatorHealthStatus()).toBe("200");
+});
+
+test("control: Hub reaches the navigator over navigator_net", () => {
+  expect(ctx.hubToNavigator).toBe("200");
+});
+
+test("hub: mock exclave minted, login secret created", () => {
+  expect(ctx.exclaveId.length).toBeGreaterThan(0);
+});
+
+test("wire: exclave mTLS handshake (HELLO/WELCOME/ATTEST/READY)", () => {
+  // connectExclave completed the full handshake in beforeAll; a failure there
+  // would have aborted the suite.
+  expect(ctx.conn).toBeDefined();
+});
+
+test("wire: browser.* capabilities advertised", () => {
+  expect(ctx.capabilities).toContain("browser.open");
+  expect(ctx.capabilities).toContain("browser.fill_secret");
+});
+
+// ---------------------------------------------------------------------------
+// Browser flow (real Camoucat through the per-stream TLS tunnel)
+// ---------------------------------------------------------------------------
+
+test("op: browser.open issues the grant and the exclave tunnel comes up", async () => {
+  const { sessionId, grantToken } = await openSession();
+  ctx.sessionId = sessionId;
+  ctx.grantToken = grantToken;
+  expect(readyMarkerExists(sessionId)).toBe(true);
+});
+
+test("egress: exclave agent holds a READY pool to the navigator ingress", () => {
+  const logs = compose("logs", "--no-color", "exclave");
+  expect(logs).toContain('"event":"egress.manager.ready"');
+  expect(logs).toContain(`"sessionId":"${ctx.sessionId}"`);
+});
+
+test("unauthenticated CONNECT to the session loopback proxy is rejected (407)", async () => {
+  // The per-session proxy port comes from the navigator's structured logs.
+  const proxyPort = navigatorProxyPort(ctx.sessionId);
+  expect(proxyPort).toBeGreaterThan(0);
+
+  // From inside the navigator container, send a raw CONNECT with NO
+  // Proxy-Authorization header. The proxy must reject with 407.
+  // NOTE: bash, not sh — the image's /bin/sh is dash, which has no /dev/tcp.
+  const out = composeExec(
+    "navigator",
+    "bash",
+    "-c",
+    `exec 3<>/dev/tcp/127.0.0.1/${proxyPort} && \\
+     printf 'CONNECT login.poc.test:443 HTTP/1.1\\r\\nHost: login.poc.test:443\\r\\n\\r\\n' >&3 && \\
+     timeout 5 cat <&3; exec 3>&-`,
+  );
+  expect(out).toContain("HTTP/1.1 407");
+  expect(out.toLowerCase()).toContain("proxy-authenticate: basic");
+});
+
+test("op: browser.navigate to https://login.poc.test/ (through the tunnel)", async () => {
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(nav.raw);
+  if (!nav.ok) {
+    console.log("---- navigator logs (tail) ----");
+    console.log(compose("logs", "--no-color", "--tail", "40", "navigator"));
+    console.log("---- exclave agent logs (tail) ----");
+    console.log(compose("logs", "--no-color", "--tail", "40", "exclave"));
+  }
+  expect(nav.ok).toBe(true);
+});
+
+test("egress: the exclave agent dialed the target through the policy dialer", () => {
+  const logs = compose("logs", "--no-color", "exclave");
+  expect(logs).toContain('"event":"egress.manager.connect"');
+  expect(logs).toContain('"host":"login.poc.test"');
+});
+
+test("op: browser.snapshot returns aria snapshot with refs", async () => {
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  ctx.snapshot1 = String(snap.result?.snapshot ?? "");
+  expect(snap.ok).toBe(true);
+  expect(/\[ref=e\d+\]/.test(ctx.snapshot1)).toBe(true);
+});
+
+test("op: browser.fill_secret fills username+password generically", async () => {
+  const fill = await callOp(ctx.conn, "browser.fill_secret", {
+    sessionId: ctx.sessionId,
+    secretKey: "poc-login",
+  });
+  ctx.opResponses.push(fill.raw);
+  expect(fill.ok).toBe(true);
+  expect(JSON.stringify(fill.result?.filled)).toContain("password");
+});
+
+test("snapshot after fill redacts the password (contains ] and [..])", async () => {
+  // TARGET_PASSWORD is "s3cret]poc[pass" — contains both ] and a [..] pair.
+  // A snapshot taken AFTER fill_secret but BEFORE submit must NOT contain the
+  // password anywhere, and must show [REDACTED] for the password field.
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(true);
+  const snapshotAfterFill = String(snap.result?.snapshot ?? "");
+  expect(snapshotAfterFill).not.toContain(TARGET_PASSWORD);
+  expect(snapshotAfterFill).not.toContain("s3cret]poc[pass");
+  expect(snapshotAfterFill).not.toContain("]poc[");
+  expect(snapshotAfterFill).toContain("[REDACTED]");
+  ctx.snapshot1 = snapshotAfterFill;
+});
+
+test("flow: submit button ref found in snapshot", () => {
+  const submitRef = /button[^\n]*\[ref=(e\d+)\]/.exec(ctx.snapshot1)?.[1];
+  expect(submitRef).toBeDefined();
+});
+
+test("op: browser.act click submit", async () => {
+  const submitRef = /button[^\n]*\[ref=(e\d+)\]/.exec(ctx.snapshot1)?.[1];
+  if (!submitRef) throw new Error("no submit ref — previous test failed");
+  const click = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "click",
+    ref: submitRef,
+  });
+  ctx.opResponses.push(click.raw);
+  expect(click.ok).toBe(true);
+  await sleep(1500);
+});
+
+test("flow: protected page visible in the same context after login", async () => {
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  const snapshot2 = String(snap.result?.snapshot ?? "");
+  expect(snapshot2).toContain("Logged in as alice");
+});
+
+test("snapshot is refused fail-closed on pages with contenteditable content", async () => {
+  // The /editable target page carries a non-empty contenteditable div whose
+  // text renders byte-identically to static text in the aria snapshot — the
+  // string redactor cannot distinguish it, so the navigator must REFUSE the
+  // snapshot (structured code) instead of risking a leak.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/editable",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(false);
+  expect(snap.code).toBe("snapshot_unredactable");
+  // The raw editable text must never appear in any response.
+  expect(snap.raw).not.toContain("EDITABLE-SECRET-TEXT");
+  // Restore the login page for the following policy tests.
+  const back = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(back.raw);
+  expect(back.ok).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// Allowlist enforcement
+// ---------------------------------------------------------------------------
+
+test("policy: direct navigation to a disallowed host refused (Hub-side)", async () => {
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: DISALLOWED_URL,
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(false);
+  expect(nav.code).toBe("not_allowed");
+});
+
+test("policy: redirect to a disallowed host blocked at the proxy", async () => {
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/redirect",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(false);
+});
+
+// ---------------------------------------------------------------------------
+// Ingress auth negative (bad token phase-1 request)
+// ---------------------------------------------------------------------------
+
+test("auth: a phase-1 ready request with a wrong token is rejected (401 auth)", async () => {
+  // Run inside the exclave agent container (it has network reach to the
+  // ingress on egress_net): dial navigator:9444 over TLS, send the standard
+  // HTTP POST /egress/ready upgrade request for the live session with a
+  // WRONG token, and print the status line + X-Muzzle-Error header.
+  const script = `
+    const tls = await import("node:tls");
+    const sock = tls.connect({ host: "navigator", port: 9444, rejectUnauthorized: false });
+    await new Promise((r) => sock.once("secureConnect", r));
+    const answer = new Promise((r) => {
+      let buf = Buffer.alloc(0);
+      sock.on("data", (c) => {
+        buf = Buffer.concat([buf, c]);
+        const i = buf.indexOf("\\r\\n\\r\\n");
+        if (i !== -1) r(buf.subarray(0, i).toString());
+      });
+      sock.on("close", () => r(buf.toString()));
+      sock.on("error", () => r(buf.toString()));
+    });
+    sock.write(
+      "POST /egress/ready HTTP/1.1\\r\\n" +
+      "Host: navigator:9444\\r\\n" +
+      "Connection: Upgrade\\r\\n" +
+      "Upgrade: muzzle-egress-connect\\r\\n" +
+      "Authorization: Bearer " + "0".repeat(64) + "\\r\\n" +
+      "X-Muzzle-Session-Id: ${ctx.sessionId}\\r\\n" +
+      "X-Muzzle-Exclave-Id: ${ctx.exclaveId}\\r\\n" +
+      "X-Muzzle-Hub-Boot-Id: 123e4567-e89b-42d3-a456-426614174000\\r\\n" +
+      "X-Muzzle-Grant-Expires-At: " + (Date.now() + 60000) + "\\r\\n" +
+      "\\r\\n",
+    );
+    console.log(await answer);
+    sock.destroy();
+  `;
+  const out = composeExec("exclave", "bun", "-e", script);
+  expect(out).toContain("401");
+  expect(out).toContain("x-muzzle-error: auth");
+});
+
+// ---------------------------------------------------------------------------
+// No secret/cookie/grant material in logs or MCP-facing responses
+// ---------------------------------------------------------------------------
+
+test("leak: no password in any op response", () => {
+  expect(ctx.opResponses.join("\n")).not.toContain(TARGET_PASSWORD);
+});
+
+test("leak: no session cookie value in any op response or snapshot", () => {
+  expect(/session=[0-9a-f]{16,}/.test(ctx.opResponses.join("\n"))).toBe(false);
+});
+
+test("leak: the grant token appears in no service log", () => {
+  const allLogs = ["muzzle", "navigator", "exclave", "target"]
+    .map((s) => compose("logs", "--no-color", s))
+    .join("\n");
+  expect(allLogs).not.toContain(ctx.grantToken);
+});
+
+// ---------------------------------------------------------------------------
+// Egress path proof
+// ---------------------------------------------------------------------------
+
+test("egress: target sees only the exclave agent IP, never navigator/Hub", () => {
+  const targetLogs = compose("logs", "--no-color", "target");
+  const peers = [...new Set([...targetLogs.matchAll(/"peer":"([\d.]+):/g)].map((m) => m[1]))];
+  expect(peers).toEqual([EXCLAVE_TARGET_IP]);
+});
+
+// ---------------------------------------------------------------------------
+// Navigator network isolation (egress lockdown)
+// ---------------------------------------------------------------------------
+
+test("isolation: navigator OUTPUT policy is default-drop with only the allowed rules", () => {
+  const out = composeExec("navigator", "sh", "-c", "iptables -S OUTPUT; ip6tables -S OUTPUT");
+  expect(out).toContain("-P OUTPUT DROP");
+  expect(out).toContain("-A OUTPUT -o lo -j ACCEPT");
+  // The reply rules are SYN-guarded so a fresh outbound SYN can never
+  // match them (the old unguarded --sport rules allowed any outbound TCP
+  // bound to the service ports). iptables-nft normalizes "! --syn" in
+  // listings to "! --tcp-flags FIN,SYN,RST,ACK SYN" — match both forms.
+  const synGuard = String.raw`! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
+  // The control reply rule is destination-scoped to the control CIDR.
+  // iptables-nft listings print -d/-s BEFORE -p tcp, so the scope match
+  // must lead the protocol match.
+  const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
+  const cidrRe = controlCidr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  expect(out).toMatch(
+    new RegExp(`-A OUTPUT -d ${cidrRe} -p tcp (?:-m tcp )?--sport 9300 ${synGuard} -j ACCEPT`),
+  );
+  expect(out).toMatch(
+    new RegExp(`-A OUTPUT -p tcp (?:-m tcp )?--sport 9444 ${synGuard} -j ACCEPT`),
+  );
+  expect((out.match(/-A OUTPUT -p udp -j REJECT/g) ?? []).length).toBeGreaterThanOrEqual(2);
+});
+
+test("isolation: control port is firewalled on INPUT to the control network only", () => {
+  // Only the navigator_net subnet may open connections to :9300; every
+  // other source (e.g. egress_net peers) is dropped before the listener.
+  // Local delivery (lo) is dropped FIRST — a process inside the container
+  // (including the browser uid) cannot hairpin via the container's own
+  // address. iptables-nft listings print -s BEFORE -p tcp.
+  const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
+  const cidrRe = controlCidr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const out = composeExec("navigator", "sh", "-c", "iptables -S INPUT");
+  expect(out).toMatch(/-A INPUT -i lo -p tcp (?:-m tcp )?--dport 9300 -j DROP/);
+  expect(out).toMatch(
+    new RegExp(`-A INPUT -s ${cidrRe} -p tcp (?:-m tcp )?--dport 9300 -j ACCEPT`),
+  );
+  expect(out).toMatch(/-A INPUT -p tcp (?:-m tcp )?--dport 9300 -j DROP/);
+  // The ingress port must NOT be INPUT-filtered: exclave hosts live outside
+  // compose and dial in from arbitrary addresses.
+  expect(out).not.toMatch(/-A INPUT -p tcp (?:-m tcp )?--dport 9444 -j DROP/);
+});
+
+test("isolation: egress_net peers cannot reach the navigator control API", async () => {
+  // From the exclave agent container (on egress_net), the control port
+  // must be unreachable — no listener on that interface AND an INPUT drop.
+  // The Hub-side reachability is proven by "control: Hub reaches the
+  // navigator over navigator_net" above.
+  const out = composeExec(
+    "exclave",
+    "bun",
+    "-e",
+    'fetch("https://navigator:9300/health", { signal: AbortSignal.timeout(5000), tls: { rejectUnauthorized: false } }).then(r => console.log("REACHED " + r.status)).catch(e => console.log("BLOCKED " + e.message))',
+  );
+  expect(out).toContain("BLOCKED");
+  expect(out).not.toContain("REACHED");
+});
+
+test("isolation: ip6tables carries NO source-port rules (IPv6 egress bypass closed)", () => {
+  // The listeners bind IPv4 (0.0.0.0) only, so ip6tables must have no
+  // --sport rules at all — the old rules let a compromised browser bind
+  // [::]:9300/[::]:9444 and initiate direct IPv6 TCP egress.
+  const out = composeExec("navigator", "sh", "-c", "ip6tables -S OUTPUT");
+  expect(out).toContain("-P OUTPUT DROP");
+  expect(out).not.toContain("--sport");
+});
+
+test("isolation: the sport reply rules are SYN-guarded at the kernel rule level", () => {
+  // Ask the kernel directly. The exact rule a fresh outbound SYN would
+  // match (--sport + --syn) must NOT exist, while the reply rule (! --syn)
+  // must. Together with the verified default-drop policy this proves an
+  // outbound SYN bound to the service ports is dropped. (An in-container
+  // end-to-end bind to 9300/9444 is impossible — the listeners hold those
+  // ports — so the kernel rule check is the precise verification.)
+  // The control reply rule is destination-scoped to the control CIDR.
+  const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
+  for (const port of [9300, 9444]) {
+    const scope = port === 9300 ? ` -d ${controlCidr}` : "";
+    const synRule = composeExec(
+      "navigator",
+      "sh",
+      "-c",
+      `iptables -C OUTPUT -p tcp --sport ${port} --syn${scope} -j ACCEPT 2>/dev/null && echo SYN_RULE_PRESENT || echo SYN_RULE_ABSENT`,
+    );
+    expect(synRule.trim()).toBe("SYN_RULE_ABSENT");
+    const replyRule = composeExec(
+      "navigator",
+      "sh",
+      "-c",
+      `iptables -C OUTPUT -p tcp --sport ${port} ! --syn${scope} -j ACCEPT 2>/dev/null && echo REPLY_RULE_PRESENT || echo REPLY_RULE_MISSING`,
+    );
+    expect(replyRule.trim()).toBe("REPLY_RULE_PRESENT");
+  }
+});
+
+test("isolation: navigator cannot reach the target directly", () => {
+  // Bounded abort: the OUTPUT DROP makes connect() hang until the kernel
+  // timeout (~135 s). A synchronous composeExec blocks the driver's event
+  // loop that long, which starves the exclave wire heartbeat (30 s interval,
+  // 90 s silence timeout) and kills the session mid-suite. 5 s is well
+  // inside the heartbeat budget and proves the same thing: no connection.
+  const out = composeExec(
+    "navigator",
+    "bun",
+    "-e",
+    'fetch("https://172.30.0.12/", { tls: { rejectUnauthorized: false }, signal: AbortSignal.timeout(5000) }).then(r => console.log("REACHED " + r.status)).catch(e => console.log("BLOCKED " + e.message))',
+  );
+  expect(out).toContain("BLOCKED");
+});
+
+test("isolation: navigator cannot reach the internet directly", () => {
+  // Same bounded-abort reasoning as the target-direct test above.
+  const out = composeExec(
+    "navigator",
+    "bun",
+    "-e",
+    'fetch("https://example.com/", { signal: AbortSignal.timeout(5000) }).then(r => console.log("REACHED " + r.status)).catch(e => console.log("BLOCKED " + e.message))',
+  );
+  expect(out).toContain("BLOCKED");
+});
+
+// ---------------------------------------------------------------------------
+// Target state isolation
+// ---------------------------------------------------------------------------
+
+test("isolation: target container cannot read the CA key", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "test -f /state/certs/ca.key && echo LEAK || echo ok",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+test("isolation: target container cannot read grant tokens", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "ls /state/grants/ 2>/dev/null && echo LEAK || echo ok",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+test("isolation: target container cannot read the navigator identity", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "ls /state/certs/ 2>/dev/null && echo LEAK || echo ok; test -f /state/certs/navigator.key && echo LEAK || true",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+test("isolation: target container can read its own cert and key", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "test -f /target-certs/target.crt && test -f /target-certs/target.key && echo ok || echo MISSING",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+// ---------------------------------------------------------------------------
+// Container hardening verification
+// ---------------------------------------------------------------------------
+
+test("hardening: navigator supervisor runs as uid 1000 (bun), not root", () => {
+  const out = composeExec("navigator", "sh", "-c", "awk '/^Uid:/{print $2}' /proc/1/status");
+  expect(out.trim()).toBe("1000");
+});
+
+test("hardening: supervisor keeps ONLY ambient SETUID/SETGID/DAC_OVERRIDE (0xc2)", () => {
+  // The supervisor needs setuid/setgid solely so the browser wrapper can
+  // drop the child to uid 1001, and dac_override so its Playwright driver can
+  // delete the browser-uid-owned profile tree at close (Firefox umask 077
+  // makes those subdirs 0700). Everything else is dropped and NoNewPrivs is
+  // set, so neither process can gain privileges via setuid/file capabilities.
+  const out = composeExec("navigator", "sh", "-c", "grep -E 'Cap(Eff|Prm|Inh|Amb)' /proc/1/status");
+  const caps = out.match(/Cap(Eff|Prm|Inh|Amb):\s+([0-9a-f]+)/g) ?? [];
+  expect(caps.length).toBe(4);
+  for (const cap of caps) {
+    const value = cap.split(/:\s+/)[1];
+    // 0xc2 = bit 1 (CAP_DAC_OVERRIDE) + bit 6 (CAP_SETGID) + bit 7 (CAP_SETUID).
+    expect(value).toBe("00000000000000c2");
+  }
+});
+
+test("hardening: browser child runs as uid 1001 with ZERO capabilities", () => {
+  // Find the real browser processes (cmdline carries the REAL binary path
+  // under the camoucat cache — this excludes the /opt/browser-runtime wrapper
+  // and, with the $$ skip, the inspecting shell itself, whose own cmdline
+  // contains the pattern text) and verify uid + capability sets. pgrep is not
+  // in the image, so walk /proc cmdlines.
+  const out = composeExec(
+    "navigator",
+    "sh",
+    "-c",
+    'found=0; for p in /proc/[0-9]*; do [ "$p" = "/proc/$$" ] && continue; if tr "\\0" " " < "$p/cmdline" 2>/dev/null | grep -q "cache/camoucat/browsers/.*/camoucat-bin"; then found=1; echo "MATCH $(basename "$p")"; grep -E "^Uid:|Cap(Eff|Prm|Inh|Amb)|NoNewPrivs" "$p/status"; fi; done; [ "$found" = 1 ] || echo NO_BROWSER',
+  );
+  expect(out).toContain("MATCH");
+  expect(out).not.toContain("NO_BROWSER");
+  const uids = out.match(/Uid:\s+(\d+)/g) ?? [];
+  expect(uids.length).toBeGreaterThanOrEqual(1);
+  for (const uid of uids) {
+    expect(uid.replace(/Uid:\s+/, "")).toBe("1001");
+  }
+  const caps = out.match(/Cap(Eff|Prm|Inh|Amb):\s+([0-9a-f]+)/g) ?? [];
+  expect(caps.length).toBeGreaterThanOrEqual(4);
+  for (const cap of caps) {
+    expect(cap.split(/:\s+/)[1]).toBe("0000000000000000");
+  }
+  expect(out).toContain("NoNewPrivs:\t1");
+});
+
+test("isolation: browser uid cannot read the TLS key or the supervisor env", () => {
+  // Exec as the browser uid (1001) inside the navigator container — the
+  // secure TLS copies are root:bun 0640 and /proc/1/environ is uid-0400, so
+  // both reads must fail for the browser uid.
+  const keyRead = compose(
+    "exec",
+    "--user",
+    "1001",
+    "navigator",
+    "sh",
+    "-c",
+    "cat /run/navigator-tls-secure/control.key 2>/dev/null && echo LEAK || echo DENIED",
+  );
+  expect(keyRead.trim()).toBe("DENIED");
+  const envRead = compose(
+    "exec",
+    "--user",
+    "1001",
+    "navigator",
+    "sh",
+    "-c",
+    "cat /proc/1/environ 2>/dev/null | tr '\\0' '\\n' | grep -q NAVIGATOR_CONTROL_TOKEN && echo LEAK || echo DENIED",
+  );
+  expect(envRead.trim()).toBe("DENIED");
+});
+
+test("isolation: browser child environment is scrubbed (no control token)", () => {
+  // Two enforceable properties (reading the browser's /proc/<pid>/environ
+  // directly is impossible by design — see (1) — so the scrub is proven
+  // through the enforcement points instead):
+  // (1) The browser process is non-dumpable after the setpriv uid drop, so
+  //     the kernel denies /proc/<pid>/environ to EVERY container process
+  //     (nobody holds CAP_SYS_PTRACE) — env disclosure is prevented by the
+  //     kernel itself, verified against the live browser processes.
+  // (2) The uid-split wrapper refuses to launch when a supervisor secret is
+  //     present in the child env — the fail-closed backstop behind the
+  //     buildBrowserEnv() allowlist (unit-tested in sessions.test.ts). If the
+  //     scrub ever regressed, every browser launch in this suite would fail
+  //     at this guard instead of leaking.
+  const probe = composeExec(
+    "navigator",
+    "sh",
+    "-c",
+    'found=0; for p in /proc/[0-9]*; do [ "$p" = "/proc/$$" ] && continue; if tr "\\0" " " < "$p/cmdline" 2>/dev/null | grep -q "cache/camoucat/browsers/.*/camoucat-bin"; then found=1; if cat "$p/environ" 2>/dev/null | head -c 1 | grep -q .; then echo ENV_READABLE; fi; fi; done; [ "$found" = 1 ] && echo CHECKED || echo NO_BROWSER',
+  );
+  expect(probe).toContain("CHECKED");
+  expect(probe).not.toContain("NO_BROWSER");
+  expect(probe).not.toContain("ENV_READABLE");
+
+  // (2) the wrapper guard: a canary control token in the child env must make
+  // the wrapper refuse BEFORE the setpriv drop (no caps needed for that).
+  let guardOut = "";
+  let guardStatus: number | null = null;
+  try {
+    guardOut = compose(
+      "exec",
+      "-T",
+      "--user",
+      "1000",
+      "-e",
+      "NAVIGATOR_CONTROL_TOKEN=e2e-canary-token",
+      "navigator",
+      "/opt/browser-runtime/camoucat-bin",
+      "-headless",
+    );
+    guardStatus = 0;
+  } catch (e) {
+    const err = e as { status?: number; stdout?: string; stderr?: string };
+    guardStatus = err.status ?? null;
+    guardOut = `${err.stdout ?? ""}${err.stderr ?? ""}`;
+  }
+  expect(guardStatus).toBe(1);
+  expect(guardOut).toContain("REFUSING");
+});
+
+test("hardening: navigator process has NoNewPrivs set", () => {
+  const out = composeExec("navigator", "sh", "-c", "grep NoNewPrivs /proc/1/status");
+  expect(out).toContain("NoNewPrivs:");
+  expect(out).toContain("1");
+});
+
+test("hardening: /dev/shm is at least 1gb (Firefox needs more than 64m)", () => {
+  const out = composeExec("navigator", "sh", "-c", "df -h /dev/shm | tail -1 | awk '{print $2}'");
+  const size = out.trim();
+  expect(size).toMatch(/^[1-9]\d*(\.\d+)?[GT]/);
+});
+
+test("hardening: navigator fails closed without NET_ADMIN (lockdown verified)", () => {
+  // The entrypoint exits non-zero if the lockdown cannot be applied. The fact
+  // that the navigator is running at all proves NET_ADMIN worked; this test
+  // verifies the rules are actually present.
+  const out = composeExec(
+    "navigator",
+    "sh",
+    "-c",
+    "iptables -S OUTPUT | grep -q -- '-P OUTPUT DROP' && echo ok || echo MISSING",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+// ---------------------------------------------------------------------------
+// Control channel auth
+// ---------------------------------------------------------------------------
+
+test("control: navigator API rejects unauthenticated requests (401)", () => {
+  // Probe from the Hub container (navigator_net): in-container hairpin
+  // probes are firewalled by design (the entrypoint drops local delivery to
+  // the control port), so they would prove nothing about auth.
+  const out = composeExec(
+    "muzzle",
+    "bun",
+    "-e",
+    `fetch("https://navigator:9300/health", { tls: { ca: Bun.file("/state/certs/ca.crt") } }).then(r => console.log(r.status)).catch(e => console.log("ERR " + e.message))`,
+  );
+  expect(out.trim()).toBe("401");
+});
+
+test("control: navigator API accepts the shared secret (200)", () => {
+  expect(hubToNavigatorHealthStatus()).toBe("200");
+});
+
+test("control: plaintext HTTP to the TLS control port is rejected", () => {
+  // Probe from the Hub container over navigator_net (see the 401 test).
+  const out = composeExec(
+    "muzzle",
+    "bun",
+    "-e",
+    `fetch("http://navigator:9300/health", { signal: AbortSignal.timeout(5000) }).then(r => console.log("PLAINTEXT_OK " + r.status)).catch(e => console.log("REJECTED"))`,
+  );
+  expect(out.trim()).toBe("REJECTED");
+  expect(out).not.toContain("PLAINTEXT_OK");
+});
+
+test("control: the browser uid cannot hairpin to the control API via the container address", () => {
+  // Local delivery to the control port is dropped on lo before the CIDR
+  // accept, so even the container's own navigator_net address is unreachable
+  // from inside — including for the browser uid (1001).
+  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
+  const out = compose(
+    "exec",
+    "--user",
+    "1001",
+    "--env",
+    "HOME=/tmp",
+    "navigator",
+    "bun",
+    "-e",
+    `fetch("https://${navigatorIp}:9300/health", { signal: AbortSignal.timeout(5000), tls: { rejectUnauthorized: false } }).then(r => console.log("REACHED " + r.status)).catch(e => console.log("BLOCKED"))`,
+  );
+  expect(out).toContain("BLOCKED");
+  expect(out).not.toContain("REACHED");
+});
+
+// ---------------------------------------------------------------------------
+// Lifecycle: close revokes the tunnel
+// ---------------------------------------------------------------------------
+
+test("lifecycle: temp browser profile exists during the session", () => {
+  const out = composeExec("navigator", "sh", "-c", "ls /tmp | grep -c playwright || true");
+  expect(Number(out.trim())).toBeGreaterThan(0);
+});
+
+test("op: browser.close revokes the egress tunnel", async () => {
+  const close = await callOp(ctx.conn, "browser.close", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(close.raw);
+  expect(close.ok).toBe(true);
+  // Host side drops the grant file; the agent stops the manager.
+  removeGrant(ctx.sessionId);
+  // The navigator revokes the ingress session (pool + active streams die).
+  await waitFor(
+    async () =>
+      compose("logs", "--no-color", "navigator").includes(
+        `"event":"egress.session.revoked","sessionId":"${ctx.sessionId}"`,
+      ),
+    30_000,
+    "ingress revoke",
+  );
+  await waitForTunnelDown(ctx.sessionId, 60_000);
+  await sleep(500);
+});
+
+test("lifecycle: temp browser profile removed after close", async () => {
+  // Playwright's cleanup runs in the supervisor process, which keeps
+  // ambient CAP_DAC_OVERRIDE precisely so it can remove the browser-uid-owned
+  // (Firefox umask 077) profile tree. Bounded wait: rm -rf of a full profile
+  // can take a moment after the tunnel-down signal.
+  await waitFor(
+    async () => {
+      const out = composeExec("navigator", "sh", "-c", "ls /tmp | grep -c playwright || true");
+      return Number(out.trim()) === 0;
+    },
+    15_000,
+    "profile dir removal",
+  );
+});
+
+test("lifecycle: a new context has no session cookie (private page not logged in)", async () => {
+  const { sessionId: session2 } = await openSession();
+
+  const nav2 = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: session2,
+    url: "https://login.poc.test/private",
+  });
+  ctx.opResponses.push(nav2.raw);
+  const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
+  ctx.opResponses.push(snap3.raw);
+  expect(nav2.ok).toBe(true);
+  expect(String(snap3.result?.snapshot ?? "")).not.toContain("Logged in as alice");
+
+  const close2 = await callOp(ctx.conn, "browser.close", { sessionId: session2 });
+  ctx.opResponses.push(close2.raw);
+  expect(close2.ok).toBe(true);
+  removeGrant(session2);
+  await waitForTunnelDown(session2, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// Navigator restart: sessions terminate, the tunnel dies with 401 auth
+// ---------------------------------------------------------------------------
+
+test("op: browser.open (crash-test session)", async () => {
+  const { sessionId } = await openSession();
+  ctx.session3 = sessionId;
+});
+
+test("lifecycle: navigator restart marks sessions terminated and kills the tunnel", async () => {
+  compose("stop", "navigator");
+  await sleep(15_000); // health interval 5s + health probe cap 5s; allow two missed beats
+  const snap4 = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.session3 });
+  ctx.opResponses.push(snap4.raw);
+  expect(snap4.ok).toBe(false);
+  expect(snap4.code).toBe("session_terminated");
+
+  // While the navigator is down the agent's pool connections are dead and
+  // every redial is refused: dial_failed + bounded backoff (NOT fatal — the
+  // manager keeps trying). ready_rejected can only happen once the navigator
+  // is back up and answers the phase-1 request, so that wait must come after
+  // start.
+  await waitFor(
+    async () =>
+      compose("logs", "--no-color", "exclave").includes('"event":"egress.manager.dial_failed"'),
+    30_000,
+    "agent dial_failed while navigator is down",
+  );
+
+  // Restart: the in-memory registry is empty, so the phase-1 requests are
+  // answered 401 auth and the manager stops without retry storms.
+  compose("start", "navigator");
+  await waitFor(
+    async () =>
+      compose("logs", "--no-color", "exclave").includes('"event":"egress.manager.ready_rejected"'),
+    90_000,
+    "agent ready_rejected after navigator restart",
+  );
+  await waitForTunnelDown(ctx.session3, 60_000);
+
+  await callOp(ctx.conn, "browser.close", { sessionId: ctx.session3 });
+  removeGrant(ctx.session3);
+});
+
+// ---------------------------------------------------------------------------
+// Log forensics
+// ---------------------------------------------------------------------------
+
+test("leak: no password in hub/navigator/exclave/target logs", () => {
+  const allLogs = ["muzzle", "navigator", "exclave", "target"]
+    .map((s) => compose("logs", "--no-color", s))
+    .join("\n");
+  expect(allLogs).not.toContain(TARGET_PASSWORD);
+});
+
+test("leak: no cookie value in logs", () => {
+  const allLogs = ["muzzle", "navigator", "exclave", "target"]
+    .map((s) => compose("logs", "--no-color", s))
+    .join("\n");
+  expect(/session=[0-9a-f]{16,}/.test(allLogs)).toBe(false);
+});
+
+// ---------------------------------------------------------------------------
+// Forced termination on browser-relevant policy/credential change
+// ---------------------------------------------------------------------------
+
+test("a secret policy update via Hub REST force-terminates live browser sessions", async () => {
+  // Open a fresh session (the navigator was restarted above and is healthy).
+  const { sessionId } = await openSession();
+  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId });
+  ctx.opResponses.push(before.raw);
+  expect(before.ok).toBe(true);
+
+  // Find the login secret id through the Hub REST API.
+  const list = await hubApi("/api/secrets");
+  expect(list.status).toBe(200);
+  const secrets = (await list.json()) as Array<{ id: string; key: string }>;
+  const login = secrets.find((s) => s.key === "poc-login");
+  expect(login).toBeDefined();
+
+  // PATCH the secret policy — a browser-relevant credential/policy change.
+  // Secret edits are GLOBAL scope: every live browser session is terminated.
+  const patch = await hubApi(`/api/secrets/${login?.id ?? ""}`, {
+    method: "PATCH",
+    body: JSON.stringify({ allowedDomains: ["login.poc.test"] }),
+  });
+  expect(patch.status).toBe(200);
+
+  // The route awaited the termination inside the request path: the session
+  // is gone Hub-side and the navigator context was closed (ingress revoked).
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(false);
+  expect(after.code).toBe("session_not_found");
+  await waitFor(
+    async () =>
+      compose("logs", "--no-color", "navigator").includes(
+        `"event":"session.close","sessionId":"${sessionId}"`,
+      ),
+    30_000,
+    "navigator session.close log",
+  );
+  removeGrant(sessionId);
+  await waitForTunnelDown(sessionId, 60_000);
+});

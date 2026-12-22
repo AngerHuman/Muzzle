@@ -12,7 +12,7 @@ with no `.env` next to it; the server enforces per-secret modes (`plain`, `injec
 
 ## Quick start
 
-Requires **Bun 1.4.5** (pinned in [`.bun-version`](.bun-version)); no runtime
+Requires **Bun 1.5.0** (pinned in [`.bun-version`](.bun-version)); no runtime
 dependencies.
 
 ```bash
@@ -45,23 +45,27 @@ deliberately no Vite proxy. See [`web/README.md`](web/README.md).
 
 ## Repository map
 
-| Path                  | What it is                                                                                                  |
-| --------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke                                                 |
-| `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                    |
-| `clients/execd/`      | `muzzle-execd` — host root executor for the sudo gate (UDS, `SO_PEERCRED`, signed one-shot grants)          |
-| `web/`                | React SPA console (Vite dev server; production bundles served by the server)                                |
-| `packages/wire/`      | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                  |
-| `packages/tunnel/`    | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts |
-| `packages/protocol/`  | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                   |
-| `packages/validator/` | `@muzzle/validator` — decorator DTO validation, compiled once per class                                     |
-| `scripts/`            | external contract bench, the coverage-manifest gate and the execd smoke scripts                             |
-| `e2e/`                | compiled binary ↔ separate server process, plus the sudo root suite (not part of `bun test`)                |
-| `version.txt`         | the one product version (Hub, console, exclaves) — see [versioning](docs/versioning.md)                     |
+| Path                  | What it is                                                                                                                         |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke; owns the Hub image (`server/Dockerfile`)                              |
+| `navigator/`          | `@muzzle/navigator` — navigator (Camoucat browser runtime); own image via filtered install, see [design](docs/design/navigator.md) |
+| `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                                           |
+| `clients/execd/`      | `muzzle-execd` — host root executor for the sudo gate (UDS, `SO_PEERCRED`, signed one-shot grants)                                 |
+| `web/`                | React SPA console (Vite dev server; production bundles served by the server)                                                       |
+| `packages/wire/`      | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                                         |
+| `packages/tunnel/`    | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts                        |
+| `packages/protocol/`  | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                                          |
+| `packages/validator/` | `@muzzle/validator` — decorator DTO validation, compiled once per class                                                            |
+| `scripts/`            | external contract bench, the coverage-manifest gate and the execd smoke scripts                                                    |
+| `e2e/`                | compiled binary ↔ separate server process, the sudo root suite, and the browser compose suite (not part of `bun test`)             |
+| `version.txt`         | the one product version (Hub, console, exclaves) — see [versioning](docs/versioning.md)                                            |
 
-Bun workspaces (10): `server`, `clients/basic`, `clients/execd`, `scripts`,
-`e2e`, `web`, `packages/protocol`, `packages/tunnel`, `packages/wire`,
-`packages/validator`.
+Bun workspaces (11): `server`, `navigator`, `clients/basic`,
+`clients/execd`, `scripts`, `e2e`, `web`, `packages/protocol`,
+`packages/tunnel`, `packages/wire`, `packages/validator`. Every Docker image installs with `bun install --filter`, so
+each image links only its own workspaces — camoucat/playwright (brought in by
+`navigator`) land only in the navigator image, never in the Hub or
+e2e images.
 
 ## Commands
 
@@ -72,7 +76,8 @@ Bun workspaces (10): `server`, `clients/basic`, `clients/execd`, `scripts`,
 | `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions                                                                                                                                 |
 | `bun test`                                         | unit + integration suite                                                                                                                                                    |
 | `bun run test:e2e`                                 | compiled binaries ↔ real server; binary suite 15 s/test + 60 s setup, sudo suite 30 s/test + 90 s setup (root-gated; `MUZZLE_E2E_REQUIRE_ROOT=1` fails instead of skipping) |
-| `bun run typecheck`                                | all ten workspaces                                                                                                                                                          |
+| `bun run test:e2e:browser`                         | browser compose suite (Hub + navigator + exclave egress agent + login target; needs Docker + the host Camoucat cache) — see [design](docs/design/navigator.md)              |
+| `bun run typecheck`                                | all eleven workspaces                                                                                                                                                       |
 | `bun run check`                                    | Biome                                                                                                                                                                       |
 | `bun run bench:server`                             | 30-check black-box contract bench + startup/latency/RSS metrics                                                                                                             |
 | `bun run pair`                                     | issue a one-time web console pairing code                                                                                                                                   |

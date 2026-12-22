@@ -1,0 +1,904 @@
+/**
+ * Unit tests for the exclave EgressManager (clients/basic/src/egress/manager.ts).
+ *
+ * Runs the REAL manager (real TLS dial + real SPKI pin verification) against
+ * a fake navigator ingress: a TLS server on loopback that speaks the HTTP
+ * wire — it raw-parses the phase-1 `POST /egress/ready` upgrade, answers
+ * 101 Switching Protocols (parking the socket) or an error status with
+ * X-Muzzle-Error, then claims parked sockets with a raw HTTP CONNECT and
+ * reads the manager's 200/error answer. A loopback echo server plays the
+ * target. Covers pool fill, waitReady, pin mismatch, phase-1 error
+ * fatality (401/410) vs 429 pool_full nonfatality, CONNECT serving through
+ * the policy dialer, refill after loss, stop propagation and the env parsing.
+ *
+ * Bun 1.4.5 note (found while rewriting this file, since fixed in the
+ * ingress): the node:http client automatically appends `Content-Length: 0`
+ * to an empty POST, so the real manager's phase-1 request always carries
+ * that header. The real navigator ingress now accepts a zero Content-Length
+ * as an empty body (and still rejects non-zero/malformed Content-Length and
+ * any Transfer-Encoding); this fake ingress mirrors that rule so the
+ * manager's own behavior can be tested.
+ */
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
+import { X509Certificate } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import tls from "node:tls";
+import {
+  EGRESS_HEADER_ERROR,
+  EGRESS_HEADER_EXCLAVE_ID,
+  EGRESS_HEADER_GRANT_EXPIRES_AT,
+  EGRESS_HEADER_HUB_BOOT_ID,
+  EGRESS_HEADER_SESSION_ID,
+  EGRESS_READY_PATH,
+  EGRESS_UPGRADE_TOKEN,
+  type EgressGrant,
+} from "@muzzle/protocol/egress-policy";
+import { spkiPinOfCertificate } from "@muzzle/protocol/x509";
+import {
+  DEFAULT_POOL_SIZE,
+  defaultDialIngress,
+  EgressManager,
+  egressOptionsFromEnv,
+  MAX_POOL_SIZE,
+  READY_TIMEOUT_MS,
+} from "./manager";
+
+const hasOpenssl = Bun.which("openssl") !== null;
+
+const SESSION_ID = "bs_mgr-1";
+const EXCLAVE_ID = "ex_mgr-1";
+const TOKEN = "a".repeat(64);
+const HUB_BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
+
+const STATUS_TEXT: Record<number, string> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  409: "Conflict",
+  410: "Gone",
+  429: "Too Many Requests",
+};
+
+interface Phase1Request {
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+}
+
+type Phase1Answer = "accept" | { status: number; code: string };
+
+function parseHead(head: string): { line: string; headers: Record<string, string> } {
+  const lines = head.split("\r\n");
+  const headers: Record<string, string> = {};
+  for (const line of lines.slice(1)) {
+    if (line === "") break;
+    const idx = line.indexOf(":");
+    if (idx === -1) continue;
+    headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+  }
+  return { line: lines[0] ?? "", headers };
+}
+
+function parsePhase1Request(head: string): Phase1Request {
+  const { line, headers } = parseHead(head);
+  const [method = "", path = ""] = line.split(" ");
+  return { method, path, headers };
+}
+
+/**
+ * Read one HTTP head (up to CRLFCRLF) off a socket. The socket is paused
+ * before resolving and any coalesced bytes after the head are unshifted
+ * back, so a following raw pipe loses nothing.
+ */
+function readHead(sock: tls.TLSSocket, label: string, timeoutMs = 5_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      sock.off("data", onData);
+      sock.off("close", onClose);
+      sock.off("error", onClose);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`${label} timed out`));
+    }, timeoutMs);
+    const onData = (chunk: Buffer): void => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf("\r\n\r\n");
+      if (idx === -1) return;
+      cleanup();
+      sock.pause();
+      const rest = buf.subarray(idx + 4);
+      if (rest.length > 0) sock.unshift(rest);
+      resolve(buf.subarray(0, idx + 4).toString("latin1"));
+    };
+    const onClose = (): void => {
+      cleanup();
+      reject(new Error(`${label}: socket closed`));
+    };
+    sock.on("data", onData);
+    sock.once("close", onClose);
+    sock.once("error", onClose);
+    // A previous readHead pauses the socket after its head; attaching a
+    // 'data' listener does NOT resume an explicitly paused socket (Bun
+    // 1.4.5), so resume explicitly or the next head is never read.
+    sock.resume();
+  });
+}
+
+/** Read exactly `n` payload bytes off a (paused) socket, then resume-read. */
+function readPayload(sock: tls.TLSSocket, n: number, timeoutMs = 5_000): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("readPayload timed out"));
+    }, timeoutMs);
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      sock.off("data", onData);
+    };
+    const onData = (chunk: Buffer): void => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length < n) return;
+      cleanup();
+      resolve(buf.subarray(0, n));
+    };
+    sock.on("data", onData);
+    sock.resume();
+  });
+}
+
+/**
+ * Fake navigator ingress speaking the HTTP wire with raw parsing (no
+ * http.Server on the fake side, so no parser-detach questions). Phase 1:
+ * raw-read the POST /egress/ready upgrade head, answer 101 (park) or an
+ * error status with X-Muzzle-Error. Phase 2: claimConnect() writes a raw
+ * CONNECT over a parked socket and raw-reads the manager's answer.
+ */
+class FakeIngress {
+  readonly conns = new Set<tls.TLSSocket>();
+  readonly parked: Array<{ sock: tls.TLSSocket; sessionId: string }> = [];
+  readonly phase1Requests: Phase1Request[] = [];
+  /** Override per test; undefined return falls through to the default answer. */
+  phase1Handler: ((req: Phase1Request) => Phase1Answer | undefined) | null = null;
+  /** Accept TLS but never answer phase 1 (waitReady-timeout test). */
+  silent = false;
+  private server: tls.Server | null = null;
+  port = 0;
+
+  constructor(
+    private readonly keyPath: string,
+    private readonly certPath: string,
+    private readonly expectedToken: string,
+  ) {}
+
+  async start(): Promise<void> {
+    this.server = tls.createServer(
+      {
+        key: readFileSync(this.keyPath),
+        cert: readFileSync(this.certPath),
+        allowHalfOpen: true,
+      },
+      (sock) => this.onConnection(sock),
+    );
+    await new Promise<void>((resolve) => {
+      this.server?.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = this.server.address();
+    this.port = typeof address === "object" && address !== null ? address.port : 0;
+  }
+
+  private onConnection(sock: tls.TLSSocket): void {
+    this.conns.add(sock);
+    const cleanup = (): void => {
+      this.conns.delete(sock);
+      const idx = this.parked.findIndex((p) => p.sock === sock);
+      if (idx !== -1) this.parked.splice(idx, 1);
+    };
+    // allowHalfOpen: a peer destroy surfaces as 'end', not 'close' — clean
+    // up on both or dead conns linger in the parked list.
+    sock.once("close", cleanup);
+    sock.once("end", () => {
+      cleanup();
+      sock.destroy();
+    });
+    sock.on("error", () => {});
+    void this.handlePhase1(sock).catch(() => {
+      cleanup();
+      sock.destroy();
+    });
+  }
+
+  private defaultAnswer(req: Phase1Request): Phase1Answer {
+    if (req.method !== "POST" || req.path !== EGRESS_READY_PATH) {
+      return { status: 400, code: "bad_request" };
+    }
+    const connection = (req.headers.connection ?? "").toLowerCase();
+    const upgrade = (req.headers.upgrade ?? "").toLowerCase();
+    if (!connection.includes("upgrade") || upgrade !== EGRESS_UPGRADE_TOKEN) {
+      return { status: 400, code: "bad_request" };
+    }
+    for (const header of [
+      EGRESS_HEADER_SESSION_ID,
+      EGRESS_HEADER_EXCLAVE_ID,
+      EGRESS_HEADER_HUB_BOOT_ID,
+      EGRESS_HEADER_GRANT_EXPIRES_AT,
+    ]) {
+      if (req.headers[header] === undefined) return { status: 400, code: "bad_request" };
+    }
+    if (req.headers.authorization !== `Bearer ${this.expectedToken}`) {
+      return { status: 401, code: "auth" };
+    }
+    // NOTE: a zero Content-Length is accepted as an empty body, mirroring
+    // the fixed real ingress (Bun's http client auto-appends it to empty
+    // POSTs — see the file-header note).
+    return "accept";
+  }
+
+  private async handlePhase1(sock: tls.TLSSocket): Promise<void> {
+    if (this.silent) return; // hold the connection open without answering
+    const head = await readHead(sock, "phase-1 request");
+    const req = parsePhase1Request(head);
+    this.phase1Requests.push(req);
+    const answer = this.phase1Handler?.(req) ?? this.defaultAnswer(req);
+    if (answer === "accept") {
+      sock.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          `Connection: Upgrade\r\nUpgrade: ${EGRESS_UPGRADE_TOKEN}\r\n\r\n`,
+      );
+      this.parked.push({ sock, sessionId: req.headers[EGRESS_HEADER_SESSION_ID] ?? "" });
+      return;
+    }
+    const text = STATUS_TEXT[answer.status] ?? "Error";
+    sock.end(
+      `HTTP/1.1 ${answer.status} ${text}\r\n` +
+        `${EGRESS_HEADER_ERROR}: ${answer.code}\r\n` +
+        "Connection: close\r\nContent-Length: 0\r\n\r\n",
+      () => sock.destroy(),
+    );
+    const fallback = setTimeout(() => sock.destroy(), 500);
+    fallback.unref?.();
+  }
+
+  /** Take a parked READY conn of the session without sending anything yet. */
+  takeParked(sessionId: string): tls.TLSSocket {
+    const idx = this.parked.findIndex((p) => p.sessionId === sessionId && !p.sock.destroyed);
+    if (idx === -1) throw new Error(`no parked READY conn for ${sessionId}`);
+    const [entry] = this.parked.splice(idx, 1);
+    const sock = entry?.sock;
+    if (sock === undefined) throw new Error(`no parked READY conn for ${sessionId}`);
+    return sock;
+  }
+
+  /** Claim a parked READY conn of the session and send a raw CONNECT. */
+  async claimConnect(
+    sessionId: string,
+    authority: string,
+  ): Promise<{ status: number; code: string | null; sock: tls.TLSSocket }> {
+    const sock = this.takeParked(sessionId);
+    sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    const head = await readHead(sock, "CONNECT response");
+    const { line, headers } = parseHead(head);
+    const status = Number(line.split(" ")[1] ?? 0);
+    return { status, code: headers[EGRESS_HEADER_ERROR] ?? null, sock };
+  }
+
+  destroyAll(): void {
+    for (const sock of [...this.conns]) sock.destroy();
+  }
+
+  async stop(): Promise<void> {
+    this.destroyAll();
+    const server = this.server;
+    this.server = null;
+    if (server !== null) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+}
+
+async function waitFor(fn: () => boolean, timeoutMs: number, label: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (fn()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+interface Ctx {
+  dir: string;
+  ingress: FakeIngress;
+  target: net.Server;
+  targetPort: number;
+  grant: EgressGrant;
+  otherPin: string;
+}
+
+const ctx: Ctx = {} as Ctx;
+
+beforeAll(async () => {
+  if (!hasOpenssl) throw new Error("openssl is required for the manager tests");
+  ctx.dir = mkdtempSync(join(tmpdir(), "muzzle-egress-manager-"));
+  const run = (args: string[]): void => {
+    const result = Bun.spawnSync({
+      cmd: ["openssl", ...args],
+      cwd: ctx.dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(`openssl ${args.join(" ")} failed: ${result.stderr.toString()}`);
+    }
+  };
+  const selfSigned = (name: string): void => {
+    run([
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      `${name}.key`,
+      "-out",
+      `${name}.crt`,
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=localhost",
+    ]);
+  };
+  selfSigned("ingress");
+  selfSigned("other");
+
+  ctx.ingress = new FakeIngress(join(ctx.dir, "ingress.key"), join(ctx.dir, "ingress.crt"), TOKEN);
+  await ctx.ingress.start();
+
+  ctx.target = net.createServer((sock) => {
+    sock.on("data", (chunk) => sock.write(chunk));
+  });
+  await new Promise<void>((resolve) => ctx.target.listen(0, "127.0.0.1", resolve));
+  const address = ctx.target.address();
+  ctx.targetPort = typeof address === "object" && address !== null ? address.port : 0;
+
+  const pin = spkiPinOfCertificate(new X509Certificate(readFileSync(join(ctx.dir, "ingress.crt"))));
+  ctx.otherPin = spkiPinOfCertificate(
+    new X509Certificate(readFileSync(join(ctx.dir, "other.crt"))),
+  );
+  ctx.grant = {
+    sessionId: SESSION_ID,
+    exclaveId: EXCLAVE_ID,
+    token: TOKEN,
+    grantExpiresAt: Date.now() + 3_600_000,
+    hubBootId: HUB_BOOT_ID,
+    ingressHost: "127.0.0.1",
+    ingressPort: ctx.ingress.port,
+    ingressSpkiPins: [pin],
+    allowlist: ["example.com"],
+    allowedPorts: [ctx.targetPort],
+  };
+});
+
+afterAll(async () => {
+  await ctx.ingress.stop();
+  await new Promise<void>((resolve) => ctx.target.close(() => resolve()));
+  rmSync(ctx.dir, { recursive: true, force: true });
+});
+
+function makeManager(overrides: {
+  grant?: EgressGrant;
+  poolSize?: number;
+  allowPrivateTargets?: boolean;
+  onStop?: (reason: string) => void;
+}): EgressManager {
+  return new EgressManager({
+    grant: overrides.grant ?? ctx.grant,
+    poolSize: overrides.poolSize ?? 2,
+    allowPrivateTargets: overrides.allowPrivateTargets ?? true, // test-only: target is loopback
+    resolveAll: async () => ["127.0.0.1"],
+    dialTimeoutMs: 2_000,
+    ...(overrides.onStop !== undefined ? { onStop: overrides.onStop } : {}),
+  });
+}
+
+describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
+  test("fills the pool to poolSize; waitReady resolves true on the first 101", async () => {
+    const sessionId = "bs_fill";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    expect(manager.isReady).toBe(true);
+    // The fake ingress saw well-formed phase-1 POST upgrades with the grant headers.
+    const reqs = ctx.ingress.phase1Requests.filter(
+      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
+    );
+    expect(reqs.length).toBeGreaterThanOrEqual(2);
+    for (const req of reqs) {
+      expect(req.method).toBe("POST");
+      expect(req.path).toBe(EGRESS_READY_PATH);
+      expect(req.headers.connection?.toLowerCase()).toContain("upgrade");
+      expect(req.headers.upgrade).toBe(EGRESS_UPGRADE_TOKEN);
+      expect(req.headers.authorization).toBe(`Bearer ${TOKEN}`);
+      expect(req.headers[EGRESS_HEADER_EXCLAVE_ID]).toBe(EXCLAVE_ID);
+      expect(req.headers[EGRESS_HEADER_HUB_BOOT_ID]).toBe(HUB_BOOT_ID);
+      expect(req.headers[EGRESS_HEADER_GRANT_EXPIRES_AT]).toBe(String(ctx.grant.grantExpiresAt));
+    }
+    manager.stop("test done");
+    expect(manager.isStopped).toBe(true);
+    // Stopping is idempotent and answers late waiters false.
+    manager.stop("again");
+    expect(await manager.waitReady(100)).toBe(false);
+  });
+
+  test("waitReady resolves false on timeout when the ingress never answers phase 1", async () => {
+    ctx.ingress.silent = true;
+    try {
+      const manager = makeManager({ grant: { ...ctx.grant, sessionId: "bs_silent" } });
+      manager.start();
+      expect(await manager.waitReady(600)).toBe(false);
+      // Silence is not fatal: the pool keeps its pending dials and does not stop.
+      expect(manager.isStopped).toBe(false);
+      expect(manager.readyCount).toBe(0);
+      manager.stop("test done");
+      expect(await manager.waitReady(100)).toBe(false);
+    } finally {
+      ctx.ingress.silent = false;
+    }
+  });
+
+  test("an ingress SPKI pin mismatch is fatal: onStop('pin_mismatch') fires exactly once", async () => {
+    const stops: string[] = [];
+    const manager = makeManager({
+      grant: { ...ctx.grant, sessionId: "bs_pin", ingressSpkiPins: [ctx.otherPin] },
+      onStop: (reason) => stops.push(reason),
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(false);
+    expect(manager.isStopped).toBe(true);
+    expect(stops).toEqual(["pin_mismatch"]);
+    const connsBefore = ctx.ingress.conns.size;
+    await new Promise((r) => setTimeout(r, 1_200));
+    // No reconnect storm: the conn count does not grow back.
+    expect(ctx.ingress.conns.size).toBeLessThanOrEqual(connsBefore + 1);
+    // stop() after the fatal stop is idempotent — onStop still fired once.
+    manager.stop("again");
+    expect(stops).toEqual(["pin_mismatch"]);
+  });
+
+  test("accepts the presented cert pin as the first entry (current pin)", async () => {
+    const currentPin = ctx.grant.ingressSpkiPins[0];
+    if (currentPin === undefined) throw new Error("test grant must carry a pin");
+    const manager = makeManager({
+      grant: {
+        ...ctx.grant,
+        sessionId: "bs_pin_current",
+        ingressSpkiPins: [currentPin, ctx.otherPin],
+      },
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    expect(manager.isStopped).toBe(false);
+    manager.stop("test done");
+  });
+
+  test("accepts the presented cert pin as a later entry (next pin during rotation)", async () => {
+    const currentPin = ctx.grant.ingressSpkiPins[0];
+    if (currentPin === undefined) throw new Error("test grant must carry a pin");
+    const manager = makeManager({
+      grant: {
+        ...ctx.grant,
+        sessionId: "bs_pin_next",
+        ingressSpkiPins: [ctx.otherPin, currentPin],
+      },
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    expect(manager.isStopped).toBe(false);
+    manager.stop("test done");
+  });
+
+  test("a 401 auth phase-1 rejection is fatal: stop with onStop reason ready_auth", async () => {
+    ctx.ingress.phase1Handler = () => ({ status: 401, code: "auth" });
+    try {
+      const stops: string[] = [];
+      const manager = makeManager({
+        grant: { ...ctx.grant, sessionId: "bs_auth" },
+        onStop: (reason) => stops.push(reason),
+      });
+      manager.start();
+      expect(await manager.waitReady(5_000)).toBe(false);
+      expect(manager.isStopped).toBe(true);
+      expect(stops).toEqual(["ready_auth"]);
+    } finally {
+      ctx.ingress.phase1Handler = null;
+    }
+  });
+
+  test("other phase-1 error codes remain fatal (410 revoked)", async () => {
+    ctx.ingress.phase1Handler = () => ({ status: 410, code: "revoked" });
+    try {
+      const stops: string[] = [];
+      const manager = makeManager({
+        grant: { ...ctx.grant, sessionId: "bs_fatal" },
+        onStop: (reason) => stops.push(reason),
+      });
+      manager.start();
+      expect(await manager.waitReady(5_000)).toBe(false);
+      expect(manager.isStopped).toBe(true);
+      expect(stops).toEqual(["ready_revoked"]);
+    } finally {
+      ctx.ingress.phase1Handler = null;
+    }
+  });
+
+  test("429 pool_full is nonfatal: backoff refill recovers when the ingress accepts again", async () => {
+    ctx.ingress.phase1Handler = () => ({ status: 429, code: "pool_full" });
+    const stops: string[] = [];
+    const manager = makeManager({
+      grant: { ...ctx.grant, sessionId: "bs_poolfull" },
+      onStop: (reason) => stops.push(reason),
+    });
+    try {
+      manager.start();
+      // Every phase-1 is refused with pool_full: the manager must NOT stop.
+      await new Promise((r) => setTimeout(r, 1_500));
+      expect(manager.isStopped).toBe(false);
+      expect(manager.readyCount).toBe(0);
+      expect(stops).toEqual([]);
+      // When the navigator-side cap frees, the backoff refill recovers.
+      ctx.ingress.phase1Handler = null;
+      expect(await manager.waitReady(10_000)).toBe(true);
+      expect(manager.isStopped).toBe(false);
+      await waitFor(() => manager.readyCount === 2, 5_000, "pool recovery");
+    } finally {
+      ctx.ingress.phase1Handler = null;
+      manager.stop("test done");
+    }
+  }, 20_000);
+
+  test("refills the pool after a connection drop (backoff-bounded)", async () => {
+    const sessionId = "bs_refill";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    // Drop one ingress-side parked connection; the manager must re-dial.
+    const victim = ctx.ingress.parked.find((p) => p.sessionId === sessionId);
+    expect(victim).toBeDefined();
+    victim?.sock.destroy();
+    await waitFor(() => manager.readyCount === 2, 8_000, "pool refill");
+    manager.stop("test done");
+  }, 15_000);
+});
+
+describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
+  test("serves CONNECT through the policy dialer and pipes raw bytes end-to-end", async () => {
+    const sessionId = "bs_connect";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+
+    const { status, sock } = await ctx.ingress.claimConnect(
+      sessionId,
+      `example.com:${ctx.targetPort}`,
+    );
+    expect(status).toBe(200);
+    // Raw pipe: fake ingress -> manager -> policy dialer -> echo target -> back.
+    const payload = "ping-through-tunnel";
+    sock.write(payload);
+    const echoed = await readPayload(sock, payload.length);
+    expect(echoed.toString("latin1")).toBe(payload);
+    sock.destroy();
+    manager.stop("test done");
+  });
+
+  test("denies a CONNECT outside the allowlist with 403 policy_denied", async () => {
+    const sessionId = "bs_deny";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+
+    const { status, code, sock } = await ctx.ingress.claimConnect(
+      sessionId,
+      `evil.example.net:${ctx.targetPort}`,
+    );
+    expect(status).toBe(403);
+    expect(code).toBe("policy_denied");
+    sock.destroy();
+    manager.stop("test done");
+  });
+
+  test("denies a CONNECT to a non-public answer with 403 policy_denied (dns_denied mapping)", async () => {
+    // Same allowlisted host, but the resolver returns a private answer and
+    // the test-only knob is OFF for this manager. The wire maps the policy
+    // denial (dns_denied) to 403 policy_denied.
+    const sessionId = "bs_dns";
+    const manager = new EgressManager({
+      grant: { ...ctx.grant, sessionId },
+      poolSize: 1,
+      allowPrivateTargets: false,
+      resolveAll: async () => ["127.0.0.1"],
+      dialTimeoutMs: 2_000,
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const { status, code, sock } = await ctx.ingress.claimConnect(
+      sessionId,
+      `example.com:${ctx.targetPort}`,
+    );
+    expect(status).toBe(403);
+    expect(code).toBe("policy_denied");
+    sock.destroy();
+    manager.stop("test done");
+  });
+
+  test("answers a malformed CONNECT authority with 400 bad_authority", async () => {
+    const sessionId = "bs_badauth";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const { status, code, sock } = await ctx.ingress.claimConnect(sessionId, "no-port-here");
+    expect(status).toBe(400);
+    expect(code).toBe("bad_authority");
+    sock.destroy();
+    manager.stop("test done");
+  });
+
+  test("revoke propagates: dropped conns re-READY into 410 revoked and stop", async () => {
+    const sessionId = "bs_revoke";
+    const stops: string[] = [];
+    const manager = makeManager({
+      grant: { ...ctx.grant, sessionId },
+      onStop: (reason) => stops.push(reason),
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+
+    // Hub closed the session: the navigator kills the pool and rejects
+    // re-READies with 410 revoked.
+    ctx.ingress.phase1Handler = (req) =>
+      req.headers[EGRESS_HEADER_SESSION_ID] === sessionId
+        ? { status: 410, code: "revoked" }
+        : undefined;
+    ctx.ingress.destroyAll();
+    try {
+      await waitFor(() => manager.isStopped, 15_000, "manager stop after revoke");
+      expect(stops).toEqual(["ready_revoked"]);
+      expect(await manager.waitReady(100)).toBe(false);
+    } finally {
+      ctx.ingress.phase1Handler = null;
+    }
+  }, 20_000);
+});
+
+describe.skipIf(!hasOpenssl)("EgressManager grant expiry (local fail-closed)", () => {
+  test("the expiry timer stops the manager at grantExpiresAt (onStop reason grant_expired)", async () => {
+    const sessionId = "bs_expiry_timer";
+    const stops: string[] = [];
+    const grant: EgressGrant = { ...ctx.grant, sessionId, grantExpiresAt: Date.now() + 2_000 };
+    const manager = makeManager({ grant, onStop: (reason) => stops.push(reason) });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    expect(manager.isStopped).toBe(false);
+    // The timer armed at construction stops the pool when the expiry arrives.
+    await waitFor(() => manager.isStopped, 8_000, "expiry stop");
+    expect(stops).toEqual(["grant_expired"]);
+    expect(manager.readyCount).toBe(0);
+    expect(await manager.waitReady(100)).toBe(false);
+    // No reconnect storm after the expiry stop: no new phase-1 dials.
+    const dialsBefore = ctx.ingress.phase1Requests.filter(
+      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
+    ).length;
+    await new Promise((r) => setTimeout(r, 1_200));
+    const dialsAfter = ctx.ingress.phase1Requests.filter(
+      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
+    ).length;
+    expect(dialsAfter).toBe(dialsBefore);
+    // The expiry stop is idempotent with a later explicit stop().
+    manager.stop("test done");
+    expect(stops).toEqual(["grant_expired"]);
+  }, 20_000);
+
+  test("an already-expired grant fails closed: start() stops the manager and never dials", async () => {
+    const sessionId = "bs_expiry_past";
+    const stops: string[] = [];
+    const grant: EgressGrant = { ...ctx.grant, sessionId, grantExpiresAt: Date.now() - 1_000 };
+    const manager = makeManager({ grant, onStop: (reason) => stops.push(reason) });
+    // Construction arms the expiry timer but must not stop synchronously:
+    // onStop evicts the manager from TcpApi's registry, which registers it
+    // only after construction returns.
+    expect(manager.isStopped).toBe(false);
+    manager.start();
+    // The local gate refuses to start any dial at/after the grant expiry.
+    expect(manager.isStopped).toBe(true);
+    expect(stops).toEqual(["grant_expired"]);
+    expect(await manager.waitReady(100)).toBe(false);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(
+      ctx.ingress.phase1Requests.filter((r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId),
+    ).toEqual([]);
+    manager.stop("test done");
+    expect(stops).toEqual(["grant_expired"]);
+  });
+
+  test("a CONNECT at/after grant expiry is refused locally with 403 policy_denied", async () => {
+    const sessionId = "bs_expiry_stream";
+    // Long fuse: the real-time expiry timer must not fire during the test.
+    const grant: EgressGrant = { ...ctx.grant, sessionId, grantExpiresAt: Date.now() + 60_000 };
+    const manager = makeManager({ grant });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    try {
+      // Freeze Date.now() at the expiry instant (real timers keep running,
+      // so the expiry timer has NOT fired and the manager is not stopped):
+      // the local gate must refuse the new stream on its own, without
+      // waiting for the navigator-side rejection.
+      setSystemTime(grant.grantExpiresAt);
+      const { status, code, sock } = await ctx.ingress.claimConnect(
+        sessionId,
+        `example.com:${ctx.targetPort}`,
+      );
+      expect(status).toBe(403);
+      expect(code).toBe("policy_denied");
+      sock.destroy();
+    } finally {
+      setSystemTime();
+      manager.stop("test done");
+    }
+  });
+});
+
+describe.skipIf(!hasOpenssl)("EgressManager phase-2 HTTP hardening", () => {
+  test("a non-CONNECT request gets 405 + Connection: close and the socket closes", async () => {
+    const sessionId = "bs_nonconnect";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const sock = ctx.ingress.takeParked(sessionId);
+    sock.write("GET /egress/ready HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    const head = await readHead(sock, "non-CONNECT response");
+    const { line, headers } = parseHead(head);
+    expect(Number(line.split(" ")[1])).toBe(405);
+    expect(headers.connection?.toLowerCase()).toBe("close");
+    await waitFor(() => sock.destroyed, 5_000, "socket close after 405");
+    manager.stop("test done");
+  });
+
+  test("an oversized phase-2 head (over the 8192-byte cap) is rejected with 431 and the socket closes", async () => {
+    const sessionId = "bs_bighead";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const sock = ctx.ingress.takeParked(sessionId);
+    // A 9000-byte header value: over the phase-2 maxHeaderSize cap.
+    sock.write(`GET / HTTP/1.1\r\nHost: x\r\nX-Big: ${"a".repeat(9000)}\r\n\r\n`);
+    const head = await readHead(sock, "oversized-head response");
+    const { line, headers } = parseHead(head);
+    expect(Number(line.split(" ")[1])).toBe(431);
+    expect(headers.connection?.toLowerCase()).toBe("close");
+    await waitFor(() => sock.destroyed, 5_000, "socket close after 431");
+    manager.stop("test done");
+  });
+
+  test("a normal CONNECT still succeeds under the 8192-byte head cap (wire contract stable)", async () => {
+    const sessionId = "bs_capconnect";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const { status, sock } = await ctx.ingress.claimConnect(
+      sessionId,
+      `example.com:${ctx.targetPort}`,
+    );
+    expect(status).toBe(200);
+    sock.destroy();
+    manager.stop("test done");
+  });
+});
+
+describe.skipIf(!hasOpenssl)("EgressManager hardening", () => {
+  test("defaultDialIngress bounds a blackholed TLS handshake with the dial timeout", async () => {
+    // A TCP server that accepts and never answers the TLS ClientHello:
+    // secureConnect never fires, so only the dial timeout can unblock.
+    const held: net.Socket[] = [];
+    const blackhole = net.createServer((sock) => {
+      held.push(sock);
+      sock.on("error", () => {});
+      // Hold the socket open without reading or writing.
+    });
+    await new Promise<void>((resolve) => blackhole.listen(0, "127.0.0.1", resolve));
+    const address = blackhole.address();
+    const blackholePort = typeof address === "object" && address !== null ? address.port : 0;
+    try {
+      const grant: EgressGrant = {
+        ...ctx.grant,
+        sessionId: "bs_blackhole",
+        ingressHost: "127.0.0.1",
+        ingressPort: blackholePort,
+      };
+      const started = Date.now();
+      await expect(defaultDialIngress(grant, 300)).rejects.toThrow(/timed out/);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      // Destroy the held server-side sockets so close() cannot hang on them.
+      for (const sock of held) sock.destroy();
+      await new Promise<void>((resolve) => blackhole.close(() => resolve()));
+    }
+  });
+
+  test("MAX_POOL_SIZE is aligned with the navigator READY cap (8)", () => {
+    expect(MAX_POOL_SIZE).toBe(8);
+  });
+});
+
+describe("egressOptionsFromEnv", () => {
+  test("defaults when the env vars are absent", () => {
+    const opts = egressOptionsFromEnv({});
+    expect(opts.poolSize).toBe(DEFAULT_POOL_SIZE);
+    expect(opts.readyTimeoutMs).toBe(READY_TIMEOUT_MS);
+    expect(opts.allowPrivateTargets).toBe(false);
+  });
+
+  test("MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: '1' => true, '0' or absent => false", () => {
+    expect(
+      egressOptionsFromEnv({ MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1" }).allowPrivateTargets,
+    ).toBe(true);
+    expect(
+      egressOptionsFromEnv({ MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "0" }).allowPrivateTargets,
+    ).toBe(false);
+    expect(egressOptionsFromEnv({}).allowPrivateTargets).toBe(false);
+  });
+
+  test("a non-string AllowPrivate input does not throw (fixed DTO decorator order)", () => {
+    // Regression guard: @IsString must run before the string transforms,
+    // so a non-string env value fails validation instead of throwing.
+    const env = { MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: 1 as unknown as string };
+    expect(() => egressOptionsFromEnv(env)).not.toThrow();
+    expect(egressOptionsFromEnv(env).allowPrivateTargets).toBe(false);
+  });
+
+  test("an out-of-vocabulary AllowPrivate value is refused", () => {
+    expect(
+      egressOptionsFromEnv({ MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "yes" }).allowPrivateTargets,
+    ).toBe(false);
+  });
+
+  test("pool size parsing: valid values pass, invalid ones fall back to the default", () => {
+    expect(egressOptionsFromEnv({ MUZZLE_EGRESS_POOL_SIZE: "3" }).poolSize).toBe(3);
+    expect(egressOptionsFromEnv({ MUZZLE_EGRESS_POOL_SIZE: "99" }).poolSize).toBe(
+      DEFAULT_POOL_SIZE,
+    );
+    expect(egressOptionsFromEnv({ MUZZLE_EGRESS_POOL_SIZE: "abc" }).poolSize).toBe(
+      DEFAULT_POOL_SIZE,
+    );
+    expect(egressOptionsFromEnv({ MUZZLE_EGRESS_POOL_SIZE: "" }).poolSize).toBe(DEFAULT_POOL_SIZE);
+  });
+
+  test("ready timeout parsing honors the 1s..600s bounds", () => {
+    expect(egressOptionsFromEnv({ MUZZLE_EGRESS_READY_TIMEOUT_MS: "5000" }).readyTimeoutMs).toBe(
+      5_000,
+    );
+    expect(egressOptionsFromEnv({ MUZZLE_EGRESS_READY_TIMEOUT_MS: "10" }).readyTimeoutMs).toBe(
+      READY_TIMEOUT_MS,
+    );
+  });
+});

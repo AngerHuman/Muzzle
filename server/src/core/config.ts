@@ -1,15 +1,17 @@
 import { fileURLToPath } from "node:url";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
-import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
+import { DEFAULT_EXCLAVE_TCP_PORT, MAX_PORT } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
+  IsArrayOf,
   IsBlankAsAbsent,
   IsIn,
   IsInt,
   IsOptional,
   IsString,
   Matches,
+  Max,
   Min,
   Transform,
   Trim,
@@ -107,6 +109,82 @@ export interface ServerConfig {
   sudoGrantTtlSec: number;
   /** `timeoutMs` applied when a sudo request does not carry one; clamped like `SUDO_REQUEST_LIMITS`. */
   sudoDefaultTimeoutMs: number;
+  // --- POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm) ---
+  /** Browser feature master switch. Default false: every browser.* op fails closed. */
+  browserEnabled: boolean;
+  /** Base URL of the navigator control API (e.g. http://navigator:9300 or https://navigator:9300). */
+  navigatorUrl?: string;
+  /** Shared secret authenticating the Hub -> navigator control channel. */
+  navigatorToken?: string;
+  /** CA cert file path for the HTTPS navigator control channel (self-signed). */
+  navigatorCaCert?: string;
+  /** Dev-only opt-in to allow plaintext HTTP navigator URL without CA cert. Default false. */
+  browserAllowInsecureNavigator: boolean;
+  /**
+   * Domain allowlist enforced on the navigator proxy, the exclave dialer AND checked Hub-side on navigate. Empty = deny all.
+   * Env entries are validated against the navigator OpenSessionDto bounds
+   * (at most 64 entries, each 1-253 chars after trimming); a list outside
+   * those bounds fails closed to empty with a loud warning.
+   */
+  browserAllowlist: string[];
+  /** Secret keys opted in for browser.fill_secret. Empty = no secret can be filled. */
+  browserOptInSecrets: string[];
+  /**
+   * Host the EXCLAVE dials for the navigator egress ingress (TLS :9444).
+   * Delivered in the browser.open grant; must be resolvable by the exclave,
+   * not by the Hub. Required when the feature is enabled.
+   */
+  browserEgressIngressHost?: string;
+  /** Port of the navigator egress ingress. Default 9444; env values must be integers in 1..65535 (junk/out-of-range falls back to the default). */
+  browserEgressIngressPort: number;
+  /**
+   * Accepted RFC 7469 SPKI pins (`sha256/<base64>`) of the navigator ingress
+   * TLS certificate — a list so rotation is zero-downtime (current+next pins
+   * during the swap; see the rotation runbook in navigator/README.md).
+   * Delivered in the grant; the exclave accepts a handshake when the
+   * presented pin is any entry (the ingress must not be TLS-terminated at a
+   * load balancer). Required (non-empty) when the feature is enabled.
+   *
+   * Env: `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS` (comma-separated list).
+   * Backwards-compatible alias: the singular
+   * `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN` (single pin) is still accepted
+   * when the plural var is unset.
+   */
+  browserEgressIngressSpkiPins: string[];
+  /** Lifetime of a browser egress grant (MVP ~1h; active revoke on close). */
+  browserGrantTtlMs: number;
+  /**
+   * Deadline the Hub allows for the navigator openSession call at
+   * browser.open. MUST exceed the navigator's browser launch timeout
+   * (120 s) plus context setup — a shorter Hub wait abandons an open the
+   * navigator still completes (orphan session). Default 150 s.
+   */
+  browserOpenReadyTimeoutMs: number;
+  /** Idle browser sessions are closed after this many milliseconds. */
+  browserSessionIdleMs: number;
+  /** Navigator health-check interval; failures mark the navigator's sessions terminated. */
+  browserHealthMs: number;
+  /**
+   * Global cap on concurrent browser sessions across all exclaves. Default 2:
+   * sized to fit the compose navigator mem_limit (6 g) at the documented
+   * worst-case budget of 2 GB per Camoucat+Firefox session plus 2 GB runtime
+   * headroom. Operators raising this cap MUST raise the navigator mem_limit
+   * accordingly (~2 GB per session + headroom) or the container OOM-kills
+   * every session.
+   */
+  browserMaxSessions: number;
+  /**
+   * Per-exclave cap on concurrent browser sessions. Default 1: one browser
+   * session per exclave. Hub policy or credential updates for an exclave
+   * force-terminate its active session (see terminateForPolicyChange), so a
+   * single session per exclave keeps the invalidation surface minimal.
+   */
+  browserMaxSessionsPerExclave: number;
+  /**
+   * POC-only: pass ignoreHTTPSErrors to navigator contexts (self-signed test
+   * targets). Default false — production targets must present valid TLS.
+   */
+  browserIgnoreHTTPSErrors: boolean;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -202,6 +280,23 @@ class NonNegativeIntEnvDto extends Validator {
   value?: number;
 }
 
+/**
+ * TCP port env value: an integer in 1..65535 (`MAX_PORT`). Out-of-range and
+ * junk both read as absent → caller fallback, exactly like the other int
+ * knobs; a port above 65535 is not a usable port, so it must never reach the
+ * config (the dialer would fail at connect time, far from the misconfiguration).
+ */
+class PortEnvDto extends Validator {
+  @Max(MAX_PORT)
+  @Min(1)
+  @IsInt()
+  @CoerceNumber()
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: number;
+}
+
 function envInt(
   Dto: ValidatorClass<{ value?: number }>,
   raw: string | undefined,
@@ -218,6 +313,11 @@ function positiveInt(raw: string | undefined, fallback: number): number {
 /** Like positiveInt but allows 0 (ephemeral port, used by tests). */
 function nonNegativeInt(raw: string | undefined, fallback: number): number {
   return envInt(NonNegativeIntEnvDto, raw, fallback);
+}
+
+/** TCP port env value (1..65535); junk and out-of-range read as absent → fallback. */
+function portEnv(raw: string | undefined, fallback: number): number {
+  return envInt(PortEnvDto, raw, fallback);
 }
 
 /**
@@ -351,6 +451,75 @@ class TrimmedStringEnvDto extends Validator {
 function trimmedEnv(raw: string | undefined): string | undefined {
   const result = TrimmedStringEnvDto.validate({ value: raw });
   return result.ok ? result.value.value : undefined;
+}
+
+/**
+ * CSV env list (allowlist, opt-in keys). A CSV split is a documented
+ * domain exception (same class as the CORS origin list): it is not a
+ * field-shape validation. Entries are trimmed; blanks dropped.
+ */
+function csvEnv(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Accepted ingress SPKI pins: the plural env var takes a comma-separated
+ * list; the singular var is a backwards-compatible single-pin alias used only
+ * when the plural is unset. Format validation (sha256/ prefix) happens at
+ * startup in app.ts, which fails loudly on malformed pins.
+ */
+function spkiPinsEnv(plural: string | undefined, singular: string | undefined): string[] {
+  if (plural !== undefined && plural.trim() !== "") return csvEnv(plural);
+  const single = trimmedEnv(singular);
+  // A whitespace-only value trims to "" — that must read as ABSENT (no pins),
+  // never as a one-entry list holding an empty string ([""], which app.ts
+  // would then reject as a malformed pin at startup with a confusing message).
+  return single === undefined || single === "" ? [] : [single];
+}
+
+/**
+ * Browser allowlist bounds, mirrored from the navigator's OpenSessionDto
+ * (navigator/src/dto.ts `ALLOWLIST_SCOPE`): the Hub delivers this list inside
+ * the openSession grant, so a list the navigator would reject — more than 64
+ * entries or an entry longer than 253 chars — must never leave the Hub (every
+ * browser.open would fail navigator-side with a 422 otherwise).
+ */
+const BROWSER_ALLOWLIST_SCOPE = {
+  message: "allowlist must be an array of non-empty hostnames.",
+  maxSize: 64,
+  maxSizeMessage: "allowlist must contain at most 64 entries.",
+  itemTrim: true,
+  itemNonEmpty: true,
+  itemMaxLength: 253,
+  itemMaxLengthMessage: "allowlist entries must be at most 253 characters.",
+} as const;
+
+class BrowserAllowlistDto extends Validator {
+  @IsArrayOf("string", BROWSER_ALLOWLIST_SCOPE)
+  allowlist: string[];
+}
+
+/**
+ * `MUZZLE_BROWSER_ALLOWLIST`: CSV split (documented domain exception), then
+ * validated against the navigator's allowlist bounds. A list outside those
+ * bounds fails CLOSED — empty allowlist denies every host — with a loud
+ * warning naming the variable, because silently truncating or dropping
+ * entries would hide a misconfiguration the operator needs to fix.
+ */
+function allowlistEnv(raw: string | undefined): string[] {
+  const parsed = csvEnv(raw);
+  if (parsed.length === 0) return [];
+  const result = BrowserAllowlistDto.validate({ allowlist: parsed });
+  if (result.ok) return result.value.allowlist;
+  console.warn(
+    `[config] MUZZLE_BROWSER_ALLOWLIST is outside the navigator allowlist bounds ` +
+      `(at most ${BROWSER_ALLOWLIST_SCOPE.maxSize} entries, each 1-${BROWSER_ALLOWLIST_SCOPE.itemMaxLength} chars after trimming): ` +
+      `${result.issues[0]?.message ?? "invalid list"}; denying all browser egress.`,
+  );
+  return [];
 }
 
 // --- documented domain exceptions (AGENTS.md): not DTO shapes ----------------
@@ -522,5 +691,47 @@ export function loadConfig(
     sudoDefaultTimeoutMs:
       overrides.sudoDefaultTimeoutMs ??
       clampedInt(env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS, 60_000, DEFAULT_TIMEOUT_ENV),
+    // POC navigator. Disabled by default; every knob fails closed (empty
+    // allowlist / opt-in list denies everything) so a half-configured enable
+    // cannot leak egress or secrets.
+    browserEnabled: overrides.browserEnabled ?? boolEnv(env.MUZZLE_BROWSER_ENABLED),
+    navigatorUrl: overrides.navigatorUrl ?? trimmedEnv(env.MUZZLE_NAVIGATOR_URL),
+    navigatorToken: overrides.navigatorToken ?? trimmedEnv(env.MUZZLE_NAVIGATOR_TOKEN),
+    navigatorCaCert: overrides.navigatorCaCert ?? trimmedEnv(env.MUZZLE_NAVIGATOR_CA_CERT),
+    browserAllowInsecureNavigator:
+      overrides.browserAllowInsecureNavigator ??
+      boolEnv(env.MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR),
+    browserAllowlist: overrides.browserAllowlist ?? allowlistEnv(env.MUZZLE_BROWSER_ALLOWLIST),
+    browserOptInSecrets: overrides.browserOptInSecrets ?? csvEnv(env.MUZZLE_BROWSER_OPT_IN_SECRETS),
+    browserEgressIngressHost:
+      overrides.browserEgressIngressHost ?? trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_HOST),
+    browserEgressIngressPort:
+      overrides.browserEgressIngressPort ?? portEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_PORT, 9444),
+    browserEgressIngressSpkiPins:
+      overrides.browserEgressIngressSpkiPins ??
+      // Accepted-pin list for zero-downtime ingress cert rotation. The
+      // plural var takes a comma-separated list; the singular var is kept as
+      // a backwards-compatible single-pin alias when the plural is unset.
+      spkiPinsEnv(
+        env.MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS,
+        env.MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN,
+      ),
+    browserGrantTtlMs:
+      overrides.browserGrantTtlMs ?? positiveInt(env.MUZZLE_BROWSER_GRANT_TTL_MS, 3_600_000),
+    browserOpenReadyTimeoutMs:
+      overrides.browserOpenReadyTimeoutMs ??
+      // Must stay above the navigator launch timeout (120 s) + setup —
+      // see the field doc. 150 s default.
+      positiveInt(env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS, 150_000),
+    browserSessionIdleMs:
+      overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
+    browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),
+    browserMaxSessions:
+      overrides.browserMaxSessions ?? positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS, 2),
+    browserMaxSessionsPerExclave:
+      overrides.browserMaxSessionsPerExclave ??
+      positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 1),
+    browserIgnoreHTTPSErrors:
+      overrides.browserIgnoreHTTPSErrors ?? boolEnv(env.MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS),
   };
 }

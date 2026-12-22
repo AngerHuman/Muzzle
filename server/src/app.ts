@@ -20,6 +20,7 @@ import {
   PairingCodes,
   registerAuthRoutes,
 } from "./features/auth";
+import { BrowserService, createBrowserOpsHandler, NavigatorClient } from "./features/browser";
 import {
   BuildQueue,
   createExclaveUpdateOpsHandler,
@@ -82,6 +83,8 @@ export interface MuzzleServer {
   exclaveTcpPort: number;
   /** The exclave TCP transport; exposes `capRefusals` for tests. */
   exclaveTransport: ExclaveTcpTransport;
+  /** POC navigator handles; null when the feature is disabled. Exposed for tests. */
+  browserService: BrowserService | null;
   server: Bun.Server<SocketData>;
   stop(): Promise<void>;
 }
@@ -149,6 +152,7 @@ interface ServerHandle {
   stopLogPrune: () => void;
   stopSudoExpiry: () => void;
   stopSources: () => void;
+  browserService: BrowserService | null;
 }
 
 /**
@@ -172,6 +176,9 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopPairingBanner();
   handle.stopLogPrune();
   handle.stopSources();
+  // Browser sessions first: their teardown closes navigator contexts (and
+  // with them the ingress pools) while the rest of the server is still up.
+  await handle.browserService?.stop();
   await handle.exclaveTransport.shutdown();
   // The expiry coordinator stops after the transport drain, not before: sudo
   // ops still draining can arm it, and a timer armed here would fire into
@@ -264,15 +271,16 @@ class MuzzleApp {
 
 /**
  * The exclave TCP channel needs Bun.listen TLS + getPeerX509Certificate,
- * which only work from Bun 1.4.5 (on 1.4.0–1.4.4 the TLS listener silently
- * stays plaintext). Fail fast with a clear message instead of a dead channel.
+ * available since Bun 1.4.5 (on 1.4.0–1.4.4 the TLS listener silently stayed
+ * plaintext). Muzzle pins Bun 1.5.0; fail fast with a clear message instead
+ * of a dead channel.
  */
 function requireBunVersion(): void {
-  const [major = 0, minor = 0, patch = 0] = Bun.version.split(".").map(Number);
-  const ok = major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 5)));
+  const [major = 0, minor = 0] = Bun.version.split(".").map(Number);
+  const ok = major > 1 || (major === 1 && minor >= 5);
   if (!ok) {
     throw new Error(
-      `Muzzle requires Bun >= 1.4.5 for the exclave mTLS TCP channel (muzzle-tcp-v2); running ${Bun.version}.`,
+      `Muzzle requires Bun >= 1.5.0 for the exclave mTLS TCP channel (muzzle-tcp-v2); running ${Bun.version}.`,
     );
   }
 }
@@ -370,7 +378,110 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // Self-update rides the same ops plane: the mTLS certificate already names
   // the exclave, so `update.fetch` needs no id and cannot reach another one.
   const updateOps = createExclaveUpdateOpsHandler(db, config);
-  const ops = composeExclaveOps([vaultOps, sudoOps, updateOps], config);
+
+  // POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
+  // Disabled by default: the handler then advertises no browser.* capability
+  // and answers browser_disabled. Enabled but missing its mandatory pieces
+  // (navigator URL/token, egress ingress endpoint + SPKI pin) fails startup
+  // loudly instead of failing at op time; an empty allowlist stays
+  // fail-closed (deny all) with a warning.
+  let browserService: BrowserService | null = null;
+  if (config.browserEnabled) {
+    const navigatorUrl = config.navigatorUrl;
+    const navigatorToken = config.navigatorToken;
+    const missing: string[] = [];
+    if (!navigatorUrl) missing.push("MUZZLE_NAVIGATOR_URL");
+    if (!navigatorToken) missing.push("MUZZLE_NAVIGATOR_TOKEN");
+    if (!config.browserEgressIngressHost) missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_HOST");
+    if (config.browserEgressIngressSpkiPins.length === 0) {
+      missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS");
+    }
+    if (missing.length > 0 || !navigatorUrl || !navigatorToken) {
+      throw new Error(
+        `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/navigator.md)`,
+      );
+    }
+    // Fail startup loudly on malformed pins — a bad pin would otherwise
+    // only surface as a fatal pin mismatch on every exclave dial.
+    for (const pin of config.browserEgressIngressSpkiPins) {
+      if (!/^sha256\/[A-Za-z0-9+/]+={0,2}$/.test(pin)) {
+        throw new Error(
+          `MUZZLE_BROWSER_ENABLED=1 requires well-formed SPKI pins (sha256/<base64>), got: ${pin}`,
+        );
+      }
+    }
+    if (config.browserAllowlist.length === 0) {
+      console.warn(
+        "[muzzle-server] MUZZLE_BROWSER_ENABLED=1 with an empty MUZZLE_BROWSER_ALLOWLIST: " +
+          "browser egress denies every host until the allowlist is set.",
+      );
+    }
+    // Fail-closed control-channel transport: with insecure mode off, the
+    // bearer token (revoke-stale, health, fill_secret) must never travel over
+    // plaintext HTTP or unpinned HTTPS. Refuse startup here, before the
+    // service sends its first authenticated request.
+    if (!config.browserAllowInsecureNavigator) {
+      if (!navigatorUrl.startsWith("https://")) {
+        throw new Error(
+          "MUZZLE_BROWSER_ENABLED=1 requires an https:// MUZZLE_NAVIGATOR_URL " +
+            "(MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 is for local development only)",
+        );
+      }
+      if (!config.navigatorCaCert) {
+        throw new Error(
+          "MUZZLE_BROWSER_ENABLED=1 requires MUZZLE_NAVIGATOR_CA_CERT (pinned CA for the " +
+            "navigator control channel) unless MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1",
+        );
+      }
+      let caReadable = false;
+      try {
+        caReadable = (await Bun.file(config.navigatorCaCert).arrayBuffer()).byteLength > 0;
+      } catch {
+        caReadable = false;
+      }
+      if (!caReadable) {
+        throw new Error(
+          `MUZZLE_NAVIGATOR_CA_CERT is missing or unreadable: ${config.navigatorCaCert}`,
+        );
+      }
+    }
+    browserService = new BrowserService({
+      config,
+      navigator: new NavigatorClient(navigatorUrl, navigatorToken, 60_000, {
+        caCertPath: config.navigatorCaCert,
+        allowInsecure: config.browserAllowInsecureNavigator,
+      }),
+    });
+  }
+  const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
+  // Forced termination of browser sessions on browser-relevant policy or
+  // credential changes (secret/source/binding edits, exclave revoke/delete/
+  // credential rotation). No-op when the browser feature is disabled.
+  // Failures are logged, never thrown into the request path — the policy
+  // change itself already landed; terminateForPolicyChange always tears down
+  // the Hub-side registry entry (fail-closed locally), and the navigator
+  // close inside it is best-effort.
+  const terminateBrowserSessions = async (
+    scope: { exclaveId?: string },
+    reason: string,
+  ): Promise<void> => {
+    if (!browserService) return;
+    try {
+      const closed = await browserService.terminateForPolicyChange(scope, reason);
+      if (closed > 0) {
+        console.log(
+          `[muzzle-server] browser policy change (${reason}): terminated ${closed} session(s)` +
+            (scope.exclaveId ? ` for exclave ${scope.exclaveId}` : " (global scope)"),
+        );
+      }
+    } catch (error) {
+      console.warn(
+        `[muzzle-server] browser session termination failed (${reason}): ` +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+  };
+  const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps], config);
   hub = new Hub(db, config);
   exclaveTransport = new ExclaveTcpTransport({
     auth,
@@ -401,6 +512,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     auth,
     events: hub,
     enrichRecords: (ids) => provenanceForSecrets(db, ids),
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerSourceRoutes(router, {
     db,
@@ -414,6 +526,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     onProbeOk: async (sourceId) => {
       await syncSourcePresence(db, createSourceDirectory(db), sourceId, providers);
     },
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerExternalRoutes(router, {
     db,
@@ -421,6 +534,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     events: hub,
     registry: providers,
     sources: createSourceDirectory(db),
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerSessionRoutes(router, { db, auth });
   registerLogRoutes(router, { db, auth });
@@ -516,6 +630,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     // The 4403 cascade: a soft revoke closes the sudo gate and scrubs the
     // exclave's grants. Injected here — exclaves never imports sudo.
     onRevoked: (id) => onExclaveRevoked(sudoDeps, id),
+    // Revoke/delete/credential-rotation terminate the exclave's browser
+    // sessions (the route names the scope; fleet updates use global scope).
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
 
   // Execd distribution downloads the public `execd-v*` release from GitHub
@@ -567,6 +684,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
       );
     });
 
+  // Start the browser service last: every construction step above can throw,
+  // and a startup failure must not leave its idle/health timers (or the
+  // revoke-stale call) running against a half-built server.
+  browserService?.start();
+  if (browserService) {
+    console.log(
+      `[muzzle-server] browser egress grant endpoint ${config.browserEgressIngressHost}:${config.browserEgressIngressPort}`,
+    );
+  }
+
   return {
     config,
     db,
@@ -576,6 +703,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     serverCertificate,
     exclaveTcpPort,
     exclaveTransport,
+    browserService,
     server,
     stop: () =>
       stopMuzzleServer(
@@ -591,6 +719,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
             sourceSync.stop();
             providers.dispose();
           },
+          browserService,
         },
         stopFlag,
       ),

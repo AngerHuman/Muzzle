@@ -1,0 +1,144 @@
+# Test-only overlay for the browser e2e suite (e2e/browser.e2e.ts, root script
+# `bun run test:e2e:browser`). Combine with the ROOT compose file, always
+# first -f, run from the repo root:
+#
+#   docker compose -f docker-compose.yml -f e2e/browser/compose.override.yml \
+#     --profile browser up -d --build
+#
+# The navigator service itself is defined in the ROOT docker-compose.yml
+# (profile "browser"); this overlay adds the test-only pieces: the exclave
+# egress agent + HTTPS login target services, their networks, the Hub's
+# browser feature configuration, and the shared state volume.
+#
+# Topology (per-stream TLS egress):
+#   host driver --ops wire--> Hub --control :9300--> navigator (navigator_net)
+#   host driver --grant file--> exclave agent --TLS :9444--> navigator
+#   (egress_net)                 (READY pool, SPKI-pinned)
+#   navigator loopback proxy --OPEN--> exclave agent --dial--> target :443
+#   (target_net; the target sees ONLY the exclave agent's IP)
+#
+# Required env (the e2e harness exports all of these):
+#   MUZZLE_WEB_PASSWORD            Hub web password
+#   MUZZLE_NAVIGATOR_TOKEN         Hub<->navigator shared secret
+#   BROWSER_E2E_STATE_DIR          absolute path of the e2e state dir
+#   BROWSER_E2E_TARGET_CERT_DIR    absolute path of the target-only cert dir
+#   BROWSER_E2E_INGRESS_SPKI_PINS  comma-separated accepted SPKI pins of the
+#                                   navigator certificate (computed by gen-certs.sh)
+#   MUZZLE_HTTP_PORT/MUZZLE_TCP_PORT  published host ports
+#
+# State isolation: the target service mounts ONLY its own
+# cert/key directory (BROWSER_E2E_TARGET_CERT_DIR), never the full state dir.
+
+services:
+  muzzle:
+    environment:
+      # The e2e driver mints its exclave identity through the build API;
+      # mock builds return the JSON credential block without compiling.
+      MUZZLE_BUILD_MOCK: "1"
+      # --- browser feature (fail-closed without this overlay) ---
+      MUZZLE_BROWSER_ENABLED: "1"
+      # HTTPS control channel — the navigator serves TLS with the
+      # e2e-CA-signed cert; the Hub pins the CA.
+      MUZZLE_NAVIGATOR_URL: "https://navigator:9300"
+      MUZZLE_NAVIGATOR_CA_CERT: "/state/certs/ca.crt"
+      # No default: the e2e harness exports MUZZLE_NAVIGATOR_TOKEN.
+      MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:?set MUZZLE_NAVIGATOR_TOKEN (the e2e harness exports it)}"
+      MUZZLE_BROWSER_ALLOWLIST: "login.poc.test"
+      MUZZLE_BROWSER_OPT_IN_SECRETS: "poc-login"
+      # Egress grant endpoint: the host the EXCLAVE AGENT dials (compose DNS
+      # name on egress_net), the ingress port, and the accepted SPKI pin
+      # list of the navigator certificate (computed by gen-certs.sh; the e2e
+      # harness exports current + a non-matching next pin to prove the
+      # plural list model end-to-end).
+      MUZZLE_BROWSER_EGRESS_INGRESS_HOST: "navigator"
+      MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "9444"
+      MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "${BROWSER_E2E_INGRESS_SPKI_PINS:?set BROWSER_E2E_INGRESS_SPKI_PINS (the e2e harness exports it)}"
+      MUZZLE_BROWSER_SESSION_IDLE_MS: "600000"
+      MUZZLE_BROWSER_HEALTH_MS: "5000"
+      # Test-only: the login target presents a cert from the e2e CA, which
+      # Firefox does not trust; production targets must present valid TLS.
+      MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1"
+    volumes:
+      # Isolate the test Hub's persistent state (muzzle.db, server certs,
+      # artifacts) inside the e2e state dir. Compose merges volumes by
+      # container target, so this REPLACES the root compose's ./data:/app/data
+      # bind: a test run never reads or writes the repo ./data, and every run
+      # starts from the fresh state dir prepState() creates.
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/data:/app/data
+      # The CA cert for the navigator control channel.
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/ca.crt:/state/certs/ca.crt:ro
+
+  # Navigator control channel TLS + the egress ingress identity. The
+  # root compose defines the navigator service (networks, published ingress
+  # port, hardening); this overlay adds the cert mounts. The ingress :9444
+  # falls back to the same key/cert — the grant's SPKI pin matches it.
+  navigator:
+    environment:
+      NAVIGATOR_TLS_KEY: "/state/certs/navigator.key"
+      NAVIGATOR_TLS_CERT: "/state/certs/navigator.crt"
+      NAVIGATOR_EGRESS_INGRESS_PORT: "9444"
+    volumes:
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/navigator.key:/state/certs/navigator.key:ro
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/navigator.crt:/state/certs/navigator.crt:ro
+
+  # The exclave-host stand-in: runs the REAL clients/basic EgressManager
+  # (TLS + SPKI pin + READY pool + policy dialer) against grants the host
+  # driver drops into the shared state dir. It dials the navigator ingress
+  # on egress_net and the target on target_net — the target therefore sees
+  # ONLY this container's IP, never the navigator's or the Hub's.
+  exclave:
+    build:
+      context: .
+      dockerfile: e2e/browser/Dockerfile
+    command: bun e2e/browser/exclave-agent.ts
+    profiles: ["browser"]
+    environment:
+      BROWSER_E2E_STATE_DIR: "/state"
+      MUZZLE_EGRESS_POOL_SIZE: "2"
+      # TEST-ONLY knob: login.poc.test resolves to a private compose address
+      # (extra_hosts below). Production exclaves never set this — the default
+      # denies every non-public answer (DNS rebinding/SSRF protection).
+      MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1"
+    networks:
+      egress_net:
+        ipv4_address: "${MUZZLE_BROWSER_EXCLAVE_EGRESS_IP:-172.32.0.11}"
+      target_net:
+        ipv4_address: "${MUZZLE_BROWSER_EXCLAVE_TARGET_IP:-172.30.0.11}"
+    extra_hosts:
+      # The exclave agent resolves the target hostname (the navigator never
+      # does: CONNECT carries the hostname through the tunnel).
+      - "login.poc.test:${MUZZLE_BROWSER_TARGET_IP:-172.30.0.12}"
+    volumes:
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}:/state
+    depends_on:
+      - muzzle
+      - navigator
+
+  target:
+    build:
+      context: .
+      dockerfile: e2e/browser/Dockerfile
+    command: bun e2e/browser/target/main.ts
+    profiles: ["browser"]
+    environment:
+      TARGET_TLS_KEY: "/target-certs/target.key"
+      TARGET_TLS_CERT: "/target-certs/target.crt"
+      HTTPS_PORT: "443"
+      TARGET_PASSWORD: "s3cret]poc[pass"
+    networks:
+      target_net:
+        ipv4_address: "${MUZZLE_BROWSER_TARGET_IP:-172.30.0.12}"
+    volumes:
+      # The target mounts ONLY its own cert/key directory —
+      # never the full state dir (which contains the CA key and the navigator
+      # identity). Read-only mount.
+      - ${BROWSER_E2E_TARGET_CERT_DIR:?set BROWSER_E2E_TARGET_CERT_DIR (absolute path)}:/target-certs:ro
+
+networks:
+  # Exclave side: exclave agent + the HTTPS login target. The target sees the
+  # EXCLAVE AGENT's IP, never the navigator's or Hub's. (egress_net itself is
+  # defined in the root compose file.)
+  target_net:
+    ipam:
+      config:
+        - subnet: "${MUZZLE_BROWSER_TARGET_SUBNET:-172.30.0.0/24}"

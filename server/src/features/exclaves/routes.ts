@@ -65,6 +65,15 @@ export interface ExclaveRouteDeps {
    * composition root injects it; the feature never imports sudo itself.
    */
   onRevoked?: (exclaveId: string) => void;
+  /**
+   * Called after a browser-relevant credential change for this exclave
+   * (revoke, hard delete, self-update/rollback — each mints or reinstates
+   * different client credentials). The composition root force-terminates the
+   * affected exclave's browser sessions (global scope for fleet updates).
+   * Awaited by the routes; the composition root never lets it throw into the
+   * request path.
+   */
+  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
 }
 
 export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): void {
@@ -130,14 +139,24 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
   router.add("/api/exclaves/update-all", {
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      return json(await updateAllExclaves(updateDeps(deps)));
+      const result = await updateAllExclaves(updateDeps(deps));
+      // Every rebuilt exclave minted new client credentials.
+      await deps.onBrowserPolicyChanged?.({}, "fleet update rotated exclave credentials");
+      return json(result);
     },
   });
 
   router.add("/api/exclaves/:id/update", {
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      return json(await updateExclave(updateDeps(deps), decodeParam(ctx.params.id)));
+      const id = decodeParam(ctx.params.id);
+      const record = await updateExclave(updateDeps(deps), id);
+      // The update minted a NEW client certificate for this exclave.
+      await deps.onBrowserPolicyChanged?.(
+        { exclaveId: id },
+        "exclave credentials rotated (update)",
+      );
+      return json(record);
     },
   });
 
@@ -154,7 +173,13 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
           400,
         );
       }
-      return json(await rollbackExclave(updateDeps(deps), id));
+      const record = await rollbackExclave(updateDeps(deps), id);
+      // The rollback reinstated the previous artifact's client certificate.
+      await deps.onBrowserPolicyChanged?.(
+        { exclaveId: id },
+        "exclave credentials rotated (rollback)",
+      );
+      return json(record);
     },
   });
 
@@ -319,6 +344,17 @@ async function revokeExclave(id: string, deps: ExclaveRouteDeps): Promise<Exclav
         (error instanceof Error ? error.message : String(error)),
     );
   }
+  // The revoke kills this exclave's client credential — its browser
+  // sessions must not keep running under it. Same fail-open-request pattern
+  // as the sudo cascade: logged, never thrown into the request path.
+  try {
+    await deps.onBrowserPolicyChanged?.({ exclaveId: id }, "exclave credential revoked");
+  } catch (error) {
+    console.warn(
+      `[exclaves] browser session termination failed for exclave "${id}": ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
 
   const record = getExclaveRecord(deps.db, id, deps.runtime);
   if (!record) throw new HttpError(404, "Exclave not found.");
@@ -340,6 +376,9 @@ async function deleteExclave(id: string, deps: ExclaveRouteDeps): Promise<void> 
   deps.runtime.evictExclave(id);
   if (!deleteExclaveRow(deps.db, id)) throw new HttpError(404, "Exclave not found.");
   deps.runtime.exclaveDeleted(id);
+  // The row (and with it the client credential) is gone — terminate this
+  // exclave's browser sessions so none keep running under a deleted identity.
+  await deps.onBrowserPolicyChanged?.({ exclaveId: id }, "exclave deleted");
   if (row.artifact_path) removeIfPresent(row.artifact_path);
   // The rollback target is a whole artifact of its own: deleting the row must
   // not leave tens of MiB behind with nothing pointing at them.

@@ -1,0 +1,408 @@
+/**
+ * Browser tools — the MCP face of the action-only `browser.*` ops plane
+ * (`docs/design/navigator.md`).
+ *
+ * Seven tools wrap the seven Hub ops one-to-one. The Hub owns the session
+ * lifecycle, the egress policy (HTTPS/443 + allowlist) and the secret
+ * resolution (local vault or external provider); the navigator only ever
+ * receives the fields a fill needs. The tools themselves ride the same mTLS
+ * ops plane as the secrets tools — the only client->navigator traffic in the
+ * whole client is the egress DATA path: after `browser.open` the EgressManager
+ * dials the navigator ingress (:9444) directly with the grant (per-stream
+ * TLS, READY pool); no control op ever goes there.
+ *
+ * Fail-closed listing: the tools are always present in `tools/list` (the
+ * catalog is static, like `sudo_exec` on Linux). A Hub that did not advertise
+ * the browser.* capabilities rejects the call locally before any round-trip;
+ * a Hub with the feature disabled answers `browser_disabled`. No tool exists
+ * for cookies, CDP, evaluate, network interception, file:// or arbitrary
+ * selectors — the whitelist is the product.
+ *
+ * Input validation goes through @muzzle/validator DTOs (AGENTS.md); the Hub
+ * re-validates everything, so a client-side miss is a bad_request, never a
+ * policy bypass.
+ */
+
+import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
+import {
+  type CompileOptions,
+  IsDefined,
+  IsIn,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  Validator,
+} from "@muzzle/validator";
+import type { BrowserAction, BrowserScreenshotResult } from "../api";
+import { MCP_CONTENT_KEY } from "../mcp";
+import { Tool } from ".";
+
+// --- shared DTO shapes (mirror the Hub's op param DTOs) -------------------------
+
+const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SESSION_ID_MESSAGE =
+  "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores";
+const REF_RE = /^e[0-9]+$/;
+const REF_MESSAGE = "ref must look like e12 (a snapshot ref)";
+// https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
+const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
+const URL_MESSAGE = "url must be an https:// URL without credentials";
+const SECRET_KEY_MESSAGE = `secretKey must be 1-${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
+
+const ROOT_MESSAGE = "arguments must be an object";
+
+class SessionIdDto extends Validator {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  static override readonly validateOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+class NavigateDto extends Validator {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  @Matches(HTTPS_URL_RE, URL_MESSAGE)
+  @MaxLength(2048, URL_MESSAGE)
+  @IsString(URL_MESSAGE)
+  url: string;
+
+  static override readonly validateOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+class ActDto extends Validator {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  @IsIn(["click", "fill", "type", "press"], "action must be one of click, fill, type, press")
+  @IsString("action must be one of click, fill, type, press")
+  action: BrowserAction;
+
+  // ref is REQUIRED for all four actions (mirror of the navigator's ActDto):
+  // every whitelisted action targets an aria ref from a previous snapshot.
+  // Decorator order is bottom-up: @IsDefined sits closest to the field so an
+  // absent ref fails with the required-message before @IsString sees it.
+  @Matches(REF_RE, REF_MESSAGE)
+  @IsString(REF_MESSAGE)
+  @IsDefined("ref is required for every browser_act action (click/fill/type/press)")
+  ref: string;
+
+  @MaxLength(4096, "text must be at most 4096 characters")
+  @IsString("text must be a string")
+  @IsOptional()
+  text?: string;
+
+  @MaxLength(64, "key must be at most 64 characters")
+  @IsString("key must be a string")
+  @IsOptional()
+  key?: string;
+
+  static override readonly validateOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+class FillSecretDto extends Validator {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  @Matches(KEY_RE, SECRET_KEY_MESSAGE)
+  @IsString(SECRET_KEY_MESSAGE)
+  secretKey: string;
+
+  @Matches(REF_RE, REF_MESSAGE)
+  @IsString(REF_MESSAGE)
+  @IsOptional()
+  ref?: string;
+
+  @IsIn(["username", "password"], "field must be username or password")
+  @IsString("field must be username or password")
+  @IsOptional()
+  field?: "username" | "password";
+
+  static override readonly validateOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+/** Domain logic on top of the DTO shapes (mirrors the Hub's companion rule). */
+function actCompanionsOk(action: string, ref?: string, text?: string, key?: string): boolean {
+  switch (action) {
+    case "click":
+      return ref !== undefined;
+    case "fill":
+    case "type":
+      return ref !== undefined && text !== undefined;
+    case "press":
+      return ref !== undefined && key !== undefined;
+    default:
+      return false;
+  }
+}
+
+function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Error {
+  return new Error(result.issues?.[0]?.message ?? "Invalid input.");
+}
+
+// --- the seven tools ------------------------------------------------------------
+
+/**
+ * `browser_open` — launch a Hub/Navigator browser session bound to this
+ * exclave and Hub tunnel session. Returns the `sessionId` every other
+ * browser tool needs. Close the session with `browser_close` when done.
+ */
+export class BrowserOpenTool extends Tool {
+  name = "browser_open";
+  description =
+    "Open a browser session on the Hub's navigator (isolated container; browser traffic egresses through THIS exclave over per-stream TLS to the navigator ingress — never through the Hub). " +
+    "Returns {sessionId} used by all other browser_* tools. " +
+    "Close the session with browser_close when done — sessions hold cookies in RAM until closed.";
+  inputSchema = {
+    type: "object",
+    properties: {},
+  };
+
+  async execute(_input: unknown) {
+    // No arguments; the Hub binds the session to this exclave + tunnel.
+    return await this.api.browserOpen();
+  }
+}
+
+/**
+ * `browser_navigate` — navigate a session to an HTTPS URL. The Hub enforces
+ * HTTPS/443 and the domain allowlist before the navigator sees the URL;
+ * disallowed hosts answer `not_allowed`.
+ */
+export class BrowserNavigateTool extends Tool {
+  name = "browser_navigate";
+  description =
+    "Navigate a browser session to an https:// URL. The Hub enforces HTTPS/443 and the domain allowlist; " +
+    "disallowed hosts or ports are refused (not_allowed). Returns {url, title} of the final page.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+      url: {
+        type: "string",
+        description: "https:// URL to navigate to (must be allowlisted on the Hub)",
+      },
+    },
+    required: ["sessionId", "url"],
+  };
+
+  async execute(input: unknown) {
+    const validated = NavigateDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    const { sessionId, url } = validated.value;
+    return await this.api.browserNavigate(sessionId, url);
+  }
+}
+
+/**
+ * `browser_snapshot` — the aria snapshot of the current page with `eN` refs
+ * for `browser_act` / `browser_fill_secret`. Input values are redacted by the
+ * navigator before the snapshot is returned; cookies never appear.
+ */
+export class BrowserSnapshotTool extends Tool {
+  name = "browser_snapshot";
+  description =
+    "Get the aria snapshot of the current page: roles, names and eN refs for browser_act/browser_fill_secret. " +
+    "Input values are redacted by the navigator; cookies and secret values never appear.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+    },
+    required: ["sessionId"],
+  };
+
+  async execute(input: unknown) {
+    const validated = SessionIdDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    return await this.api.browserSnapshot(validated.value.sessionId);
+  }
+}
+
+/**
+ * `browser_act` — one whitelisted action on a snapshot ref: click, fill, type
+ * or press. No arbitrary selectors, no evaluate, no raw CDP.
+ */
+export class BrowserActTool extends Tool {
+  name = "browser_act";
+  description =
+    "Perform one action on a snapshot ref (eN from browser_snapshot): " +
+    "click (ref), fill (ref+text), type (ref+text), press (ref+key). " +
+    "Action-only whitelist — no arbitrary selectors, no JavaScript evaluation.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+      action: {
+        type: "string",
+        enum: ["click", "fill", "type", "press"],
+        description: "The action to perform",
+      },
+      ref: {
+        type: "string",
+        description: "Snapshot ref (e.g. e12) from browser_snapshot; required for all actions",
+      },
+      text: {
+        type: "string",
+        description: "Text for fill/type actions",
+      },
+      key: {
+        type: "string",
+        description: "Key name for press (e.g. Enter, Tab)",
+      },
+    },
+    required: ["sessionId", "action", "ref"],
+  };
+
+  async execute(input: unknown) {
+    const validated = ActDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    const { sessionId, action, ref, text, key } = validated.value;
+    if (!actCompanionsOk(action, ref, text, key)) {
+      throw new Error(
+        "Invalid input: click needs ref; fill/type need ref+text; press needs ref+key.",
+      );
+    }
+    return await this.api.browserAct(sessionId, { action, ref, text, key });
+  }
+}
+
+/**
+ * `browser_fill_secret` — fill a login form from a vault secret, addressed by
+ * its key name. The Hub resolves the secret (local vault or external
+ * provider-bound), checks the opt-in and the session's allowed domains, and
+ * sends only the username/password fields to the navigator. Values are never
+ * returned — only the list of filled field names. TOTP/MFA answers
+ * `human_required`.
+ */
+export class BrowserFillSecretTool extends Tool {
+  name = "browser_fill_secret";
+  description =
+    "Fill a login form from a secret addressed by its key name (secretKey). " +
+    "The Hub resolves the secret (local vault or external provider), checks opt-in and allowed domains, " +
+    "and fills matching username/password inputs — values are never returned, only {filled: [field names]}. " +
+    "Optionally target a specific snapshot input with ref+field. " +
+    "MFA/CAPTCHA steps return human_required — a human must complete them.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+      secretKey: {
+        type: "string",
+        description: "Key of the login secret to fill from (see list_secrets)",
+      },
+      ref: {
+        type: "string",
+        description: "Optional snapshot ref (eN) to target a specific input; requires field",
+      },
+      field: {
+        type: "string",
+        enum: ["username", "password"],
+        description: "Which field to fill when ref is given (username or password)",
+      },
+    },
+    required: ["sessionId", "secretKey"],
+  };
+
+  async execute(input: unknown) {
+    const validated = FillSecretDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    const { sessionId, secretKey, ref, field } = validated.value;
+    if (ref !== undefined && field === undefined) {
+      throw new Error("Invalid input: field is required when ref is given.");
+    }
+    return await this.api.browserFillSecret(sessionId, secretKey, ref, field);
+  }
+}
+
+/**
+ * `browser_screenshot` — a screenshot of the current page as a native MCP
+ * `image` content block (not JSON text). The navigator compresses adaptively
+ * (JPEG quality ladder + downscale) to fit the Hub's ops frame budget; if even
+ * the minimum quality cannot fit, the Hub answers `screenshot_too_large`.
+ */
+export class BrowserScreenshotTool extends Tool {
+  name = "browser_screenshot";
+  description =
+    "Capture a screenshot of the current page. Returns a native MCP image content block " +
+    "(JPEG, adaptively compressed to fit the Hub's ops frame limit). " +
+    "If the page is too complex even at minimum quality, the call fails with screenshot_too_large.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+    },
+    required: ["sessionId"],
+  };
+
+  async execute(input: unknown) {
+    const validated = SessionIdDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    const result: BrowserScreenshotResult = await this.api.browserScreenshot(
+      validated.value.sessionId,
+    );
+    // Return native MCP image content — the handler picks up $mcpContent and
+    // sends it as an image block instead of JSON text.
+    return {
+      [MCP_CONTENT_KEY]: [
+        {
+          type: "image",
+          data: result.imageBase64,
+          mimeType: result.mimeType,
+        },
+      ],
+    };
+  }
+}
+
+/**
+ * `browser_close` — destroy the browser context and its cookies. Also accepts
+ * already-terminated sessions so local state can always be torn down.
+ */
+export class BrowserCloseTool extends Tool {
+  name = "browser_close";
+  description =
+    "Close a browser session and destroy its context (cookies are RAM-only and wiped). " +
+    "Always close sessions when done. Returns {ok: true}.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+    },
+    required: ["sessionId"],
+  };
+
+  async execute(input: unknown) {
+    const validated = SessionIdDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    return await this.api.browserClose(validated.value.sessionId);
+  }
+}
+
+/** All seven browser tools, in wire order. */
+export const BROWSER_TOOLS = [
+  BrowserOpenTool,
+  BrowserNavigateTool,
+  BrowserSnapshotTool,
+  BrowserActTool,
+  BrowserFillSecretTool,
+  BrowserScreenshotTool,
+  BrowserCloseTool,
+] as const;

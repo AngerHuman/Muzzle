@@ -82,6 +82,30 @@ class FakeApi extends Api {
     throw new Error("muzzle: not wired");
   }
 
+  // The sudo tests never call the browser ops; the stubs exist so FakeApi
+  // stays a valid `Api`.
+  async browserOpen(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserNavigate(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserSnapshot(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserAct(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserFillSecret(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserScreenshot(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserClose(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+
   async sudoRequest(params: SudoRequestParams, idempotencyKey: string): Promise<SudoRequestResult> {
     this.requestCalls.push({ params, idempotencyKey });
     this.onRequest?.();

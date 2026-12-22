@@ -459,4 +459,173 @@ describe("configuration", () => {
     expect(override.sudoGrantTtlSec).toBe(10);
     expect(override.sudoDefaultTimeoutMs).toBe(7_500);
   });
+
+  test("browser egress ingress SPKI pins: plural CSV, singular alias, precedence", () => {
+    // Unset -> empty list (app.ts refuses to start without at least one pin).
+    expect(loadConfig({}, {}).browserEgressIngressSpkiPins).toEqual([]);
+
+    // Plural var takes a comma-separated list (whitespace trimmed).
+    expect(
+      loadConfig(
+        {},
+        { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/AAA=, sha256/BBB= ,sha256/CCC=" },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/AAA=", "sha256/BBB=", "sha256/CCC="]);
+
+    // Singular var is a backwards-compatible single-pin alias.
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/AAA=" })
+        .browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/AAA="]);
+
+    // Plural wins when both are set; a blank plural falls back to the singular.
+    expect(
+      loadConfig(
+        {},
+        {
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/AAA=,sha256/BBB=",
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/CCC=",
+        },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/AAA=", "sha256/BBB="]);
+    expect(
+      loadConfig(
+        {},
+        {
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "   ",
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/CCC=",
+        },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/CCC="]);
+
+    // Explicit overrides beat the env.
+    expect(
+      loadConfig(
+        { browserEgressIngressSpkiPins: ["sha256/OVR="] },
+        { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/AAA=" },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/OVR="]);
+  });
+
+  test('whitespace-only SPKI pin env values read as absent ([]) — never [""]', () => {
+    // Plural var, whitespace-only, no singular alias.
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "   " })
+        .browserEgressIngressSpkiPins,
+    ).toEqual([]);
+    // Singular alias, whitespace-only: trimmedEnv yields "", which must NOT
+    // become a one-entry list holding an empty pin.
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "   " })
+        .browserEgressIngressSpkiPins,
+    ).toEqual([]);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "\t\n" })
+        .browserEgressIngressSpkiPins,
+    ).toEqual([]);
+    // A blank entry inside a plural CSV is dropped, not kept as "".
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/AAA=, ,sha256/BBB=" })
+        .browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/AAA=", "sha256/BBB="]);
+  });
+
+  test("browser egress ingress port validates 1..65535 (junk/out-of-range falls back)", () => {
+    expect(loadConfig({}, {}).browserEgressIngressPort).toBe(9444);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "9444" }).browserEgressIngressPort,
+    ).toBe(9444);
+    // Bounds are inclusive.
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "1" }).browserEgressIngressPort,
+    ).toBe(1);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "65535" }).browserEgressIngressPort,
+    ).toBe(65535);
+    // Out of range reads as absent → default, never an unusable port.
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "65536" }).browserEgressIngressPort,
+    ).toBe(9444);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "70000" }).browserEgressIngressPort,
+    ).toBe(9444);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "0" }).browserEgressIngressPort,
+    ).toBe(9444);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "-1" }).browserEgressIngressPort,
+    ).toBe(9444);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "not-a-port" }).browserEgressIngressPort,
+    ).toBe(9444);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "94.5" }).browserEgressIngressPort,
+    ).toBe(9444);
+    // Explicit overrides beat the env.
+    expect(
+      loadConfig(
+        { browserEgressIngressPort: 10444 },
+        { MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "70000" },
+      ).browserEgressIngressPort,
+    ).toBe(10444);
+  });
+
+  test("browser allowlist mirrors the navigator OpenSessionDto bounds (64 entries, 253 chars)", () => {
+    // Unset/blank -> empty (deny all).
+    expect(loadConfig({}, {}).browserAllowlist).toEqual([]);
+    expect(loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: "  " }).browserAllowlist).toEqual([]);
+
+    // Ordinary CSV: trimmed, blanks dropped.
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: " example.com , *.example.org,," })
+        .browserAllowlist,
+    ).toEqual(["example.com", "*.example.org"]);
+
+    // Exactly 64 entries pass; 65 fail closed to [] with a loud warning.
+    const entries64 = Array.from({ length: 64 }, (_, i) => `host${i}.example.com`);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: entries64.join(",") }).browserAllowlist,
+    ).toEqual(entries64);
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      const entries65 = [...entries64, "host64.example.com"];
+      expect(
+        loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: entries65.join(",") }).browserAllowlist,
+      ).toEqual([]);
+      // An entry over 253 chars also fails closed.
+      expect(
+        loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: `${"a".repeat(254)}.example.com` })
+          .browserAllowlist,
+      ).toEqual([]);
+      // 253 chars exactly is still accepted.
+      expect(
+        loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: "a".repeat(253) }).browserAllowlist,
+      ).toEqual(["a".repeat(253)]);
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnings.some((line) => line.includes("MUZZLE_BROWSER_ALLOWLIST"))).toBe(true);
+
+    // Explicit overrides beat the env (programmatic config is trusted).
+    expect(
+      loadConfig(
+        { browserAllowlist: ["override.example.com"] },
+        { MUZZLE_BROWSER_ALLOWLIST: "env.example.com" },
+      ).browserAllowlist,
+    ).toEqual(["override.example.com"]);
+  });
+
+  test("browser session caps: one session per exclave by default, global cap fits mem_limit", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.browserMaxSessions).toBe(2);
+    expect(defaults.browserMaxSessionsPerExclave).toBe(1);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE: "3" }).browserMaxSessionsPerExclave,
+    ).toBe(3);
+    expect(loadConfig({ browserMaxSessionsPerExclave: 5 }, {}).browserMaxSessionsPerExclave).toBe(
+      5,
+    );
+  });
 });

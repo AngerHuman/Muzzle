@@ -58,6 +58,18 @@ export const OPS_METHOD_NAMES = [
   // the client certificate — not a token in the payload — names the exclave.
   "update.check",
   "update.fetch",
+  // Navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm):
+  // action-only browser control through the same mTLS ops plane. The Hub owns
+  // the session, the egress policy and the secret resolution; the navigator only
+  // ever receives the fields a fill needs. Absent from a Hub that has the
+  // browser feature disabled — the handler then answers browser_disabled.
+  "browser.open",
+  "browser.navigate",
+  "browser.snapshot",
+  "browser.act",
+  "browser.fill_secret",
+  "browser.screenshot",
+  "browser.close",
 ] as const;
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
 

@@ -20,8 +20,8 @@ import {
 
 /**
  * PQC mTLS (ML-DSA-65 default since this branch, RFC 9881) over the unchanged
- * `muzzle-tcp-v2` wire. Bun 1.4.5 omits ML-DSA from its default sigalgs, so both
- * sides pass TLS_SIGALGS_WITH_MLDSA explicitly.
+ * `muzzle-tcp-v2` wire. Both sides still pass TLS_SIGALGS_WITH_MLDSA explicitly
+ * (Bun 1.4.5 omitted ML-DSA from defaults; Bun 1.5.0 includes it by default).
  */
 
 const pqcServer = useTestServer({ tlsCertAlg: "ml-dsa-65", exclaveCertAlg: "ed25519" });
@@ -164,28 +164,17 @@ describe("mTLS with an ML-DSA-65 server certificate (Ed25519 exclave client)", (
     expect(closed).toEqual({ code: 4401, reason: "invalid_certificate" });
   });
 
-  test("a client WITHOUT sigalgs never exchanges data with an ML-DSA server (TLS dies silently)", async () => {
+  test("a client WITHOUT explicit sigalgs negotiates ML-DSA-65 by default (Bun 1.5.0)", async () => {
     const built = await pqcServer.buildMockExclave();
-    // sigalgs: null = no option, like a pre-PQC binary: handshake dies (tls_choose_sigalg,
-    // no mldsa65 in Bun's default list) — close 1006, zero data.
-    const connection = await connectExclaveTcp(pqcServer, built.credentials, { sigalgs: null });
+    // Bun 1.5.0 includes ML-DSA in the default signature_algorithms list, so
+    // no explicit sigalgs override is needed to complete the mTLS handshake
+    // and serve protocol traffic against the ML-DSA-65 server.
+    const { connection, welcome, ready } = await openExclave(pqcServer, built.credentials, {
+      sigalgs: null,
+    });
     trackConnection(connection);
-    try {
-      connection.send({
-        type: MESSAGE_TYPE.OP,
-        opId: 31,
-        method: "secrets.list",
-        params: {},
-        deadlineMs: 30_000,
-      });
-    } catch {
-      // Socket may already be gone — either way no data may come back.
-    }
-    expect((await connection.closed).code).toBe(1006);
-    expect(connection.messages).toEqual([]);
-    await expect(
-      connection.waitFor((message) => isMessage(message, MESSAGE_TYPE.WELCOME), 300),
-    ).rejects.toThrow(/Timed out/);
+    expect(welcome.type).toBe(MESSAGE_TYPE.WELCOME);
+    expect(ready.type).toBe(MESSAGE_TYPE.READY);
   });
 
   test("multi-pin [Ed25519, ML-DSA-65] (rotation) accepts the server; a wrong-only list is terminal 4402", async () => {

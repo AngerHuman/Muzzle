@@ -43,3 +43,7 @@ skills/
 
 # local secrets
 secrets.json
+
+# Navigator browser runtime:
+# the browser e2e suite's runtime state (certs, grants, fpgen model, test Hub data)
+e2e/.browser-state/

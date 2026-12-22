@@ -1,9 +1,13 @@
 services:
   muzzle:
-    build: .
+    build:
+      context: .
+      dockerfile: server/Dockerfile
     ports:
-      - "8081:8081"
-      - "8443:8443"
+      # Host ports are parameterized so a local dev Hub can keep 8081/8443
+      # while the browser e2e suite uses 18081/18443.
+      - "${MUZZLE_HTTP_PORT:-8081}:8081"
+      - "${MUZZLE_TCP_PORT:-8443}:8443"
     environment:
       API_PORT: "8081"
       MUZZLE_EXCLAVE_TCP_PORT: "8443"
@@ -17,6 +21,209 @@ services:
       # then uncomment both lines below. Do not leave the mount active without
       # the file: Docker would create a directory at that path.
       # VAULT_SEED_FILE_PATH: "/app/secrets.json"
+      # --- Browser feature (disabled by default; see docs/design/navigator.md) ---
+      # When enabling the browser profile, also set:
+      #   MUZZLE_BROWSER_ENABLED: "1"
+      #   MUZZLE_NAVIGATOR_URL: "https://navigator:9300"   (P1-20: HTTPS required)
+      #   MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN}"
+      #   MUZZLE_NAVIGATOR_CA_CERT: "/run/navigator-tls/ca.crt"
+      #   MUZZLE_BROWSER_ALLOWLIST: "example.com"
+      #   MUZZLE_BROWSER_EGRESS_INGRESS_HOST: "navigator.example.com"
+      #     (the host EXCLAVES dial for the navigator egress ingress :9444 —
+      #      must be resolvable by the exclave, not by the Hub)
+      #   MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/...,sha256/..."
+      #     (comma-separated list of accepted SPKI pins of the navigator
+      #      ingress TLS certificate — current + next during rotation;
+      #      compute each with
+      #      openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER |
+      #      openssl dgst -sha256 -binary | openssl base64)
+      # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod)
     volumes:
       - ./data:/app/data
       # - ./secrets.json:/app/secrets.json:ro
+      # P1-20: CA cert for verifying the navigator's HTTPS control channel.
+      # Mount the same directory as the navigator's TLS certs.
+      # - ${MUZZLE_NAVIGATOR_TLS_DIR:?set MUZZLE_NAVIGATOR_TLS_DIR}:/run/navigator-tls:ro
+    networks:
+      default:
+      # Hub side of the internal navigator network (see navigator below).
+      navigator_net:
+        ipv4_address: "${MUZZLE_NAVIGATOR_HUB_IP:-172.28.0.10}"
+
+  # Optional navigator (ticket
+  # bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm): the Camoucat
+  # browser behind a per-session loopback CONNECT proxy, controlled by the Hub
+  # over a narrow authenticated control API and reached by the agent only
+  # through the browser.* ops. Starts ONLY with the "browser" profile AND the
+  # Hub-side MUZZLE_BROWSER_* configuration (see docs/design/navigator.md) — a
+  # plain `docker compose up` never starts it and the browser feature stays
+  # disabled.
+  #
+  # Network shape (per-stream TLS egress):
+  # - navigator_net (internal): Hub -> navigator control API :9300 only.
+  # - egress_net: the dedicated ingress the EXCLAVE hosts dial OUT to
+  #   (TLS :9444, one connection per browser stream, READY pool). Published
+  #   on the host so real exclave hosts can reach it; TLS is NOT terminated
+  #   at any proxy so the SPKI pin in the grant holds.
+  # - The navigator initiates NO outbound connections: the entrypoint
+  #   default-drops OUTPUT (fail-closed) except loopback and replies on the
+  #   two inbound service ports, and rejects all UDP.
+  navigator:
+    build:
+      context: .
+      dockerfile: navigator/Dockerfile
+    profiles: ["browser"]
+    ports:
+      # The dedicated egress ingress: exclave hosts dial OUT to this port
+      # (TLS, L4 passthrough — never terminate TLS at a load balancer or the
+      # SPKI pin in the grant breaks). Parameterized so a local dev setup can
+      # move it.
+      - "${MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT:-9444}:9444"
+    environment:
+      # Shared secret for the Hub<->navigator control channel. NO default:
+      # the navigator refuses to start with an empty token (fail-closed).
+      # Set MUZZLE_NAVIGATOR_TOKEN in .env or the shell — production MUST set
+      # a real secret. Must match the Hub's MUZZLE_NAVIGATOR_TOKEN.
+      NAVIGATOR_CONTROL_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-}"
+      NAVIGATOR_PORT: "9300"
+      # Egress ingress (:9444): the dedicated TLS listener the exclave dials
+      # out to. TLS key/cert default to the control-channel identity; set
+      # NAVIGATOR_EGRESS_TLS_KEY/CERT for a separate identity (the Hub's
+      # MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS list must contain the pin of
+      # whichever cert is served here — include current + next during
+      # rotation).
+      NAVIGATOR_EGRESS_INGRESS_PORT: "9444"
+      NAVIGATOR_EGRESS_INGRESS_HOST: "0.0.0.0"
+      # R4 control-channel isolation: the control API binds ONLY this address
+      # (the navigator's static navigator_net IP) — egress_net peers have no
+      # listener to reach. The entrypoint additionally firewalls the control
+      # port on INPUT to this subnet and destination-scopes its reply rule.
+      NAVIGATOR_CONTROL_HOST: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
+      NAVIGATOR_CONTROL_SOURCE_CIDR: "${MUZZLE_NAVIGATOR_NET_SUBNET:-172.28.0.0/24}"
+      # P1-20: TLS for the Hub<->navigator control channel (carries secrets).
+      # The navigator REFUSES to start without both key+cert unless
+      # NAVIGATOR_ALLOW_INSECURE_HTTP=1 is set (dev-only). Production MUST
+      # provision certs — see docs/design/navigator.md.
+      # Operator: set MUZZLE_NAVIGATOR_TLS_DIR to a directory containing
+      # navigator.key and navigator.crt (PEM), plus ca.crt for the Hub.
+      NAVIGATOR_TLS_KEY: "/run/navigator-tls/navigator.key"
+      NAVIGATOR_TLS_CERT: "/run/navigator-tls/navigator.crt"
+      # Dev-only escape hatch — NEVER set in production:
+      # NAVIGATOR_ALLOW_INSECURE_HTTP: "${MUZZLE_NAVIGATOR_ALLOW_INSECURE_HTTP:-0}"
+      # fpgen fingerprint model, pre-provisioned on the host (the navigator has
+      # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.
+      CAMOUCAT_FPGEN_DATA: "/models/fpgen"
+    # Networks: navigator_net (internal) carries ONLY the Hub control
+    # channel; egress_net carries the inbound exclave ingress. The
+    # entrypoint's OUTPUT default-drop makes the navigator unable to
+    # initiate any outbound connection on either network — its only path
+    # out is the tunnel the exclave initiates inbound on :9444.
+    networks:
+      navigator_net:
+        ipv4_address: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
+      egress_net:
+    cap_add:
+      # Entrypoint root phase only (all dropped before the supervisor starts;
+      # NoNewPrivs prevents any regain via setuid/file capabilities):
+      - NET_ADMIN # iptables/ip6tables egress lockdown
+      - DAC_OVERRIDE # read operator-provided TLS keys mounted 0600 (host uid);
+        # ALSO kept by the supervisor (ambient) so Playwright can delete the
+        # browser-uid-owned profile tree at close (Firefox umask 077 makes
+        # its subdirs 0700) — the wrapper clears all caps before the browser
+        # exec, so the browser itself keeps none
+      - CHOWN # prepare tmpfs ownership (browser home, secure TLS dir)
+      - SETUID # setpriv drop to the bun supervisor
+      - SETGID # setpriv drop to the bun supervisor
+    cap_drop:
+      - ALL # everything else is dropped for the container root phase
+    security_opt:
+      - no-new-privileges:true # no setuid/file-capability privilege gain, anywhere
+    read_only: true # rootfs read-only; writable paths are the tmpfs mounts below
+    # P0-13/R4 container hardening:
+    # - shm_size 1gb: Firefox's default 64m /dev/shm causes tab crashes.
+    # - mem_limit 6g: bounds the browser's memory; a runaway page cannot
+    #   exhaust the host. Budget: 2 GB worst case per Camoucat+Firefox
+    #   session (1-1.5 GB typical) x the Hub's global session cap (default
+    #   2, MUZZLE_BROWSER_MAX_SESSIONS) + 2 GB runtime headroom = 6 g, so
+    #   the defaults cannot OOM. The per-exclave cap defaults to 1
+    #   (MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE). If you raise the caps,
+    #   raise mem_limit accordingly (~2 GB per session + headroom) or the
+    #   kernel OOM-kills the navigator and ALL sessions at once.
+    # - pids_limit 512: bounds process count (Firefox spawns many processes);
+    #   prevents fork bombs from a compromised page.
+    # - R4 read_only + cap_drop ALL + no-new-privileges: the supervisor runs
+    #   as uid 1000 (bun) with only ambient CAP_SETUID/CAP_SETGID (for the
+    #   browser uid-split wrapper) + CAP_DAC_OVERRIDE (so Playwright can
+    #   delete the browser-uid-owned profile tree at close — Firefox umask
+    #   077 makes its subdirs 0700); the browser child runs as uid 1001 with
+    #   zero capabilities. /app is root-owned and read-only for both.
+    shm_size: "1gb"
+    mem_limit: "6g"
+    pids_limit: 512
+    volumes:
+      # P1-20: TLS certs for the HTTPS control channel. Operator-provisioned:
+      # set MUZZLE_NAVIGATOR_TLS_DIR to a directory containing navigator.key,
+      # navigator.crt (PEM, signed by a CA the Hub trusts). Mounted read-only.
+      # The navigator refuses to start without these (fail-closed at runtime).
+      # The e2e overlay replaces this mount with its own cert paths.
+      - ${MUZZLE_NAVIGATOR_TLS_DIR:-./data/navigator-tls}:/run/navigator-tls:ro
+      # Camoucat browser cache (pinned build v159.0-beta.48, ~2.5 GB),
+      # pre-provisioned from the host. Override with CAMOUCAT_CACHE_DIR if
+      # the cache lives elsewhere. Mounted READ-ONLY (:ro) — the kernel
+      # enforces EROFS on writes, so a compromised browser process cannot
+      # tamper with the shared browser binaries. (Note: :ro is enforced by
+      # the kernel at the VFS layer; capabilities like CAP_DAC_OVERRIDE do
+      # NOT bypass it — that capability affects file permission checks, not
+      # mount flags.)
+      # Writable runtime paths the browser needs (fontconfig cache, locks)
+      # are provided via tmpfs overlays below, NOT via RW host mounts.
+      - ${CAMOUCAT_CACHE_DIR:-${HOME}/.cache/camoucat}:/home/bun/.cache/camoucat:ro
+      # fpgen model dir (see CAMOUCAT_FPGEN_DATA above); pre-provision it
+      # before starting the profile or launches fail. Mounted READ-ONLY (:ro)
+      # — the model files are immutable inputs; the launcher's transient
+      # lock file is handled by the tmpfs overlay below.
+      - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen:ro
+    # Writable runtime paths via tmpfs (container-local, lost on restart;
+    # required because the rootfs is read-only):
+    # - fontconfig: the launcher writes a runtime conf here at every launch
+    #   (the hash varies with the container's font set). Without a writable
+    #   overlay, launches fail with EROFS on the :ro cache mount.
+    # - /tmp: Playwright temp profiles, crash dumps (world-writable).
+    # - R4 /home/browser: the browser uid's (1001) home — profile probe dir
+    #   and any browser-local state; owned by the browser uid, not the
+    #   supervisor, so the supervisor cannot read browser-state files either.
+    # - R4 /opt/browser-runtime: the uid-split wrapper + symlinks the
+    #   entrypoint prepares at start (root-owned).
+    # - R4 /run/navigator-tls-secure: root:bun 0640 copies of the TLS key
+    #   material, readable only by the supervisor.
+    # The entrypoint chowns/prepares these while still root, before dropping
+    # privileges (the compose uid/gid settings are the primary mechanism).
+    tmpfs:
+      - /home/bun/.cache/camoucat/fontconfig:uid=1000,gid=1000,mode=0755,size=64m
+      - /tmp:uid=1000,gid=1000,mode=1777,size=512m
+      - /home/browser:uid=1001,gid=1001,mode=0755,size=256m
+      # exec: Docker mounts tmpfs noexec by default — the uid-split wrapper
+      # must be executable from here (root-owned dir, root-owned script only).
+      - /opt/browser-runtime:exec,mode=0755,size=16m
+      - /run/navigator-tls-secure:mode=0755,size=1m
+
+networks:
+  # Hub-side internal network for the optional navigator (profile
+  # "browser"). internal:true => no default route on this network; the
+  # control API :9300 is reachable only from the Hub. The subnet
+  # and static IPs are parameterized so a colliding local Docker network can
+  # be avoided by overriding the env vars.
+  navigator_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${MUZZLE_NAVIGATOR_NET_SUBNET:-172.28.0.0/24}"
+  # The dedicated egress ingress network (profile "browser"): exclave hosts
+  # reach the navigator's :9444 through it (published port above). NOT
+  # internal — real exclave hosts live outside compose — so the navigator
+  # has a default route here; the entrypoint's fail-closed OUTPUT
+  # default-drop is what prevents any outbound connection.
+  egress_net:
+    ipam:
+      config:
+        - subnet: "${MUZZLE_NAVIGATOR_EGRESS_NET_SUBNET:-172.32.0.0/24}"
