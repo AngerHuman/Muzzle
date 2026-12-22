@@ -41,6 +41,24 @@ const BW_URI_MATCH: Record<number, string> = {
   5: "never",
 };
 
+/**
+ * The client version Muzzle reports as on identity token requests.
+ *
+ * Vaultwarden 1.38+ mirrors Bitwarden's `ClientVersionValidator`: every login
+ * on `POST /identity/connect/token` (password, personal API key, SSO, passkey)
+ * is rejected with HTTP 400 `version_header_missing` when the
+ * `Bitwarden-Client-Version` header is missing or not strict semver, and
+ * accounts with V2 encryption additionally require a client of at least
+ * 2026.10.1 (2026.10.2 for desktop device types). The value below is strict
+ * semver in Bitwarden's calendar versioning and clears both minimums, so it is
+ * accepted for V1 and V2 accounts alike.
+ *
+ * Only the token endpoint enforces the header: `/identity/accounts/prelogin`
+ * does not read it and `/api/sync` treats it as optional, so it is sent on the
+ * token request only.
+ */
+export const BITWARDEN_CLIENT_VERSION = "2026.11.0";
+
 const TYPE_FIELDS: Record<"login" | "note" | "card" | "text", readonly string[]> = {
   login: ["username", "password", "totp"],
   card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
@@ -226,7 +244,10 @@ export class VaultwardenDriver implements SecretProvider {
       "/identity/connect/token",
       {
         method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "bitwarden-client-version": BITWARDEN_CLIENT_VERSION,
+        },
         body: form.toString(),
       },
       redacts,
