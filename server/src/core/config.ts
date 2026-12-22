@@ -118,22 +118,28 @@ export interface ServerConfig {
   navigatorCaCert?: string;
   /** P1-20: dev-only opt-in to allow plaintext HTTP navigator URL without CA cert. Default false. */
   browserAllowInsecureNavigator: boolean;
-  /** Domain allowlist enforced on the gateway AND checked Hub-side on navigate. Empty = deny all. */
+  /** Domain allowlist enforced on the navigator proxy, the exclave dialer AND checked Hub-side on navigate. Empty = deny all. */
   browserAllowlist: string[];
   /** Secret keys opted in for browser.fill_secret. Empty = no secret can be filled. */
   browserOptInSecrets: string[];
-  /** Directory the Hub writes per-exclave connector lease files into (connector polls it). */
-  browserLeaseDir?: string;
-  /** Directory with gateway.key/gateway.crt/ca.crt for the mTLS egress channel listener. */
-  browserChannelCertsDir?: string;
-  /** Bind address of the mTLS egress channel listener (channel network only). */
-  browserChannelBind: string;
-  /** Port of the mTLS egress channel listener; 0 = ephemeral. */
-  browserChannelPort: number;
-  /** Bind address of the per-session CONNECT proxies (must be reachable from the navigator only). */
-  browserProxyBind: string;
-  /** Host the navigator uses to reach the per-session proxy (advertised in the proxy URL). */
-  browserProxyAdvertiseHost: string;
+  /**
+   * Host the EXCLAVE dials for the navigator egress ingress (TLS :9444).
+   * Delivered in the browser.open grant; must be resolvable by the exclave,
+   * not by the Hub. Required when the feature is enabled.
+   */
+  browserEgressIngressHost?: string;
+  /** Port of the navigator egress ingress. Default 9444. */
+  browserEgressIngressPort: number;
+  /**
+   * RFC 7469 SPKI pin (`sha256/<base64>`) of the navigator ingress TLS
+   * certificate. Delivered in the grant; the exclave pins it (the ingress
+   * must not be TLS-terminated at a load balancer). Required when enabled.
+   */
+  browserEgressIngressSpkiPin?: string;
+  /** Lifetime of a browser egress grant (MVP ~1h; active revoke on close). */
+  browserGrantTtlMs: number;
+  /** Deadline the Hub allows for the navigator openSession call at browser.open. */
+  browserOpenReadyTimeoutMs: number;
   /** Idle browser sessions are closed after this many milliseconds. */
   browserSessionIdleMs: number;
   /** Navigator health-check interval; failures mark the navigator's sessions terminated. */
@@ -586,18 +592,19 @@ export function loadConfig(
       boolEnv(env.MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR),
     browserAllowlist: overrides.browserAllowlist ?? csvEnv(env.MUZZLE_BROWSER_ALLOWLIST),
     browserOptInSecrets: overrides.browserOptInSecrets ?? csvEnv(env.MUZZLE_BROWSER_OPT_IN_SECRETS),
-    browserLeaseDir: overrides.browserLeaseDir ?? trimmedEnv(env.MUZZLE_BROWSER_LEASE_DIR),
-    browserChannelCertsDir:
-      overrides.browserChannelCertsDir ?? trimmedEnv(env.MUZZLE_BROWSER_CHANNEL_CERTS_DIR),
-    browserChannelBind:
-      overrides.browserChannelBind ?? (trimmedEnv(env.MUZZLE_BROWSER_CHANNEL_BIND) || "127.0.0.1"),
-    browserChannelPort:
-      overrides.browserChannelPort ?? nonNegativeInt(env.MUZZLE_BROWSER_CHANNEL_PORT, 0),
-    browserProxyBind:
-      overrides.browserProxyBind ?? (trimmedEnv(env.MUZZLE_BROWSER_PROXY_BIND) || "127.0.0.1"),
-    browserProxyAdvertiseHost:
-      overrides.browserProxyAdvertiseHost ??
-      (trimmedEnv(env.MUZZLE_BROWSER_PROXY_ADVERTISE_HOST) || "127.0.0.1"),
+    browserEgressIngressHost:
+      overrides.browserEgressIngressHost ?? trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_HOST),
+    browserEgressIngressPort:
+      overrides.browserEgressIngressPort ??
+      positiveInt(env.MUZZLE_BROWSER_EGRESS_INGRESS_PORT, 9444),
+    browserEgressIngressSpkiPin:
+      overrides.browserEgressIngressSpkiPin ??
+      trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN),
+    browserGrantTtlMs:
+      overrides.browserGrantTtlMs ?? positiveInt(env.MUZZLE_BROWSER_GRANT_TTL_MS, 3_600_000),
+    browserOpenReadyTimeoutMs:
+      overrides.browserOpenReadyTimeoutMs ??
+      positiveInt(env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS, 30_000),
     browserSessionIdleMs:
       overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
     browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),

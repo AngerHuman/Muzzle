@@ -792,3 +792,161 @@ describe("TcpApi waitForReady", () => {
     expect(await api.waitForReady(1_000, controller.signal)).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Browser egress tunnel lifecycle (browser.open grant consumption)
+// ---------------------------------------------------------------------------
+
+describe("TcpApi browser egress", () => {
+  const GRANT = {
+    sessionId: "bs_1",
+    exclaveId: "ex_test",
+    token: "a".repeat(64),
+    grantExpiresAt: 1_800_000_000_000,
+    hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+    ingressHost: "navigator.example",
+    ingressPort: 9444,
+    ingressSpkiPin: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=",
+    allowlist: ["example.com"],
+    allowedPorts: [443],
+  };
+
+  class FakeManager {
+    started = false;
+    stoppedWith: string | null = null;
+    constructor(private readonly readyResult: boolean) {}
+    start(): void {
+      this.started = true;
+    }
+    waitReady(): Promise<boolean> {
+      return Promise.resolve(this.readyResult);
+    }
+    stop(reason?: string): void {
+      this.stoppedWith = reason ?? "stopped";
+    }
+  }
+
+  function browserSession(): FakeExclaveSession {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = ["browser.open", "browser.close"];
+    return session;
+  }
+
+  async function openWith(session: FakeExclaveSession, api: TcpApi): Promise<void> {
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: GRANT },
+      }),
+    );
+    await pending;
+  }
+
+  test("browserOpen starts the manager, waits READY and returns only {sessionId}", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.open");
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: GRANT },
+      }),
+    );
+    // The MCP-facing result carries ONLY the sessionId — never the grant.
+    expect(await pending).toEqual({ sessionId: "bs_1" });
+    expect(manager.started).toBe(true);
+    expect(manager.stoppedWith).toBeNull();
+  });
+
+  test("browserOpen fails closed when the tunnel never becomes ready", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(false);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: GRANT },
+      }),
+    );
+    await expect(pending).rejects.toThrow("egress tunnel did not become ready");
+    expect(manager.stoppedWith).toBe("ready_timeout");
+    // Best-effort close of the Hub-side session was attempted.
+    expect(session.sentOps.some((o) => o.method === "browser.close")).toBe(true);
+  });
+
+  test("browserOpen rejects a malformed grant (fail closed)", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: { ...GRANT, token: "short" } },
+      }),
+    );
+    await expect(pending).rejects.toThrow("malformed result");
+    expect(manager.started).toBe(false);
+  });
+
+  test("browserClose stops the session's egress manager", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    await openWith(session, api);
+
+    const closing = api.browserClose("bs_1");
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.close");
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: { ok: true } }));
+    expect(await closing).toEqual({ ok: true });
+    expect(manager.stoppedWith).toBe("browser.close");
+  });
+
+  test("a terminal/closed session state stops every egress manager", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    await openWith(session, api);
+
+    session.emitState({ state: "closed" });
+    expect(manager.stoppedWith).toBe("session closed");
+  });
+
+  test("stopAllEgress stops every manager (exit / self-update path)", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    await openWith(session, api);
+
+    api.stopAllEgress("exit");
+    expect(manager.stoppedWith).toBe("exit");
+  });
+});

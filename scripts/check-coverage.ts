@@ -5,14 +5,13 @@
  * lcov records are only produced for modules the test run loaded, so the gate
  * asserts something stronger and more stable than a number: every product file
  * under `server/src/**`, `clients/basic/src/**`, `clients/execd/src/**`,
- * `clients/egress-connector/src/**`, `navigator/src/**`,
- * `packages/protocol/src/**`, `packages/validator/src/**` and
- * `packages/egress/src/**` has an `SF` record.
+ * `navigator/src/**`, `packages/protocol/src/**` and
+ * `packages/validator/src/**` has an `SF` record.
  * Files that exist but were never loaded (dead code, missing tests) fail the
  * gate by name. Percentages are printed as advisory output only.
  *
- * `clients/basic/src/index.ts`, `clients/egress-connector/src/main.ts` and
- * `navigator/src/main.ts` are the e2e-only exemptions: they are executed
+ * `clients/basic/src/index.ts` and `navigator/src/main.ts` are the e2e-only
+ * exemptions: they are executed
  * exclusively as spawned processes (compiled binary / compose service /
  * navigator entry point), which `bun test` cannot instrument.
  */
@@ -34,17 +33,11 @@ const PRODUCT_ROOTS = [
   "server/src",
   "clients/basic/src",
   "clients/execd/src",
-  "clients/egress-connector/src",
   "navigator/src",
   "packages/protocol/src",
   "packages/validator/src",
-  "packages/egress/src",
 ] as const;
-const E2E_ONLY = new Set([
-  "clients/basic/src/index.ts",
-  "clients/egress-connector/src/main.ts",
-  "navigator/src/main.ts",
-]);
+const E2E_ONLY = new Set(["clients/basic/src/index.ts", "navigator/src/main.ts"]);
 /**
  * Interfaces and type aliases only: the re-export is `export type { … }`, so
  * the module is erased at compile time and no test can ever load it.

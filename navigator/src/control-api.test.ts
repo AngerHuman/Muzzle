@@ -146,7 +146,15 @@ describe("DTO validation", () => {
     const res = await fetch(`${baseUrl}/sessions`, {
       method: "POST",
       headers: { ...auth(), "content-type": "application/json" },
-      body: JSON.stringify({ sessionId: "bad id with spaces", proxyUrl: "http://x:1" }),
+      body: JSON.stringify({
+        sessionId: "bad id with spaces",
+        exclaveId: "ex_1",
+        token: "a".repeat(64),
+        grantExpiresAt: 1_800_000_000_000,
+        hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+        allowlist: ["example.com"],
+        allowedPorts: [443],
+      }),
     });
     expect(res.status).toBe(422);
   });
@@ -235,11 +243,19 @@ describe("body size limits", () => {
   test("body exactly at the limit is accepted (not 413)", async () => {
     // A body just under 1 MiB that is valid JSON but DTO-invalid → 422, not 413.
     // This proves the limit check doesn't false-positive at the boundary.
-    const padding = "a".repeat(1024 * 1024 - 100);
+    const padding = "a".repeat(1024 * 1024 - 600);
     const res = await fetch(`${baseUrl}/sessions`, {
       method: "POST",
       headers: { ...auth(), "content-type": "application/json" },
-      body: JSON.stringify({ sessionId: padding, proxyUrl: "http://x:1" }),
+      body: JSON.stringify({
+        sessionId: padding,
+        exclaveId: "ex_1",
+        token: "a".repeat(64),
+        grantExpiresAt: 1_800_000_000_000,
+        hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+        allowlist: ["example.com"],
+        allowedPorts: [443],
+      }),
     });
     // DTO-invalid (sessionId too long) → 422, NOT 413.
     expect(res.status).toBe(422);
@@ -334,7 +350,7 @@ describe("error response safety", () => {
     const res = await fetch(`${baseUrl}/sessions`, {
       method: "POST",
       headers: { ...auth(), "content-type": "application/json" },
-      body: JSON.stringify({ sessionId: 12345, proxyUrl: "http://x:1" }),
+      body: JSON.stringify({ sessionId: 12345 }),
     });
     expect(res.status).toBe(422);
     const text = await res.text();

@@ -1,9 +1,13 @@
 # Navigator — `navigator/`
 
 Navigator for Muzzle: runs the **Camoucat** anti-detect Firefox behind a
-per-session HTTP CONNECT proxy, controlled by the Hub over a narrow authenticated
-HTTP control API. The navigator owns the BrowserContexts/pages; the agent never gets
-raw CDP/Playwright — only the whitelisted actions below.
+per-session loopback HTTP CONNECT proxy whose upstream is the dedicated egress
+ingress (`:9444`) that the exclave host dials OUT to — one TLS connection per
+browser stream, maintained as a READY pool by the exclave client. Controlled by
+the Hub over a narrow authenticated HTTP control API. The navigator owns the
+BrowserContexts/pages; the agent never gets raw CDP/Playwright — only the
+whitelisted actions below. See `docs/design/navigator.md` for the architecture
+and `docs/design/navigator-egress-transport.md` for the transport ADR.
 
 - **Official Camoucat npm launcher, no Python sidecar**: the navigator imports the
   `camoucat` npm package (ESM) directly and runs under **Bun** — the same launcher
@@ -14,7 +18,7 @@ raw CDP/Playwright — only the whitelisted actions below.
   `bun run typecheck` includes it. Camoucat/Playwright do enter the root dev
   install and `bun.lock`, but every Docker image installs with
   `bun install --filter`, so they land **only** in the navigator image — never in
-  the Hub (`server/Dockerfile`) or the e2e connector/target image.
+  the Hub (`server/Dockerfile`) or the e2e agent/target image.
 
 ## Proven versions
 
@@ -46,17 +50,17 @@ handshake layer. Production MUST set both. The Hub pins the CA via
 `MUZZLE_NAVIGATOR_CA_CERT`. Providing only one of key/cert fails closed at
 startup.
 
-| method | path                        | body                                                       | response                                           |
-| ------ | --------------------------- | ---------------------------------------------------------- | -------------------------------------------------- |
-| GET    | `/health`                   | —                                                          | `200 {ok:true, sessions:<count>, version:"0.1.0"}` |
-| POST   | `/sessions`                 | `OpenSessionDto {sessionId, proxyUrl, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                         |
-| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)           | `200 {ok:true, url, title}`                        |
-| POST   | `/sessions/:id/snapshot`    | empty object                                               | `200 {ok:true, snapshot}` (aria snapshot)          |
-| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                       | `200 {ok:true}`                                    |
-| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?}`       | `200 {ok:true, filled:[...]}`                      |
-| POST   | `/sessions/:id/screenshot`  | empty object                                               | `200 {ok:true, imageBase64, mimeType:"image/png"}` |
-| POST   | `/sessions/:id/close`       | empty object                                               | `200 {ok:true}`                                    |
-| POST   | `/admin/kill`               | empty object                                               | `200 {ok:true}` (closes every session)             |
+| method | path                        | body                                                                                                                   | response                                           |
+| ------ | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| GET    | `/health`                   | —                                                                                                                      | `200 {ok:true, sessions:<count>, version:"0.1.0"}` |
+| POST   | `/sessions`                 | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, allowlist, allowedPorts, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                         |
+| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)                                                                       | `200 {ok:true, url, title}`                        |
+| POST   | `/sessions/:id/snapshot`    | empty object                                                                                                           | `200 {ok:true, snapshot}` (aria snapshot)          |
+| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                                                                                   | `200 {ok:true}`                                    |
+| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?}`                                                                   | `200 {ok:true, filled:[...]}`                      |
+| POST   | `/sessions/:id/screenshot`  | empty object                                                                                                           | `200 {ok:true, imageBase64, mimeType:"image/png"}` |
+| POST   | `/sessions/:id/close`       | empty object                                                                                                           | `200 {ok:true}`                                    |
+| POST   | `/admin/kill`               | empty object                                                                                                           | `200 {ok:true}` (closes every session)             |
 
 Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
 path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
@@ -88,15 +92,18 @@ receives the two fill fields, and TOTP/MFA material is refused Hub-side as
 
 ## Env vars
 
-| var                       | required | meaning                                                                                                     |
-| ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
-| `NAVIGATOR_CONTROL_TOKEN` | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                           |
-| `NAVIGATOR_PORT`          | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                   |
-| `NAVIGATOR_TLS_KEY`       | no*      | P1-20: TLS private key path; *required for HTTPS (production MUST set both key+cert)                        |
-| `NAVIGATOR_TLS_CERT`      | no*      | P1-20: TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                  |
-| `CAMOUCAT_ENTRY`          | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path |
-| `CAMOUCAT_FPGEN_DATA`     | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                         |
-| `NODE_ENV`                | no       | set to `production` in the image                                                                            |
+| var                                  | required | meaning                                                                                                                                  |
+| ------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `NAVIGATOR_CONTROL_TOKEN`            | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                                                        |
+| `NAVIGATOR_PORT`                     | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                                                |
+| `NAVIGATOR_TLS_KEY`                  | no*      | P1-20: TLS private key path; *required for HTTPS (production MUST set both key+cert)                                                     |
+| `NAVIGATOR_TLS_CERT`                 | no*      | P1-20: TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                                               |
+| `NAVIGATOR_EGRESS_INGRESS_HOST`      | no       | egress ingress bind host, default `0.0.0.0`                                                                                              |
+| `NAVIGATOR_EGRESS_INGRESS_PORT`      | no       | egress ingress port, default `9444`                                                                                                      |
+| `NAVIGATOR_EGRESS_TLS_KEY` / `_CERT` | no*      | ingress TLS identity; *falls back to `NAVIGATOR_TLS_KEY`/`_CERT` — one of the two pairs is REQUIRED (the data path never runs plaintext) |
+| `CAMOUCAT_ENTRY`                     | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path                              |
+| `CAMOUCAT_FPGEN_DATA`                | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                                                      |
+| `NODE_ENV`                           | no       | set to `production` in the image                                                                                                         |
 
 ## Browser cache and fpgen model — pre-provisioning (no internet route)
 
@@ -137,14 +144,33 @@ container beforehand:
    `FPGEN_DATA_DIR` is ignored through the camoucore launcher — use
    `CAMOUCAT_FPGEN_DATA`.)
 
-## UDP egress block
+## Egress ingress (:9444) and the egress lockdown
 
-`docker-entrypoint.sh` rejects **all UDP egress** (`iptables`/`ip6tables
--A OUTPUT -p udp -j REJECT`) before exec'ing the navigator. An HTTP CONNECT proxy
-carries no UDP, so without this WebRTC/HTTP3 could bypass the proxy. The compose
-service must grant `cap_add: NET_ADMIN`. This complements the browser-level
-`block_webrtc: true` launch option (verified in the spike:
-`RTCPeerConnection` becomes `undefined`).
+The navigator serves a dedicated TLS listener — the **egress ingress**
+(default `:9444`, env `NAVIGATOR_EGRESS_INGRESS_PORT`/`_HOST`, identity from
+`NAVIGATOR_EGRESS_TLS_KEY`/`_CERT` falling back to the control-channel
+key/cert). The **exclave host dials OUT** to this port, one TLS connection per
+browser TCP stream, and parks them in a per-session READY pool
+(`src/egress-ingress.ts`). Each connection presents a HELLO carrying the
+session id, exclave id, the per-session 256-bit token (compared
+timing-safe), the grant expiry and the Hub boot id; a valid HELLO is answered
+`READY`. The per-session loopback CONNECT proxy (`src/connect-proxy.ts`,
+random Basic credentials generated at openSession, 407 without them) claims one
+READY connection per browser stream, sends `OPEN {host,port}`, and pipes raw
+bytes once the exclave answers `OK` — native TCP backpressure and half-close,
+no custom framing on the data path. A stale READY socket (NAT-killed) is
+retried on the next READY connection up to 2 attempts within the open timeout,
+then the proxy answers 502.
+
+`docker-entrypoint.sh` applies a **fail-closed egress lockdown** before
+exec'ing the navigator: the OUTPUT chain default-drops everything
+(`-P OUTPUT DROP`) except loopback and replies on the two inbound service
+ports (recognized by source port `--sport 9300`/`--sport 9444`, no conntrack
+dependency), and rejects all UDP outright. The navigator initiates NO
+outbound connection — the browser's traffic leaves through the exclave, not
+from this host. Every rule is verified after application; any failure exits
+non-zero. The compose service must grant `cap_add: NET_ADMIN`. This
+complements the browser-level `block_webrtc: true` launch option.
 
 ## Security notes
 
@@ -161,6 +187,13 @@ service must grant `cap_add: NET_ADMIN`. This complements the browser-level
   per-context one, so a session's egress path and identity are fixed for its
   lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to ip-echo
   services through the proxy and fail on the egress allowlist.
+- **The egress token never appears in logs**: HELLO rejections log event names
+  and error codes only; the per-session token is compared timing-safe inside
+  the TLS tunnel and is never written to stdout.
+- **The exclave pins the ingress SPKI**: the grant carries the RFC 7469 SPKI
+  pin of the ingress certificate; the exclave verifies it after the TLS
+  handshake (chain validation is off — the pin IS the identity). The ingress
+  must therefore never be TLS-terminated at a load balancer.
 - **RAM-only contexts**; the temp Playwright profile dir is removed on
   `browser.close()` (verified in the spike). `close`/`kill`/`SIGTERM` all tear
   sessions down.

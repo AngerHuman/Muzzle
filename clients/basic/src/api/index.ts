@@ -200,6 +200,13 @@ export abstract class Api {
   /** `browser.close`: destroy the context; also accepts terminated sessions. */
   abstract browserClose(sessionId: string): Promise<BrowserCloseResult>;
 
+  /**
+   * Stop every live browser egress tunnel (TcpApi only; other Api
+   * implementations have none). Called on session terminal/closed, on exit
+   * and before a self-update exec, so no tunnel outlives the process.
+   */
+  stopAllEgress?(reason?: string): void;
+
   // --- sudo gate (Phase 3) ---------------------------------------------------
 
   /** The `sudo.request` op: `idempotencyKey` dedupes a retry of the same row. */

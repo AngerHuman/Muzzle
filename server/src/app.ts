@@ -20,12 +20,7 @@ import {
   PairingCodes,
   registerAuthRoutes,
 } from "./features/auth";
-import {
-  BrowserService,
-  createBrowserOpsHandler,
-  EgressGateway,
-  NavigatorClient,
-} from "./features/browser";
+import { BrowserService, createBrowserOpsHandler, NavigatorClient } from "./features/browser";
 import {
   BuildQueue,
   createExclaveUpdateOpsHandler,
@@ -90,7 +85,6 @@ export interface MuzzleServer {
   exclaveTransport: ExclaveTcpTransport;
   /** POC navigator handles; null when the feature is disabled. Exposed for tests. */
   browserService: BrowserService | null;
-  browserGateway: EgressGateway | null;
   server: Bun.Server<SocketData>;
   stop(): Promise<void>;
 }
@@ -159,7 +153,6 @@ interface ServerHandle {
   stopSudoExpiry: () => void;
   stopSources: () => void;
   browserService: BrowserService | null;
-  browserGateway: EgressGateway | null;
 }
 
 /**
@@ -183,10 +176,9 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopPairingBanner();
   handle.stopLogPrune();
   handle.stopSources();
-  // Browser sessions first: their teardown closes navigator contexts and egress
-  // channels while the rest of the server is still up.
+  // Browser sessions first: their teardown closes navigator contexts (and
+  // with them the ingress pools) while the rest of the server is still up.
   await handle.browserService?.stop();
-  await handle.browserGateway?.stop();
   await handle.exclaveTransport.shutdown();
   // The expiry coordinator stops after the transport drain, not before: sudo
   // ops still draining can arm it, and a timer armed here would fire into
@@ -389,19 +381,21 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
   // Disabled by default: the handler then advertises no browser.* capability
   // and answers browser_disabled. Enabled but missing its mandatory pieces
-  // (navigator URL/token, channel certs) fails startup loudly instead of failing
-  // at op time; an empty allowlist stays fail-closed (deny all) with a warning.
+  // (navigator URL/token, egress ingress endpoint + SPKI pin) fails startup
+  // loudly instead of failing at op time; an empty allowlist stays
+  // fail-closed (deny all) with a warning.
   let browserService: BrowserService | null = null;
-  let browserGateway: EgressGateway | null = null;
   if (config.browserEnabled) {
     const navigatorUrl = config.navigatorUrl;
     const navigatorToken = config.navigatorToken;
-    const channelCertsDir = config.browserChannelCertsDir;
     const missing: string[] = [];
     if (!navigatorUrl) missing.push("MUZZLE_NAVIGATOR_URL");
     if (!navigatorToken) missing.push("MUZZLE_NAVIGATOR_TOKEN");
-    if (!channelCertsDir) missing.push("MUZZLE_BROWSER_CHANNEL_CERTS_DIR");
-    if (missing.length > 0 || !navigatorUrl || !navigatorToken || !channelCertsDir) {
+    if (!config.browserEgressIngressHost) missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_HOST");
+    if (!config.browserEgressIngressSpkiPin) {
+      missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN");
+    }
+    if (missing.length > 0 || !navigatorUrl || !navigatorToken) {
       throw new Error(
         `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/navigator.md)`,
       );
@@ -412,24 +406,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           "browser egress denies every host until the allowlist is set.",
       );
     }
-    browserGateway = new EgressGateway({
-      certsDir: channelCertsDir,
-      channelHost: config.browserChannelBind,
-      channelPort: config.browserChannelPort,
-      proxyHost: config.browserProxyBind,
-    });
-    const channelPort = await browserGateway.start();
-    console.log(
-      `[muzzle-server] browser egress channel listener on ${config.browserChannelBind}:${channelPort}`,
-    );
     browserService = new BrowserService({
       config,
-      gateway: browserGateway,
       navigator: new NavigatorClient(navigatorUrl, navigatorToken, 60_000, {
         caCertPath: config.navigatorCaCert,
       }),
     });
     browserService.start();
+    console.log(
+      `[muzzle-server] browser egress grant endpoint ${config.browserEgressIngressHost}:${config.browserEgressIngressPort}`,
+    );
   }
   const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
   const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps], config);
@@ -639,7 +625,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     exclaveTcpPort,
     exclaveTransport,
     browserService,
-    browserGateway,
     server,
     stop: () =>
       stopMuzzleServer(
@@ -656,7 +641,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
             providers.dispose();
           },
           browserService,
-          browserGateway,
         },
         stopFlag,
       ),

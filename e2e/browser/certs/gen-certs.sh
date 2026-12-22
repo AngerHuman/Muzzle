@@ -1,46 +1,28 @@
 #!/usr/bin/env bash
 # Test-only cert generation for the browser e2e suite egress path.
 #
-# Running the script directly generates the shared PKI into the target dir
-# ($1, default ./e2e/.browser-state/certs), idempotently (existing files are kept):
+# Running the script generates the shared PKI into the target dir
+# ($1, default ./e2e/.browser-state/certs), idempotently (existing files are
+# kept):
 #   ca.key / ca.crt                   POC root CA
-#   gateway.key / gateway.crt         CN=gateway, SAN DNS:localhost,IP:127.0.0.1
-#                                     (signed by the CA; the connector dials with
-#                                     servername "localhost", TLSv1.3+)
+#   navigator.key / navigator.crt     CN=navigator, SAN DNS:navigator,
+#                                     DNS:localhost, IP:127.0.0.1 (signed by
+#                                     the CA). Serves BOTH the HTTPS control
+#                                     channel (:9300) and the egress ingress
+#                                     (:9444) — the ingress falls back to the
+#                                     control identity when no separate
+#                                     NAVIGATOR_EGRESS_TLS_KEY/CERT is set.
+#   ingress.spki.pin                  "sha256/<base64>" SPKI pin of
+#                                     navigator.crt — the value the e2e
+#                                     harness passes to the Hub as
+#                                     MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN
+#                                     (the exclave agent pins it on every
+#                                     ingress TLS connection).
 #   target.key / target.crt           CN=login.poc.test, SAN DNS:login.poc.test
 #                                     (signed by the CA)
-#   navigator.key / navigator.crt     CN=navigator, SAN DNS:navigator,IP:127.0.0.1
-#                                     (signed by the CA; P1-20 HTTPS control channel)
-#
-# Connector identities are NOT generated here: the e2e suite calls
-#   gen_connector_cert <certs-dir> <exclaveId>
-# per run (e.g. by sourcing this script), which creates
-# connector-<exclaveId>.key / connector-<exclaveId>.crt with CN=<exclaveId>
-# signed by the CA — the gateway checks peer cert CN === hello.exclaveId.
 #
 # Not for production.
 set -euo pipefail
-
-# Generate (or keep) the mTLS client identity for one exclave.
-# Requires ca.crt/ca.key to already exist in the certs dir.
-gen_connector_cert() {
-  local dir="$1"
-  local exclave_id="$2"
-  local key="$dir/connector-$exclave_id.key"
-  local crt="$dir/connector-$exclave_id.crt"
-  local csr="$dir/connector-$exclave_id.csr"
-  if [[ -f "$key" && -f "$crt" ]]; then
-    echo "connector cert for $exclave_id already exists in $dir — skipping"
-    return 0
-  fi
-  mkdir -p "$dir"
-  openssl req -newkey rsa:2048 -keyout "$key" -out "$csr" -nodes \
-    -subj "/CN=$exclave_id" 2>/dev/null
-  openssl x509 -req -in "$csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial \
-    -out "$crt" -days 30 2>/dev/null
-  rm -f "$csr"
-  echo "connector cert for $exclave_id written to $dir"
-}
 
 main() {
   local dir="${1:-./e2e/.browser-state/certs}"
@@ -51,13 +33,25 @@ main() {
       -subj "/CN=poc-egress-ca" 2>/dev/null
   fi
 
-  if [[ ! -f "$dir/gateway.crt" ]]; then
-    openssl req -newkey rsa:2048 -keyout "$dir/gateway.key" -out "$dir/gateway.csr" -nodes \
-      -subj "/CN=gateway" 2>/dev/null
-    openssl x509 -req -in "$dir/gateway.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
-      -CAcreateserial -out "$dir/gateway.crt" -days 30 \
-      -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1") 2>/dev/null
-    rm -f "$dir/gateway.csr"
+  # Navigator identity: control channel + egress ingress (shared cert; the
+  # SPKI pin below is what the exclave pins on the ingress).
+  if [[ ! -f "$dir/navigator.crt" ]]; then
+    openssl req -newkey rsa:2048 -keyout "$dir/navigator.key" -out "$dir/navigator.csr" -nodes \
+      -subj "/CN=navigator" 2>/dev/null
+    openssl x509 -req -in "$dir/navigator.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+      -CAcreateserial -out "$dir/navigator.crt" -days 30 \
+      -extfile <(printf "subjectAltName=DNS:navigator,DNS:localhost,IP:127.0.0.1") 2>/dev/null
+    rm -f "$dir/navigator.csr"
+  fi
+
+  # RFC 7469 SPKI pin of the navigator certificate (survives cert reissue
+  # with the same key). This is the grant's ingressSpkiPin in the e2e stack.
+  if [[ ! -f "$dir/ingress.spki.pin" ]]; then
+    local pin
+    pin="$(openssl x509 -in "$dir/navigator.crt" -pubkey -noout \
+      | openssl pkey -pubin -outform DER 2>/dev/null \
+      | openssl dgst -sha256 -binary | openssl base64)"
+    printf 'sha256/%s' "$pin" > "$dir/ingress.spki.pin"
   fi
 
   if [[ ! -f "$dir/target.crt" ]]; then
@@ -69,20 +63,7 @@ main() {
     rm -f "$dir/target.csr"
   fi
 
-  # P1-20: navigator control channel TLS cert (HTTPS between Hub and navigator).
-  if [[ ! -f "$dir/navigator.crt" ]]; then
-    openssl req -newkey rsa:2048 -keyout "$dir/navigator.key" -out "$dir/navigator.csr" -nodes \
-      -subj "/CN=navigator" 2>/dev/null
-    openssl x509 -req -in "$dir/navigator.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
-      -CAcreateserial -out "$dir/navigator.crt" -days 30 \
-      -extfile <(printf "subjectAltName=DNS:navigator,DNS:localhost,IP:127.0.0.1") 2>/dev/null
-    rm -f "$dir/navigator.csr"
-  fi
-
   echo "certs written to $dir"
 }
 
-# When sourced, only define gen_connector_cert; when executed, run main.
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  main "$@"
-fi
+main "$@"

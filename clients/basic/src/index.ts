@@ -214,7 +214,7 @@ function getState() {
 
 // Bootstrap: the WS session connects (and retries) in the background while
 // stdio stays free to answer initialize/tools immediately.
-const { config, session, tools, updater, runtime } = getState();
+const { api, config, session, tools, updater, runtime } = getState();
 const handler: McpHandler = createMcpHandler({
   tools,
   log,
@@ -269,7 +269,11 @@ async function tryActivate(): Promise<void> {
       tools
         .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
         .map((tool) => tool.drainPendingReports()),
-    stopSession: () => session.stop(),
+    stopSession: () => {
+      // Self-update: no egress tunnel may outlive this image.
+      api.stopAllEgress?.("self-update");
+      return session.stop();
+    },
     abortPending: (reason) => handler.abortAll(reason),
     // Polls rather than awaits one snapshot: a call that arrives after the
     // abort is still a call the exec must not replace, and it fails fast on the
@@ -379,6 +383,7 @@ for await (const line of readLines(Bun.stdin.stream(), {
 // leave the kernel before exiting.
 clearInterval(activationTimer);
 updater?.stop();
+api.stopAllEgress?.("stdin_closed");
 handler.abortAll("stdin_closed");
 // The grace matches the executor's own SIGTERM→SIGKILL window plus the
 // abort backstop, so a cancelled sudo_exec can still be reaped (and its

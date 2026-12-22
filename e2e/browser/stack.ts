@@ -1,8 +1,9 @@
 /**
  * Stack helpers for the browser e2e suite (e2e/browser.e2e.ts):
- * state prep (certs, fpgen model), compose bring-up/teardown against the root
- * docker-compose.yml combined with the test-only
- * e2e/browser/compose.override.yml overlay, and health/log probes.
+ * state prep (certs + ingress SPKI pin, fpgen model), compose bring-up /
+ * teardown against the root docker-compose.yml combined with the test-only
+ * e2e/browser/compose.override.yml overlay, grant handoff to the exclave
+ * agent container, and health/log probes.
  *
  * Run from the repo root via `bun run test:e2e:browser`. The suite never
  * touches the host Camoucat cache (mounted read-only into the navigator) and
@@ -10,6 +11,13 @@
  * state (muzzle.db, server certs, artifacts) lives in e2e/.browser-state/data
  * — the overlay replaces the root compose's ./data:/app/data bind, so the
  * repo ./data is never read or written and every run starts fresh.
+ *
+ * Grant handoff: the host-side driver receives the grant inside the internal
+ * browser.open op result and writes it to <state>/grants/grant-<sessionId>.json;
+ * the exclave agent container (the exclave-host stand-in) picks it up, runs
+ * the real EgressManager and writes <state>/ready-<sessionId> once the READY
+ * pool is up. In production the grant travels directly over the mTLS ops wire
+ * to the exclave client's TcpApi (unit-tested in clients/basic/src/api).
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -18,7 +26,7 @@ import path from "node:path";
 export const repoRoot = path.resolve(import.meta.dir, "../..");
 export const stateDir = path.join(repoRoot, "e2e/.browser-state");
 export const certsDir = path.join(stateDir, "certs");
-export const leaseDir = path.join(stateDir, "leases");
+export const grantsDir = path.join(stateDir, "grants");
 export const fpgenDir = path.join(stateDir, "fpgen");
 /** The test Hub's persistent state (muzzle.db, certs, artifacts) — the e2e
  *  overlay mounts this at /app/data, REPLACING the root compose's repo
@@ -27,10 +35,9 @@ export const dataDir = path.join(stateDir, "data");
 /**
  * P0-11 residual: target-only cert directory. The target service mounts ONLY
  * this directory (containing just target.crt + target.key), never the full
- * state dir — so it cannot read the CA key, Hub lease tokens, gateway certs,
- * or connector identities. Production separation: lease/cert material lives
- * exclusively on the Hub and connector hosts; a target server only ever sees
- * its own TLS identity.
+ * state dir — so it cannot read the CA key, the navigator identity, or grant
+ * tokens. Production separation: cert material lives exclusively on the Hub
+ * and navigator hosts; a target server only ever sees its own TLS identity.
  */
 export const targetCertDir = path.join(stateDir, "target-certs");
 
@@ -42,12 +49,19 @@ export const NAVIGATOR_TOKEN = process.env.MUZZLE_NAVIGATOR_TOKEN ?? "browser-e2
 export const TARGET_PASSWORD = "s3cret]poc[pass";
 export const TARGET_URL = "https://login.poc.test/";
 export const DISALLOWED_URL = "https://disallowed.example/";
+/** The exclave agent's static IP on target_net — the only peer the target may see. */
+export const EXCLAVE_TARGET_IP = process.env.MUZZLE_BROWSER_EXCLAVE_TARGET_IP ?? "172.30.0.11";
 
 /** Isolated compose project so the suite never collides with a dev deployment. */
 const PROJECT = "muzzle-browser-e2e";
 
 const CAMOUCAT_ENTRY =
   process.env.CAMOUCAT_ENTRY ?? path.join(repoRoot, "navigator/node_modules/camoucat/index.js");
+
+/** The ingress SPKI pin computed by gen-certs.sh (pin of navigator.crt). */
+export function ingressSpkiPin(): string {
+  return fs.readFileSync(path.join(certsDir, "ingress.spki.pin"), "utf8").trim();
+}
 
 function composeEnv(): NodeJS.ProcessEnv {
   return {
@@ -58,7 +72,10 @@ function composeEnv(): NodeJS.ProcessEnv {
     MUZZLE_TCP_PORT: String(HUB_TCP_PORT),
     BROWSER_E2E_STATE_DIR: stateDir,
     BROWSER_E2E_TARGET_CERT_DIR: targetCertDir,
+    BROWSER_E2E_INGRESS_SPKI_PIN: ingressSpkiPin(),
     CAMOUCAT_FPGEN_DIR: fpgenDir,
+    // Keep the e2e published ingress port away from a dev deployment's 9444.
+    MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT: "19444",
   };
 }
 
@@ -118,12 +135,12 @@ export async function waitFor(
 export function prepState(): void {
   removeState();
   fs.mkdirSync(certsDir, { recursive: true });
-  fs.mkdirSync(leaseDir, { recursive: true });
+  fs.mkdirSync(grantsDir, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
   sh(`bash e2e/browser/certs/gen-certs.sh ${JSON.stringify(certsDir)}`);
   // P0-11 residual: prepare the target-only cert dir — the target service
   // mounts ONLY this, never the full state dir (which contains the CA key,
-  // Hub lease tokens, gateway certs and connector identities).
+  // the navigator identity and grant tokens).
   fs.mkdirSync(targetCertDir, { recursive: true });
   fs.copyFileSync(path.join(certsDir, "target.crt"), path.join(targetCertDir, "target.crt"));
   fs.copyFileSync(path.join(certsDir, "target.key"), path.join(targetCertDir, "target.key"));
@@ -132,7 +149,7 @@ export function prepState(): void {
 }
 
 /**
- * The navigator has no internet route, so the fpgen model must be pre-provisioned.
+ * The navigator has no outbound route, so the fpgen model must be pre-provisioned.
  * Fetch it on the host (which has network + the browser cache) straight into
  * e2e/.browser-state/fpgen via a throwaway headless launch.
  */
@@ -160,12 +177,39 @@ export function prepFpgenModel(): void {
   });
 }
 
-/** Connector client cert (CN = exclave id) into the shared state dir. */
-export function genConnectorCert(exclaveId: string): void {
-  sh(
-    `cd ${JSON.stringify(certsDir)} && ` +
-      `openssl req -newkey rsa:2048 -keyout connector-${exclaveId}.key -out connector-${exclaveId}.csr -nodes -subj "/CN=${exclaveId}" 2>/dev/null && ` +
-      `openssl x509 -req -in connector-${exclaveId}.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out connector-${exclaveId}.crt -days 2 2>/dev/null`,
+// ---------------------------------------------------------------------------
+// Grant handoff (host driver -> exclave agent container)
+// ---------------------------------------------------------------------------
+
+/** Drop a grant file for the exclave agent (after browser.open). */
+export function writeGrant(sessionId: string, grant: unknown): void {
+  fs.writeFileSync(path.join(grantsDir, `grant-${sessionId}.json`), JSON.stringify(grant, null, 2));
+}
+
+/** Remove a grant file (after browser.close) — the agent stops the manager. */
+export function removeGrant(sessionId: string): void {
+  fs.rmSync(path.join(grantsDir, `grant-${sessionId}.json`), { force: true });
+}
+
+export function readyMarkerExists(sessionId: string): boolean {
+  return fs.existsSync(path.join(stateDir, `ready-${sessionId}`));
+}
+
+/** Wait for the exclave agent's READY marker (the tunnel is up). */
+export async function waitForTunnelReady(sessionId: string, timeoutMs = 60_000): Promise<void> {
+  await waitFor(
+    () => Promise.resolve(readyMarkerExists(sessionId)),
+    timeoutMs,
+    `tunnel ready ${sessionId}`,
+  );
+}
+
+/** Wait for the READY marker to disappear (revoke / restart propagated). */
+export async function waitForTunnelDown(sessionId: string, timeoutMs = 60_000): Promise<void> {
+  await waitFor(
+    () => Promise.resolve(!readyMarkerExists(sessionId)),
+    timeoutMs,
+    `tunnel down ${sessionId}`,
   );
 }
 
@@ -221,4 +265,20 @@ export function hubToNavigatorHealthStatus(): string {
     "-e",
     `fetch("https://navigator:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" }, tls: { ca: Bun.file("/state/certs/ca.crt") } }).then(r => console.log(r.status)).catch(e => console.log("ERR " + e.message))`,
   ).trim();
+}
+
+/**
+ * The per-session loopback CONNECT proxy port of a session, from the
+ * navigator's structured logs ("egress.proxy.listening" lines carry the
+ * sessionId). Returns 0 when not found.
+ */
+export function navigatorProxyPort(sessionId: string): number {
+  const logs = compose("logs", "--no-color", "navigator");
+  for (const line of logs.split("\n")) {
+    if (!line.includes('"event":"egress.proxy.listening"')) continue;
+    if (!line.includes(`"sessionId":"${sessionId}"`)) continue;
+    const match = /"port":(\d+)/.exec(line);
+    if (match?.[1] !== undefined) return Number(match[1]);
+  }
+  return 0;
 }

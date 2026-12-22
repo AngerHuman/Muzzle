@@ -1,12 +1,15 @@
 /**
  * POC browser ops tests: full in-process stack (real Hub server with
- * the browser feature enabled, real egress gateway, test connector, fake
- * navigator control API) driven through the real exclave mTLS ops wire path.
+ * the browser feature enabled, fake navigator control API) driven through
+ * the real exclave mTLS ops wire path. The egress data path itself (grant
+ * consumption, READY pool, policy dialer) is covered by the navigator and
+ * clients/basic unit tests and the compose e2e suite.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { EgressGrant } from "@muzzle/protocol/egress-policy";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
 import { insertBindingRow } from "../src/features/external/repository";
@@ -14,13 +17,7 @@ import { insertSecretRow } from "../src/features/secrets/repository";
 import { validateSecretCreate } from "../src/features/secrets/validation";
 import { insertSourceRow } from "../src/features/sources/repository";
 import { validateSourceCreate } from "../src/features/sources/validation";
-import {
-  type FakeNavigator,
-  genBrowserCerts,
-  genConnectorCert,
-  startFakeNavigator,
-  TestConnector,
-} from "./browser-helpers";
+import { type FakeNavigator, startFakeNavigator } from "./browser-helpers";
 import {
   type MockExclaveCredentials,
   makeTestServer,
@@ -35,13 +32,14 @@ const NAVIGATOR_TOKEN = "test-navigator-token";
 const ALLOWLIST = ["login.test", "example.com"];
 const OPT_IN = ["poc-login"];
 const SECRET_PASSWORD = "s3cret-poc-password";
+const INGRESS_HOST = "navigator.test";
+const INGRESS_PORT = 9444;
+const INGRESS_SPKI_PIN = "sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw==";
 
 interface BrowserStack {
   ctx: TestContext;
   navigator: FakeNavigator;
   dir: string;
-  certsDir: string;
-  leaseDir: string;
   creds: MockExclaveCredentials;
   conn: TcpConnection;
   welcome: { capabilities: readonly string[]; sessionId: string };
@@ -81,9 +79,6 @@ async function callOp(
 
 async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise<BrowserStack> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-browser-ops-"));
-  const certsDir = path.join(dir, "certs");
-  const leaseDir = path.join(dir, "leases");
-  genBrowserCerts(certsDir, []);
   const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
   const ctx = await makeTestServer({
     browserEnabled: true,
@@ -93,12 +88,9 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
     browserAllowInsecureNavigator: true,
     browserAllowlist: ALLOWLIST,
     browserOptInSecrets: OPT_IN,
-    browserChannelCertsDir: certsDir,
-    browserChannelBind: "127.0.0.1",
-    browserChannelPort: 0,
-    browserProxyBind: "127.0.0.1",
-    browserProxyAdvertiseHost: "127.0.0.1",
-    browserLeaseDir: leaseDir,
+    browserEgressIngressHost: INGRESS_HOST,
+    browserEgressIngressPort: INGRESS_PORT,
+    browserEgressIngressSpkiPin: INGRESS_SPKI_PIN,
     browserSessionIdleMs: 600_000,
     browserHealthMs: 60_000,
     ...overrides,
@@ -106,14 +98,11 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
   await ctx.login();
   const built = await ctx.buildMockExclave();
   const creds = built.credentials;
-  genConnectorCert(certsDir, creds.exclaveId);
   const { connection, welcome } = await openExclave(ctx, creds);
   const stack: BrowserStack = {
     ctx,
     navigator,
     dir,
-    certsDir,
-    leaseDir,
     creds,
     conn: connection,
     welcome,
@@ -208,45 +197,41 @@ function insertExternalLoginSecret(
 
 interface OpenedSession {
   sessionId: string;
-  token: string;
-  proxyPort: number;
-  connector: TestConnector;
+  grant: EgressGrant;
 }
 
-/** browser.open + lease file + test connector channel up. */
+/**
+ * browser.open: asserts the grant shape delivered in the internal op result
+ * and the egress registration the Hub sent to the navigator.
+ */
 async function openSession(stack: BrowserStack): Promise<OpenedSession> {
   const res = await callOp(stack.conn, "browser.open", {});
   expect(res.type).toBe(MESSAGE_TYPE.RESULT);
   const sessionId = res.result.sessionId as string;
-  const leaseFile = path.join(stack.leaseDir, `${stack.creds.exclaveId}.json`);
-  const lease = JSON.parse(fs.readFileSync(leaseFile, "utf8")) as {
-    exclaveId: string;
-    sessions: Array<{
-      sessionId: string;
-      token: string;
-      allowlist: string[];
-      allowedPorts: number[];
-    }>;
-  };
-  expect(lease.exclaveId).toBe(stack.creds.exclaveId);
-  const entry = lease.sessions.find((s) => s.sessionId === sessionId);
-  expect(entry).toBeDefined();
-  expect(entry?.allowedPorts).toEqual([443]);
-  const gatewaySession = stack.ctx.instance.browserGateway?.getSession(sessionId);
-  const proxyPort = gatewaySession?.proxyPort ?? 0;
-  expect(proxyPort).toBeGreaterThan(0);
-  const connector = new TestConnector({
-    exclaveId: stack.creds.exclaveId,
-    sessionId,
-    token: entry?.token ?? "",
-    allowlist: ALLOWLIST,
-    allowedPorts: [443],
-    certsDir: stack.certsDir,
-    gwHost: "127.0.0.1",
-    gwPort: stack.ctx.instance.browserGateway?.channelPort ?? 0,
-  });
-  await connector.connect();
-  return { sessionId, token: entry?.token ?? "", proxyPort, connector };
+  const grant = res.result.grant as EgressGrant;
+  // Grant shape: everything the exclave needs to dial the navigator ingress.
+  expect(grant.sessionId).toBe(sessionId);
+  expect(grant.exclaveId).toBe(stack.creds.exclaveId);
+  expect(grant.token).toMatch(/^[0-9a-f]{64}$/);
+  expect(grant.grantExpiresAt).toBeGreaterThan(Date.now());
+  expect(grant.hubBootId).toBe(stack.ctx.instance.browserService?.bootId ?? "");
+  expect(grant.ingressHost).toBe(INGRESS_HOST);
+  expect(grant.ingressPort).toBe(INGRESS_PORT);
+  expect(grant.ingressSpkiPin).toBe(INGRESS_SPKI_PIN);
+  expect(grant.allowlist).toEqual(ALLOWLIST);
+  expect(grant.allowedPorts).toEqual([443]);
+  // The navigator received the matching egress registration (same token,
+  // expiry and boot id) — and no proxy URL anymore.
+  const openBody = stack.navigator.openBodies.at(-1) as Record<string, unknown>;
+  expect(openBody.sessionId).toBe(sessionId);
+  expect(openBody.exclaveId).toBe(stack.creds.exclaveId);
+  expect(openBody.token).toBe(grant.token);
+  expect(openBody.grantExpiresAt).toBe(grant.grantExpiresAt);
+  expect(openBody.hubBootId).toBe(grant.hubBootId);
+  expect(openBody.allowlist).toEqual(ALLOWLIST);
+  expect(openBody.allowedPorts).toEqual([443]);
+  expect(openBody.proxyUrl).toBeUndefined();
+  return { sessionId, grant };
 }
 
 function opsLogRows(
@@ -275,8 +260,6 @@ describe("fail-closed defaults", () => {
       ctx,
       navigator: null as unknown as FakeNavigator,
       dir: "",
-      certsDir: "",
-      leaseDir: "",
       creds: null as unknown as MockExclaveCredentials,
       conn: null as unknown as TcpConnection,
       welcome: { capabilities: [], sessionId: "" },
@@ -303,32 +286,40 @@ describe("fail-closed defaults", () => {
   });
 
   test("enabled without navigator config fails startup loudly", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-browser-misconf-"));
-    const certsDir = path.join(dir, "certs");
-    genBrowserCerts(certsDir, []);
     await expect(
       makeTestServer({
         browserEnabled: true,
-        browserChannelCertsDir: certsDir,
         browserAllowlist: ALLOWLIST,
+        browserEgressIngressHost: INGRESS_HOST,
+        browserEgressIngressSpkiPin: INGRESS_SPKI_PIN,
       }),
     ).rejects.toThrow(/MUZZLE_NAVIGATOR_URL/);
-    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("enabled without the egress ingress endpoint fails startup loudly", async () => {
+    const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
+    try {
+      await expect(
+        makeTestServer({
+          browserEnabled: true,
+          navigatorUrl: navigator.url,
+          navigatorToken: NAVIGATOR_TOKEN,
+          browserAllowInsecureNavigator: true,
+          browserAllowlist: ALLOWLIST,
+        }),
+      ).rejects.toThrow(/MUZZLE_BROWSER_EGRESS_INGRESS_HOST/);
+    } finally {
+      await navigator.stop();
+    }
   });
 });
 
 describe("browser.open", () => {
-  test("binds the session to exclave + hub session, writes the lease, opens the navigator context", async () => {
+  test("binds the session to exclave + hub session and issues the egress grant", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
-    // Navigator received exactly one open with the per-session proxy URL.
+    // Navigator received exactly one open with the egress registration.
     expect(stack.navigator.openBodies.length).toBe(1);
-    const openBody = stack.navigator.openBodies[0] as Record<string, unknown>;
-    expect(openBody.sessionId).toBe(opened.sessionId);
-    // P1-20: the proxy URL embeds per-session Basic auth credentials.
-    const proxyUrl = String(openBody.proxyUrl);
-    expect(proxyUrl).toMatch(/^http:\/\/u_[0-9a-f]+:[0-9a-f]+@127\.0\.0\.1:\d+$/);
-    expect(proxyUrl).toContain(`:${opened.proxyPort}`);
     // The service registry carries the binding.
     const service = stack.ctx.instance.browserService;
     const bound = service?.listSessions().find((s) => s.sessionId === opened.sessionId);
@@ -338,7 +329,10 @@ describe("browser.open", () => {
     expect(
       service?.getForCaller(opened.sessionId, stack.creds.exclaveId, bound?.hubSessionId ?? ""),
     ).not.toBeNull();
-    opened.connector.destroy();
+    // The grant token never lands in the ops audit log.
+    for (const row of opsLogRows(stack, "browser.%")) {
+      expect(row.params).not.toContain(opened.grant.token);
+    }
   });
 
   test("session caps: global and per-exclave limits fail closed with rate_limited", async () => {
@@ -348,7 +342,6 @@ describe("browser.open", () => {
     const second = await callOp(stack.conn, "browser.open", {});
     expect(second.type).toBe(MESSAGE_TYPE.ERROR);
     expect(second.code).toBe("rate_limited");
-    first.connector.destroy();
   });
 
   test("session caps: per-exclave limit fails closed with rate_limited", async () => {
@@ -360,7 +353,6 @@ describe("browser.open", () => {
     const second = await callOp(stack.conn, "browser.open", {});
     expect(second.type).toBe(MESSAGE_TYPE.ERROR);
     expect(second.code).toBe("rate_limited");
-    first.connector.destroy();
   });
 });
 
@@ -400,7 +392,6 @@ describe("browser.navigate policy", () => {
     });
     expect(ok.type).toBe(MESSAGE_TYPE.RESULT);
     expect(ok.result.title).toBe("Fake Title");
-    opened.connector.destroy();
   });
 });
 
@@ -420,7 +411,10 @@ describe("session binding", () => {
     expect(
       service?.getForCaller(opened.sessionId, stack.creds.exclaveId, bound?.hubSessionId ?? ""),
     ).not.toBeNull();
-    opened.connector.destroy();
+    // The grant token never lands in the ops audit log.
+    for (const row of opsLogRows(stack, "browser.%")) {
+      expect(row.params).not.toContain(opened.grant.token);
+    }
   });
 
   test("another exclave cannot use the session", async () => {
@@ -435,7 +429,6 @@ describe("session binding", () => {
     expect(res.code).toBe("session_not_found");
     second.connection.close();
     await second.connection.closed.catch(() => {});
-    opened.connector.destroy();
   });
 
   test("an unknown session id answers session_not_found", async () => {
@@ -476,7 +469,6 @@ describe("snapshot and act are action-only", () => {
       ref: "e1",
     });
     expect(click.type).toBe(MESSAGE_TYPE.RESULT);
-    opened.connector.destroy();
   });
 });
 
@@ -525,7 +517,6 @@ describe("browser.fill_secret", () => {
     for (const line of logs) {
       expect(line).not.toContain(SECRET_PASSWORD);
     }
-    opened.connector.destroy();
   });
 
   test("refuses a secret that is not opted in", async () => {
@@ -543,7 +534,6 @@ describe("browser.fill_secret", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("secret_not_opted_in");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 
   test("fails closed before any navigation (no session host yet)", async () => {
@@ -557,7 +547,6 @@ describe("browser.fill_secret", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("not_allowed");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 
   test("a secret with TOTP material fails as needing a human", async () => {
@@ -575,7 +564,6 @@ describe("browser.fill_secret", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("human_required");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 
   test("ref target requires the field companion", async () => {
@@ -593,7 +581,6 @@ describe("browser.fill_secret", () => {
     });
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("bad_request");
-    opened.connector.destroy();
   });
 
   test("TOCTOU: fill_secret uses the LIVE page URL, not the cached host", async () => {
@@ -617,7 +604,6 @@ describe("browser.fill_secret", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("not_allowed");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 
   test("TOCTOU: fill_secret denies when the live URL is non-HTTPS", async () => {
@@ -637,7 +623,6 @@ describe("browser.fill_secret", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("not_allowed");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 });
 
@@ -659,7 +644,6 @@ describe("browser.fill_secret — external (provider-bound) secrets", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("human_required");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 
   test("external secret whose source has no driver fails closed upstream_unavailable", async () => {
@@ -679,7 +663,6 @@ describe("browser.fill_secret — external (provider-bound) secrets", () => {
     // No value material and no raw provider payload in the error frame.
     expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 
   test("external secret denied by its allowed_domains → not_allowed", async () => {
@@ -697,7 +680,6 @@ describe("browser.fill_secret — external (provider-bound) secrets", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("not_allowed");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 
   test("external secret that is not opted in → secret_not_opted_in", async () => {
@@ -715,24 +697,19 @@ describe("browser.fill_secret — external (provider-bound) secrets", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("secret_not_opted_in");
     expect(stack.navigator.fillBodies.length).toBe(0);
-    opened.connector.destroy();
   });
 });
 
 describe("browser.close and lifecycle", () => {
-  test("close destroys the navigator context, the gateway session and the lease", async () => {
+  test("close destroys the navigator context (which revokes the ingress pool)", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
     const res = await callOp(stack.conn, "browser.close", { sessionId: opened.sessionId });
     expect(res.type).toBe(MESSAGE_TYPE.RESULT);
     expect(stack.navigator.closeCalls).toContain(opened.sessionId);
-    expect(stack.ctx.instance.browserGateway?.getSession(opened.sessionId)).toBeUndefined();
-    const leaseFile = path.join(stack.leaseDir, `${stack.creds.exclaveId}.json`);
-    expect(fs.existsSync(leaseFile)).toBe(false);
     const after = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
     expect(after.type).toBe(MESSAGE_TYPE.ERROR);
     expect(after.code).toBe("session_not_found");
-    opened.connector.destroy();
   });
 
   test("ending the hub tunnel session tears down the bound browser sessions", async () => {
@@ -748,7 +725,6 @@ describe("browser.close and lifecycle", () => {
     expect(stack.navigator.closeCalls).toContain(opened.sessionId);
     const rows = opsLogRows(stack, "browser.close");
     expect(rows.some((r) => r.params.includes("hub_session_end"))).toBe(true);
-    opened.connector.destroy();
   });
 
   test("navigator health loss marks sessions terminated and revokes egress", async () => {
@@ -763,8 +739,9 @@ describe("browser.close and lifecycle", () => {
     }
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("session_terminated");
-    expect(stack.ctx.instance.browserGateway?.getSession(opened.sessionId)).toBeUndefined();
-    opened.connector.destroy();
+    // The termination best-effort-closes the navigator context (revoking
+    // the ingress pool navigator-side).
+    expect(stack.navigator.closeCalls).toContain(opened.sessionId);
   });
 
   test("idle sessions are closed after the TTL", async () => {
@@ -775,7 +752,6 @@ describe("browser.close and lifecycle", () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     expect(stack.navigator.closeCalls).toContain(opened.sessionId);
-    opened.connector.destroy();
   });
 });
 
@@ -809,7 +785,6 @@ describe("audit policy", () => {
     expect(counts.get("browser.close")).toBe(1);
     expect(counts.get("browser.snapshot") ?? 0).toBe(0);
     expect(counts.get("browser.act") ?? 0).toBe(0);
-    opened.connector.destroy();
   });
 });
 
@@ -821,6 +796,5 @@ describe("browser.screenshot", () => {
     expect(res.type).toBe(MESSAGE_TYPE.RESULT);
     expect(res.result.mimeType).toBe("image/jpeg");
     expect(typeof res.result.imageBase64).toBe("string");
-    opened.connector.destroy();
   });
 });

@@ -11,15 +11,13 @@
     "navigator",
     "clients/basic",
     "clients/execd",
-    "clients/egress-connector",
     "scripts",
     "e2e",
     "web",
     "packages/protocol",
     "packages/tunnel",
     "packages/wire",
-    "packages/validator",
-    "packages/egress"
+    "packages/validator"
   ],
   "scripts": {
     "dev:server": "bun --watch server/src/index.ts",

@@ -28,8 +28,13 @@ services:
       #   MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN}"
       #   MUZZLE_NAVIGATOR_CA_CERT: "/run/navigator-tls/ca.crt"
       #   MUZZLE_BROWSER_ALLOWLIST: "example.com"
-      #   MUZZLE_BROWSER_CHANNEL_CERTS_DIR: "/run/navigator-tls"
-      #   MUZZLE_BROWSER_LEASE_DIR: "/app/data/leases"
+      #   MUZZLE_BROWSER_EGRESS_INGRESS_HOST: "navigator.example.com"
+      #     (the host EXCLAVES dial for the navigator egress ingress :9444 —
+      #      must be resolvable by the exclave, not by the Hub)
+      #   MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/..."
+      #     (SPKI pin of the navigator ingress TLS certificate; compute with
+      #      openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER |
+      #      openssl dgst -sha256 -binary | openssl base64)
       # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod)
     volumes:
       - ./data:/app/data
@@ -45,18 +50,33 @@ services:
 
   # Optional navigator (ticket
   # bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm): the Camoucat
-  # browser behind a per-session egress proxy, controlled by the Hub over a
-  # narrow authenticated control API and reached by the agent only through the
-  # browser.* ops. Starts ONLY with the "browser" profile AND the Hub-side
-  # MUZZLE_BROWSER_* configuration (see docs/design/navigator.md) — a
+  # browser behind a per-session loopback CONNECT proxy, controlled by the Hub
+  # over a narrow authenticated control API and reached by the agent only
+  # through the browser.* ops. Starts ONLY with the "browser" profile AND the
+  # Hub-side MUZZLE_BROWSER_* configuration (see docs/design/navigator.md) — a
   # plain `docker compose up` never starts it and the browser feature stays
-  # disabled. No published ports: the navigator is reachable only from the Hub
-  # over the internal navigator_net.
+  # disabled.
+  #
+  # Network shape (per-stream TLS egress):
+  # - navigator_net (internal): Hub -> navigator control API :9300 only.
+  # - egress_net: the dedicated ingress the EXCLAVE hosts dial OUT to
+  #   (TLS :9444, one connection per browser stream, READY pool). Published
+  #   on the host so real exclave hosts can reach it; TLS is NOT terminated
+  #   at any proxy so the SPKI pin in the grant holds.
+  # - The navigator initiates NO outbound connections: the entrypoint
+  #   default-drops OUTPUT (fail-closed) except loopback and replies on the
+  #   two inbound service ports, and rejects all UDP.
   navigator:
     build:
       context: .
       dockerfile: navigator/Dockerfile
     profiles: ["browser"]
+    ports:
+      # The dedicated egress ingress: exclave hosts dial OUT to this port
+      # (TLS, L4 passthrough — never terminate TLS at a load balancer or the
+      # SPKI pin in the grant breaks). Parameterized so a local dev setup can
+      # move it.
+      - "${MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT:-9444}:9444"
     environment:
       # Shared secret for the Hub<->navigator control channel. NO default:
       # the navigator refuses to start with an empty token (fail-closed).
@@ -64,6 +84,13 @@ services:
       # a real secret. Must match the Hub's MUZZLE_NAVIGATOR_TOKEN.
       NAVIGATOR_CONTROL_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-}"
       NAVIGATOR_PORT: "9300"
+      # Egress ingress (:9444): the dedicated TLS listener the exclave dials
+      # out to. TLS key/cert default to the control-channel identity; set
+      # NAVIGATOR_EGRESS_TLS_KEY/CERT for a separate identity (the Hub's
+      # MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN must match whichever cert is
+      # served here).
+      NAVIGATOR_EGRESS_INGRESS_PORT: "9444"
+      NAVIGATOR_EGRESS_INGRESS_HOST: "0.0.0.0"
       # P1-20: TLS for the Hub<->navigator control channel (carries secrets).
       # The navigator REFUSES to start without both key+cert unless
       # NAVIGATOR_ALLOW_INSECURE_HTTP=1 is set (dev-only). Production MUST
@@ -77,14 +104,17 @@ services:
       # fpgen fingerprint model, pre-provisioned on the host (the navigator has
       # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.
       CAMOUCAT_FPGEN_DATA: "/models/fpgen"
-    # The ONLY network of the navigator: internal navigator_net => no default
-    # route: no internet, no connector/target networks. Its only path out is
-    # the Hub's per-session CONNECT proxy on navigator_net.
+    # Networks: navigator_net (internal) carries ONLY the Hub control
+    # channel; egress_net carries the inbound exclave ingress. The
+    # entrypoint's OUTPUT default-drop makes the navigator unable to
+    # initiate any outbound connection on either network — its only path
+    # out is the tunnel the exclave initiates inbound on :9444.
     networks:
       navigator_net:
         ipv4_address: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
+      egress_net:
     cap_add:
-      - NET_ADMIN # entrypoint blocks all UDP egress (iptables/ip6tables REJECT)
+      - NET_ADMIN # entrypoint applies the egress lockdown (iptables/ip6tables)
     # P0-13 container hardening:
     # - shm_size 1gb: Firefox's default 64m /dev/shm causes tab crashes.
     # - mem_limit 4g: bounds the browser's memory; a runaway page cannot
@@ -129,7 +159,8 @@ services:
 
 networks:
   # Hub-side internal network for the optional navigator (profile
-  # "browser"). internal:true => the navigator has NO default route. The subnet
+  # "browser"). internal:true => no default route on this network; the
+  # control API :9300 is reachable only from the Hub. The subnet
   # and static IPs are parameterized so a colliding local Docker network can
   # be avoided by overriding the env vars.
   navigator_net:
@@ -137,3 +168,12 @@ networks:
     ipam:
       config:
         - subnet: "${MUZZLE_NAVIGATOR_NET_SUBNET:-172.28.0.0/24}"
+  # The dedicated egress ingress network (profile "browser"): exclave hosts
+  # reach the navigator's :9444 through it (published port above). NOT
+  # internal — real exclave hosts live outside compose — so the navigator
+  # has a default route here; the entrypoint's fail-closed OUTPUT
+  # default-drop is what prevents any outbound connection.
+  egress_net:
+    ipam:
+      config:
+        - subnet: "${MUZZLE_NAVIGATOR_EGRESS_NET_SUBNET:-172.32.0.0/24}"

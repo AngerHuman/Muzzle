@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@muzzle/protocol": "workspace:*",
     "@muzzle/validator": "workspace:*",
     "camoucat": "0.5.12",
     "playwright-core": "1.62.0"

@@ -1,3 +1,4 @@
+import type { EgressGrant } from "@muzzle/protocol/egress-policy";
 import type {
   SudoGrantEnvelope,
   SudoReportParams,
@@ -11,6 +12,7 @@ import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
 import type { ErrorMessage } from "@muzzle/wire";
 import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
+import { EgressManager, egressOptionsFromEnv } from "../egress/manager";
 import type { ExclaveEvent, ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
 import { parseUpdateChunk, parseUpdateManifest } from "../update/validate";
 import {
@@ -56,6 +58,24 @@ interface PendingOp {
 export interface TcpApiOptions {
   /** Per-op deadline; flat 10 s by default. */
   timeoutMs?: number;
+  /**
+   * Egress tunnel options for browser.open. Defaults read from the
+   * MUZZLE_EGRESS_* env (see egress/manager.ts). `createManager` is a test
+   * seam: the real EgressManager dials the navigator ingress over TLS.
+   */
+  egress?: {
+    poolSize?: number;
+    readyTimeoutMs?: number;
+    allowPrivateTargets?: boolean;
+    createManager?: (grant: EgressGrant) => EgressManagerLike;
+  };
+}
+
+/** The manager contract TcpApi relies on (EgressManager satisfies it). */
+export interface EgressManagerLike {
+  start(): void;
+  waitReady(timeoutMs: number): Promise<boolean>;
+  stop(reason?: string): void;
 }
 
 /** Deadline for one artifact chunk: generous, because it moves 48 KiB over the tunnel. */
@@ -78,6 +98,12 @@ export class TcpApi extends Api implements UpdateTransport {
   private readonly readyWaiters = new Set<(ready: boolean) => void>();
   private readonly timeoutMs: number;
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
+  /** Live egress tunnel managers, one per open browser session. */
+  private readonly egressManagers = new Map<string, EgressManagerLike>();
+  private readonly egressPoolSize: number;
+  private readonly egressReadyTimeoutMs: number;
+  private readonly egressAllowPrivateTargets: boolean;
+  private readonly createEgressManager: (grant: EgressGrant) => EgressManagerLike;
   /**
    * The gate state the hub pushed over the live session (`sudo.state` events),
    * overriding the READY-fixed flag until the next state transition resets it.
@@ -94,6 +120,18 @@ export class TcpApi extends Api implements UpdateTransport {
   ) {
     super(config);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
+    const env = egressOptionsFromEnv();
+    this.egressPoolSize = options.egress?.poolSize ?? env.poolSize;
+    this.egressReadyTimeoutMs = options.egress?.readyTimeoutMs ?? env.readyTimeoutMs;
+    this.egressAllowPrivateTargets = options.egress?.allowPrivateTargets ?? env.allowPrivateTargets;
+    this.createEgressManager =
+      options.egress?.createManager ??
+      ((grant: EgressGrant) =>
+        new EgressManager({
+          grant,
+          poolSize: this.egressPoolSize,
+          allowPrivateTargets: this.egressAllowPrivateTargets,
+        }));
 
     session.onMessage((answer) => this.handleOpAnswer(answer));
     session.onEvent((event) => this.handleEvent(event));
@@ -118,6 +156,12 @@ export class TcpApi extends Api implements UpdateTransport {
       if (change.state === "terminal" || change.state === "closed") {
         for (const waiter of Array.from(this.readyWaiters)) waiter(false);
         this.readyWaiters.clear();
+        // The Hub tunnel session is gone for good: every browser session
+        // bound to it is torn down Hub-side, so the egress tunnels must not
+        // outlive it. (A transient drop is NOT a stop: the egress TLS
+        // connections to the navigator are independent of the Hub tunnel and
+        // self-heal or self-stop via HELLO errors.)
+        this.stopAllEgress(`session ${change.state}`);
       }
       // A transient drop is not a revoke: revokeListeners stay silent (no
       // revokeEpoch here either) — the running execd command is governed by
@@ -170,7 +214,25 @@ export class TcpApi extends Api implements UpdateTransport {
   async browserOpen(): Promise<BrowserOpenResult> {
     // Browser launch can take many seconds on the navigator side.
     const result = await this.request("browser.open", {}, { timeoutMs: BROWSER_OP_TIMEOUT_MS });
-    return readBrowserOpenResult(result);
+    const { sessionId, grant } = readBrowserOpenResult(result);
+
+    // The grant arrives ONLY inside this internal op result — never in MCP
+    // tool results, audit rows or logs. Start the egress tunnel and wait for
+    // the first READY before answering: browser.open is fail-closed, the
+    // agent never gets a sessionId whose egress path is not up.
+    const manager = this.createEgressManager(grant);
+    this.egressManagers.set(sessionId, manager);
+    manager.start();
+    const ready = await manager.waitReady(this.egressReadyTimeoutMs);
+    if (!ready) {
+      this.egressManagers.delete(sessionId);
+      manager.stop("ready_timeout");
+      // Best-effort close of the Hub-side session so no orphan browser
+      // context outlives a tunnel that never came up.
+      void this.browserClose(sessionId).catch(() => {});
+      throw new Error("muzzle: browser.open: egress tunnel did not become ready");
+    }
+    return { sessionId };
   }
 
   async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
@@ -235,7 +297,29 @@ export class TcpApi extends Api implements UpdateTransport {
       { sessionId },
       { timeoutMs: BROWSER_OP_TIMEOUT_MS },
     );
-    return readBrowserCloseResult(result);
+    const parsed = readBrowserCloseResult(result);
+    // The Hub revoked the navigator session; the local tunnel dies with it.
+    this.stopEgress(sessionId, "browser.close");
+    return parsed;
+  }
+
+  /** Stop one session's egress tunnel (idempotent). */
+  private stopEgress(sessionId: string, reason: string): void {
+    const manager = this.egressManagers.get(sessionId);
+    if (manager === undefined) return;
+    this.egressManagers.delete(sessionId);
+    manager.stop(reason);
+  }
+
+  /**
+   * Stop every egress tunnel. Called on session terminal/closed (state
+   * listener), on exit and before a self-update exec.
+   */
+  override stopAllEgress(reason = "stop"): void {
+    for (const [sessionId, manager] of [...this.egressManagers]) {
+      this.egressManagers.delete(sessionId);
+      manager.stop(reason);
+    }
   }
 
   // --- sudo gate ----------------------------------------------------------------
@@ -557,11 +641,56 @@ function readRetryAfterMs(details: unknown): number {
 // Wire-answer parsing stays hand-written like the rest of this file's answer
 // guards (AGENTS.md documented exception: low-level wire framing).
 
-function readBrowserOpenResult(result: Record<string, unknown>): BrowserOpenResult {
-  if (typeof result.sessionId !== "string" || result.sessionId === "") {
-    throw new Error("muzzle: browser.open returned a malformed result");
+function readBrowserOpenResult(result: Record<string, unknown>): {
+  sessionId: string;
+  grant: EgressGrant;
+} {
+  const malformed = new Error("muzzle: browser.open returned a malformed result");
+  if (typeof result.sessionId !== "string" || result.sessionId === "") throw malformed;
+  // The grant rides only inside this internal result. Wire-answer parsing
+  // stays hand-written like the rest of this file's answer guards
+  // (AGENTS.md documented exception: low-level wire framing).
+  const grant = result.grant;
+  if (!isRecord(grant)) throw malformed;
+  if (
+    typeof grant.sessionId !== "string" ||
+    grant.sessionId !== result.sessionId ||
+    typeof grant.exclaveId !== "string" ||
+    typeof grant.token !== "string" ||
+    !/^[0-9a-f]{64}$/.test(grant.token) ||
+    typeof grant.grantExpiresAt !== "number" ||
+    !Number.isFinite(grant.grantExpiresAt) ||
+    typeof grant.hubBootId !== "string" ||
+    typeof grant.ingressHost !== "string" ||
+    grant.ingressHost === "" ||
+    typeof grant.ingressPort !== "number" ||
+    !Number.isInteger(grant.ingressPort) ||
+    grant.ingressPort < 1 ||
+    grant.ingressPort > 65535 ||
+    typeof grant.ingressSpkiPin !== "string" ||
+    !grant.ingressSpkiPin.startsWith("sha256/") ||
+    !Array.isArray(grant.allowlist) ||
+    !grant.allowlist.every((h) => typeof h === "string") ||
+    !Array.isArray(grant.allowedPorts) ||
+    !grant.allowedPorts.every((p) => typeof p === "number" && Number.isInteger(p))
+  ) {
+    throw malformed;
   }
-  return { sessionId: result.sessionId };
+  return {
+    sessionId: result.sessionId,
+    grant: {
+      sessionId: grant.sessionId,
+      exclaveId: grant.exclaveId,
+      token: grant.token,
+      grantExpiresAt: grant.grantExpiresAt,
+      hubBootId: grant.hubBootId,
+      ingressHost: grant.ingressHost,
+      ingressPort: grant.ingressPort,
+      ingressSpkiPin: grant.ingressSpkiPin,
+      allowlist: [...grant.allowlist],
+      allowedPorts: [...grant.allowedPorts],
+    },
+  };
 }
 
 function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {

@@ -398,8 +398,15 @@ function buildMethods(
         return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "no_hub_session" });
       }
       try {
-        const session = await service.open(ctx.conn.identity.exclaveId, ctx.conn.sessionId);
-        return sendOk(ctx.conn, ctx.opId, { sessionId: session.sessionId });
+        const { session, grant } = await service.open(
+          ctx.conn.identity.exclaveId,
+          ctx.conn.sessionId,
+        );
+        // The grant rides ONLY inside this internal op result, consumed by
+        // the exclave client's TcpApi (which starts the egress tunnel and
+        // waits for the first READY before answering). The MCP tool result
+        // and the audit row carry only the sessionId — never the token.
+        return sendOk(ctx.conn, ctx.opId, { sessionId: session.sessionId, grant });
       } catch (error) {
         return sendServiceError(ctx.conn, ctx.opId, error);
       }

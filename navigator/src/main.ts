@@ -12,7 +12,8 @@ import {
   Validator,
 } from "@muzzle/validator";
 import { startControlApi } from "./control-api";
-import { CAMOUCAT_ENTRY, killAll, logLine } from "./sessions";
+import { EgressIngress } from "./egress-ingress";
+import { CAMOUCAT_ENTRY, killAll, logLine, setEgressIngress } from "./sessions";
 
 /**
  * Navigator entry point. Env (AGENTS.md: structured env input goes
@@ -22,11 +23,22 @@ import { CAMOUCAT_ENTRY, killAll, logLine } from "./sessions";
  *   NAVIGATOR_TLS_KEY        P1-20: TLS private key path (HTTPS control channel)
  *   NAVIGATOR_TLS_CERT       P1-20: TLS certificate path (HTTPS control channel)
  *   NAVIGATOR_ALLOW_INSECURE_HTTP  P1-20: dev-only opt-in for plaintext HTTP
+ *   NAVIGATOR_EGRESS_INGRESS_HOST  egress ingress bind host (default 0.0.0.0)
+ *   NAVIGATOR_EGRESS_INGRESS_PORT  egress ingress port (default 9444)
+ *   NAVIGATOR_EGRESS_TLS_KEY/CERT  ingress TLS identity (fallback: the
+ *                                  control-channel key/cert)
  *   CAMOUCAT_ENTRY        optional camoucat launcher entry (read in sessions.ts)
  *
  * P1-20 fail-closed: the navigator REFUSES to start without both TLS key and
  * cert unless NAVIGATOR_ALLOW_INSECURE_HTTP=1 is explicitly set. Secret
  * values (fill_secret) cross this channel — plaintext is never the default.
+ *
+ * The egress ingress (:9444) is the dedicated TLS listener the exclave host
+ * dials out to, one connection per browser stream (READY pool). It ALWAYS
+ * requires a TLS key+cert — there is no plaintext opt-in for the data path —
+ * and falls back to the control-channel identity when no separate one is
+ * configured. The exclave pins the ingress certificate's SPKI (delivered in
+ * the Hub grant), so TLS is not terminated at any load balancer.
  *
  * Decorator order is TC39 bottom-up: IsString → Trim → IsBlankAsAbsent →
  * CoerceNumber → IsInt → Min/Max, so a blank port reads as absent and takes
@@ -127,9 +139,46 @@ function startOrExit(
 }
 
 const server = startOrExit(port, token, tlsKeyPath, tlsCertPath);
+
+// --- Egress ingress (:9444) -------------------------------------------------
+// Dedicated TLS listener for the exclave's outbound per-stream connections.
+// Fail-closed: no key+cert means no navigator — the data path never runs
+// plaintext, regardless of the control channel's dev opt-in.
+const ingressHost = envOptionalPath(process.env.NAVIGATOR_EGRESS_INGRESS_HOST) ?? "0.0.0.0";
+const ingressPort = envPort(process.env.NAVIGATOR_EGRESS_INGRESS_PORT, 9444);
+const ingressKeyPath = envOptionalPath(process.env.NAVIGATOR_EGRESS_TLS_KEY) ?? tlsKeyPath;
+const ingressCertPath = envOptionalPath(process.env.NAVIGATOR_EGRESS_TLS_CERT) ?? tlsCertPath;
+
+if (ingressKeyPath === undefined || ingressCertPath === undefined) {
+  logLine({
+    event: "navigator.start.failed",
+    error:
+      "NAVIGATOR_EGRESS_TLS_KEY and NAVIGATOR_EGRESS_TLS_CERT are required for the egress ingress (or set NAVIGATOR_TLS_KEY/CERT)",
+  });
+  process.exit(1);
+}
+
+const ingress = new EgressIngress({
+  host: ingressHost,
+  port: ingressPort,
+  tlsKeyPath: ingressKeyPath,
+  tlsCertPath: ingressCertPath,
+  log: logLine,
+});
+
+let boundIngressPort: number;
+try {
+  boundIngressPort = await ingress.start();
+} catch {
+  logLine({ event: "navigator.start.failed", error: "egress ingress bind failed" });
+  process.exit(1);
+}
+setEgressIngress(ingress);
+
 logLine({
   event: "navigator.start",
   port: server.port,
+  egressIngressPort: boundIngressPort,
   camoucatEntry: CAMOUCAT_ENTRY,
   tls: tlsKeyPath !== undefined,
 });
@@ -140,6 +189,8 @@ const shutdown = (signal: string): void => {
   shuttingDown = true;
   logLine({ event: "navigator.shutdown", signal });
   void killAll()
+    .catch(() => {})
+    .then(() => ingress.stop())
     .catch(() => {})
     .then(() => process.exit(0));
 };

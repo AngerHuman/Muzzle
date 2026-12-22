@@ -2,21 +2,29 @@
  * Browser feature: Hub-side browser session service.
  *
  * Owns the browser session registry (bound to the calling exclave AND the
- * Hub tunnel session), drives the egress gateway (per-session CONNECT proxy +
- * connector lease files) and the navigator control client, and enforces the
- * fail-closed lifecycle: idle TTL, navigator-health loss, Hub session teardown
- * and explicit close all destroy the navigator context, the gateway session and
- * the connector lease together.
+ * Hub tunnel session), issues the per-session egress grant (256-bit token,
+ * grant expiry, Hub boot id, navigator ingress endpoint + SPKI pin,
+ * allowlist) and drives the navigator control client. The data path is
+ * per-stream TLS: the exclave dials OUT to the navigator egress ingress
+ * (:9444) with the grant; the Hub never proxies browser traffic.
+ *
+ * Fail-closed lifecycle: idle TTL, navigator-health loss, Hub session
+ * teardown and explicit close all destroy the navigator context (which
+ * revokes the ingress session and its READY pool navigator-side) together.
+ * A Hub restart mints a new hubBootId, invalidating every outstanding grant
+ * at the next HELLO.
  *
  * Lifecycle events go to a structured, redacted JSON log (never secret or
- * cookie values); op-driven events additionally land in the ops audit log
- * through the audit policy in ops.ts.
+ * cookie values, never grant tokens); op-driven events additionally land in
+ * the ops audit log through the audit policy in ops.ts.
  */
-import fs from "node:fs";
-import path from "node:path";
-import { hostAllowed } from "@muzzle/egress";
+import { randomBytes } from "node:crypto";
+import {
+  EGRESS_ALLOWED_PORTS,
+  type EgressGrant,
+  hostAllowed,
+} from "@muzzle/protocol/egress-policy";
 import type { ServerConfig } from "../../core/config";
-import { EgressGateway } from "./gateway";
 import { NavigatorClient, NavigatorError } from "./navigator-client";
 
 export type BrowserSessionStatus = "active" | "terminated";
@@ -26,9 +34,6 @@ export interface BrowserSession {
   exclaveId: string;
   /** The Hub tunnel session the browser session is bound to. */
   hubSessionId: string;
-  proxyPort: number;
-  /** Connector channel token (never leaves the Hub except into the lease file). */
-  token: string;
   /** Host of the last completed navigation (redirect target included). */
   currentHost: string | null;
   createdAt: number;
@@ -38,7 +43,6 @@ export interface BrowserSession {
 
 export interface BrowserServiceDeps {
   config: ServerConfig;
-  gateway: EgressGateway;
   navigator: NavigatorClient;
   /** Structured lifecycle log sink; defaults to console.log. */
   log?: (entry: Record<string, unknown>) => void;
@@ -46,10 +50,14 @@ export interface BrowserServiceDeps {
   onLifecycle?: (event: string, session: BrowserSession, detail?: Record<string, unknown>) => void;
 }
 
-const LEASE_VERSION = 1;
-
 export class BrowserService {
   private sessions = new Map<string, BrowserSession>();
+  /**
+   * Random per-Hub-process id, minted once at construction. Every grant
+   * carries it; a Hub restart invalidates all outstanding grants at the
+   * next HELLO (boot_id_mismatch) without any revoke round-trip.
+   */
+  private readonly hubBootId = crypto.randomUUID();
   /**
    * P0-3: synchronous in-flight open reservations, counted toward the session
    * caps. The cap check and the reservation increment happen in the same
@@ -85,6 +93,11 @@ export class BrowserService {
     return this.deps.navigator;
   }
 
+  /** The Hub process boot id carried in every grant (tests + introspection). */
+  get bootId(): string {
+    return this.hubBootId;
+  }
+
   /** Fail-closed readiness: enabled AND minimally configured. */
   ready(): { ok: true } | { ok: false; reason: string } {
     const c = this.deps.config;
@@ -93,7 +106,10 @@ export class BrowserService {
       return { ok: false, reason: "navigator_not_configured" };
     }
     if (c.browserAllowlist.length === 0) return { ok: false, reason: "allowlist_empty" };
-    if (!c.browserChannelCertsDir) return { ok: false, reason: "channel_certs_missing" };
+    if (!c.browserEgressIngressHost) return { ok: false, reason: "egress_ingress_host_missing" };
+    if (!c.browserEgressIngressSpkiPin) {
+      return { ok: false, reason: "egress_ingress_spki_pin_missing" };
+    }
     // P1-20 fail-closed: the control channel carries secret values
     // (fill_secret). Require HTTPS + CA cert unless explicitly opted into
     // plaintext for development.
@@ -109,10 +125,6 @@ export class BrowserService {
   }
 
   start(): void {
-    // Clean stale connector lease files from a previous Hub run: the lease
-    // directory is shared state, and a file left behind by a crashed Hub would
-    // make the connector dial channels for sessions that no longer exist.
-    this.cleanStaleLeases();
     this.idleTimer = setInterval(
       () => this.sweepIdle(),
       Math.min(this.deps.config.browserSessionIdleMs, 30_000),
@@ -123,27 +135,6 @@ export class BrowserService {
       this.deps.config.browserHealthMs,
     );
     this.healthTimer.unref?.();
-  }
-
-  /**
-   * Removes every lease file in the lease directory at startup. The Hub's
-   * session registry is in-memory only, so any file on disk belongs to a
-   * previous process lifetime and is stale by definition.
-   */
-  private cleanStaleLeases(): void {
-    const dir = this.deps.config.browserLeaseDir;
-    if (!dir) return;
-    try {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (entry.isFile() && entry.name.endsWith(".json")) {
-          fs.rmSync(path.join(dir, entry.name), { force: true });
-        }
-      }
-      this.log({ ts: new Date().toISOString(), event: "lease.stale_cleaned" });
-    } catch {
-      // A missing/unreadable directory is not fatal — writeLeaseFile creates
-      // it on first use.
-    }
   }
 
   async stop(): Promise<void> {
@@ -181,8 +172,16 @@ export class BrowserService {
     if (currentHost !== undefined) session.currentHost = currentHost;
   }
 
-  /** Opens a browser session: gateway proxy + connector lease + navigator context. */
-  async open(exclaveId: string, hubSessionId: string): Promise<BrowserSession> {
+  /**
+   * Opens a browser session: registers it with the navigator (which stands up
+   * the per-session loopback CONNECT proxy and the ingress registration) and
+   * issues the egress grant the exclave needs to dial the navigator ingress.
+   * The grant travels ONLY inside the internal browser.open result.
+   */
+  async open(
+    exclaveId: string,
+    hubSessionId: string,
+  ): Promise<{ session: BrowserSession; grant: EgressGrant }> {
     const ready = this.ready();
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
     const c = this.deps.config;
@@ -234,37 +233,50 @@ export class BrowserService {
     };
 
     try {
-      const { proxyPort, token, proxyUsername, proxyPassword } =
-        await this.deps.gateway.registerSession({
-          sessionId,
-          exclaveId,
-          allowlist: c.browserAllowlist,
-          allowedPorts: [443],
-        });
-      checkCancelled();
+      // Per-session 256-bit egress token (CSPRNG hex). Never logged, never in
+      // MCP responses or audit rows — it travels only inside this grant and
+      // the navigator control channel.
+      const token = randomBytes(32).toString("hex");
+      const grantExpiresAt = Date.now() + c.browserGrantTtlMs;
       const session: BrowserSession = {
         sessionId,
         exclaveId,
         hubSessionId,
-        proxyPort,
-        token,
         currentHost: null,
         createdAt: Date.now(),
         lastActivity: Date.now(),
         status: "active",
       };
+      const grant: EgressGrant = {
+        sessionId,
+        exclaveId,
+        token,
+        grantExpiresAt,
+        hubBootId: this.hubBootId,
+        ingressHost: c.browserEgressIngressHost as string,
+        ingressPort: c.browserEgressIngressPort,
+        ingressSpkiPin: c.browserEgressIngressSpkiPin as string,
+        allowlist: [...c.browserAllowlist],
+        allowedPorts: [...EGRESS_ALLOWED_PORTS],
+      };
       try {
-        await this.deps.navigator.openSession({
-          sessionId,
-          // P1-20: embed the per-session proxy credentials in the URL so the
-          // browser presents Proxy-Authorization on every CONNECT. The gateway
-          // rejects unauthenticated CONNECT with 407.
-          proxyUrl: `http://${proxyUsername}:${proxyPassword}@${c.browserProxyAdvertiseHost}:${proxyPort}`,
-          // Test-only knob for self-signed test targets; default false.
-          ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
-        });
+        await this.deps.navigator.openSession(
+          {
+            sessionId,
+            exclaveId,
+            token,
+            grantExpiresAt,
+            hubBootId: this.hubBootId,
+            allowlist: grant.allowlist,
+            allowedPorts: grant.allowedPorts,
+            // Test-only knob for self-signed test targets; default false.
+            ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
+          },
+          c.browserOpenReadyTimeoutMs,
+        );
       } catch (error) {
-        // Navigator refused: roll the gateway side back so no lease/proxy leaks.
+        // Navigator refused: no local state was registered yet, so there is
+        // nothing to roll back beyond the reservation released below.
         this.log({
           ts: new Date().toISOString(),
           event: "session.open_failed",
@@ -272,8 +284,6 @@ export class BrowserService {
           exclaveId,
           error: error instanceof Error ? error.message : String(error),
         });
-        this.deps.gateway.revokeSession(sessionId, "navigator open failed");
-        this.writeLeaseFile(exclaveId);
         throw error;
       }
       // R2: final cancellation check before registering the session.
@@ -282,15 +292,12 @@ export class BrowserService {
       // toward the caps via the sessions map). Release the in-flight slot.
       releaseReservation();
       this.sessions.set(sessionId, session);
-      this.writeLeaseFile(exclaveId);
-      this.emit("session.open", session, { proxyPort });
-      return session;
+      this.emit("session.open", session);
+      return { session, grant };
     } catch (error) {
-      // R2: if cancelled mid-open, clean up any gateway/navigator state created.
+      // R2: if cancelled mid-open, clean up any navigator state created.
       if (inFlight.cancelled) {
-        this.deps.gateway.revokeSession(sessionId, "hub session ended during open");
         void this.deps.navigator.closeSession(sessionId).catch(() => {});
-        this.writeLeaseFile(exclaveId);
       }
       releaseReservation();
       throw error;
@@ -298,9 +305,10 @@ export class BrowserService {
   }
 
   /**
-   * Closes a session everywhere: navigator context (cookies die with it), gateway
-   * proxy + channel, connector lease. Best-effort on the navigator call — the
-   * local teardown always happens.
+   * Closes a session: the navigator context (cookies die with it) and, with
+   * it, the ingress registration — the navigator revokes the session's READY
+   * pool and active streams. Best-effort on the navigator call — the local
+   * teardown always happens.
    */
   async close(sessionId: string, reason: string): Promise<boolean> {
     const session = this.sessions.get(sessionId);
@@ -316,8 +324,6 @@ export class BrowserService {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    this.deps.gateway.revokeSession(sessionId, reason);
-    this.writeLeaseFile(session.exclaveId);
     this.emit("session.close", session, { reason });
     return true;
   }
@@ -348,9 +354,9 @@ export class BrowserService {
 
   /**
    * Marks every session terminated after a navigator health failure: the navigator
-   * (and with it every BrowserContext and cookie) may be gone, so the Hub
-   * fails closed — revokes the egress side and refuses further ops on those
-   * sessions until they are closed and reopened.
+   * (and with it every BrowserContext, cookie and ingress pool) may be gone, so
+   * the Hub fails closed — refuses further ops on those sessions until they are
+   * closed and reopened.
    */
   private markAllTerminated(reason: string): void {
     for (const session of [...this.sessions.values()]) {
@@ -360,22 +366,20 @@ export class BrowserService {
 
   /**
    * Marks ONE session terminated (navigator loss discovered by an op, not only
-   * by the health timer): revokes its egress side, best-effort closes the
-   * navigator context (so cookies do not outlive termination when the
-   * navigator is still alive), and refuses further ops until the session is
-   * closed and reopened. Idempotent.
+   * by the health timer): best-effort closes the navigator context (so cookies
+   * do not outlive termination when the navigator is still alive — the close
+   * also revokes the ingress pool), and refuses further ops until the session
+   * is closed and reopened. Idempotent.
    */
   markTerminated(sessionId: string, reason: string): boolean {
     const session = this.sessions.get(sessionId);
     if (!session || session.status === "terminated") return false;
     session.status = "terminated";
-    this.deps.gateway.revokeSession(sessionId, reason);
     // Best-effort navigator close: when the navigator is still reachable
     // (e.g. a single op discovered the loss before the health timer), close
     // the context so cookies do not outlive the termination. When the
     // navigator is already gone, this is a no-op.
     void this.deps.navigator.closeSession(sessionId).catch(() => {});
-    this.writeLeaseFile(session.exclaveId);
     this.emit("session.terminated", session, { reason });
     return true;
   }
@@ -403,69 +407,12 @@ export class BrowserService {
   }
 
   // -------------------------------------------------------------------------
-  // Connector lease files
-  // -------------------------------------------------------------------------
-
-  /**
-   * Rewrites the lease file of one exclave from the live session registry.
-   * Atomic (tmp + rename) so the polling connector never reads a partial
-   * file. With no live sessions the file is removed.
-   */
-  private writeLeaseFile(exclaveId: string): void {
-    const dir = this.deps.config.browserLeaseDir;
-    if (!dir) return;
-    const file = path.join(dir, `${exclaveId}.json`);
-    const sessions = [...this.sessions.values()].filter(
-      (s) => s.exclaveId === exclaveId && s.status === "active",
-    );
-    try {
-      // P0-11/R3: lease directory and files carry bearer tokens — restrict to
-      // owner-only (0o700 dir, 0o600 files). chmodSync after mkdir tightens
-      // permissions on a pre-existing directory too (mkdir mode only applies
-      // on creation).
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      try {
-        fs.chmodSync(dir, 0o700);
-      } catch {
-        // Best-effort: a read-only or foreign-owned dir cannot be chmod'd.
-      }
-      if (sessions.length === 0) {
-        fs.rmSync(file, { force: true });
-        return;
-      }
-      const payload = {
-        version: LEASE_VERSION,
-        exclaveId,
-        sessions: sessions.map((s) => ({
-          sessionId: s.sessionId,
-          token: s.token,
-          allowlist: this.deps.config.browserAllowlist,
-          allowedPorts: [443],
-        })),
-      };
-      const tmp = `${file}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
-      fs.renameSync(tmp, file);
-      // renameSync preserves the tmp file's mode; ensure the final file is
-      // also 0o600 in case the filesystem applied a different umask.
-      fs.chmodSync(file, 0o600);
-    } catch (error) {
-      this.log({
-        ts: new Date().toISOString(),
-        event: "lease.write_failed",
-        exclaveId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  // -------------------------------------------------------------------------
   // Lifecycle log
   // -------------------------------------------------------------------------
 
   private emit(event: string, session: BrowserSession, detail?: Record<string, unknown>): void {
     // Redacted by construction: no URLs with credentials, no page content,
-    // no secret or cookie values ever reach this log.
+    // no secret or cookie values, no grant tokens ever reach this log.
     this.log({
       ts: new Date().toISOString(),
       event,

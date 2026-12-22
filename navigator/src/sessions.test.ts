@@ -8,7 +8,7 @@
  * - NavigatorError sanitization (no raw internals in messages)
  * - P1-19 timeout/limit constants are exported and sane
  * - P1-19 killAll cancellation: in-flight opens are cancelled, not orphaned
- * - parseProxyUrl: P1-20 proxy credential extraction
+ * - openSession fail-closed without a configured egress ingress
  *
  * Browser-dependent success paths (fillSecret/snapshot/screenshot against a
  * live page) are exercised by the compose e2e suite (e2e/browser.e2e.ts).
@@ -25,7 +25,7 @@ import {
   NAVIGATE_TIMEOUT_MS,
   NavigatorError,
   navigate,
-  parseProxyUrl,
+  openSession,
   redactSnapshotValues,
   SCREENSHOT_TIMEOUT_MS,
   SNAPSHOT_TIMEOUT_MS,
@@ -309,26 +309,28 @@ describe("killAll cancellation (P1-19)", () => {
   });
 
   test("killAll after a failed openSession leaves no orphan state", async () => {
-    // openSession with an unreachable proxy URL will fail at launch.
-    // killAll must clean up any partial state.
+    // No egress ingress is configured in the unit-test process, so
+    // openSession fails closed before any browser or proxy state exists.
+    // killAll must still clean up any partial state.
+    const input = {
+      sessionId: "bs_cancel_test",
+      exclaveId: "ex_1",
+      token: "a".repeat(64),
+      grantExpiresAt: Date.now() + 60_000,
+      hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+      allowlist: ["example.com"],
+      allowedPorts: [443],
+    };
     try {
-      const { openSession } = await import("./sessions");
-      await openSession({
-        sessionId: "bs_cancel_test",
-        proxyUrl: "http://127.0.0.1:1", // nothing listens — launch will fail
-      });
+      await openSession(input);
     } catch {
-      // Expected — launch fails.
+      // Expected — no ingress configured.
     }
     await killAll();
     expect(sessionCount()).toBe(0);
     // A new open with the same sessionId must not be blocked by stale state.
     try {
-      const { openSession } = await import("./sessions");
-      await openSession({
-        sessionId: "bs_cancel_test",
-        proxyUrl: "http://127.0.0.1:1",
-      });
+      await openSession(input);
     } catch (err) {
       // Must NOT be "duplicate session" — that would mean stale in-flight state.
       expect((err as Error).message).not.toBe("duplicate session");
@@ -337,47 +339,22 @@ describe("killAll cancellation (P1-19)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// parseProxyUrl — P1-20 proxy credential extraction
+// openSession fail-closed without an egress ingress
 // ---------------------------------------------------------------------------
 
-describe("parseProxyUrl", () => {
-  test("parses a URL without credentials", () => {
-    const result = parseProxyUrl("http://172.28.0.10:8080");
-    expect(result.server).toBe("http://172.28.0.10:8080");
-    expect(result.username).toBeUndefined();
-    expect(result.password).toBeUndefined();
-  });
-
-  test("parses a URL with credentials (P1-20 per-session proxy auth)", () => {
-    const result = parseProxyUrl("http://u_abc123:def456@172.28.0.10:8080");
-    expect(result.server).toBe("http://172.28.0.10:8080");
-    expect(result.username).toBe("u_abc123");
-    expect(result.password).toBe("def456");
-  });
-
-  test("parses an https URL with credentials", () => {
-    const result = parseProxyUrl("https://user:pass@proxy.example:8443");
-    expect(result.server).toBe("https://proxy.example:8443");
-    expect(result.username).toBe("user");
-    expect(result.password).toBe("pass");
-  });
-
-  test("handles URL-encoded credentials", () => {
-    const result = parseProxyUrl("http://us%40er:p%40ss@host:8080");
-    expect(result.username).toBe("us@er");
-    expect(result.password).toBe("p@ss");
-  });
-
-  test("handles a URL with empty password", () => {
-    const result = parseProxyUrl("http://user:@host:8080");
-    expect(result.server).toBe("http://host:8080");
-    expect(result.username).toBe("user");
-    expect(result.password).toBe("");
-  });
-
-  test("falls back to raw URL on parse failure", () => {
-    const result = parseProxyUrl("not-a-valid-url");
-    expect(result.server).toBe("not-a-valid-url");
-    expect(result.username).toBeUndefined();
+describe("openSession without egress ingress", () => {
+  test("refuses to open (fail-closed: no ingress, no egress path)", async () => {
+    await expect(
+      openSession({
+        sessionId: "bs_no_ingress",
+        exclaveId: "ex_1",
+        token: "a".repeat(64),
+        grantExpiresAt: Date.now() + 60_000,
+        hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+        allowlist: ["example.com"],
+        allowedPorts: [443],
+      }),
+    ).rejects.toThrow("egress ingress not configured");
+    expect(sessionCount()).toBe(0);
   });
 });

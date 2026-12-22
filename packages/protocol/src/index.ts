@@ -1,5 +1,6 @@
 export * from "./admin";
 export * from "./daemon-unit";
+export * from "./egress-policy";
 export * from "./execd";
 export * from "./host-state";
 export * from "./secrets";

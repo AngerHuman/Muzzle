@@ -1,5 +1,8 @@
+import { randomBytes } from "node:crypto";
 import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
+import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 import type { ActAction, SecretField } from "./dto";
+import { EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
 
 /**
  * Session manager around the official Camoucat npm launcher (ESM-only, driven
@@ -7,7 +10,10 @@ import type { ActAction, SecretField } from "./dto";
  *
  * One browser launch per session: the proxy is a launch-level option, not a
  * per-context one, so a session's identity and egress path are fixed for its
- * whole lifetime.
+ * whole lifetime. The proxy is a per-session loopback CONNECT proxy created
+ * here (connect-proxy.ts) with random Basic credentials; its upstream is the
+ * session's READY pool on the egress ingress (egress-ingress.ts), which the
+ * exclave host dials out to.
  *
  * Security invariants:
  * - never log page content or input values — log lines carry event names and
@@ -108,9 +114,22 @@ interface Session {
   browser: Browser;
   context: BrowserContext;
   page: Page;
+  /** The per-session loopback CONNECT proxy (stopped at closeSession). */
+  proxy: ConnectProxyHandle;
 }
 
 const sessions = new Map<string, Session>();
+
+/**
+ * The egress ingress is wired in by main.ts before the control API starts
+ * (setEgressIngress). openSession refuses to run without it — fail-closed:
+ * a navigator without an ingress cannot give the browser any egress path.
+ */
+let egressIngress: EgressIngress | null = null;
+
+export function setEgressIngress(ingress: EgressIngress | null): void {
+  egressIngress = ingress;
+}
 
 /**
  * P1-19: in-flight openSession calls tracked by sessionId with a per-open
@@ -136,43 +155,15 @@ function getSession(sessionId: string): Session {
   return session;
 }
 
-/**
- * P1-20: parse a proxy URL of the form http(s)://[user:pass@]host:port into
- * Playwright's proxy settings shape. Playwright does NOT accept credentials
- * embedded in the server URL — they must be passed as separate
- * username/password fields. Returns the server URL without credentials plus
- * the extracted username/password when present.
- *
- * Handwritten URL parsing (AGENTS.md documented exception): low-level wire
- * format handling, not DTO-shaped input. The DTO has already validated the
- * overall URL shape via PROXY_URL_RE.
- */
-export function parseProxyUrl(proxyUrl: string): {
-  server: string;
-  username?: string;
-  password?: string;
-} {
-  try {
-    const url = new URL(proxyUrl);
-    const server = `${url.protocol}//${url.host}`;
-    if (url.username !== "") {
-      return {
-        server,
-        username: decodeURIComponent(url.username),
-        password: decodeURIComponent(url.password),
-      };
-    }
-    return { server };
-  } catch {
-    // The DTO should have caught malformed URLs; fail closed with the raw
-    // value as the server (Playwright will reject it at launch).
-    return { server: proxyUrl };
-  }
-}
-
 export interface OpenSessionInput {
   sessionId: string;
-  proxyUrl: string;
+  exclaveId: string;
+  /** Per-session egress token from the Hub grant (never logged). */
+  token: string;
+  grantExpiresAt: number;
+  hubBootId: string;
+  allowlist: string[];
+  allowedPorts: number[];
   ignoreHTTPSErrors?: boolean;
 }
 
@@ -185,28 +176,75 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     throw new NavigatorError("duplicate session");
   }
 
+  const ingress = egressIngress;
+  if (ingress === null) {
+    throw new NavigatorError("egress ingress not configured", "ingress_not_configured");
+  }
+
   // P1-19: per-open cancellation token. killAll sets cancelled=true on every
   // in-flight open; the open checks its own token after each await and tears
   // down instead of registering an orphan session.
   const inFlight: InFlightOpen = { cancelled: false, promise: Promise.resolve() };
   inFlightOpens.set(input.sessionId, inFlight);
 
+  // Egress state created before the launch; every failure path below tears
+  // it down so a failed open never leaks a proxy listener or an ingress
+  // session registration.
+  let proxy: ConnectProxyHandle | null = null;
+  let ingressRegistered = false;
+  const tearDownEgress = (): void => {
+    if (proxy !== null) {
+      void proxy.stop().catch(() => {});
+      proxy = null;
+    }
+    if (ingressRegistered) {
+      ingress.revokeSession(input.sessionId, "session open failed");
+      ingressRegistered = false;
+    }
+  };
+
   const doOpen = async (): Promise<void> => {
     let browser: Browser;
     try {
+      // Register the session with the egress ingress first: the exclave can
+      // only authenticate HELLOs for sessions the Hub registered here.
+      ingress.registerSession({
+        sessionId: input.sessionId,
+        exclaveId: input.exclaveId,
+        token: input.token,
+        grantExpiresAt: input.grantExpiresAt,
+        hubBootId: input.hubBootId,
+      });
+      ingressRegistered = true;
+
+      // Per-session loopback CONNECT proxy with random Basic credentials.
+      // The credentials never leave this process: they go straight into the
+      // Camoucat launch options, and the proxy port is loopback-only.
+      const proxyUsername = `u_${randomBytes(16).toString("hex")}`;
+      const proxyPassword = randomBytes(32).toString("hex");
+      proxy = await serveConnectProxy({
+        username: proxyUsername,
+        password: proxyPassword,
+        allowlist: input.allowlist,
+        allowedPorts: input.allowedPorts,
+        openStream: (host, port) => ingress.openStream(input.sessionId, host, port),
+        openTimeoutMs: OPEN_TIMEOUT_MS,
+        // Tag every proxy log line with the session id (never credentials).
+        log: (fields) => logLine({ ...fields, sessionId: input.sessionId }),
+      });
+
       // geoip is explicitly false: auto-geoip would CONNECT to ip-echo services
       // through the proxy and fail on the egress allowlist.
       // P1-19: bounded launch timeout — a wedged Camoucat launch must not
       // hang the control API forever.
-      // P1-20: parse per-session proxy credentials from the URL
-      // (http://user:pass@host:port) and pass them as separate Playwright
-      // proxy fields — Playwright does NOT accept credentials embedded in
-      // the server URL.
-      const proxy = parseProxyUrl(input.proxyUrl);
       browser = await withTimeout(
         Camoucat({
           headless: true,
-          proxy,
+          proxy: {
+            server: `http://127.0.0.1:${proxy.port}`,
+            username: proxyUsername,
+            password: proxyPassword,
+          },
           geoip: false,
           block_webrtc: true,
           i_know_what_im_doing: true,
@@ -216,6 +254,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         "launch_timeout",
       );
     } catch (err) {
+      tearDownEgress();
       // Launch errors can echo proxy and host details; never surface them raw.
       if (err instanceof NavigatorError) throw err;
       throw new NavigatorError("browser launch failed");
@@ -224,6 +263,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     // P1-19: check cancellation after the launch completes. If killAll fired
     // during the (up to 120s) launch, tear down instead of registering.
     if (inFlight.cancelled) {
+      tearDownEgress();
       await browser.close().catch(() => {});
       throw new NavigatorError("session cancelled by killAll");
     }
@@ -235,12 +275,16 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       const page = await context.newPage();
       // P1-19: second cancellation check after context/page creation.
       if (inFlight.cancelled) {
+        tearDownEgress();
         await context.close().catch(() => {});
         await browser.close().catch(() => {});
         throw new NavigatorError("session cancelled by killAll");
       }
-      sessions.set(input.sessionId, { browser, context, page });
+      sessions.set(input.sessionId, { browser, context, page, proxy: proxy as ConnectProxyHandle });
+      proxy = null; // ownership moved into the session record
+      ingressRegistered = false; // ownership moved into the session record
     } catch (err) {
+      tearDownEgress();
       if (err instanceof NavigatorError) throw err;
       await browser.close().catch(() => {});
       throw new NavigatorError("session setup failed");
@@ -763,6 +807,11 @@ export async function closeSession(sessionId: string): Promise<void> {
   const session = sessions.get(sessionId);
   if (session === undefined) throw new UnknownSessionError();
   sessions.delete(sessionId);
+  // Egress teardown first: stop the loopback proxy and revoke the ingress
+  // session (kills its READY pool and active streams) so no tunnel outlives
+  // the browser context.
+  await session.proxy.stop().catch(() => {});
+  egressIngress?.revokeSession(sessionId, "session closed");
   // Best-effort teardown; browser.close() removes the temp Playwright profile dir.
   await session.context.close().catch(() => {});
   await session.browser.close().catch(() => {});

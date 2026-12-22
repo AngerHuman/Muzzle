@@ -1,10 +1,14 @@
 import {
+  Custom,
+  IsArrayOf,
   IsBoolean,
   IsIn,
+  IsInt,
   IsOptional,
   IsString,
   Matches,
   MaxLength,
+  Min,
   Validator,
 } from "@muzzle/validator";
 
@@ -21,12 +25,14 @@ import {
 
 /** Session id shape; also the /sessions/:id path-segment shape. */
 export const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-/** Per-session proxy URL: http(s) origin only, no path, no whitespace. */
-export const PROXY_URL_RE = /^https?:\/\/[^/\s]+$/;
 /** Navigation target: https origin (host[:port]) with optional path/query/fragment, no credentials, no whitespace. */
 export const NAVIGATE_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
 /** Aria snapshot ref, e.g. "e12". */
 export const ARIA_REF_RE = /^e[0-9]+$/;
+/** Per-session egress token: 256 bits, hex-encoded. */
+export const EGRESS_TOKEN_RE = /^[0-9a-f]{64}$/;
+/** Hub boot id: randomUUID() generated once per Hub process. */
+export const HUB_BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export const ACT_ACTIONS = ["click", "fill", "type", "press"] as const;
 export type ActAction = (typeof ACT_ACTIONS)[number];
@@ -34,14 +40,59 @@ export type ActAction = (typeof ACT_ACTIONS)[number];
 export const SECRET_FIELDS = ["username", "password"] as const;
 export type SecretField = (typeof SECRET_FIELDS)[number];
 
+/** Allowlist entries: trimmed, non-empty, capped hostnames. */
+const ALLOWLIST_SCOPE = {
+  message: "allowlist must be an array of non-empty hostnames.",
+  maxSize: 64,
+  maxSizeMessage: "allowlist must contain at most 64 entries.",
+  itemTrim: true,
+  itemNonEmpty: true,
+  itemMaxLength: 253,
+  itemMaxLengthMessage: "allowlist entries must be at most 253 characters.",
+};
+
+/** Every allowed port must be an integer in 1..65535 (domain rule on the DTO). */
+function portsInRange(value: unknown): boolean | string {
+  if (!Array.isArray(value)) return true; // the array shape check owns this
+  for (const port of value) {
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return "allowedPorts items must be integers in 1..65535";
+    }
+  }
+  return true;
+}
+
 export class OpenSessionDto extends Validator {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
 
-  @Matches(PROXY_URL_RE)
+  @Matches(SESSION_ID_RE)
   @IsString()
-  proxyUrl: string;
+  exclaveId: string;
+
+  @Matches(EGRESS_TOKEN_RE)
+  @IsString()
+  token: string;
+
+  @Min(0)
+  @IsInt()
+  grantExpiresAt: number;
+
+  @Matches(HUB_BOOT_ID_RE)
+  @IsString()
+  hubBootId: string;
+
+  @IsArrayOf("string", ALLOWLIST_SCOPE)
+  allowlist: string[];
+
+  @Custom(portsInRange)
+  @IsArrayOf("number", {
+    message: "allowedPorts must be an array of port numbers.",
+    maxSize: 16,
+    maxSizeMessage: "allowedPorts must contain at most 16 entries.",
+  })
+  allowedPorts: number[];
 
   @IsBoolean()
   @IsOptional()

@@ -6,40 +6,57 @@ Ticket `bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm` — branch
 `navigator`. **Experimental browser runtime entering production pilot** — the
 architecture is proven end-to-end; remaining limitations are listed below.
 
+The egress transport is the **per-stream TLS + READY pool** design selected in
+the egress-transport spike — see the ADR in
+[`navigator-egress-transport.md`](navigator-egress-transport.md). The previous
+Hub-gateway/connector-mux variant was consciously discarded and deleted.
+
 ## What this proves
 
 A separate `navigator` container runs the Camoucat browser (anti-detect
 Firefox via the official npm launcher, driven directly under Bun — no Python
-sidecar, no Node child) behind a per-session HTTP CONNECT proxy, controlled by
-the Hub over a narrow authenticated control API. The agent reaches it only
-through the existing agent→Hub ops contour (`browser.*` ops on the exclave
-mTLS TCP wire plane). The egress path is real and verified end-to-end:
+sidecar, no Node child) behind a per-session **loopback** HTTP CONNECT proxy,
+controlled by the Hub over a narrow authenticated control API. The agent
+reaches it only through the existing agent→Hub ops contour (`browser.*` ops on
+the exclave mTLS TCP wire plane). The egress path is real and verified
+end-to-end — and it is initiated by the **exclave host**, not the navigator:
 
 ```
 agent --MCP/ops--> exclave --mTLS TCP (muzzle-tcp-v2)--> Hub
-                                                              │ browser.* ops
+                                                              │ browser.* ops, grant issuance
                                                               ▼
-agent-side session bound to (exclaveId, hubSessionId)   Hub in-process gateway
-                                                              │ per-session CONNECT proxy (navigator_net)
-navigator (navigator_net, internal, NO default route) ──CONNECT──► │
-                                                              │ mTLS mux channel, one per (exclaveId, sessionId)
-                                                     connector (channel_net + target_net)
-                                                              │ TCP dial
-                                                              ▼
-                                                     target HTTPS site (target_net)
+                        navigator (control API :9300, navigator_net, private)
+                          │ browser session (Camoucat)
+                          │ loopback CONNECT proxy 127.0.0.1:<per-session>
+                          ▼
+                egress ingress :9444 (dedicated TLS listener; egress_net)
+                          ▲
+                          │ outbound TLS per stream + READY pool
+                          │ HELLO{sessionId,token,grantExpiry,bootId} → READY
+                          │ OPEN{host,port} → OK|ERR → raw bytes
+                          │
+                        exclave host (clients/basic EgressManager)
+                          │ policy dialer: allowlist + 443 +
+                          │ all-A/AAAA-public + dial validated IP
+                          ▼
+                        target:443 (sees the EXCLAVE host IP)
 ```
 
-- The target observes the **connector's** IP (172.30.0.11), never the navigator's
-  or Hub's — verified in target logs.
-- The connector only ever sees `CONNECT host:port` plus **TLS ciphertext**
-  (first bytes `1603…`, verified with DEBUG_HEX logging).
-- The navigator has **no default route** (internal network), cannot reach the
-  target or the internet directly, and blocks **all UDP egress**
-  (iptables/ip6tables OUTPUT REJECT, verified) — complementing
+- The target observes the **exclave host's** IP, never the navigator's or
+  Hub's — verified in target logs (compose e2e).
+- The exclave dialer only ever sees `OPEN host:port` plus **TLS ciphertext**;
+  the navigator proxy only ever sees `CONNECT host:port` plus ciphertext.
+- The navigator initiates **no outbound connection**: the entrypoint
+  default-drops OUTPUT (fail-closed, verified) except loopback and replies on
+  the two inbound service ports, and rejects all UDP — complementing
   `block_webrtc: true` in the launcher.
-- HTTPS/443 only; domain allowlist enforced on the gateway, re-checked on the
-  connector, and pre-checked Hub-side on every navigate. No open proxy
-  (non-CONNECT → 405, disallowed host → 403, no channel → 502).
+- HTTPS/443 only; domain allowlist enforced on the navigator proxy, re-checked
+  on the exclave dialer (strict all-address public-IP rule), and pre-checked
+  Hub-side on every navigate. No open proxy (non-CONNECT → 405, bad auth →
+  407, disallowed host/port → 403, no READY tunnel → 502).
+- `browser.open` is **fail-closed**: the exclave client waits for the first
+  READY before returning `{sessionId}` to the agent; on failure it stops the
+  pool and best-effort closes the session.
 
 ## Layout (real project structure)
 
@@ -49,34 +66,44 @@ navigator/                       @muzzle/navigator workspace package (root
                                 this workspace via `bun install --filter`, so
                                 camoucat/playwright never enter the Hub image)
   Dockerfile                    oven/bun:1.4.5 + iptables + Firefox runtime libs
-  docker-entrypoint.sh          UDP egress REJECT (verified), then exec
+  docker-entrypoint.sh          egress lockdown (OUTPUT default-drop + UDP
+                                REJECT, verified), then setpriv drop + exec
   src/{main,control-api,sessions,dto}.ts
-server/Dockerfile               the Hub image (multi-stage web + runtime build,
-                                context = repo root, filtered workspace installs)
-clients/egress-connector/       @muzzle/connector workspace package: the
-                                exclave-host connector (lease-directory poller,
-                                per-session mTLS channels)
-packages/egress/                @muzzle/egress workspace package: the shared
-                                gateway<->connector mux wire (frames, MuxChannel,
-                                hostAllowed) used by BOTH the Hub gateway and
-                                the connector
-server/src/features/browser/    Hub side: gateway (in-process), service, navigator
-                                client, fill policy, ops handler + audit policy
+  src/egress-protocol.ts        HELLO DTO + LineReader (navigator side)
+  src/egress-ingress.ts         TLS ingress :9444, per-session READY pools,
+                                HELLO auth, OPEN negotiation, stale retry, revoke
+  src/connect-proxy.ts          per-session loopback CONNECT proxy (Basic auth,
+                                allowlist/443, backpressure + half-close)
+clients/basic/src/egress/       exclave side: manager.ts (READY pool, SPKI pin,
+                                backoff, revoke), policy-dialer.ts (strict
+                                all-public DNS rule), protocol.ts (OPEN DTO)
+packages/protocol/src/egress-policy.ts
+                                shared hostAllowed + isPublicIp + wire
+                                constants + the EgressGrant shape
+server/src/features/browser/    Hub side: service (session registry + grant
+                                issuance + hubBootId), navigator client, fill
+                                policy, ops handler + audit policy
 docker-compose.yml              owns the optional navigator service
-                                (profile "browser") + the internal navigator_net;
+                                (profile "browser") + navigator_net (internal,
+                                control only) + egress_net (published :9444);
                                 the browser feature stays disabled by default
-e2e/browser.e2e.ts              the compose e2e suite (50 checks)
-e2e/browser/                    suite helpers (stack.ts, wire.ts), the test-only
-                                HTTPS login target, cert generator, test image
-                                Dockerfile and the compose overlay
+e2e/browser.e2e.ts              the compose e2e suite
+e2e/browser/                    suite helpers (stack.ts, wire.ts), the
+                                test-only exclave egress agent
+                                (exclave-agent.ts), the HTTPS login target,
+                                cert generator (incl. the ingress SPKI pin),
+                                test image Dockerfile and the compose overlay
 docs/design/navigator.md          this document
+docs/design/navigator-egress-transport.md
+                                the transport ADR (spike report, condensed)
 ```
 
 Compose split: the root `docker-compose.yml` owns the production Hub service
-and the optional `navigator` service (profile `browser`, internal
-`navigator_net`, no published ports, cache/fpgen mounts, NET_ADMIN + UDP-block
-entrypoint). The test-only pieces — egress connector, HTTPS login target, and
-the `channel_net`/`target_net` networks — live in the e2e overlay
+and the optional `navigator` service (profile `browser`): `navigator_net`
+(internal, Hub control channel only) and `egress_net` (the dedicated ingress
+the exclave hosts dial; `:9444` published, parameterized). The test-only
+pieces — the exclave egress agent, the HTTPS login target, and the
+`target_net` network — live in the e2e overlay
 `e2e/browser/compose.override.yml`, which the suite combines with the root
 file. The navigator definition exists in exactly one place (the root compose).
 
@@ -89,9 +116,9 @@ read-only into the navigator; override with `CAMOUCAT_CACHE_DIR`).
 ```bash
 cd <repo root>
 export PATH="$HOME/.bun/bin:$PATH"
-bun install --frozen-lockfile                  # all 13 workspaces, incl. the navigator (camoucat@0.5.12, playwright-core@1.62.0)
+bun install --frozen-lockfile                  # all 11 workspaces, incl. the navigator (camoucat@0.5.12, playwright-core@1.62.0)
 
-bun run test:e2e:browser                        # prep state, compose up --build, 50 checks, teardown
+bun run test:e2e:browser                        # prep state, compose up --build, teardown
 ```
 
 Image dependency isolation: every Dockerfile copies all workspace manifests but
@@ -100,18 +127,28 @@ installs with `bun install --frozen-lockfile --production --filter <workspace>`
 land only in the navigator image (`--filter @muzzle/navigator`), never in the
 Hub (`server/Dockerfile`: `--filter @muzzle/web` web stage;
 `--filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd`
-runtime) or the e2e connector/target image (`--filter @muzzle/connector
+runtime) or the e2e agent/target image (`--filter @muzzle/exclave
 --filter @muzzle/e2e`).
 
 Notes:
 
 - Host ports default to 18081/18443 (`MUZZLE_HTTP_PORT` / `MUZZLE_TCP_PORT`)
-  so a local dev Hub can keep 8081/8443.
+  so a local dev Hub can keep 8081/8443; the published ingress port defaults
+  to 9444 (`MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT`, the suite uses
+  19444).
 - The suite pre-provisions the fpgen model into `e2e/.browser-state/fpgen` via
-  a throwaway host-side launch (the navigator has no internet route), generates
-  certs, mints a mock exclave through the Hub build API (`MUZZLE_BUILD_MOCK=1`),
-  generates the connector cert (CN = exclave id), creates the `poc-login`
+  a throwaway host-side launch (the navigator has no outbound route), generates
+  certs **including the ingress SPKI pin** (`ingress.spki.pin`, computed from
+  `navigator.crt` — the same pin the exclave verifies), mints a mock exclave
+  through the Hub build API (`MUZZLE_BUILD_MOCK=1`), creates the `poc-login`
   secret, then drives the real exclave mTLS wire protocol.
+- Grant handoff in the suite: the host-side driver receives the grant inside
+  the internal `browser.open` op result and writes it to
+  `e2e/.browser-state/grants/grant-<sessionId>.json`; the exclave agent
+  container picks it up and runs the **real** `EgressManager` (real TLS + SPKI
+  pin + READY pool + policy dialer), writing `ready-<sessionId>` once the pool
+  is up. In production the grant travels the ops wire directly into the
+  client's `TcpApi` (unit-tested in `clients/basic/src/api`).
 - Teardown is automatic (`compose down -v`, `e2e/.browser-state` removed unless
   `KEEP_STATE=1`). No background processes are left behind.
 - The test Hub's persistent state (muzzle.db, server certs, artifacts) lives in
@@ -125,6 +162,7 @@ Notes:
   ```bash
   export MUZZLE_WEB_PASSWORD=... MUZZLE_NAVIGATOR_TOKEN=... \
          BROWSER_E2E_STATE_DIR=$PWD/e2e/.browser-state \
+         BROWSER_E2E_INGRESS_SPKI_PIN=$(cat e2e/.browser-state/certs/ingress.spki.pin) \
          MUZZLE_HTTP_PORT=18081 MUZZLE_TCP_PORT=18443 \
          CAMOUCAT_FPGEN_DIR=$PWD/e2e/.browser-state/fpgen
   bash e2e/browser/certs/gen-certs.sh e2e/.browser-state/certs
@@ -144,22 +182,63 @@ Notes:
 
 ## Configuration (Hub env, all fail-closed)
 
-| env                                                          | default           | meaning                                                                |
-| ------------------------------------------------------------ | ----------------- | ---------------------------------------------------------------------- |
-| `MUZZLE_BROWSER_ENABLED`                                     | false             | master switch; disabled ⇒ no `browser.*` capability is advertised      |
-| `MUZZLE_NAVIGATOR_URL` / `..._TOKEN`                         | —                 | navigator control API base URL + shared secret (required when enabled) |
-| `MUZZLE_NAVIGATOR_CA_CERT`                                   | —                 | P1-20: CA cert path for the HTTPS control channel (Hub pins the CA)    |
-| `MUZZLE_BROWSER_ALLOWLIST`                                   | empty (deny all)  | CSV domains/wildcards enforced on gateway + connector + Hub navigate   |
-| `MUZZLE_BROWSER_OPT_IN_SECRETS`                              | empty (none)      | CSV secret keys allowed for `browser.fill_secret`                      |
-| `MUZZLE_BROWSER_LEASE_DIR`                                   | —                 | directory of per-exclave connector lease files                         |
-| `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `..._BIND` / `..._PORT` | — / 127.0.0.1 / 0 | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)     |
-| `MUZZLE_BROWSER_PROXY_BIND` / `..._ADVERTISE_HOST`           | 127.0.0.1         | per-session CONNECT proxy bind + the host the navigator uses           |
-| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS`           | 600000 / 15000    | idle TTL; navigator health interval (probes capped at 5 s)             |
-| `MUZZLE_BROWSER_MAX_SESSIONS`                                | 16                | global cap on concurrent browser sessions (rate_limited beyond)        |
-| `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`                    | 4                 | per-exclave cap on concurrent browser sessions                         |
-| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                         | false             | **Test-only** knob for self-signed test targets                        |
+| env                                                | default          | meaning                                                                                                     |
+| -------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------- |
+| `MUZZLE_BROWSER_ENABLED`                           | false            | master switch; disabled ⇒ no `browser.*` capability is advertised                                           |
+| `MUZZLE_NAVIGATOR_URL` / `..._TOKEN`               | —                | navigator control API base URL + shared secret (required when enabled)                                      |
+| `MUZZLE_NAVIGATOR_CA_CERT`                         | —                | P1-20: CA cert path for the HTTPS control channel (Hub pins the CA)                                         |
+| `MUZZLE_BROWSER_ALLOWLIST`                         | empty (deny all) | CSV domains/wildcards enforced on the navigator proxy + exclave dialer + Hub navigate                       |
+| `MUZZLE_BROWSER_OPT_IN_SECRETS`                    | empty (none)     | CSV secret keys allowed for `browser.fill_secret`                                                           |
+| `MUZZLE_BROWSER_EGRESS_INGRESS_HOST`               | —                | host the EXCLAVE dials for the navigator ingress (required when enabled; must be resolvable by the exclave) |
+| `MUZZLE_BROWSER_EGRESS_INGRESS_PORT`               | 9444             | navigator egress ingress port                                                                               |
+| `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN`           | —                | RFC 7469 SPKI pin (`sha256/<base64>`) of the ingress TLS certificate (required when enabled)                |
+| `MUZZLE_BROWSER_GRANT_TTL_MS`                      | 3600000          | egress grant lifetime (MVP ~1h; active revoke on close/idle/teardown)                                       |
+| `MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS`             | 30000            | deadline for the navigator openSession call at browser.open                                                 |
+| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS` | 600000 / 15000   | idle TTL; navigator health interval (probes capped at 5 s)                                                  |
+| `MUZZLE_BROWSER_MAX_SESSIONS`                      | 16               | global cap on concurrent browser sessions (rate_limited beyond)                                             |
+| `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`          | 4                | per-exclave cap on concurrent browser sessions                                                              |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`               | false            | **Test-only** knob for self-signed test targets                                                             |
 
-## Security hardening (PR #37 review findings)
+Exclave-side env (clients/basic): `MUZZLE_EGRESS_POOL_SIZE` (READY pool target,
+1..16, default 4), `MUZZLE_EGRESS_READY_TIMEOUT_MS` (first-READY deadline,
+default 30 s), `MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS` (**test-only**, default
+off — skips the public-IP rule; the e2e agent sets it because
+`login.poc.test` resolves to a private compose address).
+
+Navigator-side env: `NAVIGATOR_EGRESS_INGRESS_HOST`/`_PORT` (bind, default
+`0.0.0.0:9444`), `NAVIGATOR_EGRESS_TLS_KEY`/`_CERT` (ingress identity,
+fallback: the control-channel key/cert — one pair is REQUIRED, the data path
+never runs plaintext).
+
+## The grant and its lifecycle
+
+`browser.open` returns — inside the **internal op result only** — a grant:
+`{sessionId, exclaveId, token (256-bit CSPRNG hex), grantExpiresAt, hubBootId,
+ingressHost, ingressPort, ingressSpkiPin, allowlist, allowedPorts:[443]}`.
+The exclave client's `TcpApi` consumes it, starts the `EgressManager`, waits
+for the first READY (fail-closed) and returns only `{sessionId}` to the MCP
+tool. The token never appears in MCP responses, audit rows or logs.
+
+- **HELLO auth** (at every new ingress connection): sessionId + exclaveId
+  must match the registered session, the token is compared timing-safe, the
+  grant expiry must equal the registered value and be in the future, the Hub
+  boot id must match, and the session must not be revoked. Failures answer
+  `ERR <code>` (`bad_hello`, `wrong_session`, `auth`, `grant_expired`,
+  `boot_id_mismatch`, `revoked`, `pool_full`) and close.
+- **Revoke**: Hub close/idle-sweep/teardown → navigator `closeSession` →
+  ingress `revokeSession` kills the READY pool and every active stream;
+  re-HELLOs answer `ERR revoked`. The exclave manager stops on any HELLO ERR
+  (no infinite retries).
+- **Hub restart**: a new `hubBootId` invalidates all outstanding grants at the
+  next HELLO (`boot_id_mismatch`) — no revoke round-trip needed.
+- **Navigator restart**: the in-memory registry is empty → re-HELLOs answer
+  `ERR wrong_session`; the Hub health probe marks sessions `terminated`.
+- **Grant expiry** is checked at HELLO only; active streams are not killed by
+  expiry (MVP: TTL ~1h + active revoke; refresh is deliberately not built).
+- **Exclave exit/self-update**: `TcpApi.stopAllEgress()` stops every manager
+  (session terminal/closed state changes, stdin close, self-update exec).
+
+## Security hardening (review findings, old and new)
 
 - **TOCTOU host policy** (fill_secret): the Hub fetches the live page URL from
   the navigator at fill time — the cached `currentHost` is never trusted.
@@ -173,47 +252,49 @@ Notes:
   only that field's value to the navigator, never both username+password.
 - **`parseAllowedDomains` fail-closed**: corrupt JSON/non-array/invalid entries
   deny (`not_allowed`); only empty/`[]`/whitespace means unconfigured.
-- **CSPRNG session tokens**: gateway session tokens use `crypto.randomBytes(32)`
+- **CSPRNG session tokens**: egress grant tokens use `crypto.randomBytes(32)`
   (hex) and are compared with `timingSafeEqual` — no `Math.random()`/`Date.now()`.
 - **No hardcoded compose token**: `MUZZLE_NAVIGATOR_TOKEN` has no default; the
   navigator refuses to start with an empty token.
-- **Navigator privilege drop**: the entrypoint exits non-zero if the UDP egress
-  block cannot be applied/verified, then drops root via `setpriv` to the
+- **Navigator privilege drop**: the entrypoint exits non-zero if the egress
+  lockdown cannot be applied/verified, then drops root via `setpriv` to the
   `bun` user (uid 1000) with all capabilities removed
   (`--inh-caps=-all --bounding-set=-all --no-new-privs`) before starting the
   browser. After the drop, CapEff/CapPrm/CapInh/CapAmb are all 0 and
   NoNewPrivs is 1.
+- **Egress lockdown (fail-closed)**: OUTPUT policy DROP; only loopback and
+  replies on the inbound service ports (source-port match, no conntrack
+  dependency) are allowed; all UDP rejected. Every rule verified after
+  application.
+- **SPKI-pinned ingress**: the exclave verifies the ingress certificate's
+  RFC 7469 SPKI pin (from the grant) after the TLS handshake; chain validation
+  is off — the pin IS the server identity. The ingress must not be
+  TLS-terminated at a load balancer. A pin mismatch is fatal (no retries).
 - **Session caps**: configurable global (`MUZZLE_BROWSER_MAX_SESSIONS`,
   default 16) and per-exclave (`..._PER_EXCLAVE`, default 4) limits; beyond
   the cap, `browser.open` fails with `rate_limited`.
-- **Stale lease cleanup**: the Hub removes all lease files on startup (the
-  registry is in-memory; any on-disk file is from a previous lifetime).
 - **`markTerminated` best-effort close**: when a session is marked terminated,
   the Hub best-effort closes the navigator context so cookies do not outlive
-  termination.
+  termination (the close also revokes the ingress pool).
 - **Duplicate openSession race guard**: the navigator tracks in-flight opens
   per sessionId; a concurrent duplicate is refused instead of leaking a browser.
-- **Connector DNS rebinding/SSRF protection**: the connector resolves the
-  target hostname and denies loopback/link-local/RFC1918/ULA/multicast/
-  unspecified/private ranges (IPv4+IPv6) by default, then dials the validated
-  IP. `ALLOW_PRIVATE_TARGETS=1` is a test-only opt-in (used by the e2e overlay).
-- **Lease file path traversal fix**: `LeaseFileDto.exclaveId` requires
-  `^[A-Za-z0-9._-]{1,64}$` — no `/` or `..` in cert file name components.
-- **Configurable TLS servername**: `GW_SERVERNAME` env (default `localhost`)
-  for the connector's gateway mTLS channel.
-- **Client timeout alignment**: browser ops use a 35 s client deadline
-  (screenshot 60 s) instead of the flat 10 s default.
-- **Capability check fail-closed**: `TcpApi` requires the method to be IN the
-  advertised capabilities list — an empty list denies every call.
-- **MuxChannel drain listener leak fix**: `onDrain` uses `once` semantics.
-- **Content-Length byte accuracy**: gateway HTTP error responses use
-  `Buffer.byteLength` for multi-byte safety.
-- **Per-session CONNECT proxy auth** (P1-20): the gateway generates random
-  per-session Basic auth credentials at `registerSession` time and embeds
-  them in the proxy URL passed to the navigator
-  (`http://user:pass@host:port`). The browser presents
-  `Proxy-Authorization` on every CONNECT; unauthenticated CONNECT is
-  rejected with 407. The proxy port alone is not a credential.
+- **Strict DNS rebinding/SSRF protection** (exclave dialer): resolves ALL
+  A/AAAA answers fresh at dial time and denies the whole dial when ANY answer
+  is non-public/special (loopback/link-local/RFC1918/ULA/multicast/NAT64/
+  Teredo/6to4/documentation…, IPv4+IPv6, byte-level parsing) — stricter than
+  the retired connector, which accepted the first public answer. Dials only
+  the validated IP, never the hostname. `MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS`
+  is a test-only opt-in (used by the e2e agent).
+- **Ingress DoS caps**: pre-auth connections capped globally (64), HELLO
+  timeout 5 s, control lines capped at 64 KiB (overflow destroys the socket),
+  READY pool capped per session (8), active streams capped per session (64).
+- **Stale READY retry**: a NAT-killed READY socket detected at OPEN (close/end
+  before OK) is retried on the next READY connection up to 2 attempts within
+  the open timeout, then the proxy answers 502.
+- **Per-session CONNECT proxy auth**: the navigator generates random Basic
+  auth credentials per session at openSession time and passes them straight
+  into the Camoucat launch options (they never leave the process); the proxy
+  is loopback-only and rejects unauthenticated CONNECT with 407.
 - **HTTPS control channel** (P1-20): the navigator control API serves TLS
   when `NAVIGATOR_TLS_KEY`/`NAVIGATOR_TLS_CERT` are set (production MUST set
   them). The Hub pins the CA via `MUZZLE_NAVIGATOR_CA_CERT`. Plaintext HTTP
@@ -228,10 +309,12 @@ Notes:
   (fontconfig cache, temp profiles) are provided via tmpfs overlays owned
   by uid 1000.
 - **Bounded timeouts** (P1-19): Camoucat launch (120s), aria snapshot (30s),
-  screenshot (60s per attempt), navigate (30s), and the gateway HELLO
-  handshake (10s) all have bounded timeouts. Maximum snapshot size is 1 MiB.
-  `killAll` cancels in-flight opens. The control API enforces the 1 MiB body
-  limit while streaming, not after buffering.
+  screenshot (60s per attempt), navigate (30s), ingress HELLO (5s), OPEN
+  negotiation (10s), target dial (10s) all have bounded timeouts. Idle READY
+  connections and active streams are NEVER killed by a timer (TCP keepalive
+  ~30 s handles dead peers). Maximum snapshot size is 1 MiB. `killAll` cancels
+  in-flight opens. The control API enforces the 1 MiB body limit while
+  streaming, not after buffering.
 
 ## Agent-facing ops (action-only)
 
@@ -326,21 +409,35 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
 
 ## Verification
 
-- Compose e2e suite: `bun run test:e2e:browser` — 50 checks covering the full
-  login flow via the ops wire path, allowlist enforcement (direct + redirect),
-  target-sees-connector-IP proof, TLS-ciphertext proof, navigator isolation (no
-  default route, no direct target/internet, UDP REJECT), control-channel auth
-  (401/200), lifecycle (temp profile cleaned, lease removed, new context has
-  no cookie, navigator crash → `session_terminated`), and leak forensics (no
-  password/cookie in any op response, snapshot, or service log).
-- Hub-side unit/integration tests (no docker):
-  `bun test server/test/browser-gateway.test.ts server/test/browser-ops.test.ts server/test/browser-fill.test.ts`
-  — gateway auth/policy/data-path, ops flow with in-process gateway + test
-  connector + fake navigator, session binding, fill_secret no-leak (local and
-  external paths, mock provider registry), audit suppression, teardown, idle
-  TTL, health loss.
-- Wire codec unit tests: `bun test packages/egress` and connector lease-poller
-  tests: `bun test clients/egress-connector`.
+- Compose e2e suite: `bun run test:e2e:browser` — covers the full login flow
+  via the ops wire path over the real per-stream TLS tunnel (real Camoucat →
+  loopback proxy → ingress READY pool → exclave agent dialer → target),
+  grant shape + fail-closed tunnel bring-up, allowlist enforcement (direct +
+  redirect), ingress auth negative (wrong-token HELLO → `ERR auth`), 407
+  unauthenticated proxy CONNECT, target-sees-exclave-IP proof, navigator
+  egress lockdown (OUTPUT default-drop, no direct target/internet, UDP
+  REJECT), control-channel auth (401/200/plaintext-rejected), lifecycle
+  (close revokes the tunnel, temp profile cleaned, new context has no cookie,
+  navigator restart → `session_terminated` + tunnel death via
+  `wrong_session`), container hardening, and leak forensics (no
+  password/cookie/grant-token in any op response, snapshot, or service log).
+- Navigator unit tests: `bun test navigator/src` — ingress HELLO auth (every
+  ERR code), pool caps, pre-auth cap, HELLO timeout, OPEN negotiation, stale
+  retry (bounded), revoke, proxy rejections (405/400/407/403/502) and the raw
+  pipe, DTO validation, control API.
+- Exclave unit tests: `bun test clients/basic/src/egress` — policy dialer
+  (strict all-public rule, validated-IP dial, test-only knob), manager pool
+  fill/waitReady/pin-mismatch/HELLO-ERR fatality/OPEN serving/refill/revoke
+  against a real fake TLS ingress, wire framing; `bun test
+  clients/basic/src/api` — grant consumption, fail-closed open, close/state
+  cleanup.
+- Hub-side unit/integration tests (no docker): `bun test
+  server/test/browser-ops.test.ts server/test/browser-fill.test.ts` — grant
+  issuance shape, ops flow with fake navigator, session binding, fill_secret
+  no-leak (local and external paths, mock provider registry), audit
+  suppression, teardown, idle TTL, health loss.
+- Shared policy tests: `bun test packages/protocol/src/egress-policy.test.ts`
+  — `hostAllowed` + the full `isPublicIp` range table.
 
 ## Limitations (current scope)
 
@@ -354,14 +451,16 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
 - `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS=1` is set in the e2e overlay because the
   test target presents an e2e-CA cert Firefox does not trust; production
   targets must present valid TLS and leave it false.
-- Connector leases are delivered via a polled directory on a shared volume
-  (single-host compose). A production exclave host would receive leases over
-  the authenticated channel instead.
-- Within-session head-of-line blocking under backpressure is accepted
-  (PAUSE_MAX_MS escape hatch); production needs per-stream flow-control credits.
+- Grant refresh is deliberately NOT built (MVP): TTL ~1h + active revoke on
+  close/idle/teardown + boot-id invalidation on Hub restart. Longer interactive
+  sessions need a renew flow if the TTL proves too short.
+- One outbound TLS connection per browser stream (plus the READY pool):
+  connection churn/FD count on restrictive NATs is the known trade-off of the
+  selected transport (see the ADR); pool sizing on high-RTT links is a
+  production tuning item (`MUZZLE_EGRESS_POOL_SIZE`).
 - The e2e driver speaks the ops wire protocol directly (same path the exclave
-  client uses). MCP agents reach the same ops through the seven `browser_*`
-  tools in `clients/basic` (see below).
+  client uses) and hands the grant to the agent container via the shared state
+  dir; production delivers it over the ops wire into `TcpApi` (unit-tested).
 - Target-server-side sessions persist until site expiry/logout; logout is
   best-effort and out of scope. BrowserContext state is RAM-only; temp profiles
   are removed on close (verified).
@@ -377,12 +476,13 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
 - Aggregated audit of `browser.act`/`browser.snapshot` (currently suppressed
   to avoid per-click spam).
 - Full `deadlineMs` cancellation propagation from client to Hub to navigator.
+- Grant renew/refresh flow for sessions longer than the grant TTL.
 - Full proxy/UDP/WebRTC/SOCKS5/MASQUE support.
 - MFA/CAPTCHA human takeover flow.
 - Persistent encrypted `storageState`.
 - Popup/OAuth tab handling.
-- Per-stream flow-control credits on the mux channel (within-session HOL
-  under backpressure is accepted with the PAUSE_MAX_MS escape hatch).
+- Re-run the finalist transport comparison over a real internet path (RTT/
+  loss) before locking pool sizing — see the ADR.
 
 ## Operational notes discovered during verification
 
@@ -393,9 +493,14 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
   read-only (:ro, kernel-enforced EROFS), so the compose file overlays a
   writable tmpfs on `/home/bun/.cache/camoucat/fontconfig` and `/tmp`.
   Without it, launches fail intermittently with EROFS.
-- Advertise the proxy by its bind IP, not the compose service name: DNS returns
-  all of the Hub's addresses and the proxy is bound to one interface only.
 - Firefox bypasses HTTP proxies for localhost hostnames — the target uses
-  `login.poc.test`, resolved only on the connector side (`extra_hosts`).
+  `login.poc.test`, resolved only on the exclave side (`extra_hosts`).
 - Camoucat `geoip` must be explicit (`false`); auto-geoip CONNECTs to ip-echo
   services through the proxy and fails on the allowlist.
+- With `allowHalfOpen` sockets, a peer FIN/RST surfaces as `end`, not `close`
+  (Bun 1.4.5) — every liveness path in the ingress, proxy and manager listens
+  to both.
+- The ingress SPKI pin is computed from the served certificate
+  (`openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER | openssl
+  dgst -sha256 -binary | openssl base64`, prefixed `sha256/`) and must be
+  recomputed whenever the ingress key changes.

@@ -22,7 +22,7 @@
  * stay generic: no secret values and no raw provider payloads.
  */
 import type { Database } from "bun:sqlite";
-import { hostAllowed } from "@muzzle/egress";
+import { hostAllowed } from "@muzzle/protocol/egress-policy";
 import type { ServerConfig } from "../../core/config";
 import {
   type ProviderError,

@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1
 FROM oven/bun:1.4.5
 
-# iptables/ip6tables for the entrypoint's UDP egress block, plus the Firefox
-# runtime libraries the pinned Camoucat browser needs (the base image is a
-# bare Debian without them; without these the browser cannot launch). Package
-# set proven in the browser-egress spike (bookworm); the names resolve on
-# trixie as well. The entrypoint drops root via setpriv (util-linux, part of
-# the base image) with all capabilities removed after applying the UDP block.
+# iptables/ip6tables for the entrypoint's egress lockdown (OUTPUT
+# default-drop + UDP reject), plus the Firefox runtime libraries the pinned
+# Camoucat browser needs (the base image is a bare Debian without them;
+# without these the browser cannot launch). Package set proven in the
+# browser-egress spike (bookworm); the names resolve on trixie as well. The
+# entrypoint drops root via setpriv (util-linux, part of the base image)
+# with all capabilities removed after applying the lockdown.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        iptables ca-certificates \
@@ -17,8 +18,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # The base image ships a `bun` user (UID/GID 1000) — the typical host user ID.
-# The entrypoint applies the UDP block as root (NET_ADMIN), then drops to the
-# `bun` user via setpriv with all capabilities removed and no_new_privs set.
+# The entrypoint applies the egress lockdown as root (NET_ADMIN), then drops
+# to the `bun` user via setpriv with all capabilities removed and
+# no_new_privs set.
 # Using the existing user means bind-mounted host directories (Camoucat cache,
 # fpgen model) stay readable after the drop, since the host user is also
 # typically UID 1000.
@@ -26,14 +28,16 @@ RUN apt-get update \
 # with zero capabilities (CapEff/CapPrm/CapInh/CapAmb = 0, NoNewPrivs = 1).
 RUN chown -R bun:bun /home/bun 2>/dev/null || true
 
-# POC navigator: Camoucat (anti-detect Firefox) behind a per-session HTTP
-# CONNECT proxy, controlled by the Hub over a narrow authenticated HTTP API.
+# POC navigator: Camoucat (anti-detect Firefox) behind a per-session loopback
+# HTTP CONNECT proxy whose upstream is the egress ingress (:9444) the exclave
+# host dials out to, controlled by the Hub over a narrow authenticated API.
 #
 # Build context is the REPO ROOT, so from the repo root:
 #   docker build -f navigator/Dockerfile .
 # The navigator is a root workspace (@muzzle/navigator); this image installs
-# ONLY that workspace (plus its @muzzle/validator dependency) via a filtered
-# root install, so the Hub, web, connector and e2e trees stay out of it.
+# ONLY that workspace (plus its @muzzle/validator and @muzzle/protocol
+# dependencies) via a filtered root install, so the Hub, web and e2e trees
+# stay out of it.
 
 WORKDIR /app
 
@@ -44,22 +48,21 @@ COPY server/package.json ./server/
 COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
-COPY clients/egress-connector/package.json ./clients/egress-connector/
 COPY scripts/package.json ./scripts/
 COPY packages/protocol/package.json ./packages/protocol/
 COPY packages/validator/package.json ./packages/validator/
 COPY packages/wire/package.json ./packages/wire/
 COPY packages/tunnel/package.json ./packages/tunnel/
-COPY packages/egress/package.json ./packages/egress/
 COPY e2e/package.json ./e2e/
 COPY web/package.json ./web/
 
 # Filtered install: camoucat + playwright-core land ONLY in this image.
 RUN bun install --frozen-lockfile --production --filter @muzzle/navigator
 
-# Runtime sources: the navigator and its one workspace dependency
-# (@muzzle/validator, exports ./src/index.ts).
+# Runtime sources: the navigator and its workspace dependencies
+# (@muzzle/validator and @muzzle/protocol, exports point at ./src).
 COPY packages/validator/src ./packages/validator/src
+COPY packages/protocol/src ./packages/protocol/src
 COPY navigator/src ./navigator/src
 COPY navigator/docker-entrypoint.sh ./navigator/
 RUN chmod +x ./navigator/docker-entrypoint.sh \
@@ -79,10 +82,10 @@ RUN chmod +x ./navigator/docker-entrypoint.sh \
 ENV NODE_ENV=production
 ENV HOME=/home/bun
 WORKDIR /app/navigator
-EXPOSE 9300
+EXPOSE 9300 9444
 
-# The compose service must grant cap_add: NET_ADMIN so the entrypoint can block
-# all UDP egress (defense-in-depth against WebRTC/QUIC bypassing the proxy).
+# The compose service must grant cap_add: NET_ADMIN so the entrypoint can
+# apply the egress lockdown (OUTPUT default-drop + UDP reject).
 # The entrypoint then drops to the bun user via setpriv with all capabilities
 # removed (--inh-caps=-all --bounding-set=-all --no-new-privs), so the browser
 # and control API run with zero capabilities and no_new_privs set.

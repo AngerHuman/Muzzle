@@ -12,6 +12,7 @@
     "./secrets": "./src/secrets.ts",
     "./execd": "./src/execd.ts",
     "./daemon-unit": "./src/daemon-unit.ts",
+    "./egress-policy": "./src/egress-policy.ts",
     "./host-state": "./src/host-state.ts",
     "./update": "./src/update.ts"
   },

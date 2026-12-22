@@ -1,39 +1,77 @@
 #!/bin/sh
 # Navigator entrypoint.
 #
-# Defense-in-depth against WebRTC/QUIC bypassing the per-session HTTP CONNECT
-# proxy: an HTTP proxy carries no UDP, so block ALL UDP egress at the network
-# level (complements the browser-level block_webrtc: true launch option).
+# Egress lockdown (fail-closed). The navigator's ONLY network paths are:
+#   - INBOUND control API :9300 (Hub, navigator_net) and
+#   - INBOUND egress ingress :9444 (exclave hosts; the exclave dials OUT to
+#     the navigator, one TLS connection per browser stream).
+# The navigator itself must NEVER initiate an outbound connection: the
+# browser's traffic leaves through the exclave, not from this host. The
+# OUTPUT chain therefore default-drops everything except loopback and
+# replies on the two inbound service ports (recognized by source port), and
+# rejects all UDP outright (defense-in-depth against WebRTC/QUIC bypassing
+# the per-session HTTP CONNECT proxy, which carries no UDP).
+#
 # This needs cap_add: NET_ADMIN on the compose service.
 #
-# FAIL-CLOSED: if the UDP block cannot be applied or verified, the entrypoint
-# exits non-zero. A navigator running without the UDP block is worse than no
-# navigator at all — it would silently leak UDP (WebRTC/QUIC) past the proxy.
+# FAIL-CLOSED: if any rule cannot be applied or verified, the entrypoint
+# exits non-zero. A navigator running without the egress lockdown is worse
+# than no navigator at all — it would silently leak traffic past the tunnel.
 set -e
 
+CONTROL_PORT="${NAVIGATOR_PORT:-9300}"
+INGRESS_PORT="${NAVIGATOR_EGRESS_INGRESS_PORT:-9444}"
+
 if ! command -v iptables >/dev/null 2>&1; then
-  echo "FATAL: iptables is not installed; cannot block UDP egress" >&2
+  echo "FATAL: iptables is not installed; cannot apply the egress lockdown" >&2
   exit 1
 fi
 
-if ! iptables -A OUTPUT -p udp -j REJECT 2>/dev/null; then
-  echo "FATAL: iptables UDP egress block failed (grant cap_add NET_ADMIN)" >&2
-  exit 1
-fi
-if ! ip6tables -A OUTPUT -p udp -j REJECT 2>/dev/null; then
-  echo "FATAL: ip6tables UDP egress block failed (grant cap_add NET_ADMIN)" >&2
-  exit 1
-fi
+apply_rules() {
+  # $1 = iptables variant (iptables / ip6tables)
+  # Default-drop policy first: anything not explicitly allowed below dies.
+  if ! "$1" -P OUTPUT DROP 2>/dev/null; then
+    echo "FATAL: $1 OUTPUT DROP policy failed (grant cap_add NET_ADMIN)" >&2
+    exit 1
+  fi
+  # Loopback: the per-session CONNECT proxy and the browser talk on lo.
+  "$1" -A OUTPUT -o lo -j ACCEPT
+  # Replies to the inbound control/ingress connections, recognized by their
+  # source port (no conntrack dependency — proven in the egress spike's
+  # compose demo): outbound TCP may only ever carry the source ports of the
+  # two inbound listeners.
+  "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" -j ACCEPT
+  "$1" -A OUTPUT -p tcp --sport "$INGRESS_PORT" -j ACCEPT
+  # Explicit UDP reject on top of the drop policy (WebRTC/QUIC).
+  "$1" -A OUTPUT -p udp -j REJECT
+}
+
+apply_rules iptables
+apply_rules ip6tables
 
 # Verify the rules are actually in place; fail closed otherwise.
-if ! iptables -C OUTPUT -p udp -j REJECT 2>/dev/null; then
-  echo "FATAL: IPv4 UDP egress block could not be verified" >&2
-  exit 1
-fi
-if ! ip6tables -C OUTPUT -p udp -j REJECT 2>/dev/null; then
-  echo "FATAL: IPv6 UDP egress block could not be verified" >&2
-  exit 1
-fi
+verify_rules() {
+  # $1 = iptables variant
+  if ! "$1" -S OUTPUT 2>/dev/null | grep -q -- "-P OUTPUT DROP"; then
+    echo "FATAL: $1 OUTPUT DROP policy could not be verified" >&2
+    exit 1
+  fi
+  # Rule specs WITHOUT the "-A OUTPUT" prefix: "-C OUTPUT" already names the
+  # chain, and passing "-A" together with "-C" is rejected by iptables.
+  for rule in \
+    "-o lo -j ACCEPT" \
+    "-p tcp --sport $CONTROL_PORT -j ACCEPT" \
+    "-p tcp --sport $INGRESS_PORT -j ACCEPT" \
+    "-p udp -j REJECT"; do
+    if ! "$1" -C OUTPUT $rule 2>/dev/null; then
+      echo "FATAL: $1 rule could not be verified: $rule" >&2
+      exit 1
+    fi
+  done
+}
+
+verify_rules iptables
+verify_rules ip6tables
 
 # Fix ownership of the tmpfs overlays: Docker mounts tmpfs as root:root by
 # default, but the browser (running as bun, uid 1000) must write its

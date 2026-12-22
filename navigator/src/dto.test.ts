@@ -20,62 +20,74 @@ import {
 } from "./dto";
 
 describe("OpenSessionDto", () => {
+  const validBody = {
+    sessionId: "bs_abc-123",
+    exclaveId: "ex_1",
+    token: "a".repeat(64),
+    grantExpiresAt: 1_800_000_000_000,
+    hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+    allowlist: ["example.com", "*.example.org"],
+    allowedPorts: [443],
+  };
+
   test("accepts a valid open session body", () => {
-    const r = OpenSessionDto.validate({
-      sessionId: "bs_abc-123",
-      proxyUrl: "http://172.28.0.10:8080",
-    });
+    const r = OpenSessionDto.validate(validBody);
     expect(r.ok).toBe(true);
   });
 
   test("accepts ignoreHTTPSErrors boolean", () => {
-    const r = OpenSessionDto.validate({
-      sessionId: "s1",
-      proxyUrl: "https://proxy.example:8443",
-      ignoreHTTPSErrors: true,
-    });
+    const r = OpenSessionDto.validate({ ...validBody, ignoreHTTPSErrors: true });
     expect(r.ok).toBe(true);
   });
 
   test("rejects sessionId with invalid characters", () => {
     for (const id of ["", "a".repeat(65), "has space", "has/slash", "has:colon", "../../etc"]) {
-      const r = OpenSessionDto.validate({ sessionId: id, proxyUrl: "http://x:1" });
+      const r = OpenSessionDto.validate({ ...validBody, sessionId: id });
       expect(r.ok).toBe(false);
     }
   });
 
-  test("rejects proxyUrl with a path", () => {
-    const r = OpenSessionDto.validate({
-      sessionId: "s1",
-      proxyUrl: "http://host:8080/path",
-    });
+  test("rejects a malformed egress token", () => {
+    for (const token of ["short", "g".repeat(64), "A".repeat(64), 123]) {
+      const r = OpenSessionDto.validate({ ...validBody, token });
+      expect(r.ok).toBe(false);
+    }
+  });
+
+  test("rejects a malformed hubBootId", () => {
+    const r = OpenSessionDto.validate({ ...validBody, hubBootId: "not-a-uuid" });
     expect(r.ok).toBe(false);
   });
 
-  test("rejects proxyUrl with whitespace", () => {
-    const r = OpenSessionDto.validate({
-      sessionId: "s1",
-      proxyUrl: "http://ho st:8080",
-    });
+  test("rejects a negative grantExpiresAt", () => {
+    const r = OpenSessionDto.validate({ ...validBody, grantExpiresAt: -5 });
     expect(r.ok).toBe(false);
   });
 
-  test("rejects non-http(s) proxyUrl scheme", () => {
-    const r = OpenSessionDto.validate({
-      sessionId: "s1",
-      proxyUrl: "socks5://host:1080",
-    });
-    expect(r.ok).toBe(false);
+  test("allowlist shape: empty is shape-valid (deny-all), oversized/overlong rejected", () => {
+    expect(OpenSessionDto.validate({ ...validBody, allowlist: [] }).ok).toBe(true); // empty denies all, shape-valid
+    expect(OpenSessionDto.validate({ ...validBody, allowlist: ["a".repeat(254)] }).ok).toBe(false);
+    expect(
+      OpenSessionDto.validate({
+        ...validBody,
+        allowlist: Array.from({ length: 65 }, (_, i) => `h${i}.example`),
+      }).ok,
+    ).toBe(false);
+    expect(OpenSessionDto.validate({ ...validBody, allowlist: "example.com" }).ok).toBe(false);
   });
 
-  test("rejects missing sessionId", () => {
-    const r = OpenSessionDto.validate({ proxyUrl: "http://x:1" });
-    expect(r.ok).toBe(false);
+  test("rejects out-of-range or non-integer allowedPorts", () => {
+    for (const ports of [[0], [65536], [443.5], ["443"], [443, 0]]) {
+      const r = OpenSessionDto.validate({ ...validBody, allowedPorts: ports });
+      expect(r.ok).toBe(false);
+    }
   });
 
-  test("rejects missing proxyUrl", () => {
-    const r = OpenSessionDto.validate({ sessionId: "s1" });
-    expect(r.ok).toBe(false);
+  test("rejects missing required fields", () => {
+    const { token: _t, ...noToken } = validBody;
+    expect(OpenSessionDto.validate(noToken).ok).toBe(false);
+    const { allowlist: _a, ...noAllowlist } = validBody;
+    expect(OpenSessionDto.validate(noAllowlist).ok).toBe(false);
   });
 });
 

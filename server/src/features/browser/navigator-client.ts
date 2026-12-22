@@ -8,6 +8,12 @@
  * Hub can reach it. Every payload here is action-only — no raw CDP, no
  * cookies, no evaluate.
  *
+ * openSession carries the session's egress registration (per-session token,
+ * grant expiry, Hub boot id, allowlist) — the navigator uses it to
+ * authenticate the exclave's HELLOs on the egress ingress (:9444) and to
+ * policy-check the per-session loopback CONNECT proxy. The token never
+ * appears in logs or responses.
+ *
  * Secret values cross this channel ONLY inside fillSecret (the fields a fill
  * needs, never the whole secret) and never come back.
  */
@@ -26,7 +32,13 @@ export class NavigatorError extends Error {
 
 export interface NavigatorSessionOpen {
   sessionId: string;
-  proxyUrl: string;
+  exclaveId: string;
+  /** Per-session 256-bit egress token (hex) from the grant. */
+  token: string;
+  grantExpiresAt: number;
+  hubBootId: string;
+  allowlist: string[];
+  allowedPorts: number[];
   ignoreHTTPSErrors?: boolean;
 }
 
@@ -147,8 +159,11 @@ export class NavigatorClient {
     return this.call<NavigatorHealth>("GET", "/health", undefined, Math.min(this.timeoutMs, 5000));
   }
 
-  openSession(input: NavigatorSessionOpen): Promise<{ ok: boolean; sessionId: string }> {
-    return this.call("POST", "/sessions", input);
+  openSession(
+    input: NavigatorSessionOpen,
+    timeoutMs?: number,
+  ): Promise<{ ok: boolean; sessionId: string }> {
+    return this.call("POST", "/sessions", input, timeoutMs);
   }
 
   navigate(sessionId: string, url: string): Promise<{ ok: boolean } & NavigatorNavigateResult> {

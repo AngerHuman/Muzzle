@@ -1,0 +1,170 @@
+/**
+ * Unit tests for the exclave egress policy dialer
+ * (clients/basic/src/egress/policy-dialer.ts): allowlist/port gate, the
+ * STRICT all-address public-IP rule (DNS rebinding / SSRF), validated-IP
+ * dialing and the explicit test-only private-target knob.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import net from "node:net";
+import {
+  checkHostPort,
+  dialTarget,
+  type PolicyDialerOptions,
+  PolicyError,
+  type PolicyErrorCode,
+} from "./policy-dialer";
+
+const BASE: PolicyDialerOptions = {
+  allowlist: ["example.com", "*.example.org"],
+  allowedPorts: [443],
+};
+
+/** Assert a dial denies with the expected PolicyError code. */
+async function expectDeny(promise: Promise<unknown>, code: PolicyErrorCode): Promise<void> {
+  try {
+    await promise;
+  } catch (err) {
+    expect(err).toBeInstanceOf(PolicyError);
+    expect((err as PolicyError).code).toBe(code);
+    return;
+  }
+  throw new Error(`expected denial with code ${code}`);
+}
+
+describe("checkHostPort", () => {
+  test("allows listed hosts on listed ports", () => {
+    expect(() => checkHostPort(BASE, "example.com", 443)).not.toThrow();
+    expect(() => checkHostPort(BASE, "a.example.org", 443)).not.toThrow();
+    expect(() => checkHostPort(BASE, "EXAMPLE.com", 443)).not.toThrow();
+  });
+
+  test("denies unlisted hosts with not_allowed", () => {
+    expect(() => checkHostPort(BASE, "evil.example.net", 443)).toThrow(PolicyError);
+    try {
+      checkHostPort(BASE, "evil.example.net", 443);
+    } catch (err) {
+      expect((err as PolicyError).code).toBe("not_allowed");
+    }
+  });
+
+  test("denies unlisted ports with bad_port", () => {
+    try {
+      checkHostPort(BASE, "example.com", 8443);
+    } catch (err) {
+      expect((err as PolicyError).code).toBe("bad_port");
+    }
+  });
+
+  test("an empty allowlist denies everything", () => {
+    expect(() => checkHostPort({ ...BASE, allowlist: [] }, "example.com", 443)).toThrow();
+  });
+});
+
+describe("dialTarget policy gate (no dial happens on denial)", () => {
+  const resolveAll = async (): Promise<string[]> => ["93.184.216.34"];
+
+  test("denies a non-public IP literal with dns_denied", async () => {
+    for (const ip of ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.0.1", "::1", "fe80::1"]) {
+      // The IP must be allowlisted to reach the public-IP check (an
+      // unlisted literal is denied earlier with not_allowed).
+      await expectDeny(dialTarget({ ...BASE, allowlist: [ip], resolveAll }, ip, 443), "dns_denied");
+    }
+  });
+
+  test("STRICT rule: one non-public answer among public ones denies the dial", async () => {
+    // DNS rebinding / mixed answers: the first answer is public, the second
+    // is private — the whole dial must be denied (the retired connector
+    // accepted the first public answer; this dialer must not).
+    const mixed = async (): Promise<string[]> => ["93.184.216.34", "127.0.0.1"];
+    await expectDeny(dialTarget({ ...BASE, resolveAll: mixed }, "example.com", 443), "dns_denied");
+  });
+
+  test("denies when every answer is non-public", async () => {
+    const priv = async (): Promise<string[]> => ["10.0.0.1", "192.168.0.1"];
+    await expectDeny(dialTarget({ ...BASE, resolveAll: priv }, "example.com", 443), "dns_denied");
+  });
+
+  test("denies unresolvable hosts with resolve_failed", async () => {
+    const failing = async (): Promise<string[]> => {
+      throw new Error("nxdomain");
+    };
+    await expectDeny(
+      dialTarget({ ...BASE, resolveAll: failing }, "example.com", 443),
+      "resolve_failed",
+    );
+    const empty = async (): Promise<string[]> => [];
+    await expectDeny(
+      dialTarget({ ...BASE, resolveAll: empty }, "example.com", 443),
+      "resolve_failed",
+    );
+  });
+
+  test("denies hosts outside the allowlist before any resolution", async () => {
+    let resolved = false;
+    const spy = async (): Promise<string[]> => {
+      resolved = true;
+      return ["93.184.216.34"];
+    };
+    await expectDeny(
+      dialTarget({ ...BASE, resolveAll: spy }, "evil.example.net", 443),
+      "not_allowed",
+    );
+    expect(resolved).toBe(false);
+  });
+});
+
+describe("dialTarget dialing (test-only private knob)", () => {
+  let server: net.Server;
+  let port: number;
+
+  beforeAll(async () => {
+    server = net.createServer((sock) => {
+      sock.on("data", (chunk) => sock.write(chunk));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    port = typeof address === "object" && address !== null ? address.port : 0;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  test("dials the validated IP, not the hostname (rebinding-safe)", async () => {
+    // The hostname deliberately does NOT resolve in real DNS; only the
+    // injected resolver knows it. A dial by hostname would fail — success
+    // proves the dial went to the validated IP.
+    const opts: PolicyDialerOptions = {
+      allowlist: ["login.poc.test"],
+      allowedPorts: [port],
+      allowPrivateTargets: true, // test-only knob, explicit
+      resolveAll: async () => ["127.0.0.1"],
+      dialTimeoutMs: 2_000,
+    };
+    const sock = await dialTarget(opts, "login.poc.test", port);
+    expect(sock.remoteAddress).toBe("127.0.0.1");
+    sock.destroy();
+  });
+
+  test("without the test-only knob the same target is denied", async () => {
+    const opts: PolicyDialerOptions = {
+      allowlist: ["login.poc.test"],
+      allowedPorts: [port],
+      resolveAll: async () => ["127.0.0.1"],
+      dialTimeoutMs: 2_000,
+    };
+    await expectDeny(dialTarget(opts, "login.poc.test", port), "dns_denied");
+  });
+
+  test("a blackholed address fails with dial_failed within the timeout", async () => {
+    const opts: PolicyDialerOptions = {
+      allowlist: ["example.com"],
+      allowedPorts: [1],
+      allowPrivateTargets: true,
+      resolveAll: async () => ["127.0.0.1"],
+      dialTimeoutMs: 300,
+    };
+    // Nothing listens on port 1 — connection refused maps to dial_failed.
+    await expectDeny(dialTarget(opts, "example.com", 1), "dial_failed");
+  });
+});
