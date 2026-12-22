@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.2](https://github.com/AngerHuman/Muzzle/compare/v0.7.1...v0.7.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* send Bitwarden client version header to Vaultwarden 1.38 ([b9d067b](https://github.com/AngerHuman/Muzzle/commit/b9d067b7596ce53c2d6c577aac095ca6ae1a7ed8))
+* send Bitwarden client version header to Vaultwarden 1.38 ([816d6d9](https://github.com/AngerHuman/Muzzle/commit/816d6d9ce9bfac40fcabcc3b1382cb42c8d2eda6))
+
 ## [0.7.1](https://github.com/AngerHuman/Muzzle/compare/v0.7.0...v0.7.1) (2026-12-22)
 
 
