@@ -3,16 +3,16 @@
  *
  * The control channel is an HTTP(S) API on the navigator's internal compose
  * network, authenticated with a per-navigator shared secret (Bearer token).
- * P1-20: production deployments use HTTPS with a CA-pinned cert
+ * Production deployments use HTTPS with a CA-pinned cert
  * (MUZZLE_NAVIGATOR_CA_CERT); the navigator port is never published: only the
  * Hub can reach it. Every payload here is action-only — no raw CDP, no
  * cookies, no evaluate.
  *
  * openSession carries the session's egress registration (per-session token,
  * grant expiry, Hub boot id, allowlist) — the navigator uses it to
- * authenticate the exclave's HELLOs on the egress ingress (:9444) and to
- * policy-check the per-session loopback CONNECT proxy. The token never
- * appears in logs or responses.
+ * authenticate the exclave's phase-1 READY requests on the egress ingress
+ * (:9444) and to policy-check the per-session loopback CONNECT proxy. The
+ * token never appears in logs or responses.
  *
  * Secret values cross this channel ONLY inside fillSecret (the fields a fill
  * needs, never the whole secret) and never come back.
@@ -40,6 +40,11 @@ export interface NavigatorSessionOpen {
   allowlist: string[];
   allowedPorts: number[];
   ignoreHTTPSErrors?: boolean;
+  /**
+   * Per-result size budget in bytes (ops frame cap minus envelope headroom)
+   * the navigator enforces for snapshot/screenshot results.
+   */
+  maxResultBytes?: number;
 }
 
 export interface NavigatorNavigateResult {
@@ -61,7 +66,7 @@ export interface NavigatorFillSecret {
   field?: "username" | "password";
   /**
    * The host the Hub validated against the allowlist and the secret's
-   * allowed_domains at fill time. REQUIRED (P0-8): the navigator re-checks
+   * allowed_domains at fill time. REQUIRED: the navigator re-checks
    * the live page URL against this host immediately before filling (TOCTOU
    * protection). The navigator DTO rejects requests without it.
    */
@@ -80,23 +85,36 @@ export interface NavigatorHealth {
 }
 
 export interface NavigatorClientOptions {
-  /** P1-20: CA cert file path for HTTPS control channel (self-signed). */
+  /** CA cert file path for the HTTPS control channel (self-signed). */
   caCertPath?: string;
+  /**
+   * Allow a plaintext HTTP or unpinned-HTTPS control channel. Default false:
+   * the channel carries the bearer token and secret fill values, so it must
+   * be HTTPS with a pinned CA unless explicitly opted into for local
+   * development.
+   */
+  allowInsecure?: boolean;
 }
 
 export class NavigatorClient {
   private readonly tlsOptions: { ca?: Bun.BunFile } | undefined;
+  private readonly allowInsecure: boolean;
 
   constructor(
-    private readonly baseUrl: string,
+    baseUrl: string,
     private readonly token: string,
     private readonly timeoutMs = 60_000,
     options: NavigatorClientOptions = {},
   ) {
+    // Trailing slashes would produce double-slash paths on every call.
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.allowInsecure = options.allowInsecure === true;
     if (options.caCertPath !== undefined && options.caCertPath !== "") {
       this.tlsOptions = { ca: Bun.file(options.caCertPath) };
     }
   }
+
+  private readonly baseUrl: string;
 
   private async call<T>(
     method: string,
@@ -104,6 +122,25 @@ export class NavigatorClient {
     body?: unknown,
     timeoutMs = this.timeoutMs,
   ): Promise<T> {
+    // Fail-closed transport policy, enforced at the single fetch choke
+    // point: with insecure mode off, no authenticated request ever leaves
+    // for a plaintext HTTP or unpinned-HTTPS navigator.
+    if (!this.allowInsecure) {
+      if (!this.baseUrl.startsWith("https://")) {
+        throw new NavigatorError(
+          "navigator control channel must use https:// (allowInsecure is for local development only)",
+          0,
+          "insecure_transport",
+        );
+      }
+      if (this.tlsOptions === undefined) {
+        throw new NavigatorError(
+          "navigator control channel requires a pinned CA cert (caCertPath)",
+          0,
+          "insecure_transport",
+        );
+      }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -136,7 +173,7 @@ export class NavigatorClient {
       return parsed as T;
     } catch (error) {
       if (error instanceof NavigatorError) throw error;
-      // P0-10: distinguish timeout from unreachable. An AbortError from our
+      // Distinguish timeout from unreachable. An AbortError from our
       // own timeout controller means the navigator is alive but slow — the
       // session must NOT be marked terminated. A connection refused / DNS
       // failure / socket error means the navigator is genuinely unreachable.
@@ -203,7 +240,7 @@ export class NavigatorClient {
   }
 
   /**
-   * R5: Hub-startup stale-session revoke. Called once after this Hub process
+   * Hub-startup stale-session revoke. Called once after this Hub process
    * mints its hubBootId; the navigator closes every session registered under
    * an older boot id (browser sessions + ingress registrations). Best-effort
    * by the caller — a navigator restart wipes its own registry anyway.

@@ -86,7 +86,7 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
     browserEnabled: true,
     navigatorUrl: navigator.url,
     navigatorToken: NAVIGATOR_TOKEN,
-    // P1-20: the fake navigator serves plain HTTP — explicit dev opt-in.
+    // The fake navigator serves plain HTTP — explicit dev opt-in.
     browserAllowInsecureNavigator: true,
     browserAllowlist: ALLOWLIST,
     browserOptInSecrets: OPT_IN,
@@ -313,6 +313,53 @@ describe("fail-closed defaults", () => {
     } finally {
       await navigator.stop();
     }
+  });
+
+  test("enabled with a plaintext navigator URL and insecure mode off fails startup (no token sent)", async () => {
+    const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
+    try {
+      await expect(
+        makeTestServer({
+          browserEnabled: true,
+          navigatorUrl: navigator.url, // http:// — insecure mode NOT opted in
+          navigatorToken: NAVIGATOR_TOKEN,
+          browserAllowlist: ALLOWLIST,
+          browserEgressIngressHost: INGRESS_HOST,
+          browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+        }),
+      ).rejects.toThrow(/https:\/\/ MUZZLE_NAVIGATOR_URL/);
+      // Startup refused before the service sent its first authenticated request.
+      expect(navigator.requests).toHaveLength(0);
+    } finally {
+      await navigator.stop();
+    }
+  });
+
+  test("enabled with an https navigator URL but no CA cert and insecure mode off fails startup", async () => {
+    await expect(
+      makeTestServer({
+        browserEnabled: true,
+        navigatorUrl: "https://navigator.test:9300",
+        navigatorToken: NAVIGATOR_TOKEN,
+        browserAllowlist: ALLOWLIST,
+        browserEgressIngressHost: INGRESS_HOST,
+        browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+      }),
+    ).rejects.toThrow(/MUZZLE_NAVIGATOR_CA_CERT/);
+  });
+
+  test("enabled with an unreadable CA cert path and insecure mode off fails startup", async () => {
+    await expect(
+      makeTestServer({
+        browserEnabled: true,
+        navigatorUrl: "https://navigator.test:9300",
+        navigatorToken: NAVIGATOR_TOKEN,
+        navigatorCaCert: "/nonexistent/muzzle-test-ca.pem",
+        browserAllowlist: ALLOWLIST,
+        browserEgressIngressHost: INGRESS_HOST,
+        browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+      }),
+    ).rejects.toThrow(/missing or unreadable/);
   });
 });
 
@@ -585,7 +632,7 @@ describe("browser.fill_secret", () => {
     expect(res.code).toBe("bad_request");
   });
 
-  test("TOCTOU: fill_secret uses the LIVE page URL, not the cached host", async () => {
+  test("fill_secret uses the live page URL, not the cached host", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
     const opened = await openSession(stack);
@@ -608,7 +655,7 @@ describe("browser.fill_secret", () => {
     expect(stack.navigator.fillBodies.length).toBe(0);
   });
 
-  test("TOCTOU: fill_secret denies when the live URL is non-HTTPS", async () => {
+  test("fill_secret denies when the live URL is non-HTTPS", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
     const opened = await openSession(stack);
@@ -625,6 +672,35 @@ describe("browser.fill_secret", () => {
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("not_allowed");
     expect(stack.navigator.fillBodies.length).toBe(0);
+    // The denied live URL clears the cached host (mirroring the navigate
+    // policy): no stale host lingers on the session.
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBeNull();
+  });
+
+  test("fill_secret denies an unallowlisted live URL and clears the cached host", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // Simulate a client-side redirect to a host outside the allowlist.
+    stack.navigator.sessionUrls.set(opened.sessionId, "https://evil.test/");
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("not_allowed");
+    expect(stack.navigator.fillBodies.length).toBe(0);
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBeNull();
   });
 });
 
@@ -755,6 +831,32 @@ describe("browser.close and lifecycle", () => {
     }
     expect(stack.navigator.closeCalls).toContain(opened.sessionId);
   });
+
+  test("an expired grant terminates the session on first touch (session_terminated)", async () => {
+    const stack = await setupBrowserStack({ browserGrantTtlMs: 300 });
+    const opened = await openSession(stack);
+    // Let the grant expire; the idle TTL (600s) must not be the cause.
+    await new Promise((r) => setTimeout(r, 450));
+    const res = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("session_terminated");
+    // The termination best-effort-closes the navigator context (revoking the
+    // ingress pool navigator-side).
+    const deadline = Date.now() + 5000;
+    while (!stack.navigator.closeCalls.includes(opened.sessionId) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(stack.navigator.closeCalls).toContain(opened.sessionId);
+  });
+
+  test("startup revokes stale navigator sessions with the fresh hub boot id", async () => {
+    const stack = await setupBrowserStack();
+    const revoke = stack.navigator.requests.find((r) => r.path === "/admin/revoke-stale");
+    expect(revoke).toBeDefined();
+    expect(revoke?.method).toBe("POST");
+    const body = revoke?.body as { hubBootId?: string };
+    expect(body?.hubBootId).toBe(stack.ctx.instance.browserService?.bootId);
+  });
 });
 
 describe("audit policy", () => {
@@ -802,7 +904,7 @@ describe("browser.screenshot", () => {
 });
 
 // ---------------------------------------------------------------------------
-// R3: in-flight open teardown, open-timeout rollback, error-code mapping
+// In-flight open teardown, open-timeout rollback, error-code mapping
 // ---------------------------------------------------------------------------
 
 async function waitForCondition(
@@ -818,7 +920,7 @@ async function waitForCondition(
   }
 }
 
-describe("in-flight open lifecycle (R3)", () => {
+describe("in-flight open lifecycle", () => {
   test("ending the Hub session mid-open cancels the open and closes the navigator session", async () => {
     const stack = await setupBrowserStack();
     // Hold the fake navigator's open response: the open stays in flight.
@@ -882,7 +984,7 @@ describe("in-flight open lifecycle (R3)", () => {
   });
 });
 
-describe("navigator error-code mapping (R3)", () => {
+describe("navigator error-code mapping", () => {
   test("a navigator not_allowed answer maps to the structured not_allowed op error", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
@@ -914,7 +1016,7 @@ describe("navigator error-code mapping (R3)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// R4: forced termination on browser-relevant policy/credential changes
+// Forced termination on browser-relevant policy/credential changes
 // ---------------------------------------------------------------------------
 
 /** browser.open on an arbitrary connection; returns just the sessionId. */
@@ -932,7 +1034,7 @@ function secretId(stack: BrowserStack, key: string): string {
   return row.id;
 }
 
-describe("forced termination on policy/credential changes (R4)", () => {
+describe("forced termination on policy/credential changes", () => {
   test("a secret policy update via REST force-terminates all browser sessions (global scope)", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");

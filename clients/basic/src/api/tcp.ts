@@ -9,6 +9,18 @@ import type {
 } from "@muzzle/protocol/sudo";
 import { SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
 import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
+import {
+  ArrayMinSize,
+  Custom,
+  IsArrayOf,
+  IsInt,
+  IsNotEmpty,
+  IsString,
+  Matches,
+  Max,
+  Min,
+  Validator,
+} from "@muzzle/validator";
 import type { ErrorMessage } from "@muzzle/wire";
 import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
@@ -89,7 +101,7 @@ const UPDATE_FETCH_TIMEOUT_MS = 30_000;
 const BROWSER_OP_TIMEOUT_MS = 35_000;
 
 /**
- * Deadline for browser.open specifically (R3): the Hub allows the navigator
+ * Deadline for browser.open specifically: the Hub allows the navigator
  * openSession call up to MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS (default 150 s,
  * itself aligned above the navigator's 120 s launch timeout), so the client
  * wait must exceed it — a shorter client timeout would abandon an open the
@@ -140,7 +152,7 @@ export class TcpApi extends Api implements UpdateTransport {
           grant,
           poolSize: this.egressPoolSize,
           allowPrivateTargets: this.egressAllowPrivateTargets,
-          // R5: a manager that stops itself (fatal phase-1 rejection, pin
+          // A manager that stops itself (fatal phase-1 rejection, pin
           // mismatch) evicts itself from the registry so a later
           // browserClose/browserOpen cannot act on a dead manager.
           onStop: () => {
@@ -228,7 +240,7 @@ export class TcpApi extends Api implements UpdateTransport {
 
   async browserOpen(): Promise<BrowserOpenResult> {
     // Browser launch can take many seconds on the navigator side; the open
-    // wait is aligned above the Hub's open timeout (R3).
+    // wait is aligned above the Hub's open timeout.
     const result = await this.request(
       "browser.open",
       {},
@@ -240,12 +252,46 @@ export class TcpApi extends Api implements UpdateTransport {
     // tool results, audit rows or logs. Start the egress tunnel and wait for
     // the first READY before answering: browser.open is fail-closed, the
     // agent never gets a sessionId whose egress path is not up.
-    // R5: a duplicate sessionId (Hub re-issue) stops the prior manager first
+    // A duplicate sessionId (Hub re-issue) stops the prior manager first
     // so two pools never serve one session id.
     this.stopEgress(sessionId, "duplicate_session");
-    const manager = this.createEgressManager(grant);
+    let manager: EgressManagerLike;
+    try {
+      manager = this.createEgressManager(grant);
+    } catch (error) {
+      // The manager could not even be constructed from the grant: the
+      // Hub-side session is already open, so close it best-effort — no
+      // orphan browser context outlives a tunnel that never came up.
+      void this.browserClose(sessionId).catch(() => {});
+      throw new Error(
+        `muzzle: browser.open: egress tunnel failed to start (${
+          error instanceof Error ? error.message : String(error)
+        })`,
+      );
+    }
     this.egressManagers.set(sessionId, manager);
-    manager.start();
+    try {
+      manager.start();
+    } catch (error) {
+      // A manager whose start() throws synchronously (socket/bind failure
+      // inside the dialer) must not stay registered: a later browserClose or
+      // stopAllEgress would act on a half-started pool. Evict it, stop it
+      // best-effort and fail the open cleanly — closing the Hub-side session
+      // best-effort exactly like the ready-timeout path, so no orphan browser
+      // context outlives a tunnel that never came up.
+      this.egressManagers.delete(sessionId);
+      try {
+        manager.stop("start_failed");
+      } catch {
+        // Best-effort: the manager is already broken; nothing else to do.
+      }
+      void this.browserClose(sessionId).catch(() => {});
+      throw new Error(
+        `muzzle: browser.open: egress tunnel failed to start (${
+          error instanceof Error ? error.message : String(error)
+        })`,
+      );
+    }
     const ready = await manager.waitReady(this.egressReadyTimeoutMs);
     if (!ready) {
       this.egressManagers.delete(sessionId);
@@ -315,7 +361,7 @@ export class TcpApi extends Api implements UpdateTransport {
   }
 
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
-    // R5: the local tunnel stops in a finally — a failed Hub close (network
+    // The local tunnel stops in a finally — a failed Hub close (network
     // loss, timeout) must not leak the egress manager and its pool.
     try {
       const result = await this.request(
@@ -665,8 +711,91 @@ function readRetryAfterMs(details: unknown): number {
 }
 
 // --- browser result guards ------------------------------------------------------
-// Wire-answer parsing stays hand-written like the rest of this file's answer
-// guards (AGENTS.md documented exception: low-level wire framing).
+//
+// The browser.open GRANT is structured input, so it is validated with a
+// @muzzle/validator DTO (AGENTS.md) — not handwritten typeof/regex checks.
+// The other wire-answer guards below stay hand-written (documented exception:
+// low-level wire framing).
+
+/** Session/exclave id shape (mirrors the navigator's SESSION_ID_RE). */
+const GRANT_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+/** Per-session egress token: 256 bits, hex-encoded (mirrors EGRESS_TOKEN_RE). */
+const GRANT_TOKEN_RE = /^[0-9a-f]{64}$/;
+/** Hub boot id: randomUUID() minted once per Hub process (mirrors HUB_BOOT_ID_RE). */
+const GRANT_HUB_BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** RFC 7469 SPKI pin: `sha256/<base64>` — the same shape app.ts enforces at Hub startup. */
+const GRANT_PIN_RE = /^sha256\/[A-Za-z0-9+/]+={0,2}$/;
+
+/** Every pin must be a well-formed `sha256/<base64>` string (array shape owns non-arrays). */
+function grantPinsWellFormed(value: unknown): boolean | string {
+  if (!Array.isArray(value)) return true;
+  for (const pin of value) {
+    if (typeof pin !== "string" || !GRANT_PIN_RE.test(pin)) {
+      return "ingressSpkiPins items must be sha256/<base64> pins";
+    }
+  }
+  return true;
+}
+
+/** Every allowed port must be an integer in 1..65535 (array shape owns non-arrays). */
+function grantPortsInRange(value: unknown): boolean | string {
+  if (!Array.isArray(value)) return true;
+  for (const port of value) {
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535) {
+      return "allowedPorts items must be integers in 1..65535";
+    }
+  }
+  return true;
+}
+
+/**
+ * The egress grant inside the internal `browser.open` result. Strict shapes:
+ * a grant that fails here fails the open CLOSED — the agent never receives a
+ * sessionId whose egress path cannot be dialed. Decorator order is TC39
+ * bottom-up: the array/type checks sit BELOW the constraint decorators.
+ */
+class EgressGrantDto extends Validator {
+  @Matches(GRANT_ID_RE)
+  @IsString()
+  sessionId: string;
+
+  @Matches(GRANT_ID_RE)
+  @IsString()
+  exclaveId: string;
+
+  @Matches(GRANT_TOKEN_RE)
+  @IsString()
+  token: string;
+
+  @Min(0)
+  @IsInt()
+  grantExpiresAt: number;
+
+  @Matches(GRANT_HUB_BOOT_ID_RE)
+  @IsString()
+  hubBootId: string;
+
+  @IsNotEmpty()
+  @IsString()
+  ingressHost: string;
+
+  @Max(65_535)
+  @Min(1)
+  @IsInt()
+  ingressPort: number;
+
+  @Custom(grantPinsWellFormed)
+  @ArrayMinSize(1)
+  @IsArrayOf("string")
+  ingressSpkiPins: string[];
+
+  @IsArrayOf("string")
+  allowlist: string[];
+
+  @Custom(grantPortsInRange)
+  @IsArrayOf("number")
+  allowedPorts: number[];
+}
 
 function readBrowserOpenResult(result: Record<string, unknown>): {
   sessionId: string;
@@ -674,38 +803,16 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
 } {
   const malformed = new Error("muzzle: browser.open returned a malformed result");
   if (typeof result.sessionId !== "string" || result.sessionId === "") throw malformed;
-  // The grant rides only inside this internal result. Wire-answer parsing
-  // stays hand-written like the rest of this file's answer guards
-  // (AGENTS.md documented exception: low-level wire framing).
-  const grant = result.grant;
-  if (!isRecord(grant)) throw malformed;
-  if (
-    typeof grant.sessionId !== "string" ||
-    grant.sessionId !== result.sessionId ||
-    typeof grant.exclaveId !== "string" ||
-    typeof grant.token !== "string" ||
-    !/^[0-9a-f]{64}$/.test(grant.token) ||
-    typeof grant.grantExpiresAt !== "number" ||
-    !Number.isFinite(grant.grantExpiresAt) ||
-    typeof grant.hubBootId !== "string" ||
-    typeof grant.ingressHost !== "string" ||
-    grant.ingressHost === "" ||
-    typeof grant.ingressPort !== "number" ||
-    !Number.isInteger(grant.ingressPort) ||
-    grant.ingressPort < 1 ||
-    grant.ingressPort > 65535 ||
-    !Array.isArray(grant.ingressSpkiPins) ||
-    grant.ingressSpkiPins.length === 0 ||
-    !grant.ingressSpkiPins.every(
-      (p) => typeof p === "string" && p.startsWith("sha256/") && p.length > "sha256/".length,
-    ) ||
-    !Array.isArray(grant.allowlist) ||
-    !grant.allowlist.every((h) => typeof h === "string") ||
-    !Array.isArray(grant.allowedPorts) ||
-    !grant.allowedPorts.every((p) => typeof p === "number" && Number.isInteger(p))
-  ) {
-    throw malformed;
-  }
+  // The grant rides only inside this internal result — never in MCP tool
+  // results, audit rows or logs.
+  const parsed = EgressGrantDto.validate(result.grant);
+  if (!parsed.ok) throw malformed;
+  const grant = parsed.value;
+  // The grant must bind the session the outer result names — a mismatched
+  // grant is a malformed answer, never a session to dial.
+  if (grant.sessionId !== result.sessionId) throw malformed;
+  // Rebuild the grant field-by-field: nothing beyond the validated shape
+  // rides into the EgressManager.
   return {
     sessionId: result.sessionId,
     grant: {

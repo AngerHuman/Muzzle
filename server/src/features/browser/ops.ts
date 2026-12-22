@@ -240,7 +240,7 @@ function requireSession(
   if (!session) {
     return { ok: false, outcome: sendErr(conn, opId, "session_not_found") };
   }
-  // R5: grantExpiresAt is the session lifetime bound — an expired grant
+  // grantExpiresAt is the session lifetime bound — an expired grant
   // terminates the session on first touch (the idle sweep also catches it).
   if (session.grantExpiresAt <= Date.now()) {
     void service.close(sessionId, "grant_expired").catch(() => {});
@@ -293,7 +293,7 @@ class BrowserAuditPolicy implements OpAuditPolicy {
     const bound = service
       .listSessions()
       .filter((s) => s.exclaveId === ctx.exclaveId && s.hubSessionId === ctx.sessionId);
-    // R3: ALWAYS run the teardown, even when no session is registered yet —
+    // ALWAYS run the teardown, even when no session is registered yet —
     // teardownHubSession also cancels IN-FLIGHT opens for this Hub session
     // (listSessions excludes them, so gating on bound.length made that
     // cancellation dead code and orphaned mid-open sessions).
@@ -391,7 +391,7 @@ function buildMethods(
    * session_terminated, so a crashed navigator cannot leave sessions looking
    * alive until the next health-timer beat.
    *
-   * P0-10: a `timeout` error (the navigator is alive but slow) does NOT
+   * A `timeout` error (the navigator is alive but slow) does NOT
    * terminate the session — only `unreachable` (connection failed) does.
    * The timeout is surfaced as navigator_error so the agent can retry.
    */
@@ -440,7 +440,7 @@ function buildMethods(
       }
       try {
         const result = await service.navigator.navigate(sessionId, url);
-        // P0-4: the final URL after redirects must be HTTPS/443 AND the host
+        // The final URL after redirects must be HTTPS/443 AND the host
         // must be inside the allowlist. A redirect that leaves the allowlist
         // is denied — the browser must not follow it. Fail-closed: a
         // non-HTTPS, unparseable, or non-allowlisted final URL CLEARS the
@@ -475,10 +475,10 @@ function buildMethods(
         const result = await service.navigator.snapshot(params.value.sessionId);
         service.touch(gate.session);
         // The navigator returns an aria snapshot with input values redacted
-        // (P0-1: raw aria snapshots include form control values).
+        // (raw aria snapshots include form control values).
         return sendOk(ctx.conn, ctx.opId, { snapshot: result.snapshot });
       } catch (error) {
-        // R4 fail-closed: the navigator refuses snapshots of pages with
+        // Fail-closed: the navigator refuses snapshots of pages with
         // unredactable (contenteditable) content — pass the structured code
         // through so the agent sees the refusal, not a generic failure.
         if (error instanceof NavigatorError && error.code === "snapshot_unredactable") {
@@ -526,11 +526,16 @@ function buildMethods(
         const liveUrlResult = await service.navigator.getCurrentUrl(sessionId);
         const liveTarget = urlHost(liveUrlResult.url);
         if (liveTarget?.port !== 443) {
+          // Mirror the navigate policy: a live URL that fails policy CLEARS
+          // the cached host — the page no longer reflects the last recorded
+          // navigation, and a stale host must not linger in audit rows.
+          service.touch(gate.session, null);
           return sendErr(ctx.conn, ctx.opId, "not_allowed", {
             reason: "live_url_not_https",
           });
         }
         if (!sessionHostAllowed(config, liveTarget.host)) {
+          service.touch(gate.session, null);
           return sendErr(ctx.conn, ctx.opId, "not_allowed", { host: liveTarget.host });
         }
         liveHost = liveTarget.host;
@@ -556,7 +561,7 @@ function buildMethods(
           reason: resolution.error.message,
         });
       }
-      // R4 TOCTOU: provider resolution can await network I/O; a policy or
+      // Provider resolution can await network I/O; a policy or
       // credential change may terminate this session in the meantime. Re-check
       // the session gate immediately before sending any secret material to the
       // navigator — never inject into a session terminated while resolving.
@@ -609,7 +614,7 @@ function buildMethods(
         // The navigator compresses adaptively (JPEG quality ladder + downscale)
         // to fit the ops frame budget. If even the minimum quality cannot fit,
         // it throws NavigatorError with code "screenshot_too_large" — mapped
-        // by structured code (P1-16), not message substring.
+        // by structured code, not message substring.
         const result = await service.navigator.screenshot(params.value.sessionId);
         service.touch(gate.session);
         return sendOk(ctx.conn, ctx.opId, {

@@ -39,7 +39,7 @@ export interface SourceRouteDeps {
    */
   onProbeOk?: (sourceId: string) => Promise<void>;
   /**
-   * R4: called after a browser-relevant credential change (external source
+   * Called after a browser-relevant credential change (external source
    * create/update/delete — imported secret values feed browser.fill_secret).
    * Sources are global, so the scope is global ({}); the composition root
    * force-terminates affected browser sessions. Deliberately NOT wired to

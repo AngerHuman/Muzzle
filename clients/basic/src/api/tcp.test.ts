@@ -890,6 +890,69 @@ describe("TcpApi browser egress", () => {
     expect(session.sentOps.some((o) => o.method === "browser.close")).toBe(true);
   });
 
+  test("browserOpen evicts and stops the manager when start() throws synchronously", async () => {
+    const session = browserSession();
+    class ThrowingStartManager extends FakeManager {
+      stopCalls: string[] = [];
+      override start(): void {
+        throw new Error("dial tcp: bind: address already in use");
+      }
+      override stop(reason?: string): void {
+        this.stopCalls.push(reason ?? "stopped");
+        super.stop(reason);
+      }
+    }
+    const manager = new ThrowingStartManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: GRANT },
+      }),
+    );
+    await expect(pending).rejects.toThrow("egress tunnel failed to start");
+    // Best-effort stop of the broken manager.
+    expect(manager.stopCalls).toEqual(["start_failed"]);
+    // Best-effort close of the Hub-side session was attempted (ready-timeout path parity).
+    expect(session.sentOps.some((o) => o.method === "browser.close")).toBe(true);
+    // The manager was EVICTED from the registry: a later stopAllEgress must
+    // not act on it again (no double-stop of a half-started pool).
+    api.stopAllEgress("exit");
+    expect(manager.stopCalls).toEqual(["start_failed"]);
+  });
+
+  test("browserOpen closes the Hub session when the manager cannot be constructed", async () => {
+    const session = browserSession();
+    const api = new TcpApi(CONFIG, session, {
+      egress: {
+        createManager: () => {
+          throw new Error("bad grant: cannot build dialer");
+        },
+        readyTimeoutMs: 1_000,
+      },
+    });
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: GRANT },
+      }),
+    );
+    await expect(pending).rejects.toThrow("egress tunnel failed to start");
+    // Best-effort close of the Hub-side session: no orphan browser context
+    // outlives a tunnel that never came up.
+    expect(session.sentOps.some((o) => o.method === "browser.close")).toBe(true);
+  });
+
   test("browserOpen rejects a malformed grant (fail closed)", async () => {
     const session = browserSession();
     const manager = new FakeManager(true);
@@ -950,7 +1013,7 @@ describe("TcpApi browser egress", () => {
     expect(manager.stoppedWith).toBe("exit");
   });
 
-  describe("browserOpen grant pin-list validation (R4)", () => {
+  describe("browserOpen grant pin-list validation", () => {
     function apiWithGrant(grant: Record<string, unknown>) {
       const session = browserSession();
       const manager = new FakeManager(true);
@@ -1008,6 +1071,121 @@ describe("TcpApi browser egress", () => {
       });
       await expect(pending).rejects.toThrow("malformed result");
       expect(manager.started).toBe(false);
+    });
+  });
+
+  describe("browserOpen grant DTO validation (strict shapes, fail closed)", () => {
+    async function openWithGrant(grant: Record<string, unknown>) {
+      const session = browserSession();
+      const manager = new FakeManager(true);
+      const api = new TcpApi(CONFIG, session, {
+        egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+      });
+      const pending = api.browserOpen();
+      const op = session.lastOp();
+      session.emitAnswer(
+        OpResult.build({
+          opId: op.opId,
+          durationMs: 1,
+          result: { sessionId: GRANT.sessionId, grant },
+        }),
+      );
+      return { pending, manager };
+    }
+
+    test("rejects a bad token (wrong length or non-hex)", async () => {
+      for (const token of ["short", "g".repeat(64), "A".repeat(64), 123]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, token });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("rejects a bad pin format (not sha256/<base64>)", async () => {
+      for (const pin of [
+        "sha256/***not-base64***",
+        "sha256/has spaces in it",
+        "sha256/",
+        "sha1/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=",
+        42,
+      ]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, ingressSpkiPins: [pin] });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("rejects an empty pin list", async () => {
+      const { pending, manager } = await openWithGrant({ ...GRANT, ingressSpkiPins: [] });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("rejects an ingress port out of range or non-integer", async () => {
+      for (const ingressPort of [0, -1, 65_536, 70_000, 94.5, "9444"]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, ingressPort });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("rejects a non-UUID hub boot id", async () => {
+      for (const hubBootId of [
+        "not-a-uuid",
+        "123e4567e89b42d3a456426614174000",
+        "123E4567-E89B-42D3-A456-426614174000",
+        "",
+        42,
+      ]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, hubBootId });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("rejects a negative or non-integer grantExpiresAt", async () => {
+      for (const grantExpiresAt of [-1, 1.5, "1800000000000", Number.NaN]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, grantExpiresAt });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("rejects allowedPorts outside 1..65535 or non-integer", async () => {
+      for (const allowedPorts of [[0], [65_536], [443, 70_000], [44.3], "443"]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, allowedPorts });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("rejects id fields outside the session-id shape", async () => {
+      for (const sessionId of ["has space", "", "x".repeat(65)]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, sessionId });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+      const { pending, manager } = await openWithGrant({ ...GRANT, exclaveId: "bad id!" });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("rejects a grant whose sessionId does not match the outer result", async () => {
+      const { pending, manager } = await openWithGrant({ ...GRANT, sessionId: "bs_other" });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("rejects an empty ingressHost and a non-array allowlist", async () => {
+      for (const grant of [
+        { ...GRANT, ingressHost: "" },
+        { ...GRANT, allowlist: "example.com" },
+        { ...GRANT, allowlist: ["example.com", 42] },
+      ]) {
+        const { pending, manager } = await openWithGrant(grant);
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
     });
   });
 });

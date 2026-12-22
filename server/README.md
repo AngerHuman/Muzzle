@@ -149,6 +149,8 @@ An empty string is treated as unset.
 | `MUZZLE_SOURCE_MAX_CONCURRENT` / `_TIMEOUT_MS` / `_OUTPUT_CAP` | `4` / `15000` / `4194304`                               | ops per source, single-op timeout, subprocess output cap                                                                                                                                                |
 | `MUZZLE_BROWSER_ENABLED`                                       | off                                                     | browser feature master switch; off ⇒ no `browser.*` capability                                                                                                                                          |
 | `MUZZLE_NAVIGATOR_URL` / `_TOKEN`                              | —                                                       | navigator control API base URL + shared secret (required when enabled)                                                                                                                                  |
+| `MUZZLE_NAVIGATOR_CA_CERT`                                     | —                                                       | CA certificate path pinned for the HTTPS navigator control channel (required when the browser feature is enabled, unless `MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1`)                                   |
+| `MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR`                      | off                                                     | dev-only opt-in (`1`): allows an `http://` navigator URL without a pinned CA; otherwise Hub startup refuses an insecure/unpinned control channel                                                        |
 | `MUZZLE_BROWSER_ALLOWLIST`                                     | empty (deny all)                                        | CSV domains/wildcards enforced on the navigator proxy + exclave dialer + Hub navigate                                                                                                                   |
 | `MUZZLE_BROWSER_OPT_IN_SECRETS`                                | empty (none)                                            | CSV secret keys allowed for `browser.fill_secret`                                                                                                                                                       |
 | `MUZZLE_BROWSER_EGRESS_INGRESS_HOST`                           | —                                                       | host the EXCLAVE dials for the navigator egress ingress (required when enabled)                                                                                                                         |
@@ -160,10 +162,14 @@ An empty string is treated as unset.
 | `MUZZLE_BROWSER_MAX_SESSIONS` / `_PER_EXCLAVE`                 | `2` / `1`                                               | global / per-exclave concurrent browser session caps (one session per exclave by default)                                                                                                               |
 | `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                           | off                                                     | test-only knob for self-signed test targets                                                                                                                                                             |
 
-The `MUZZLE_BROWSER_*` set is the browser feature's configuration (ticket `bafyrei…`);
-see [docs/design/navigator.md](../docs/design/navigator.md). All of
-it is fail-closed: with `MUZZLE_BROWSER_ENABLED` off (the default) none of the
-rest has any effect.
+The `MUZZLE_BROWSER_*` / `MUZZLE_NAVIGATOR_*` set is the browser feature's
+configuration; see [docs/design/navigator.md](../docs/design/navigator.md). All
+of it is fail-closed: with `MUZZLE_BROWSER_ENABLED` off (the default) none of
+the rest has any effect. With the feature enabled, Hub startup refuses an
+insecure or unpinned control channel — a non-`https://` `MUZZLE_NAVIGATOR_URL`
+or a missing/unreadable `MUZZLE_NAVIGATOR_CA_CERT` — unless
+`MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1` is explicitly set (local
+development only).
 
 Password resolution order: `MUZZLE_WEB_PASSWORD` (or `MUZZLE_SERVER_PASSWORD`) →
 `muzzle` in demo mode (`NODE_ENV` not `production`) → random password printed in
@@ -498,7 +504,9 @@ disabled; enabling it needs the profile plus the `MUZZLE_BROWSER_*` env above. T
 is the `@muzzle/navigator` workspace; its image installs only that
 workspace via a filtered root install, so the Hub image never contains
 camoucat/playwright. See
-[docs/design/navigator.md](../docs/design/navigator.md).
+[docs/design/navigator.md](../docs/design/navigator.md) for the architecture
+and [navigator/README.md](../navigator/README.md) for the navigator env vars
+and operator runbook.
 
 ---
 

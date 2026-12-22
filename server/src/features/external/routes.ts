@@ -24,7 +24,7 @@ export interface ExternalRouteDeps {
   /** Injected by the composition root; the feature never imports the owner. */
   sources: SourceDirectory;
   /**
-   * R4: called after a browser-relevant credential change (unbinding an
+   * Called after a browser-relevant credential change (unbinding an
    * external secret removes the value browser.fill_secret would resolve).
    * Bindings are global, so the scope is global ({}); the composition root
    * force-terminates affected browser sessions. Deliberately NOT wired to

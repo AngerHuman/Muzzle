@@ -669,10 +669,10 @@ describe("resolveBrowserFill — value validation (all-or-nothing)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// P1-15: field-specific resolution — only requested fields are required
+// Field-specific resolution — only requested fields are required
 // ---------------------------------------------------------------------------
 
-describe("resolveBrowserFill — P1-15 field-specific requirements (external)", () => {
+describe("resolveBrowserFill — field-specific requirements (external)", () => {
   test("password-only request succeeds when the item has no username", async () => {
     const db = createTestDb();
     // Presence says username exists, but the provider returns no username.
@@ -790,7 +790,7 @@ describe("resolveBrowserFill — P1-15 field-specific requirements (external)", 
   });
 });
 
-describe("resolveBrowserFill — P1-15 field-specific requirements (local)", () => {
+describe("resolveBrowserFill — field-specific requirements (local)", () => {
   test("username-only request succeeds when the local secret has no password", async () => {
     const db = createTestDb();
     const id = insertLocalLogin(db, "poc-login", {

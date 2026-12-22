@@ -9,9 +9,10 @@
  * - missing/wrong Proxy-Authorization   → 407 (timing-safe compare)
  * - malformed CONNECT authority         → 400
  * - policy denial (allowlist/port, checked navigator-side too) → 403
- * - egress open failures       → the EgressOpenError httpStatus
- *   (403 policy_denied, 502 dial_failed, 503 no READY, 504 timeout) —
- *   fail-closed: no tunnel stream means the browser cannot reach anything
+ * - egress open failures       → mapped by EgressOpenError.code to a valid
+ *   browser-facing (status, reason) pair (403 policy_denied, 502 dial_failed,
+ *   503 no_ready/active_stream_cap/unknown, 504 timeout) — fail-closed: no
+ *   tunnel stream means the browser cannot reach anything
  * - success                   → "HTTP/1.1 200 Connection Established" + pipe
  *
  * The proxy claims one tunnel stream per browser TCP stream via the injected
@@ -20,7 +21,7 @@
  * propagation, so a browser FIN reaches the tunnel stream as a write-side
  * close while the response keeps flowing.
  *
- * R5 hardening:
+ * Hardening:
  * - every browser socket is tracked in a Set; stop() destroys them all and
  *   resolves within a bound even with active CONNECT pipes (no deadlock);
  * - each browser CONNECT gets an AbortController: if the browser socket
@@ -39,6 +40,8 @@ import { timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import {
+  EGRESS_OPEN_STATUS_NO_READY,
+  EGRESS_OPEN_STATUS_TIMEOUT,
   EgressOpenError,
   hostAllowed,
   parseConnectAuthority,
@@ -73,6 +76,52 @@ export interface ConnectProxyHandle {
 
 const MAX_HEADER_BYTES = 16 * 1024;
 
+/** A browser-facing HTTP status line pair: status code + its reason phrase. */
+interface BrowserStatusLine {
+  status: number;
+  reason: string;
+}
+
+/**
+ * Browser-facing status mapping for openStream failures, keyed by
+ * EgressOpenError.code — deliberately NOT by EgressOpenError.httpStatus.
+ * httpStatus is the navigator-ingress <-> exclave wire contract (it carries
+ * statuses such as 410/429/499 that have no loopback meaning) and must not
+ * leak onto the browser-facing response. Each code maps to a complete
+ * (status, reason) pair, so a status line can never combine a variable code
+ * with a mismatched hardcoded reason phrase ("410 Bad Gateway").
+ *
+ * Codes with no entry (revoked, grant_expired, aborted, bad_response, anything
+ * unknown) answer 503 Service Unavailable: a valid, unspecific status that
+ * fails closed without disclosing wire-contract detail to the browser.
+ * Non-EgressOpenError rejections keep the historical 502 Bad Gateway — a
+ * codeless openStream failure is a transport-level failure.
+ */
+const OPEN_ERROR_STATUS_BY_CODE: Record<string, BrowserStatusLine> = {
+  policy_denied: { status: 403, reason: "Forbidden" },
+  dial_failed: { status: 502, reason: "Bad Gateway" },
+  no_ready: { status: EGRESS_OPEN_STATUS_NO_READY, reason: "Service Unavailable" },
+  active_stream_cap: { status: EGRESS_OPEN_STATUS_NO_READY, reason: "Service Unavailable" },
+  timeout: { status: EGRESS_OPEN_STATUS_TIMEOUT, reason: "Gateway Timeout" },
+};
+
+/** Safe default for EgressOpenError codes without an explicit entry. */
+const OPEN_ERROR_DEFAULT_STATUS: BrowserStatusLine = {
+  status: EGRESS_OPEN_STATUS_NO_READY,
+  reason: "Service Unavailable",
+};
+
+/** Fallback for non-EgressOpenError rejections (plain Errors). */
+const OPEN_ERROR_FALLBACK_STATUS: BrowserStatusLine = { status: 502, reason: "Bad Gateway" };
+
+/** Resolve the browser-facing (status, reason) pair for an openStream failure. */
+function browserStatusForOpenError(err: unknown): BrowserStatusLine {
+  if (err instanceof EgressOpenError) {
+    return OPEN_ERROR_STATUS_BY_CODE[err.code] ?? OPEN_ERROR_DEFAULT_STATUS;
+  }
+  return OPEN_ERROR_FALLBACK_STATUS;
+}
+
 /** Constant-time credential comparison (byte-level wire logic, not DTO input). */
 function timingSafeEqualStr(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -97,7 +146,7 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
     browser.on("error", () => {});
     let header = Buffer.alloc(0);
     let decided = false;
-    // R5: per-CONNECT abort — fires when the browser socket dies before the
+    // Per-CONNECT abort — fires when the browser socket dies before the
     // tunnel stream is established, cancelling the in-flight openStream.
     const abort = new AbortController();
     browser.once("close", () => abort.abort());
@@ -170,7 +219,7 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
       }
 
       void (async () => {
-        // R3: one settled race with an explicit timer. The timer is cleared
+        // One settled race with an explicit timer. The timer is cleared
         // on BOTH success and failure, and a stream that resolves AFTER the
         // timeout fired is destroyed instead of leaking into the session's
         // active streams.
@@ -184,7 +233,9 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
               // Cancel the in-flight claim/waiter so a timed-out 504 does
               // not later consume and destroy a freshly claimed READY socket.
               abort.abort();
-              reject(new Error("open stream timed out"));
+              reject(
+                new EgressOpenError("timeout", EGRESS_OPEN_STATUS_TIMEOUT, "open stream timed out"),
+              );
             }, openTimeoutMs);
             opts.openStream(host, port, abort.signal).then(
               (opened) => {
@@ -207,28 +258,22 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
             );
           });
         } catch (err) {
-          // R5: EgressOpenError carries the loopback status (403 policy,
-          // 502 dial, 503 no READY, 504 timeout); anything else is a 502.
-          const status = err instanceof EgressOpenError ? err.httpStatus : 502;
-          const text =
-            status === 403
-              ? "Forbidden"
-              : status === 503
-                ? "Service Unavailable"
-                : status === 504
-                  ? "Gateway Timeout"
-                  : "Bad Gateway";
+          // Fail-closed: answer a valid browser-facing (status, reason) pair
+          // mapped from the EgressOpenError code (OPEN_ERROR_STATUS_BY_CODE);
+          // the wire-contract httpStatus is deliberately not used here.
+          const mapped = browserStatusForOpenError(err);
           log({
             event: "egress.proxy.open_failed",
             host,
             port,
-            status,
+            status: mapped.status,
+            code: err instanceof EgressOpenError ? err.code : "unknown",
             error: err instanceof Error ? err.message : String(err),
           });
-          if (!browser.destroyed) fail(status, text);
+          if (!browser.destroyed) fail(mapped.status, mapped.reason);
           return;
         }
-        // R5: the browser socket may have died while the stream opened —
+        // The browser socket may have died while the stream opened —
         // destroy the stream instead of piping into a dead socket.
         if (browser.destroyed || abort.signal.aborted) {
           stream.destroy();
@@ -273,7 +318,7 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
 
   return {
     port,
-    // R5: bounded stop — destroy every tracked browser socket so server.close()
+    // Bounded stop — destroy every tracked browser socket so server.close()
     // cannot hang on an active CONNECT pipe, and resolve within stopTimeoutMs
     // even if a close callback never arrives.
     stop: () =>

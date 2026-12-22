@@ -17,7 +17,7 @@
  *
  * Ported from the retired packages/egress mux wire (hostAllowed) and
  * clients/egress-connector (isPublicIp); the byte-level IPv6 parsing is kept
- * verbatim because its P0-5/R4 range coverage is the security property.
+ * verbatim because its range coverage is the security property.
  */
 
 /** Strict IPv4 octet: no leading zeros, signs, spaces or other Number() coercions. */
@@ -28,8 +28,13 @@ export function hostAllowed(allowlist: string[], host: string): boolean {
   const h = host.toLowerCase();
   return allowlist.some((entry) => {
     const e = entry.toLowerCase().trim();
+    // Degenerate entries never match anything — an empty or
+    // whitespace-only entry must not become an allow-all, and "*." has no
+    // domain suffix to match against.
+    if (e === "") return false;
     if (e.startsWith("*.")) {
       const suffix = e.slice(1); // ".example.com"
+      if (suffix === ".") return false; // "*." — empty suffix
       return h.endsWith(suffix) && h.length > suffix.length;
     }
     return h === e;
@@ -41,16 +46,23 @@ export function hostAllowed(allowlist: string[], host: string): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Parse an IPv6 address string into 16 bytes. Handles "::" compression,
- * embedded IPv4 (both dotted-quad and hex forms), and zone IDs (stripped).
+ * Parse an IPv6 address string into 16 bytes. Handles "::" compression and
+ * embedded IPv4 (both dotted-quad and hex forms); rejects zone IDs outright.
  * Returns null on any parse failure — callers fail closed.
  *
- * P0-5: byte-level parsing instead of string prefix matching, so hex-form
+ * Byte-level parsing instead of string prefix matching, so hex-form
  * IPv4-mapped (::ffff:7f00:1), 0::1, NAT64, Teredo, 6to4 and all other
  * non-global ranges are caught correctly.
+ *
+ * Syntax is validated strictly before byte parsing: triple colons
+ * ("2001:4860:::8888"), leading/trailing single colons, more than one "::",
+ * empty groups, malformed hex groups and bad embedded-IPv4 octets are all
+ * rejected — the parser never accepts a shape a standard IPv6 parser would
+ * refuse. Zone IDs are rejected even though some parsers accept them — they
+ * are a link-local concept with no place in a global-routability check.
  */
 function parseIPv6(ip: string): Uint8Array | null {
-  // R4: reject zone IDs entirely — they are a link-local concept and have no
+  // Reject zone IDs entirely — they are a link-local concept and have no
   // place in a global-routability check. Any "%" means reject.
   if (ip.includes("%")) return null;
 
@@ -62,7 +74,7 @@ function parseIPv6(ip: string): Uint8Array | null {
   if (tail.includes(".")) {
     const parts = tail.split(".");
     if (parts.length !== 4) return null;
-    // R5: strict octets here too — an embedded dotted-quad must not sneak
+    // Strict octets here too — an embedded dotted-quad must not sneak
     // in through hex/leading-zero/whitespace coercion.
     if (parts.some((p) => !IPV4_OCTET_RE.test(p))) return null;
     const ipv4Bytes = parts.map(Number);
@@ -73,34 +85,35 @@ function parseIPv6(ip: string): Uint8Array | null {
     addr = `${addr.slice(0, lastColon + 1)}${hex1.toString(16)}:${hex2.toString(16)}`;
   }
 
-  // R4: at most one "::" compression allowed. Multiple "::" is malformed.
+  // At most one "::" compression allowed. Multiple "::" is malformed.
   const firstDbl = addr.indexOf("::");
   if (firstDbl !== -1 && addr.indexOf("::", firstDbl + 2) !== -1) return null;
 
-  // R4: strict hex group validation — parseInt accepts "7g" as 7.
+  // Strict hex group validation — parseInt accepts "7g" as 7.
   const HEX_GROUP = /^[0-9a-f]{1,4}$/;
 
-  // Split on "::" compression.
+  // Split on "::" compression. Outside the compression itself no empty
+  // groups and no leading/trailing single colons are allowed — "1:::2",
+  // ":1::2", "1::2:" and "1:2::3:" are all malformed, and silently
+  // filtering empty groups would accept them.
   const dblColon = addr.indexOf("::");
   let head: string[];
   let tailParts: string[];
   if (dblColon === -1) {
     head = addr.split(":");
     tailParts = [];
-    // Without "::", no empty groups allowed (":1:2" is malformed).
     if (head.some((s) => s === "")) return null;
   } else {
-    head = addr
-      .slice(0, dblColon)
-      .split(":")
-      .filter((s) => s !== "");
-    tailParts = addr
-      .slice(dblColon + 2)
-      .split(":")
-      .filter((s) => s !== "");
+    const headStr = addr.slice(0, dblColon);
+    const tailStr = addr.slice(dblColon + 2);
+    if (headStr.startsWith(":") || headStr.endsWith(":")) return null;
+    if (tailStr.startsWith(":") || tailStr.endsWith(":")) return null;
+    head = headStr === "" ? [] : headStr.split(":");
+    tailParts = tailStr === "" ? [] : tailStr.split(":");
+    if (head.some((s) => s === "") || tailParts.some((s) => s === "")) return null;
   }
 
-  // R4: validate every group is strict hex (1-4 chars).
+  // Validate every group is strict hex (1-4 chars).
   for (const part of [...head, ...tailParts]) {
     if (!HEX_GROUP.test(part)) return null;
   }
@@ -110,7 +123,7 @@ function parseIPv6(ip: string): Uint8Array | null {
     groups.push(parseInt(part, 16));
   }
 
-  // R4: reject more than 8 groups.
+  // Reject more than 8 groups.
   if (groups.length > 8) return null;
 
   // Fill in the :: compression.
@@ -158,7 +171,7 @@ function ipv6InRange(bytes: Uint8Array, prefixBytes: number[], prefixBits: numbe
  * answer is non-public (strict all-address rule), unless the explicit
  * test-only private-target knob is set.
  *
- * R5: IPv6 is an ALLOWLIST, not a denylist — only the global-unicast
+ * IPv6 is an ALLOWLIST, not a denylist — only the global-unicast
  * 2000::/3 range is accepted, minus the special-use ranges inside it
  * (Teredo, 6to4, documentation, ORCHID, benchmarking, SRv6, discard).
  * Everything outside 2000::/3 is denied by construction: ::/128, ::1,
@@ -167,7 +180,7 @@ function ipv6InRange(bytes: Uint8Array, prefixBytes: number[], prefixBits: numbe
  * 64:ff9b::/96 and 64:ff9b:1::/48, discard-only 100::/64 — plus all
  * unallocated space, which a denylist could never enumerate.
  *
- * P0-5: IPv6 is parsed into 16 bytes and checked against CIDR ranges, not
+ * IPv6 is parsed into 16 bytes and checked against CIDR ranges, not
  * string prefixes — hex-form IPv4-mapped (::ffff:7f00:1), 0::1, zone IDs,
  * NAT64 (64:ff9b::/96), Teredo (2001::/32), 6to4 (2002::/16) and all other
  * transition/non-global mechanisms are caught.
@@ -178,7 +191,7 @@ export function isPublicIp(ip: string): boolean {
     const bytes = parseIPv6(ip);
     if (bytes === null) return false;
 
-    // R5: global-unicast allowlist — 2000::/3 (first three bits 001).
+    // Global-unicast allowlist — 2000::/3 (first three bits 001).
     // Everything outside (loopback, link-local, ULA, multicast, IPv4-mapped
     // ::ffff:0:0/96, IPv4-compatible ::/96, NAT64, discard-only, unallocated)
     // is denied here by construction.
@@ -205,7 +218,7 @@ export function isPublicIp(ip: string): boolean {
     return true;
   }
 
-  // IPv4 — R5: strict octet syntax (no leading zeros, signs, spaces or
+  // IPv4 — strict octet syntax (no leading zeros, signs, spaces or
   // other Number() coercions) before the range checks.
   const parts = ip.split(".");
   if (parts.length !== 4) return false;
@@ -247,7 +260,7 @@ export function isPublicIp(ip: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP CONNECT over TLS egress wire (R5): shared constants and helpers
+// HTTP CONNECT over TLS egress wire: shared constants and helpers
 //
 // Two phases on each per-stream TLS connection (exclave is always the
 // TCP/TLS client; the navigator is the TCP/TLS server):
@@ -302,7 +315,7 @@ export type EgressReadyErrorCode = (typeof EGRESS_READY_ERROR_CODES)[number];
 /** HTTP status answered per phase-1 rejection code. */
 export const EGRESS_READY_ERROR_STATUS: Record<EgressReadyErrorCode, number> = {
   bad_request: 400,
-  // R5: unknown session and bad token both answer 401 auth — collapsing them
+  // Unknown session and bad token both answer 401 auth — collapsing them
   // avoids a session-enumeration oracle on the ingress.
   auth: 401,
   boot_id_mismatch: 409,
@@ -359,11 +372,22 @@ export function formatConnectAuthority(host: string, port: number): string {
 /**
  * Parse a CONNECT authority ("host:port" or "[v6]:port") into host + port.
  * Returns null on any malformed shape — callers fail closed. Bracketed IPv6
- * literals are unbracketed; unbracketed authorities split at the LAST colon.
- * The port must be strict decimal digits (no signs, spaces or coercions).
+ * literals are unbracketed and validated with the strict IPv6 parser above
+ * (zone IDs included); unbracketed hosts split at the LAST colon and must be
+ * a hostname/IPv4 literal (any colon in an unbracketed host is rejected —
+ * IPv6 requires brackets). The port must be strict decimal digits (no signs,
+ * spaces or coercions).
+ *
+ * CR/LF/NUL/whitespace and other control characters are rejected anywhere
+ * in the authority — it is echoed into HTTP request lines and Host headers,
+ * so any control byte or space is a request-smuggling/injection vector.
+ * Hostnames are restricted to [A-Za-z0-9._-] with no empty labels ("a..b").
  */
 export function parseConnectAuthority(authority: string): { host: string; port: number } | null {
   if (authority.length === 0 || authority.length > 280) return null;
+  // No control characters, DEL, or whitespace anywhere.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+  if (/[\x00-\x20\x7f]/.test(authority)) return null;
   let host: string;
   let portText: string;
   if (authority.startsWith("[")) {
@@ -371,12 +395,23 @@ export function parseConnectAuthority(authority: string): { host: string; port: 
     if (close === -1 || authority[close + 1] !== ":") return null;
     host = authority.slice(1, close);
     portText = authority.slice(close + 2);
-    if (host.includes(":") === false) return null; // brackets are for IPv6
+    // Brackets are for IPv6 literals only — validate the unbracketed host
+    // with the strict IPv6 parser (rejects "[not-an-ip]", "[example.com]",
+    // malformed IPv6 such as "[2001:4860:::8888]" and zone IDs).
+    if (parseIPv6(host) === null) return null;
   } else {
     const colon = authority.lastIndexOf(":");
     if (colon <= 0) return null;
     host = authority.slice(0, colon);
     portText = authority.slice(colon + 1);
+    // An unbracketed host containing ":" is malformed — IPv6 literals
+    // require brackets in an authority ("2001:4860::8888:443" must not
+    // parse as host "2001:4860::8888" port 443).
+    if (host.includes(":")) return null;
+    // Hostname/IPv4 charset — letters, digits, dot, hyphen, underscore.
+    if (!/^[A-Za-z0-9._-]+$/.test(host)) return null;
+    // No empty labels ("a..b", ".example.com", "example.com.").
+    if (host.split(".").some((label) => label === "")) return null;
   }
   if (!/^[0-9]{1,5}$/.test(portText)) return null;
   const port = Number(portText);
@@ -397,7 +432,7 @@ export interface EgressGrant {
   exclaveId: string;
   /** Per-session 256-bit random token (hex), compared timing-safe at phase 1. */
   token: string;
-  /** Epoch milliseconds; the session lifetime bound (no renewal in R5). */
+  /** Epoch milliseconds; the session lifetime bound (no renewal). */
   grantExpiresAt: number;
   /** Random per-Hub-process id; a Hub restart invalidates all old grants. */
   hubBootId: string;

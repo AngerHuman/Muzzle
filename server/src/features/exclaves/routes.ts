@@ -66,7 +66,7 @@ export interface ExclaveRouteDeps {
    */
   onRevoked?: (exclaveId: string) => void;
   /**
-   * R4: called after a browser-relevant credential change for this exclave
+   * Called after a browser-relevant credential change for this exclave
    * (revoke, hard delete, self-update/rollback — each mints or reinstates
    * different client credentials). The composition root force-terminates the
    * affected exclave's browser sessions (global scope for fleet updates).
@@ -344,7 +344,7 @@ async function revokeExclave(id: string, deps: ExclaveRouteDeps): Promise<Exclav
         (error instanceof Error ? error.message : String(error)),
     );
   }
-  // R4: the revoke kills this exclave's client credential — its browser
+  // The revoke kills this exclave's client credential — its browser
   // sessions must not keep running under it. Same fail-open-request pattern
   // as the sudo cascade: logged, never thrown into the request path.
   try {
@@ -376,7 +376,7 @@ async function deleteExclave(id: string, deps: ExclaveRouteDeps): Promise<void> 
   deps.runtime.evictExclave(id);
   if (!deleteExclaveRow(deps.db, id)) throw new HttpError(404, "Exclave not found.");
   deps.runtime.exclaveDeleted(id);
-  // R4: the row (and with it the client credential) is gone — terminate this
+  // The row (and with it the client credential) is gone — terminate this
   // exclave's browser sessions so none keep running under a deleted identity.
   await deps.onBrowserPolicyChanged?.({ exclaveId: id }, "exclave deleted");
   if (row.artifact_path) removeIfPresent(row.artifact_path);

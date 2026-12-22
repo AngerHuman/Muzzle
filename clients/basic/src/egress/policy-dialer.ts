@@ -10,7 +10,7 @@
  *   answers) denies the whole dial, unlike the retired connector which
  *   accepted the first public answer;
  * - dial ONLY the validated IPs, never the hostname (rebinding-safe), trying
- *   each validated address in order until one connects (R3: a dual-stack
+ *   each validated address in order until one connects (a dual-stack
  *   host whose first answer is unreachable falls back to the next validated
  *   address instead of failing);
  * - IP literals are validated directly, no DNS involved.
@@ -78,7 +78,7 @@ export function checkHostPort(opts: PolicyDialerOptions, host: string, port: num
  * fresh, deny when any answer is non-public/special (DNS rebinding / SSRF),
  * then dial only the validated IPs. Returns the connected socket.
  *
- * R5: ONE shared deadline across all candidate IPs — the per-IP timeout no
+ * ONE shared deadline across all candidate IPs — the per-IP timeout no
  * longer compounds (N answers can no longer multiply the dial budget).
  */
 export async function dialTarget(
@@ -120,11 +120,11 @@ export async function dialTarget(
       }
     }
   }
-  // R3: dial only validated IPs, never the hostname (rebinding-safe). Try
+  // Dial only validated IPs, never the hostname (rebinding-safe). Try
   // each validated address in order — a dual-stack host whose first answer
   // (e.g. an unreachable IPv6) fails over to the next validated address
   // instead of denying the whole dial. Every answer was validated above, so
-  // the fallback cannot widen the target set. R5: all attempts share the
+  // the fallback cannot widen the target set. All attempts share the
   // one deadline computed above.
   let lastError: PolicyError | null = null;
   for (const address of answers) {

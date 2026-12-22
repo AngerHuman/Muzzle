@@ -1,11 +1,11 @@
 /**
- * Real-path browser.open integration test (R5 HTTP wire).
+ * Real-path browser.open integration test (HTTP wire).
  *
  * Drives the REAL client path end-to-end on loopback, without Docker:
  *   MCP tool (BrowserOpenTool.execute) -> real TcpApi.browserOpen -> real
  *   grant validation -> REAL EgressManager (real TLS dial + real SPKI pin
  *   verification against the plural ingressSpkiPins list) -> a TLS ingress
- *   on loopback speaking the R5 HTTP wire (phase-1 POST /egress/ready
+ *   on loopback speaking the HTTP wire (phase-1 POST /egress/ready
  *   upgrade, then CONNECT per stream).
  *
  * The fakes are the same seams the old HELLO-wire version of this file
@@ -257,7 +257,7 @@ interface FakeSessionConfig {
 }
 
 /**
- * Fake navigator ingress speaking the R5 HTTP wire with raw parsing. Phase 1:
+ * Fake navigator ingress speaking the HTTP wire with raw parsing. Phase 1:
  * raw-read the POST /egress/ready upgrade head, validate the grant headers
  * against the registered session configs (unknown session / mismatch => 401
  * auth, like the real ingress), answer 101 Switching Protocols and park the

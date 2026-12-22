@@ -122,7 +122,7 @@ async function readValidatedBody<T>(req: Request, Dto: ValidatorClass<T>): Promi
   if (contentLength !== null && Number(contentLength) > MAX_BODY_BYTES) {
     return { ok: false, response: json(413, { error: "payload_too_large" }) };
   }
-  // P1-19/P0-9f: enforce the size limit WHILE reading the body stream, not
+  // Enforce the size limit WHILE reading the body stream, not
   // after buffering the entire body. A chunked request with no Content-Length
   // (or a lying one) must not be able to exhaust memory before the check fires.
   let text: string;
@@ -177,7 +177,7 @@ function navigatorErrorResponse(err: unknown): Response {
   }
   if (err instanceof NavigatorError) {
     // NavigatorError messages are sanitized by construction in sessions.ts.
-    // P1-16: structured code is serialized so the Hub can map by code, not
+    // The structured code is serialized so the Hub can map by code, not
     // message substring (e.g. screenshot_too_large).
     return json(500, {
       error: err.code ?? "navigator_error",
@@ -276,7 +276,7 @@ async function handle(
         return json(200, { ok: true });
       }
       case "revokeStale": {
-        // R5: Hub startup after a restart — close every session registered
+        // Hub startup after a restart — close every session registered
         // under an older hubBootId (browser sessions + ingress registrations).
         const body = await readValidatedBody(req, RevokeStaleDto);
         if (!body.ok) return body.response;
@@ -293,7 +293,7 @@ export interface ControlApiOptions {
   port: number;
   token: string;
   /**
-   * R4: bind address. The control API must be reachable ONLY from the
+   * Bind address. The control API must be reachable ONLY from the
    * navigator_net side (the Hub) — never from egress_net peers. Compose pins
    * this to the navigator's static navigator_net address; the default is
    * loopback (local development), so an unconfigured bind can never expose
@@ -301,14 +301,14 @@ export interface ControlApiOptions {
    */
   hostname?: string;
   /**
-   * P1-20: TLS key/cert for the control channel. When both are provided, the
+   * TLS key/cert for the control channel. When both are provided, the
    * API serves HTTPS only — plaintext HTTP is rejected. When absent, the API
    * serves plain HTTP (development only; production MUST set these).
    */
   tlsKeyPath?: string;
   tlsCertPath?: string;
   /**
-   * R5: Hub-startup stale-session revoke hook. Closes browser sessions AND
+   * Hub-startup stale-session revoke hook. Closes browser sessions AND
    * ingress registrations whose grant hubBootId differs from the given one.
    * Wired by main.ts to sessions.revokeStaleHubSessions +
    * EgressIngress.revokeStaleSessions.
@@ -320,7 +320,7 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
   if (options.token.length === 0) {
     throw new Error("control token must not be empty");
   }
-  // P1-20: TLS is all-or-nothing — providing only one of key/cert is a
+  // TLS is all-or-nothing — providing only one of key/cert is a
   // misconfiguration and fails closed.
   const hasKey = options.tlsKeyPath !== undefined && options.tlsKeyPath !== "";
   const hasCert = options.tlsCertPath !== undefined && options.tlsCertPath !== "";
@@ -337,7 +337,7 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
   return Bun.serve({
     port: options.port,
     hostname: options.hostname ?? "127.0.0.1",
-    // R5: max Bun idleTimeout (255s) — the 10s default would kill long ops
+    // Max Bun idleTimeout (255s) — the 10s default would kill long ops
     // (browser open up to 120s, screenshot 60s) mid-flight.
     idleTimeout: 255,
     ...(tls !== undefined ? { tls } : {}),

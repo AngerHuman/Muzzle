@@ -28,24 +28,24 @@ import {
  * through @muzzle/validator, never handwritten Number()/regex checks):
  *   NAVIGATOR_CONTROL_TOKEN  required bearer token for the control API
  *   NAVIGATOR_PORT           control API port (default 9300)
- *   NAVIGATOR_CONTROL_HOST   R4: control API bind address (default 127.0.0.1).
+ *   NAVIGATOR_CONTROL_HOST   control API bind address (default 127.0.0.1).
  *                            Compose pins this to the navigator's static
  *                            navigator_net address so egress_net peers can
  *                            never reach the control channel.
- *   NAVIGATOR_TLS_KEY        P1-20: TLS private key path (HTTPS control channel)
- *   NAVIGATOR_TLS_CERT       P1-20: TLS certificate path (HTTPS control channel)
- *   NAVIGATOR_ALLOW_INSECURE_HTTP  P1-20: dev-only opt-in for plaintext HTTP
+ *   NAVIGATOR_TLS_KEY        TLS private key path (HTTPS control channel)
+ *   NAVIGATOR_TLS_CERT       TLS certificate path (HTTPS control channel)
+ *   NAVIGATOR_ALLOW_INSECURE_HTTP  dev-only opt-in for plaintext HTTP
  *   NAVIGATOR_EGRESS_INGRESS_HOST  egress ingress bind host (default 0.0.0.0)
  *   NAVIGATOR_EGRESS_INGRESS_PORT  egress ingress port (default 9444)
  *   NAVIGATOR_EGRESS_TLS_KEY/CERT  ingress TLS identity (fallback: the
  *                                  control-channel key/cert)
  *   CAMOUCAT_ENTRY        optional camoucat launcher entry (read in sessions.ts)
- *   NAVIGATOR_BROWSER_EXECUTABLE_PATH  R4: browser executable override (the
+ *   NAVIGATOR_BROWSER_EXECUTABLE_PATH  browser executable override (the
  *                                     uid-split wrapper; set by the entrypoint)
- *   NAVIGATOR_BROWSER_HOME             R4: browser child HOME (set by the
+ *   NAVIGATOR_BROWSER_HOME             browser child HOME (set by the
  *                                     entrypoint to the browser uid's home)
  *
- * P1-20 fail-closed: the navigator REFUSES to start without both TLS key and
+ * Fail-closed: the navigator REFUSES to start without both TLS key and
  * cert unless NAVIGATOR_ALLOW_INSECURE_HTTP=1 is explicitly set. Secret
  * values (fill_secret) cross this channel — plaintext is never the default.
  *
@@ -92,7 +92,7 @@ class AllowInsecureEnvDto extends Validator {
 }
 
 /**
- * R4: control API bind address. A non-empty host string; Bun.serve fails
+ * Control API bind address. A non-empty host string; Bun.serve fails
  * closed at startup when the address cannot be bound (startOrExit exits).
  */
 class ControlHostEnvDto extends Validator {
@@ -121,7 +121,7 @@ function envAllowInsecure(raw: string | undefined): boolean {
   return result.ok && result.value.value === "1";
 }
 
-/** R4: control bind host; loopback default so an unconfigured bind stays local. */
+/** Control bind host; loopback default so an unconfigured bind stays local. */
 function envControlHost(raw: string | undefined): string {
   const result = ControlHostEnvDto.validate({ value: raw });
   if (!result.ok) return "127.0.0.1";
@@ -136,7 +136,7 @@ if (!tokenResult.ok) {
 }
 const token = tokenResult.value.value;
 
-// R4: browser child launch configuration. The entrypoint exports these when
+// Browser child launch configuration. The entrypoint exports these when
 // it prepares the uid-split wrapper; local development leaves them unset and
 // the launcher uses its default executable with the scrubbed allowlist env.
 const browserExecutablePath = envOptionalPath(process.env.NAVIGATOR_BROWSER_EXECUTABLE_PATH);
@@ -147,18 +147,18 @@ configureBrowserLaunch({
 });
 
 const port = envPort(process.env.NAVIGATOR_PORT, 9300);
-// R4: bind the control API to the configured address only (compose pins the
+// Bind the control API to the configured address only (compose pins the
 // navigator_net static IP; default loopback). egress_net peers have no
 // listener to reach.
 const controlHost = envControlHost(process.env.NAVIGATOR_CONTROL_HOST);
 
-// P1-20: TLS cert paths for the HTTPS control channel. Both must be set
+// TLS cert paths for the HTTPS control channel. Both must be set
 // together (enforced by startControlApi).
 const tlsKeyPath = envOptionalPath(process.env.NAVIGATOR_TLS_KEY);
 const tlsCertPath = envOptionalPath(process.env.NAVIGATOR_TLS_CERT);
 const allowInsecure = envAllowInsecure(process.env.NAVIGATOR_ALLOW_INSECURE_HTTP);
 
-// P1-20 fail-closed: refuse to start on plaintext unless explicitly opted in.
+// Fail-closed: refuse to start on plaintext unless explicitly opted in.
 // Secret values cross this channel — a missing TLS config must never
 // silently fall back to HTTP in production.
 if (tlsKeyPath === undefined && tlsCertPath === undefined && !allowInsecure) {
@@ -169,41 +169,6 @@ if (tlsKeyPath === undefined && tlsCertPath === undefined && !allowInsecure) {
   });
   process.exit(1);
 }
-
-// R5: late-bound ingress reference — the control API starts before the
-// ingress is constructed, but onRevokeStale only runs on requests (after
-// startup completes), so the closure sees the assigned ingress.
-let ingressRef: EgressIngress | null = null;
-
-function startOrExit(
-  portNumber: number,
-  controlToken: string,
-  host: string,
-  keyPath?: string,
-  certPath?: string,
-): ReturnType<typeof startControlApi> {
-  try {
-    return startControlApi({
-      port: portNumber,
-      token: controlToken,
-      hostname: host,
-      ...(keyPath !== undefined ? { tlsKeyPath: keyPath } : {}),
-      ...(certPath !== undefined ? { tlsCertPath: certPath } : {}),
-      // R5: Hub-startup stale-session revoke — browser sessions plus ingress
-      // registrations whose grant hubBootId differs from the Hub's current one.
-      onRevokeStale: async (hubBootId: string) => {
-        const sessionsClosed = await revokeStaleHubSessions(hubBootId);
-        const ingressRevoked = ingressRef?.revokeStaleSessions(hubBootId) ?? 0;
-        return sessionsClosed + ingressRevoked;
-      },
-    });
-  } catch {
-    logLine({ event: "navigator.start.failed", error: "control api bind failed" });
-    process.exit(1);
-  }
-}
-
-const server = startOrExit(port, token, controlHost, tlsKeyPath, tlsCertPath);
 
 // --- Egress ingress (:9444) -------------------------------------------------
 // Dedicated TLS listener for the exclave's outbound per-stream connections.
@@ -223,6 +188,11 @@ if (ingressKeyPath === undefined || ingressCertPath === undefined) {
   process.exit(1);
 }
 
+// Startup order: the ingress binds and is wired into sessions.ts
+// (setEgressIngress) BEFORE the control API server starts, so /health can
+// never answer 200 while the ingress is unconfigured. openSession already
+// refuses to run without an ingress (fail-closed), so this ordering makes
+// the whole surface consistent from the first request the control API serves.
 const ingress = new EgressIngress({
   host: ingressHost,
   port: ingressPort,
@@ -230,7 +200,6 @@ const ingress = new EgressIngress({
   tlsCertPath: ingressCertPath,
   log: logLine,
 });
-ingressRef = ingress;
 
 let boundIngressPort: number;
 try {
@@ -240,6 +209,39 @@ try {
   process.exit(1);
 }
 setEgressIngress(ingress);
+
+function startOrExit(
+  portNumber: number,
+  controlToken: string,
+  host: string,
+  keyPath?: string,
+  certPath?: string,
+): ReturnType<typeof startControlApi> {
+  try {
+    return startControlApi({
+      port: portNumber,
+      token: controlToken,
+      hostname: host,
+      ...(keyPath !== undefined ? { tlsKeyPath: keyPath } : {}),
+      ...(certPath !== undefined ? { tlsCertPath: certPath } : {}),
+      // Hub-startup stale-session revoke — browser sessions plus ingress
+      // registrations whose grant hubBootId differs from the Hub's current
+      // one. The ingress is already constructed and started at this point,
+      // so the closure captures it directly (no late-bound reference).
+      onRevokeStale: async (hubBootId: string) => {
+        const sessionsClosed = await revokeStaleHubSessions(hubBootId);
+        const ingressRevoked = ingress.revokeStaleSessions(hubBootId);
+        return sessionsClosed + ingressRevoked;
+      },
+    });
+  } catch {
+    logLine({ event: "navigator.start.failed", error: "control api bind failed" });
+    process.exit(1);
+  }
+}
+
+// The control API binds only after the ingress is live and registered.
+const server = startOrExit(port, token, controlHost, tlsKeyPath, tlsCertPath);
 
 logLine({
   event: "navigator.start",
@@ -255,11 +257,24 @@ const shutdown = (signal: string): void => {
   if (shuttingDown) return;
   shuttingDown = true;
   logLine({ event: "navigator.shutdown", signal });
-  void killAll()
-    .catch(() => {})
-    .then(() => ingress.stop())
-    .catch(() => {})
-    .then(() => process.exit(0));
+  void (async () => {
+    // Shutdown order mirrors teardownSession in sessions.ts and cannot
+    // deadlock: stop the control API first so no new request races the
+    // shutdown, then stop the ingress — ingress.stop() revokes every
+    // session, killing the READY pools and the active streams the
+    // per-session loopback proxies may be waiting on — and only then
+    // killAll() waits on the proxy/context/browser closes. With every
+    // stream already dead, those closes cannot block on an active CONNECT
+    // tunnel, and each wait inside killAll is bounded regardless. The
+    // ingress revokes inside killAll's per-session teardown become no-ops
+    // against the stopped ingress (setEgressIngress(null) makes that
+    // explicit).
+    server.stop();
+    await ingress.stop().catch(() => {});
+    setEgressIngress(null);
+    await killAll().catch(() => {});
+    process.exit(0);
+  })();
 };
 
 process.on("SIGINT", () => shutdown("SIGINT"));

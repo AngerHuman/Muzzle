@@ -26,7 +26,7 @@
 #                                   navigator certificate (computed by gen-certs.sh)
 #   MUZZLE_HTTP_PORT/MUZZLE_TCP_PORT  published host ports
 #
-# P0-11 residual — state isolation: the target service mounts ONLY its own
+# State isolation: the target service mounts ONLY its own
 # cert/key directory (BROWSER_E2E_TARGET_CERT_DIR), never the full state dir.
 
 services:
@@ -37,7 +37,7 @@ services:
       MUZZLE_BUILD_MOCK: "1"
       # --- browser feature (fail-closed without this overlay) ---
       MUZZLE_BROWSER_ENABLED: "1"
-      # P1-20: HTTPS control channel — the navigator serves TLS with the
+      # HTTPS control channel — the navigator serves TLS with the
       # e2e-CA-signed cert; the Hub pins the CA.
       MUZZLE_NAVIGATOR_URL: "https://navigator:9300"
       MUZZLE_NAVIGATOR_CA_CERT: "/state/certs/ca.crt"
@@ -65,10 +65,10 @@ services:
       # bind: a test run never reads or writes the repo ./data, and every run
       # starts from the fresh state dir prepState() creates.
       - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/data:/app/data
-      # The CA cert for the navigator control channel (P1-20).
+      # The CA cert for the navigator control channel.
       - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/ca.crt:/state/certs/ca.crt:ro
 
-  # P1-20: navigator control channel TLS + the egress ingress identity. The
+  # Navigator control channel TLS + the egress ingress identity. The
   # root compose defines the navigator service (networks, published ingress
   # port, hardening); this overlay adds the cert mounts. The ingress :9444
   # falls back to the same key/cert — the grant's SPKI pin matches it.
@@ -129,7 +129,7 @@ services:
       target_net:
         ipv4_address: "${MUZZLE_BROWSER_TARGET_IP:-172.30.0.12}"
     volumes:
-      # P0-11 residual: the target mounts ONLY its own cert/key directory —
+      # The target mounts ONLY its own cert/key directory —
       # never the full state dir (which contains the CA key and the navigator
       # identity). Read-only mount.
       - ${BROWSER_E2E_TARGET_CERT_DIR:?set BROWSER_E2E_TARGET_CERT_DIR (absolute path)}:/target-certs:ro

@@ -2,11 +2,13 @@ import {
   Custom,
   IsArrayOf,
   IsBoolean,
+  IsDefined,
   IsIn,
   IsInt,
   IsOptional,
   IsString,
   Matches,
+  Max,
   MaxLength,
   Min,
   Validator,
@@ -97,6 +99,17 @@ export class OpenSessionDto extends Validator {
   @IsBoolean()
   @IsOptional()
   ignoreHTTPSErrors?: boolean;
+
+  /**
+   * Per-result size budget in bytes (Hub-derived from the ops frame cap
+   * minus envelope headroom). Optional: absent means the absolute caps
+   * apply (local development).
+   */
+  @Max(16 * 1024 * 1024)
+  @Min(1)
+  @IsInt()
+  @IsOptional()
+  maxResultBytes?: number;
 }
 
 export class NavigateDto extends Validator {
@@ -110,10 +123,18 @@ export class ActDto extends Validator {
   @IsString()
   action: ActAction;
 
+  /**
+   * REQUIRED for all four actions: every whitelisted action targets an aria
+   * ref from a previous snapshot (the runtime act() in sessions.ts refuses a
+   * missing ref for click/fill/type/press anyway — the DTO states that
+   * contract up front instead of letting a ref-less body reach the runtime).
+   * Decorator order is bottom-up: @IsDefined sits closest to the field so an
+   * absent ref fails with the required-message before @IsString sees it.
+   */
   @Matches(ARIA_REF_RE)
   @IsString()
-  @IsOptional()
-  ref?: string;
+  @IsDefined("ref is required for every act action (click/fill/type/press)")
+  ref: string;
 
   @MaxLength(4096)
   @IsString()
@@ -148,14 +169,16 @@ export class FillSecretDto extends Validator {
   field?: SecretField;
 
   /**
-   * The host the Hub validated at fill time. REQUIRED (P0-8): the navigator
+   * The host the Hub validated at fill time. REQUIRED: the navigator
    * re-checks the live page URL against this host immediately before filling
    * (TOCTOU protection). A fill request without expectedHost is rejected —
    * the Hub must always provide it.
+   * Decorator order is TC39 bottom-up: @IsString (bottom) runs first, then
+   * @Matches, then @MaxLength — a non-string never reaches the regex.
    */
   @MaxLength(255)
-  @IsString()
   @Matches(/^[a-z0-9.-]+$/, "expectedHost must be a lowercase hostname")
+  @IsString()
   expectedHost: string;
 }
 
@@ -179,7 +202,7 @@ export class CloseDto extends Validator {}
 export class KillDto extends Validator {}
 
 /**
- * R5: Hub startup stale-session revoke. The Hub calls this with the boot id
+ * Hub startup stale-session revoke. The Hub calls this with the boot id
  * it just minted; the navigator closes every session registered under an
  * older boot id (their grants are invalid after a Hub restart).
  */

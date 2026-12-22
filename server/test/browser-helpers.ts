@@ -77,7 +77,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         return Response.json({ ok: true, sessions: sessions.size, version: "fake-0.1" });
       }
       if (url.pathname === "/admin/revoke-stale" && req.method === "POST") {
-        // R5: Hub-startup stale-session revoke — record and answer success.
+        // Hub-startup stale-session revoke — record and answer success.
         return Response.json({ ok: true, revoked: 0 });
       }
       if (url.pathname === "/sessions" && req.method === "POST") {
@@ -86,7 +86,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         const sid = String(b.sessionId);
         sessions.add(sid);
         sessionUrls.set(sid, "about:blank");
-        // R3 test seam: hold the open response while the session is already
+        // Test seam: hold the open response while the session is already
         // registered, so tests can fire a teardown/timeout mid-open.
         const gate = state.openGate;
         if (gate !== null) await gate;

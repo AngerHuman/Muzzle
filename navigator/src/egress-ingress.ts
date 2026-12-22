@@ -2,59 +2,23 @@
  * Navigator egress ingress: the dedicated TLS listener (default :9444) the
  * exclave host dials OUT to, one connection per browser TCP stream.
  *
- * R5 transport: standard HTTP/1.1 over TLS (node:http parsing/serialization
- * on both sides — no handwritten framing). Two phases per connection:
+ * Transport: standard HTTP/1.1 over TLS (node:http parsing/serialization on
+ * both sides — no handwritten framing). Phase 1: the exclave sends
+ * POST /egress/ready with Connection: Upgrade and the grant headers; valid
+ * requests are answered 101 Switching Protocols and the socket is parked in
+ * the session's READY pool. Phase 2: openStream claims a parked socket and
+ * sends HTTP CONNECT <authority> over it; the exclave answers 200 and raw
+ * bytes are piped both ways (coalesced head bytes are preserved exactly).
  *
- *   Phase 1 (exclave -> navigator): POST /egress/ready with
- *     Connection: Upgrade + Upgrade: muzzle-egress-connect and the grant
- *     headers (Authorization: Bearer <token>, X-Muzzle-Session-Id,
- *     X-Muzzle-Exclave-Id, X-Muzzle-Hub-Boot-Id, X-Muzzle-Grant-Expires-At).
- *     Valid requests are answered 101 Switching Protocols and the TLS socket
- *     is parked in the session's READY pool; invalid ones get a standard
- *     error status with X-Muzzle-Error and Connection: close.
+ * Local invariants (fail-closed): pre-TLS and pre-auth connections are
+ * capped globally with handshake/header deadlines; phase 1 is header-only
+ * (body framing rejected); the grant token is compared timing-safe and
+ * unknown session / bad token both answer 401 (no enumeration oracle);
+ * grant expiry revokes the pool + active streams; revocation kills every
+ * socket, scrubs token material and leaves an id-only tombstone answered
+ * 410; stale READY sockets are retried a bounded number of times.
  *
- *   Phase 2 (navigator -> exclave): openStream claims a parked socket and
- *     sends a standard HTTP CONNECT <authority> over it (node:http client
- *     with createConnection — see the Bun note below). The exclave answers
- *     200 Connection Established (or an error status with X-Muzzle-Error)
- *     and then raw-pipes bytes both ways. Coalesced bytes after the
- *     101/CONNECT/200 headers ride in node:http's head buffers and are
- *     preserved exactly (unshift/write before resume) — the raw payload is
- *     never parsed line-wise.
- *
- * Bun 1.4.5 API note (spike-verified): http.request honors
- * `createConnection` ONLY when the `agent` option is omitted — with
- * `agent: false` or a custom Agent Bun dials its own socket and ignores the
- * hook. Each request therefore passes a unique fake `host` (unique global
- * agent key, so the parked socket can never be reused by another request)
- * and sets the real authority in the explicit Host header.
- *
- * Fail-closed properties:
- * - pre-TLS raw connections are capped globally (excess destroyed
- *   immediately) and must complete the TLS handshake within
- *   tlsHandshakeTimeoutMs;
- * - post-handshake pre-auth connections are capped globally and must
- *   complete the phase-1 HTTP headers within headersTimeoutMs (slowloris
- *   bound) with maxHeaderSize capped;
- * - phase 1 rejects request body framing (any Transfer-Encoding, non-zero or
- *   malformed Content-Length — a zero Content-Length is an empty body and is
- *   accepted because Bun's http client auto-appends it to empty POSTs),
- *   wrong method/path/upgrade headers;
- * - the grant token is compared timing-safe; unknown session and bad token
- *   both answer 401 auth (no session-enumeration oracle);
- * - grantExpiresAt bounds the session lifetime: a per-session timer revokes
- *   the pool + active streams at expiry, and openStream refuses expired
- *   claims even before the timer fires;
- * - a revoked session kills its whole pool and every active stream, is
- *   removed from the session map with its token material scrubbed, and
- *   re-READies are answered 410 revoked while a TTL tombstone (id only, no
- *   token) remembers the revocation;
- * - a stale READY socket (killed by NAT, detected when the CONNECT
- *   negotiation fails) is retried on the next READY connection, up to
- *   MAX_STALE_RETRIES attempts within the open timeout;
- * - parked READY sockets idle beyond readyIdleMs are destroyed (the exclave
- *   refills with backoff); active streams are never killed by a timer —
- *   TCP keepalive handles dead peers.
+ * Full design: docs/design/navigator-egress-transport.md.
  */
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
@@ -217,6 +181,12 @@ interface SessionState {
   revoked: boolean;
   readyPool: PooledConn[];
   activeStreams: Set<tls.TLSSocket>;
+  /**
+   * Sockets claimed from the pool whose CONNECT negotiation is in flight.
+   * Tracked separately from activeStreams so revokeSession/expiry destroy
+   * them too — a socket is never untracked between pool-shift and 200.
+   */
+  pendingStreams: Set<tls.TLSSocket>;
   waiters: (() => void)[];
   grantExpiryTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -297,13 +267,14 @@ export class EgressIngress {
       key: fs.readFileSync(opts.tlsKeyPath),
       cert: fs.readFileSync(opts.tlsCertPath),
     });
-    // maxHeaderSize is honored by Bun via createServer options (verified:
-    // oversized headers -> HPE_HEADER_OVERFLOW -> clientError -> destroy).
+    // maxHeaderSize is honored by Bun via createServer options: oversized
+    // headers -> HPE_HEADER_OVERFLOW -> clientError -> destroy.
     this.phase1Server = http.createServer({ maxHeaderSize: PHASE1_MAX_HEADER_BYTES });
-    // Bun 1.4.5 ignores server.headersTimeout (spike-verified: a slowloris
-    // connection stays open past the deadline), so the phase-1 header
-    // deadline is enforced by an explicit per-connection timer in
-    // onRawConnection instead. The assignment below is kept for Node compat.
+    // Bun ignores server.headersTimeout (observed on 1.4.5; the explicit
+    // timer below is kept regardless — a slowloris connection must not stay
+    // open past the deadline), so the phase-1 header deadline is enforced by
+    // an explicit per-connection timer in onRawConnection instead. The
+    // assignment below is kept for Node compat.
     this.phase1Server.headersTimeout = this.phase1HeadersTimeoutMs;
     this.phase1Server.requestTimeout = 0;
     this.phase1Server.on("upgrade", (req, socket, head) =>
@@ -358,7 +329,7 @@ export class EgressIngress {
     this.sweepTombstones();
     // A fresh registration supersedes any tombstone of the same id.
     this.revokedTombstones.delete(cfg.sessionId);
-    // R5: observing a different hubBootId on openSession means the Hub
+    // Observing a different hubBootId on openSession means the Hub
     // restarted — every older-boot session is stale. Revoke them here (the
     // Hub also calls revokeStaleSessions at startup; this covers the case
     // where that call was missed). Single-Hub deployment is assumed.
@@ -374,22 +345,45 @@ export class EgressIngress {
       revoked: false,
       readyPool: [],
       activeStreams: new Set(),
+      pendingStreams: new Set(),
       waiters: [],
       grantExpiryTimer: null,
     };
-    // R5: grantExpiresAt is the session lifetime bound (no renewal). At
-    // expiry the whole ingress session (pool + active streams) is revoked;
+    // grantExpiresAt is the session lifetime bound (no renewal). At expiry
+    // the whole ingress session (pool + pending + active streams) is revoked;
     // openStream additionally refuses expired claims before the timer fires.
     const ttlMs = cfg.grantExpiresAt - Date.now();
     if (ttlMs <= 0) {
       throw new Error("grant already expired");
     }
-    session.grantExpiryTimer = setTimeout(() => {
-      this.revokeSession(cfg.sessionId, "grant_expired");
-    }, ttlMs);
-    session.grantExpiryTimer.unref?.();
+    this.scheduleGrantExpiry(session, cfg.sessionId);
     this.sessions.set(cfg.sessionId, session);
     this.log({ event: "egress.session.registered", sessionId: cfg.sessionId });
+  }
+
+  /**
+   * Arm the grant-expiry revoke timer, re-arming safely past the 2^31-1 ms
+   * setTimeout overflow limit: a very long TTL schedules at most MAX_TIMER_MS
+   * ahead and re-checks the remaining time when the timer fires.
+   */
+  private scheduleGrantExpiry(session: SessionState, sessionId: string): void {
+    const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1
+    const arm = (): void => {
+      const remaining = session.cfg.grantExpiresAt - Date.now();
+      if (remaining <= 0) {
+        this.revokeSession(sessionId, "grant_expired");
+        return;
+      }
+      session.grantExpiryTimer = setTimeout(
+        () => {
+          session.grantExpiryTimer = null;
+          arm();
+        },
+        Math.min(remaining, MAX_TIMER_MS),
+      );
+      session.grantExpiryTimer.unref?.();
+    };
+    arm();
   }
 
   /**
@@ -411,6 +405,12 @@ export class EgressIngress {
       this.removeFromPool(session, conn);
       conn.sock.destroy();
     }
+    // In-flight CONNECT negotiations must die with the session too — their
+    // sockets are claimed from the pool but not yet in activeStreams.
+    for (const sock of [...session.pendingStreams]) {
+      sock.destroy();
+    }
+    session.pendingStreams.clear();
     for (const sock of [...session.activeStreams]) {
       sock.destroy();
     }
@@ -428,7 +428,7 @@ export class EgressIngress {
   }
 
   /**
-   * R5: revoke every session whose registered hubBootId differs from the
+   * Revoke every session whose registered hubBootId differs from the
    * given one (Hub startup after a restart). Returns the revoke count.
    */
   revokeStaleSessions(hubBootId: string): number {
@@ -462,6 +462,11 @@ export class EgressIngress {
   /** Active stream count of a session (tests + health introspection). */
   activeCount(sessionId: string): number {
     return this.sessions.get(sessionId)?.activeStreams.size ?? 0;
+  }
+
+  /** In-flight CONNECT count of a session (tests + health introspection). */
+  pendingCount(sessionId: string): number {
+    return this.sessions.get(sessionId)?.pendingStreams.size ?? 0;
   }
 
   /** Pre-TLS raw connection count (tests + health introspection). */
@@ -522,6 +527,15 @@ export class EgressIngress {
     if (isAborted()) {
       throw new EgressOpenError("aborted", 499);
     }
+    // Cap check before popping a READY socket: active + in-flight CONNECTs
+    // already at the cap means no new stream. The 200 path re-checks (race
+    // guard) since concurrent openStream calls can pass this check together.
+    if (
+      session.activeStreams.size + session.pendingStreams.size >=
+      this.maxActiveStreamsPerSession
+    ) {
+      throw new EgressOpenError("active_stream_cap", EGRESS_OPEN_STATUS_NO_READY);
+    }
     const deadline = Date.now() + this.openTimeoutMs;
     let staleRetries = 0;
     for (;;) {
@@ -537,6 +551,9 @@ export class EgressIngress {
       const conn = session.readyPool.shift();
       if (conn !== undefined) {
         clearTimeout(conn.idleTimer);
+        // Track the claimed socket as pending until the CONNECT settles, so
+        // revokeSession/expiry destroy it mid-negotiation.
+        session.pendingStreams.add(conn.sock);
         try {
           return await this.negotiateConnect(session, conn.sock, host, port, deadline, signal);
         } catch (err) {
@@ -560,6 +577,11 @@ export class EgressIngress {
         const done = (): void => {
           clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
+          // Remove ourselves from the waiter list on timeout/abort too — a
+          // waiter that already resolved must not linger until the next
+          // notifyWaiters (bounded retention under repeated timeouts).
+          const idx = session.waiters.indexOf(done);
+          if (idx !== -1) session.waiters.splice(idx, 1);
           resolve();
         };
         const timer = setTimeout(done, remaining);
@@ -614,10 +636,10 @@ export class EgressIngress {
     rawSock.once("close", onRawClose);
     rawSock.once("error", () => rawSock.destroy());
 
-    // R5: wrap the raw socket in TLS as the SERVER, so the pre-TLS cap and
+    // Wrap the raw socket in TLS as the SERVER, so the pre-TLS cap and
     // handshake timeout apply BEFORE any TLS bytes are processed.
-    // allowHalfOpen is runtime-verified to pass through the wrap (half-close
-    // propagation works) but is missing from Bun's TLSSocketOptions type.
+    // allowHalfOpen passes through the wrap (half-close propagation works)
+    // but is missing from Bun's TLSSocketOptions type.
     tlsSock = new tls.TLSSocket(rawSock, {
       isServer: true,
       secureContext: this.secureContext,
@@ -638,8 +660,8 @@ export class EgressIngress {
       }
       this.preAuthConns += 1;
       book.counted = true;
-      // R5: explicit phase-1 header deadline — Bun ignores
-      // server.headersTimeout (spike-verified), so the slowloris bound is
+      // Explicit phase-1 header deadline — Bun ignores
+      // server.headersTimeout, so the slowloris bound is
       // this timer: from TLS-secure to phase-1 auth completion.
       const phase1Timer = setTimeout(() => {
         if (book.phase === "pre-auth") {
@@ -689,9 +711,9 @@ export class EgressIngress {
       return;
     }
     // Reject body framing and pipelined bytes: phase 1 is header-only.
-    // R5/Bun note: Bun's node:http client AUTO-APPENDS `Content-Length: 0`
-    // to empty POSTs (spike-verified; it cannot be suppressed via headers),
-    // so a zero Content-Length is a genuinely empty body and is accepted.
+    // Bun's node:http client AUTO-APPENDS `Content-Length: 0` to empty
+    // POSTs (it cannot be suppressed via headers), so a zero Content-Length
+    // is a genuinely empty body and is accepted.
     // Rejected: any Transfer-Encoding, a non-zero Content-Length, or a
     // malformed Content-Length value.
     const contentLength = req.headers["content-length"];
@@ -723,7 +745,7 @@ export class EgressIngress {
     }
     const found = this.sessions.get(headers.sessionId);
     if (found === undefined || found.revoked) {
-      // R5: unknown session and bad token both answer 401 auth — no
+      // Unknown session and bad token both answer 401 auth — no
       // session-enumeration oracle. A tombstoned id answers 410 revoked so
       // the revocation stays observable until the tombstone expires.
       if (this.revokedTombstones.has(headers.sessionId)) {
@@ -872,6 +894,9 @@ export class EgressIngress {
         settled = true;
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
+        // The CONNECT settled one way or another — the socket leaves the
+        // pending set (the 200 path moves it to activeStreams).
+        session.pendingStreams.delete(sock);
       };
       const fail = (err: Error): void => {
         if (settled) return;
@@ -902,7 +927,7 @@ export class EgressIngress {
         reject(new StaleConnError());
       });
 
-      // R5/Bun note: createConnection is honored only with NO agent option;
+      // Bun note: createConnection is honored only with NO agent option;
       // the unique fake host keeps the global agent key unique so this
       // parked socket can never be handed to another request, and the real
       // authority rides in the explicit Host header.
@@ -918,7 +943,25 @@ export class EgressIngress {
         if (settled) return;
         const status = res.statusCode ?? 0;
         if (status === 200) {
+          // Re-check revocation/registration/expiry before resolving: a
+          // revoke or grant expiry during the in-flight CONNECT must not
+          // yield a live stream (the socket is in pendingStreams, so
+          // revokeSession already destroyed it — this check covers the
+          // race where the 200 arrived first).
+          const expired = session.cfg.grantExpiresAt <= Date.now();
+          const stale =
+            expired || session.revoked || this.sessions.get(session.cfg.sessionId) !== session;
           finish();
+          if (stale) {
+            sock.destroy();
+            reject(
+              new EgressOpenError(
+                expired ? "grant_expired" : "revoked",
+                EGRESS_READY_ERROR_STATUS[expired ? "grant_expired" : "revoked"],
+              ),
+            );
+            return;
+          }
           if (session.activeStreams.size >= this.maxActiveStreamsPerSession) {
             sock.destroy();
             reject(new EgressOpenError("active_stream_cap", EGRESS_OPEN_STATUS_NO_READY));

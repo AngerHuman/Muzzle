@@ -401,7 +401,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/navigator.md)`,
       );
     }
-    // R4: fail startup loudly on malformed pins — a bad pin would otherwise
+    // Fail startup loudly on malformed pins — a bad pin would otherwise
     // only surface as a fatal pin mismatch on every exclave dial.
     for (const pin of config.browserEgressIngressSpkiPins) {
       if (!/^sha256\/[A-Za-z0-9+/]+={0,2}$/.test(pin)) {
@@ -416,19 +416,45 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           "browser egress denies every host until the allowlist is set.",
       );
     }
+    // Fail-closed control-channel transport: with insecure mode off, the
+    // bearer token (revoke-stale, health, fill_secret) must never travel over
+    // plaintext HTTP or unpinned HTTPS. Refuse startup here, before the
+    // service sends its first authenticated request.
+    if (!config.browserAllowInsecureNavigator) {
+      if (!navigatorUrl.startsWith("https://")) {
+        throw new Error(
+          "MUZZLE_BROWSER_ENABLED=1 requires an https:// MUZZLE_NAVIGATOR_URL " +
+            "(MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 is for local development only)",
+        );
+      }
+      if (!config.navigatorCaCert) {
+        throw new Error(
+          "MUZZLE_BROWSER_ENABLED=1 requires MUZZLE_NAVIGATOR_CA_CERT (pinned CA for the " +
+            "navigator control channel) unless MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1",
+        );
+      }
+      let caReadable = false;
+      try {
+        caReadable = (await Bun.file(config.navigatorCaCert).arrayBuffer()).byteLength > 0;
+      } catch {
+        caReadable = false;
+      }
+      if (!caReadable) {
+        throw new Error(
+          `MUZZLE_NAVIGATOR_CA_CERT is missing or unreadable: ${config.navigatorCaCert}`,
+        );
+      }
+    }
     browserService = new BrowserService({
       config,
       navigator: new NavigatorClient(navigatorUrl, navigatorToken, 60_000, {
         caCertPath: config.navigatorCaCert,
+        allowInsecure: config.browserAllowInsecureNavigator,
       }),
     });
-    browserService.start();
-    console.log(
-      `[muzzle-server] browser egress grant endpoint ${config.browserEgressIngressHost}:${config.browserEgressIngressPort}`,
-    );
   }
   const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
-  // R4: forced termination of browser sessions on browser-relevant policy or
+  // Forced termination of browser sessions on browser-relevant policy or
   // credential changes (secret/source/binding edits, exclave revoke/delete/
   // credential rotation). No-op when the browser feature is disabled.
   // Failures are logged, never thrown into the request path — the policy
@@ -604,7 +630,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     // The 4403 cascade: a soft revoke closes the sudo gate and scrubs the
     // exclave's grants. Injected here — exclaves never imports sudo.
     onRevoked: (id) => onExclaveRevoked(sudoDeps, id),
-    // R4: revoke/delete/credential-rotation terminate the exclave's browser
+    // Revoke/delete/credential-rotation terminate the exclave's browser
     // sessions (the route names the scope; fleet updates use global scope).
     onBrowserPolicyChanged: terminateBrowserSessions,
   });
@@ -657,6 +683,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         `[muzzle-server] source boot pass failed: ${error instanceof Error ? error.message : String(error)}`,
       );
     });
+
+  // Start the browser service last: every construction step above can throw,
+  // and a startup failure must not leave its idle/health timers (or the
+  // revoke-stale call) running against a half-built server.
+  browserService?.start();
+  if (browserService) {
+    console.log(
+      `[muzzle-server] browser egress grant endpoint ${config.browserEgressIngressHost}:${config.browserEgressIngressPort}`,
+    );
+  }
 
   return {
     config,

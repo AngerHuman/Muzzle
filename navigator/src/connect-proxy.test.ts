@@ -1,13 +1,16 @@
 /**
  * Unit tests for the per-session loopback CONNECT proxy
  * (navigator/src/connect-proxy.ts): method/authority/auth/policy rejections,
- * fail-closed 502 when no tunnel stream is available, and the raw pipe
+ * the fail-closed browser-facing status mapping for openStream failures
+ * (exact status lines, safe default for unmapped codes, never an invalid
+ * status line), and the raw pipe
  * (backpressure + half-close) once a stream is established. The tunnel
  * stream is an injected fake (a loopback echo server), so no ingress or
  * browser is involved.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import net from "node:net";
+import { EgressOpenError } from "@muzzle/protocol/egress-policy";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 
 const USERNAME = "u_test";
@@ -17,7 +20,7 @@ const AUTH = `Basic ${Buffer.from(`${USERNAME}:${PASSWORD}`, "utf8").toString("b
 let proxy: ConnectProxyHandle;
 let echoServer: net.Server;
 let echoPort: number;
-/** When set, openStream rejects with this error (fail-closed 502 path). */
+/** When set, openStream rejects with this error (fail-closed error path). */
 let openError: Error | null = null;
 
 beforeAll(async () => {
@@ -93,6 +96,11 @@ function connectRequest(target: string, auth?: string): string {
   );
 }
 
+/** The exact status line bytes (first line of the response head, latin1). */
+function statusLine(res: RawResponse): string {
+  return res.head.split("\r\n")[0] ?? "";
+}
+
 describe("connect-proxy rejections", () => {
   test("non-CONNECT method is 405", async () => {
     const res = await rawRequest("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n");
@@ -158,6 +166,93 @@ describe("connect-proxy rejections", () => {
   });
 });
 
+describe("connect-proxy open failure status mapping", () => {
+  /** code, error thrown by openStream, exact expected status line. */
+  const mapped: Array<[string, EgressOpenError, string]> = [
+    ["policy_denied", new EgressOpenError("policy_denied", 403), "HTTP/1.1 403 Forbidden"],
+    ["dial_failed", new EgressOpenError("dial_failed", 502), "HTTP/1.1 502 Bad Gateway"],
+    ["no_ready", new EgressOpenError("no_ready", 503), "HTTP/1.1 503 Service Unavailable"],
+    [
+      "active_stream_cap",
+      new EgressOpenError("active_stream_cap", 503),
+      "HTTP/1.1 503 Service Unavailable",
+    ],
+    ["timeout", new EgressOpenError("timeout", 504), "HTTP/1.1 504 Gateway Timeout"],
+  ];
+
+  for (const [code, err, line] of mapped) {
+    test(`open failure code "${code}" answers exactly "${line}"`, async () => {
+      openError = err;
+      try {
+        const res = await rawRequest(connectRequest("example.com:443", AUTH));
+        expect(statusLine(res)).toBe(line);
+        res.socket.destroy();
+      } finally {
+        openError = null;
+      }
+    });
+  }
+
+  test("an unmapped code answers the safe default 503 Service Unavailable", async () => {
+    // These codes carry wire-contract httpStatus values (410/429/499/418)
+    // that must not leak onto the loopback as e.g. "410 Bad Gateway".
+    const unmapped = [
+      new EgressOpenError("revoked", 410),
+      new EgressOpenError("grant_expired", 410),
+      new EgressOpenError("aborted", 499),
+      new EgressOpenError("pool_full", 429),
+      new EgressOpenError("some_future_code", 418),
+    ];
+    for (const err of unmapped) {
+      openError = err;
+      try {
+        const res = await rawRequest(connectRequest("example.com:443", AUTH));
+        expect(statusLine(res)).toBe("HTTP/1.1 503 Service Unavailable");
+        res.socket.destroy();
+      } finally {
+        openError = null;
+      }
+    }
+  });
+
+  test("no open-failure response ever contains an invalid status line", async () => {
+    // A status line is valid only when its reason phrase is the standard one
+    // for its status code — regardless of the error's wire-contract httpStatus.
+    const standardReason: Record<number, string> = {
+      400: "Bad Request",
+      403: "Forbidden",
+      405: "Method Not Allowed",
+      407: "Proxy Authentication Required",
+      431: "Request Header Fields Too Large",
+      502: "Bad Gateway",
+      503: "Service Unavailable",
+      504: "Gateway Timeout",
+    };
+    const failures: Error[] = [
+      ...mapped.map(([, err]) => err),
+      new EgressOpenError("revoked", 410),
+      new EgressOpenError("grant_expired", 410),
+      new EgressOpenError("aborted", 499),
+      new EgressOpenError("bad_response", 200),
+      new EgressOpenError("totally_unknown", 999),
+      new Error("plain transport failure"),
+    ];
+    for (const err of failures) {
+      openError = err;
+      try {
+        const res = await rawRequest(connectRequest("example.com:443", AUTH));
+        const match = /^HTTP\/1\.1 (\d{3}) ([\x20-\x7e]+)$/.exec(statusLine(res));
+        expect(match).not.toBeNull();
+        const status = Number(match?.[1]);
+        expect(standardReason[status]).toBe(match?.[2]);
+        res.socket.destroy();
+      } finally {
+        openError = null;
+      }
+    }
+  });
+});
+
 describe("connect-proxy pipe", () => {
   test("established CONNECT pipes raw bytes both ways", async () => {
     const res = await rawRequest(connectRequest("example.com:443", AUTH));
@@ -207,11 +302,11 @@ describe("connect-proxy pipe", () => {
 });
 
 // ---------------------------------------------------------------------------
-// R3: open timeout — timer cleanup and late-stream destroy
+// Open timeout — timer cleanup and late-stream destroy
 // ---------------------------------------------------------------------------
 
-describe("connect-proxy open timeout (R3)", () => {
-  test("a timed-out open answers 502 and destroys the late-resolving stream", async () => {
+describe("connect-proxy open timeout", () => {
+  test("a timed-out open answers 504 Gateway Timeout and destroys the late stream", async () => {
     // Tracking echo server: records every connection and its close.
     const connections: net.Socket[] = [];
     const closed: net.Socket[] = [];
@@ -244,7 +339,8 @@ describe("connect-proxy open timeout (R3)", () => {
 
     try {
       const res = await rawRequestTo(proxySlow.port, connectRequest("example.com:443", AUTH));
-      expect(res.status).toBe(502);
+      expect(res.status).toBe(504);
+      expect(statusLine(res)).toBe("HTTP/1.1 504 Gateway Timeout");
       res.socket.destroy();
 
       // Wait past the late resolution: the stream must have been opened and

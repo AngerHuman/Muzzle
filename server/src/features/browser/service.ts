@@ -13,7 +13,8 @@
  * policy/credential changes (terminateForPolicyChange) all destroy the
  * navigator context (which revokes the ingress session and its READY pool
  * navigator-side) together. A Hub restart mints a new hubBootId, invalidating
- * every outstanding grant at the next HELLO.
+ * every outstanding grant at the next phase-1 READY request
+ * (boot_id_mismatch).
  *
  * Lifecycle events go to a structured, redacted JSON log (never secret or
  * cookie values, never grant tokens); op-driven events additionally land in
@@ -25,8 +26,17 @@ import {
   type EgressGrant,
   hostAllowed,
 } from "@muzzle/protocol/egress-policy";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import { NavigatorClient, NavigatorError } from "./navigator-client";
+
+/**
+ * Headroom subtracted from the ops frame cap when deriving the per-result
+ * budget the navigator enforces for snapshot/screenshot results: the op
+ * frame envelope (type/opId/result wrapper) plus the JSON-escaping slope of
+ * aria snapshots (newlines and quotes escape to two bytes each).
+ */
+const RESULT_ENVELOPE_HEADROOM_BYTES = 8 * 1024;
 
 export type BrowserSessionStatus = "active" | "terminated";
 
@@ -41,7 +51,7 @@ export interface BrowserSession {
   lastActivity: number;
   status: BrowserSessionStatus;
   /**
-   * R5: grant expiry — the session lifetime bound (no renewal). requireSession
+   * Grant expiry — the session lifetime bound (no renewal). requireSession
    * and the idle sweep treat a past expiry as terminated (reason
    * grant_expired); the navigator closes its side at the same instant.
    */
@@ -62,11 +72,12 @@ export class BrowserService {
   /**
    * Random per-Hub-process id, minted once at construction. Every grant
    * carries it; a Hub restart invalidates all outstanding grants at the
-   * next HELLO (boot_id_mismatch) without any revoke round-trip.
+   * next phase-1 READY request (boot_id_mismatch) without any revoke
+   * round-trip.
    */
   private readonly hubBootId = crypto.randomUUID();
   /**
-   * P0-3: synchronous in-flight open reservations, counted toward the session
+   * Synchronous in-flight open reservations, counted toward the session
    * caps. The cap check and the reservation increment happen in the same
    * synchronous block (before any await), so concurrent opens cannot all pass
    * the check before any of them registers. Cleaned on failure/teardown.
@@ -74,7 +85,7 @@ export class BrowserService {
   private openingCount = 0;
   private openingByExclave = new Map<string, number>();
   /**
-   * R2: in-flight opens tracked by sessionId with their hubSessionId and a
+   * In-flight opens tracked by sessionId with their hubSessionId and a
    * cancellation flag. teardownHubSession/set stop can cancel an in-flight
    * open so a hub session that ends mid-open never leaves an orphan session.
    */
@@ -117,7 +128,7 @@ export class BrowserService {
     if (c.browserEgressIngressSpkiPins.length === 0) {
       return { ok: false, reason: "egress_ingress_spki_pin_missing" };
     }
-    // P1-20 fail-closed: the control channel carries secret values
+    // Fail-closed: the control channel carries secret values
     // (fill_secret). Require HTTPS + CA cert unless explicitly opted into
     // plaintext for development.
     if (!c.browserAllowInsecureNavigator) {
@@ -132,6 +143,21 @@ export class BrowserService {
   }
 
   start(): void {
+    // Fail-closed transport policy, defense in depth behind the
+    // NavigatorClient fetch choke point: with insecure mode off, never arm
+    // the timers or send the bearer token (revoke-stale, health) to a
+    // plaintext or unpinned navigator.
+    const c = this.deps.config;
+    if (
+      !c.browserAllowInsecureNavigator &&
+      (!c.navigatorUrl?.startsWith("https://") || !c.navigatorCaCert)
+    ) {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "session.start_refused_insecure_transport",
+      });
+      return;
+    }
     this.idleTimer = setInterval(
       () => this.sweepIdle(),
       Math.min(this.deps.config.browserSessionIdleMs, 30_000),
@@ -142,7 +168,7 @@ export class BrowserService {
       this.deps.config.browserHealthMs,
     );
     this.healthTimer.unref?.();
-    // R5: this Hub process just minted its hubBootId (field initializer) —
+    // This Hub process just minted its hubBootId (field initializer) —
     // tell the navigator to close every session registered under an older
     // boot id (a previous Hub process's grants are invalid now). Best-effort:
     // a navigator restart wipes its own registry, and per-session boot-id
@@ -161,7 +187,7 @@ export class BrowserService {
     if (this.healthTimer) clearInterval(this.healthTimer);
     this.idleTimer = null;
     this.healthTimer = null;
-    // R2: cancel all in-flight opens before closing sessions.
+    // Cancel all in-flight opens before closing sessions.
     for (const inFlight of this.inFlightOpens.values()) {
       inFlight.cancelled = true;
     }
@@ -205,7 +231,7 @@ export class BrowserService {
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
     const c = this.deps.config;
 
-    // P0-3: cap check + reservation increment in one synchronous block (before
+    // Cap check + reservation increment in one synchronous block (before
     // any await). Concurrent opens cannot all pass the check — each one
     // atomically reserves a slot that counts toward both caps. The reservation
     // is released on failure (catch below) or converted to a real session on
@@ -229,7 +255,7 @@ export class BrowserService {
     this.openingByExclave.set(exclaveId, exclaveOpening + 1);
 
     const sessionId = `bs_${crypto.randomUUID()}`;
-    // R2: track this in-flight open so teardownHubSession/stop can cancel it.
+    // Track this in-flight open so teardownHubSession/stop can cancel it.
     const inFlight = { exclaveId, hubSessionId, cancelled: false };
     this.inFlightOpens.set(sessionId, inFlight);
 
@@ -244,14 +270,14 @@ export class BrowserService {
       this.inFlightOpens.delete(sessionId);
     };
 
-    // R2: after each await, check if this open was cancelled by teardown.
+    // After each await, check if this open was cancelled by teardown.
     const checkCancelled = () => {
       if (inFlight.cancelled) {
         throw new BrowserServiceError("session_terminated", "Hub session ended during open.");
       }
     };
 
-    // R3: set once the navigator openSession call has been attempted. On ANY
+    // Set once the navigator openSession call has been attempted. On ANY
     // subsequent failure (including a Hub-side timeout of the open wait) the
     // navigator may still complete the launch and register an orphan session,
     // so the catch below best-effort closes the navigator session — the
@@ -283,7 +309,7 @@ export class BrowserService {
         hubBootId: this.hubBootId,
         ingressHost: c.browserEgressIngressHost as string,
         ingressPort: c.browserEgressIngressPort,
-        // R4: accepted-pin list (current+next during rotation); the exclave
+        // Accepted-pin list (current+next during rotation); the exclave
         // accepts the handshake when the presented pin is any entry.
         ingressSpkiPins: [...c.browserEgressIngressSpkiPins],
         allowlist: [...c.browserAllowlist],
@@ -300,6 +326,15 @@ export class BrowserService {
             hubBootId: this.hubBootId,
             allowlist: grant.allowlist,
             allowedPorts: grant.allowedPorts,
+            // Per-result budget so a valid navigator response (snapshot,
+            // screenshot) can never exceed the Hub->exclave ops frame cap:
+            // the navigator refuses oversized results with a structured
+            // snapshot_too_large/screenshot_too_large instead of the frame
+            // encode failing and hard-closing the tunnel.
+            maxResultBytes: Math.max(
+              1024,
+              Math.min(c.opsFrameBytes, OP_FRAME_MAX_BYTES) - RESULT_ENVELOPE_HEADROOM_BYTES,
+            ),
             // Test-only knob for self-signed test targets; default false.
             ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
           },
@@ -318,7 +353,15 @@ export class BrowserService {
         });
         throw error;
       }
-      // R2: final cancellation check before registering the session.
+      // Grant expiry is fail-closed on the Hub side too: the navigator launch
+      // can take up to 120s, so the grant may expire while openSession is in
+      // flight. Never register a session whose grant has already expired —
+      // the outer catch best-effort closes the navigator session and releases
+      // the reservation.
+      if (grantExpiresAt <= Date.now()) {
+        throw new BrowserServiceError("session_terminated", "Session grant expired during open.");
+      }
+      // Final cancellation check before registering the session.
       checkCancelled();
       // Success: the reservation converts to a real session (which now counts
       // toward the caps via the sessions map). Release the in-flight slot.
@@ -327,7 +370,7 @@ export class BrowserService {
       this.emit("session.open", session);
       return { session, grant };
     } catch (error) {
-      // R3: on ANY failure after the navigator open was attempted (timeout,
+      // On ANY failure after the navigator open was attempted (timeout,
       // refusal, cancellation), best-effort close the navigator session so a
       // late-completing launch cannot register an orphan browser/proxy/ingress
       // session. The navigator cancels an in-flight open on close; a close for
@@ -366,7 +409,7 @@ export class BrowserService {
   }
 
   /**
-   * R4: forced termination on browser-relevant policy or credential changes.
+   * Forced termination on browser-relevant policy or credential changes.
    * Closes every session in scope (ALL sessions when scope.exclaveId is
    * absent) and cancels in-flight opens in scope, so no browser session kept
    * running under stale policy or credentials after the change landed.
@@ -402,7 +445,7 @@ export class BrowserService {
 
   /** Destroys every session bound to one Hub tunnel session (close/evict/shutdown). */
   async teardownHubSession(exclaveId: string, hubSessionId: string, reason: string): Promise<void> {
-    // R2: cancel any in-flight opens for this hub session first — an open that
+    // Cancel any in-flight opens for this hub session first — an open that
     // is mid-await when the hub session ends must not register an orphan.
     for (const [sessionId, inFlight] of [...this.inFlightOpens.entries()]) {
       if (inFlight.exclaveId === exclaveId && inFlight.hubSessionId === hubSessionId) {
@@ -472,7 +515,7 @@ export class BrowserService {
     const now = Date.now();
     const idleMs = this.deps.config.browserSessionIdleMs;
     for (const session of [...this.sessions.values()]) {
-      // R5: grantExpiresAt is the session lifetime bound — an expired grant
+      // grantExpiresAt is the session lifetime bound — an expired grant
       // terminates the session regardless of activity.
       if (session.grantExpiresAt <= now) {
         void this.close(session.sessionId, "grant_expired");
@@ -551,7 +594,7 @@ export function asBrowserServiceError(error: unknown): BrowserServiceError {
     if (error.code === "unknown_session") {
       return new BrowserServiceError("session_not_found", "Browser session not found.");
     }
-    // R3: structured code mapping — the navigator answers not_allowed for an
+    // Structured code mapping — the navigator answers not_allowed for an
     // egress-policy-blocked navigation (Firefox NS_ERROR_PROXY_FORBIDDEN), so
     // the agent gets the policy error instead of a generic navigator_error.
     if (error.code === "not_allowed") {

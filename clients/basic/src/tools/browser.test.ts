@@ -288,9 +288,10 @@ describe("browser_act", () => {
   test("rejects missing companion fields per action", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserActTool(api);
-    // click without ref
+    // click without ref: ref is required for ALL actions (DTO level now,
+    // mirroring the navigator's ActDto).
     await expect(tool.execute({ sessionId: "sess-1", action: "click" })).rejects.toThrow(
-      "click needs ref",
+      "ref is required",
     );
     // fill without text
     await expect(tool.execute({ sessionId: "sess-1", action: "fill", ref: "e3" })).rejects.toThrow(
@@ -604,7 +605,8 @@ describe("MCP tools/list", () => {
     const act = byName("browser_act");
     const actProps = act.inputSchema.properties as Record<string, { enum?: string[] }>;
     expect(actProps?.action?.enum).toEqual(["click", "fill", "type", "press"]);
-    expect((act.inputSchema.required as string[]).sort()).toEqual(["action", "sessionId"]);
+    // ref is required for all four actions (mirrors the navigator's ActDto).
+    expect((act.inputSchema.required as string[]).sort()).toEqual(["action", "ref", "sessionId"]);
 
     // browser_fill_secret schema: field enum is username/password only.
     const fill = byName("browser_fill_secret");

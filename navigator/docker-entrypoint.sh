@@ -20,14 +20,14 @@
 # match. The listeners bind IPv4 only, so ip6tables gets NO source-port
 # rules at all: any IPv6 outbound TCP is dropped by the default policy.
 #
-# R4 control-channel isolation: the control API binds ONLY to
+# Control-channel isolation: the control API binds ONLY to
 # NAVIGATOR_CONTROL_HOST (compose pins the navigator_net static address;
 # default loopback), so egress_net peers have no listener to reach. When
 # NAVIGATOR_CONTROL_SOURCE_CIDR is set (compose: the navigator_net subnet),
 # the control port is additionally firewalled on INPUT (only that CIDR may
 # connect) and its OUTPUT reply rule is destination-scoped to the same CIDR.
 #
-# R4 browser/supervisor isolation: before dropping root this script
+# Browser/supervisor isolation: before dropping root this script
 #   - copies the TLS key/cert material into a root:bun 0640 tmpfs dir and
 #     re-points the env at the copies, so the browser uid cannot read them;
 #   - prepares /opt/browser-runtime with the camoucat-bin WRAPPER that
@@ -73,8 +73,8 @@ apply_rules() {
     # their source port AND guarded with ! --syn so only packets of an
     # already-initiated INBOUND connection match (the SYN-ACK and everything
     # after it carry ACK; a fresh outbound SYN does not). No conntrack
-    # dependency — proven in the egress spike's compose demo.
-    # R4: when CONTROL_CIDR is set, control replies are additionally
+    # dependency.
+    # When CONTROL_CIDR is set, control replies are additionally
     # destination-scoped to the control network.
     if [ -n "$CONTROL_CIDR" ]; then
       "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" ! --syn -d "$CONTROL_CIDR" -j ACCEPT
@@ -82,10 +82,15 @@ apply_rules() {
       "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" ! --syn -j ACCEPT
     fi
     "$1" -A OUTPUT -p tcp --sport "$INGRESS_PORT" ! --syn -j ACCEPT
-    # R4: INPUT scoping for the control port — only the control network may
+    # INPUT scoping for the control port — only the control network may
     # open connections to it (the bind address already limits exposure;
     # this is defense in depth). The ingress port stays reachable from
     # anywhere: exclave hosts live outside compose.
+    # Local delivery never reaches the control port: a process inside the
+    # container — including the browser uid (1001) — cannot hairpin to the
+    # control API via the container's own address (local routes traverse
+    # lo). Hub traffic arrives on the navigator_net interface, not lo.
+    "$1" -A INPUT -i lo -p tcp --dport "$CONTROL_PORT" -j DROP
     if [ -n "$CONTROL_CIDR" ]; then
       "$1" -A INPUT -p tcp --dport "$CONTROL_PORT" -s "$CONTROL_CIDR" -j ACCEPT
       "$1" -A INPUT -p tcp --dport "$CONTROL_PORT" -j DROP
@@ -127,6 +132,10 @@ verify_rules() {
         exit 1
       fi
     done
+    if ! "$1" -C INPUT -i lo -p tcp --dport "$CONTROL_PORT" -j DROP 2>/dev/null; then
+      echo "FATAL: $1 INPUT lo drop for the control port could not be verified" >&2
+      exit 1
+    fi
     if [ -n "$CONTROL_CIDR" ]; then
       for rule in \
         "-p tcp --dport $CONTROL_PORT -s $CONTROL_CIDR -j ACCEPT" \
@@ -159,7 +168,7 @@ verify_rules() {
 verify_rules iptables ipv4
 verify_rules ip6tables ipv6
 
-# --- R4: TLS material readable only by the supervisor -----------------------
+# --- TLS material readable only by the supervisor ---------------------------
 # Copy the configured key/cert files into a root-owned tmpfs with root:bun
 # 0640 (key) / 0644 (cert) permissions and re-point the env at the copies.
 # The browser child runs as the dedicated browser uid (1001), which is not in
@@ -176,6 +185,16 @@ secure_tls_copy() {
     echo "FATAL: $1 is set but '$src' is not readable" >&2
     exit 1
   fi
+  # Private-key copies (0640) fail closed on a world-readable SOURCE: the
+  # original bind-mount path stays in place next to the secure copy, so if
+  # the browser uid (1001) can read the source, the copy isolates nothing.
+  # Certs (0644) are public material and stay allowed.
+  if [ "$3" = "0640" ]; then
+    if setpriv --reuid=1001 --regid=1001 --clear-groups test -r "$src" 2>/dev/null; then
+      echo "FATAL: $1 source '$src' is readable by the browser uid (1001); fix the bind-mount permissions — the secure copy would not isolate the key" >&2
+      exit 1
+    fi
+  fi
   cp "$src" "$SECURE_TLS_DIR/$2"
   chown root:bun "$SECURE_TLS_DIR/$2"
   chmod "$3" "$SECURE_TLS_DIR/$2"
@@ -191,7 +210,7 @@ if [ "$(id -u)" = "0" ]; then
   secure_tls_copy NAVIGATOR_EGRESS_TLS_CERT egress.crt 0644
 fi
 
-# --- R4: browser runtime dir (uid-split wrapper) ----------------------------
+# --- Browser runtime dir (uid-split wrapper) --------------------------------
 # The Camoucat launcher reads fonts/ and version.json BESIDE the executable,
 # so the wrapper lives in a prepared dir that symlinks those from the real
 # build. The wrapper itself setpriv-drops the child to the browser uid before
@@ -245,7 +264,7 @@ fi
 # 1000, shipped in the base image — same as the typical host user, so
 # bind-mounted host directories stay readable).
 #
-# R4: the supervisor keeps ONLY ambient CAP_SETUID/CAP_SETGID/CAP_DAC_OVERRIDE
+# The supervisor keeps ONLY ambient CAP_SETUID/CAP_SETGID/CAP_DAC_OVERRIDE
 # (inherits nothing else: the exec'd bun binary carries no file capabilities,
 # so its permitted set is exactly the ambient set). SETUID/SETGID let the
 # browser wrapper setpriv-drop the browser child to uid 1001. DAC_OVERRIDE

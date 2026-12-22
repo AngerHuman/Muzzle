@@ -52,7 +52,6 @@ import {
   HUB_PORT,
   hubToNavigatorHealthStatus,
   ingressSpkiPins,
-  navigatorHealthStatus,
   navigatorProxyPort,
   prepFpgenModel,
   prepState,
@@ -117,7 +116,7 @@ async function openSession(): Promise<{ sessionId: string; grantToken: string }>
   expect(grant?.exclaveId).toBe(ctx.exclaveId);
   expect(String(grant?.token)).toMatch(/^[0-9a-f]{64}$/);
   expect(grant?.ingressPort).toBe(9444);
-  // R4: the grant carries the accepted-pin LIST (current + a non-matching
+  // The grant carries the accepted-pin LIST (current + a non-matching
   // next pin in this stack — proves the plural model end-to-end).
   expect(JSON.stringify(grant?.ingressSpkiPins)).toBe(JSON.stringify(ingressSpkiPins()));
   expect(JSON.stringify(grant?.allowedPorts)).toBe("[443]");
@@ -141,7 +140,11 @@ beforeAll(async () => {
   await waitFor(async () => (await fetch(`${HUB}/api/health`)).ok, 180_000, "hub health");
   // The navigator boots slower than the Hub (bun + camoucat import): wait for
   // its control API before the first browser.open.
-  await waitFor(async () => navigatorHealthStatus() === "200", 120_000, "navigator control API");
+  await waitFor(
+    async () => hubToNavigatorHealthStatus() === "200",
+    120_000,
+    "navigator control API",
+  );
   ctx.hubToNavigator = hubToNavigatorHealthStatus();
 
   const login = await fetch(`${HUB}/api/auth/login`, {
@@ -206,7 +209,7 @@ test(`compose: hub healthy on :${HUB_PORT}`, async () => {
 });
 
 test("compose: navigator control API healthy", () => {
-  expect(navigatorHealthStatus()).toBe("200");
+  expect(hubToNavigatorHealthStatus()).toBe("200");
 });
 
 test("control: Hub reaches the navigator over navigator_net", () => {
@@ -245,7 +248,7 @@ test("egress: exclave agent holds a READY pool to the navigator ingress", () => 
   expect(logs).toContain(`"sessionId":"${ctx.sessionId}"`);
 });
 
-test("P1-20 e2e: unauthenticated CONNECT to the session loopback proxy is rejected (407)", async () => {
+test("unauthenticated CONNECT to the session loopback proxy is rejected (407)", async () => {
   // The per-session proxy port comes from the navigator's structured logs.
   const proxyPort = navigatorProxyPort(ctx.sessionId);
   expect(proxyPort).toBeGreaterThan(0);
@@ -304,7 +307,7 @@ test("op: browser.fill_secret fills username+password generically", async () => 
   expect(JSON.stringify(fill.result?.filled)).toContain("password");
 });
 
-test("P0-1 regression: snapshot after fill redacts the password (contains ] and [..])", async () => {
+test("snapshot after fill redacts the password (contains ] and [..])", async () => {
   // TARGET_PASSWORD is "s3cret]poc[pass" — contains both ] and a [..] pair.
   // A snapshot taken AFTER fill_secret but BEFORE submit must NOT contain the
   // password anywhere, and must show [REDACTED] for the password field.
@@ -344,7 +347,7 @@ test("flow: protected page visible in the same context after login", async () =>
   expect(snapshot2).toContain("Logged in as alice");
 });
 
-test("R4: snapshot is refused fail-closed on pages with contenteditable content", async () => {
+test("snapshot is refused fail-closed on pages with contenteditable content", async () => {
   // The /editable target page carries a non-empty contenteditable div whose
   // text renders byte-identically to static text in the aria snapshot — the
   // string redactor cannot distinguish it, so the navigator must REFUSE the
@@ -473,12 +476,12 @@ test("isolation: navigator OUTPUT policy is default-drop with only the allowed r
   const out = composeExec("navigator", "sh", "-c", "iptables -S OUTPUT; ip6tables -S OUTPUT");
   expect(out).toContain("-P OUTPUT DROP");
   expect(out).toContain("-A OUTPUT -o lo -j ACCEPT");
-  // R3: the reply rules are SYN-guarded so a fresh outbound SYN can never
+  // The reply rules are SYN-guarded so a fresh outbound SYN can never
   // match them (the old unguarded --sport rules allowed any outbound TCP
   // bound to the service ports). iptables-nft normalizes "! --syn" in
   // listings to "! --tcp-flags FIN,SYN,RST,ACK SYN" — match both forms.
   const synGuard = String.raw`! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
-  // R4: the control reply rule is destination-scoped to the control CIDR.
+  // The control reply rule is destination-scoped to the control CIDR.
   // iptables-nft listings print -d/-s BEFORE -p tcp, so the scope match
   // must lead the protocol match.
   const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
@@ -493,12 +496,15 @@ test("isolation: navigator OUTPUT policy is default-drop with only the allowed r
 });
 
 test("isolation: control port is firewalled on INPUT to the control network only", () => {
-  // R4: only the navigator_net subnet may open connections to :9300; every
+  // Only the navigator_net subnet may open connections to :9300; every
   // other source (e.g. egress_net peers) is dropped before the listener.
-  // iptables-nft listings print -s BEFORE -p tcp.
+  // Local delivery (lo) is dropped FIRST — a process inside the container
+  // (including the browser uid) cannot hairpin via the container's own
+  // address. iptables-nft listings print -s BEFORE -p tcp.
   const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
   const cidrRe = controlCidr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const out = composeExec("navigator", "sh", "-c", "iptables -S INPUT");
+  expect(out).toMatch(/-A INPUT -i lo -p tcp (?:-m tcp )?--dport 9300 -j DROP/);
   expect(out).toMatch(
     new RegExp(`-A INPUT -s ${cidrRe} -p tcp (?:-m tcp )?--dport 9300 -j ACCEPT`),
   );
@@ -509,7 +515,7 @@ test("isolation: control port is firewalled on INPUT to the control network only
 });
 
 test("isolation: egress_net peers cannot reach the navigator control API", async () => {
-  // R4: from the exclave agent container (on egress_net), the control port
+  // From the exclave agent container (on egress_net), the control port
   // must be unreachable — no listener on that interface AND an INPUT drop.
   // The Hub-side reachability is proven by "control: Hub reaches the
   // navigator over navigator_net" above.
@@ -524,7 +530,7 @@ test("isolation: egress_net peers cannot reach the navigator control API", async
 });
 
 test("isolation: ip6tables carries NO source-port rules (IPv6 egress bypass closed)", () => {
-  // R3: the listeners bind IPv4 (0.0.0.0) only, so ip6tables must have no
+  // The listeners bind IPv4 (0.0.0.0) only, so ip6tables must have no
   // --sport rules at all — the old rules let a compromised browser bind
   // [::]:9300/[::]:9444 and initiate direct IPv6 TCP egress.
   const out = composeExec("navigator", "sh", "-c", "ip6tables -S OUTPUT");
@@ -533,13 +539,13 @@ test("isolation: ip6tables carries NO source-port rules (IPv6 egress bypass clos
 });
 
 test("isolation: the sport reply rules are SYN-guarded at the kernel rule level", () => {
-  // R3: ask the kernel directly. The exact rule a fresh outbound SYN would
+  // Ask the kernel directly. The exact rule a fresh outbound SYN would
   // match (--sport + --syn) must NOT exist, while the reply rule (! --syn)
   // must. Together with the verified default-drop policy this proves an
   // outbound SYN bound to the service ports is dropped. (An in-container
   // end-to-end bind to 9300/9444 is impossible — the listeners hold those
   // ports — so the kernel rule check is the precise verification.)
-  // R4: the control reply rule is destination-scoped to the control CIDR.
+  // The control reply rule is destination-scoped to the control CIDR.
   const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
   for (const port of [9300, 9444]) {
     const scope = port === 9300 ? ` -d ${controlCidr}` : "";
@@ -587,7 +593,7 @@ test("isolation: navigator cannot reach the internet directly", () => {
 });
 
 // ---------------------------------------------------------------------------
-// P0-11 residual: target state isolation
+// Target state isolation
 // ---------------------------------------------------------------------------
 
 test("isolation: target container cannot read the CA key", () => {
@@ -631,7 +637,7 @@ test("isolation: target container can read its own cert and key", () => {
 });
 
 // ---------------------------------------------------------------------------
-// P0-13: container hardening verification
+// Container hardening verification
 // ---------------------------------------------------------------------------
 
 test("hardening: navigator supervisor runs as uid 1000 (bun), not root", () => {
@@ -640,7 +646,7 @@ test("hardening: navigator supervisor runs as uid 1000 (bun), not root", () => {
 });
 
 test("hardening: supervisor keeps ONLY ambient SETUID/SETGID/DAC_OVERRIDE (0xc2)", () => {
-  // R4: the supervisor needs setuid/setgid solely so the browser wrapper can
+  // The supervisor needs setuid/setgid solely so the browser wrapper can
   // drop the child to uid 1001, and dac_override so its Playwright driver can
   // delete the browser-uid-owned profile tree at close (Firefox umask 077
   // makes those subdirs 0700). Everything else is dropped and NoNewPrivs is
@@ -656,7 +662,7 @@ test("hardening: supervisor keeps ONLY ambient SETUID/SETGID/DAC_OVERRIDE (0xc2)
 });
 
 test("hardening: browser child runs as uid 1001 with ZERO capabilities", () => {
-  // R4: find the real browser processes (cmdline carries the REAL binary path
+  // Find the real browser processes (cmdline carries the REAL binary path
   // under the camoucat cache — this excludes the /opt/browser-runtime wrapper
   // and, with the $$ skip, the inspecting shell itself, whose own cmdline
   // contains the pattern text) and verify uid + capability sets. pgrep is not
@@ -683,7 +689,7 @@ test("hardening: browser child runs as uid 1001 with ZERO capabilities", () => {
 });
 
 test("isolation: browser uid cannot read the TLS key or the supervisor env", () => {
-  // R4: exec as the browser uid (1001) inside the navigator container — the
+  // Exec as the browser uid (1001) inside the navigator container — the
   // secure TLS copies are root:bun 0640 and /proc/1/environ is uid-0400, so
   // both reads must fail for the browser uid.
   const keyRead = compose(
@@ -709,7 +715,7 @@ test("isolation: browser uid cannot read the TLS key or the supervisor env", () 
 });
 
 test("isolation: browser child environment is scrubbed (no control token)", () => {
-  // R4: two enforceable properties (reading the browser's /proc/<pid>/environ
+  // Two enforceable properties (reading the browser's /proc/<pid>/environ
   // directly is impossible by design — see (1) — so the scrub is proven
   // through the enforcement points instead):
   // (1) The browser process is non-dumpable after the setpriv uid drop, so
@@ -787,33 +793,52 @@ test("hardening: navigator fails closed without NET_ADMIN (lockdown verified)", 
 // ---------------------------------------------------------------------------
 
 test("control: navigator API rejects unauthenticated requests (401)", () => {
-  // R4: the control API binds the navigator_net address only (not loopback).
-  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
+  // Probe from the Hub container (navigator_net): in-container hairpin
+  // probes are firewalled by design (the entrypoint drops local delivery to
+  // the control port), so they would prove nothing about auth.
   const out = composeExec(
-    "navigator",
+    "muzzle",
     "bun",
     "-e",
-    `fetch("https://${navigatorIp}:9300/health", { tls: { rejectUnauthorized: false } }).then(r => console.log(r.status))`,
+    `fetch("https://navigator:9300/health", { tls: { ca: Bun.file("/state/certs/ca.crt") } }).then(r => console.log(r.status)).catch(e => console.log("ERR " + e.message))`,
   );
   expect(out.trim()).toBe("401");
 });
 
 test("control: navigator API accepts the shared secret (200)", () => {
-  expect(navigatorHealthStatus()).toBe("200");
+  expect(hubToNavigatorHealthStatus()).toBe("200");
 });
 
 test("control: plaintext HTTP to the TLS control port is rejected", () => {
-  // R4: target the bound navigator_net address — a loopback fetch would be
-  // refused at connect time (no listener) and prove nothing about TLS.
-  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
+  // Probe from the Hub container over navigator_net (see the 401 test).
   const out = composeExec(
-    "navigator",
+    "muzzle",
     "bun",
     "-e",
-    `fetch("http://${navigatorIp}:9300/health", { signal: AbortSignal.timeout(5000) }).then(r => console.log("PLAINTEXT_OK " + r.status)).catch(e => console.log("REJECTED"))`,
+    `fetch("http://navigator:9300/health", { signal: AbortSignal.timeout(5000) }).then(r => console.log("PLAINTEXT_OK " + r.status)).catch(e => console.log("REJECTED"))`,
   );
   expect(out.trim()).toBe("REJECTED");
   expect(out).not.toContain("PLAINTEXT_OK");
+});
+
+test("control: the browser uid cannot hairpin to the control API via the container address", () => {
+  // Local delivery to the control port is dropped on lo before the CIDR
+  // accept, so even the container's own navigator_net address is unreachable
+  // from inside — including for the browser uid (1001).
+  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
+  const out = compose(
+    "exec",
+    "--user",
+    "1001",
+    "--env",
+    "HOME=/tmp",
+    "navigator",
+    "bun",
+    "-e",
+    `fetch("https://${navigatorIp}:9300/health", { signal: AbortSignal.timeout(5000), tls: { rejectUnauthorized: false } }).then(r => console.log("REACHED " + r.status)).catch(e => console.log("BLOCKED"))`,
+  );
+  expect(out).toContain("BLOCKED");
+  expect(out).not.toContain("REACHED");
 });
 
 // ---------------------------------------------------------------------------
@@ -845,7 +870,7 @@ test("op: browser.close revokes the egress tunnel", async () => {
 });
 
 test("lifecycle: temp browser profile removed after close", async () => {
-  // R4: Playwright's cleanup runs in the supervisor process, which keeps
+  // Playwright's cleanup runs in the supervisor process, which keeps
   // ambient CAP_DAC_OVERRIDE precisely so it can remove the browser-uid-owned
   // (Firefox umask 077) profile tree. Bounded wait: rm -rf of a full profile
   // can take a moment after the tunnel-down signal.
@@ -942,10 +967,10 @@ test("leak: no cookie value in logs", () => {
 });
 
 // ---------------------------------------------------------------------------
-// R4: forced termination on browser-relevant policy/credential change
+// Forced termination on browser-relevant policy/credential change
 // ---------------------------------------------------------------------------
 
-test("R4: a secret policy update via Hub REST force-terminates live browser sessions", async () => {
+test("a secret policy update via Hub REST force-terminates live browser sessions", async () => {
   // Open a fresh session (the navigator was restarted above and is healthy).
   const { sessionId } = await openSession();
   const before = await callOp(ctx.conn, "browser.snapshot", { sessionId });

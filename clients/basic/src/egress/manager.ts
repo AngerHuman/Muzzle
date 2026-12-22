@@ -3,7 +3,7 @@
  * TLS connections to the navigator ingress and serves CONNECT requests
  * through the policy dialer.
  *
- * R5 transport: standard HTTP/1.1 over TLS (node:http parsing/serialization
+ * Transport: standard HTTP/1.1 over TLS (node:http parsing/serialization
  * on both sides — no handwritten framing). One outbound TLS connection per
  * browser TCP stream, initiated by this (exclave) host — NAT-friendly:
  * nothing inbound is ever required. Each connection authenticates with the
@@ -46,7 +46,12 @@
  * - any other phase-1 error status (auth, boot_id_mismatch, revoked,
  *   grant_expired, bad_request) or an ingress SPKI pin mismatch → FATAL:
  *   the pool stops without infinite retries. The Hub issues a fresh grant
- *   on the next browser.open.
+ *   on the next browser.open;
+ * - grant expiry (grantExpiresAt) → FATAL locally, without waiting for the
+ *   navigator: no new dial or stream is started at/after the expiry and an
+ *   armed timer stops the pool when the expiry arrives (same teardown path
+ *   as stop()). The navigator also rejects late phase-1 READies, but the
+ *   exclave fails closed on its own copy of the grant.
  *
  * Liveness note (Bun/Node with allowHalfOpen): a peer FIN/RST surfaces as
  * 'end', not 'close' — every loss path listens to both.
@@ -105,10 +110,19 @@ export const RECONNECT_CAP_MS = 5_000;
 export const KEEPALIVE_MS = 30_000;
 /** Phase-1 request deadline (headers + 101 response). */
 export const PHASE1_REQUEST_TIMEOUT_MS = 10_000;
+/** Phase-2 request-head cap: a CONNECT line + Host header are tiny. */
+export const PHASE2_MAX_HEADER_SIZE = 8192;
+/**
+ * setTimeout clamps delays above 2^31-1 ms (~24.8 days); the grant-expiry
+ * timer never schedules past this and re-checks the remaining TTL instead.
+ */
+const MAX_TIMER_MS = 2_147_483_647;
 
 const STATUS_TEXT: Record<number, string> = {
   400: "Bad Request",
   403: "Forbidden",
+  405: "Method Not Allowed",
+  431: "Request Header Fields Too Large",
   502: "Bad Gateway",
 };
 
@@ -134,7 +148,7 @@ export interface EgressManagerOptions {
   log?: (fields: Record<string, unknown>) => void;
   /** Test seam: override the ingress dial (default: pinned TLS connect). */
   dialIngress?: (grant: EgressGrant) => Promise<tls.TLSSocket>;
-  /** R5: called once when the manager stops (TcpApi evicts the manager). */
+  /** Called once when the manager stops (TcpApi evicts the manager). */
   onStop?: (reason: string) => void;
 }
 
@@ -223,6 +237,8 @@ export class EgressManager {
   private readonly connStates = new WeakMap<tls.TLSSocket, ConnState>();
   private readonly readyWaiters = new Set<(ready: boolean) => void>();
   private refillTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Grant-expiry timer (see armExpiryTimer); cleared in stop(). */
+  private expiryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Phase-2 CONNECT parser, shared by every pooled connection. */
   private readonly phase2Server: http.Server;
 
@@ -246,17 +262,61 @@ export class EgressManager {
     // Phase-2 parser: attached to each upgraded TLSSocket via
     // emit('connection'). No header/request timeouts — a parked connection
     // waits indefinitely for the navigator's CONNECT (TCP keepalive handles
-    // dead peers); the navigator bounds its own claim wait.
-    this.phase2Server = http.createServer();
+    // dead peers); the navigator bounds its own claim wait. The request head
+    // is capped at 8 KiB (a CONNECT line + Host header are a few hundred
+    // bytes at most) so an oversized head is rejected instead of parsed.
+    this.phase2Server = http.createServer({ maxHeaderSize: PHASE2_MAX_HEADER_SIZE });
     this.phase2Server.headersTimeout = 0;
     this.phase2Server.requestTimeout = 0;
     this.phase2Server.on("connect", (req, socket, head) => {
       this.onConnect(req, socket as tls.TLSSocket, head);
     });
-    this.phase2Server.on("clientError", (err, socket) => {
-      this.log({ event: "egress.manager.client_error", error: err.message });
-      socket.destroy();
+    // Phase 2 speaks CONNECT only: any other HTTP request on an upgraded
+    // socket is refused with 405 + Connection: close and the socket is then
+    // destroyed — it must neither hang nor be served as a tunnel.
+    this.phase2Server.on("request", (req, res) => {
+      this.log({
+        event: "egress.manager.phase2_non_connect",
+        sessionId: this.grant.sessionId,
+        method: req.method ?? "?",
+      });
+      res.writeHead(405, {
+        Allow: "CONNECT",
+        "Content-Length": "0",
+        Connection: "close",
+      });
+      res.end(() => {
+        res.socket?.destroy();
+      });
     });
+    this.phase2Server.on("clientError", (err, socket) => {
+      this.log({
+        event: "egress.manager.client_error",
+        sessionId: this.grant.sessionId,
+        error: err.message,
+      });
+      // Malformed or oversized (over maxHeaderSize) phase-2 heads get a
+      // proper status before the socket is destroyed: 431 for a header
+      // overflow, 400 for any other parse error. A socket that is no longer
+      // writable cannot be answered — just destroy it.
+      if (!socket.writable) {
+        socket.destroy();
+        return;
+      }
+      const status = (err as NodeJS.ErrnoException).code === "HPE_HEADER_OVERFLOW" ? 431 : 400;
+      socket.end(
+        `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n` +
+          "Connection: close\r\nContent-Length: 0\r\n\r\n",
+        () => socket.destroy(),
+      );
+      const fallback = setTimeout(() => socket.destroy(), 500);
+      fallback.unref?.();
+    });
+    // Fail-closed grant expiry: arm the local expiry timer. This never stops
+    // the manager synchronously inside the constructor — onStop evicts the
+    // manager from TcpApi's registry, which registers it only after
+    // construction returns (see armExpiryTimer).
+    this.armExpiryTimer();
   }
 
   /** Begin filling the pool. Idempotent. */
@@ -313,6 +373,10 @@ export class EgressManager {
       clearTimeout(this.refillTimer);
       this.refillTimer = null;
     }
+    if (this.expiryTimer !== null) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = null;
+    }
     for (const sock of [...this.conns]) sock.destroy();
     for (const target of [...this.targets]) target.destroy();
     this.conns.clear();
@@ -336,6 +400,12 @@ export class EgressManager {
 
   private maybeRefill(): void {
     if (this.stopped) return;
+    if (this.grantExpired()) {
+      // Fail closed locally: never start a new dial at/after the grant
+      // expiry, even in the window before the expiry timer's stop() lands.
+      this.stop("grant_expired");
+      return;
+    }
     while (this.availableCount + this.pendingCount < this.poolSize) {
       this.pendingCount += 1;
       const state: ConnState = { counted: "pending" };
@@ -356,6 +426,38 @@ export class EgressManager {
       this.maybeRefill();
     }, delayMs ?? this.backoffMs());
     this.refillTimer.unref?.();
+  }
+
+  /** Local fail-closed gate: no new dials or streams at/after the grant expiry. */
+  private grantExpired(): boolean {
+    return Date.now() >= this.grant.grantExpiresAt;
+  }
+
+  /**
+   * Arm the grant-expiry timer: when grantExpiresAt arrives the manager
+   * stops through the same teardown path as stop(). setTimeout clamps
+   * delays above 2^31-1 ms, so the timer never schedules more than
+   * MAX_TIMER_MS ahead and re-checks the remaining TTL each time it fires.
+   * An already-expired grant gets a 0 ms delay so the stop still runs
+   * asynchronously — never synchronously inside the constructor, because
+   * onStop evicts the manager from TcpApi's registry, which registers it
+   * only after construction returns.
+   */
+  private armExpiryTimer(): void {
+    if (this.stopped) return;
+    const remainingMs = this.grant.grantExpiresAt - Date.now();
+    const delayMs = Math.min(Math.max(remainingMs, 0), MAX_TIMER_MS);
+    this.expiryTimer = setTimeout(() => {
+      this.expiryTimer = null;
+      if (this.grantExpired()) {
+        this.stop("grant_expired");
+        return;
+      }
+      // Long-TTL grant: the clamped timer fired early — re-arm for the
+      // remaining TTL.
+      this.armExpiryTimer();
+    }, delayMs);
+    this.expiryTimer.unref?.();
   }
 
   private noteReady(state: ConnState): void {
@@ -536,6 +638,18 @@ export class EgressManager {
       sock.destroy();
       return;
     }
+    if (this.grantExpired()) {
+      // Fail closed locally: no new streams at/after the grant expiry, even
+      // in the window before the expiry timer's stop() lands. The wire code
+      // stays policy_denied — the grant (the policy) no longer authorizes
+      // new streams.
+      this.log({
+        event: "egress.manager.connect_expired",
+        sessionId: this.grant.sessionId,
+      });
+      this.rejectConnect(sock, "policy_denied");
+      return;
+    }
     // Pause immediately: no byte may flow to the target before the policy
     // dial completes; head (coalesced after the CONNECT headers) is flushed
     // exactly once the pipe is attached.
@@ -606,9 +720,10 @@ export class EgressManager {
     }
     this.targets.add(target);
     target.once("close", () => this.targets.delete(target));
-    // A dial that completes after stop() or after the navigator closed the
-    // tunnel socket during a slow dial must not leak the target socket.
-    if (this.stopped || sock.destroyed) {
+    // A dial that completes after stop(), after the grant expiry, or after
+    // the navigator closed the tunnel socket during a slow dial must not
+    // leak the target socket.
+    if (this.stopped || this.grantExpired() || sock.destroyed) {
       target.destroy();
       sock.destroy();
       return;
@@ -674,7 +789,8 @@ class ReadyTimeoutEnvDto extends Validator {
 class AllowPrivateEnvDto extends Validator {
   // TC39 decorators apply bottom-up: @IsString (bottom) runs first, then
   // @Trim, then @IsBlankAsAbsent, then @IsIn — the same order as the numeric
-  // DTOs above. (R5 fix: @IsString was previously above the transforms.)
+  // DTOs above. @IsString stays below the transforms so the type check runs
+  // first and a non-string value fails validation instead of throwing.
   @IsIn(["0", "1"])
   @IsBlankAsAbsent()
   @Trim()

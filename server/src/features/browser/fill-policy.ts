@@ -57,7 +57,7 @@ type Fail = (code: BrowserServiceErrorCode, message: string) => FillResolution;
  * Resolves the fill values for one secret key against the session host.
  * Every failure is fail-closed and carries no value material.
  *
- * P1-15: `requestedField` narrows resolution to a single field. When set,
+ * `requestedField` narrows resolution to a single field. When set,
  * only that field is required and validated — a caller asking for "password"
  * must not fail because the external item's username is missing (and vice
  * versa). When absent, the existing behavior is preserved: password is
@@ -120,7 +120,7 @@ function resolveLocalFill(
     );
   }
 
-  // P1-15: only require the fields the caller actually requested. A
+  // Only require the fields the caller actually requested. A
   // username-only fill must not fail because the secret has no password.
   const needPassword = requestedField === undefined || requestedField === "password";
   const needUsername = requestedField === "username";
@@ -147,7 +147,7 @@ function resolveLocalFill(
  * registry is touched; the provider is called only after every check passed,
  * and every returned value is validated before any of them is returned.
  *
- * P1-15: `requestedField` narrows which fields are required and validated.
+ * `requestedField` narrows which fields are required and validated.
  * A password-only request must not fail because the item's username is
  * missing upstream (and vice versa). The validate-before-return invariant is
  * preserved: every requested value is validated before any is returned.
@@ -188,7 +188,7 @@ async function resolveExternalFill(
     );
   }
 
-  // P1-15: only require presence of the fields the caller actually requested.
+  // Only require presence of the fields the caller actually requested.
   // A password-only fill must not fail because the item has no username.
   const needPassword = requestedField === undefined || requestedField === "password";
   const needUsername = requestedField === "username";
@@ -206,7 +206,7 @@ async function resolveExternalFill(
   }
 
   const sourceId = binding.sourceId;
-  // P1-15: resolve only the fields that were requested. Generic fill (no
+  // Resolve only the fields that were requested. Generic fill (no
   // requestedField) resolves password always and username when present —
   // the pre-existing behavior.
   const targets: Array<"username" | "password"> = [];
@@ -326,7 +326,7 @@ function parseAllowedDomains(raw: string): { configured: boolean; domains: strin
     return { configured: true, domains: ["\0corrupt\0"] };
   }
   if (!Array.isArray(parsed)) return { configured: true, domains: ["\0corrupt\0"] };
-  // P0-6: fail closed on ANY invalid entry — a partially-corrupt policy blob
+  // Fail closed on ANY invalid entry — a partially-corrupt policy blob
   // (e.g. `["example.com", 123]`) must deny, not silently drop the bad entry
   // and proceed with the remaining ones.
   for (const entry of parsed) {

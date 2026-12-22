@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import net from "node:net";
 import {
   EGRESS_ALLOWED_PORTS,
   EGRESS_CONNECT_ERROR_CODES,
@@ -36,6 +37,23 @@ describe("hostAllowed", () => {
   test("denies unlisted hosts", () => {
     expect(hostAllowed(list, "evil.example.net")).toBe(false);
     expect(hostAllowed([], "example.com")).toBe(false);
+  });
+
+  test("degenerate allowlist entries never match anything", () => {
+    // "*." has an empty suffix — it must not match hosts ending in a dot.
+    expect(hostAllowed(["*."], "example.com")).toBe(false);
+    expect(hostAllowed(["*."], "a.example.com")).toBe(false);
+    expect(hostAllowed(["*."], "example.com.")).toBe(false);
+    expect(hostAllowed(["*."], ".")).toBe(false);
+    // Empty and whitespace-only entries must not become an allow-all.
+    expect(hostAllowed([""], "example.com")).toBe(false);
+    expect(hostAllowed([""], "")).toBe(false);
+    expect(hostAllowed(["   "], "example.com")).toBe(false);
+    expect(hostAllowed(["   "], "   ")).toBe(false);
+    expect(hostAllowed(["\t\r\n"], "example.com")).toBe(false);
+    // A degenerate entry must not poison the valid entries around it.
+    expect(hostAllowed(["*.", "", "example.com"], "example.com")).toBe(true);
+    expect(hostAllowed(["  *.example.org  "], "a.example.org")).toBe(true);
   });
 });
 
@@ -89,7 +107,7 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
     expect(isPublicIp("ff02::1")).toBe(false); // multicast
   });
 
-  test("R5: denies ALL IPv4-mapped IPv6 (allowlist blocks ::ffff:0:0/96)", () => {
+  test("denies ALL IPv4-mapped IPv6 (allowlist blocks ::ffff:0:0/96)", () => {
     expect(isPublicIp("::ffff:127.0.0.1")).toBe(false);
     expect(isPublicIp("::ffff:192.168.1.1")).toBe(false);
     expect(isPublicIp("::ffff:10.0.0.1")).toBe(false);
@@ -98,7 +116,7 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
     expect(isPublicIp("::ffff:8.8.8.8")).toBe(false);
   });
 
-  test("R5: denies strict-syntax IPv4 violations", () => {
+  test("denies strict-syntax IPv4 violations", () => {
     expect(isPublicIp("01.2.3.4")).toBe(false); // leading zero
     expect(isPublicIp("1.2.3.04")).toBe(false); // leading zero
     expect(isPublicIp("1.2.3.4 ")).toBe(false); // trailing space
@@ -112,7 +130,7 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
     expect(isPublicIp("2001:4860::1.2.3.256")).toBe(false);
   });
 
-  test("R5: denies IPv6 outside the 2000::/3 global-unicast allowlist", () => {
+  test("denies IPv6 outside the 2000::/3 global-unicast allowlist", () => {
     expect(isPublicIp("4000::1")).toBe(false); // outside 2000::/3
     expect(isPublicIp("8000::1")).toBe(false); // outside 2000::/3
     expect(isPublicIp("e000::1")).toBe(false); // outside 2000::/3
@@ -125,8 +143,66 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
     expect(isPublicIp("1.2.3")).toBe(false);
   });
 
-  // P0-5: table-driven tests for IPv6 transition/non-global mechanisms.
-  test("P0-5: denies hex-form IPv4-mapped (allowlist blocks the whole /96)", () => {
+  test("denies malformed IPv6 syntax the old parser accepted", () => {
+    // Triple colon — the old parser filtered empty groups and accepted it.
+    expect(isPublicIp("2001:4860:::8888")).toBe(false);
+    // Trailing colon after a compression.
+    expect(isPublicIp("2001:4860::8888:")).toBe(false);
+    // Leading colon before a compression.
+    expect(isPublicIp(":2001:4860::8888")).toBe(false);
+    // More than one "::" compression.
+    expect(isPublicIp("2001::4860::8888")).toBe(false);
+    // Malformed hex group.
+    expect(isPublicIp("2001:486g::1")).toBe(false);
+    // Zone IDs stay rejected even though net.isIP accepts them (range
+    // policy, not syntax).
+    expect(isPublicIp("fe80::1%eth0")).toBe(false);
+    expect(isPublicIp("2001:4860::8888%eth0")).toBe(false);
+  });
+
+  test("isPublicIp agrees with net.isIP on syntax (net.isIP==0 => false)", () => {
+    const invalid = [
+      "2001:4860:::8888",
+      "2001:4860::8888:",
+      ":2001:4860::8888",
+      "2001::4860::8888",
+      "2001:486g::1",
+      "12345::1",
+      "1:2:3:4:5:6:7:8:9",
+      "2001:4860::0177.0.0.1",
+      "2001:4860::0x7f.0.0.1",
+      "2001:4860::1.2.3.256",
+      "not-an-ip",
+      "1.2.3",
+      "256.1.1.1",
+      "01.2.3.4",
+      "",
+    ];
+    for (const c of invalid) {
+      expect(net.isIP(c)).toBe(0);
+      expect(isPublicIp(c)).toBe(false);
+    }
+    // Syntactically valid addresses still follow the range policy
+    // (valid syntax does not imply public).
+    const valid: Array<[string, number, boolean]> = [
+      ["2001:4860:4860::8888", 6, true],
+      ["2606:4700:4700::1111", 6, true],
+      ["2000::1", 6, true],
+      ["1:2:3:4:5:6:7:8", 6, false], // outside 2000::/3
+      ["::1", 6, false], // loopback
+      ["fe80::1", 6, false], // link-local
+      ["::ffff:8.8.8.8", 6, false], // IPv4-mapped
+      ["8.8.8.8", 4, true],
+      ["127.0.0.1", 4, false],
+    ];
+    for (const [c, isip, expected] of valid) {
+      expect(net.isIP(c)).toBe(isip);
+      expect(isPublicIp(c)).toBe(expected);
+    }
+  });
+
+  // Table-driven tests for IPv6 transition/non-global mechanisms.
+  test("denies hex-form IPv4-mapped (allowlist blocks the whole /96)", () => {
     // ::ffff:7f00:1 = ::ffff:127.0.0.1 (hex form, no dotted-quad)
     expect(isPublicIp("::ffff:7f00:1")).toBe(false);
     expect(isPublicIp("::ffff:a00:1")).toBe(false); // ::ffff:10.0.0.1
@@ -134,58 +210,58 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
     expect(isPublicIp("::ffff:808:808")).toBe(false); // ::ffff:8.8.8.8 (public, still denied)
   });
 
-  test("P0-5: denies 0::1 (IPv4-compatible loopback)", () => {
+  test("denies 0::1 (IPv4-compatible loopback)", () => {
     expect(isPublicIp("0::1")).toBe(false);
     expect(isPublicIp("0:0:0:0:0:0:0:1")).toBe(false);
   });
 
-  test("P0-5: denies zone IDs", () => {
+  test("denies zone IDs", () => {
     expect(isPublicIp("fe80::1%eth0")).toBe(false);
     expect(isPublicIp("fe80::1%25eth0")).toBe(false);
   });
 
-  test("P0-5: denies NAT64 ranges", () => {
+  test("denies NAT64 ranges", () => {
     expect(isPublicIp("64:ff9b::7f00:1")).toBe(false); // NAT64 WKP → 127.0.0.1
     expect(isPublicIp("64:ff9b::808:808")).toBe(false); // NAT64 WKP → 8.8.8.8
     expect(isPublicIp("64:ff9b:1::1")).toBe(false); // NAT64 local-use
   });
 
-  test("P0-5: denies Teredo", () => {
+  test("denies Teredo", () => {
     expect(isPublicIp("2001::1")).toBe(false);
     expect(isPublicIp("2001:0000:4136:e378:8000:63bf:3fff:fdd2")).toBe(false);
   });
 
-  test("P0-5: denies 6to4", () => {
+  test("denies 6to4", () => {
     expect(isPublicIp("2002::1")).toBe(false);
     expect(isPublicIp("2002:7f00:1::1")).toBe(false); // 6to4 with 127.0.0.1 embedded
   });
 
-  test("P0-5: denies site-local (deprecated)", () => {
+  test("denies site-local (deprecated)", () => {
     expect(isPublicIp("fec0::1")).toBe(false);
     expect(isPublicIp("fec0:0:0:1::1")).toBe(false);
   });
 
-  test("P0-5: denies discard-only and benchmarking", () => {
+  test("denies discard-only and benchmarking", () => {
     expect(isPublicIp("100::1")).toBe(false);
     expect(isPublicIp("2001:2::1")).toBe(false);
   });
 
-  test("P0-5: denies ORCHID (deprecated)", () => {
+  test("denies ORCHID (deprecated)", () => {
     expect(isPublicIp("2001:10::1")).toBe(false);
   });
 
-  test("P0-5: denies 6to4 relay anycast IPv4", () => {
+  test("denies 6to4 relay anycast IPv4", () => {
     expect(isPublicIp("192.88.99.1")).toBe(false);
   });
 
-  test("P0-5: accepts global unicast IPv6", () => {
+  test("accepts global unicast IPv6", () => {
     expect(isPublicIp("2001:4860:4860::8888")).toBe(true);
     expect(isPublicIp("2606:4700:4700::1111")).toBe(true);
     expect(isPublicIp("2001:db8::1")).toBe(false); // documentation
   });
 });
 
-describe("HTTP CONNECT over TLS wire constants (R5)", () => {
+describe("HTTP CONNECT over TLS wire constants", () => {
   test("upgrade token and ready path are stable wire contract", () => {
     expect(EGRESS_UPGRADE_TOKEN).toBe("muzzle-egress-connect");
     expect(EGRESS_READY_PATH).toBe("/egress/ready");
@@ -264,5 +340,55 @@ describe("parseConnectAuthority", () => {
     expect(parseConnectAuthority("[::1]443")).toBeNull(); // missing colon after bracket
     expect(parseConnectAuthority("[example.com]:443")).toBeNull(); // brackets without IPv6
     expect(parseConnectAuthority("[::1")).toBeNull(); // unclosed bracket
+  });
+
+  test("rejects CR/LF/NUL/whitespace anywhere in the authority", () => {
+    expect(parseConnectAuthority("example.com:443\r\n")).toBeNull();
+    expect(parseConnectAuthority("example.com:443\r\nX-Evil: 1")).toBeNull();
+    expect(parseConnectAuthority("example.com:443\n")).toBeNull();
+    expect(parseConnectAuthority("exa\rmple.com:443")).toBeNull();
+    expect(parseConnectAuthority("example.com:443\u0000")).toBeNull();
+    expect(parseConnectAuthority("exam ple.com:443")).toBeNull();
+    expect(parseConnectAuthority(" example.com:443")).toBeNull();
+    expect(parseConnectAuthority("example.com :443")).toBeNull();
+    expect(parseConnectAuthority("example.com:44 3")).toBeNull();
+    expect(parseConnectAuthority("example.com:443\t")).toBeNull();
+    expect(parseConnectAuthority("[::1]:44 3")).toBeNull();
+  });
+
+  test("rejects invalid host characters and empty labels", () => {
+    expect(parseConnectAuthority("a..b:443")).toBeNull(); // empty label
+    expect(parseConnectAuthority(".example.com:443")).toBeNull(); // leading dot
+    expect(parseConnectAuthority("example.com.:443")).toBeNull(); // trailing dot
+    expect(parseConnectAuthority("exa%mple.com:443")).toBeNull(); // bad charset
+    expect(parseConnectAuthority("exa/mple.com:443")).toBeNull(); // bad charset
+    expect(parseConnectAuthority("user@example.com:443")).toBeNull(); // bad charset
+    // Underscores, hyphens and digits remain valid hostname characters.
+    expect(parseConnectAuthority("my_host-example.com:443")).toEqual({
+      host: "my_host-example.com",
+      port: 443,
+    });
+    expect(parseConnectAuthority("127.0.0.1:8443")).toEqual({ host: "127.0.0.1", port: 8443 });
+  });
+
+  test("rejects unbracketed IPv6 and malformed bracketed hosts", () => {
+    // Unbracketed IPv6 must not parse as host + port.
+    expect(parseConnectAuthority("2001:4860::8888:443")).toBeNull();
+    expect(parseConnectAuthority("::1:443")).toBeNull();
+    // Bracketed hosts are validated as strict IPv6.
+    expect(parseConnectAuthority("[not-an-ip]:443")).toBeNull();
+    expect(parseConnectAuthority("[2001:4860:::8888]:443")).toBeNull();
+    expect(parseConnectAuthority("[2001:4860::8888:]:443")).toBeNull();
+    expect(parseConnectAuthority("[127.0.0.1]:443")).toBeNull(); // brackets are for IPv6
+    // Valid bracketed IPv6 is still accepted.
+    expect(parseConnectAuthority("[2001:4860:4860::8888]:443")).toEqual({
+      host: "2001:4860:4860::8888",
+      port: 443,
+    });
+    expect(parseConnectAuthority("[::1]:443")).toEqual({ host: "::1", port: 443 });
+    expect(parseConnectAuthority("[::ffff:8.8.8.8]:8443")).toEqual({
+      host: "::ffff:8.8.8.8",
+      port: 8443,
+    });
   });
 });

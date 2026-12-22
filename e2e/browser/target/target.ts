@@ -2,8 +2,8 @@
  * Test-only local HTTPS login target used to validate the browser
  * egress path (browser e2e suite).
  *
- * HTTPS ONLY (the plain-HTTP and echo servers of the throwaway spike are
- * dropped — the suite proves the HTTPS/443 path). The site has:
+ * HTTPS ONLY (plain-HTTP and echo servers are deliberately not provided —
+ * the suite proves the HTTPS/443 path). The site has:
  *  - GET  /          login form (autocomplete attributes let the navigator
  *                    fill it generically) plus subresources on a disallowed host
  *  - POST /login     form login; sets an HttpOnly session cookie on success
@@ -114,7 +114,7 @@ export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
         res.setHeader("content-type", "text/plain");
         res.end(`${req.socket.remoteAddress ?? "?"}:${req.socket.remotePort ?? "?"}\n`);
       } else if (req.method === "GET" && req.url === "/editable") {
-        // R4 round-4: a page with non-empty contenteditable content. The aria
+        // A page with non-empty contenteditable content. The aria
         // snapshot renders it byte-identically to static text, so the
         // navigator must REFUSE the snapshot (fail-closed) rather than risk
         // leaking editable text — the e2e asserts snapshot_unredactable.

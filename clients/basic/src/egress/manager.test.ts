@@ -2,7 +2,7 @@
  * Unit tests for the exclave EgressManager (clients/basic/src/egress/manager.ts).
  *
  * Runs the REAL manager (real TLS dial + real SPKI pin verification) against
- * a fake navigator ingress: a TLS server on loopback that speaks the R5 HTTP
+ * a fake navigator ingress: a TLS server on loopback that speaks the HTTP
  * wire — it raw-parses the phase-1 `POST /egress/ready` upgrade, answers
  * 101 Switching Protocols (parking the socket) or an error status with
  * X-Muzzle-Error, then claims parked sockets with a raw HTTP CONNECT and
@@ -19,7 +19,7 @@
  * any Transfer-Encoding); this fake ingress mirrors that rule so the
  * manager's own behavior can be tested.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import net from "node:net";
@@ -153,7 +153,7 @@ function readPayload(sock: tls.TLSSocket, n: number, timeoutMs = 5_000): Promise
 }
 
 /**
- * Fake navigator ingress speaking the R5 HTTP wire with raw parsing (no
+ * Fake navigator ingress speaking the HTTP wire with raw parsing (no
  * http.Server on the fake side, so no parser-detach questions). Phase 1:
  * raw-read the POST /egress/ready upgrade head, answer 101 (park) or an
  * error status with X-Muzzle-Error. Phase 2: claimConnect() writes a raw
@@ -264,16 +264,22 @@ class FakeIngress {
     fallback.unref?.();
   }
 
-  /** Claim a parked READY conn of the session and send a raw CONNECT. */
-  async claimConnect(
-    sessionId: string,
-    authority: string,
-  ): Promise<{ status: number; code: string | null; sock: tls.TLSSocket }> {
+  /** Take a parked READY conn of the session without sending anything yet. */
+  takeParked(sessionId: string): tls.TLSSocket {
     const idx = this.parked.findIndex((p) => p.sessionId === sessionId && !p.sock.destroyed);
     if (idx === -1) throw new Error(`no parked READY conn for ${sessionId}`);
     const [entry] = this.parked.splice(idx, 1);
     const sock = entry?.sock;
     if (sock === undefined) throw new Error(`no parked READY conn for ${sessionId}`);
+    return sock;
+  }
+
+  /** Claim a parked READY conn of the session and send a raw CONNECT. */
+  async claimConnect(
+    sessionId: string,
+    authority: string,
+  ): Promise<{ status: number; code: string | null; sock: tls.TLSSocket }> {
+    const sock = this.takeParked(sessionId);
     sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
     const head = await readHead(sock, "CONNECT response");
     const { line, headers } = parseHead(head);
@@ -399,7 +405,7 @@ function makeManager(overrides: {
   });
 }
 
-describe.skipIf(!hasOpenssl)("EgressManager pool (R5 HTTP wire)", () => {
+describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
   test("fills the pool to poolSize; waitReady resolves true on the first 101", async () => {
     const sessionId = "bs_fill";
     const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
@@ -677,6 +683,138 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
   }, 20_000);
 });
 
+describe.skipIf(!hasOpenssl)("EgressManager grant expiry (local fail-closed)", () => {
+  test("the expiry timer stops the manager at grantExpiresAt (onStop reason grant_expired)", async () => {
+    const sessionId = "bs_expiry_timer";
+    const stops: string[] = [];
+    const grant: EgressGrant = { ...ctx.grant, sessionId, grantExpiresAt: Date.now() + 2_000 };
+    const manager = makeManager({ grant, onStop: (reason) => stops.push(reason) });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    expect(manager.isStopped).toBe(false);
+    // The timer armed at construction stops the pool when the expiry arrives.
+    await waitFor(() => manager.isStopped, 8_000, "expiry stop");
+    expect(stops).toEqual(["grant_expired"]);
+    expect(manager.readyCount).toBe(0);
+    expect(await manager.waitReady(100)).toBe(false);
+    // No reconnect storm after the expiry stop: no new phase-1 dials.
+    const dialsBefore = ctx.ingress.phase1Requests.filter(
+      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
+    ).length;
+    await new Promise((r) => setTimeout(r, 1_200));
+    const dialsAfter = ctx.ingress.phase1Requests.filter(
+      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
+    ).length;
+    expect(dialsAfter).toBe(dialsBefore);
+    // The expiry stop is idempotent with a later explicit stop().
+    manager.stop("test done");
+    expect(stops).toEqual(["grant_expired"]);
+  }, 20_000);
+
+  test("an already-expired grant fails closed: start() stops the manager and never dials", async () => {
+    const sessionId = "bs_expiry_past";
+    const stops: string[] = [];
+    const grant: EgressGrant = { ...ctx.grant, sessionId, grantExpiresAt: Date.now() - 1_000 };
+    const manager = makeManager({ grant, onStop: (reason) => stops.push(reason) });
+    // Construction arms the expiry timer but must not stop synchronously:
+    // onStop evicts the manager from TcpApi's registry, which registers it
+    // only after construction returns.
+    expect(manager.isStopped).toBe(false);
+    manager.start();
+    // The local gate refuses to start any dial at/after the grant expiry.
+    expect(manager.isStopped).toBe(true);
+    expect(stops).toEqual(["grant_expired"]);
+    expect(await manager.waitReady(100)).toBe(false);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(
+      ctx.ingress.phase1Requests.filter((r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId),
+    ).toEqual([]);
+    manager.stop("test done");
+    expect(stops).toEqual(["grant_expired"]);
+  });
+
+  test("a CONNECT at/after grant expiry is refused locally with 403 policy_denied", async () => {
+    const sessionId = "bs_expiry_stream";
+    // Long fuse: the real-time expiry timer must not fire during the test.
+    const grant: EgressGrant = { ...ctx.grant, sessionId, grantExpiresAt: Date.now() + 60_000 };
+    const manager = makeManager({ grant });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    try {
+      // Freeze Date.now() at the expiry instant (real timers keep running,
+      // so the expiry timer has NOT fired and the manager is not stopped):
+      // the local gate must refuse the new stream on its own, without
+      // waiting for the navigator-side rejection.
+      setSystemTime(grant.grantExpiresAt);
+      const { status, code, sock } = await ctx.ingress.claimConnect(
+        sessionId,
+        `example.com:${ctx.targetPort}`,
+      );
+      expect(status).toBe(403);
+      expect(code).toBe("policy_denied");
+      sock.destroy();
+    } finally {
+      setSystemTime();
+      manager.stop("test done");
+    }
+  });
+});
+
+describe.skipIf(!hasOpenssl)("EgressManager phase-2 HTTP hardening", () => {
+  test("a non-CONNECT request gets 405 + Connection: close and the socket closes", async () => {
+    const sessionId = "bs_nonconnect";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const sock = ctx.ingress.takeParked(sessionId);
+    sock.write("GET /egress/ready HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    const head = await readHead(sock, "non-CONNECT response");
+    const { line, headers } = parseHead(head);
+    expect(Number(line.split(" ")[1])).toBe(405);
+    expect(headers.connection?.toLowerCase()).toBe("close");
+    await waitFor(() => sock.destroyed, 5_000, "socket close after 405");
+    manager.stop("test done");
+  });
+
+  test("an oversized phase-2 head (over the 8192-byte cap) is rejected with 431 and the socket closes", async () => {
+    const sessionId = "bs_bighead";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const sock = ctx.ingress.takeParked(sessionId);
+    // A 9000-byte header value: over the phase-2 maxHeaderSize cap.
+    sock.write(`GET / HTTP/1.1\r\nHost: x\r\nX-Big: ${"a".repeat(9000)}\r\n\r\n`);
+    const head = await readHead(sock, "oversized-head response");
+    const { line, headers } = parseHead(head);
+    expect(Number(line.split(" ")[1])).toBe(431);
+    expect(headers.connection?.toLowerCase()).toBe("close");
+    await waitFor(() => sock.destroyed, 5_000, "socket close after 431");
+    manager.stop("test done");
+  });
+
+  test("a normal CONNECT still succeeds under the 8192-byte head cap (wire contract stable)", async () => {
+    const sessionId = "bs_capconnect";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const { status, sock } = await ctx.ingress.claimConnect(
+      sessionId,
+      `example.com:${ctx.targetPort}`,
+    );
+    expect(status).toBe(200);
+    sock.destroy();
+    manager.stop("test done");
+  });
+});
+
 describe.skipIf(!hasOpenssl)("EgressManager hardening", () => {
   test("defaultDialIngress bounds a blackholed TLS handshake with the dial timeout", async () => {
     // A TCP server that accepts and never answers the TLS ClientHello:
@@ -731,7 +869,7 @@ describe("egressOptionsFromEnv", () => {
   });
 
   test("a non-string AllowPrivate input does not throw (fixed DTO decorator order)", () => {
-    // R5 regression guard: @IsString must run before the string transforms,
+    // Regression guard: @IsString must run before the string transforms,
     // so a non-string env value fails validation instead of throwing.
     const env = { MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: 1 as unknown as string };
     expect(() => egressOptionsFromEnv(env)).not.toThrow();

@@ -1,6 +1,6 @@
 /**
  * Unit tests for the navigator egress ingress (navigator/src/egress-ingress.ts)
- * on the R5 HTTP wire: phase 1 is a standard HTTP `POST /egress/ready` with
+ * on the HTTP wire: phase 1 is a standard HTTP `POST /egress/ready` with
  * `Connection: Upgrade` + `Upgrade: muzzle-egress-connect` and the grant
  * headers; phase 2 is a standard HTTP `CONNECT <authority>` sent by the
  * ingress over the parked socket.
@@ -9,7 +9,7 @@
  * throwaway openssl certificate and drive it with raw TLS client sockets
  * playing the exclave role. Requests/responses are written and read as raw
  * HTTP bytes on the wire (no node:http client in the test harness), so the
- * tests stay deterministic on Bun 1.4.5. Coverage: 101 parking + READY pool
+ * tests stay deterministic. Coverage: 101 parking + READY pool
  * bookkeeping, every phase-1 rejection status (auth 401, boot_id_mismatch
  * 409, revoked/grant_expired 410, pool_full 429, bad_request 400), body
  * framing / method / path rejections, CONNECT negotiation success + error
@@ -818,16 +818,26 @@ describe.skipIf(!hasOpenssl)("phase 2: CONNECT negotiation", () => {
       const stream1 = await open1;
       expect(ing.activeCount("bs_activecap")).toBe(1);
 
-      const open2 = ing.openStream("bs_activecap", "example.com", 443);
-      await second.reader.readUntil("\r\n\r\n");
-      second.sock.write(connect200());
-      const err = await captureErr(open2);
+      // At the cap, openStream rejects BEFORE claiming a READY socket: no
+      // CONNECT is negotiated and nothing is added to pendingStreams.
+      const err = await captureErr(ing.openStream("bs_activecap", "example.com", 443));
       expect(err).toBeInstanceOf(EgressOpenError);
       const openErr = err as EgressOpenError;
       expect(openErr.code).toBe("active_stream_cap");
       expect(openErr.httpStatus).toBe(EGRESS_OPEN_STATUS_NO_READY);
+      expect(ing.pendingCount("bs_activecap")).toBe(0);
 
+      // The rejected claim left the second READY socket parked: once the
+      // active stream closes, a new open claims that same socket.
       stream1.destroy();
+      await waitFor(() => ing.activeCount("bs_activecap") === 0, "active stream close");
+      const open3 = ing.openStream("bs_activecap", "example.com", 443);
+      await second.reader.readUntil("\r\n\r\n");
+      second.sock.write(connect200());
+      const stream3 = await open3;
+      expect(ing.activeCount("bs_activecap")).toBe(1);
+
+      stream3.destroy();
       first.sock.destroy();
       second.sock.destroy();
     } finally {

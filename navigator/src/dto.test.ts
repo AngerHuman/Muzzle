@@ -40,6 +40,15 @@ describe("OpenSessionDto", () => {
     expect(r.ok).toBe(true);
   });
 
+  test("accepts a valid maxResultBytes budget and rejects invalid ones", () => {
+    expect(OpenSessionDto.validate({ ...validBody, maxResultBytes: 120_000 }).ok).toBe(true);
+    expect(OpenSessionDto.validate({ ...validBody, maxResultBytes: 1 }).ok).toBe(true);
+    for (const bad of [0, -1, 1.5, "1000", 16 * 1024 * 1024 + 1, null]) {
+      const r = OpenSessionDto.validate({ ...validBody, maxResultBytes: bad });
+      expect(r.ok).toBe(false);
+    }
+  });
+
   test("rejects sessionId with invalid characters", () => {
     for (const id of ["", "a".repeat(65), "has space", "has/slash", "has:colon", "../../etc"]) {
       const r = OpenSessionDto.validate({ ...validBody, sessionId: id });
@@ -128,10 +137,17 @@ describe("NavigateDto", () => {
 });
 
 describe("ActDto", () => {
-  test("accepts each whitelisted action", () => {
+  test("accepts each whitelisted action (with its ref)", () => {
+    for (const action of ["click", "fill", "type", "press"]) {
+      const r = ActDto.validate({ action, ref: "e1" });
+      expect(r.ok).toBe(true);
+    }
+  });
+
+  test("requires ref for all four actions", () => {
     for (const action of ["click", "fill", "type", "press"]) {
       const r = ActDto.validate({ action });
-      expect(r.ok).toBe(true);
+      expect(r.ok).toBe(false);
     }
   });
 
@@ -187,7 +203,7 @@ describe("FillSecretDto", () => {
     expect(r.ok).toBe(true);
   });
 
-  test("REQUIRES expectedHost (P0-8) — rejects when absent", () => {
+  test("requires expectedHost — rejects when absent", () => {
     const r = FillSecretDto.validate({ username: "alice" });
     expect(r.ok).toBe(false);
   });

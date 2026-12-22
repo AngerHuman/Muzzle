@@ -66,6 +66,13 @@ main() {
     rm -f "$dir/target.csr"
   fi
 
+  # Private keys stay owner-only: the navigator entrypoint fails closed when
+  # a TLS key source is readable by the browser uid (1001) — the secure copy
+  # would not isolate a world-readable original.
+  for key in ca.key navigator.key target.key; do
+    [ -f "$dir/$key" ] && chmod 0600 "$dir/$key"
+  done
+
   echo "certs written to $dir"
 }
 

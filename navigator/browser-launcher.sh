@@ -1,5 +1,5 @@
 #!/bin/sh
-# Browser child launcher (R4 browser/supervisor isolation).
+# Browser child launcher (browser/supervisor isolation).
 #
 # The Camoucat launcher execs THIS script as the browser executable
 # (NAVIGATOR_BROWSER_EXECUTABLE_PATH points at the copy of this file in
@@ -21,7 +21,7 @@
 # the real camoucat-bin from the pre-provisioned browser cache.
 set -e
 
-# R4: Playwright (running as the supervisor uid) creates the profile dir
+# Playwright (running as the supervisor uid) creates the profile dir
 # via mkdtemp — mode 0700, owned by the supervisor. The browser uid (1001)
 # must write into it (prefs.js, session store), so open it up BEFORE the
 # drop. The path comes from the trusted supervisor's own launch args and
@@ -40,7 +40,7 @@ if [ -n "$profile_dir" ] && [ -d "$profile_dir" ]; then
   chmod -R a+rwX "$profile_dir" 2>/dev/null || true
 fi
 
-# R4 fail-closed env guard: the child env must be the buildBrowserEnv()
+# Fail-closed env guard: the child env must be the buildBrowserEnv()
 # allowlist (HOME/PATH/TMPDIR/LANG/LC_ALL/TZ) — no supervisor secret may
 # reach the browser process. Refuse to launch if one did; the browser
 # failing to start is fail-closed, a leaked control token is not.

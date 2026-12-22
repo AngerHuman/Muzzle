@@ -26,6 +26,7 @@
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import {
   type CompileOptions,
+  IsDefined,
   IsIn,
   IsOptional,
   IsString,
@@ -87,12 +88,14 @@ class ActDto extends Validator {
   @IsString("action must be one of click, fill, type, press")
   action: BrowserAction;
 
-  // Decorator order is bottom-up: @IsOptional sits closest to the field so an
-  // absent value short-circuits before the type/constraint checks run.
+  // ref is REQUIRED for all four actions (mirror of the navigator's ActDto):
+  // every whitelisted action targets an aria ref from a previous snapshot.
+  // Decorator order is bottom-up: @IsDefined sits closest to the field so an
+  // absent ref fails with the required-message before @IsString sees it.
   @Matches(REF_RE, REF_MESSAGE)
   @IsString(REF_MESSAGE)
-  @IsOptional()
-  ref?: string;
+  @IsDefined("ref is required for every browser_act action (click/fill/type/press)")
+  ref: string;
 
   @MaxLength(4096, "text must be at most 4096 characters")
   @IsString("text must be a string")
@@ -265,7 +268,7 @@ export class BrowserActTool extends Tool {
         description: "Key name for press (e.g. Enter, Tab)",
       },
     },
-    required: ["sessionId", "action"],
+    required: ["sessionId", "action", "ref"],
   };
 
   async execute(input: unknown) {

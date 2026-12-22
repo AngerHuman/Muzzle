@@ -5,7 +5,7 @@
  * - Bearer token auth (401 missing/wrong, constant-time comparison)
  * - Route matching (404 unknown path, 405 wrong method)
  * - DTO validation (422 bad body, 422 malformed JSON)
- * - Body size limits (413 oversized, enforced WHILE streaming — P1-19)
+ * - Body size limits (413 oversized, enforced WHILE streaming)
  * - Unknown session (404 unknown_session)
  * - Error code propagation (NavigatorError.code → HTTP error field)
  * - Empty token refused at startup (fail-closed)
@@ -168,7 +168,7 @@ describe("DTO validation", () => {
     expect(res.status).toBe(422);
   });
 
-  test("fill-secret without expectedHost returns 422 (P0-8)", async () => {
+  test("fill-secret without expectedHost returns 422", async () => {
     const res = await fetch(`${baseUrl}/sessions/s1/fill-secret`, {
       method: "POST",
       headers: { ...auth(), "content-type": "application/json" },
@@ -197,7 +197,7 @@ describe("DTO validation", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Body size limits (P1-19: enforced while streaming)
+// Body size limits (enforced while streaming)
 // ---------------------------------------------------------------------------
 
 describe("body size limits", () => {
@@ -356,5 +356,79 @@ describe("error response safety", () => {
     const text = await res.text();
     // Must not echo the raw input value.
     expect(text).not.toContain("12345");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hub-startup stale-session revoke (POST /admin/revoke-stale)
+// ---------------------------------------------------------------------------
+
+describe("revoke-stale", () => {
+  const BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
+
+  test("rejects unauthenticated requests (401)", async () => {
+    const res = await fetch(`${baseUrl}/admin/revoke-stale`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hubBootId: BOOT_ID }),
+    });
+    expect(res.status).toBe(401);
+  });
+
+  test("rejects the wrong method (405)", async () => {
+    const res = await fetch(`${baseUrl}/admin/revoke-stale`, { headers: auth() });
+    expect(res.status).toBe(405);
+  });
+
+  test("rejects a missing hubBootId (422)", async () => {
+    const res = await fetch(`${baseUrl}/admin/revoke-stale`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("rejects a malformed hubBootId (422)", async () => {
+    const res = await fetch(`${baseUrl}/admin/revoke-stale`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ hubBootId: "not-a-uuid" }),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("rejects malformed JSON (422)", async () => {
+    const res = await fetch(`${baseUrl}/admin/revoke-stale`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{not json",
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("passes the validated hubBootId to the hook and returns the revoked count", async () => {
+    const received: string[] = [];
+    const hooked = startControlApi({
+      port: 0,
+      token: TOKEN,
+      onRevokeStale: async (hubBootId: string) => {
+        received.push(hubBootId);
+        return 3;
+      },
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${hooked.port}/admin/revoke-stale`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify({ hubBootId: BOOT_ID }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { ok: boolean; revoked: number };
+      expect(body).toEqual({ ok: true, revoked: 3 });
+      expect(received).toEqual([BOOT_ID]);
+    } finally {
+      await hooked.stop(true);
+    }
   });
 });

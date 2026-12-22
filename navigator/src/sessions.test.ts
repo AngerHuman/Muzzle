@@ -6,8 +6,8 @@
  *   (], [, :, quotes, bracket-pairs, multiline) — the PRIMARY defense
  * - UnknownSessionError paths for every session-scoped function
  * - NavigatorError sanitization (no raw internals in messages)
- * - P1-19 timeout/limit constants are exported and sane
- * - P1-19 killAll cancellation: in-flight opens are cancelled, not orphaned
+ * - timeout/limit constants are exported and sane
+ * - killAll cancellation: in-flight opens are cancelled, not orphaned
  * - openSession fail-closed without a configured egress ingress
  *
  * Browser-dependent success paths (fillSecret/snapshot/screenshot against a
@@ -44,7 +44,7 @@ import {
 // ---------------------------------------------------------------------------
 // redactSnapshotValues — real parser (PRIMARY defense for value-carrying
 // roles; editable text under other roles is a known limitation, see the
-// navigator README "Limitations" and ticket bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4)
+// navigator README "Limitations")
 // ---------------------------------------------------------------------------
 
 describe("redactSnapshotValues", () => {
@@ -62,9 +62,9 @@ describe("redactSnapshotValues", () => {
     expect(out).not.toContain("s3cret]poc[pass");
   });
 
-  test("P0-1: value containing bracket-pair [abc] is redacted (no bypass)", () => {
-    // The old regex scanner treated [abc] inside the value as an attribute
-    // marker and failed to redact. The real parser knows [abc] appears AFTER
+  test("value containing bracket-pair [abc] is redacted (no bypass)", () => {
+    // A regex scanner would treat [abc] inside the value as an attribute
+    // marker and fail to redact. The parser knows [abc] appears AFTER
     // the ': ' delimiter, so it is part of the value.
     const input = '- textbox "Password" [ref=e2]: SECRET[abc]PASSWORD';
     const out = redactSnapshotValues(input);
@@ -74,42 +74,42 @@ describe("redactSnapshotValues", () => {
     expect(out).not.toContain("PASSWORD");
   });
 
-  test("P0-1: value containing bare ] is redacted", () => {
+  test("value containing bare ] is redacted", () => {
     const input = '- textbox "Password" [ref=e2]: SECRET]PASSWORD';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain("SECRET]PASSWORD");
   });
 
-  test("P0-1: value containing bare [ is redacted", () => {
+  test("value containing bare [ is redacted", () => {
     const input = '- textbox "Password" [ref=e2]: SECRET[PASSWORD';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain("SECRET[PASSWORD");
   });
 
-  test("P0-1: value containing colons is redacted", () => {
+  test("value containing colons is redacted", () => {
     const input = '- textbox "Password" [ref=e2]: pass:word:with:colons';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain("pass:word");
   });
 
-  test("P0-1: value containing quotes is redacted", () => {
+  test("value containing quotes is redacted", () => {
     const input = '- textbox "Password" [ref=e2]: pass"word\'with\'quotes';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain('pass"word');
   });
 
-  test("P0-1: value that IS a bracket-pair is redacted", () => {
+  test("value that IS a bracket-pair is redacted", () => {
     const input = '- textbox "Password" [ref=e2]: [secret]';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain("[secret]");
   });
 
-  test("P0-1: accessible name containing brackets and colons does not confuse parser", () => {
+  test("accessible name containing brackets and colons does not confuse parser", () => {
     // The accessible name is quoted — brackets/colons inside quotes are part
     // of the name, not metadata markers or value delimiters.
     const input = '- textbox "User: Name [primary]" [ref=e1]: secretValue';
@@ -120,28 +120,28 @@ describe("redactSnapshotValues", () => {
     expect(out).toContain("User: Name [primary]");
   });
 
-  test("P0-1: accessible name with escaped quotes", () => {
+  test("accessible name with escaped quotes", () => {
     const input = '- textbox "Say \\"hi\\"" [ref=e1]: secretValue';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain("secretValue");
   });
 
-  test("P0-1: line with no accessible name", () => {
+  test("line with no accessible name", () => {
     const input = "- textbox [ref=e1]: secretValue";
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain("secretValue");
   });
 
-  test("P0-1: line with no metadata markers", () => {
+  test("line with no metadata markers", () => {
     const input = '- textbox "Password": secretValue';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain("secretValue");
   });
 
-  test("P0-1: multiple metadata markers before value", () => {
+  test("multiple metadata markers before value", () => {
     const input = '- textbox "User" [ref=e1] [active] [required]: secretValue';
     const out = redactSnapshotValues(input);
     expect(out).toContain("[REDACTED]");
@@ -190,17 +190,17 @@ describe("redactSnapshotValues", () => {
     expect(redactSnapshotValues("")).toBe("");
   });
 
-  test("R4: malformed value-carrying lines are redacted wholesale (fail-closed)", () => {
+  test("malformed value-carrying lines are redacted wholesale (fail-closed)", () => {
     // Unterminated quote — the parser cannot determine the structure, so the
-    // line is redacted wholesale instead of being returned unchanged (the old
-    // behavior returned it as-is, which could leak a value on a malformed line).
+    // line is redacted wholesale instead of being returned unchanged (a
+    // malformed line must never leak its value).
     const input = '- textbox "Unterminated [ref=e1]: secret';
     const out = redactSnapshotValues(input);
     expect(out).not.toContain("secret");
     expect(out).toContain("[REDACTED]");
   });
 
-  test("R4: malformed non-value-carrying lines are left unchanged", () => {
+  test("malformed non-value-carrying lines are left unchanged", () => {
     // Static-text roles carry no form values; the contenteditable guard in
     // snapshot() covers the indistinguishable case, so the parser leaves
     // malformed static lines alone.
@@ -208,7 +208,7 @@ describe("redactSnapshotValues", () => {
     expect(redactSnapshotValues(input)).toBe(input);
   });
 
-  test("R4: block-scalar header value redacts the header and the indented content", () => {
+  test("block-scalar header value redacts the header and the indented content", () => {
     const input = [
       '- textbox "Notes" [ref=e1]: |',
       "  secret line one",
@@ -223,14 +223,14 @@ describe("redactSnapshotValues", () => {
     expect(out).toContain('- heading "After" [ref=e2]');
   });
 
-  test("R4: folded block scalar (>) is redacted the same way", () => {
+  test("folded block scalar (>) is redacted the same way", () => {
     const input = ["- textbox [ref=e1]: >-", "  folded secret", "- text: static"].join("\n");
     const out = redactSnapshotValues(input);
     expect(out).not.toContain("folded secret");
     expect(out).toContain("- text: static");
   });
 
-  test("R4: bare-colon value-carrying parent redacts its indented subtree", () => {
+  test("bare-colon value-carrying parent redacts its indented subtree", () => {
     // Multiline rendering shape: the value lives on the child lines.
     const input = [
       '- textbox "Notes" [ref=e1]:',
@@ -244,12 +244,12 @@ describe("redactSnapshotValues", () => {
     expect(out).toContain('- heading "After" [ref=e2]');
   });
 
-  test("R4: bare-colon static parent keeps its subtree (no value semantics)", () => {
+  test("bare-colon static parent keeps its subtree (no value semantics)", () => {
     const input = ["- generic:", '  - text: "static child"'].join("\n");
     expect(redactSnapshotValues(input)).toBe(input);
   });
 
-  test("R4: multiline inline-escaped value is redacted on one line", () => {
+  test("multiline inline-escaped value is redacted on one line", () => {
     // The pinned renderer escapes newlines inline — the value stays on the
     // redacted line.
     const input = '- textbox "Notes" [ref=e1]: line1\\nline2 SECRET';
@@ -331,10 +331,10 @@ describe("NavigatorError", () => {
 });
 
 // ---------------------------------------------------------------------------
-// P1-19 timeout/limit constants
+// Timeout/limit constants
 // ---------------------------------------------------------------------------
 
-describe("P1-19 timeout and limit constants", () => {
+describe("timeout and limit constants", () => {
   test("all timeout constants are positive and bounded", () => {
     expect(LAUNCH_TIMEOUT_MS).toBeGreaterThan(0);
     expect(LAUNCH_TIMEOUT_MS).toBeLessThanOrEqual(300_000); // 5 min max
@@ -362,10 +362,10 @@ describe("sessionCount", () => {
 });
 
 // ---------------------------------------------------------------------------
-// P1-19: killAll cancellation
+// killAll cancellation
 // ---------------------------------------------------------------------------
 
-describe("killAll cancellation (P1-19)", () => {
+describe("killAll cancellation", () => {
   test("killAll on an empty navigator does not throw", async () => {
     await expect(killAll()).resolves.toBeUndefined();
     expect(sessionCount()).toBe(0);
@@ -429,12 +429,12 @@ describe("openSession without egress ingress", () => {
 });
 
 // ---------------------------------------------------------------------------
-// R3: closeSession cancels an in-flight open (orphan prevention)
+// closeSession cancels an in-flight open (orphan prevention)
 // ---------------------------------------------------------------------------
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
-describe.skipIf(!hasOpenssl)("closeSession during an in-flight open (R3)", () => {
+describe.skipIf(!hasOpenssl)("closeSession during an in-flight open", () => {
   test("a close that arrives mid-open cancels the open before the browser launch", async () => {
     // Real egress ingress on loopback with throwaway openssl certs. The open
     // is cancelled in the same tick it starts (while the loopback proxy is
@@ -505,7 +505,7 @@ describe.skipIf(!hasOpenssl)("closeSession during an in-flight open (R3)", () =>
   });
 });
 
-describe("R4 browser child env scrub (buildBrowserEnv)", () => {
+describe("browser child env scrub (buildBrowserEnv)", () => {
   const ORIGINAL_ENV = { ...process.env };
 
   test("only the allowlist survives; supervisor secrets never reach the child", () => {

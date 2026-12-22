@@ -27,7 +27,7 @@ import { EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
 export const CAMOUCAT_ENTRY = process.env.CAMOUCAT_ENTRY ?? "camoucat";
 
 // ---------------------------------------------------------------------------
-// P1-19: bounded timeouts and size limits for every browser operation.
+// Bounded timeouts and size limits for every browser operation.
 // A wedged Camoucat launch, aria snapshot or screenshot must not hang the
 // control API forever — each operation races against a deadline and fails
 // with a sanitized NavigatorError.
@@ -45,16 +45,36 @@ export const NAVIGATE_TIMEOUT_MS = 30_000;
 export const ACT_TIMEOUT_MS = 30_000;
 /** Max time for one fill_secret operation (all fields). */
 export const FILL_TIMEOUT_MS = 30_000;
+/** Max time to create a browser context or page during openSession. */
+export const CONTEXT_CREATE_TIMEOUT_MS = 30_000;
+/** Max time for a page title read or a viewport resize. */
+export const PAGE_META_TIMEOUT_MS = 10_000;
 /** Max aria snapshot bytes the control API will return. */
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024; // 1 MiB
-/** R4: bounded waits inside closeSession/killAll teardown. */
+/** Absolute cap for a screenshot base64 payload (96 KiB ≈ 72 KiB binary). */
+const MAX_SCREENSHOT_BASE64 = 96 * 1024;
+
+/**
+ * Effective snapshot budget: the session's per-result budget clamped to the
+ * absolute cap. Compared against the JSON-encoded length (aria snapshots
+ * escape newlines/quotes, which inflates them).
+ */
+export function snapshotByteLimit(maxResultBytes: number): number {
+  return Math.min(MAX_SNAPSHOT_BYTES, Math.max(1, maxResultBytes));
+}
+
+/** Effective screenshot base64 budget: clamped to the absolute cap. */
+export function screenshotBase64Limit(maxResultBytes: number): number {
+  return Math.min(MAX_SCREENSHOT_BASE64, Math.max(1, maxResultBytes));
+}
+/** Bounded waits inside closeSession/killAll teardown. */
 export const PROXY_STOP_TIMEOUT_MS = 10_000;
 export const CONTEXT_CLOSE_TIMEOUT_MS = 10_000;
 export const BROWSER_CLOSE_TIMEOUT_MS = 15_000;
-/** R4: how long closeSession waits for in-flight ops before tearing down anyway. */
+/** How long closeSession waits for in-flight ops before tearing down anyway. */
 export const CLOSE_LOCK_WAIT_MS = 5_000;
 /**
- * R4: backstop margin above a Playwright-native timeout. The native timeout
+ * Backstop margin above a Playwright-native timeout. The native timeout
  * aborts the operation inside Playwright; the backstop only fires when the
  * operation is wedged beyond it, and then taints the session (fail-closed).
  */
@@ -63,7 +83,7 @@ const BACKSTOP_MARGIN_MS = 5_000;
 /**
  * Race a promise against a deadline. On timeout, rejects with a sanitized
  * NavigatorError — the underlying operation may still be running, but the
- * caller is unblocked and the error never leaks internals. R4: onTimeout
+ * caller is unblocked and the error never leaks internals. onTimeout
  * runs when the deadline fires (used to taint the session so a late
  * completion cannot mutate a session the caller already saw fail).
  */
@@ -92,26 +112,26 @@ function withTimeout<T>(
   });
 }
 
-interface CamoucatLaunchOptions {
+export interface CamoucatLaunchOptions {
   headless?: boolean;
   proxy?: { server: string; username?: string; password?: string };
   geoip?: string | boolean;
   block_webrtc?: boolean;
   i_know_what_im_doing?: boolean;
-  /** R4: scrubbed child environment (replaces the process.env copy). */
+  /** Scrubbed child environment (allowlist — no supervisor secrets). */
   env?: Record<string, string>;
-  /** R4: custom browser executable (the uid-split wrapper in compose). */
+  /** Custom browser executable (the uid-split wrapper in compose). */
   executable_path?: string;
 }
 
-type CamoucatLauncher = (options: CamoucatLaunchOptions) => Promise<Browser>;
+export type CamoucatLauncher = (options: CamoucatLaunchOptions) => Promise<Browser>;
 
 // ESM-only package: a bare specifier resolves when the navigator cwd contains
 // node_modules; an absolute path works too (ESM ignores NODE_PATH).
 const { Camoucat } = (await import(CAMOUCAT_ENTRY)) as { Camoucat: CamoucatLauncher };
 
 // ---------------------------------------------------------------------------
-// R4: browser child launch configuration (browser/supervisor isolation).
+// Browser child launch configuration (browser/supervisor isolation).
 // main.ts validates the env and pushes it here. When executablePath is set
 // (compose: the uid-split wrapper prepared by docker-entrypoint.sh), the
 // launcher execs the wrapper instead of the raw browser binary, and the
@@ -122,6 +142,8 @@ const { Camoucat } = (await import(CAMOUCAT_ENTRY)) as { Camoucat: CamoucatLaunc
 export interface BrowserLaunchConfig {
   executablePath?: string;
   home?: string;
+  /** Test seam: replace the Camoucat launcher with a fake browser. */
+  launcher?: CamoucatLauncher;
 }
 
 let browserLaunch: BrowserLaunchConfig = {};
@@ -134,7 +156,7 @@ export function configureBrowserLaunch(cfg: BrowserLaunchConfig): void {
 const BROWSER_ENV_ALLOWLIST = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"] as const;
 
 /**
- * R4: the browser child environment — an allowlist scrub of the supervisor
+ * The browser child environment — an allowlist scrub of the supervisor
  * env (no control token, no TLS key paths, no supervisor secrets). Exported
  * for the unit test; the wrapper additionally refuses to launch if a
  * supervisor secret reaches the child env (fail-closed backstop).
@@ -179,21 +201,27 @@ interface Session {
   page: Page;
   /** The per-session loopback CONNECT proxy (stopped at closeSession). */
   proxy: ConnectProxyHandle;
-  /** R5: Hub boot id of the grant — stale-boot sessions are revoked en masse. */
-  hubBootId: string;
   /**
-   * R5: grantExpiresAt is the session lifetime bound (no renewal). At expiry
-   * the navigator session is closed (ingress revoke + browser teardown).
+   * Hub boot id of the grant — stale-boot sessions are revoked en masse.
+   */
+  hubBootId: string;
+  /** Grant expiry (epoch ms): the session lifetime bound, no renewal. */
+  grantExpiresAt: number;
+  /** Effective per-result size budget (see OpenSessionInput.maxResultBytes). */
+  maxResultBytes: number;
+  /**
+   * Grant-expiry close timer. At expiry the navigator session is closed
+   * (ingress revoke + browser teardown).
    */
   grantExpiryTimer: ReturnType<typeof setTimeout> | null;
   /**
-   * R4: serialized operation chain. Every page operation (navigate,
+   * Serialized operation chain. Every page operation (navigate,
    * snapshot, act, fill_secret, screenshot) runs under this lock so ops
    * cannot interleave on one page; closeSession marks the session closed
    * before teardown so queued ops abort instead of mutating a dead session.
    */
   lock: Promise<void>;
-  /** R4: set the moment close/taint starts; ops check it under the lock. */
+  /** Set the moment close/taint starts; ops check it under the lock. */
   closed: boolean;
 }
 
@@ -211,15 +239,15 @@ export function setEgressIngress(ingress: EgressIngress | null): void {
 }
 
 /**
- * P1-19: in-flight openSession calls tracked by sessionId with a per-open
- * cancellation token and the open promise. killAll marks each in-flight open
- * as cancelled and awaits their promises — a late-completing launch checks
- * its own token and tears down instead of registering an orphan session.
- * This replaces the previous global boolean, which was reset in killAll's
- * finally block before a slow launch (up to 120s) could check it.
+ * In-flight openSession calls tracked by sessionId with a per-open
+ * cancellation token, the grant's Hub boot id and the open promise. killAll
+ * and revokeStaleHubSessions mark each in-flight open as cancelled and
+ * await their promises — a late-completing launch checks its own token and
+ * tears down instead of registering an orphan session.
  */
 interface InFlightOpen {
   cancelled: boolean;
+  hubBootId: string;
   promise: Promise<void>;
 }
 const inFlightOpens = new Map<string, InFlightOpen>();
@@ -235,7 +263,7 @@ function getSession(sessionId: string): Session {
 }
 
 /**
- * R4: run fn under the session's operation lock. Ops serialize on one page;
+ * Run fn under the session's operation lock. Ops serialize on one page;
  * the stored chain never rejects, so one failed op does not poison the queue.
  */
 function withSessionLock<T>(session: Session, fn: () => Promise<T>): Promise<T> {
@@ -248,7 +276,7 @@ function withSessionLock<T>(session: Session, fn: () => Promise<T>): Promise<T> 
 }
 
 /**
- * R4: teardown shared by closeSession and taintSession. Order matters: the
+ * Teardown shared by closeSession and taintSession. Order matters: the
  * ingress revoke comes FIRST — it kills the READY pool and every active
  * stream the loopback proxy may be waiting on, so the proxy stop and the
  * browser close cannot deadlock on an active CONNECT tunnel. Every await is
@@ -281,7 +309,7 @@ async function teardownSession(session: Session, sessionId: string, reason: stri
 }
 
 /**
- * R4: fail-closed response to an operation that wedged past its backstop
+ * Fail-closed response to an operation that wedged past its backstop
  * timeout. The session is removed from the registry immediately (no new op
  * can start) and torn down asynchronously — a late-completing Playwright
  * call then fails against a dead browser instead of mutating a session the
@@ -296,6 +324,37 @@ function taintSession(sessionId: string, reason: string): void {
   void teardownSession(session, sessionId, reason).catch(() => {});
 }
 
+const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1: setTimeout overflow limit
+
+/**
+ * Arm the grant-expiry close timer. Re-arms safely past the 2^31-1 ms
+ * setTimeout overflow limit: a very long TTL schedules at most MAX_TIMER_MS
+ * ahead and re-checks the remaining time each time the timer fires. Every
+ * re-arm stores the new handle on the session so teardown can clear it. At
+ * expiry the session closes itself — ingress revoke first, then
+ * proxy/context/browser.
+ */
+function scheduleGrantExpiry(session: Session, sessionId: string): void {
+  const arm = (): void => {
+    const remaining = session.grantExpiresAt - Date.now();
+    if (remaining <= 0) {
+      session.grantExpiryTimer = null;
+      logLine({ event: "session.grant_expired", sessionId });
+      void closeSession(sessionId).catch(() => {});
+      return;
+    }
+    session.grantExpiryTimer = setTimeout(
+      () => {
+        session.grantExpiryTimer = null;
+        arm();
+      },
+      Math.min(remaining, MAX_TIMER_MS),
+    );
+    session.grantExpiryTimer.unref?.();
+  };
+  arm();
+}
+
 export interface OpenSessionInput {
   sessionId: string;
   exclaveId: string;
@@ -306,6 +365,14 @@ export interface OpenSessionInput {
   allowlist: string[];
   allowedPorts: number[];
   ignoreHTTPSErrors?: boolean;
+  /**
+   * Per-result size budget in bytes (Hub-derived from the ops frame cap
+   * minus envelope headroom). Snapshot and screenshot results are refused
+   * with snapshot_too_large/screenshot_too_large when they would exceed it,
+   * so a valid navigator response can never blow the Hub->exclave frame cap.
+   * Absent (local development): the absolute caps apply.
+   */
+  maxResultBytes?: number;
 }
 
 export async function openSession(input: OpenSessionInput): Promise<void> {
@@ -317,15 +384,25 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     throw new NavigatorError("duplicate session");
   }
 
+  // Fail-closed on an already-expired grant: refuse before registering
+  // anything with the ingress or launching a browser.
+  if (input.grantExpiresAt <= Date.now()) {
+    throw new NavigatorError("session grant expired", "grant_expired");
+  }
+
   const ingress = egressIngress;
   if (ingress === null) {
     throw new NavigatorError("egress ingress not configured", "ingress_not_configured");
   }
 
-  // P1-19: per-open cancellation token. killAll sets cancelled=true on every
-  // in-flight open; the open checks its own token after each await and tears
-  // down instead of registering an orphan session.
-  const inFlight: InFlightOpen = { cancelled: false, promise: Promise.resolve() };
+  // Per-open cancellation token. killAll and revokeStaleHubSessions set
+  // cancelled=true on every in-flight open; the open checks its own token
+  // after each await and tears down instead of registering an orphan session.
+  const inFlight: InFlightOpen = {
+    cancelled: false,
+    hubBootId: input.hubBootId,
+    promise: Promise.resolve(),
+  };
   inFlightOpens.set(input.sessionId, inFlight);
 
   // Egress state created before the launch; every failure path below tears
@@ -348,7 +425,8 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     let browser: Browser;
     try {
       // Register the session with the egress ingress first: the exclave can
-      // only authenticate HELLOs for sessions the Hub registered here.
+      // only authenticate phase-1 READY requests for sessions the Hub
+      // registered here.
       ingress.registerSession({
         sessionId: input.sessionId,
         exclaveId: input.exclaveId,
@@ -374,7 +452,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         log: (fields) => logLine({ ...fields, sessionId: input.sessionId }),
       });
 
-      // R3: cancellation check BEFORE the (up to 120s) launch — a close that
+      // Cancellation check BEFORE the (up to 120s) launch — a close that
       // arrived while the proxy was starting (the Hub best-effort closes on
       // any open failure/timeout) tears down here instead of launching a
       // browser that could only be torn down afterwards.
@@ -385,12 +463,13 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
 
       // geoip is explicitly false: auto-geoip would CONNECT to ip-echo services
       // through the proxy and fail on the egress allowlist.
-      // P1-19: bounded launch timeout — a wedged Camoucat launch must not
-      // hang the control API forever.
-      // R4: the child environment is scrubbed to an allowlist (no control
-      // token, no TLS paths, no supervisor secrets) and, when configured,
-      // the executable is the uid-split wrapper instead of the raw binary.
-      const launchPromise = Camoucat({
+      // Bounded launch timeout — a wedged Camoucat launch must not hang the
+      // control API forever. The child environment is scrubbed to an
+      // allowlist (no control token, no TLS paths, no supervisor secrets)
+      // and, when configured, the executable is the uid-split wrapper
+      // instead of the raw binary.
+      const launch = browserLaunch.launcher ?? Camoucat;
+      const launchPromise = launch({
         headless: true,
         proxy: {
           server: `http://127.0.0.1:${proxy.port}`,
@@ -405,7 +484,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
           ? { executable_path: browserLaunch.executablePath }
           : {}),
       });
-      // R4: a launch that completes AFTER the timeout fired must not leak a
+      // A launch that completes AFTER the timeout fired must not leak a
       // live browser — close it the moment it resolves.
       let launchTimedOut = false;
       void launchPromise.then(
@@ -430,7 +509,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       throw new NavigatorError("browser launch failed");
     }
 
-    // P1-19: check cancellation after the launch completes. If killAll (or a
+    // Check cancellation after the launch completes. If killAll (or a
     // Hub-driven close) fired during the (up to 120s) launch, tear down
     // instead of registering.
     if (inFlight.cancelled) {
@@ -438,47 +517,71 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       await browser.close().catch(() => {});
       throw new NavigatorError("session cancelled during open");
     }
+    // Grant expiry is fail-closed at every checkpoint: an expired grant must
+    // never register a live browser session, even if the launch outlived it.
+    if (input.grantExpiresAt <= Date.now()) {
+      tearDownEgress();
+      await browser.close().catch(() => {});
+      throw new NavigatorError("session grant expired", "grant_expired");
+    }
 
     try {
-      const context = await browser.newContext({
-        ignoreHTTPSErrors: input.ignoreHTTPSErrors === true,
-      });
-      const page = await context.newPage();
-      // P1-19: second cancellation check after context/page creation.
+      // Context/page creation is bounded: a wedged newContext/newPage must
+      // not hang openSession (and with it the control API request) forever.
+      const context = await withTimeout(
+        browser.newContext({
+          ignoreHTTPSErrors: input.ignoreHTTPSErrors === true,
+        }),
+        CONTEXT_CREATE_TIMEOUT_MS,
+        "browser context creation timed out",
+        "context_create_timeout",
+      );
+      const page = await withTimeout(
+        context.newPage(),
+        CONTEXT_CREATE_TIMEOUT_MS,
+        "page creation timed out",
+        "page_create_timeout",
+      );
+      // Second cancellation check after context/page creation.
       if (inFlight.cancelled) {
         tearDownEgress();
         await context.close().catch(() => {});
         await browser.close().catch(() => {});
         throw new NavigatorError("session cancelled during open");
       }
-      // R5: grantExpiresAt bounds the session lifetime (no renewal). At
-      // expiry the navigator session closes itself — ingress revoke first
-      // (READY pool + active streams die), then proxy/context/browser.
-      const grantTtlMs = input.grantExpiresAt - Date.now();
-      const grantExpiryTimer =
-        grantTtlMs > 0
-          ? setTimeout(() => {
-              logLine({ event: "session.grant_expired", sessionId: input.sessionId });
-              void closeSession(input.sessionId).catch(() => {});
-            }, grantTtlMs)
-          : null;
-      grantExpiryTimer?.unref?.();
-      sessions.set(input.sessionId, {
+      if (input.grantExpiresAt <= Date.now()) {
+        tearDownEgress();
+        await context.close().catch(() => {});
+        await browser.close().catch(() => {});
+        throw new NavigatorError("session grant expired", "grant_expired");
+      }
+      // grantExpiresAt bounds the session lifetime (no renewal). At expiry
+      // the navigator session closes itself — ingress revoke first (READY
+      // pool + active streams die), then proxy/context/browser.
+      const session: Session = {
         browser,
         context,
         page,
         proxy: proxy as ConnectProxyHandle,
         hubBootId: input.hubBootId,
-        grantExpiryTimer,
+        grantExpiresAt: input.grantExpiresAt,
+        maxResultBytes: input.maxResultBytes ?? MAX_SNAPSHOT_BYTES,
+        grantExpiryTimer: null,
         lock: Promise.resolve(),
         closed: false,
-      });
+      };
+      sessions.set(input.sessionId, session);
+      scheduleGrantExpiry(session, input.sessionId);
       proxy = null; // ownership moved into the session record
       ingressRegistered = false; // ownership moved into the session record
     } catch (err) {
       tearDownEgress();
-      if (err instanceof NavigatorError) throw err;
+      // Every failure path closes the browser — including NavigatorError
+      // rethrows (a bounded await that timed out must not leak a live
+      // browser). close() is idempotent; the explicit closes at the
+      // cancellation/expiry checkpoints above are absorbed here.
       await browser.close().catch(() => {});
+      if (err instanceof NavigatorError) throw err;
       throw new NavigatorError("session setup failed");
     }
     logLine({ event: "session.open", sessionId: input.sessionId });
@@ -503,7 +606,7 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     if (session.closed) throw new UnknownSessionError();
     const { page } = session;
     try {
-      // R4: the backstop races the goto above its native timeout — a
+      // The backstop races the goto above its native timeout — a
       // navigation wedged past both taints the session so a late completion
       // cannot mutate a session the caller already saw fail.
       await withTimeout(
@@ -516,13 +619,22 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     } catch (err) {
       if (err instanceof NavigatorError) throw err;
       if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
-        // Structured code (R3): the Hub maps "not_allowed" onto its own
+        // Structured code: the Hub maps "not_allowed" onto its own
         // not_allowed error instead of the generic navigator_error.
         throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
       }
       throw new NavigatorError("navigation failed");
     }
-    return { url: page.url(), title: await page.title() };
+    // The title read is bounded too — a wedged title() must not hang the
+    // session lock (and with it every queued op and closeSession).
+    const title = await withTimeout(
+      page.title(),
+      PAGE_META_TIMEOUT_MS,
+      "page title read timed out",
+      "navigate_timeout",
+      () => taintSession(sessionId, "title read timeout"),
+    );
+    return { url: page.url(), title };
   });
 }
 
@@ -550,9 +662,6 @@ const VALUE_CARRYING_ROLES = new Set([
   "slider",
 ]);
 
-/**
- * Skip spaces and tabs from `pos`.
- */
 function skipWhitespace(s: string, pos: number): number {
   while (pos < s.length && (s[pos] === " " || s[pos] === "\t")) pos++;
   return pos;
@@ -564,19 +673,19 @@ function skipWhitespace(s: string, pos: number): number {
  * past the closing quote, or -1 if unterminated.
  */
 function parseQuotedString(s: string, pos: number): number {
-  pos++; // skip opening quote
+  pos++;
   while (pos < s.length) {
     const ch = s[pos];
     if (ch === "\\") {
-      pos += 2; // skip escaped char (\" or \\)
+      pos += 2;
       continue;
     }
     if (ch === '"') {
-      return pos + 1; // past closing quote
+      return pos + 1;
     }
     pos++;
   }
-  return -1; // unterminated
+  return -1;
 }
 
 /**
@@ -596,7 +705,7 @@ function parseQuotedString(s: string, pos: number): number {
  * A value like `SECRET[abc]PASSWORD` is redacted because `[abc]` appears
  * AFTER the `: ` delimiter, not before it.
  *
- * R4 fail-closed semantics (round-4 finding): a line that cannot be
+ * Fail-closed semantics: a line that cannot be
  * confidently classified never returns its original value —
  * - malformed value-carrying lines (unterminated quote/bracket) are redacted
  *   wholesale instead of being returned unchanged;
@@ -616,7 +725,7 @@ interface RedactedLine {
   redactBelow: number | null;
 }
 
-/** R4: YAML block-scalar header (|, >, optional indent/chomp modifiers) as the entire inline value. */
+/** YAML block-scalar header (|, >, optional indent/chomp modifiers) as the entire inline value. */
 const BLOCK_SCALAR_HEADER_RE = /^[|>][0-9+-]{0,2}$/;
 
 /** Number of leading spaces of a snapshot line (the renderer indents by 2). */
@@ -644,7 +753,7 @@ function redactSnapshotLine(line: string): RedactedLine {
   if (line[pos] === '"') {
     const afterQuote = parseQuotedString(line, pos);
     if (afterQuote === -1) {
-      // R4 fail-closed: an unparseable value-carrying line is redacted
+      // Fail-closed: an unparseable value-carrying line is redacted
       // wholesale instead of being returned unchanged.
       return valueCarrying ? { line: `${roleMatch[0]} [REDACTED]`, redactBelow: null } : unchanged;
     }
@@ -671,7 +780,7 @@ function redactSnapshotLine(line: string): RedactedLine {
   // Value delimiter: `: ` (colon + space) after the metadata portion.
   if (line[pos] === ":" && line[pos + 1] === " ") {
     const value = line.slice(pos + 2);
-    // R4: a block-scalar header as the entire value — the indented scalar
+    // A block-scalar header as the entire value — the indented scalar
     // content follows on the next lines and is never returned raw (any role).
     if (BLOCK_SCALAR_HEADER_RE.test(value)) {
       return { line: `${line.slice(0, pos)}: [REDACTED]`, redactBelow: indent };
@@ -687,13 +796,13 @@ function redactSnapshotLine(line: string): RedactedLine {
 /**
  * Text-based redaction of form-control values from an aria snapshot.
  *
- * This is the PRIMARY defense (P0-1/R1). The snapshot() function does NOT
+ * This is the PRIMARY defense. The snapshot() function does NOT
  * mutate the DOM — it captures the aria snapshot as-is and redacts values
  * from the snapshot string. The parser above handles adversarial values
  * containing `]`, `[`, `:`, quotes, and bracket-pairs correctly because it
  * parses the line structure rather than scanning for patterns.
  *
- * R4 fail-closed: lines under a redacted block-scalar header or a bare-colon
+ * Fail-closed: lines under a redacted block-scalar header or a bare-colon
  * value-carrying parent are replaced with `[REDACTED]` markers — the original
  * value lines are never returned.
  */
@@ -720,14 +829,14 @@ export function redactSnapshotValues(snapshot: string): string {
 /**
  * Snapshot with form-control values redacted from the snapshot string.
  *
- * P0-1/R1: Playwright's aria snapshot includes input/textarea/select values
+ * Playwright's aria snapshot includes input/textarea/select values
  * as `: value` suffixes. The redaction parser (redactSnapshotValues) handles
  * adversarial values containing `]`, `[`, `:`, quotes, and bracket-pairs
  * correctly because it parses the line structure rather than scanning for
  * patterns.
  *
- * NO DOM mutation is performed. The previous approach (save/clear/restore
- * via querySelectorAll) was unsafe:
+ * NO DOM mutation is performed: a DOM save/clear/restore via querySelectorAll
+ * would be unsafe:
  * - input[type=file] throws InvalidStateError on value restore, aborting
  *   restore for subsequent controls (data loss);
  * - select[multiple] loses all but one selection on restore;
@@ -736,14 +845,14 @@ export function redactSnapshotValues(snapshot: string): string {
  *
  * Pure snapshot-string redaction avoids all of these issues.
  *
- * R4 fail-closed additions:
+ * Fail-closed additions:
  * - every operation runs under the per-session lock, with a backstop timeout
  *   that taints the session (a wedged capture cannot mutate a live session);
  * - contenteditable text renders byte-identically to static text in the aria
  *   snapshot, so the string parser cannot tell them apart — when the page
  *   carries non-empty editable content the snapshot is REFUSED with an
- *   explicit error instead of risking a leak (feature coverage is tracked in
- *   a separate ticket; fail-closed until then).
+ *   explicit error instead of risking a leak — fail-closed until
+ *   contenteditable redaction is supported.
  */
 export async function snapshot(sessionId: string): Promise<string> {
   const session = getSession(sessionId);
@@ -752,7 +861,7 @@ export async function snapshot(sessionId: string): Promise<string> {
     const { page } = session;
     await assertSnapshotRedactable(page, sessionId);
     // mode "ai" emits [ref=eN] markers for interactable elements.
-    // P1-19: bounded snapshot timeout — a wedged page must not hang the
+    // Bounded snapshot timeout — a wedged page must not hang the
     // control API forever.
     const raw = await withTimeout(
       page.locator("body").ariaSnapshot({ mode: "ai" }),
@@ -761,9 +870,11 @@ export async function snapshot(sessionId: string): Promise<string> {
       "snapshot_timeout",
       () => taintSession(sessionId, "snapshot timeout"),
     );
-    // P1-19: enforce a maximum snapshot size — a pathological page must not
-    // blow past the ops frame budget.
-    if (new TextEncoder().encode(raw).length > MAX_SNAPSHOT_BYTES) {
+    // Enforce the per-result budget — a pathological page must not blow past
+    // the ops frame cap on the Hub->exclave wire. Compared against the
+    // JSON-encoded length: aria snapshots escape newlines/quotes, which
+    // inflates them well beyond their raw byte count.
+    if (JSON.stringify(raw).length > snapshotByteLimit(session.maxResultBytes)) {
       throw new NavigatorError("snapshot too large", "snapshot_too_large");
     }
     // Re-check after the capture: editable content that appeared during the
@@ -776,53 +887,65 @@ export async function snapshot(sessionId: string): Promise<string> {
 }
 
 /**
- * R4 fail-closed guard: refuse the snapshot when the page carries non-empty
- * contenteditable content. Such text renders as `- generic [ref=eN]: text` —
+ * Fail-closed guard: refuse the snapshot when any frame carries non-empty
+ * contenteditable content — including inside shadow roots, which aria
+ * snapshots pierce. Such text renders as `- generic [ref=eN]: text` —
  * byte-identical in shape to static leaf text — so no string-level rule can
  * distinguish a secret typed into a contenteditable from ordinary page text.
- * The check runs in the page (bounded by the snapshot timeout); a failed
- * check fails closed as well.
+ * Every frame is checked (cross-origin iframes included); a failed check —
+ * evaluation error, detached frame, timeout — fails closed as well.
  */
 async function assertSnapshotRedactable(page: Page, sessionId: string): Promise<void> {
-  let found = true; // fail closed unless the check proves otherwise
   try {
-    found = await withTimeout(
-      page.evaluate(() => {
-        // Runs in the browser where DOM types exist; this workspace has no
-        // DOM lib, hence the structural casts.
-        const doc = (
-          globalThis as unknown as {
-            document?: { querySelectorAll: (sel: string) => ArrayLike<unknown> };
-          }
-        ).document;
-        if (doc === undefined) return true;
-        const all = doc.querySelectorAll("*");
-        for (let i = 0; i < all.length; i++) {
-          const el = all[i] as unknown as {
+    for (const frame of page.frames()) {
+      const found = await withTimeout(
+        frame.evaluate(() => {
+          // Runs in the browser where DOM types exist; this workspace has no
+          // DOM lib, hence the structural casts.
+          interface DomEl {
             isContentEditable?: boolean;
             textContent?: string | null;
-          };
-          if (el.isContentEditable === true && (el.textContent ?? "").trim() !== "") {
-            return true;
+            shadowRoot?: { querySelectorAll: (sel: string) => ArrayLike<unknown> } | null;
           }
-        }
-        return false;
-      }),
-      SNAPSHOT_TIMEOUT_MS,
-      "snapshot timed out",
-      "snapshot_timeout",
-      () => taintSession(sessionId, "snapshot timeout"),
-    );
+          interface DomRoot {
+            querySelectorAll: (sel: string) => ArrayLike<unknown>;
+          }
+          const doc = (globalThis as unknown as { document?: DomRoot }).document;
+          if (doc === undefined) return true; // fail closed
+          // Iterative walk (no recursion depth limit) covering the light DOM
+          // and every nested shadow root.
+          const stack: DomEl[] = [];
+          const pushAll = (root: DomRoot): void => {
+            const all = root.querySelectorAll("*");
+            for (let i = 0; i < all.length; i++) stack.push(all[i] as DomEl);
+          };
+          pushAll(doc);
+          while (stack.length > 0) {
+            const el = stack.pop() as DomEl;
+            if (el.isContentEditable === true && (el.textContent ?? "").trim() !== "") {
+              return true;
+            }
+            if (el.shadowRoot != null) pushAll(el.shadowRoot);
+          }
+          return false;
+        }),
+        SNAPSHOT_TIMEOUT_MS,
+        "snapshot timed out",
+        "snapshot_timeout",
+        () => taintSession(sessionId, "snapshot timeout"),
+      );
+      if (found) {
+        throw new NavigatorError(
+          "snapshot withheld: page contains unredactable editable content",
+          "snapshot_unredactable",
+        );
+      }
+    }
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
+    // Evaluation error, detached frame, wedged frame — fail closed.
     throw new NavigatorError(
       "snapshot withheld: cannot verify page content",
-      "snapshot_unredactable",
-    );
-  }
-  if (found) {
-    throw new NavigatorError(
-      "snapshot withheld: page contains unredactable editable content",
       "snapshot_unredactable",
     );
   }
@@ -840,7 +963,7 @@ export interface ActInput {
  * no navigation. Targets are aria-ref locators from a previous snapshot, so
  * the agent never touches raw CDP/Playwright selectors.
  *
- * R4: serialized under the per-session lock; each action carries a native
+ * Serialized under the per-session lock; each action carries a native
  * Playwright timeout plus a backstop that taints the session when wedged.
  */
 export async function act(sessionId: string, input: ActInput): Promise<void> {
@@ -906,7 +1029,7 @@ export interface FillSecretInput {
   field?: SecretField;
   /**
    * The host the Hub validated against the allowlist and the secret's
-   * allowed_domains at fill time. REQUIRED (P0-8): the navigator re-checks
+   * allowed_domains at fill time. REQUIRED: the navigator re-checks
    * the live page URL against this host immediately before filling (TOCTOU
    * protection). The check is unconditional — a fill without expectedHost
    * is rejected by the DTO before reaching this function.
@@ -940,7 +1063,7 @@ const PASSWORD_SELECTORS = ['input[type="password"]'];
  * responses: every fill goes through fillLocator, which rethrows a sanitized
  * error because Playwright fill errors can echo the value.
  *
- * R4: the whole operation runs under the per-session lock with a backstop
+ * The whole operation runs under the per-session lock with a backstop
  * timeout that taints the session, and the live-URL host check is re-run
  * IMMEDIATELY before each injection (atomically with the target-type check
  * under the same lock) — the page cannot navigate between validation and
@@ -975,14 +1098,14 @@ async function executeFillSecret(
   const username = input.username;
   const password = input.password;
 
-  // TOCTOU protection (P0-8): unconditional re-check of the live page URL
+  // TOCTOU protection: unconditional re-check of the live page URL
   // immediately before filling. expectedHost is required by the DTO; the
   // navigator independently verifies HTTPS/443 and that the page has not
   // navigated elsewhere (client-side redirect, history.pushState, etc.).
   // Fail closed on any mismatch, non-HTTPS, wrong port, or unparseable URL.
   assertLiveHost(page, input.expectedHost);
 
-  // P0-17: ref without field is rejected — the Hub also checks this, but the
+  // Ref without field is rejected — the Hub also checks this, but the
   // navigator enforces it as defense-in-depth. A ref without a field has no
   // well-defined semantics (which value goes into the referenced element?).
   if (ref !== undefined && field === undefined) {
@@ -1001,7 +1124,7 @@ async function executeFillSecret(
     // buggy page from tricking the fill into exposing the password in a
     // text-visible field.
     await assertFieldTargetType(locator, field);
-    // R4: atomic re-check immediately before injection — under the session
+    // Atomic re-check immediately before injection — under the session
     // lock no navigator operation can navigate in between, and a
     // page-initiated navigation fails this second check closed.
     assertLiveHost(page, input.expectedHost);
@@ -1011,7 +1134,7 @@ async function executeFillSecret(
   }
 
   // Generic fill (no ref): fill only the fields that were provided.
-  // P0-7: target-type validation runs in the generic branch too — a page
+  // Target-type validation runs in the generic branch too — a page
   // could name a password input "user_password" and the USERNAME_SELECTORS
   // would match it. Every generic fill target is type-checked before filling.
   if (field === "username" || (field === undefined && username !== undefined)) {
@@ -1040,7 +1163,7 @@ async function executeFillSecret(
 }
 
 /**
- * TOCTOU host check (P0-8/R4): the live page URL must be HTTPS on port 443
+ * TOCTOU host check: the live page URL must be HTTPS on port 443
  * and its hostname must equal the host the Hub validated against the
  * allowlist and the secret's allowed_domains. Fail closed on any mismatch,
  * non-HTTPS, wrong port, or unparseable URL.
@@ -1127,14 +1250,6 @@ async function fillLocator(locator: Locator, value: string, field: string): Prom
   }
 }
 
-/**
- * Maximum base64 length the Hub ops frame can carry for a screenshot result.
- * The Hub enforces `min(opsFrameBytes, OP_FRAME_MAX_BYTES)`; the navigator
- * targets a conservative budget below that so the JSON envelope + base64
- * always fit. 96 KiB base64 ≈ 72 KiB binary.
- */
-const SCREENSHOT_MAX_BASE64 = 96 * 1024;
-
 export interface ScreenshotResult {
   imageBase64: string;
   mimeType: string;
@@ -1153,7 +1268,7 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
     const { page } = session;
-    // R4: native Playwright timeout plus a backstop that taints the session
+    // Native Playwright timeout plus a backstop that taints the session
     // when a capture is wedged past both.
     const capture = (quality: number): Promise<Buffer> =>
       withTimeout(
@@ -1166,12 +1281,13 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
 
     // Quality ladder: step down until the result fits. Each step is a real
     // screenshot capture (Playwright re-encodes), so the ladder is short.
-    // P1-19: each capture attempt is bounded by SCREENSHOT_TIMEOUT_MS.
+    // Each capture attempt is bounded by SCREENSHOT_TIMEOUT_MS.
+    const base64Limit = screenshotBase64Limit(session.maxResultBytes);
     const qualities = [80, 60, 40, 20];
     for (const quality of qualities) {
       const buf = await capture(quality);
       const base64 = buf.toString("base64");
-      if (base64.length <= SCREENSHOT_MAX_BASE64) {
+      if (base64.length <= base64Limit) {
         return { imageBase64: base64, mimeType: "image/jpeg" };
       }
     }
@@ -1181,13 +1297,19 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
     // not stay resized for subsequent operations.
     const originalViewport = page.viewportSize() ?? { width: 1280, height: 720 };
     try {
-      await page.setViewportSize({
-        width: Math.max(320, Math.floor(originalViewport.width / 2)),
-        height: Math.max(240, Math.floor(originalViewport.height / 2)),
-      });
+      await withTimeout(
+        page.setViewportSize({
+          width: Math.max(320, Math.floor(originalViewport.width / 2)),
+          height: Math.max(240, Math.floor(originalViewport.height / 2)),
+        }),
+        PAGE_META_TIMEOUT_MS,
+        "viewport resize timed out",
+        "screenshot_timeout",
+        () => taintSession(sessionId, "viewport resize timeout"),
+      );
       const buf = await capture(20);
       const base64 = buf.toString("base64");
-      if (base64.length <= SCREENSHOT_MAX_BASE64) {
+      if (base64.length <= base64Limit) {
         return { imageBase64: base64, mimeType: "image/jpeg" };
       }
     } catch (err) {
@@ -1195,7 +1317,14 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
       // The finally block still restores the original viewport.
       if (err instanceof NavigatorError) throw err;
     } finally {
-      await page.setViewportSize(originalViewport).catch(() => {});
+      // The restore is bounded as well — a wedged restore must not hang the
+      // session lock.
+      await withTimeout(
+        page.setViewportSize(originalViewport),
+        PAGE_META_TIMEOUT_MS,
+        "viewport restore timed out",
+        "screenshot_timeout",
+      ).catch(() => {});
     }
 
     throw new NavigatorError("screenshot too large", "screenshot_too_large");
@@ -1205,7 +1334,7 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
 export async function closeSession(sessionId: string): Promise<void> {
   const session = sessions.get(sessionId);
   if (session === undefined) {
-    // R3: a close that arrives while the open is still in flight (the Hub
+    // A close that arrives while the open is still in flight (the Hub
     // best-effort closes on any open failure/timeout) CANCELS the in-flight
     // open instead of failing — the open checks its cancellation token
     // after every await and tears down instead of registering an orphan
@@ -1218,7 +1347,7 @@ export async function closeSession(sessionId: string): Promise<void> {
     }
     throw new UnknownSessionError();
   }
-  // R4: mark closed and remove from the registry FIRST — ops queued on the
+  // Mark closed and remove from the registry FIRST — ops queued on the
   // session lock see closed=true and abort instead of mutating a dead
   // session, and no new op can start.
   session.closed = true;
@@ -1232,7 +1361,7 @@ export async function closeSession(sessionId: string): Promise<void> {
     "close lock wait timed out",
     "close_lock_timeout",
   ).catch(() => {});
-  // R4 teardown order: ingress revoke first (kills the READY pool and active
+  // Teardown order: ingress revoke first (kills the READY pool and active
   // streams the proxy may be waiting on), then bounded proxy/context/browser
   // closes — an active CONNECT tunnel cannot deadlock shutdown.
   await teardownSession(session, sessionId, "session closed");
@@ -1240,7 +1369,7 @@ export async function closeSession(sessionId: string): Promise<void> {
 }
 
 export async function killAll(): Promise<void> {
-  // P1-19: mark every in-flight open as cancelled. Each open checks its own
+  // Mark every in-flight open as cancelled. Each open checks its own
   // token after every await — a launch that completes after killAll returns
   // will tear down its browser instead of registering an orphan session.
   for (const inFlight of inFlightOpens.values()) {
@@ -1257,12 +1386,18 @@ export async function killAll(): Promise<void> {
 }
 
 /**
- * R5: close every registered session whose grant hubBootId differs from the
+ * Close every registered session whose grant hubBootId differs from the
  * given one (Hub startup after a restart mints a new boot id; old grants are
  * invalid). Returns the number of sessions closed. The ingress side is
  * handled by EgressIngress.revokeStaleSessions (wired in the control API).
  */
 export async function revokeStaleHubSessions(hubBootId: string): Promise<number> {
+  // In-flight opens registered under an older boot id are cancelled too:
+  // their grant is invalid now, and the open checks its cancellation token
+  // after every await and tears down instead of registering.
+  for (const inFlight of inFlightOpens.values()) {
+    if (inFlight.hubBootId !== hubBootId) inFlight.cancelled = true;
+  }
   let closed = 0;
   for (const [sessionId, session] of [...sessions]) {
     if (session.hubBootId !== hubBootId) {

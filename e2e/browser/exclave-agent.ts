@@ -71,7 +71,7 @@ class GrantFileDto extends Validator {
   @IsInt()
   ingressPort!: number;
 
-  // R4: accepted-pin list (current+next during rotation); the manager
+  // Accepted-pin list (current+next during rotation); the manager
   // accepts the handshake when the presented pin is any entry.
   @Custom((value: unknown) =>
     Array.isArray(value) &&

@@ -27,7 +27,7 @@ export interface SecretRouteDeps {
   /** Optional provenance enricher injected by composition root (vault read-model). */
   enrichRecords?: (ids: string[]) => Map<string, Record<string, unknown>>;
   /**
-   * R4: called after a browser-relevant credential/policy change (secret
+   * Called after a browser-relevant credential/policy change (secret
    * create/update/delete — fill_secret resolves live secret values and
    * allowed_domains policy). Secrets are global, so the scope is global
    * ({}); the composition root force-terminates affected browser sessions.

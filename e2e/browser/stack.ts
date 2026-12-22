@@ -33,7 +33,7 @@ export const fpgenDir = path.join(stateDir, "fpgen");
  *  ./data bind, so test runs never touch the repo ./data. */
 export const dataDir = path.join(stateDir, "data");
 /**
- * P0-11 residual: target-only cert directory. The target service mounts ONLY
+ * Target-only cert directory. The target service mounts ONLY
  * this directory (containing just target.crt + target.key), never the full
  * state dir — so it cannot read the CA key, the navigator identity, or grant
  * tokens. Production separation: cert material lives exclusively on the Hub
@@ -63,7 +63,7 @@ const CAMOUCAT_ENTRY =
  * navigator.crt) PLUS a second, well-formed non-matching pin. The list flows
  * end-to-end (compose env -> Hub config -> grant -> exclave agent
  * verification), proving the plural ingressSpkiPins[] model accepts
- * current+next lists exactly the way rotation stages them (round-4). The
+ * current+next lists exactly the way rotation stages them. The
  * dummy pin never matches the served certificate, so pin verification still
  * genuinely checks the real pin.
  */
@@ -149,7 +149,7 @@ export function prepState(): void {
   fs.mkdirSync(grantsDir, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
   sh(`bash e2e/browser/certs/gen-certs.sh ${JSON.stringify(certsDir)}`);
-  // P0-11 residual: prepare the target-only cert dir — the target service
+  // Prepare the target-only cert dir — the target service
   // mounts ONLY this, never the full state dir (which contains the CA key,
   // the navigator identity and grant tokens).
   fs.mkdirSync(targetCertDir, { recursive: true });
@@ -259,22 +259,12 @@ export function removeState(): void {
 }
 
 /**
- * Navigator control API health as seen from inside the navigator container.
- * R4: the control API binds ONLY the navigator_net address (not loopback),
- * so the check targets that address — the hairpin connection's source is the
- * same navigator_net IP, which the entrypoint's INPUT scoping accepts.
+ * Navigator control API health as seen from the Hub container (navigator_net).
+ * The probe deliberately does NOT run inside the navigator container: the
+ * entrypoint firewalls local delivery (lo) to the control port, so an
+ * in-container hairpin to the container's own address is dropped by design —
+ * only navigator_net peers (the Hub) may reach :9300.
  */
-export function navigatorHealthStatus(): string {
-  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
-  return composeExec(
-    "navigator",
-    "bun",
-    "-e",
-    `fetch("https://${navigatorIp}:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" }, tls: { rejectUnauthorized: false } }).then(r => console.log(r.status)).catch(() => console.log("down"))`,
-  ).trim();
-}
-
-/** Navigator control API health as seen from the Hub container (navigator_net). */
 export function hubToNavigatorHealthStatus(): string {
   return composeExec(
     "muzzle",
