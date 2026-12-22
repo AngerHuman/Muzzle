@@ -72,7 +72,7 @@ navigator/                       @muzzle/navigator workspace package (root
                                 bun install covers it; its image installs ONLY
                                 this workspace via `bun install --filter`, so
                                 camoucat/playwright never enter the Hub image)
-  Dockerfile                    oven/bun:1.4.5 + iptables + Firefox runtime libs
+  Dockerfile                    oven/bun:1.5.0 + iptables + Firefox runtime libs
   docker-entrypoint.sh          egress lockdown (OUTPUT default-drop + UDP
                                 REJECT, verified), then setpriv drop + exec
   src/{main,control-api,sessions,dto}.ts
@@ -118,7 +118,7 @@ file. The navigator definition exists in exactly one place (the root compose).
 
 ## Reproduce
 
-Prerequisites: Docker + compose, Bun 1.4.5, openssl, and the host Camoucat
+Prerequisites: Docker + compose, Bun 1.5.0, openssl, and the host Camoucat
 cache at `~/.cache/camoucat` (pinned build `v159.0-beta.48`, ~2.5 GB — mounted
 read-only into the navigator; override with `CAMOUCAT_CACHE_DIR`).
 
@@ -132,7 +132,7 @@ bun run test:e2e:browser                        # prep state, compose up --build
 
 Image dependency isolation: every Dockerfile copies all workspace manifests but
 installs with `bun install --frozen-lockfile --production --filter <workspace>`
-(Bun 1.4.5), so each image links only its own workspaces — camoucat/playwright
+(Bun 1.5.0), so each image links only its own workspaces — camoucat/playwright
 land only in the navigator image (`--filter @muzzle/navigator`), never in the
 Hub (`server/Dockerfile`: `--filter @muzzle/web` web stage;
 `--filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd`
@@ -183,7 +183,7 @@ Notes:
 
 | component              | version                                                   |
 | ---------------------- | --------------------------------------------------------- |
-| Bun                    | 1.4.5 (repo engine pin; navigator image `oven/bun:1.4.5`) |
+| Bun                    | 1.5.0 (repo engine pin; navigator image `oven/bun:1.5.0`) |
 | camoucat (npm)         | 0.5.12 → camoucore 0.8.3, fpgen-js 1.3.0                  |
 | playwright-core (peer) | 1.62.0 (`<1.63` hard pin)                                 |
 | browser pin            | `v159.0-beta.48` (`daijro/camoucat`, "Official")          |
@@ -675,7 +675,7 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 - Camoucat `geoip` must be explicit (`false`); auto-geoip CONNECTs to ip-echo
   services through the proxy and fails on the allowlist.
 - With `allowHalfOpen` sockets, a peer FIN/RST surfaces as `end`, not `close`
-  (Bun 1.4.5) — every liveness path in the ingress, proxy and manager listens
+  (Bun 1.5.0) — every liveness path in the ingress, proxy and manager listens
   to both.
 - The ingress SPKI pin is computed from the served certificate
   (`openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER | openssl

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM oven/bun:1.4.5
+FROM oven/bun:1.5.0
 
 # iptables/ip6tables for the entrypoint's egress lockdown (OUTPUT
 # default-drop + UDP reject), plus the Firefox runtime libraries the pinned

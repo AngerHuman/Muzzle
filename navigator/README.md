@@ -24,7 +24,7 @@ and `docs/design/navigator-egress-transport.md` for the transport ADR.
 
 | component                | version          | notes                                                                                                   |
 | ------------------------ | ---------------- | ------------------------------------------------------------------------------------------------------- |
-| Bun                      | 1.4.5            | repo engine pin (root `package.json`); navigator image `oven/bun:1.4.5`                                 |
+| Bun                      | 1.5.0            | repo engine pin (root `package.json`); navigator image `oven/bun:1.5.0`                                 |
 | `camoucat` (npm)         | 0.5.12           | ESM-only release wrapper; re-exports `camoucore/camoucat`                                               |
 | `camoucore` (npm)        | 0.8.3            | exact pin inside camoucat 0.5.12; the actual launcher                                                   |
 | `playwright-core` (peer) | 1.62.0           | hard peer pin `<1.63` — 1.65.x fails with ERESOLVE                                                      |

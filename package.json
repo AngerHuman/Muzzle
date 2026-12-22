@@ -3,9 +3,9 @@
   "license": "MIT",
   "private": true,
   "engines": {
-    "bun": ">=1.4.5 <1.5.0"
+    "bun": ">=1.5.0 <1.6.0"
   },
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "workspaces": [
     "server",
     "navigator",
@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "fast-check": "^4.11.0",
     "typescript": "^7.0.2"
   }

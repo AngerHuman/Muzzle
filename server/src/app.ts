@@ -271,15 +271,16 @@ class MuzzleApp {
 
 /**
  * The exclave TCP channel needs Bun.listen TLS + getPeerX509Certificate,
- * which only work from Bun 1.4.5 (on 1.4.0–1.4.4 the TLS listener silently
- * stays plaintext). Fail fast with a clear message instead of a dead channel.
+ * available since Bun 1.4.5 (on 1.4.0–1.4.4 the TLS listener silently stayed
+ * plaintext). Muzzle pins Bun 1.5.0; fail fast with a clear message instead
+ * of a dead channel.
  */
 function requireBunVersion(): void {
-  const [major = 0, minor = 0, patch = 0] = Bun.version.split(".").map(Number);
-  const ok = major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 5)));
+  const [major = 0, minor = 0] = Bun.version.split(".").map(Number);
+  const ok = major > 1 || (major === 1 && minor >= 5);
   if (!ok) {
     throw new Error(
-      `Muzzle requires Bun >= 1.4.5 for the exclave mTLS TCP channel (muzzle-tcp-v2); running ${Bun.version}.`,
+      `Muzzle requires Bun >= 1.5.0 for the exclave mTLS TCP channel (muzzle-tcp-v2); running ${Bun.version}.`,
     );
   }
 }

@@ -10,7 +10,7 @@
 # ---- web console build ----------------------------------------------------
 # Bundle the SPA with `bun build`: the dev server (Vite) is a devDependency
 # and never enters the image; only its compiled output does.
-FROM oven/bun:1.4.5 AS web
+FROM oven/bun:1.5.0 AS web
 
 WORKDIR /app
 
@@ -37,7 +37,7 @@ COPY web/src ./web/src
 RUN bun --cwd web build
 
 # ---- runtime ----------------------------------------------------------------
-FROM oven/bun:1.4.5
+FROM oven/bun:1.5.0
 
 # Product version and commit, injected by the release workflow
 # (`.github/workflows/docker.yml`). The version the server *reports* comes from

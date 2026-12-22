@@ -240,7 +240,7 @@ export function stackDown(): void {
  * Remove the state dir. The compose services run as root, so entries they
  * create (e.g. data/artifacts/<exclave>) can be root-owned and not removable
  * by the invoking user; when the direct removal fails, fall back to a
- * throwaway container (oven/bun:1.4.5 is always present locally — every image
+ * throwaway container (oven/bun:1.5.0 is always present locally — every image
  * in this suite builds FROM it, so no pull is needed).
  */
 export function removeState(): void {
@@ -252,7 +252,7 @@ export function removeState(): void {
   }
   execFileSync(
     "docker",
-    ["run", "--rm", "-v", `${stateDir}:/w`, "oven/bun:1.4.5", "sh", "-c", "rm -rf /w || true"],
+    ["run", "--rm", "-v", `${stateDir}:/w`, "oven/bun:1.5.0", "sh", "-c", "rm -rf /w || true"],
     { stdio: ["pipe", "pipe", "pipe"] },
   );
   fs.rmSync(stateDir, { recursive: true, force: true });

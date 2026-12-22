@@ -4,7 +4,7 @@
 #
 # Build context is the REPO ROOT:
 #   docker build -f e2e/browser/Dockerfile .
-FROM oven/bun:1.4.5
+FROM oven/bun:1.5.0
 WORKDIR /app
 
 # All workspace manifests (same set as server/Dockerfile) so Bun resolves the

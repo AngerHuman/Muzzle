@@ -12,7 +12,7 @@ with no `.env` next to it; the server enforces per-secret modes (`plain`, `injec
 
 ## Quick start
 
-Requires **Bun 1.4.5** (pinned in [`.bun-version`](.bun-version)); no runtime
+Requires **Bun 1.5.0** (pinned in [`.bun-version`](.bun-version)); no runtime
 dependencies.
 
 ```bash

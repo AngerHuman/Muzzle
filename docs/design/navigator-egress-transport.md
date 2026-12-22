@@ -97,7 +97,8 @@ on an external `TLSSocket` silently drops payloads and breaks flow control).
 The per-stream TLS + READY pool architecture is **kept**; the custom NDJSON
 `HELLO/READY/OPEN/OK` framing and the duplicated `LineReader` /
 control-to-raw transition are **replaced** with standard HTTP/1.1 over TLS,
-parsed and serialized by Bun 1.4.5's built-in `node:http` on both sides. No
+parsed and serialized by Bun 1.5.0's built-in `node:http` on both sides (the
+same code path works on 1.4.5). No
 sshd, no Hub data path, no old mux/connector restoration, no new runtime
 dependencies.
 
@@ -127,7 +128,7 @@ buffers and are preserved exactly (unshift/write before resume) — the raw
 payload is never parsed line-wise. Verified with newline-containing payloads
 in both directions.
 
-### Bun 1.4.5 API facts (spike-verified; load-bearing)
+### Bun 1.5.0 API facts (spike-verified on 1.4.5, re-verified on 1.5.0; load-bearing)
 
 - `http.request` honors `createConnection` **only when the `agent` option is
   omitted** — with `agent: false` or a custom Agent Bun dials its own socket
@@ -220,7 +221,7 @@ handler, audit policy, MCP `browser_*` tools and their contracts.
 - Grant refresh is deliberately not built (MVP): TTL ~1h + active revoke on
   close/idle/teardown + `hubBootId` invalidation on Hub restart.
 - Known environment finding carried into the implementation: with
-  `allowHalfOpen` sockets on Bun 1.4.5, a peer FIN/RST surfaces as `end`, not
+  `allowHalfOpen` sockets on Bun 1.4.5/1.5.0, a peer FIN/RST surfaces as `end`, not
   `close` — every liveness path listens to both.
 
 ## References

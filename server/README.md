@@ -9,7 +9,7 @@ The stack is Bun-only: `Bun.serve`, `Bun.listen` (via `@muzzle/tunnel/bun`),
 `bun:sqlite`, `Bun.file`, Web Crypto, and `node:*`. There are no external
 runtime dependencies — `server/package.json` depends only on the workspace
 packages `@muzzle/{protocol,tunnel,validator,wire}`. The target runtime is
-**Bun 1.4.5** (`.bun-version`, `engines`); `startMuzzleServer` aborts at startup
+**Bun 1.5.0** (`.bun-version`, `engines`); `startMuzzleServer` aborts at startup
 on older versions because the mTLS channel uses ML-DSA.
 
 For quick start (`bun install`, `bun run seed`, `MUZZLE_WEB_PASSWORD=… bun run
@@ -461,7 +461,7 @@ using `VITE_API_BASE` (from `MUZZLE_URL`).
 
 ## 12. Docker and deployment
 
-`server/Dockerfile` is a multi-stage build on `oven/bun:1.4.5` (build context =
+`server/Dockerfile` is a multi-stage build on `oven/bun:1.5.0` (build context =
 repo root): the `web` stage builds the SPA into `web/dist`, and the runtime
 stage installs production deps and copies `server/src`, `clients/basic`,
 `clients/execd`, and `packages/{protocol,validator,wire,tunnel}`. Both

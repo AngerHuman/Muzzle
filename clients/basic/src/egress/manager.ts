@@ -470,7 +470,7 @@ export class EgressManager {
     }, PHASE1_REQUEST_TIMEOUT_MS);
     phase1Timer.unref?.();
 
-    req.on("upgrade", (res, socket, head) => {
+    req.on("upgrade", (_res, _socket, head) => {
       clearTimeout(phase1Timer);
       if (this.stopped) {
         sock.destroy();

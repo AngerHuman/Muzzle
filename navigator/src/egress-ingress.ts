@@ -677,7 +677,13 @@ export class EgressIngress {
   // ---------------------------------------------------------------------------
 
   private onPhase1Upgrade(req: http.IncomingMessage, sock: tls.TLSSocket, head: Buffer): void {
-    const book = this.books.get(sock);
+    // Bun 1.5.0 note: for an upgrade request that carries body framing
+    // (Content-Length/Transfer-Encoding), the upgrade event's `socket` is an
+    // UpgradeStream wrapper while `req.socket` remains the wrapped TLSSocket
+    // that was registered in books. Look up by req.socket first, then the
+    // event socket, so bad body-framed requests are rejected explicitly
+    // instead of being destroyed without a response.
+    const book = this.books.get(req.socket as tls.TLSSocket) ?? this.books.get(sock);
     if (book === undefined || book.phase !== "pre-auth") {
       sock.destroy();
       return;
@@ -908,7 +914,7 @@ export class EgressIngress {
         headers: { Host: authority },
         createConnection: () => sock,
       });
-      req.on("connect", (res, socket, head) => {
+      req.on("connect", (res, _socket, head) => {
         if (settled) return;
         const status = res.statusCode ?? 0;
         if (status === 200) {
