@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.1](https://github.com/AngerHuman/Muzzle/compare/v0.7.0...v0.7.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* support explicit allow-all wildcard in browser allowlist ([b30feab](https://github.com/AngerHuman/Muzzle/commit/b30feabe3a77c0b3db072c418d637e0374af9dd4))
+* support explicit allow-all wildcard in browser allowlist ([9e9228f](https://github.com/AngerHuman/Muzzle/commit/9e9228ffc32afc1193b15b266e3136f30bc99581))
+
 ## [0.7.0](https://github.com/AngerHuman/Muzzle/compare/v0.6.0...v0.7.0) (2026-12-22)
 
 
