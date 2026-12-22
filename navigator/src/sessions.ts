@@ -113,7 +113,8 @@ function withTimeout<T>(
 }
 
 export interface CamoucatLaunchOptions {
-  headless?: boolean;
+  /** Mirrors camoucore's Headless type (boolean | "virtual" | "virtual-gpu"). */
+  headless?: boolean | "virtual" | "virtual-gpu";
   proxy?: { server: string; username?: string; password?: string };
   geoip?: string | boolean;
   block_webrtc?: boolean;
@@ -468,9 +469,23 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       // allowlist (no control token, no TLS paths, no supervisor secrets)
       // and, when configured, the executable is the uid-split wrapper
       // instead of the raw binary.
+      //
+      // headless: "virtual" (camoucore Headless type): the launcher starts a
+      // per-session Xvfb IN THIS process (the supervisor, uid 1000 — not via
+      // the uid-split wrapper) via virtdisplay.js (`which Xvfb`, spawned
+      // under `setpriv --pdeathsig TERM`, display number picked atomically
+      // with -displayfd), then launches the browser HEADED on that display.
+      // The launcher itself sets DISPLAY/GDK_BACKEND/MOZ_ENABLE_WAYLAND in
+      // the scrubbed child env, so the allowlist above needs no DISPLAY
+      // entry; the browser uid (1001) reaches the display over the
+      // world-writable X socket (Xvfb runs -ac -nolisten tcp). Teardown is
+      // the launcher's own: browser.close() is wrapped to kill Xvfb (plus a
+      // "disconnected" listener and kill on launch-failure paths), and
+      // pdeathsig kills Xvfb if this process dies — every close/taint/
+      // expiry/cancel path below goes through browser.close().
       const launch = browserLaunch.launcher ?? Camoucat;
       const launchPromise = launch({
-        headless: true,
+        headless: "virtual",
         proxy: {
           server: `http://127.0.0.1:${proxy.port}`,
           username: proxyUsername,

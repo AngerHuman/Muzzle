@@ -188,7 +188,9 @@ services:
     # - fontconfig: the launcher writes a runtime conf here at every launch
     #   (the hash varies with the container's font set). Without a writable
     #   overlay, launches fail with EROFS on the :ro cache mount.
-    # - /tmp: Playwright temp profiles, crash dumps (world-writable).
+    # - /tmp: Playwright temp profiles, crash dumps, and the per-session Xvfb
+    #   display socket/lock (headless: "virtual" launch; the entrypoint
+    #   pre-creates /tmp/.X11-unix mode 1777) — world-writable.
     # - R4 /home/browser: the browser uid's (1001) home — profile probe dir
     #   and any browser-local state; owned by the browser uid, not the
     #   supervisor, so the supervisor cannot read browser-state files either.

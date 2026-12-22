@@ -73,7 +73,8 @@ navigator/                       @muzzle/navigator workspace package (root
                                 bun install covers it; its image installs ONLY
                                 this workspace via `bun install --filter`, so
                                 camoucat/playwright never enter the Hub image)
-  Dockerfile                    oven/bun:1.5.0 + iptables + Firefox runtime libs
+  Dockerfile                    oven/bun:1.5.0 + iptables + xvfb + Firefox
+                                runtime libs
   docker-entrypoint.sh          egress lockdown (OUTPUT default-drop + UDP
                                 REJECT, verified), then setpriv drop + exec
   src/{main,control-api,sessions,dto}.ts
@@ -663,8 +664,32 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 
 ## Operational notes
 
-- The navigator image needs the Firefox runtime libraries (installed in
-  `navigator/Dockerfile`) and `iptables` (base image has neither).
+- The navigator image needs the Firefox runtime libraries and `xvfb`
+  (installed in `navigator/Dockerfile`) and `iptables` (the base image has
+  none of them).
+- **The browser launches headed on a per-session virtual display**
+  (`headless: "virtual"` in `navigator/src/sessions.ts`): the Camoucat
+  launcher (camoucore `virtdisplay.js`) starts one Xvfb per session INSIDE
+  the supervisor process (uid 1000 — not via the uid-split wrapper), found
+  via `which Xvfb` and spawned under `setpriv --pdeathsig TERM` with the
+  display number picked atomically (`-displayfd`; concurrent sessions get
+  distinct displays). The launcher itself sets `DISPLAY`/`GDK_BACKEND` in
+  the scrubbed child env, so the `buildBrowserEnv()` allowlist has no
+  `DISPLAY` entry. The browser uid (1001) connects over the
+  `/tmp/.X11-unix` socket (Xvfb runs `-ac -nolisten tcp`; the entrypoint
+  pre-creates the dir mode 1777). Teardown is the launcher's own:
+  `browser.close()` is wrapped to kill Xvfb and unlink its lock/socket, a
+  `disconnected` listener covers unexpected browser death, and `pdeathsig`
+  kills Xvfb if the supervisor dies — every navigator close path goes
+  through `browser.close()`. Verified in a container smoke: Xvfb runs as
+  uid 1000 with zero effective/permitted/ambient capabilities (the X
+  server self-drops them at startup; the dormant inheritable set cannot be
+  activated by child execs — verified) and NoNewPrivs=1; snapshot,
+  screenshot (full identity-window size — the default `1x1x24` X screen
+  does not constrain rendering; `CAMOUCAT_VIRTUAL_DISPLAY_SIZE` overrides
+  it), the loopback-proxy policy path, per-session cleanup (processes +
+  lock/socket files) and concurrent-session display allocation all
+  verified. Cost: one extra process per session (~30-60 MB RSS Xvfb).
 - The launcher writes a fontconfig runtime conf into the cache dir at every
   launch (hash varies with the container's font set) — the cache mount is
   read-only (:ro, kernel-enforced EROFS), so the compose file overlays a

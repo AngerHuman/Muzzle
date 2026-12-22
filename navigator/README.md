@@ -101,23 +101,24 @@ receives the two fill fields, and TOTP/MFA material is refused Hub-side as
 
 ## Env vars
 
-| var                                  | required | meaning                                                                                                                                  |
-| ------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `NAVIGATOR_CONTROL_TOKEN`            | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                                                        |
-| `NAVIGATOR_PORT`                     | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                                                |
-| `NAVIGATOR_CONTROL_HOST`             | no       | control API bind address, default `127.0.0.1`; compose pins the navigator_net static IP so egress_net peers cannot reach it              |
-| `NAVIGATOR_CONTROL_SOURCE_CIDR`      | no       | control-port INPUT/OUTPUT firewall scope (compose: the navigator_net subnet); unset → no INPUT scoping                                   |
-| `NAVIGATOR_TLS_KEY`                  | no*      | TLS private key path; *required for HTTPS (production MUST set both key+cert)                                                            |
-| `NAVIGATOR_TLS_CERT`                 | no*      | TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                                                      |
-| `NAVIGATOR_ALLOW_INSECURE_HTTP`      | no       | dev-only opt-in (`1`) for a plaintext HTTP control channel; without it the navigator refuses to start when no TLS key/cert is configured |
-| `NAVIGATOR_EGRESS_INGRESS_HOST`      | no       | egress ingress bind host, default `0.0.0.0`                                                                                              |
-| `NAVIGATOR_EGRESS_INGRESS_PORT`      | no       | egress ingress port, default `9444`                                                                                                      |
-| `NAVIGATOR_EGRESS_TLS_KEY` / `_CERT` | no*      | ingress TLS identity; *falls back to `NAVIGATOR_TLS_KEY`/`_CERT` — one of the two pairs is REQUIRED (the data path never runs plaintext) |
-| `CAMOUCAT_ENTRY`                     | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path                              |
-| `NAVIGATOR_BROWSER_EXECUTABLE_PATH`  | no       | browser executable override — the uid-split wrapper (exported by docker-entrypoint.sh); unset → launcher default                         |
-| `NAVIGATOR_BROWSER_HOME`             | no       | browser child HOME (exported by the entrypoint as `/home/browser`); the child env is otherwise scrubbed to an allowlist                  |
-| `CAMOUCAT_FPGEN_DATA`                | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                                                      |
-| `NODE_ENV`                           | no       | set to `production` in the image                                                                                                         |
+| var                                  | required | meaning                                                                                                                                                                            |
+| ------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NAVIGATOR_CONTROL_TOKEN`            | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                                                                                                  |
+| `NAVIGATOR_PORT`                     | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                                                                                          |
+| `NAVIGATOR_CONTROL_HOST`             | no       | control API bind address, default `127.0.0.1`; compose pins the navigator_net static IP so egress_net peers cannot reach it                                                        |
+| `NAVIGATOR_CONTROL_SOURCE_CIDR`      | no       | control-port INPUT/OUTPUT firewall scope (compose: the navigator_net subnet); unset → no INPUT scoping                                                                             |
+| `NAVIGATOR_TLS_KEY`                  | no*      | TLS private key path; *required for HTTPS (production MUST set both key+cert)                                                                                                      |
+| `NAVIGATOR_TLS_CERT`                 | no*      | TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                                                                                                |
+| `NAVIGATOR_ALLOW_INSECURE_HTTP`      | no       | dev-only opt-in (`1`) for a plaintext HTTP control channel; without it the navigator refuses to start when no TLS key/cert is configured                                           |
+| `NAVIGATOR_EGRESS_INGRESS_HOST`      | no       | egress ingress bind host, default `0.0.0.0`                                                                                                                                        |
+| `NAVIGATOR_EGRESS_INGRESS_PORT`      | no       | egress ingress port, default `9444`                                                                                                                                                |
+| `NAVIGATOR_EGRESS_TLS_KEY` / `_CERT` | no*      | ingress TLS identity; *falls back to `NAVIGATOR_TLS_KEY`/`_CERT` — one of the two pairs is REQUIRED (the data path never runs plaintext)                                           |
+| `CAMOUCAT_ENTRY`                     | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path                                                                        |
+| `NAVIGATOR_BROWSER_EXECUTABLE_PATH`  | no       | browser executable override — the uid-split wrapper (exported by docker-entrypoint.sh); unset → launcher default                                                                   |
+| `NAVIGATOR_BROWSER_HOME`             | no       | browser child HOME (exported by the entrypoint as `/home/browser`); the child env is otherwise scrubbed to an allowlist                                                            |
+| `CAMOUCAT_FPGEN_DATA`                | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                                                                                                |
+| `CAMOUCAT_VIRTUAL_DISPLAY_SIZE`      | no       | X screen for the per-session Xvfb (e.g. `1920x1080x24`); default is the camoucore Firefox-engine `1x1x24` — the rendered window follows the fingerprint identity, not the X screen |
+| `NODE_ENV`                           | no       | set to `production` in the image                                                                                                                                                   |
 
 ## Browser cache and fpgen model — pre-provisioning (no internet route)
 
@@ -147,6 +148,11 @@ container beforehand:
      - /home/bun/.cache/camoucat/fontconfig:uid=1000,gid=1000,mode=0755,size=64m
      - /tmp:uid=1000,gid=1000,mode=1777,size=512m
    ```
+
+   `/tmp` also carries the per-session Xvfb display socket
+   (`/tmp/.X11-unix/X<N>`) and lock file (`/tmp/.X<N>-lock`) for the
+   virtual-display launch — the entrypoint pre-creates `/tmp/.X11-unix`
+   mode 1777.
 2. **fpgen model** (~1.5 MB): set `CAMOUCAT_FPGEN_DATA` to a pre-populated model
    dir and mount it, e.g.:
 
@@ -216,6 +222,34 @@ LC_ALL/TZ) — no control token, no TLS paths. Compose adds `cap_drop: ALL`,
 `security_opt: no-new-privileges` and `read_only: true` (writable paths are
 tmpfs overlays). The e2e verifies the browser runs as uid 1001 with zero
 capabilities and cannot read the key material or the supervisor env.
+
+**Browser launch mode — headed on a per-session virtual display**: sessions
+launch Camoucat with `headless: "virtual"` (the camoucore `Headless` type),
+not Firefox's native headless mode. The launcher (camoucore `virtdisplay.js`)
+starts one **Xvfb per session inside the supervisor process** (uid 1000 — it
+does NOT go through the uid-split wrapper), resolved via `which Xvfb` on the
+supervisor's PATH and spawned under `setpriv --pdeathsig TERM`, with the
+display number picked atomically (`-displayfd`, so concurrent sessions get
+distinct displays). The browser then runs **headed** on that display. The
+launcher itself sets `DISPLAY`/`GDK_BACKEND`/`MOZ_ENABLE_WAYLAND` in the
+child env after copying the scrubbed allowlist, so `buildBrowserEnv()`
+deliberately has no `DISPLAY` entry. The browser uid (1001) reaches the
+display over the Unix socket in `/tmp/.X11-unix` (Xvfb runs `-ac
+-nolisten tcp`; the entrypoint pre-creates the dir mode 1777). Teardown is
+the launcher's own and covers every navigator close path (close, taint,
+grant expiry, cancel, killAll): `browser.close()` is wrapped to kill Xvfb
+and unlink its lock/socket, a `disconnected` listener covers unexpected
+browser death, launch-failure paths kill the display, and `pdeathsig` kills
+Xvfb if the supervisor itself dies. Verified in the container: Xvfb runs as
+uid 1000 with **zero** effective/permitted/ambient capabilities (the X
+server drops them at startup; the remaining dormant inheritable set cannot
+be activated by child execs — verified) and `NoNewPrivs=1`. Runtime cost
+per session: one extra process (Xvfb, ~30-60 MB RSS; the framebuffer is
+negligible at the default `1x1x24` X screen — the rendered window follows
+the fingerprint identity, not the X screen, verified with a full-size
+screenshot; `CAMOUCAT_VIRTUAL_DISPLAY_SIZE` in the supervisor env overrides
+the X screen if ever needed). The image therefore installs the Debian
+`xvfb` package (no font packages — `-fp built-ins`; no xauth — `-ac`).
 
 ## Security notes
 

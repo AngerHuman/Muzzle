@@ -8,9 +8,18 @@ FROM oven/bun:1.5.0
 # browser-egress spike (bookworm); the names resolve on trixie as well. The
 # entrypoint drops root via setpriv (util-linux, part of the base image)
 # with all capabilities removed after applying the lockdown.
+#
+# xvfb: the navigator launches Camoucat with headless: "virtual" — the
+# launcher (camoucore virtdisplay.js) starts a per-session Xvfb IN the
+# supervisor process (found via `which Xvfb` on the supervisor's PATH,
+# spawned under `setpriv --pdeathsig TERM`) and runs the browser headed on
+# it. Xvfb needs no fonts (-fp built-ins) and no xauth (-ac); apt pulls the
+# rest (xserver-common, xkbcomp via x11-xkb-utils) as hard Depends. Xvfb
+# writes only to /tmp (.X<N>-lock, .X11-unix/X<N>), which compose mounts as
+# a 1777 tmpfs; the entrypoint pre-creates /tmp/.X11-unix (1777).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       iptables ca-certificates \
+       iptables ca-certificates xvfb \
        libgtk-3-0 libdbus-glib-1-2 libxt6 libx11-xcb1 libasound2 \
        libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0 \
        libpango-1.0-0 libcairo2 libatspi2.0-0 libcups2 libdrm2 libnss3 libnspr4 \
@@ -98,8 +107,9 @@ RUN chmod 0711 /home/bun
 # fpgen model (~1.5 MB) are NOT downloaded here. Both must be pre-provisioned
 # via volume mounts at the paths below. Both mounts are READ-ONLY (:ro) — the
 # kernel enforces EROFS on writes. Writable runtime paths (fontconfig cache,
-# temp profiles, crash dumps) are provided via tmpfs overlays in the compose
-# file, owned by the bun user (uid 1000):
+# temp profiles, crash dumps, the per-session Xvfb display socket/lock under
+# /tmp) are provided via tmpfs overlays in the compose file, owned by the
+# bun user (uid 1000):
 #   -v ~/.cache/camoucat:/home/bun/.cache/camoucat:ro
 #   -e CAMOUCAT_FPGEN_DATA=/models/fpgen -v /path/to/fpgen-model:/models/fpgen:ro
 # See navigator/README.md for the exact staging.

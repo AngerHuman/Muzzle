@@ -7,7 +7,9 @@
  *   ops frame cap;
  * - fail-closed grant expiry during the launch (no orphan session/browser);
  * - grant TTLs beyond the setTimeout 2^31-1 ms limit schedule safely;
- * - revokeStaleHubSessions cancels in-flight opens of an older Hub boot id.
+ * - revokeStaleHubSessions cancels in-flight opens of an older Hub boot id;
+ * - the launch options passed to the Camoucat launcher (headless: "virtual"
+ *   — the per-session Xvfb display) and the sanitized launcher-failure path.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,6 +18,7 @@ import { join } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { EgressIngress } from "./egress-ingress";
 import {
+  type CamoucatLaunchOptions,
   closeSession,
   configureBrowserLaunch,
   killAll,
@@ -352,5 +355,77 @@ describe("revokeStaleHubSessions", () => {
     await openPromise;
     expect(sessionCount()).toBe(1);
     await closeSession("bs_open-test-1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Launch options passed to the Camoucat launcher (virtual-display spike)
+// ---------------------------------------------------------------------------
+
+describe("browser launch options", () => {
+  test('openSession launches with headless: "virtual" (per-session Xvfb)', async () => {
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: "",
+      screenshotBytes: 0,
+    };
+    let captured: CamoucatLaunchOptions | null = null;
+    // Read through a getter: the assignment happens inside the launcher
+    // closure, which the control-flow analysis cannot track.
+    const capturedOptions = (): CamoucatLaunchOptions | null => captured;
+    configureBrowserLaunch({
+      launcher: async (options) => {
+        captured = options;
+        return makeFakeBrowser(controls);
+      },
+    });
+    await openSession(openInput());
+    try {
+      const options = capturedOptions();
+      if (options === null) throw new Error("launcher was not called");
+      // The virtual-display launch: the launcher starts a per-session Xvfb
+      // in the supervisor process and runs the browser headed on it.
+      expect(options.headless).toBe("virtual");
+      // The rest of the launch contract is unchanged: per-session loopback
+      // proxy with random credentials, no geoip, WebRTC blocked.
+      expect(options.geoip).toBe(false);
+      expect(options.block_webrtc).toBe(true);
+      expect(options.proxy?.server).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(options.proxy?.username).toBeTruthy();
+      expect(options.proxy?.password).toBeTruthy();
+      // The child env stays the scrubbed allowlist. DISPLAY is deliberately
+      // NOT in it: the launcher itself sets DISPLAY/GDK_BACKEND from the
+      // virtual display it started (camoucore buildLaunchOptions), after
+      // copying this env.
+      for (const key of Object.keys(options.env ?? {})) {
+        expect(["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"]).toContain(key);
+      }
+      expect(options.env?.DISPLAY).toBeUndefined();
+    } finally {
+      await closeSession("bs_open-test-1");
+    }
+    expect(controls.browserClosed).toBe(true);
+  });
+
+  test("a launcher failure is sanitized and tears down the egress state", async () => {
+    configureBrowserLaunch({
+      launcher: async () => {
+        throw new Error("raw internal detail must not leak");
+      },
+    });
+    let caught: unknown;
+    try {
+      await openSession(openInput());
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(NavigatorError);
+    expect((caught as NavigatorError).message).toBe("browser launch failed");
+    expect((caught as NavigatorError).message).not.toContain("raw internal detail");
+    // No orphan session, and the ingress registration was revoked with the
+    // failed open (fail-closed: a failed open never leaks egress state).
+    expect(sessionCount()).toBe(0);
+    expect(ingress.readyCount("bs_open-test-1")).toBe(0);
   });
 });
