@@ -300,10 +300,15 @@ interface ConnBook {
   phase1Timer: ReturnType<typeof setTimeout> | null;
 }
 
-/** A READY socket died before the CONNECT completed — claim may retry. */
-class StaleConnError extends Error {
+/**
+ * A READY socket died before the CONNECT completed — claim may retry. It is
+ * an EgressOpenError (not a plain Error) so exhaustion of the stale retries
+ * maps to the documented browser-facing 503 instead of the codeless 502
+ * fallback in connect-proxy.
+ */
+class StaleConnError extends EgressOpenError {
   constructor() {
-    super("tunnel connection closed during CONNECT");
+    super("stale_conn", EGRESS_OPEN_STATUS_NO_READY, "tunnel connection closed during CONNECT");
     this.name = "StaleConnError";
   }
 }

@@ -737,7 +737,13 @@ describe.skipIf(!hasOpenssl)("phase 2: CONNECT negotiation", () => {
       socks.push(ex);
     }
     const err = await captureErr(ctx.ingress.openStream("bs_allstale", "example.com", 443));
-    expect(err).toBeInstanceOf(Error);
+    // Exhaustion is a structured EgressOpenError, so connect-proxy maps it
+    // to the documented browser-facing 503 instead of the codeless 502
+    // fallback (A06).
+    expect(err).toBeInstanceOf(EgressOpenError);
+    const openErr = err as EgressOpenError;
+    expect(openErr.code).toBe("stale_conn");
+    expect(openErr.httpStatus).toBe(EGRESS_OPEN_STATUS_NO_READY);
     expect((err as Error).message).toContain("tunnel connection closed");
     for (const ex of socks) ex.sock.destroy();
   });

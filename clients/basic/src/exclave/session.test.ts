@@ -12,6 +12,7 @@ import {
   WireFrameReader,
   type WireMessage,
 } from "@muzzle/wire";
+import { ApiRateLimitedError } from "../api";
 import { TcpApi } from "../api/tcp";
 import {
   createDefaultBackoff,
@@ -1198,7 +1199,7 @@ describe("TcpApi over the exclave session", () => {
     expect(hub.ops()).toHaveLength(0);
   });
 
-  test("a fifth concurrent op is rejected locally", async () => {
+  test("a fifth concurrent op is rejected locally with the rate_limited contract", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
@@ -1207,7 +1208,14 @@ describe("TcpApi over the exclave session", () => {
     for (const op of pending) op.catch(() => {});
     await waitFor(() => hub.ops().length === 4);
 
-    await expect(api.get("hang")).rejects.toThrow("muzzle: too many concurrent ops (max 4)");
+    // The local cap mirror answers with the same rate_limited contract the
+    // Hub uses for its own cap rejections — one consistent transient-retry
+    // error for a thundering herd, never a transport-style wording.
+    const rejection = api.get("hang");
+    await expect(rejection).rejects.toThrow(
+      "muzzle: rate_limited: local concurrent-op cap reached (max 4 in flight)",
+    );
+    await expect(rejection).rejects.toBeInstanceOf(ApiRateLimitedError);
     expect(hub.ops()).toHaveLength(4);
   });
 

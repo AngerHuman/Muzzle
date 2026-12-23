@@ -539,11 +539,20 @@ export const MEDIA_ERROR_STATUS: Record<MediaErrorCode, number> = {
 
 /**
  * Charset-level shape of a Range header the media routes accept at the DTO
- * layer: unit `bytes=` plus a spec of digits, dashes and commas. Finer
- * classification (single vs multi, satisfiable vs not) is domain logic in
- * resolveMediaRange below — the DTO only guarantees a well-typed string.
+ * layer: unit `bytes=` plus a spec of digits, dashes and commas, with the
+ * optional whitespace (OWS: space/tab) RFC 9110 allows around the commas of
+ * a multi-range set. Finer classification (single vs multi, satisfiable vs
+ * not) is domain logic in resolveMediaRange below — the DTO only guarantees
+ * a well-typed string.
+ *
+ * The lookahead keeps the pre-OWS contract exactly: every header the old
+ * `^bytes=[0-9,-]+$` accepted still matches (including empty list elements
+ * like a trailing comma), and whitespace stays invalid everywhere EXCEPT
+ * immediately around a comma — around the dash or after `bytes=` it is
+ * still rejected, as RFC 9110 requires.
  */
-export const MEDIA_RANGE_HEADER_RE = /^bytes=[0-9,-]+$/;
+export const MEDIA_RANGE_HEADER_RE =
+  /^bytes=(?=[0-9 \t,-]*[0-9,-])[0-9-]*(?:[ \t]*,[ \t]*[0-9-]*)*$/;
 
 /** Inclusive byte range [start, end] into an artifact of `total` bytes. */
 export interface MediaByteRange {

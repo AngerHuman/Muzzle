@@ -108,6 +108,25 @@ describe("NavigateDto", () => {
       expect(r.ok).toBe(false);
     }
   });
+
+  test("rejects URLs with NUL/C0 control characters or DEL (no silent WHATWG normalization)", () => {
+    // new URL() strips leading/trailing C0 controls — the DTO must refuse
+    // them instead of letting malformed input normalize silently (A05).
+    for (const url of [
+      "https://example.com/\u0000",
+      "https://example.com/\u0001",
+      "https://example.com/\u001f",
+      "https://example.com/\u007f",
+      "https://example.com/a\u0000b",
+    ]) {
+      expect(NavigateDto.validate({ url }).ok).toBe(false);
+    }
+  });
+
+  test("rejects IPv6 literal URLs (unsupported shape, not a credentials issue)", () => {
+    expect(NavigateDto.validate({ url: "https://[2606:4700:4700::1111]/" }).ok).toBe(false);
+    expect(NavigateDto.validate({ url: "https://[::ffff:127.0.0.1]/" }).ok).toBe(false);
+  });
 });
 
 describe("ActDto (shared @muzzle/protocol/browser-dto contract)", () => {

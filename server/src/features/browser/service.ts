@@ -386,7 +386,10 @@ export class BrowserService {
             // screenshot) can never exceed the Hub->exclave ops frame cap:
             // the navigator refuses oversized results with a structured
             // snapshot_too_large/screenshot_too_large instead of the frame
-            // encode failing and hard-closing the tunnel.
+            // encode failing and hard-closing the tunnel. The Hub passes
+            // those structured codes through to the agent (see
+            // asBrowserServiceError) instead of flattening them to
+            // navigator_error.
             maxResultBytes: Math.max(
               1024,
               Math.min(c.opsFrameBytes, OP_FRAME_MAX_BYTES) - RESULT_ENVELOPE_HEADROOM_BYTES,
@@ -755,6 +758,11 @@ export type BrowserServiceErrorCode =
   | "secret_pending"
   | "human_required"
   | "navigator_error"
+  | "snapshot_too_large"
+  | "snapshot_timeout"
+  | "snapshot_unredactable"
+  | "screenshot_timeout"
+  | "click_at_out_of_viewport"
   | "upstream_unavailable"
   | "upstream_auth"
   | "upstream_timeout"
@@ -771,6 +779,41 @@ export class BrowserServiceError extends Error {
     this.name = "BrowserServiceError";
   }
 }
+
+/**
+ * Agent-actionable navigator codes that keep their structured meaning through
+ * the Hub instead of flattening to navigator_error. The message text is
+ * Hub-controlled (never the navigator's raw string) and mirrors
+ * CODE_MESSAGES in ops.ts; server/test/browser-error-messages.test.ts scans
+ * every text against the dead-transport marker list.
+ */
+const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
+  string,
+  { code: BrowserServiceErrorCode; message: string }
+> = {
+  snapshot_too_large: {
+    code: "snapshot_too_large",
+    message:
+      "Snapshot exceeds the ops frame size budget; try a lighter page or a screenshot instead.",
+  },
+  snapshot_timeout: {
+    code: "snapshot_timeout",
+    message: "Snapshot timed out while capturing the page.",
+  },
+  snapshot_unredactable: {
+    code: "snapshot_unredactable",
+    message:
+      "Snapshot refused: the page's editable content could not be safely cleared for capture.",
+  },
+  screenshot_timeout: {
+    code: "screenshot_timeout",
+    message: "Screenshot timed out while capturing the page.",
+  },
+  click_at_out_of_viewport: {
+    code: "click_at_out_of_viewport",
+    message: "Click coordinates are outside the current page viewport.",
+  },
+};
 
 /** Maps a navigator-client failure onto the feature error vocabulary. */
 export function asBrowserServiceError(error: unknown): BrowserServiceError {
@@ -797,6 +840,13 @@ export function asBrowserServiceError(error: unknown): BrowserServiceError {
         "record_video_unavailable",
         "Video recording is unavailable on the navigator (ffmpeg binary missing).",
       );
+    }
+    // Agent-actionable structured codes pass through with Hub-controlled
+    // text (a fixed whitelist — arbitrary navigator strings are never
+    // echoed). Keep every message in sync with CODE_MESSAGES in ops.ts.
+    const structured = STRUCTURED_NAVIGATOR_ERROR_TEXT[error.code];
+    if (structured !== undefined) {
+      return new BrowserServiceError(structured.code, structured.message);
     }
     return new BrowserServiceError("navigator_error", "Navigator request failed.");
   }

@@ -57,9 +57,13 @@ import { Tool } from ".";
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const SESSION_ID_MESSAGE =
   "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores";
-// https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
-const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
-const URL_MESSAGE = "url must be an https:// URL without credentials";
+// https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
+// no C0 control characters or DEL (WHATWG URL parsing would silently strip
+// them, hiding malformed input instead of rejecting it).
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s\x00-\x1f\x7f]*)?$/;
+const URL_MESSAGE =
+  "url must be an https:// URL without credentials, IPv6 literals or control characters";
 const SECRET_KEY_MESSAGE = `secretKey must be 1-${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
 const ROOT_MESSAGE = "arguments must be an object";
@@ -165,8 +169,8 @@ class BrowserOpenInputDto extends Validator {
  * exclave and Hub tunnel session. Returns the `sessionId` every other
  * browser tool needs. Close the session with `browser_close` when done.
  * Optional `recordVideo: true` (Phase 1) records the session as a .webm
- * artifact finalized at close (bounded quota; discarded if a secret was
- * filled in the session). `browser_close` returns only its metadata-only
+ * artifact finalized at close (bounded quota; discarded when a password was
+ * filled into the session — a username-only fill does not suppress it). `browser_close` returns only its metadata-only
  * descriptor — the video bytes are never downloaded over MCP and are not
  * fetchable by the agent; retrieval is operator/admin-only via the Hub
  * artifact relay during the bounded post-close retention window.
@@ -185,7 +189,7 @@ export class BrowserOpenTool extends Tool {
       recordVideo: {
         type: "boolean",
         description:
-          "Opt-in (default off): record the session as a .webm video artifact (bounded 20 MiB cap within the 25 MiB session quota); browser_close returns a metadata-only descriptor — the bytes are not fetchable by the agent over MCP, retrieval is operator-only via the Hub artifact relay during the bounded post-close retention window. Suppressed entirely if a secret is filled in the session.",
+          "Opt-in (default off): record the session as a .webm video artifact (bounded 20 MiB cap within the 25 MiB session quota); browser_close returns a metadata-only descriptor — the bytes are not fetchable by the agent over MCP, retrieval is operator-only via the Hub artifact relay during the bounded post-close retention window. Suppressed (the recording is discarded at close) when a password was filled into the session via browser_fill_secret; a username-only fill does not suppress it.",
       },
     },
   };

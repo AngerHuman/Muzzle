@@ -413,18 +413,31 @@ export class TcpApi extends Api implements UpdateTransport {
   }
 
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
-    // The local tunnel stops in a finally — a failed Hub close (network
-    // loss, timeout) must not leak the egress manager and its pool.
+    // The local tunnel stops only once the close op actually left this
+    // client: a pre-send local rejection (concurrency cap, capability deny,
+    // encode failure, session down) never reached the Hub, so the session
+    // may still be alive and its egress tunnel — and the media artifact
+    // path — must stay up. Once sent, any outcome (ack, Hub error answer,
+    // timeout, transport loss) may have taken effect Hub-side, so the
+    // tunnel stops and the egress manager cannot leak.
+    let sent = false;
     try {
       const result = await this.request(
         "browser.close",
         { sessionId },
-        { timeoutMs: BROWSER_OP_TIMEOUT_MS },
+        {
+          timeoutMs: BROWSER_OP_TIMEOUT_MS,
+          onSent: () => {
+            sent = true;
+          },
+        },
       );
       return readBrowserCloseResult(result);
     } finally {
-      // The Hub revoked the navigator session; the local tunnel dies with it.
-      this.stopEgress(sessionId, "browser.close");
+      if (sent) {
+        // The Hub revoked the navigator session; the local tunnel dies with it.
+        this.stopEgress(sessionId, "browser.close");
+      }
     }
   }
 
@@ -543,7 +556,7 @@ export class TcpApi extends Api implements UpdateTransport {
   private request(
     method: string,
     params: Record<string, unknown>,
-    options?: { idempotencyKey?: string; timeoutMs?: number },
+    options?: { idempotencyKey?: string; timeoutMs?: number; onSent?: () => void },
   ): Promise<Record<string, unknown>> {
     const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
     const state = this.session.state();
@@ -563,8 +576,16 @@ export class TcpApi extends Api implements UpdateTransport {
 
     const limits = this.session.limits();
     if (this.pending.size >= limits.maxConcurrentOps) {
+      // The local mirror of the Hub's in-flight op cap answers with the same
+      // rate_limited contract the Hub uses for its own cap rejections, so a
+      // thundering herd sees one consistent transient-retry error whether
+      // the rejection happens here or Hub-side (never a transport-style
+      // wording an agent could misread as a dead tunnel).
       return Promise.reject(
-        new Error(`muzzle: too many concurrent ops (max ${limits.maxConcurrentOps})`),
+        new ApiRateLimitedError(
+          `muzzle: rate_limited: local concurrent-op cap reached (max ${limits.maxConcurrentOps} in flight); retry after in-flight ops settle`,
+          DEFAULT_RETRY_AFTER_MS,
+        ),
       );
     }
 
@@ -613,7 +634,11 @@ export class TcpApi extends Api implements UpdateTransport {
         clearTimeout(timer);
         this.pending.delete(opId);
         reject(new ApiTransportError("muzzle: exclave session lost (send failed)"));
+        return;
       }
+      // The op is on the wire from here: notify the caller (browserClose
+      // uses this to decide whether the egress tunnel may stop).
+      options?.onSent?.();
     });
   }
 

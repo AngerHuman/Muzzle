@@ -169,6 +169,7 @@ describe("connect-proxy open failure status mapping", () => {
       new EgressOpenError("active_stream_cap", 503),
       "HTTP/1.1 503 Service Unavailable",
     ],
+    ["stale_conn", new EgressOpenError("stale_conn", 503), "HTTP/1.1 503 Service Unavailable"],
     ["timeout", new EgressOpenError("timeout", 504), "HTTP/1.1 504 Gateway Timeout"],
   ];
 

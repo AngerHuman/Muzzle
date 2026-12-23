@@ -479,6 +479,12 @@ describe("resolveMediaRange (RFC 9110 single ranges, Phase 1)", () => {
   test("multi-range requests resolve as multi (416, never multipart)", () => {
     expect(resolveMediaRange("bytes=0-1,3-4", 100).kind).toBe("multi");
     expect(resolveMediaRange("bytes=0-1,", 100).kind).toBe("multi");
+    // RFC 9110 optional whitespace around the commas is accepted and still
+    // classified as multi (A37: an OWS multi-range must answer 416, not 400).
+    expect(resolveMediaRange("bytes=0-1, 3-4", 100).kind).toBe("multi");
+    expect(resolveMediaRange("bytes=0-1 , 3-4", 100).kind).toBe("multi");
+    expect(resolveMediaRange("bytes=0-10, 20-30", 100).kind).toBe("multi");
+    expect(resolveMediaRange("bytes=0-1,\t3-4", 100).kind).toBe("multi");
   });
 
   test("the header charset regex accepts only bytes specs", () => {
@@ -486,8 +492,15 @@ describe("resolveMediaRange (RFC 9110 single ranges, Phase 1)", () => {
     expect(MEDIA_RANGE_HEADER_RE.test("bytes=-5")).toBe(true);
     expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1,3-4")).toBe(true); // classified as multi below
     expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1")).toBe(true);
+    // OWS around commas (RFC 9110) is accepted...
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1, 3-4")).toBe(true);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1 ,3-4")).toBe(true);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1,\t3-4")).toBe(true);
+    // ...but whitespace anywhere else stays invalid.
     expect(MEDIA_RANGE_HEADER_RE.test("bytes=abc")).toBe(false);
     expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1 ")).toBe(false);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0 - 1")).toBe(false);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes= 0-1")).toBe(false);
     expect(MEDIA_RANGE_HEADER_RE.test("items=0-1")).toBe(false);
   });
 
