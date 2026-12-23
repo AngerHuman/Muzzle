@@ -511,6 +511,94 @@ describe("snapshot and act are action-only", () => {
   });
 });
 
+describe("browser.act click_at (viewport coordinate click)", () => {
+  test("click_at passes the validated coordinates to the navigator and returns the post-action state", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click_at",
+      x: 350,
+      y: 175,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.ok).toBe(true);
+    expect(res.result.urlChanged).toBe(false);
+    expect(typeof res.result.url).toBe("string");
+    // The navigator received exactly the coordinate body (undefined companions
+    // are dropped by JSON, like for ref actions).
+    expect(stack.navigator.actBodies).toEqual([{ action: "click_at", x: 350, y: 175 }]);
+  });
+
+  test("click_at accepts boundary coordinates 0 and 100000 (the DTO cap)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    for (const [x, y] of [
+      [0, 0],
+      [100_000, 100_000],
+    ]) {
+      const res = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        action: "click_at",
+        x,
+        y,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    }
+    expect(stack.navigator.actBodies).toEqual([
+      { action: "click_at", x: 0, y: 0 },
+      { action: "click_at", x: 100_000, y: 100_000 },
+    ]);
+  });
+
+  test("click_at rejects invalid coordinates and companion conflicts with bad_request before any navigator call", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const badParams: Record<string, unknown>[] = [
+      { action: "click_at" }, // x/y missing
+      { action: "click_at", x: 1 }, // y missing
+      { action: "click_at", y: 1 }, // x missing
+      { action: "click_at", x: -1, y: 1 }, // negative
+      { action: "click_at", x: 1, y: -1 },
+      { action: "click_at", x: 1.5, y: 1 }, // float
+      { action: "click_at", x: "1", y: 1 }, // string
+      { action: "click_at", x: 1, y: null }, // null
+      { action: "click_at", x: 100_001, y: 1 }, // over cap
+      { action: "click_at", x: 1, y: 100_001 },
+      { action: "click_at", x: 1, y: 2, ref: "e1" }, // ref companion conflict
+      { action: "click_at", x: 1, y: 2, text: "a" }, // text companion conflict
+      { action: "click_at", x: 1, y: 2, key: "Enter" }, // key companion conflict
+      { action: "click_at", x: 1, y: 2, extra: 1 }, // unknown key
+      { action: "click", ref: "e1", x: 1, y: 2 }, // x/y on a ref action
+    ];
+    for (const params of badParams) {
+      const res = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        ...params,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("bad_request");
+    }
+    // None of the rejected calls reached the navigator.
+    expect(stack.navigator.actBodies).toEqual([]);
+  });
+
+  test("click_at records no audit row (coordinates are not sensitive, but act stays metadata-free)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click_at",
+      x: 350,
+      y: 175,
+    });
+    const rows = opsLogRows(stack, "browser.%");
+    expect(rows.filter((r) => r.method === "browser.act")).toEqual([]);
+    // No audit row anywhere echoes the coordinates.
+    expect(JSON.stringify(rows)).not.toContain("350");
+  });
+});
+
 describe("browser.fill_secret", () => {
   test("sends only username/password to the navigator and never returns values", async () => {
     const stack = await setupBrowserStack();

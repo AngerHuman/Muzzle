@@ -1,7 +1,6 @@
 import { MEDIA_ARTIFACT_ID_RE, MEDIA_RANGE_HEADER_RE } from "@muzzle/protocol/egress-policy";
 import {
   IsBoolean,
-  IsDefined,
   IsIn,
   IsInt,
   IsOptional,
@@ -11,6 +10,8 @@ import {
   MaxLength,
   Min,
   STRICT_VALIDATE_OPTIONS,
+  ValidateBy,
+  type ValidationArguments,
   Validator,
 } from "@muzzle/validator";
 
@@ -41,8 +42,48 @@ export const EGRESS_TOKEN_RE = /^[0-9a-f]{64}$/;
 /** Hub boot id: randomUUID() generated once per Hub process. */
 export const HUB_BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export const ACT_ACTIONS = ["click", "fill", "type", "press"] as const;
+export const ACT_ACTIONS = ["click", "fill", "type", "press", "click_at"] as const;
 export type ActAction = (typeof ACT_ACTIONS)[number];
+
+/**
+ * Absolute cap for one `click_at` viewport coordinate (x or y): a non-negative
+ * integer up to this bound. The DTO cap is only a wire-shape bound — the real
+ * semantic bound is the live viewport, checked fail-closed in sessions.ts
+ * act() against page.viewportSize().
+ */
+export const MAX_CLICK_COORD = 100_000;
+
+/**
+ * Cross-field companion rule for the act body (a @ValidateBy predicate on
+ * `action`, per AGENTS.md custom predicates live in the DTO, not in an if
+ * chain around it). click/fill/type/press target an aria ref (text/key
+ * companions stay a runtime check in sessions.ts act(), as before); click_at
+ * targets viewport coordinates instead and must not carry ref/text/key, and
+ * the ref actions must not carry x/y (before click_at existed, x/y were
+ * unknown keys and rejected by the strict options — this keeps that).
+ * Returns true when the companion fields match the action; an unknown action
+ * is left to @IsIn.
+ */
+function actCompanionsOk(raw: Record<string, unknown>): boolean {
+  const { action, ref, text, key, x, y } = raw;
+  switch (action) {
+    case "click":
+    case "fill":
+    case "type":
+    case "press":
+      return ref !== undefined && x === undefined && y === undefined;
+    case "click_at":
+      return (
+        x !== undefined &&
+        y !== undefined &&
+        ref === undefined &&
+        text === undefined &&
+        key === undefined
+      );
+    default:
+      return true;
+  }
+}
 
 export const SECRET_FIELDS = ["username", "password"] as const;
 export type SecretField = (typeof SECRET_FIELDS)[number];
@@ -106,22 +147,37 @@ export class NavigateDto extends Validator {
 }
 
 export class ActDto extends Validator {
+  /**
+   * The per-action companion rule (which of ref/text/key/x/y must be present
+   * or absent) is a cross-field check, so it lives on `action` as a
+   * @ValidateBy predicate over the raw object — it runs first (action is
+   * declared first and abortEarly is on) and fails the body with 422 before
+   * any field-level check when the companions do not match the action.
+   */
+  @ValidateBy({
+    name: "actCompanions",
+    // The second parameter matters: ValidateBy's wrapper declares two params,
+    // so the engine builds the ValidationArguments (with the raw `object`).
+    validator: (_value: unknown, args?: ValidationArguments) =>
+      actCompanionsOk((args?.object ?? {}) as Record<string, unknown>),
+    defaultMessage:
+      "action companion fields are missing or conflicting: click/fill/type/press need a ref and no x/y; click_at needs x+y and no ref/text/key",
+  })
   @IsIn(ACT_ACTIONS)
   @IsString()
   action: ActAction;
 
   /**
-   * REQUIRED for all four actions: every whitelisted action targets an aria
-   * ref from a previous snapshot (the runtime act() in sessions.ts refuses a
-   * missing ref for click/fill/type/press anyway — the DTO states that
-   * contract up front instead of letting a ref-less body reach the runtime).
-   * Decorator order is bottom-up: @IsDefined sits closest to the field so an
-   * absent ref fails with the required-message before @IsString sees it.
+   * REQUIRED for click/fill/type/press (enforced by the actCompanions
+   * predicate above — the runtime act() in sessions.ts refuses a missing ref
+   * for those actions anyway): every ref-targeting action addresses an aria
+   * ref from a previous snapshot. FORBIDDEN for click_at, which targets
+   * viewport coordinates x/y instead.
    */
   @Matches(ARIA_REF_RE)
   @IsString()
-  @IsDefined("ref is required for every act action (click/fill/type/press)")
-  ref: string;
+  @IsOptional()
+  ref?: string;
 
   @MaxLength(4096)
   @IsString()
@@ -132,6 +188,27 @@ export class ActDto extends Validator {
   @IsString()
   @IsOptional()
   key?: string;
+
+  /**
+   * Viewport pixel x coordinate for click_at (top-left origin); REQUIRED for
+   * click_at, FORBIDDEN for the ref actions (enforced by actCompanions).
+   * Non-negative integer bounded by MAX_CLICK_COORD — the live viewport check
+   * in sessions.ts act() is the real semantic bound.
+   * Decorator order is bottom-up: @IsOptional sits closest to the field so an
+   * absent value short-circuits before @IsInt sees it.
+   */
+  @Max(MAX_CLICK_COORD)
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  x?: number;
+
+  /** Viewport pixel y coordinate for click_at — same rules as x. */
+  @Max(MAX_CLICK_COORD)
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  y?: number;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

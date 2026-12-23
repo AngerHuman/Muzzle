@@ -36,6 +36,14 @@
  *                    protection still covers capturable child frames)
  *  - GET  /hang     accepts the request and never responds (keeps an iframe
  *                    navigation pending forever)
+ *  - GET  /coords    coordinate-click target shaped like a challenge widget
+ *                    that is ABSENT from the aria snapshot: the button lives
+ *                    in a closed shadow root at a fixed absolute position
+ *                    (center = viewport point 350,175 on the default
+ *                    1280x720 viewport), and a light-DOM state line flips to
+ *                    "shadow-widget-clicked" when the widget is clicked —
+ *                    proves browser_act click_at end-to-end (ticket
+ *                    bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74)
  *  - GET  /inline    JS-driven login form: submit shows an inline error
  *                    WITHOUT navigation (failed login stays diagnosable), plus
  *                    a "Show password" toggle that flips the input to
@@ -258,6 +266,35 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
             `  f.src = "/hang";` +
             `  document.body.appendChild(f);` +
             `});` +
+            `</script>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/coords") {
+        // Coordinate-click target shaped like the real Cloudflare Turnstile
+        // case: the clickable widget lives in a CLOSED shadow root, which the
+        // aria snapshot does NOT pierce — so browser_snapshot exposes no ref
+        // for it and browser_act has nothing to click by ref. The fallback is
+        // click_at at viewport pixel coordinates. The host is absolutely
+        // positioned at a fixed spot (body margin 0), so on the default
+        // 1280x720 viewport the button's center is the deterministic point
+        // (350, 175). The light-DOM state line proves the click landed.
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><head><style>body{margin:0}</style></head><body>` +
+            `<h1>Coordinate click</h1>` +
+            `<div id="widget-host" style="position:absolute;left:200px;top:150px;width:300px;height:50px"></div>` +
+            `<div id="coord-state">not-clicked</div>` +
+            `<script>` +
+            `var host = document.getElementById("widget-host");` +
+            `var root = host.attachShadow({ mode: "closed" });` +
+            `var btn = document.createElement("button");` +
+            `btn.id = "shadow-btn";` +
+            `btn.textContent = "Verify you are human";` +
+            `btn.style.cssText = "width:300px;height:50px";` +
+            `btn.addEventListener("click", function () {` +
+            `  document.getElementById("coord-state").textContent = "shadow-widget-clicked";` +
+            `});` +
+            `root.appendChild(btn);` +
             `</script>` +
             `</body></html>`,
         );

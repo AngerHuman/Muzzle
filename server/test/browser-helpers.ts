@@ -23,6 +23,7 @@ export interface FakeNavigator {
   requests: Array<{ method: string; path: string; body: unknown }>;
   fillBodies: Array<Record<string, unknown>>;
   openBodies: Array<Record<string, unknown>>;
+  actBodies: Array<Record<string, unknown>>;
   closeCalls: string[];
   failHealth: boolean;
   /**
@@ -107,6 +108,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const requests: FakeNavigator["requests"] = [];
   const fillBodies: Array<Record<string, unknown>> = [];
   const openBodies: Array<Record<string, unknown>> = [];
+  const actBodies: Array<Record<string, unknown>> = [];
   const closeCalls: string[] = [];
   const artifactIndex = new Map<
     string,
@@ -285,6 +287,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               challenge: state.challengeState ?? { detected: false, kind: null },
             });
           case "act":
+            actBodies.push(body as Record<string, unknown>);
             return Response.json({
               ok: true,
               url: sessionUrls.get(sessionId) ?? "about:blank",
@@ -382,6 +385,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     requests,
     fillBodies,
     openBodies,
+    actBodies,
     closeCalls,
     sessionUrls,
     get failHealth() {

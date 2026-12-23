@@ -191,6 +191,56 @@ describe("ActDto", () => {
     const tooLong = ActDto.validate({ action: "press", ref: "e1", key: "a".repeat(65) });
     expect(tooLong.ok).toBe(false);
   });
+
+  test("accepts click_at with integer viewport coordinates", () => {
+    const r = ActDto.validate({ action: "click_at", x: 350, y: 175 });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value).toEqual({ action: "click_at", x: 350, y: 175 });
+    }
+    // Boundary values: 0 and the MAX_CLICK_COORD cap are accepted.
+    expect(ActDto.validate({ action: "click_at", x: 0, y: 0 }).ok).toBe(true);
+    expect(ActDto.validate({ action: "click_at", x: 100_000, y: 100_000 }).ok).toBe(true);
+  });
+
+  test("click_at rejects negative, float, string, over-cap and missing coordinates", () => {
+    const bad = [
+      { x: -1, y: 10 },
+      { x: 10, y: -1 },
+      { x: 1.5, y: 10 },
+      { x: 10, y: 2.5 },
+      { x: "10", y: 10 },
+      { x: 10, y: "10" },
+      { x: null, y: 10 },
+      { x: 100_001, y: 10 },
+      { x: 10, y: 100_001 },
+      { x: 10 }, // y missing
+      { y: 10 }, // x missing
+      {}, // both missing
+    ];
+    for (const body of bad) {
+      expect(ActDto.validate({ action: "click_at", ...body }).ok).toBe(false);
+    }
+  });
+
+  test("click_at rejects ref/text/key companions and unknown keys", () => {
+    for (const extra of [{ ref: "e1" }, { text: "a" }, { key: "Enter" }, { extra: "rejected" }]) {
+      expect(ActDto.validate({ action: "click_at", x: 1, y: 2, ...extra }).ok).toBe(false);
+    }
+  });
+
+  test("ref actions reject x/y companions (unknown keys before click_at existed)", () => {
+    expect(ActDto.validate({ action: "click", ref: "e1", x: 1, y: 2 }).ok).toBe(false);
+    expect(ActDto.validate({ action: "click", ref: "e1", x: 1 }).ok).toBe(false);
+    expect(ActDto.validate({ action: "fill", ref: "e1", text: "a", y: 2 }).ok).toBe(false);
+    expect(ActDto.validate({ action: "press", ref: "e1", key: "Enter", x: 1 }).ok).toBe(false);
+  });
+
+  test("click_at coordinates must be integers even when huge", () => {
+    // A float beyond the cap must fail on IsInt/Min/Max, not crash the DTO.
+    expect(ActDto.validate({ action: "click_at", x: 1e21, y: 0 }).ok).toBe(false);
+    expect(ActDto.validate({ action: "click_at", x: Number.NaN, y: 0 }).ok).toBe(false);
+  });
 });
 
 describe("FillSecretDto", () => {

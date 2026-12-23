@@ -332,6 +332,89 @@ describe("browser_act", () => {
       tool.execute({ sessionId: "sess-1", action: "click", ref: "f1xe2" }),
     ).rejects.toThrow("ref must look like e12");
   });
+
+  test("click_at passes action+x+y and no ref", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      action: "click_at",
+      x: 350,
+      y: 175,
+    })) as BrowserActResult;
+    expect(result.ok).toBe(true);
+    expect(api.calls).toEqual([
+      {
+        method: "browserAct",
+        args: [
+          "sess-1",
+          { action: "click_at", ref: undefined, text: undefined, key: undefined, x: 350, y: 175 },
+        ],
+      },
+    ]);
+  });
+
+  test("click_at accepts boundary coordinates 0 and the cap", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({ sessionId: "sess-1", action: "click_at", x: 0, y: 0 });
+    await tool.execute({ sessionId: "sess-1", action: "click_at", x: 100000, y: 100000 });
+    expect(api.calls[0]?.args[1]).toMatchObject({ action: "click_at", x: 0, y: 0 });
+    expect(api.calls[1]?.args[1]).toMatchObject({ action: "click_at", x: 100000, y: 100000 });
+  });
+
+  test("click_at rejects negative, float, string, over-cap and missing coordinates", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    for (const bad of [
+      { x: -1, y: 10 },
+      { x: 10, y: -1 },
+      { x: 1.5, y: 10 },
+      { x: 10, y: 2.5 },
+      { x: "10", y: 10 },
+      { x: 10, y: "10" },
+      { x: 100001, y: 10 },
+      { x: 10, y: 100001 },
+      { x: 10 }, // y missing
+      { y: 10 }, // x missing
+      {}, // both missing
+    ]) {
+      await expect(
+        tool.execute({ sessionId: "sess-1", action: "click_at", ...bad }),
+      ).rejects.toThrow();
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("click_at rejects ref/text/key companions and unknown extra keys", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click_at", x: 1, y: 2, ref: "e1" }),
+    ).rejects.toThrow("click_at needs x+y and no ref/text/key");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click_at", x: 1, y: 2, text: "a" }),
+    ).rejects.toThrow("click_at needs x+y and no ref/text/key");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click_at", x: 1, y: 2, key: "Enter" }),
+    ).rejects.toThrow("click_at needs x+y and no ref/text/key");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click_at", x: 1, y: 2, extra: 1 }),
+    ).rejects.toThrow();
+    expect(api.calls).toEqual([]);
+  });
+
+  test("ref actions reject x/y companions (they were unknown keys before click_at)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "e1", x: 1, y: 2 }),
+    ).rejects.toThrow();
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "press", ref: "e1", key: "Enter", x: 1 }),
+    ).rejects.toThrow();
+    expect(api.calls).toEqual([]);
+  });
 });
 
 describe("browser_fill_secret", () => {
@@ -525,15 +608,23 @@ describe("tool metadata", () => {
       for (const word of banned) {
         expect(schemaStr).not.toContain(word.toLowerCase());
       }
-      // The only string enum is action (click/fill/type/press) and field
-      // (username/password) — no arbitrary command vocabulary.
+      // The only string enum is action (click/fill/type/press/click_at) and
+      // field (username/password) — no arbitrary command vocabulary.
       const schema = tool.inputSchema as {
         properties?: Record<string, { enum?: string[] }>;
       };
       for (const prop of Object.values(schema.properties ?? {})) {
         if (prop.enum !== undefined) {
           for (const value of prop.enum) {
-            expect(["click", "fill", "type", "press", "username", "password"]).toContain(value);
+            expect([
+              "click",
+              "fill",
+              "type",
+              "press",
+              "click_at",
+              "username",
+              "password",
+            ]).toContain(value);
           }
         }
       }
@@ -617,9 +708,17 @@ describe("MCP tools/list", () => {
     };
     const act = byName("browser_act");
     const actProps = act.inputSchema.properties as Record<string, { enum?: string[] }>;
-    expect(actProps?.action?.enum).toEqual(["click", "fill", "type", "press"]);
-    // ref is required for all four actions (mirrors the navigator's ActDto).
-    expect((act.inputSchema.required as string[]).sort()).toEqual(["action", "ref", "sessionId"]);
+    expect(actProps?.action?.enum).toEqual(["click", "fill", "type", "press", "click_at"]);
+    // ref is required for click/fill/type/press but forbidden for click_at,
+    // so only sessionId+action stay in `required` (the companion rule runs in
+    // the DTO, mirroring the navigator's ActDto).
+    expect((act.inputSchema.required as string[]).sort()).toEqual(["action", "sessionId"]);
+    // click_at coordinates are integer viewport pixels.
+    const actSchema = act.inputSchema as {
+      properties?: Record<string, { type?: string }>;
+    };
+    expect(actSchema.properties?.x?.type).toBe("integer");
+    expect(actSchema.properties?.y?.type).toBe("integer");
 
     // browser_fill_secret schema: field enum is username/password only.
     const fill = byName("browser_fill_secret");

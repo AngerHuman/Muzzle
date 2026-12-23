@@ -1371,6 +1371,24 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     });
   });
 
+  test("browserAct sends click_at coordinates on the op params (and omits absent companions)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", { action: "click_at", x: 350, y: 175 });
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.act");
+    expect(op.params).toEqual({ sessionId: "sess-1", action: "click_at", x: 350, y: 175 });
+    expect(op.params).not.toHaveProperty("ref");
+    expect(op.params).not.toHaveProperty("text");
+    expect(op.params).not.toHaveProperty("key");
+    answerResult(session, { ok: true, url: "https://login.test/", title: "t", urlChanged: false });
+    await expect(pending).resolves.toEqual({
+      ok: true,
+      url: "https://login.test/",
+      title: "t",
+      urlChanged: false,
+    });
+  });
+
   test("browserAct tolerates an older Hub answer ({ok} only)", async () => {
     const { session, api } = apiWithBrowserOps();
     const pending = api.browserAct("sess-1", { action: "click", ref: "e1" });
