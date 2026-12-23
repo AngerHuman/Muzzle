@@ -3,17 +3,34 @@
  *
  * Anti-bot interstitials (Cloudflare "Just a moment..." / Turnstile
  * "Verify you are human", Anubis "Making sure you're not a bot" and its
- * localized variants, generic "checking your browser" walls) previously
- * surfaced to the agent as a blind timeout, a refused snapshot, or an empty
- * `{filled: []}` — indistinguishable from a broken session. This module
- * detects them so navigate / snapshot / fill_secret can return an explicit
- * challenge state and the agent can act on it (e.g. click the Turnstile
- * checkbox through its snapshot ref) instead of retrying blindly.
+ * localized variants, generic "checking your browser" walls, hCaptcha /
+ * reCAPTCHA / DataDome walls) previously surfaced to the agent as a blind
+ * timeout, a refused snapshot, or an empty `{filled: []}` — indistinguishable
+ * from a broken session. This module detects them so navigate / snapshot /
+ * fill_secret can return an explicit challenge state and the agent can act
+ * on it (e.g. click the Turnstile checkbox through its snapshot ref) instead
+ * of retrying blindly.
  *
  * Detection runs IN THE PAGE (one self-contained evaluate per frame, like
  * editable-content.ts): only the matched kind crosses into the navigator
  * process — page text itself never leaves the browser, so it can never
  * reach logs or responses.
+ *
+ * Detection heuristics (0.7.14 test finding: bare prose markers false-
+ * positived on ordinary articles/docs whose title or text quotes phrases
+ * like "verify you are human"):
+ * - STRONG title markers ("just a moment", "attention required") match the
+ *   title only — classic interstitial titles;
+ * - VENDOR signals: challenge-vendor scripts actually loaded by the page
+ *   (script src / link href) — prose can never trigger these. hCaptcha,
+ *   reCAPTCHA and DataDome walls are covered here and report as "generic"
+ *   (the wire enum is fixed: cloudflare | anubis | generic);
+ * - TEXT markers ("verify you are human", "are you a robot", ...) only count
+ *   on WALL-SHAPED pages: little visible text (interstitials are sparse;
+ *   articles are long) AND at least one interactive element (input, button,
+ *   form, checkbox/button role). A short docs page quoting the phrase next
+ *   to a search form can still false-positive — accepted residual, the fail
+ *   direction is an advisory "challenge" state, never a leak.
  *
  * States:
  * - `{ detected: false, kind: null }` — no challenge markers matched;
@@ -68,38 +85,91 @@ export function detectChallengeInPage(): { kind: string | null } {
     document?: {
       title?: string;
       body?: { innerText?: string } | null;
+      querySelector?: (selector: string) => unknown;
+      querySelectorAll?: (selector: string) => ArrayLike<unknown>;
     };
   };
   const doc = g.document;
   if (doc === undefined) return { kind: null };
 
   const title = (doc.title ?? "").toLowerCase();
-  let text = "";
+  let fullText = "";
   try {
     // innerText (rendered, visible text) is deliberate here: challenge
-    // markers must match what the user sees, not hidden DOM text — and the
-    // read is bounded to the first 4096 chars.
+    // markers must match what the user sees, not hidden DOM text. The full
+    // length drives the wall-shape heuristic; the matched text is bounded
+    // to the first 4096 chars.
     // biome-ignore lint/performance/useDomNodeTextContent: visible rendered text is the detection signal, not raw DOM text
-    text = (doc.body?.innerText ?? "").slice(0, 4096).toLowerCase();
+    fullText = doc.body?.innerText ?? "";
   } catch {
-    text = "";
+    fullText = "";
+  }
+  const text = fullText.slice(0, 4096).toLowerCase();
+
+  // Strong title markers — classic interstitial titles, title-only so
+  // ordinary prose can never trigger them.
+  if (title.includes("just a moment") || title.includes("attention required")) {
+    return { kind: "cloudflare" };
   }
 
-  // Marker table: [kind, needle, where]. First match wins within a frame;
-  // the navigator applies KIND_PRIORITY across frames. All needles are
-  // lowercase; the haystacks are lowercased above. "title"-only markers
-  // avoid body-text false positives ("just a moment" appears in ordinary
-  // prose); the rest match title OR body text.
-  const markers: Array<[string, string, "title" | "text" | "both"]> = [
-    // Cloudflare interstitial / block page (title-driven).
-    ["cloudflare", "just a moment", "title"],
-    ["cloudflare", "attention required", "title"],
+  // Vendor signals: challenge-vendor scripts the page actually loads.
+  // [kind, needle] — hCaptcha/reCAPTCHA/DataDome report as "generic" (the
+  // wire enum is fixed).
+  const vendorNeedles: Array<[string, string]> = [
+    ["cloudflare", "challenges.cloudflare.com"],
+    ["cloudflare", "turnstile/v0"],
+    ["generic", "hcaptcha.com"],
+    ["generic", "recaptcha/api.js"],
+    ["generic", "google.com/recaptcha"],
+    ["generic", "captcha-delivery.com"],
+    ["generic", "datadome"],
+  ];
+  if (typeof doc.querySelectorAll === "function") {
+    let nodes: ArrayLike<unknown>;
+    try {
+      nodes = doc.querySelectorAll("script[src], link[href]");
+    } catch {
+      nodes = [];
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i] as { src?: unknown; href?: unknown };
+      const url =
+        `${typeof node.src === "string" ? node.src : ""} ${typeof node.href === "string" ? node.href : ""}`.toLowerCase();
+      for (const [kind, needle] of vendorNeedles) {
+        if (url.includes(needle)) return { kind };
+      }
+    }
+  }
+
+  // Text markers only count on WALL-SHAPED pages: interstitials carry
+  // little visible text and at least one interactive element. Ordinary
+  // articles/docs quoting the phrases are long (or carry no controls), so
+  // they no longer false-positive.
+  const WALL_TEXT_MAX_CHARS = 2000;
+  if (fullText.length > WALL_TEXT_MAX_CHARS) return { kind: null };
+  let interactive = false;
+  if (typeof doc.querySelector === "function") {
+    try {
+      interactive =
+        doc.querySelector(
+          "input, button, select, textarea, form, [role=checkbox], [role=button]",
+        ) != null;
+    } catch {
+      interactive = false;
+    }
+  }
+  if (!interactive) return { kind: null };
+
+  // Marker table: [kind, needle]. All needles are lowercase; the haystacks
+  // are lowercased above. First match wins within a frame; the navigator
+  // applies KIND_PRIORITY across frames.
+  const markers: Array<[string, string]> = [
     // Cloudflare Turnstile widget (lives inside a cross-origin iframe, so
     // the per-frame scan is what reaches it).
-    ["cloudflare", "verify you are human", "both"],
-    ["cloudflare", "verify that you are human", "both"],
+    ["cloudflare", "verify you are human"],
+    ["cloudflare", "verify that you are human"],
     // Anubis (English default title).
-    ["anubis", "making sure you're not a bot", "both"],
+    ["anubis", "making sure you're not a bot"],
     // Anubis Russian-locale challenge / denial pages, as \u escapes (the
     // repository stays Latin-script-only; see the module header). These are
     // the lowercased forms of the strings the ticket names; challenge.test.ts
@@ -107,28 +177,20 @@ export function detectChallengeInPage(): { kind: string | null } {
     [
       "anubis",
       "\u043f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u043c, \u0447\u0442\u043e \u0432\u044b \u043d\u0435 \u0431\u043e\u0442",
-      "both",
     ],
     [
       "anubis",
       "\u0434\u043e\u0441\u0442\u0443\u043f \u0437\u0430\u043f\u0440\u0435\u0449\u0451\u043d",
-      "both",
     ],
     // Generic anti-bot walls.
-    ["generic", "checking your browser", "both"],
-    ["generic", "confirm you are human", "both"],
-    ["generic", "are you a robot", "both"],
-    ["generic", "complete the security check", "both"],
+    ["generic", "checking your browser"],
+    ["generic", "confirm you are human"],
+    ["generic", "are you a robot"],
+    ["generic", "complete the security check"],
   ];
 
-  for (const [kind, needle, where] of markers) {
-    const hit =
-      where === "title"
-        ? title.includes(needle)
-        : where === "text"
-          ? text.includes(needle)
-          : title.includes(needle) || text.includes(needle);
-    if (hit) {
+  for (const [kind, needle] of markers) {
+    if (title.includes(needle) || text.includes(needle)) {
       return { kind };
     }
   }

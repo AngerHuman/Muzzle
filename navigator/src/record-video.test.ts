@@ -77,8 +77,21 @@ function makeRecordingBrowser(controls: FakeControls): Browser {
     frames: () => [frame],
     locator: () => ({
       ariaSnapshot: async () => '- heading "Fake"',
-      // ref+field fill path: password target type + fill + marker stamp.
-      evaluate: async () => ({ tag: "input", type: "password" }),
+      // ref+field fill path: password target type + origin + fill + marker stamp.
+      evaluate: async () => ({
+        tag: "input",
+        type: "password",
+        sameOriginWithTop: true,
+      }),
+      elementHandle: async () => ({
+        evaluate: async () => ({
+          tag: "input",
+          type: "password",
+          sameOriginWithTop: true,
+        }),
+        fill: async () => {},
+        dispose: async () => {},
+      }),
       fill: async () => {},
     }),
     evaluate: async () => true,

@@ -5,6 +5,13 @@
  * it directly in Bun against a fake globalThis.document — the same code path
  * the browser runs. The aggregator (detectChallenge) is tested with a fake
  * Page whose frames run the real in-page function.
+ *
+ * Coverage includes the 0.7.14 false-positive findings: ordinary
+ * articles/docs whose title or text quotes marker phrases ("verify you are
+ * human", "are you a robot") must NOT report a challenge — text markers only
+ * count on wall-shaped pages (little visible text AND an interactive
+ * element), while strong title markers and loaded vendor scripts remain
+ * unconditional signals.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Page } from "playwright-core";
@@ -22,13 +29,35 @@ import {
 interface FakeDoc {
   title?: string;
   body?: { innerText?: string } | null;
+  /** Whether an interactive element exists (default: true). */
+  interactive?: boolean;
+  /** Script srcs the page loads (default: none) — vendor signal input. */
+  scriptSrcs?: string[];
+}
+
+/** Materialize a FakeDoc into the shape the in-page scan reads. */
+function materializeDoc(doc: FakeDoc): unknown {
+  const interactive = doc.interactive !== false;
+  const scriptSrcs = doc.scriptSrcs ?? [];
+  return {
+    // Getters, so a throwing title/body getter stays lazy (the scan must
+    // not crash on it — see the throwing-getter test below).
+    get title() {
+      return doc.title;
+    },
+    get body() {
+      return doc.body;
+    },
+    querySelector: () => (interactive ? {} : null),
+    querySelectorAll: () => scriptSrcs.map((src) => ({ src })),
+  };
 }
 
 function withDocument(doc: FakeDoc | undefined, fn: () => void): void {
   const g = globalThis as unknown as Record<string, unknown>;
   const previous = g.document;
   if (doc === undefined) delete g.document;
-  else g.document = doc;
+  else g.document = materializeDoc(doc);
   try {
     fn();
   } finally {
@@ -45,7 +74,7 @@ function fakePage(docs: Array<FakeDoc | undefined>, options: { throwOn?: number 
       const g = globalThis as unknown as Record<string, unknown>;
       const previous = g.document;
       if (doc === undefined) delete g.document;
-      else g.document = doc;
+      else g.document = materializeDoc(doc);
       try {
         return fn();
       } finally {
@@ -205,6 +234,100 @@ describe("detectChallengeInPage", () => {
     withDocument(doc as unknown as FakeDoc, () => {
       expect(detectChallengeInPage()).toEqual({ kind: null });
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.7.14 false-positive findings and vendor coverage
+// ---------------------------------------------------------------------------
+
+describe("detectChallengeInPage: wall-shape heuristics (0.7.14 findings)", () => {
+  test("an ordinary article whose TITLE quotes a marker phrase is NOT a challenge", () => {
+    // The live scrapenews.com false positive: an explainer article titled
+    // 'Cloudflare Turnstile: the "verify you are human" box' with ~45 KB of
+    // ordinary article text.
+    const longArticle = `Skip to content search header body ${"lorem ipsum ".repeat(600)}`;
+    withDocument(
+      {
+        title: 'Cloudflare Turnstile: the "verify you are human" box',
+        body: { innerText: longArticle },
+      },
+      () => {
+        expect(detectChallengeInPage()).toEqual({ kind: null });
+      },
+    );
+  });
+
+  test("long body prose containing a marker is NOT a challenge", () => {
+    const prose = `Learn how to add verify you are human to your login form. ${"more text ".repeat(300)}`;
+    withDocument({ title: "Docs", body: { innerText: prose } }, () => {
+      expect(detectChallengeInPage()).toEqual({ kind: null });
+    });
+  });
+
+  test("short prose with a marker but NO interactive element is NOT a challenge", () => {
+    withDocument({ title: "", body: { innerText: "are you a robot" }, interactive: false }, () => {
+      expect(detectChallengeInPage()).toEqual({ kind: null });
+    });
+  });
+
+  test("documented residual: short prose with a marker AND a control still reports", () => {
+    // Accepted residual (fail direction is an advisory challenge state, never
+    // a leak): a sparse page that both quotes the phrase and carries a form.
+    withDocument(
+      { title: "", body: { innerText: "verify you are human" }, interactive: true },
+      () => {
+        expect(detectChallengeInPage()).toEqual({ kind: "cloudflare" });
+      },
+    );
+  });
+
+  test("strong title markers stay unconditional even on long pages", () => {
+    withDocument({ title: "Just a moment...", body: { innerText: "x".repeat(10_000) } }, () => {
+      expect(detectChallengeInPage()).toEqual({ kind: "cloudflare" });
+    });
+  });
+});
+
+describe("detectChallengeInPage: vendor script signals (0.7.14 misses)", () => {
+  test("a loaded Cloudflare challenge script reports cloudflare even on long pages", () => {
+    withDocument(
+      {
+        title: "Welcome",
+        body: { innerText: "x".repeat(10_000) },
+        scriptSrcs: ["https://challenges.cloudflare.com/turnstile/v0/api.js"],
+      },
+      () => {
+        expect(detectChallengeInPage()).toEqual({ kind: "cloudflare" });
+      },
+    );
+  });
+
+  test("hCaptcha / reCAPTCHA / DataDome walls report generic", () => {
+    for (const src of [
+      "https://js.hcaptcha.com/1/api.js",
+      "https://www.google.com/recaptcha/api.js",
+      "https://www.recaptcha.net/recaptcha/api.js",
+      "https://cdn.captcha-delivery.com/captcha.js",
+      "https://tags.datadome.co/tags.js",
+    ]) {
+      withDocument({ title: "", body: { innerText: "" }, scriptSrcs: [src] }, () => {
+        expect(detectChallengeInPage()).toEqual({ kind: "generic" });
+      });
+    }
+  });
+
+  test("ordinary scripts do not trigger the vendor signal", () => {
+    withDocument(
+      {
+        title: "Welcome",
+        body: { innerText: "ordinary page" },
+        scriptSrcs: ["https://example.com/app.js", "https://cdn.example.com/lib.js"],
+      },
+      () => {
+        expect(detectChallengeInPage()).toEqual({ kind: null });
+      },
+    );
   });
 });
 

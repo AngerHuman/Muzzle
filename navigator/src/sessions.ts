@@ -19,7 +19,15 @@ import {
   Trim,
   Validator,
 } from "@muzzle/validator";
-import type { Browser, BrowserContext, Frame, Locator, Page } from "playwright-core";
+import type {
+  Browser,
+  BrowserContext,
+  ElementHandle,
+  Frame,
+  JSHandle,
+  Locator,
+  Page,
+} from "playwright-core";
 import { ArtifactStore, ArtifactStoreError, type StoredArtifact } from "./artifact-store";
 import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
@@ -30,7 +38,12 @@ import {
   editableContentOp,
 } from "./editable-content";
 import { EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
-import { type RevealScanRequest, type RevealScanResult, revealScanOp } from "./reveal-scan";
+import {
+  installClosedShadowRegistry,
+  type RevealScanRequest,
+  type RevealScanResult,
+  revealScanOp,
+} from "./reveal-scan";
 
 /**
  * Session manager around the official Camoucat npm launcher (ESM-only, driven
@@ -194,11 +207,18 @@ const MAX_SCREENSHOT_BASE64 = 96 * 1024;
 
 /**
  * Effective snapshot budget: the session's per-result budget clamped to the
- * absolute cap. Compared against the JSON-encoded length (aria snapshots
- * escape newlines/quotes, which inflates them).
+ * absolute cap. Compared against the UTF-8 byte length of the JSON-encoded
+ * payload — the wire codec measures UTF-8 BYTES against the ops frame cap,
+ * not UTF-16 code units (0.7.14 finding: a CJK-heavy snapshot passes a
+ * `.length` check while blowing the wire cap and hard-closing the tunnel).
  */
 export function snapshotByteLimit(maxResultBytes: number): number {
   return Math.min(MAX_SNAPSHOT_BYTES, Math.max(1, maxResultBytes));
+}
+
+/** UTF-8 byte length of a string — the measure the wire codec enforces. */
+export function utf8ByteLength(s: string): number {
+  return Buffer.byteLength(s, "utf8");
 }
 
 /** Effective screenshot base64 budget: clamped to the absolute cap. */
@@ -390,8 +410,9 @@ interface Session {
    * via fillSecret (ticket bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
    * Never logged, never in errors or responses. While non-empty, screenshot()
    * runs a reveal scan (reveal-scan.ts) and blocks on any plain-text reveal.
-   * Cleared on real main-frame document navigation (not hash-only) and on
-   * teardown/close.
+   * Cleared on real document navigation, on teardown/close, and on SPA
+   * route transitions whose prove-it-is-gone scan finds the secret nowhere
+   * (ticket T8 — see reconcileInjectedPasswords).
    */
   injectedPasswords: Set<string>;
   /**
@@ -407,6 +428,28 @@ interface Session {
    */
   documentMarkerKey: string | null;
   documentMarker: string | null;
+  /**
+   * The page whose document received the current injected passwords (tickets
+   * T8/T12): the document marker lives on ITS main frame's globalThis, so
+   * reconciliation must read that page even after a followed popup became
+   * the active page. Null when no password is injected.
+   */
+  passwordPage: Page | null;
+  /**
+   * URL (without fragment) of the document that received the current
+   * injected passwords — the scope for SPA route-transition reconciliation
+   * (ticket T8). Null when no password is injected.
+   */
+  injectedUrlScope: string | null;
+  /**
+   * Popups opened while an act action ran, awaiting adoption (ticket T12).
+   * Spontaneous popups (outside an action) are closed immediately instead.
+   */
+  popupQueue: Page[];
+  /** True while an act action is in flight (popup classification, T12). */
+  actInProgress: boolean;
+  /** Monotonic count of JS dialogs seen (auto-dismissed) — ticket T12. */
+  dialogCount: number;
   /**
    * Opt-in Playwright recordVideo capture (Phase 1, default OFF —
    * browser_open without recordVideo behaves exactly as before).
@@ -585,29 +628,58 @@ async function stampDocumentMarker(session: Session, page: Page): Promise<void> 
   }
 }
 
+/** URL without the fragment — hash-only changes are the same route. */
+function stripHash(url: string): string {
+  const index = url.indexOf("#");
+  return index === -1 ? url : url.slice(0, index);
+}
+
+/** Drop all injected-password tracking state (values, marker, scope). */
+function clearInjectedPasswordState(session: Session): void {
+  session.injectedPasswords.clear();
+  session.documentMarkerKey = null;
+  session.documentMarker = null;
+  session.passwordPage = null;
+  session.injectedUrlScope = null;
+}
+
 /**
- * Clear injectedPasswords when the main-frame document changed since the
- * marker was stamped (a real navigation — not a hash-only change, which
- * keeps the same document and marker).
+ * Reconcile the injected-password set with the live document (tickets T8 /
+ * T5). Runs under the session lock from navigate, act and the screenshot
+ * path.
  *
- * Fail-closed semantics (Antigravity review fix):
+ * Fail-closed semantics (Antigravity review fix), preserved and extended:
  * - If no marker was ever successfully stamped (documentMarkerKey null —
- *   e.g. stamp failure), RETURN EARLY without clearing. Clearing on an
+ *   e.g. stamp failure), RE-STAMP on the document that received the password
+ *   (fail-safe when the initial stamp failed: future navigations become
+ *   detectable again) and KEEP the passwords either way — clearing on an
  *   unverifiable document would be fail-open.
  * - If the marker read fails (page gone, evaluate error), KEEP the
  *   passwords — an unverifiable document must not silently drop protection.
  * - The marker is non-configurable/non-writable, so page JS cannot delete
  *   or forge it; a missing/mismatched marker can only mean a real document
- *   navigation.
+ *   navigation → clear.
+ * - Same document, but the URL path changed (history.pushState route
+ *   transition — ticket T8): clear ONLY when a full scan (including
+ *   password-input values, via includePasswordInputs) proves the secret is
+ *   gone from every same-origin frame. A value still present in any control
+ *   or rendered text keeps the set armed — blindly clearing on pushState
+ *   would open a reveal window (fail-open), so the scan decides.
  *
- * Runs under the session lock; callers pass the session's page.
+ * The marker is read on session.passwordPage (the page that received the
+ * password), not necessarily the active page — a followed popup must not
+ * clear the original page's protection.
  */
-async function clearInjectedPasswordsOnDocumentChange(session: Session, page: Page): Promise<void> {
+async function reconcileInjectedPasswords(session: Session): Promise<void> {
   if (session.injectedPasswords.size === 0) return; // fast path
-  // Fail-closed: never stamped successfully → cannot verify the document →
-  // keep the passwords (do NOT clear).
+  const page = session.passwordPage ?? session.page;
+  // Fail-closed: never stamped successfully → re-baseline the marker on the
+  // receiving document, then keep the passwords (do NOT clear).
   const markerKey = session.documentMarkerKey;
-  if (markerKey === null) return;
+  if (markerKey === null) {
+    await stampDocumentMarker(session, page);
+    return;
+  }
   let pageMarker: unknown;
   try {
     pageMarker = await page.evaluate((key: string) => {
@@ -617,13 +689,46 @@ async function clearInjectedPasswordsOnDocumentChange(session: Session, page: Pa
   } catch {
     return; // cannot verify — keep the passwords (fail-closed)
   }
-  if (pageMarker === session.documentMarker) return; // same document
-  // Marker is gone or different. Since the property is non-configurable and
-  // non-writable, page JS cannot have removed or altered it — this can only
-  // be a real document navigation (fresh globalThis without the marker).
-  session.injectedPasswords.clear();
-  session.documentMarkerKey = null;
-  session.documentMarker = null;
+  if (pageMarker !== session.documentMarker) {
+    // Marker is gone or different. Since the property is non-configurable
+    // and non-writable, page JS cannot have removed or altered it — this can
+    // only be a real document navigation (fresh globalThis without it).
+    clearInjectedPasswordState(session);
+    return;
+  }
+  // Same document. Hash-only changes keep the scope; a pushState route
+  // transition (path change) triggers the prove-it-is-gone scan below.
+  const scope = session.injectedUrlScope;
+  if (scope === null) return;
+  let currentUrl: string;
+  try {
+    currentUrl = page.url();
+  } catch {
+    return; // cannot verify — keep (fail-closed)
+  }
+  if (stripHash(currentUrl) === scope) return; // same route
+  const passwords = [...session.injectedPasswords];
+  let found = false;
+  try {
+    // Advisory bound (PAGE_META_TIMEOUT_MS per frame, no taint): a wedged
+    // scan keeps the passwords rather than blocking the operation.
+    const results = await runRevealScan(page, passwords, true, PAGE_META_TIMEOUT_MS);
+    for (const result of results) {
+      if (result?.found !== false) {
+        found = true;
+        break;
+      }
+    }
+  } catch {
+    return; // scan could not run — keep the passwords (fail-closed)
+  }
+  if (!found) {
+    // The secret is provably gone from every same-origin frame (no control
+    // value, no rendered text) — it cannot appear in a screenshot, so the
+    // set can be dropped (ticket T8: avoid false blocking on unrelated SPA
+    // routes and shorter RAM retention).
+    clearInjectedPasswordState(session);
+  }
 }
 
 /**
@@ -915,9 +1020,7 @@ async function teardownSession(
   }
   // Wipe the injected-password set on teardown — the values must not outlive
   // the session in memory any longer than necessary.
-  session.injectedPasswords.clear();
-  session.documentMarkerKey = null;
-  session.documentMarker = null;
+  clearInjectedPasswordState(session);
   await withTimeout(
     session.browser.close(),
     BROWSER_CLOSE_TIMEOUT_MS,
@@ -1293,11 +1396,44 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         injectedPasswords: new Set<string>(),
         documentMarkerKey: null,
         documentMarker: null,
+        passwordPage: null,
+        injectedUrlScope: null,
+        popupQueue: [],
+        actInProgress: false,
+        dialogCount: 0,
         recordVideo,
         videoDir,
         recordingSuppressed: false,
       };
       sessions.set(input.sessionId, session);
+      // Closed-shadow-root registry for the reveal scan (ticket T1): runs
+      // before any page script in every frame of the context. Best-effort —
+      // a failure leaves closed roots as a documented boundary rather than
+      // bricking every session open; the typeof guard exists for the
+      // fake-launcher test seam (a real BrowserContext always has it).
+      if (typeof context.addInitScript === "function") {
+        try {
+          await context.addInitScript(installClosedShadowRegistry);
+        } catch {
+          logLine({ event: "session.closed_shadow_registry_failed", sessionId: input.sessionId });
+        }
+      }
+      // Popup classification (ticket T12): a popup opened while an act
+      // action runs is queued for adoption (the session follows it);
+      // a popup opened spontaneously is closed immediately so tabs cannot
+      // accumulate unreachable in the context. The typeof guard exists for
+      // the fake-launcher test seam.
+      if (typeof context.on === "function") {
+        context.on("page", (newPage: Page) => {
+          if (session.actInProgress) {
+            session.popupQueue.push(newPage);
+            attachPageGuards(session, newPage);
+          } else {
+            void newPage.close().catch(() => {});
+          }
+        });
+      }
+      attachPageGuards(session, page);
       scheduleGrantExpiry(session, input.sessionId);
       proxy = null; // ownership moved into the session record
       ingressRegistered = false; // ownership moved into the session record
@@ -1334,6 +1470,8 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
+    // Follow a popup a previous action opened (ticket T12).
+    await adoptPendingPopup(session);
     const { page } = session;
     try {
       // The backstop races the goto above its native timeout — a
@@ -1370,7 +1508,7 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     // A completed goto may have loaded a new document — drop any injected
     // passwords from the previous document (hash-only navigations keep the
     // same document and marker, so they do not clear).
-    await clearInjectedPasswordsOnDocumentChange(session, page);
+    await reconcileInjectedPasswords(session);
     return { url: page.url(), title, challenge };
   });
 }
@@ -1398,6 +1536,17 @@ const VALUE_CARRYING_ROLES = new Set([
   "listbox",
   "slider",
 ]);
+
+/**
+ * Roles whose BARE-TRAILING-COLON child lines can carry the control's value
+ * (multiline textbox rendering) — only these redact their indented subtree.
+ * combobox/listbox children are <option> LABELS: static page content the
+ * agent must be able to read to choose a value (0.7.14 finding: every
+ * <select>'s options were redacted, blinding the agent). The selected value
+ * itself still renders as an inline `: value` suffix and stays redacted via
+ * VALUE_CARRYING_ROLES.
+ */
+const MULTILINE_VALUE_ROLES = new Set(["textbox", "searchbox"]);
 
 function skipWhitespace(s: string, pos: number): number {
   while (pos < s.length && (s[pos] === " " || s[pos] === "\t")) pos++;
@@ -1449,9 +1598,10 @@ function parseQuotedString(s: string, pos: number): number {
  * - a YAML block-scalar header (`: |`, `: >`) as the entire value redacts
  *   the header AND the indented scalar content that follows (any role —
  *   block-scalar content is never returned raw);
- * - a bare trailing `:` on a value-carrying role means child lines follow
- *   that may carry the value (multiline rendering) — the indented subtree is
- *   redacted as well.
+ * - a bare trailing `:` on a multiline-value role (textbox/searchbox) means
+ *   child lines follow that may carry the value (multiline rendering) — the
+ *   indented subtree is redacted as well. On combobox/listbox the children
+ *   are option labels (static page content) and stay visible.
  * Static text on non-value-carrying roles is preserved; contenteditable text
  * (byte-identical in shape to static text) is guarded by the DOM check in
  * snapshot(), which refuses the snapshot outright.
@@ -1508,10 +1658,11 @@ function redactSnapshotLine(line: string): RedactedLine {
     pos = skipWhitespace(line, markerEnd + 1);
   }
 
-  // Bare trailing colon: child lines follow. On a value-carrying role those
-  // children may carry the value (multiline rendering) — redact the subtree.
+  // Bare trailing colon: child lines follow. Only roles whose children can
+  // carry the control's VALUE (multiline textbox rendering) redact the
+  // subtree — combobox/listbox children are option labels and stay visible.
   if (line[pos] === ":" && pos + 1 >= line.length) {
-    return valueCarrying ? { line, redactBelow: indent } : unchanged;
+    return MULTILINE_VALUE_ROLES.has(role) ? { line, redactBelow: indent } : unchanged;
   }
 
   // Value delimiter: `: ` (colon + space) after the metadata portion.
@@ -1600,10 +1751,46 @@ export interface SnapshotResult {
   challenge: ChallengeState;
 }
 
+/**
+ * The aria-capture root selector (ticket T19): "body" for HTML documents
+ * that have a body, ":root" for non-HTML/bodiless documents (raw SVG/XML),
+ * where a "body" locator matches nothing and the capture fails opaquely.
+ * Falls back to "body" when the document shape cannot be read — the
+ * battle-tested default. The read is bounded and never taints the session.
+ */
+async function snapshotRootSelector(page: Page): Promise<string> {
+  try {
+    const selector = await withTimeout(
+      page.evaluate(() => {
+        // In-page function: read `document` off globalThis (the navigator
+        // compiles without the DOM lib — same pattern as challenge.ts).
+        const g = globalThis as unknown as {
+          document?: {
+            documentElement?: { tagName?: string } | null;
+            body?: unknown;
+          };
+        };
+        const doc = g.document;
+        const tag = (doc?.documentElement?.tagName ?? "").toLowerCase();
+        return tag === "html" && doc?.body != null ? "body" : ":root";
+      }),
+      PAGE_META_TIMEOUT_MS,
+      "snapshot root read timed out",
+      "snapshot_timeout",
+    );
+    return selector === ":root" ? ":root" : "body";
+  } catch {
+    return "body";
+  }
+}
+
 export async function snapshot(sessionId: string): Promise<SnapshotResult> {
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
+    // Follow a popup a previous action opened (ticket T12) before touching
+    // the page, so every op works on the active page.
+    await adoptPendingPopup(session);
     const { page } = session;
     // Random per-op key: the stashed childNodes live in the page under this
     // key between the clear and the restore.
@@ -1620,13 +1807,25 @@ export async function snapshot(sessionId: string): Promise<SnapshotResult> {
       // Phase 2 — capture. mode "ai" emits [ref=eN] markers for interactable
       // elements (frame-qualified fNeN inside iframes). Bounded snapshot
       // timeout — a wedged page must not hang the control API forever.
-      const raw = await withTimeout(
-        page.locator("body").ariaSnapshot({ mode: "ai" }),
-        SNAPSHOT_TIMEOUT_MS,
-        "snapshot timed out",
-        "snapshot_timeout",
-        () => taintSession(sessionId, "snapshot timeout"),
-      );
+      // The capture root is "body" for HTML documents and ":root" for
+      // non-HTML/bodiless documents (raw SVG/XML), where a "body" locator
+      // matches nothing and the capture would fail opaquely (ticket T19).
+      const rootSelector = await snapshotRootSelector(page);
+      let raw: string;
+      try {
+        raw = await withTimeout(
+          page.locator(rootSelector).ariaSnapshot({ mode: "ai" }),
+          SNAPSHOT_TIMEOUT_MS,
+          "snapshot timed out",
+          "snapshot_timeout",
+          () => taintSession(sessionId, "snapshot timeout"),
+        );
+      } catch (err) {
+        if (err instanceof NavigatorError) throw err;
+        // Raw Playwright errors can echo page content — sanitize (ticket T19:
+        // non-HTML documents must fail with a coded error, not an opaque one).
+        throw new NavigatorError("snapshot capture failed", "snapshot_capture_failed");
+      }
       // Phase 3 — verify: editable content that appeared during the capture
       // window (page JS refilling a region, a new iframe) must not slip
       // through. Frames are re-listed, so an iframe added mid-capture is
@@ -1634,9 +1833,11 @@ export async function snapshot(sessionId: string): Promise<SnapshotResult> {
       await assertNoEditableContent(page, sessionId);
       // Enforce the per-result budget — a pathological page must not blow
       // past the ops frame cap on the Hub->exclave wire. Compared against
-      // the JSON-encoded length: aria snapshots escape newlines/quotes,
-      // which inflates them well beyond their raw byte count.
-      if (JSON.stringify(raw).length > snapshotByteLimit(session.maxResultBytes)) {
+      // the UTF-8 BYTE length of the JSON-encoded payload: the wire codec
+      // measures UTF-8 bytes, and non-ASCII text is many bytes per UTF-16
+      // code unit (ticket T2 — a `.length` check let CJK/Cyrillic/emoji
+      // snapshots exceed the wire cap and hard-close the tunnel).
+      if (utf8ByteLength(JSON.stringify(raw)) > snapshotByteLimit(session.maxResultBytes)) {
         throw new NavigatorError("snapshot too large", "snapshot_too_large");
       }
       // Redact form-control values from the snapshot string. The parser
@@ -2077,6 +2278,19 @@ export interface ActResult {
  * when the coordinates fall outside the live viewport (page.viewportSize(),
  * or the window inner size under camoucat's noViewport launch).
  *
+ * 0.7.14 fix tickets layered on top:
+ * - T9: fill verifies the target is actually fillable (input with a fillable
+ *   type, textarea, contenteditable) BEFORE filling — the production fill
+ *   path silently no-ops on buttons/headings/file inputs and reported
+ *   success; file inputs are always refused.
+ * - T21: type is chunked under a soft deadline (TYPE_SOFT_DEADLINE_MS) so
+ *   humanized long typing fails with a structured non-tainting error instead
+ *   of riding past the backstop and destroying the session.
+ * - T12: a popup opened during the action is followed (the session adopts
+ *   it and the result reports its URL/title); a JS dialog during the action
+ *   is auto-dismissed and turns the action into an explicit error instead of
+ *   silent success.
+ *
  * Serialized under the per-session lock; each action carries a native
  * Playwright timeout plus a backstop that taints the session when wedged.
  * Returns the post-action page state so the agent gets feedback instead of
@@ -2086,9 +2300,8 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
-    const { page } = session;
-    const urlBefore = page.url();
-    const target = (ref: string): Locator => page.locator(`aria-ref=${ref}`);
+    const urlBefore = session.page.url();
+    const target = (ref: string): Locator => session.page.locator(`aria-ref=${ref}`);
     const run = (action: string, fn: () => Promise<void>): Promise<void> =>
       withTimeout(
         fn(),
@@ -2101,84 +2314,110 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         // Playwright action errors can echo input values or page content.
         throw new NavigatorError(`action ${action} failed`);
       });
-    switch (input.action) {
-      case "click": {
-        const ref = input.ref;
-        if (ref === undefined) throw new NavigatorError("click requires ref");
-        await run("click", () => target(ref).click({ timeout: ACT_TIMEOUT_MS }));
-        break;
-      }
-      case "fill": {
-        const ref = input.ref;
-        const text = input.text;
-        if (ref === undefined || text === undefined) {
-          throw new NavigatorError("fill requires ref and text");
+    const dialogsBefore = session.dialogCount;
+    // Popups opened while the action runs are queued for adoption (ticket
+    // T12); popups opened outside an action are closed at once (see the
+    // context "page" listener in openSession).
+    session.actInProgress = true;
+    try {
+      switch (input.action) {
+        case "click": {
+          const ref = input.ref;
+          if (ref === undefined) throw new NavigatorError("click requires ref");
+          await run("click", () => target(ref).click({ timeout: ACT_TIMEOUT_MS }));
+          break;
         }
-        await run("fill", () => target(ref).fill(text, { timeout: ACT_TIMEOUT_MS }));
-        break;
-      }
-      case "type": {
-        const ref = input.ref;
-        const text = input.text;
-        if (ref === undefined || text === undefined) {
-          throw new NavigatorError("type requires ref and text");
+        case "fill": {
+          const ref = input.ref;
+          const text = input.text;
+          if (ref === undefined || text === undefined) {
+            throw new NavigatorError("fill requires ref and text");
+          }
+          await run("fill", () => fillActTarget(target(ref), text));
+          break;
         }
-        await run("type", () => target(ref).pressSequentially(text, { timeout: ACT_TIMEOUT_MS }));
-        break;
-      }
-      case "press": {
-        const ref = input.ref;
-        const key = input.key;
-        if (ref === undefined || key === undefined) {
-          throw new NavigatorError("press requires ref and key");
-        }
-        await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
-        break;
-      }
-      case "click_at": {
-        const { x, y } = input;
-        if (x === undefined || y === undefined) {
-          throw new NavigatorError("click_at requires x and y");
-        }
-        if (input.ref !== undefined || input.text !== undefined || input.key !== undefined) {
-          throw new NavigatorError("click_at takes no ref/text/key — coordinates only");
-        }
-        // Domain bounds check (the viewport is runtime state, not DTO shape —
-        // the DTO already caps x/y at MAX_CLICK_COORD): viewport pixel
-        // coordinates, top-left origin, integers inside [0,width)x[0,height).
-        // Fail closed when the bounds cannot be read or the point is outside
-        // them — a click must never land on an unintended target.
-        const bounds = await viewportBounds(page);
-        if (
-          bounds === null ||
-          !Number.isInteger(x) ||
-          !Number.isInteger(y) ||
-          x < 0 ||
-          y < 0 ||
-          x >= bounds.width ||
-          y >= bounds.height
-        ) {
-          throw new NavigatorError(
-            "click_at coordinates are outside the viewport",
-            "click_at_out_of_viewport",
+        case "type": {
+          const ref = input.ref;
+          const text = input.text;
+          if (ref === undefined || text === undefined) {
+            throw new NavigatorError("type requires ref and text");
+          }
+          await run("type", () =>
+            typeTextBounded(target(ref), text, DEFAULT_TYPE_BUDGET, () =>
+              taintSession(sessionId, "act timeout"),
+            ),
           );
+          break;
         }
-        // page.mouse.click takes viewport coordinates and has no per-call
-        // timeout option; the shared `run` wrapper bounds it with
-        // ACT_TIMEOUT_MS + the backstop taint like every other action.
-        await run("click_at", () => page.mouse.click(x, y));
-        break;
+        case "press": {
+          const ref = input.ref;
+          const key = input.key;
+          if (ref === undefined || key === undefined) {
+            throw new NavigatorError("press requires ref and key");
+          }
+          await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
+          break;
+        }
+        case "click_at": {
+          const { x, y } = input;
+          if (x === undefined || y === undefined) {
+            throw new NavigatorError("click_at requires x and y");
+          }
+          if (input.ref !== undefined || input.text !== undefined || input.key !== undefined) {
+            throw new NavigatorError("click_at takes no ref/text/key — coordinates only");
+          }
+          // Domain bounds check (the viewport is runtime state, not DTO shape —
+          // the DTO already caps x/y at MAX_CLICK_COORD): viewport pixel
+          // coordinates, top-left origin, integers inside [0,width)x[0,height).
+          // Fail closed when the bounds cannot be read or the point is outside
+          // them — a click must never land on an unintended target.
+          const bounds = await viewportBounds(session.page);
+          if (
+            bounds === null ||
+            !Number.isInteger(x) ||
+            !Number.isInteger(y) ||
+            x < 0 ||
+            y < 0 ||
+            x >= bounds.width ||
+            y >= bounds.height
+          ) {
+            throw new NavigatorError(
+              "click_at coordinates are outside the viewport",
+              "click_at_out_of_viewport",
+            );
+          }
+          // page.mouse.click takes viewport coordinates and has no per-call
+          // timeout option; the shared `run` wrapper bounds it with
+          // ACT_TIMEOUT_MS + the backstop taint like every other action.
+          await run("click_at", () => session.page.mouse.click(x, y));
+          break;
+        }
       }
+    } finally {
+      session.actInProgress = false;
     }
+    // A JS dialog appeared during the action (auto-dismissed by the page
+    // guard) — report it explicitly instead of silently returning success
+    // while discarding the user-visible action (ticket T12).
+    if (session.dialogCount !== dialogsBefore) {
+      throw new NavigatorError(
+        "action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported",
+        "act_dialog_auto_dismissed",
+      );
+    }
+    // Follow a popup the action opened (ticket T12): the session adopts the
+    // new page so the agent can snapshot and interact with it, and the
+    // result below reports the popup's URL/title.
+    await adoptPendingPopup(session);
     // Post-action state (Phase 0 feedback). The URL read is synchronous; the
     // title read is bounded and best-effort — a meta-read failure must not
     // mask a successful action (the agent must not retry a click that
     // already landed).
-    const urlAfter = page.url();
+    const urlAfter = session.page.url();
     let title: string | null = null;
     try {
       title = await withTimeout(
-        page.title(),
+        session.page.title(),
         PAGE_META_TIMEOUT_MS,
         "page title read timed out",
         "act_timeout",
@@ -2186,11 +2425,238 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
     } catch {
       title = null;
     }
-    // A click/press may have triggered a page-initiated navigation — drop
-    // injected passwords if the main-frame document changed.
-    await clearInjectedPasswordsOnDocumentChange(session, page);
+    // A click/press may have triggered a page-initiated navigation —
+    // reconcile the injected-password set with the live document.
+    await reconcileInjectedPasswords(session);
     return { url: urlAfter, title, urlChanged: urlAfter !== urlBefore };
   });
+}
+
+/**
+ * Input types a fill must NEVER target (ticket T9). The production Camoucat
+ * fill path silently no-ops on non-fillable elements and reports success, so
+ * the navigator verifies the target itself before filling. File inputs are
+ * always refused — fill must never reach setInputFiles or a native file
+ * dialog.
+ */
+const NON_FILLABLE_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "reset",
+  "submit",
+]);
+
+/**
+ * Fill gate for browser_act fill (ticket T9): resolve the aria-ref to an
+ * ElementHandle and verify the element is actually fillable (input with a
+ * fillable type, textarea, or contenteditable) BEFORE filling. Non-fillable
+ * targets — buttons, headings, paragraphs, file inputs — are refused with a
+ * sanitized error instead of silently reporting success while nothing
+ * changed. The handle is bound to the current document, so a navigation
+ * detaches it instead of re-resolving in a new document.
+ */
+async function fillActTarget(locator: Locator, text: string): Promise<void> {
+  const handle = await locator.elementHandle({ timeout: ACT_TIMEOUT_MS }).catch(() => null);
+  if (handle === null) throw new NavigatorError("action fill failed");
+  try {
+    let info: { tag: string; type: string; editable: boolean } | null = null;
+    try {
+      info = await handle.evaluate((el) => {
+        const node = el as unknown as {
+          tagName?: string;
+          type?: string;
+          isContentEditable?: boolean;
+        };
+        const tag = (node.tagName ?? "").toLowerCase();
+        return {
+          tag,
+          type: tag === "input" ? (node.type ?? "").toLowerCase() : "",
+          editable: node.isContentEditable === true,
+        };
+      });
+    } catch {
+      throw new NavigatorError("action fill failed");
+    }
+    if (info === null) throw new NavigatorError("action fill failed");
+    const fillable =
+      info.tag === "textarea" ||
+      info.editable ||
+      (info.tag === "input" && !NON_FILLABLE_INPUT_TYPES.has(info.type));
+    if (!fillable) {
+      throw new NavigatorError("fill target is not a fillable element", "act_fill_not_fillable");
+    }
+    try {
+      await handle.fill(text, { timeout: ACT_TIMEOUT_MS });
+    } catch {
+      // Playwright fill errors can echo the value — rethrow without it.
+      throw new NavigatorError("action fill failed");
+    }
+  } finally {
+    await handle.dispose().catch(() => {});
+  }
+}
+
+/** Characters typed per pressSequentially call — chunking bounds each call. */
+const TYPE_CHUNK_CHARS = 64;
+
+/**
+ * Soft deadline for humanized typing (ticket T21). Driver-side humanize adds
+ * a per-keystroke delay OUTSIDE Playwright's native timeout accounting, so a
+ * long type rode past ACT_TIMEOUT_MS into the 35 s taint backstop and
+ * destroyed the whole session (~1,000 chars was enough). Typing now stops
+ * BETWEEN chunks at this deadline with a structured, non-tainting error;
+ * only a genuinely wedged chunk (no progress at all) trips the taint
+ * backstop via onWedge.
+ */
+export const TYPE_SOFT_DEADLINE_MS = 25_000;
+
+/**
+ * Per-chunk WEDGE bound for humanized typing (ticket T21 review fix). A
+ * normal humanized chunk (~64 chars at ~35 ms/keystroke ≈ 2.2 s) must be
+ * able to finish even when it starts with little soft-deadline remaining —
+ * the wedge bound is therefore INDEPENDENT of the remaining budget (an
+ * earlier version bounded each chunk by `remaining + 1 s`, so a normal chunk
+ * started at ~360 ms remaining tripped onWedge and destroyed the session).
+ * Worst case total is softDeadlineMs + wedgeTimeoutMs = 33 s, still under
+ * the 35 s outer act backstop.
+ */
+export const TYPE_CHUNK_WEDGE_TIMEOUT_MS = 8_000;
+
+/** Typing budget knobs (exported for the unit tests). */
+export interface TypeBudget {
+  chunkChars: number;
+  softDeadlineMs: number;
+  /** Per-chunk wedge bound, independent of the remaining soft deadline. */
+  wedgeTimeoutMs: number;
+}
+
+/** The production typing budget. */
+export const DEFAULT_TYPE_BUDGET: TypeBudget = {
+  chunkChars: TYPE_CHUNK_CHARS,
+  softDeadlineMs: TYPE_SOFT_DEADLINE_MS,
+  wedgeTimeoutMs: TYPE_CHUNK_WEDGE_TIMEOUT_MS,
+};
+
+/**
+ * Type text in bounded chunks under a soft deadline (ticket T21).
+ *
+ * - Reaching the soft deadline BETWEEN chunks throws a structured
+ *   NavigatorError (code act_timeout) WITHOUT calling onWedge — no typing is
+ *   in flight at that point, so nothing can mutate the page late and the
+ *   session survives with the partial text intact.
+ * - Each chunk races a WEDGE bound (budget.wedgeTimeoutMs) that is
+ *   independent of the remaining soft deadline, so a normal slow chunk
+ *   always finishes; only a genuinely wedged chunk (no progress for the
+ *   whole bound) calls onWedge — the caller taints the session because the
+ *   wedged call may still complete late, exactly like the act backstop.
+ * - The native `timeout` option passed to pressSequentially is best-effort
+ *   only: humanized delays sit outside Playwright's timeout accounting, so
+ *   it may be ignored entirely — the navigator-side bounds above are the
+ *   real guarantee.
+ *
+ * The locator is only asked to pressSequentially per chunk; successive calls
+ * keep appending to the focused element, so the typed result is identical to
+ * one long call.
+ */
+export async function typeTextBounded(
+  locator: Pick<Locator, "pressSequentially">,
+  text: string,
+  budget: TypeBudget,
+  onWedge: () => void,
+): Promise<void> {
+  const started = Date.now();
+  for (let offset = 0; offset < text.length; offset += budget.chunkChars) {
+    const remaining = budget.softDeadlineMs - (Date.now() - started);
+    if (remaining <= 0) {
+      throw new NavigatorError(
+        "typing exceeded the time budget; the text was only partially entered",
+        "act_timeout",
+      );
+    }
+    const chunk = text.slice(offset, offset + budget.chunkChars);
+    await withTimeout(
+      locator.pressSequentially(chunk, { timeout: Math.max(1, remaining) }),
+      budget.wedgeTimeoutMs,
+      "typing timed out",
+      "act_timeout",
+      onWedge,
+    );
+  }
+}
+
+/** Max pages kept in a session's context before the oldest are closed (T12). */
+const MAX_SESSION_PAGES = 4;
+
+/**
+ * Per-page guards (ticket T12). JS dialogs are counted and auto-dismissed
+ * (Playwright's default) so a confirm/prompt never wedges the page; act()
+ * turns a dialog that appeared during the action into an explicit error
+ * instead of silent success. The close listener reverts the active page when
+ * it closes (a followed popup finishing its flow), so the session never
+ * strands the agent on a dead page.
+ *
+ * The typeof guard exists for the fake-launcher test seam — a real
+ * Playwright Page always implements on().
+ */
+function attachPageGuards(session: Session, page: Page): void {
+  if (typeof page.on !== "function") return;
+  page.on("dialog", (dialog: { dismiss: () => Promise<void> }) => {
+    session.dialogCount += 1;
+    void dialog.dismiss().catch(() => {});
+  });
+  page.on("close", () => {
+    if (session.page !== page) return;
+    // The active page closed — fall back to the most recent remaining page.
+    let fallback: Page | null = null;
+    try {
+      const pages = session.context.pages();
+      for (let i = pages.length - 1; i >= 0; i--) {
+        const candidate = pages[i] as Page;
+        if (candidate !== page && !candidate.isClosed()) {
+          fallback = candidate;
+          break;
+        }
+      }
+    } catch {
+      fallback = null;
+    }
+    if (fallback !== null) session.page = fallback;
+  });
+}
+
+/**
+ * Adopt a popup opened during the last act action (ticket T12): the session
+ * FOLLOWS the new page so the agent can snapshot and interact with it (the
+ * act result reports the popup's URL/title), older queued popups are closed,
+ * and the context's page count is capped so tabs cannot accumulate
+ * unreachable. Returns true when the active page changed.
+ */
+async function adoptPendingPopup(session: Session): Promise<boolean> {
+  const next = session.popupQueue.pop();
+  if (next === undefined) return false;
+  while (session.popupQueue.length > 0) {
+    const stale = session.popupQueue.shift();
+    if (stale !== undefined) await stale.close().catch(() => {});
+  }
+  if (next.isClosed()) return false;
+  session.page = next;
+  // Cap the context's page count: close the oldest non-active pages.
+  try {
+    const pages = session.context.pages();
+    while (pages.length > MAX_SESSION_PAGES) {
+      const oldest = pages.find((p) => p !== session.page && !p.isClosed());
+      if (oldest === undefined) break;
+      await oldest.close().catch(() => {});
+      pages.splice(pages.indexOf(oldest), 1);
+    }
+  } catch {
+    // best-effort cap — a wedged pages() read must not block the op
+  }
+  return true;
 }
 
 export interface FillSecretInput {
@@ -2241,15 +2707,32 @@ const PASSWORD_SELECTORS = ['input[type="password"]'];
 
 /**
  * Fills login-form credentials. Values must never appear in logs, errors or
- * responses: every fill goes through fillLocator, which rethrows a sanitized
+ * responses: every fill goes through fillHandle, which rethrows a sanitized
  * error because Playwright fill errors can echo the value.
  *
+ * Security model (tickets T4/T5/T6, 0.7.14 findings):
+ * - Every fill target is resolved to an ElementHandle bound to ONE document
+ *   (ticket T5): a lazy selector locator re-resolves after any await and
+ *   could land the secret in a navigated document/host. A handle detaches on
+ *   navigation instead, failing the fill closed. The live-host check runs
+ *   synchronously immediately before each injection, with no await between
+ *   the check and the fill call.
+ * - The target's own frame origin is verified against the main frame's
+ *   origin (ticket T4): a frame-qualified ref into a CROSS-ORIGIN iframe
+ *   never receives a secret — the Hub's allowed_domains check covers the
+ *   main frame only, so the navigator refuses cross-origin targets itself.
+ * - The generic fill searches every match of every selector (a hidden
+ *   honeypot no longer shadows the real field), across SAME-ORIGIN frames
+ *   only (ticket T6), and prefers a username/password pair that shares a
+ *   form/container so multi-form pages are not cross-filled.
+ * - The injected password is tracked for screenshot disclosure protection
+ *   only AFTER the fill succeeded, and the document marker is stamped after
+ *   the fill (ticket T5/T8): stamping before the fill opened an awaited
+ *   window between the host check and the injection, and a failed fill must
+ *   not arm the reveal scan.
+ *
  * The whole operation runs under the per-session lock with a backstop
- * timeout that taints the session, and the live-URL host check is re-run
- * IMMEDIATELY before each injection (atomically with the target-type check
- * under the same lock) — the page cannot navigate between validation and
- * fill through any navigator operation, and a page-initiated navigation
- * between the two checks fails the second check closed.
+ * timeout that taints the session.
  */
 export async function fillSecret(
   sessionId: string,
@@ -2272,6 +2755,9 @@ async function executeFillSecret(
   input: FillSecretInput,
 ): Promise<FillSecretResult> {
   if (session.closed) throw new UnknownSessionError();
+  // Follow a popup a previous action opened (ticket T12) — the fill targets
+  // the active page, exactly like the Hub's live-URL validation does.
+  await adoptPendingPopup(session);
   const { page } = session;
   const filled: string[] = [];
   const ref = input.ref;
@@ -2285,6 +2771,7 @@ async function executeFillSecret(
   // navigated elsewhere (client-side redirect, history.pushState, etc.).
   // Fail closed on any mismatch, non-HTTPS, wrong port, or unparseable URL.
   assertLiveHost(page, input.expectedHost);
+  const mainOrigin = mainFrameOrigin(page);
 
   // Ref without field is rejected — the Hub also checks this, but the
   // navigator enforces it as defense-in-depth. A ref without a field has no
@@ -2298,28 +2785,35 @@ async function executeFillSecret(
     if (value === undefined) {
       throw new NavigatorError(`no ${field} value provided`);
     }
-    const locator = page.locator(`aria-ref=${ref}`);
-    // Verify the target element type immediately before filling: a password
-    // value must only ever go into an <input type="password">, and a username
-    // must never go into a password input. This prevents a compromised or
-    // buggy page from tricking the fill into exposing the password in a
-    // text-visible field.
-    await assertFieldTargetType(locator, field);
-    // Atomic re-check immediately before injection — under the session
-    // lock no navigator operation can navigate in between, and a
-    // page-initiated navigation fails this second check closed.
-    assertLiveHost(page, input.expectedHost);
-    // Track the injected password for screenshot disclosure protection
-    // (RAM-only, never logged) and stamp the document marker so a later
-    // navigation can be detected.
+    // Resolve the aria-ref to an ElementHandle bound to the CURRENT document
+    // (ticket T5) — see the fillSecret doc above.
+    const handle = await page
+      .locator(`aria-ref=${ref}`)
+      .elementHandle({ timeout: FILL_TIMEOUT_MS })
+      .catch(() => null);
+    if (handle === null) {
+      throw new NavigatorError(
+        `cannot resolve target element for ${field}`,
+        "fill_target_unresolvable",
+      );
+    }
+    try {
+      // Type + same-origin verification on the resolved handle (tickets
+      // T4/T5): a password value must only ever go into an <input
+      // type="password"> in the SAME origin as the validated main frame.
+      await assertFillTarget(handle, field);
+      // Sync re-check immediately before injection — no await between this
+      // check and the fill call itself; a navigation during the fill
+      // detaches the handle and fails the fill closed.
+      assertLiveHost(page, input.expectedHost);
+      await fillHandle(handle, value, field);
+    } finally {
+      await handle.dispose().catch(() => {});
+    }
     if (field === "password") {
-      session.injectedPasswords.add(value);
-      // Phase 1: a live recording cannot be paused/masked retroactively, so a
-      // session that injected a password while recording never yields a video.
-      if (session.recordVideo) session.recordingSuppressed = true;
+      trackInjectedPassword(session, page, value);
       await stampDocumentMarker(session, page);
     }
-    await fillLocator(locator, value, field);
     filled.push(field);
     return { filled, status: "filled" };
   }
@@ -2328,34 +2822,65 @@ async function executeFillSecret(
   // Target-type validation runs in the generic branch too — a page
   // could name a password input "user_password" and the USERNAME_SELECTORS
   // would match it. Every generic fill target is type-checked before filling.
-  if (field === "username" || (field === undefined && username !== undefined)) {
-    if (username !== undefined) {
-      const target = await firstVisible(page, USERNAME_SELECTORS);
-      if (target !== null) {
-        await assertFieldTargetType(target, "username");
-        assertLiveHost(page, input.expectedHost);
-        await fillLocator(target, username, "username");
-        filled.push("username");
+  const wantUsername = field === "username" || (field === undefined && username !== undefined);
+  const wantPassword = field === "password" || (field === undefined && password !== undefined);
+
+  let usernameHandle: ElementHandle | null = null;
+  let passwordHandle: ElementHandle | null = null;
+  const spent: ElementHandle[] = [];
+
+  if (wantPassword && password !== undefined) {
+    const candidates = await visibleFillCandidates(page, PASSWORD_SELECTORS, mainOrigin);
+    spent.push(...candidates);
+    if (wantUsername && username !== undefined) {
+      // Prefer a password field whose own form/container holds a visible
+      // username field (same-form pairing, ticket T6).
+      for (const candidate of candidates) {
+        const paired = await pairedUsernameHandle(candidate, USERNAME_SELECTORS.join(","));
+        if (paired !== null) {
+          passwordHandle = candidate;
+          usernameHandle = paired;
+          break;
+        }
       }
     }
-  }
-  if (field === "password" || (field === undefined && password !== undefined)) {
-    if (password !== undefined) {
-      const target = await firstVisible(page, PASSWORD_SELECTORS);
-      if (target !== null) {
-        await assertFieldTargetType(target, "password");
-        assertLiveHost(page, input.expectedHost);
-        // Track the injected password for screenshot disclosure protection
-        // (RAM-only, never logged) and stamp the document marker.
-        session.injectedPasswords.add(password);
-        // Phase 1: suppress the recording of a session that filled a secret.
-        if (session.recordVideo) session.recordingSuppressed = true;
-        await stampDocumentMarker(session, page);
-        await fillLocator(target, password, "password");
-        filled.push("password");
-      }
+    if (passwordHandle === null && candidates.length > 0) {
+      passwordHandle = candidates[0] as ElementHandle;
     }
   }
+  if (usernameHandle === null && wantUsername && username !== undefined) {
+    const candidates = await visibleFillCandidates(page, USERNAME_SELECTORS, mainOrigin);
+    spent.push(...candidates);
+    if (candidates.length > 0) {
+      usernameHandle = candidates[0] as ElementHandle;
+    }
+  }
+
+  try {
+    if (usernameHandle !== null && username !== undefined) {
+      await assertFillTarget(usernameHandle, "username");
+      assertLiveHost(page, input.expectedHost);
+      await fillHandle(usernameHandle, username, "username");
+      filled.push("username");
+    }
+    if (passwordHandle !== null && password !== undefined) {
+      await assertFillTarget(passwordHandle, "password");
+      assertLiveHost(page, input.expectedHost);
+      await fillHandle(passwordHandle, password, "password");
+      filled.push("password");
+      trackInjectedPassword(session, page, password);
+      await stampDocumentMarker(session, page);
+    }
+  } finally {
+    for (const handle of spent) {
+      if (handle !== usernameHandle && handle !== passwordHandle) {
+        await handle.dispose().catch(() => {});
+      }
+    }
+    if (usernameHandle !== null) await usernameHandle.dispose().catch(() => {});
+    if (passwordHandle !== null) await passwordHandle.dispose().catch(() => {});
+  }
+
   if (filled.length > 0) {
     return { filled, status: "filled" };
   }
@@ -2393,30 +2918,94 @@ function assertLiveHost(page: Page, expectedHost: string): void {
   }
 }
 
-/**
- * Verifies the target element is the right kind of input for the field being
- * filled. Password values must ONLY go into <input type="password"> — the
- * type attribute is the sole trustworthy signal (no autocomplete fallback: a
- * malicious page could use <input type="text" autocomplete="current-password">
- * to receive a visible password). Username values must not go into password
- * inputs. Throws NavigatorError (sanitized) on mismatch — nothing is filled.
- */
-async function assertFieldTargetType(locator: Locator, field: SecretField): Promise<void> {
-  // Read the element's tag/type via a single evaluate. The navigator runs in
-  // Bun (no DOM lib types), so the callback uses plain property access on the
-  // element — Playwright serializes it to the browser where DOM types exist.
-  let info: { tag: string; type: string } | null = null;
+/** The main frame's origin — the reference for same-origin fill targets. */
+function mainFrameOrigin(page: Page): string {
   try {
-    info = await locator.evaluate((el) => {
-      const tag = el.tagName.toLowerCase();
-      const type = tag === "input" ? ((el as { type?: string }).type ?? "").toLowerCase() : "";
-      return { tag, type };
+    return new URL(page.url()).origin;
+  } catch {
+    throw new NavigatorError("cannot parse live page URL");
+  }
+}
+
+/**
+ * Record an injected password for screenshot disclosure protection and scope
+ * it to the receiving document (tickets T5/T8). Called only AFTER the fill
+ * succeeded: a failed fill must not arm the reveal scan, and the marker is
+ * stamped by the caller after this (stamping before the fill opened an
+ * awaited window between the host check and the injection).
+ */
+function trackInjectedPassword(session: Session, page: Page, value: string): void {
+  session.injectedPasswords.add(value);
+  // Phase 1: a live recording cannot be paused/masked retroactively, so a
+  // session that injected a password while recording never yields a video.
+  if (session.recordVideo) session.recordingSuppressed = true;
+  session.passwordPage = page;
+  session.injectedUrlScope = stripHash(page.url());
+}
+
+/**
+ * Verifies a fill target before injection (tickets T4/T5). The element must
+ * be the right kind of input for the field, and its frame must be SAME-ORIGIN
+ * with the top (main) frame — a frame-qualified ref into a cross-origin
+ * iframe must never receive a secret scoped to the main host (the Hub's
+ * allowed_domains check covers the main frame only). Password values must
+ * ONLY go into <input type="password"> — the type attribute is the sole
+ * trustworthy signal (no autocomplete fallback: a malicious page could use
+ * <input type="text" autocomplete="current-password"> to receive a visible
+ * password). Username values must not go into password inputs. The check
+ * runs on the resolved ElementHandle, which is bound to one document: a
+ * navigation detaches it instead of re-resolving in a new document.
+ * Throws NavigatorError (sanitized) on mismatch — nothing is filled.
+ *
+ * Same-origin is probed via the SOP, not via location.origin: reading the
+ * TOP frame's location is only allowed when this frame is same-origin with
+ * it. Unlike location.origin — which Firefox reports as "null" for
+ * about:blank / about:srcdoc frames that genuinely INHERIT the parent origin
+ * (review fix: the string comparison refused those same-origin frames and
+ * disagreed with frameOrigin) — the probe accepts inherited-origin frames,
+ * and still refuses cross-origin frames and sandboxed opaque-origin frames
+ * (whose top access throws), failing closed. `top` is [Unforgeable] on
+ * Window, so page JS cannot fake the probe.
+ */
+async function assertFillTarget(handle: ElementHandle, field: SecretField): Promise<void> {
+  // Read the element's tag/type and run the same-origin probe via a single
+  // evaluate. The navigator runs in Bun (no DOM lib types), so the callback
+  // uses plain property access — Playwright serializes it to the browser
+  // where DOM types exist. The evaluate runs in the element's own frame.
+  let info: { tag: string; type: string; sameOriginWithTop: boolean } | null = null;
+  try {
+    info = await handle.evaluate((el) => {
+      const node = el as unknown as { tagName?: string; type?: string };
+      const tag = (node.tagName ?? "").toLowerCase();
+      const g = globalThis as unknown as {
+        top?: { location?: { href?: string } } | null;
+      };
+      let sameOriginWithTop = false;
+      try {
+        const top = g.top;
+        // Cross-origin access to top.location.href throws a SecurityError;
+        // same-origin (including inherited-origin about:blank/srcdoc)
+        // frames read it fine. An absent top fails closed below.
+        void top?.location?.href;
+        sameOriginWithTop = top != null;
+      } catch {
+        sameOriginWithTop = false;
+      }
+      return {
+        tag,
+        type: tag === "input" ? (node.type ?? "").toLowerCase() : "",
+        sameOriginWithTop,
+      };
     });
   } catch {
     throw new NavigatorError(`cannot verify target element for ${field}`);
   }
   if (info === null) {
     throw new NavigatorError(`cannot verify target element for ${field}`);
+  }
+  if (info.sameOriginWithTop !== true) {
+    // Cross-origin (or unverifiable-origin) target — refuse. Fail closed.
+    throw new NavigatorError("fill target is in a cross-origin frame", "fill_cross_origin_target");
   }
 
   const isInput = info.tag === "input";
@@ -2439,18 +3028,115 @@ async function assertFieldTargetType(locator: Locator, field: SecretField): Prom
   }
 }
 
-async function firstVisible(page: Page, selectors: readonly string[]): Promise<Locator | null> {
-  for (const selector of selectors) {
-    const locator = page.locator(selector).first();
-    const visible = await locator.isVisible().catch(() => false);
-    if (visible) return locator;
+/** Max matches inspected per selector per frame during the generic fill. */
+const GENERIC_FILL_MAX_MATCHES_PER_SELECTOR = 8;
+/** Max visible candidates collected per field during the generic fill. */
+const GENERIC_FILL_MAX_CANDIDATES = 8;
+
+/**
+ * Collect visible fill candidates for the generic fill across SAME-ORIGIN
+ * frames only (tickets T6/T4). Every match of every selector is inspected —
+ * not just the first — so a hidden honeypot or collapsed template input no
+ * longer shadows the real visible field. Cross-origin frames are never
+ * searched: a secret scoped to the main host must not land in an untrusted
+ * frame. Returns resolved ElementHandles (bound to their documents).
+ */
+async function visibleFillCandidates(
+  page: Page,
+  selectors: readonly string[],
+  mainOrigin: string,
+): Promise<ElementHandle[]> {
+  const out: ElementHandle[] = [];
+  let frames: Frame[];
+  try {
+    frames = page.frames();
+  } catch {
+    return out;
   }
-  return null;
+  for (const frame of frames) {
+    if (out.length >= GENERIC_FILL_MAX_CANDIDATES) break;
+    let url: string;
+    try {
+      url = frame.url();
+    } catch {
+      continue;
+    }
+    const origin = frameOrigin(url, mainOrigin);
+    if (origin === null || origin !== mainOrigin) continue; // never cross-origin
+    for (const selector of selectors) {
+      if (out.length >= GENERIC_FILL_MAX_CANDIDATES) break;
+      let locator: Locator;
+      try {
+        locator = frame.locator(selector);
+      } catch {
+        continue;
+      }
+      for (
+        let i = 0;
+        i < GENERIC_FILL_MAX_MATCHES_PER_SELECTOR && out.length < GENERIC_FILL_MAX_CANDIDATES;
+        i++
+      ) {
+        const nth = locator.nth(i);
+        const visible = await nth.isVisible().catch(() => false);
+        if (!visible) continue;
+        const handle = await nth.elementHandle({ timeout: FILL_TIMEOUT_MS }).catch(() => null);
+        if (handle !== null) out.push(handle);
+      }
+    }
+  }
+  return out;
 }
 
-async function fillLocator(locator: Locator, value: string, field: string): Promise<void> {
+/**
+ * Find a username input belonging to the same form (or container) as the
+ * given password input (ticket T6 — cross-form pairing): the generic fill
+ * must not put the username into one form and the password into another.
+ * Returns null when no visible username field shares the container. The
+ * password element itself is excluded from the search, and VISIBILITY is
+ * checked inside the loop (review fix): a hidden honeypot username earlier
+ * in the same form must not shadow the visible field and push the fill into
+ * a cross-form fallback.
+ */
+async function pairedUsernameHandle(
+  password: ElementHandle,
+  usernameSelector: string,
+): Promise<ElementHandle | null> {
+  let jsHandle: JSHandle | null = null;
   try {
-    await locator.fill(value, { timeout: FILL_TIMEOUT_MS });
+    jsHandle = await password.evaluateHandle((el, selector) => {
+      const node = el as unknown as {
+        form?: { querySelectorAll?: (s: string) => ArrayLike<unknown> } | null;
+        parentElement?: { querySelectorAll?: (s: string) => ArrayLike<unknown> } | null;
+      };
+      const root = node.form ?? node.parentElement;
+      if (root == null || typeof root.querySelectorAll !== "function") return null;
+      const list = root.querySelectorAll(selector);
+      for (let i = 0; i < list.length; i++) {
+        const candidate = list[i] as { getClientRects?: () => { length: number } };
+        if (candidate === el) continue; // never pair a field with itself
+        const rects = candidate.getClientRects;
+        if (typeof rects !== "function") continue;
+        // Hidden honeypot/collapsed inputs have no client rects — skip them
+        // and keep looking for a visible username in the same container.
+        if (rects.call(candidate).length === 0) continue;
+        return candidate;
+      }
+      return null;
+    }, usernameSelector);
+  } catch {
+    return null;
+  }
+  const element = jsHandle.asElement();
+  if (element === null) {
+    await jsHandle.dispose().catch(() => {});
+    return null;
+  }
+  return element;
+}
+
+async function fillHandle(handle: ElementHandle, value: string, field: string): Promise<void> {
+  try {
+    await handle.fill(value, { timeout: FILL_TIMEOUT_MS });
   } catch {
     // Playwright fill errors can echo the value — rethrow without it.
     throw new NavigatorError(`fill failed for ${field}`);
@@ -2524,15 +3210,21 @@ function frameOrigin(url: string, mainOrigin: string): string | null {
 
 /**
  * Run the in-page reveal scan in every SAME-ORIGIN frame of the page, each
- * call bounded by the screenshot timeout. Read-only: the scan never mutates
- * the DOM.
+ * call bounded by `timeoutMs`. Read-only: the scan never mutates the DOM.
  *
  * Cross-origin frames NEVER receive the password values (Antigravity review
  * fix): a third-party iframe's page JS could hook String.prototype.includes
  * or array methods and steal the passwords passed as the evaluate argument.
  * Due to SOP, a cross-origin frame cannot read the injected password from
  * another frame's DOM anyway, so scanning it is unnecessary — the password
- * can only appear in the injection frame or same-origin frames.
+ * can only appear in the injection frame or same-origin frames (and after
+ * the fill_secret cross-origin fix, a secret is never injected into a
+ * cross-origin frame at all).
+ *
+ * `includePasswordInputs` (ticket T8) also checks password-input VALUES —
+ * used by the route-change reconciliation, which must prove a secret is
+ * gone from every control before dropping it. The screenshot gate leaves it
+ * off: a masked password input is not a reveal.
  *
  * Unlike the capture itself, a scan timeout does NOT taint the session — the
  * scan is advisory protection layered on top of the capture's own bounded
@@ -2542,7 +3234,12 @@ function frameOrigin(url: string, mainOrigin: string): string | null {
  * list (detached/crashed page), throw so the caller blocks the screenshot
  * rather than silently passing with zero results.
  */
-async function runRevealScan(page: Page, passwords: string[]): Promise<RevealScanResult[]> {
+async function runRevealScan(
+  page: Page,
+  passwords: string[],
+  includePasswordInputs = false,
+  timeoutMs: number = SCREENSHOT_TIMEOUT_MS,
+): Promise<RevealScanResult[]> {
   const frames = page.frames();
   if (frames.length === 0) {
     throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
@@ -2554,7 +3251,10 @@ async function runRevealScan(page: Page, passwords: string[]): Promise<RevealSca
   } catch {
     throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
   }
-  const request: RevealScanRequest = { passwords };
+  const request: RevealScanRequest = {
+    passwords,
+    ...(includePasswordInputs ? { includePasswordInputs: true } : {}),
+  };
   const results: RevealScanResult[] = [];
   for (const frame of frames) {
     // Cross-origin frames never receive the password values.
@@ -2562,7 +3262,7 @@ async function runRevealScan(page: Page, passwords: string[]): Promise<RevealSca
     if (origin === null || origin !== mainOrigin) continue;
     const result = await withTimeout(
       frame.evaluate(revealScanOp, request),
-      SCREENSHOT_TIMEOUT_MS,
+      timeoutMs,
       "screenshot reveal scan timed out",
       "screenshot_timeout",
     );
@@ -2704,12 +3404,15 @@ async function withScreenshotProtection<T>(
   body: (capture: (quality: number) => Promise<Buffer>) => Promise<T>,
 ): Promise<T> {
   if (session.closed) throw new UnknownSessionError();
-  const { page } = session;
 
   try {
-    // Drop injected passwords if the main-frame document changed since they
-    // were injected (a real navigation — not hash-only).
-    await clearInjectedPasswordsOnDocumentChange(session, page);
+    // Reconcile the injected-password set with the live document (real
+    // navigation, or a pushState route transition whose scan proves the
+    // secret is gone — ticket T8).
+    await reconcileInjectedPasswords(session);
+    // Follow a popup a previous action opened (ticket T12) before capturing.
+    await adoptPendingPopup(session);
+    const { page } = session;
 
     // Snapshot the password set for this capture. While non-empty, the
     // pre/post reveal scans run; the values never leave this process except

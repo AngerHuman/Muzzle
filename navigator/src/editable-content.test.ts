@@ -74,6 +74,7 @@ class FakeText extends FakeNode {
 class FakeEl extends FakeNode {
   override readonly nodeType = 1;
   isContentEditable = false;
+  tagName = "div";
   shadowRoot: FakeShadowRoot | null = null;
 
   attachShadow(): FakeShadowRoot {
@@ -95,6 +96,8 @@ class FakeShadowRoot extends FakeNode {
 
 class FakeDocument extends FakeNode {
   override readonly nodeType = 9;
+  designMode = "off";
+  documentElement: FakeEl | null = null;
 }
 
 function el(options: { editable?: boolean; text?: string; children?: FakeNode[] }): FakeEl {
@@ -442,6 +445,122 @@ describe("fail-closed shapes", () => {
     const doc = new FakeDocument();
     withDocument(doc, () => {
       expect(() => editableContentOp({ op: "clear" })).toThrow("stash key");
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// designMode and document structure — 0.7.14 test finding: with
+// document.designMode = "on" every element reports isContentEditable and the
+// old walk chose <html> as an editable host, then replaceChildren() detached
+// <head>/<body> before the capture. Now such documents are refused BEFORE
+// any mutation, and the root/head are never clear/scan targets.
+// ---------------------------------------------------------------------------
+
+describe("designMode and document structure", () => {
+  /** Builds the 0.7.14 repro shape: html (editable) > head + body (editable). */
+  function designModeDoc(): { doc: FakeDocument; html: FakeEl; head: FakeEl; body: FakeEl } {
+    const doc = new FakeDocument();
+    doc.designMode = "on";
+    const html = new FakeEl();
+    html.tagName = "html";
+    html.isContentEditable = true;
+    const head = new FakeEl();
+    head.tagName = "head";
+    head.isContentEditable = true;
+    head.append(new FakeText("title text"));
+    const body = new FakeEl();
+    body.tagName = "body";
+    body.isContentEditable = true;
+    body.append(new FakeText("page text"));
+    html.append(head, body);
+    doc.append(html);
+    doc.documentElement = html;
+    return { doc, html, head, body };
+  }
+
+  test("designMode=on: clear and scan throw BEFORE any mutation; restore still works", () => {
+    const { doc, html, head, body } = designModeDoc();
+    withDocument(doc, () => {
+      expect(() => editableContentOp({ op: "clear", stashKey: STASH })).toThrow(
+        "designMode document",
+      );
+      expect(() => editableContentOp({ op: "scan" })).toThrow("designMode document");
+      // Nothing was mutated: the document structure is fully intact.
+      expect(html.childNodes.length).toBe(2);
+      expect(head.textContent).toBe("title text");
+      expect(body.textContent).toBe("page text");
+      // Restore is exempt from the refusal (it must always be able to run).
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 0,
+      });
+    });
+  });
+
+  test("an editable document root is never chosen — the walk descends to the body editable", () => {
+    // <html contenteditable="true"> without designMode: the root reports
+    // editable, but emptying it would detach <body>. The root is descended
+    // into without an editability test, so the body-level editable is found.
+    const doc = new FakeDocument();
+    const html = new FakeEl();
+    html.tagName = "html";
+    html.isContentEditable = true;
+    const head = new FakeEl();
+    head.tagName = "head";
+    head.isContentEditable = true;
+    head.append(new FakeText("title text"));
+    const body = new FakeEl();
+    body.tagName = "body";
+    body.isContentEditable = true;
+    body.append(new FakeText("page secret"));
+    html.append(head, body);
+    doc.append(html);
+    doc.documentElement = html;
+
+    withDocument(doc, () => {
+      const cleared = editableContentOp({ op: "clear", stashKey: STASH });
+      // Only the body region is chosen — the root and head are untouched.
+      expect(cleared.cleared).toBe(1);
+      expect(html.childNodes.length).toBe(2);
+      expect(head.textContent).toBe("title text");
+      expect(body.textContent).toBe("");
+      // Scan sees nothing (body empty; head skipped; root not tested).
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      expect(restored).toEqual({ restored: 1, skipped: 0 });
+      expect(body.textContent).toBe("page secret");
+    });
+  });
+
+  test("head content is neither cleared nor scanned (the capture is body-scoped)", () => {
+    const doc = new FakeDocument();
+    const html = new FakeEl();
+    html.tagName = "html";
+    const head = new FakeEl();
+    head.tagName = "head";
+    head.isContentEditable = true;
+    head.append(new FakeText("editable head secret"));
+    const body = new FakeEl();
+    body.tagName = "body";
+    html.append(head, body);
+    doc.append(html);
+    doc.documentElement = html;
+
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 0 });
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(head.textContent).toBe("editable head secret");
+    });
+  });
+
+  test("a document without documentElement behaves exactly as before", () => {
+    // Fake documents in the older tests carry no documentElement — the
+    // structural guards must not change their behavior.
+    const doc = new FakeDocument();
+    doc.append(el({ editable: true, text: "secret" }));
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
     });
   });
 });

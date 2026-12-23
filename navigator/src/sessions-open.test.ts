@@ -228,6 +228,52 @@ describe("per-result size budget", () => {
     }
   });
 
+  test("T2: a CJK-heavy snapshot is measured in UTF-8 BYTES, not UTF-16 code units", async () => {
+    // 0.7.14 finding: JSON.stringify(raw).length counts UTF-16 code units,
+    // so a non-ASCII snapshot passed the navigator check while its UTF-8
+    // encoding blew the 128 KiB wire cap and hard-closed the tunnel. CJK
+    // chars are 1 code unit but 3 UTF-8 bytes — built from code points to
+    // keep the repository Latin-script-only (AGENTS.md).
+    const cjk = String.fromCodePoint(0x5b57);
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      // 50,000 chars -> 50,002 UTF-16 code units (fits 122,880) but
+      // 150,002 UTF-8 bytes (exceeds it).
+      snapshotText: cjk.repeat(50_000),
+      screenshotBytes: 0,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(controls) });
+    // The Hub per-result budget: OP_FRAME_MAX_BYTES (131072) - 8 KiB.
+    await openSession(openInput({ maxResultBytes: 122_880 }));
+    try {
+      await expect(snapshot("bs_open-test-1")).rejects.toMatchObject({
+        code: "snapshot_too_large",
+      });
+      expect(sessionCount()).toBe(1); // refused, not tainted
+    } finally {
+      await closeSession("bs_open-test-1");
+    }
+  });
+
+  test("T2: the same CJK snapshot is returned when the budget covers its UTF-8 bytes", async () => {
+    const cjk = String.fromCodePoint(0x5b57);
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: cjk.repeat(50_000),
+      screenshotBytes: 0,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(controls) });
+    await openSession(openInput({ maxResultBytes: 200_000 }));
+    try {
+      const { snapshot: out } = await snapshot("bs_open-test-1");
+      expect(out.length).toBe(50_000);
+    } finally {
+      await closeSession("bs_open-test-1");
+    }
+  });
+
   test("a screenshot over the budget is refused with screenshot_too_large", async () => {
     const controls: FakeBrowserControls = {
       browserClosed: false,
@@ -358,7 +404,20 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
       locator: (sel: string) =>
         sel.startsWith("aria-ref=")
           ? {
-              evaluate: async () => ({ tag: "input", type: "password" }),
+              evaluate: async () => ({
+                tag: "input",
+                type: "password",
+                sameOriginWithTop: true,
+              }),
+              elementHandle: async () => ({
+                evaluate: async () => ({
+                  tag: "input",
+                  type: "password",
+                  sameOriginWithTop: true,
+                }),
+                fill: async () => {},
+                dispose: async () => {},
+              }),
               fill: async () => {},
             }
           : { ariaSnapshot: async () => "" },
@@ -424,7 +483,20 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
       locator: (sel: string) =>
         sel.startsWith("aria-ref=")
           ? {
-              evaluate: async () => ({ tag: "input", type: "password" }),
+              evaluate: async () => ({
+                tag: "input",
+                type: "password",
+                sameOriginWithTop: true,
+              }),
+              elementHandle: async () => ({
+                evaluate: async () => ({
+                  tag: "input",
+                  type: "password",
+                  sameOriginWithTop: true,
+                }),
+                fill: async () => {},
+                dispose: async () => {},
+              }),
               fill: async () => {},
             }
           : { ariaSnapshot: async () => "" },
@@ -496,7 +568,20 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
       locator: (sel: string) =>
         sel.startsWith("aria-ref=")
           ? {
-              evaluate: async () => ({ tag: "input", type: "password" }),
+              evaluate: async () => ({
+                tag: "input",
+                type: "password",
+                sameOriginWithTop: true,
+              }),
+              elementHandle: async () => ({
+                evaluate: async () => ({
+                  tag: "input",
+                  type: "password",
+                  sameOriginWithTop: true,
+                }),
+                fill: async () => {},
+                dispose: async () => {},
+              }),
               fill: async () => {},
             }
           : { ariaSnapshot: async () => "" },
@@ -1493,6 +1578,12 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     onAction?: (action: string) => void;
     /** Tag/type the fill target-type check reads. */
     fieldInfo?: { tag: string; type: string };
+    /** Set false to model a cross-origin fill target (default: same-origin). */
+    fieldSameOrigin?: boolean;
+    /** Whether the fill target reports isContentEditable (act fill gate). */
+    fieldEditable?: boolean;
+    /** Recorded fill values (selector, value) via the handle path. */
+    fillValues?: Array<{ selector: string; value: string }>;
     /** Viewport reported by page.viewportSize(); undefined = default 1280x720, null = no fixed viewport. */
     viewport?: { width: number; height: number } | null;
     /** window.innerWidth/innerHeight the page.evaluate fallback reads (noViewport mode). */
@@ -1510,7 +1601,25 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
   function makeStateFakeBrowser(state: FakePageState): Browser {
     const g = globalThis as unknown as Record<string, unknown>;
 
+    const fieldInfo = () => ({
+      ...(state.fieldInfo ?? { tag: "input", type: "text" }),
+      sameOriginWithTop: state.fieldSameOrigin !== false,
+      editable: state.fieldEditable === true,
+    });
+
+    /** A fake ElementHandle — the fill path resolves targets to handles. */
+    const makeHandle = (selector: string) => ({
+      evaluate: async () => fieldInfo(),
+      evaluateHandle: async () => ({ asElement: () => null, dispose: async () => {} }),
+      fill: async (value: string) => {
+        state.fillValues?.push({ selector, value });
+        state.onAction?.("fill");
+      },
+      dispose: async () => {},
+    });
+
     const frame = {
+      url: () => state.url,
       evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
         // Run the real in-page function against a fake document, like
         // Playwright would inside the browser.
@@ -1527,16 +1636,19 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
           else g.document = previous;
         }
       },
+      locator: (selector: string) => locatorStub(selector),
     };
     const locatorStub = (selector: string) => ({
       ariaSnapshot: async () => '- heading "Fake"',
-      first: () => ({
-        isVisible: async () => state.visible?.[selector] === true,
-        evaluate: async () => state.fieldInfo ?? { tag: "input", type: "text" },
-        fill: async () => {},
+      first: () => locatorStub(selector),
+      nth: (i: number) => ({
+        isVisible: async () => (i === 0 ? state.visible?.[selector] === true : false),
+        elementHandle: async () =>
+          i === 0 && state.visible?.[selector] === true ? makeHandle(selector) : null,
       }),
       isVisible: async () => state.visible?.[selector] === true,
-      evaluate: async () => state.fieldInfo ?? { tag: "input", type: "text" },
+      evaluate: async () => fieldInfo(),
+      elementHandle: async () => (state.visible?.[selector] === true ? makeHandle(selector) : null),
       click: async () => state.onAction?.("click"),
       fill: async () => state.onAction?.("fill"),
       pressSequentially: async () => state.onAction?.("type"),
@@ -1982,6 +2094,8 @@ describe("screenshot disclosure protection", () => {
     passwordVisible: boolean;
     /** Whether the generic username selector matches a visible input. */
     usernameVisible: boolean;
+    /** Whether an aria-ref locator resolves to a visible element (ref fills). */
+    ariaRefVisible?: boolean;
     /** Current page URL. */
     url: string;
     /** Screenshot buffer size in bytes. */
@@ -2008,6 +2122,23 @@ describe("screenshot disclosure protection", () => {
       const fnStr = fn.toString();
       const argStr = arg === undefined ? "undefined" : JSON.stringify(arg);
       return vm.runInContext(`(${fnStr})(${argStr})`, currentContext);
+    };
+
+    /** A fake ElementHandle — the fill path resolves targets to handles. */
+    const makeHandle = () => ({
+      evaluate: async () => ({ ...state.fieldInfo, sameOriginWithTop: true }),
+      evaluateHandle: async () => ({ asElement: () => null, dispose: async () => {} }),
+      fill: async (value: string) => {
+        state.fillValues.push(value);
+      },
+      dispose: async () => {},
+    });
+
+    const isSelectorVisible = (selector: string): boolean => {
+      if (selector.startsWith("aria-ref=")) return state.ariaRefVisible === true;
+      if (selector === 'input[type="password"]') return state.passwordVisible;
+      if (selector === 'input[autocomplete="username"]') return state.usernameVisible;
+      return false;
     };
 
     const makeFrame = (
@@ -2040,12 +2171,13 @@ describe("screenshot disclosure protection", () => {
 
     const locatorStub = (selector: string) => ({
       first: () => locatorStub(selector),
-      isVisible: async () => {
-        if (selector === 'input[type="password"]') return state.passwordVisible;
-        if (selector === 'input[autocomplete="username"]') return state.usernameVisible;
-        return false;
-      },
-      evaluate: async () => state.fieldInfo,
+      nth: (i: number) => ({
+        isVisible: async () => (i === 0 ? isSelectorVisible(selector) : false),
+        elementHandle: async () => (i === 0 && isSelectorVisible(selector) ? makeHandle() : null),
+      }),
+      isVisible: async () => isSelectorVisible(selector),
+      evaluate: async () => ({ ...state.fieldInfo, sameOriginWithTop: true }),
+      elementHandle: async () => (isSelectorVisible(selector) ? makeHandle() : null),
       fill: async (value: string) => {
         state.fillValues.push(value);
       },
@@ -2460,12 +2592,22 @@ describe("screenshot disclosure protection", () => {
   });
 
   test("FIX 5: empty page.frames() fails closed with screenshot_blocked_sensitive", async () => {
-    const state = makeState({ framesOverride: "empty" });
+    // The password is injected via the ref+field path (the generic path
+    // searches page.frames(), which is empty here — a detached page has no
+    // fillable targets either), then the screenshot gate must fail closed
+    // because the reveal scan cannot enumerate any frame.
+    const state = makeState({ framesOverride: "empty", ariaRefVisible: true });
     addPasswordInput(state, PASSWORD, "password");
     configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
     await openSession(openInput());
     try {
-      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
       await expect(screenshot(SESSION)).rejects.toMatchObject({
         code: "screenshot_blocked_sensitive",
       });
@@ -2573,7 +2715,20 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
       locator: (selector: string) =>
         selector.startsWith("aria-ref=")
           ? {
-              evaluate: async () => ({ tag: "input", type: "password" }),
+              evaluate: async () => ({
+                tag: "input",
+                type: "password",
+                sameOriginWithTop: true,
+              }),
+              elementHandle: async () => ({
+                evaluate: async () => ({
+                  tag: "input",
+                  type: "password",
+                  sameOriginWithTop: true,
+                }),
+                fill: async () => {},
+                dispose: async () => {},
+              }),
               fill: async () => {},
             }
           : { ariaSnapshot: async () => '- heading "Fake"' },
