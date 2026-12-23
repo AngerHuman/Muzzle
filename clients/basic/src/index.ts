@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig } from "./config";
+import { messageOf } from "./egress/utils";
 import { collectPosture } from "./exclave/posture";
 import { createExclaveSession, type ExclaveSession } from "./exclave/session";
 import { createExecdClient } from "./execd/client";
@@ -52,6 +53,29 @@ import { BUILD_VERSION, isVersionInvocation } from "./version";
 function log(msg: string) {
   console.error(`[muzzle-mcp] ${msg}`);
 }
+
+// Last-resort crash diagnostics for the stdio server. Reported symptom
+// (Hermes v0.7.2, session bs_55d025af-c262-4aff-b55b-31bae3eb997e):
+// browser_close on a challenge page killed the whole muzzle-mcp process.
+// The Hub/op error path itself is contained (every failure becomes a
+// -32000 answer); the plausible kill vector is a fire-and-forget async in
+// the local egress teardown that browser_close triggers (EgressManager
+// refill/serveConnect) rejecting into the void — with no process-level
+// handler, one unhandled rejection terminates the process.
+//
+// - unhandledRejection: log and SURVIVE. A wedged teardown must not kill
+//   the MCP process mid-conversation; the rejection is diagnosable in the
+//   log instead of being silent death.
+// - uncaughtException: log, then exit non-zero — continuing after an
+//   uncaught exception is not safe, so the default semantics are preserved
+//   while leaving a diagnosable trace.
+process.on("unhandledRejection", (reason) => {
+  log(`unhandled rejection (survived): ${messageOf(reason)}`);
+});
+process.on("uncaughtException", (error) => {
+  log(`uncaught exception: ${messageOf(error)}`);
+  process.exit(1);
+});
 
 // `--version` prints the product version this binary was built with and exits,
 // before the state exists: no config read, no mTLS session, no stdin. It is the
@@ -341,7 +365,11 @@ async function tryActivate(): Promise<void> {
 // read loop is suspended on stdin, because anything Bun has already buffered
 // from the client would not survive the image swap.
 const activationTimer = setInterval(() => {
-  void tryActivate();
+  // Fire-and-forget with a caught rejection: an activation failure must
+  // never become an unhandled rejection that kills the stdio process.
+  void tryActivate().catch((error) => {
+    log(`activation timer error: ${messageOf(error)}`);
+  });
 }, 500);
 activationTimer.unref?.();
 
@@ -373,30 +401,57 @@ for await (const line of readLines(Bun.stdin.stream(), {
     continue;
   }
 
-  const response = await handler.handle(msg);
-  if (response) console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
+  // The in-order branch is guarded per message: a handler bug or a
+  // stdout failure (EPIPE on a disconnected client) answers an error (when
+  // the request carries an id) instead of killing the process.
+  try {
+    const response = await handler.handle(msg);
+    if (response) console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
+  } catch (error) {
+    log(`request handling failed: ${messageOf(error)}`);
+    if (msg.id !== undefined) {
+      try {
+        console.log(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32000, message: "internal error" },
+          }),
+        );
+      } catch {
+        // stdout is gone — nothing left to answer into.
+      }
+    }
+  }
 }
 
 // stdin closed: the agent is gone. Abort the in-flight tools/call and give
 // them a grace period to wind down, then stop the session so its timers and
 // sockets do not keep the process alive, and wait for the closing BYE to
-// leave the kernel before exiting.
-clearInterval(activationTimer);
-updater?.stop();
-api.stopAllEgress?.("stdin_closed");
-handler.abortAll("stdin_closed");
-// The grace matches the executor's own SIGTERM→SIGKILL window plus the
-// abort backstop, so a cancelled sudo_exec can still be reaped (and its
-// final result reported) before the process exits.
-// F29: `sudo.report` rows are fire-and-forget and outlive the tools/call
-// tasks that spawned them; drain them inside the same window, or the audit
-// row dies with the process while its op is still waiting for the Hub.
-const reportDrains = tools
-  .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
-  .map((tool) => tool.drainPendingReports());
-await Promise.race([
-  Promise.allSettled([Promise.allSettled(pendingCalls), ...reportDrains]),
-  Bun.sleep(6_000),
-]);
-await session.stop();
-process.exit(0);
+// leave the kernel before exiting. The whole sequence is guarded: a failure
+// on the way out must not skip the exit (a hung shutdown is worse than a
+// noisy one) — the process always leaves with code 0 on stdin EOF.
+try {
+  clearInterval(activationTimer);
+  updater?.stop();
+  api.stopAllEgress?.("stdin_closed");
+  handler.abortAll("stdin_closed");
+  // The grace matches the executor's own SIGTERM→SIGKILL window plus the
+  // abort backstop, so a cancelled sudo_exec can still be reaped (and its
+  // final result reported) before the process exits.
+  // F29: `sudo.report` rows are fire-and-forget and outlive the tools/call
+  // tasks that spawned them; drain them inside the same window, or the audit
+  // row dies with the process while its op is still waiting for the Hub.
+  const reportDrains = tools
+    .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
+    .map((tool) => tool.drainPendingReports());
+  await Promise.race([
+    Promise.allSettled([Promise.allSettled(pendingCalls), ...reportDrains]),
+    Bun.sleep(6_000),
+  ]);
+  await session.stop();
+} catch (error) {
+  log(`shutdown error: ${messageOf(error)}`);
+} finally {
+  process.exit(0);
+}

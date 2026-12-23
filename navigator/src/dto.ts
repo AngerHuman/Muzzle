@@ -27,8 +27,13 @@ import {
 export const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 /** Navigation target: https origin (host[:port]) with optional path/query/fragment, no credentials, no whitespace. */
 export const NAVIGATE_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
-/** Aria snapshot ref, e.g. "e12". */
-export const ARIA_REF_RE = /^e[0-9]+$/;
+/**
+ * Aria snapshot ref, e.g. "e12". Refs inside a (cross-origin) iframe are
+ * frame-qualified by Playwright ("f1e2" — frame 1, ref 2); the aria snapshot
+ * of the body pierces iframe documents, so challenge widgets living in an
+ * iframe (Cloudflare Turnstile) are addressable through the same ref flow.
+ */
+export const ARIA_REF_RE = /^(?:f[0-9]+)?e[0-9]+$/;
 /** Per-session egress token: 256 bits, hex-encoded. */
 export const EGRESS_TOKEN_RE = /^[0-9a-f]{64}$/;
 /** Hub boot id: randomUUID() generated once per Hub process. */

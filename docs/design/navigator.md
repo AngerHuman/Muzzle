@@ -486,11 +486,13 @@ path, no hook needed.
 
 `browser.open` → `{sessionId}` (the egress grant rides only inside the
 internal op result — see "The grant and its lifecycle") ·
-`browser.navigate {sessionId, url}` ·
-`browser.snapshot {sessionId}` → aria snapshot with `eN` refs ·
-`browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` ·
+`browser.navigate {sessionId, url}` → `{url, title, challenge}` ·
+`browser.snapshot {sessionId}` → aria snapshot with `eN` refs (frame-qualified
+`fNeN` inside iframes) + `challenge` ·
+`browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` →
+`{ok, url, title, urlChanged}` (post-action state) ·
 `browser.fill_secret {sessionId, secretKey, ref?, field?}` → the filled field
-NAMES, never values ·
+NAMES, never values, plus `status` (`filled` / `no_form` / `challenge`) ·
 `browser.screenshot {sessionId}` → `image/jpeg` base64 (see the exposure
 limitation under "MCP tools") · `browser.close {sessionId}`.
 
@@ -543,15 +545,15 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                  | Args                                     | Returns                          |
-| --------------------- | ---------------------------------------- | -------------------------------- |
-| `browser_open`        | `{}`                                     | `{sessionId}`                    |
-| `browser_navigate`    | `{sessionId, url}`                       | `{url, title}`                   |
-| `browser_snapshot`    | `{sessionId}`                            | `{snapshot}` (aria, `eN` refs)   |
-| `browser_act`         | `{sessionId, action, ref?, text?, key?}` | `{ok}`                           |
-| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`   | `{filled: [field names]}`        |
-| `browser_screenshot`  | `{sessionId}`                            | MCP `image` content block (JPEG) |
-| `browser_close`       | `{sessionId}`                            | `{ok: true}`                     |
+| Tool                  | Args                                     | Returns                                           |
+| --------------------- | ---------------------------------------- | ------------------------------------------------- |
+| `browser_open`        | `{}`                                     | `{sessionId}`                                     |
+| `browser_navigate`    | `{sessionId, url}`                       | `{url, title, challenge?}`                        |
+| `browser_snapshot`    | `{sessionId}`                            | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs) |
+| `browser_act`         | `{sessionId, action, ref?, text?, key?}` | `{ok, url?, title?, urlChanged?}`                 |
+| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`   | `{filled, status?, challenge?}`                   |
+| `browser_screenshot`  | `{sessionId}`                            | MCP `image` content block (JPEG)                  |
+| `browser_close`       | `{sessionId}`                            | `{ok: true}`                                      |
 
 - **Listing is static, calls are fail-closed.** The tools always appear in
   `tools/list` (same pattern as the secrets tools). A Hub that did not
@@ -599,8 +601,12 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 - **No tools exist** for cookies, storage, CDP, evaluate, network interception,
   `file://`, arbitrary selectors, or downloads — the action-only whitelist is
   the entire surface. `browser_fill_secret` returns field names only, never
-  values; descriptions warn the agent to close sessions and that MFA/CAPTCHA
-  returns `human_required`.
+  values, plus a `status` that distinguishes `no_form` from `challenge` (an
+  anti-bot interstitial is showing). `human_required` is produced ONLY for
+  secrets carrying MFA/TOTP material — there is no human-takeover flow; the
+  agent completes challenge pages itself via `browser_act` on the snapshot
+  refs (the navigator launches with `humanize: true`, and iframe refs are
+  frame-qualified `fNeN`, so the Turnstile checkbox is clickable).
 
 ## Verification
 
@@ -670,16 +676,30 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   `: |`/`: >`, bare-colon parents) have their indented subtrees redacted —
   original value lines are never returned. Contenteditable text renders
   byte-identically to static text (`- generic [ref=eN]: text`), so no string
-  rule can distinguish it — when the page carries non-empty editable content
-  (or editability cannot be verified) the navigator REFUSES the snapshot with
-  the structured error `snapshot_unredactable` (mapped through the Hub to the
-  op error of the same name) instead of risking a leak. Full
-  multiline/contenteditable value-redaction coverage is tracked in ticket
+  rule can distinguish it — instead the snapshot operation briefly EMPTIES
+  the editable regions in the page around the capture (atomic per-frame
+  clear, original child nodes stashed and re-appended afterwards, shadow
+  roots included, restore guarded against clobbering content added during
+  the window) and refuses the snapshot with the structured error
+  `snapshot_unredactable` (mapped through the Hub to the op error of the
+  same name) whenever the clear or the post-capture verification scan cannot
+  run or finds content that reappeared mid-capture. Ticket
   `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4` ("Navigator:
-  snapshot redaction for multiline and contenteditable values"); until it
-  lands, pages with rich-text editors cannot be snapshotted (fail-closed).
-  The redaction mechanism is documented in
+  snapshot redaction for multiline and contenteditable values") is thereby
+  addressed; the mechanism, threat model and documented boundaries live in
+  `navigator/src/editable-content.ts` and
   [navigator/README.md](../navigator/README.md) ("Security notes").
+- **Challenge/interstitial recognition**: navigate, snapshot and fill_secret
+  carry a `challenge` state (`{detected, kind}` — cloudflare / anubis /
+  generic; `detected: true, kind: null` means the scan could not verify the
+  page, fail-closed) produced by an in-page marker scan (only the matched
+  kind leaves the browser — page text never reaches the navigator process).
+  `browser.act` returns the post-action `{ok, url, title, urlChanged}` so the
+  agent gets feedback instead of a bare `{ok:true}`, and `fill_secret`
+  distinguishes `no_form` from `challenge` instead of answering a blind
+  `{filled: []}`. The agent completes challenges itself in the same session
+  (Turnstile checkbox via its frame-qualified `fNeN` ref; the launch runs
+  `humanize: true`) — human takeover remains out of scope.
 
 ## Follow-ups (explicitly NOT in this change)
 

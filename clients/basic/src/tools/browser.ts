@@ -45,8 +45,8 @@ import { Tool } from ".";
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const SESSION_ID_MESSAGE =
   "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores";
-const REF_RE = /^e[0-9]+$/;
-const REF_MESSAGE = "ref must look like e12 (a snapshot ref)";
+const REF_RE = /^(?:f[0-9]+)?e[0-9]+$/;
+const REF_MESSAGE = "ref must look like e12 (or f1e2 inside an iframe) — a snapshot ref";
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
 const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
 const URL_MESSAGE = "url must be an https:// URL without credentials";
@@ -194,8 +194,13 @@ export class BrowserOpenTool extends Tool {
 export class BrowserNavigateTool extends Tool {
   name = "browser_navigate";
   description =
-    "Navigate a browser session to an https:// URL. Returns {url, title} of the final page. " +
-    "Egress targets are enforced by the exclave policy dialer (HTTPS port 443, public IPs only).";
+    "Navigate a browser session to an https:// URL. Egress targets are enforced by the exclave policy dialer " +
+    "(HTTPS port 443, public IPs only); a refused CONNECT surfaces back as not_allowed. " +
+    "Returns {url, title} of the final page plus " +
+    "challenge state: {detected, kind} when an anti-bot interstitial is showing (cloudflare / anubis / " +
+    "generic; kind null with detected true means the scan could not verify the page). " +
+    "On a challenge page, take a browser_snapshot and complete the challenge with browser_act " +
+    "(e.g. click the Turnstile checkbox ref inside its iframe) instead of retrying the navigation.";
   inputSchema = {
     type: "object",
     properties: {
@@ -225,7 +230,10 @@ export class BrowserSnapshotTool extends Tool {
   name = "browser_snapshot";
   description =
     "Get the aria snapshot of the current page: roles, names and eN refs for browser_act/browser_fill_secret. " +
-    "Input values are redacted by the navigator; cookies and secret values never appear.";
+    "Refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2. " +
+    "Input values are redacted by the navigator and editable (contenteditable) regions are captured " +
+    "empty and restored afterwards — typed values never appear; cookies and secret values never appear. " +
+    "Also returns the challenge state of the page ({detected, kind}).";
   inputSchema = {
     type: "object",
     properties: {
@@ -248,9 +256,14 @@ export class BrowserSnapshotTool extends Tool {
 export class BrowserActTool extends Tool {
   name = "browser_act";
   description =
-    "Perform one action on a snapshot ref (eN from browser_snapshot): " +
+    "Perform one action on a snapshot ref (eN from browser_snapshot, or fNeN inside an iframe): " +
     "click (ref), fill (ref+text), type (ref+text), press (ref+key). " +
-    "Action-only whitelist — no arbitrary selectors, no JavaScript evaluation.";
+    "Action-only whitelist — no arbitrary selectors, no JavaScript evaluation. " +
+    "Returns {ok, url, title, urlChanged}: the page state after the action. " +
+    "A click-initiated navigation may still be in flight when urlChanged is read — " +
+    "take a browser_snapshot to observe the result. " +
+    "Use this to complete anti-bot challenges yourself (e.g. click the Turnstile " +
+    '"Verify you are human" checkbox ref) — there is no human-takeover flow.';
   inputSchema = {
     type: "object",
     properties: {
@@ -262,7 +275,8 @@ export class BrowserActTool extends Tool {
       },
       ref: {
         type: "string",
-        description: "Snapshot ref (e.g. e12) from browser_snapshot; required for all actions",
+        description:
+          "Snapshot ref from browser_snapshot; required for all actions. Main-frame refs look like e12; refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2",
       },
       text: {
         type: "string",
@@ -292,19 +306,27 @@ export class BrowserActTool extends Tool {
 /**
  * `browser_fill_secret` — fill a login form from a vault secret, addressed by
  * its key name. The Hub resolves the secret (local vault or external
- * provider-bound), checks the opt-in and the session's allowed domains, and
- * sends only the username/password fields to the navigator. Values are never
- * returned — only the list of filled field names. TOTP/MFA answers
- * `human_required`.
+ * provider-bound), checks the secret's own `allowed_domains` policy against
+ * the session's live host, and sends only the username/password fields to the
+ * navigator. Values are never
+ * returned — only the list of filled field names plus a status. Secrets
+ * carrying MFA/TOTP material are refused with human_required; there is NO
+ * human-takeover flow — anti-bot challenges are completed by the agent itself
+ * via browser_act on the snapshot refs.
  */
 export class BrowserFillSecretTool extends Tool {
   name = "browser_fill_secret";
   description =
     "Fill a login form from a secret addressed by its key name (secretKey). " +
-    "The Hub resolves the secret (local vault or external provider), checks opt-in and allowed domains, " +
-    "and fills matching username/password inputs — values are never returned, only {filled: [field names]}. " +
+    "The Hub resolves the secret (local vault or external provider) and checks the secret's own " +
+    "allowed_domains policy against the session's live host, " +
+    "and fills matching username/password inputs — values are never returned. " +
+    'Returns {filled: [field names], status}: status is "filled", "no_form" (no matching input on ' +
+    'the page), or "challenge" (an anti-bot interstitial is showing — complete it with browser_act ' +
+    "on the snapshot refs, then retry the fill). " +
     "Optionally target a specific snapshot input with ref+field. " +
-    "MFA/CAPTCHA steps return human_required — a human must complete them.";
+    "Secrets carrying MFA/TOTP material are refused with human_required; CAPTCHA/challenge pages are " +
+    "NOT handed to a human — the agent completes them itself via browser_act.";
   inputSchema = {
     type: "object",
     properties: {
@@ -315,7 +337,8 @@ export class BrowserFillSecretTool extends Tool {
       },
       ref: {
         type: "string",
-        description: "Optional snapshot ref (eN) to target a specific input; requires field",
+        description:
+          "Optional snapshot ref (eN, or fNeN inside an iframe) to target a specific input; requires field",
       },
       field: {
         type: "string",

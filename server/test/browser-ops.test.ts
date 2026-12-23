@@ -1134,3 +1134,120 @@ describe("forced termination on policy/credential changes", () => {
     expect(stack.navigator.closeCalls).not.toContain(opened.sessionId);
   });
 });
+
+describe("challenge state and post-action feedback pass-through", () => {
+  test("navigate and snapshot pass the navigator's challenge state through", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.challengeState = { detected: true, kind: "cloudflare" };
+
+    const nav = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    expect(nav.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(nav.result.challenge).toEqual({ detected: true, kind: "cloudflare" });
+
+    const snap = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
+    expect(snap.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(snap.result.challenge).toEqual({ detected: true, kind: "cloudflare" });
+  });
+
+  test("a clean page answers the clean challenge state", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const nav = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    expect(nav.result.challenge).toEqual({ detected: false, kind: null });
+  });
+
+  test("act returns the post-action page state instead of a bare ok", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    stack.navigator.actResult = {
+      url: "https://login.test/after",
+      title: "After",
+      urlChanged: true,
+    };
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.ok).toBe(true);
+    expect(res.result.url).toBe("https://login.test/after");
+    expect(res.result.title).toBe("After");
+    expect(res.result.urlChanged).toBe(true);
+  });
+
+  test("act accepts a frame-qualified ref (iframe challenge widget)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "f1e2",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    // The navigator received the frame-qualified ref verbatim.
+    const actBody = stack.navigator.requests.find((r) => r.path.endsWith("/act"))?.body as {
+      ref?: string;
+    };
+    expect(actBody.ref).toBe("f1e2");
+    const bad = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "f1xe2",
+    });
+    expect(bad.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(bad.code).toBe("bad_request");
+  });
+
+  test("fill_secret passes the challenge status through (not a blind empty fill)", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    stack.navigator.fillFilled = [];
+    stack.navigator.fillOutcome = {
+      status: "challenge",
+      challenge: { detected: true, kind: "cloudflare" },
+    };
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.filled).toEqual([]);
+    expect(res.result.status).toBe("challenge");
+    expect(res.result.challenge).toEqual({ detected: true, kind: "cloudflare" });
+  });
+
+  test("fill_secret with no form answers status no_form", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    stack.navigator.fillFilled = [];
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.status).toBe("no_form");
+    expect(res.result.challenge).toBeUndefined();
+  });
+});

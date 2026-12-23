@@ -37,6 +37,26 @@ export interface FakeNavigator {
   failClose: boolean;
   /** Per-session live URL, set by navigate and returned by the url route. */
   sessionUrls: Map<string, string>;
+  /**
+   * Challenge state the navigate/snapshot routes answer with. Null (the
+   * default) answers the clean state {detected: false, kind: null}.
+   */
+  challengeState: { detected: boolean; kind: string | null } | null;
+  /**
+   * Extra fields the act route merges into its answer (post-action state).
+   * Null (the default) answers the current URL, "Fake Title", urlChanged false.
+   */
+  actResult: { url?: string; title?: string | null; urlChanged?: boolean } | null;
+  /**
+   * Outcome the fill-secret route answers when nothing was filled.
+   * Null (the default) answers status "no_form".
+   */
+  fillOutcome: { status: string; challenge?: { detected: boolean; kind: string | null } } | null;
+  /**
+   * Override for the filled list the fill-secret route answers (default:
+   * computed from the request body's username/password fields).
+   */
+  fillFilled: string[] | null;
   stop: () => Promise<void>;
 }
 
@@ -50,6 +70,13 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     openGate: null as Promise<void> | null,
     failNavigateCode: null as string | null,
     failClose: false,
+    challengeState: null as { detected: boolean; kind: string | null } | null,
+    actResult: null as { url?: string; title?: string | null; urlChanged?: boolean } | null,
+    fillOutcome: null as {
+      status: string;
+      challenge?: { detected: boolean; kind: string | null };
+    } | null,
+    fillFilled: null as string[] | null,
   };
   const sessions = new Set<string>();
   const sessionUrls = new Map<string, string>();
@@ -115,6 +142,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               ok: true,
               url: targetUrl,
               title: "Fake Title",
+              challenge: state.challengeState ?? { detected: false, kind: null },
             });
           }
           case "url":
@@ -126,16 +154,36 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
             return Response.json({
               ok: true,
               snapshot: '- heading "Fake"\n- textbox "user" [ref=e1]',
+              challenge: state.challengeState ?? { detected: false, kind: null },
             });
           case "act":
-            return Response.json({ ok: true });
+            return Response.json({
+              ok: true,
+              url: sessionUrls.get(sessionId) ?? "about:blank",
+              title: "Fake Title",
+              urlChanged: false,
+              ...(state.actResult ?? {}),
+            });
           case "fill-secret": {
             fillBodies.push(body as Record<string, unknown>);
             const b = body as Record<string, unknown>;
-            const filled: string[] = [];
-            if (typeof b.username === "string") filled.push("username");
-            if (typeof b.password === "string") filled.push("password");
-            return Response.json({ ok: true, filled });
+            const filled: string[] =
+              state.fillFilled ??
+              (() => {
+                const list: string[] = [];
+                if (typeof b.username === "string") list.push("username");
+                if (typeof b.password === "string") list.push("password");
+                return list;
+              })();
+            const outcome = state.fillOutcome;
+            return Response.json({
+              ok: true,
+              filled,
+              status: filled.length > 0 ? "filled" : (outcome?.status ?? "no_form"),
+              ...(filled.length === 0 && outcome?.challenge !== undefined
+                ? { challenge: outcome.challenge }
+                : {}),
+            });
           }
           case "screenshot":
             return Response.json({
@@ -186,6 +234,33 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failClose(v: boolean) {
       state.failClose = v;
+    },
+    get challengeState() {
+      return state.challengeState;
+    },
+    set challengeState(v: { detected: boolean; kind: string | null } | null) {
+      state.challengeState = v;
+    },
+    get actResult() {
+      return state.actResult;
+    },
+    set actResult(v: { url?: string; title?: string | null; urlChanged?: boolean } | null) {
+      state.actResult = v;
+    },
+    get fillOutcome() {
+      return state.fillOutcome;
+    },
+    set fillOutcome(v: {
+      status: string;
+      challenge?: { detected: boolean; kind: string | null };
+    } | null,) {
+      state.fillOutcome = v;
+    },
+    get fillFilled() {
+      return state.fillFilled;
+    },
+    set fillFilled(v: string[] | null) {
+      state.fillFilled = v;
     },
     stop: async () => {
       await server.stop(true);

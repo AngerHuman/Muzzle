@@ -1182,3 +1182,130 @@ describe("TcpApi browser egress", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Browser op result readers: the new optional fields (challenge state,
+// post-action act state, fill status) — pass-through, version-skew tolerance
+// (absent fields from an older Hub), and fail-closed malformed shapes.
+// ---------------------------------------------------------------------------
+
+describe("browser op result readers (challenge / act state / fill status)", () => {
+  function apiWithBrowserOps() {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [
+      ...session.advertisedCapabilities,
+      "browser.navigate",
+      "browser.snapshot",
+      "browser.act",
+      "browser.fill_secret",
+    ];
+    const api = new TcpApi(CONFIG, session);
+    return { session, api };
+  }
+
+  function answerResult(session: FakeExclaveSession, result: Record<string, unknown>): void {
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+  }
+
+  test("browserAct passes through the post-action state", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", { action: "click", ref: "f1e2" });
+    answerResult(session, {
+      ok: true,
+      url: "https://login.test/after",
+      title: "After",
+      urlChanged: true,
+    });
+    await expect(pending).resolves.toEqual({
+      ok: true,
+      url: "https://login.test/after",
+      title: "After",
+      urlChanged: true,
+    });
+  });
+
+  test("browserAct tolerates an older Hub answer ({ok} only)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: true });
+    await expect(pending).resolves.toEqual({ ok: true });
+  });
+
+  test("browserAct rejects a malformed post-action field (fail closed)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: true, urlChanged: "yes" });
+    await expect(pending).rejects.toThrow("malformed result");
+  });
+
+  test("browserNavigate passes the challenge state through", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserNavigate("sess-1", "https://login.test/");
+    answerResult(session, {
+      url: "https://login.test/",
+      title: "Just a moment...",
+      challenge: { detected: true, kind: "cloudflare" },
+    });
+    await expect(pending).resolves.toEqual({
+      url: "https://login.test/",
+      title: "Just a moment...",
+      challenge: { detected: true, kind: "cloudflare" },
+    });
+  });
+
+  test("browserNavigate tolerates an absent challenge (older Hub) and rejects a bad kind", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserNavigate("sess-1", "https://login.test/");
+    answerResult(session, { url: "https://login.test/", title: "T" });
+    await expect(pending).resolves.toEqual({ url: "https://login.test/", title: "T" });
+
+    const pending2 = api.browserNavigate("sess-1", "https://login.test/");
+    answerResult(session, {
+      url: "https://login.test/",
+      title: "T",
+      challenge: { detected: true, kind: "bogus" },
+    });
+    await expect(pending2).rejects.toThrow("malformed challenge state");
+  });
+
+  test("browserSnapshot passes the challenge state through", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserSnapshot("sess-1");
+    answerResult(session, {
+      snapshot: '- heading "Fake"',
+      challenge: { detected: true, kind: null },
+    });
+    await expect(pending).resolves.toEqual({
+      snapshot: '- heading "Fake"',
+      challenge: { detected: true, kind: null },
+    });
+  });
+
+  test("browserFillSecret passes status+challenge through and tolerates their absence", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserFillSecret("sess-1", "poc-login");
+    answerResult(session, {
+      filled: [],
+      status: "challenge",
+      challenge: { detected: true, kind: "cloudflare" },
+    });
+    await expect(pending).resolves.toEqual({
+      filled: [],
+      status: "challenge",
+      challenge: { detected: true, kind: "cloudflare" },
+    });
+
+    const pending2 = api.browserFillSecret("sess-1", "poc-login");
+    answerResult(session, { filled: ["username", "username"] });
+    // Older Hub: no status; duplicate field names are still deduped.
+    await expect(pending2).resolves.toEqual({ filled: ["username"] });
+  });
+
+  test("browserFillSecret rejects a malformed status (fail closed)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserFillSecret("sess-1", "poc-login");
+    answerResult(session, { filled: [], status: "maybe" });
+    await expect(pending).rejects.toThrow("malformed result");
+  });
+});

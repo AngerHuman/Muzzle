@@ -1,4 +1,5 @@
 import { IsBoolean, IsIn, IsOptional, Validator } from "@muzzle/validator";
+import { messageOf } from "./egress/utils";
 import type { Tool } from "./tools";
 import { BUILD_VERSION } from "./version";
 
@@ -246,8 +247,9 @@ export function createMcpHandler(deps: {
       if (controller?.signal.aborted) return undefined;
       // Every id-bearing request gets an answer: a thrown string must not
       // escape as an unhandled rejection and leave the client waiting.
-      const message = error instanceof Error ? error.message : String(error);
-      return { id, error: { code: -32000, message } };
+      // messageOf never throws itself — the error-formatting path must not
+      // become a second crash (a null-prototype thrown value would).
+      return { id, error: { code: -32000, message: messageOf(error) } };
     }
   }
 
@@ -277,7 +279,14 @@ export function createMcpHandler(deps: {
     while (inFlight.size < MAX_CONCURRENT_TOOL_CALLS && queuedCalls.length > 0) {
       const entry = queuedCalls.shift();
       if (entry === undefined) break;
-      void runSlot(entry.id, entry.tool, entry.args, entry.modern).then(entry.resolve);
+      // A queued call's slot run must never reject into the void: an
+      // unhandled rejection here would kill the stdio process. A rejected
+      // run still resolves the queued call exactly once — with no answer,
+      // like a cancelled request.
+      void runSlot(entry.id, entry.tool, entry.args, entry.modern).then(entry.resolve, (error) => {
+        deps.log(`queued tools/call ${entry.id} failed: ${messageOf(error)}`);
+        entry.resolve(undefined);
+      });
     }
   }
 

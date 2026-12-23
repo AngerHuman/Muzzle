@@ -86,6 +86,7 @@ import {
   Validator,
 } from "@muzzle/validator";
 import { checkHostPort, dialTarget, type PolicyDialerOptions, PolicyError } from "./policy-dialer";
+import { messageOf } from "./utils";
 
 export const DEFAULT_POOL_SIZE = 4;
 export const MIN_POOL_SIZE = 1;
@@ -376,21 +377,67 @@ export class EgressManager {
       clearTimeout(this.expiryTimer);
       this.expiryTimer = null;
     }
-    for (const sock of [...this.conns]) sock.destroy();
-    for (const target of [...this.targets]) target.destroy();
+    // Every teardown step is guarded: stop() runs from timer and event
+    // callbacks (grant expiry, phase-1 responses, browser.close), and a
+    // throwing destroy/close/callback must not escape into those contexts
+    // as an uncaught exception that kills the stdio process.
+    for (const sock of [...this.conns]) {
+      try {
+        sock.destroy();
+      } catch (error) {
+        this.log({
+          event: "egress.manager.stop_socket_error",
+          sessionId: this.grant.sessionId,
+          error: messageOf(error),
+        });
+      }
+    }
+    for (const target of [...this.targets]) {
+      try {
+        target.destroy();
+      } catch (error) {
+        this.log({
+          event: "egress.manager.stop_socket_error",
+          sessionId: this.grant.sessionId,
+          error: messageOf(error),
+        });
+      }
+    }
     this.conns.clear();
     this.targets.clear();
     this.availableCount = 0;
     this.pendingCount = 0;
-    for (const waiter of [...this.readyWaiters]) waiter(false);
+    for (const waiter of [...this.readyWaiters]) {
+      try {
+        waiter(false);
+      } catch {
+        // A waiter callback that throws must not abort the teardown.
+      }
+    }
     this.readyWaiters.clear();
-    this.phase2Server.close();
+    try {
+      this.phase2Server.close();
+    } catch (error) {
+      this.log({
+        event: "egress.manager.stop_server_error",
+        sessionId: this.grant.sessionId,
+        error: messageOf(error),
+      });
+    }
     this.log({
       event: "egress.manager.stopped",
       sessionId: this.grant.sessionId,
       reason,
     });
-    this.onStop?.(reason);
+    try {
+      this.onStop?.(reason);
+    } catch (error) {
+      this.log({
+        event: "egress.manager.stop_callback_error",
+        sessionId: this.grant.sessionId,
+        error: messageOf(error),
+      });
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -408,7 +455,22 @@ export class EgressManager {
     while (this.availableCount + this.pendingCount < this.poolSize) {
       this.pendingCount += 1;
       const state: ConnState = { counted: "pending" };
-      void this.openConnection(state);
+      // Fire-and-forget WITH a caught rejection: openConnection awaits the
+      // dial and then runs http.request setup synchronously in a microtask;
+      // a throw there (Bun's node:http compat is the least battle-tested
+      // surface) would otherwise reject into the void and kill the process.
+      void this.openConnection(state).catch((error) => {
+        this.log({
+          event: "egress.manager.open_connection_error",
+          sessionId: this.grant.sessionId,
+          error: messageOf(error),
+        });
+        if (state.counted === "pending") {
+          this.pendingCount = Math.max(0, this.pendingCount - 1);
+          state.counted = "none";
+        }
+        this.noteFailure();
+      });
     }
   }
 
@@ -582,7 +644,19 @@ export class EgressManager {
       // headers (head) are pushed back before the parser attaches.
       if (head.length > 0) sock.unshift(head);
       this.noteReady(state);
-      this.phase2Server.emit("connection", sock);
+      // A listener that throws inside emit() would propagate out of this
+      // event handler as an uncaught exception — guard it.
+      try {
+        this.phase2Server.emit("connection", sock);
+      } catch (error) {
+        this.log({
+          event: "egress.manager.phase2_emit_error",
+          sessionId: this.grant.sessionId,
+          error: messageOf(error),
+        });
+        sock.destroy();
+        return;
+      }
       this.log({
         event: "egress.conn.ready",
         sessionId: this.grant.sessionId,
@@ -669,7 +743,21 @@ export class EgressManager {
       state.counted = "stream";
     }
     this.scheduleRefill(REFILL_DEBOUNCE_MS);
-    void this.serveConnect(sock, head, parsed.host, parsed.port);
+    // Fire-and-forget WITH a caught rejection — same rationale as
+    // openConnection above: a throw past the first await must not become
+    // an unhandled rejection that kills the stdio process.
+    void this.serveConnect(sock, head, parsed.host, parsed.port).catch((error) => {
+      this.log({
+        event: "egress.manager.serve_connect_error",
+        sessionId: this.grant.sessionId,
+        error: messageOf(error),
+      });
+      try {
+        sock.destroy();
+      } catch {
+        // Best-effort: the socket is already broken.
+      }
+    });
   }
 
   /** Write a standard error status with X-Muzzle-Error, then end+destroy. */

@@ -9,20 +9,25 @@
  * - grant TTLs beyond the setTimeout 2^31-1 ms limit schedule safely;
  * - revokeStaleHubSessions cancels in-flight opens of an older Hub boot id;
  * - the launch options passed to the Camoucat launcher (headless: "virtual"
- *   — the per-session Xvfb display) and the sanitized launcher-failure path.
+ *   — the per-session Xvfb display — and humanize: true — myuri human-like
+ *   input on every channel) and the sanitized launcher-failure path.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
+import type { EditableContentRequest } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
 import {
+  act,
   type CamoucatLaunchOptions,
   closeSession,
   configureBrowserLaunch,
+  fillSecret,
   killAll,
   NavigatorError,
+  navigate,
   openSession,
   revokeStaleHubSessions,
   screenshot,
@@ -100,14 +105,25 @@ interface FakeBrowserControls {
   screenshotBytes: number;
 }
 
-function makeFakeBrowser(controls: FakeBrowserControls): Browser {
+interface FakeBrowserOptions {
+  /**
+   * Replace the frame's evaluate (default: answers false, i.e. "no editable
+   * content" — the shape the old guard expected). Receives the in-page
+   * function and its argument, like Playwright's frame.evaluate.
+   */
+  frameEvaluate?: (fn: (arg: unknown) => unknown, arg: unknown) => Promise<unknown>;
+  /** Replace the canned aria snapshot text with a dynamic capture. */
+  ariaSnapshot?: () => Promise<string>;
+}
+
+function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOptions = {}): Browser {
   const frame = {
-    evaluate: async () => false, // no contenteditable content
+    evaluate: options.frameEvaluate ?? (async () => false), // no contenteditable content
   };
   const page = {
     frames: () => [frame],
     locator: () => ({
-      ariaSnapshot: async () => controls.snapshotText,
+      ariaSnapshot: options.ariaSnapshot ?? (async () => controls.snapshotText),
     }),
     screenshot: async () => Buffer.alloc(controls.screenshotBytes, 0xab),
     viewportSize: () => ({ width: 1280, height: 720 }),
@@ -162,7 +178,7 @@ describe("per-result size budget", () => {
     configureBrowserLaunch({ launcher: async () => makeFakeBrowser(controls) });
     await openSession(openInput({ maxResultBytes: 100_000 }));
     try {
-      const out = await snapshot("bs_open-test-1");
+      const { snapshot: out } = await snapshot("bs_open-test-1");
       expect(out).toContain("Fake");
     } finally {
       await closeSession("bs_open-test-1");
@@ -361,7 +377,7 @@ describe("revokeStaleHubSessions", () => {
 // ---------------------------------------------------------------------------
 
 describe("browser launch options", () => {
-  test('openSession launches with headless: "virtual" (per-session Xvfb)', async () => {
+  test('openSession launches with headless: "virtual" (per-session Xvfb) and humanize: true', async () => {
     const controls: FakeBrowserControls = {
       browserClosed: false,
       contextClosed: false,
@@ -385,6 +401,10 @@ describe("browser launch options", () => {
       // The virtual-display launch: the launcher starts a per-session Xvfb
       // in the supervisor process and runs the browser headed on it.
       expect(options.headless).toBe("virtual");
+      // humanize: true — myuri human-like input on every channel (mouse
+      // paths/clicks, typing, scroll), driver-side. This is what lets the
+      // agent click challenge checkboxes (Cloudflare Turnstile) itself.
+      expect(options.humanize).toBe(true);
       // The rest of the launch contract is unchanged: per-session loopback
       // proxy with random credentials, no geoip, WebRTC blocked.
       expect(options.geoip).toBe(false);
@@ -425,5 +445,442 @@ describe("browser launch options", () => {
     // failed open (fail-closed: a failed open never leaks egress state).
     expect(sessionCount()).toBe(0);
     expect(ingress.readyCount("bs_open-test-1")).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Snapshot editable-content phases (clear → capture → scan → restore)
+//
+// The in-page op itself is tested in editable-content.test.ts; these tests
+// pin the snapshot() orchestration around it: phase order, fail-closed
+// mapping, and restore-in-finally.
+// ---------------------------------------------------------------------------
+
+describe("snapshot editable-content handling", () => {
+  const SESSION = "bs_open-test-1";
+
+  function controls(overrides: Partial<FakeBrowserControls> = {}): FakeBrowserControls {
+    return {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: '- heading "Fake"',
+      screenshotBytes: 0,
+      ...overrides,
+    };
+  }
+
+  test("snapshot runs clear → capture → scan → restore around the capture", async () => {
+    const ops: string[] = [];
+    let capturedAfterClear = false;
+    let capturedBeforeRestore = false;
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as EditableContentRequest;
+            ops.push(request.op);
+            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "scan") return { found: false };
+            return { restored: 1, skipped: 0 };
+          },
+          ariaSnapshot: async () => {
+            capturedAfterClear = ops.includes("clear");
+            capturedBeforeRestore = !ops.includes("restore");
+            return '- textbox "Password" [ref=e2]: s3cret';
+          },
+        }),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(ops).toEqual(["clear", "scan", "restore"]);
+      expect(capturedAfterClear).toBe(true);
+      expect(capturedBeforeRestore).toBe(true);
+      // The string redactor still applies on top of the phase flow.
+      expect(out).not.toContain("s3cret");
+      expect(out).toContain("[REDACTED]");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a clear failure refuses the snapshot with snapshot_unredactable (fail-closed)", async () => {
+    const ops: string[] = [];
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as EditableContentRequest;
+            ops.push(request.op);
+            // Detached frame / evaluation error on clear — and on the
+            // best-effort restore that the finally still attempts.
+            throw new Error("frame detached");
+          },
+        }),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({
+        code: "snapshot_unredactable",
+      });
+      // The restore was still attempted in the finally.
+      expect(ops).toEqual(["clear", "restore"]);
+      // The session survives the refusal (the op failed, the session did not).
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("editable content appearing during the capture refuses the snapshot", async () => {
+    const ops: string[] = [];
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as EditableContentRequest;
+            ops.push(request.op);
+            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "scan") return { found: true }; // reappeared mid-capture
+            return { restored: 1, skipped: 0 };
+          },
+        }),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({
+        code: "snapshot_unredactable",
+      });
+      expect(ops).toEqual(["clear", "scan", "restore"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a restore failure is logged and does not fail the snapshot", async () => {
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as EditableContentRequest;
+            if (request.op === "restore") throw new Error("wedged frame");
+            if (request.op === "clear") return { cleared: 1 };
+            return { found: false };
+          },
+        }),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("end-to-end: the real in-page op keeps editable text out of the snapshot and restores it", async () => {
+    // Minimal fake DOM — exactly what editableContentOp touches.
+    class N {
+      readonly nodeType: number = 0;
+      childNodes: N[] = [];
+      parent: N | null = null;
+      get isConnected(): boolean {
+        let node: N | null = this;
+        while (node !== null) {
+          if ((node as unknown as { __doc?: boolean }).__doc === true) return true;
+          node = node.parent;
+        }
+        return false;
+      }
+      append(...nodes: N[]): void {
+        for (const node of nodes) {
+          node.parent = this;
+          this.childNodes.push(node);
+        }
+      }
+      replaceChildren(...nodes: N[]): void {
+        for (const child of this.childNodes) child.parent = null;
+        this.childNodes = [];
+        this.append(...nodes);
+      }
+      get textContent(): string {
+        return this.childNodes.map((child) => child.textContent).join("");
+      }
+    }
+    class T extends N {
+      override readonly nodeType = 3;
+      constructor(private readonly text: string) {
+        super();
+      }
+      override get textContent(): string {
+        return this.text;
+      }
+    }
+    class E extends N {
+      override readonly nodeType = 1;
+      isContentEditable = false;
+      shadowRoot: N | null = null;
+    }
+    class D extends N {
+      override readonly nodeType = 9;
+      readonly __doc = true;
+    }
+
+    const doc = new D();
+    const editable = new E();
+    editable.isContentEditable = true;
+    editable.append(new T("typed secret"));
+    doc.append(editable);
+
+    const g = globalThis as unknown as Record<string, unknown>;
+    const previous = g.document;
+    g.document = doc;
+    try {
+      configureBrowserLaunch({
+        launcher: async () =>
+          makeFakeBrowser(controls(), {
+            // Run the REAL in-page function against the fake document, like
+            // Playwright would inside the browser.
+            frameEvaluate: async (fn, arg) => (fn as (a: unknown) => unknown)(arg),
+            ariaSnapshot: async () =>
+              // The capture renders the editable's CURRENT text — while the
+              // region is cleared it must be empty.
+              `- generic [ref=e1]:\n  - generic "Notes" [ref=e2]${
+                editable.textContent === "" ? "" : `: ${editable.textContent}`
+              }`,
+          }),
+      });
+      await openSession(openInput());
+      try {
+        const { snapshot: out } = await snapshot(SESSION);
+        expect(out).not.toContain("typed secret");
+        expect(out).toContain('- generic "Notes" [ref=e2]');
+        // The region was restored afterwards.
+        expect(editable.textContent).toBe("typed secret");
+      } finally {
+        await closeSession(SESSION);
+      }
+    } finally {
+      if (previous === undefined) delete g.document;
+      else g.document = previous;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Result shapes: act post-action state, fill_secret status, navigate challenge
+//
+// A richer fake page than makeFakeBrowser: mutable URL/title, action stubs,
+// visible-field control, and a frame whose evaluate runs the REAL in-page
+// functions (editableContentOp / detectChallengeInPage) against a fake
+// document — the same wiring Playwright provides in the browser.
+// ---------------------------------------------------------------------------
+
+describe("op result shapes (act / fill_secret / navigate)", () => {
+  const SESSION = "bs_open-test-1";
+
+  interface FakePageState {
+    url: string;
+    title: string;
+    /** Marker text the challenge scan sees (title + body). */
+    challengeTitle?: string;
+    challengeText?: string;
+    /** selector -> visible, for the generic fill selectors. */
+    visible?: Record<string, boolean>;
+    /** Called when an aria-ref action lands; may mutate the state. */
+    onAction?: (action: string) => void;
+    /** Tag/type the fill target-type check reads. */
+    fieldInfo?: { tag: string; type: string };
+  }
+
+  function makeStateFakeBrowser(state: FakePageState): Browser {
+    const g = globalThis as unknown as Record<string, unknown>;
+
+    const frame = {
+      evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+        // Run the real in-page function against a fake document, like
+        // Playwright would inside the browser.
+        const previous = g.document;
+        g.document = {
+          title: state.challengeTitle ?? "",
+          body: { innerText: state.challengeText ?? "" },
+          childNodes: [],
+        };
+        try {
+          return fn(arg);
+        } finally {
+          if (previous === undefined) delete g.document;
+          else g.document = previous;
+        }
+      },
+    };
+    const locatorStub = (selector: string) => ({
+      ariaSnapshot: async () => '- heading "Fake"',
+      first: () => ({
+        isVisible: async () => state.visible?.[selector] === true,
+        evaluate: async () => state.fieldInfo ?? { tag: "input", type: "text" },
+        fill: async () => {},
+      }),
+      isVisible: async () => state.visible?.[selector] === true,
+      evaluate: async () => state.fieldInfo ?? { tag: "input", type: "text" },
+      click: async () => state.onAction?.("click"),
+      fill: async () => state.onAction?.("fill"),
+      pressSequentially: async () => state.onAction?.("type"),
+      press: async () => state.onAction?.("press"),
+    });
+    const page = {
+      frames: () => [frame],
+      locator: (selector: string) => locatorStub(selector),
+      goto: async (url: string) => {
+        state.url = url;
+      },
+      url: () => state.url,
+      title: async () => state.title,
+      screenshot: async () => Buffer.alloc(0),
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    return {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+  }
+
+  test("act returns the post-action state {url, title, urlChanged}", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "Before",
+      onAction: () => {
+        state.url = "https://example.com/after";
+        state.title = "After";
+      },
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, { action: "click", ref: "e5" });
+      expect(result).toEqual({
+        url: "https://example.com/after",
+        title: "After",
+        urlChanged: true,
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act reports urlChanged: false when the action does not navigate", async () => {
+    const state: FakePageState = { url: "https://example.com/", title: "Same" };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, { action: "click", ref: "f1e2" });
+      expect(result.urlChanged).toBe(false);
+      expect(result.url).toBe("https://example.com/");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate surfaces the challenge state of the final page", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "Just a moment...",
+      challengeTitle: "Just a moment...",
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await navigate(SESSION, "https://example.com/");
+      expect(result.challenge).toEqual({ detected: true, kind: "cloudflare" });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate on a clean page reports no challenge", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "Welcome",
+      challengeTitle: "Welcome",
+      challengeText: "ordinary content",
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await navigate(SESSION, "https://example.com/");
+      expect(result.challenge).toEqual({ detected: false, kind: null });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fill_secret with no matching form and no challenge → status no_form", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "Welcome",
+      challengeText: "ordinary content",
+      visible: {},
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await fillSecret(SESSION, {
+        username: "alice",
+        password: "s3cret",
+        expectedHost: "example.com",
+      });
+      expect(result).toEqual({ filled: [], status: "no_form" });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fill_secret on a challenge page → status challenge (not a blind empty fill)", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "Just a moment...",
+      challengeTitle: "Just a moment...",
+      visible: {},
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await fillSecret(SESSION, {
+        username: "alice",
+        password: "s3cret",
+        expectedHost: "example.com",
+      });
+      expect(result.status).toBe("challenge");
+      expect(result.filled).toEqual([]);
+      expect(result.challenge).toEqual({ detected: true, kind: "cloudflare" });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fill_secret that fills reports status filled", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "Login",
+      challengeText: "sign in",
+      visible: { 'input[autocomplete="username"]': true },
+      fieldInfo: { tag: "input", type: "text" },
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await fillSecret(SESSION, {
+        username: "alice",
+        expectedHost: "example.com",
+      });
+      expect(result).toEqual({ filled: ["username"], status: "filled" });
+    } finally {
+      await closeSession(SESSION);
+    }
   });
 });
