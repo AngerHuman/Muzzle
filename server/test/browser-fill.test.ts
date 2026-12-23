@@ -13,7 +13,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, type ServerConfig } from "../src/core/config";
 import { openDatabase } from "../src/core/db";
 import {
   type ExternalRef,
@@ -31,8 +30,6 @@ import { validateSecretCreate } from "../src/features/secrets/validation";
 import { insertSourceRow } from "../src/features/sources/repository";
 import { validateSourceCreate } from "../src/features/sources/validation";
 
-const ALLOWLIST = ["login.test"];
-const OPT_IN = ["poc-login", "ext-login"];
 const HOST = "login.test";
 const SECRET_PASSWORD = "s3cret-fill-password";
 const EXTERNAL_PASSWORD = "ext-s3cret-password";
@@ -50,17 +47,6 @@ function createTestDb(): Database {
     rmSync(dir, { recursive: true, force: true });
   });
   return db;
-}
-
-function testConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
-  return loadConfig(
-    {
-      browserOptInSecrets: OPT_IN,
-      browserAllowlist: ALLOWLIST,
-      ...overrides,
-    },
-    {},
-  );
 }
 
 /** Inserts a local-vault login secret; returns its row id. */
@@ -220,11 +206,10 @@ async function resolve(
   db: Database,
   key: string,
   providers: { registry?: ProviderRegistry; flight?: SingleFlight } = {},
-  config: ServerConfig = testConfig(),
   host: string | null = HOST,
   requestedField?: "username" | "password",
 ) {
-  return resolveBrowserFill(db, config, key, host, providers, requestedField);
+  return resolveBrowserFill(db, key, host, providers, requestedField);
 }
 
 describe("resolveBrowserFill — local vault (regression)", () => {
@@ -284,50 +269,20 @@ describe("resolveBrowserFill — local vault (regression)", () => {
 });
 
 describe("resolveBrowserFill — policy order (provider never called on deny)", () => {
-  test("not opted in → secret_not_opted_in, provider untouched", async () => {
+  test("unconfigured allowed_domains fills on any host", async () => {
     const db = createTestDb();
     insertExternalLogin(db, "ext-login");
     const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      {
-        registry: mockRegistry(mock),
-      },
-      testConfig({ browserOptInSecrets: ["poc-login"] }),
-    );
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.error.code).toBe("secret_not_opted_in");
-    expect(mock.calls).toHaveLength(0);
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, "evil.test");
+    expect(res.ok).toBe(true);
+    expect(mock.calls).toHaveLength(1);
   });
 
-  test("host outside the allowlist → not_allowed, provider untouched", async () => {
+  test("no session host yet with a configured domain policy → not_allowed, provider untouched", async () => {
     const db = createTestDb();
-    insertExternalLogin(db, "ext-login");
+    insertExternalLogin(db, "ext-login", { allowedDomains: ["login.test"] });
     const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      "evil.test",
-    );
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.error.code).toBe("not_allowed");
-    expect(mock.calls).toHaveLength(0);
-  });
-
-  test("no session host yet → not_allowed, provider untouched", async () => {
-    const db = createTestDb();
-    insertExternalLogin(db, "ext-login");
-    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      null,
-    );
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, null);
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.code).toBe("not_allowed");
     expect(mock.calls).toHaveLength(0);
@@ -349,6 +304,29 @@ describe("resolveBrowserFill — policy order (provider never called on deny)", 
     const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
     const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
     expect(res.ok).toBe(true);
+  });
+
+  test('wildcard "*.example.com" entries match subdomains only (case-insensitive)', async () => {
+    const db = createTestDb();
+    insertExternalLogin(db, "ext-login", { allowedDomains: ["*.example.com"] });
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const sub = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, "App.Example.COM");
+    expect(sub.ok).toBe(true);
+    // The apex itself is not a subdomain.
+    const apex = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, "example.com");
+    expect(apex.ok).toBe(false);
+    if (!apex.ok) expect(apex.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(1);
+  });
+
+  test('a legacy "*" entry denies every host (there is no allow-all entry)', async () => {
+    const db = createTestDb();
+    insertExternalLogin(db, "ext-login", { allowedDomains: ["*"] });
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(0);
   });
 
   test("corrupt allowed_domains JSON denies (fail-closed), provider untouched", async () => {
@@ -679,14 +657,7 @@ describe("resolveBrowserFill — field-specific requirements (external)", () => 
     // A password-only request must NOT fail because of the missing username.
     insertExternalLogin(db, "ext-login", { presence: { username: true, password: true } });
     const mock = mockProvider(() => okReveal({ password: EXTERNAL_PASSWORD }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      HOST,
-      "password",
-    );
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, HOST, "password");
     expect(res).toEqual({ ok: true, values: { password: EXTERNAL_PASSWORD } });
   });
 
@@ -695,14 +666,7 @@ describe("resolveBrowserFill — field-specific requirements (external)", () => 
     // Presence says NO username at all. Password-only must still succeed.
     insertExternalLogin(db, "ext-login", { presence: { password: true } });
     const mock = mockProvider(() => okReveal({ password: EXTERNAL_PASSWORD }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      HOST,
-      "password",
-    );
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, HOST, "password");
     expect(res).toEqual({ ok: true, values: { password: EXTERNAL_PASSWORD } });
   });
 
@@ -710,14 +674,7 @@ describe("resolveBrowserFill — field-specific requirements (external)", () => 
     const db = createTestDb();
     insertExternalLogin(db, "ext-login", { presence: { username: true } });
     const mock = mockProvider(() => okReveal({ username: "alice" }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      HOST,
-      "username",
-    );
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, HOST, "username");
     expect(res).toEqual({ ok: true, values: { username: "alice" } });
   });
 
@@ -725,14 +682,7 @@ describe("resolveBrowserFill — field-specific requirements (external)", () => 
     const db = createTestDb();
     insertExternalLogin(db, "ext-login", { presence: { password: true } });
     const mock = mockProvider(() => okReveal({ password: EXTERNAL_PASSWORD }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      HOST,
-      "username",
-    );
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, HOST, "username");
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.code).toBe("secret_unsupported");
     expect(mock.calls).toHaveLength(0); // provider never called
@@ -742,14 +692,7 @@ describe("resolveBrowserFill — field-specific requirements (external)", () => 
     const db = createTestDb();
     insertExternalLogin(db, "ext-login", { presence: { username: true, password: true } });
     const mock = mockProvider(() => okReveal({ username: "", password: EXTERNAL_PASSWORD }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      HOST,
-      "username",
-    );
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, HOST, "username");
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.code).toBe("secret_unsupported");
   });
@@ -758,14 +701,7 @@ describe("resolveBrowserFill — field-specific requirements (external)", () => 
     const db = createTestDb();
     insertExternalLogin(db, "ext-login", { presence: { username: true, password: true } });
     const mock = mockProvider(() => okReveal({ username: "alice", password: "" }));
-    const res = await resolve(
-      db,
-      "ext-login",
-      { registry: mockRegistry(mock) },
-      testConfig(),
-      HOST,
-      "password",
-    );
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, HOST, "password");
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.code).toBe("secret_unsupported");
   });
@@ -802,14 +738,14 @@ describe("resolveBrowserFill — field-specific requirements (local)", () => {
       JSON.stringify({ type: "login", username: "alice" }),
       id,
     );
-    const res = await resolve(db, "poc-login", {}, testConfig(), HOST, "username");
+    const res = await resolve(db, "poc-login", {}, HOST, "username");
     expect(res).toEqual({ ok: true, values: { username: "alice" } });
   });
 
   test("username-only request fails when the local secret has no username", async () => {
     const db = createTestDb();
     insertLocalLogin(db, "poc-login", { password: SECRET_PASSWORD });
-    const res = await resolve(db, "poc-login", {}, testConfig(), HOST, "username");
+    const res = await resolve(db, "poc-login", {}, HOST, "username");
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.code).toBe("secret_unsupported");
   });
@@ -817,7 +753,7 @@ describe("resolveBrowserFill — field-specific requirements (local)", () => {
   test("password-only request succeeds when the local secret has no username", async () => {
     const db = createTestDb();
     insertLocalLogin(db, "poc-login", { password: SECRET_PASSWORD });
-    const res = await resolve(db, "poc-login", {}, testConfig(), HOST, "password");
+    const res = await resolve(db, "poc-login", {}, HOST, "password");
     expect(res).toEqual({ ok: true, values: { password: SECRET_PASSWORD } });
   });
 

@@ -5,7 +5,11 @@
  * screenshot / close. No raw cookies, no CDP, no evaluate, no network
  * interception, no file://, no arbitrary browser commands — the navigator API
  * itself only accepts this whitelist, and the Hub re-checks policy
- * (allowlist, opt-in, session binding) before every navigator call.
+ * (session binding, well-formed HTTPS targets, the secret's own fill policy) before
+ * every navigator call. There is no domain allowlist: which sites the agent
+ * visits is the agent's decision; the exclave policy dialer still enforces
+ * port 443 and the SSRF/public-IP rule on every egress CONNECT (redirects
+ * and subresources included).
  *
  * Fail-closed: while the feature is disabled or misconfigured the handler
  * advertises NO capabilities (the methods do not exist on the wire) and
@@ -49,12 +53,7 @@ import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { resolveBrowserFill } from "./fill-policy";
 import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
-import {
-  asBrowserServiceError,
-  BrowserService,
-  type BrowserSession,
-  sessionHostAllowed,
-} from "./service";
+import { asBrowserServiceError, BrowserService, type BrowserSession } from "./service";
 
 export const BROWSER_METHODS = [
   "browser.open",
@@ -74,7 +73,6 @@ type BrowserErrorCode =
   | "session_terminated"
   | "not_allowed"
   | "not_found"
-  | "secret_not_opted_in"
   | "secret_unsupported"
   | "secret_pending"
   | "human_required"
@@ -94,7 +92,6 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
     "Browser session was terminated (navigator lost); close it and open a new one.",
   not_allowed: "Target is not allowed by the browser egress policy.",
   not_found: "Secret not found.",
-  secret_not_opted_in: "Secret is not opted in for browser fill.",
   secret_unsupported: "Secret cannot be used for browser fill.",
   secret_pending: "Secret is pending metadata from its external source.",
   human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
@@ -254,14 +251,20 @@ function requireSession(
   return { ok: true, session };
 }
 
-/** Host (and port) of an already-DTO-validated https URL. */
-function urlHost(url: string): { host: string; port: number } | null {
+/**
+ * Host of an already-DTO-validated https URL, or null when the URL is not a
+ * well-formed HTTPS URL (wrong scheme, credentials, unparseable). Port
+ * membership is deliberately NOT checked here: the exclave policy dialer is
+ * the single owner of port-443 enforcement (it receives the grant's
+ * allowedPorts), so the Hub only validates the scheme/shape.
+ */
+function urlHost(url: string): string | null {
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
       return null;
     }
-    return { host: parsed.hostname, port: parsed.port === "" ? 443 : Number(parsed.port) };
+    return parsed.hostname;
   } catch {
     return null;
   }
@@ -327,7 +330,7 @@ export function createBrowserOpsHandler(
   // assertion because a not-ready feature gets the disabled table instead.
   let METHODS: Record<BrowserMethod, OpsHandlerFn> = buildDisabledMethods(service);
   if (readiness?.ok === true && service !== null) {
-    METHODS = buildMethods(config, service, { registry, flight });
+    METHODS = buildMethods(service, { registry, flight });
   }
 
   return {
@@ -383,7 +386,6 @@ function buildDisabledMethods(service: BrowserService | null): Record<BrowserMet
 }
 
 function buildMethods(
-  config: ServerConfig,
   service: BrowserService,
   providers: { registry?: ProviderRegistry; flight?: SingleFlight },
 ): Record<BrowserMethod, OpsHandlerFn> {
@@ -433,35 +435,32 @@ function buildMethods(
       const { sessionId, url } = params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
-      const target = urlHost(url);
-      if (!target) return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "url" });
-      // Hub-side policy check BEFORE the navigator ever sees the URL: https/443
-      // only and the host inside the allowlist. No fallback to another mode.
-      if (target.port !== 443 || !sessionHostAllowed(config, target.host)) {
-        return sendErr(ctx.conn, ctx.opId, "not_allowed", { host: target.host });
+      // Hub-side shape check BEFORE the navigator ever sees the URL: a
+      // well-formed https:// URL (scheme + no credentials). There is no host
+      // allowlist and no Hub-side port check — which sites the agent visits
+      // is the agent's decision, and port membership (443) plus the
+      // SSRF/public-IP rule are enforced solely by the exclave policy dialer
+      // on every egress CONNECT (redirects and subresources included).
+      if (urlHost(url) === null) {
+        return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "url" });
       }
       try {
         const result = await service.navigator.navigate(sessionId, url);
-        // The final URL after redirects must be HTTPS/443 AND the host
-        // must be inside the allowlist. A redirect that leaves the allowlist
-        // is denied — the browser must not follow it. Fail-closed: a
-        // non-HTTPS, unparseable, or non-allowlisted final URL CLEARS the
-        // cached host (no `?? target.host` fallback that would fail open).
-        const finalTarget = urlHost(result.url);
-        if (finalTarget?.port !== 443) {
+        // The final URL after redirects must be a well-formed HTTPS URL. No
+        // host allowlist and no port check is enforced on redirect targets —
+        // a redirect to another host or port is followed, and every egress
+        // CONNECT it triggers still passes the exclave policy dialer (port
+        // 443 + SSRF/public-IP, single owner). Fail-closed: a non-HTTPS or
+        // unparseable final URL CLEARS the cached host (no fallback that
+        // would fail open).
+        const finalHost = urlHost(result.url);
+        if (finalHost === null) {
           service.touch(gate.session, null);
           return sendErr(ctx.conn, ctx.opId, "not_allowed", {
             reason: "final_url_not_https",
           });
         }
-        if (!sessionHostAllowed(config, finalTarget.host)) {
-          service.touch(gate.session, null);
-          return sendErr(ctx.conn, ctx.opId, "not_allowed", {
-            reason: "final_url_not_allowlisted",
-            host: finalTarget.host,
-          });
-        }
-        service.recordNavigation(gate.session, finalTarget.host);
+        service.recordNavigation(gate.session, finalHost);
         return sendOk(ctx.conn, ctx.opId, {
           url: result.url,
           title: result.title,
@@ -535,28 +534,28 @@ function buildMethods(
       if (!gate.ok) return gate.outcome;
 
       // TOCTOU protection: do NOT trust the cached session.currentHost.
-      // Fetch the LIVE page URL from the navigator and re-validate the host
-      // against the allowlist before resolving any secret material. A
-      // client-side redirect or history manipulation between the last
-      // navigate and this fill must not bypass the policy.
+      // Fetch the LIVE page URL from the navigator and re-validate it before
+      // resolving any secret material. A client-side redirect or history
+      // manipulation between the last navigate and this fill must not bypass
+      // the policy: the live page must be a well-formed HTTPS URL (no Hub-side
+      // port check — the dialer owns port enforcement), the secret's own
+      // `allowed_domains` policy is checked against the live host in
+      // resolveBrowserFill, and the navigator re-checks the live host against
+      // expectedHost immediately before injecting.
       let liveHost: string;
       try {
         const liveUrlResult = await service.navigator.getCurrentUrl(sessionId);
-        const liveTarget = urlHost(liveUrlResult.url);
-        if (liveTarget?.port !== 443) {
-          // Mirror the navigate policy: a live URL that fails policy CLEARS
-          // the cached host — the page no longer reflects the last recorded
-          // navigation, and a stale host must not linger in audit rows.
+        const liveHostOrNull = urlHost(liveUrlResult.url);
+        if (liveHostOrNull === null) {
+          // Mirror the navigate policy: a live URL that fails the shape check
+          // CLEARS the cached host — the page no longer reflects the last
+          // recorded navigation, and a stale host must not linger in audit rows.
           service.touch(gate.session, null);
           return sendErr(ctx.conn, ctx.opId, "not_allowed", {
             reason: "live_url_not_https",
           });
         }
-        if (!sessionHostAllowed(config, liveTarget.host)) {
-          service.touch(gate.session, null);
-          return sendErr(ctx.conn, ctx.opId, "not_allowed", { host: liveTarget.host });
-        }
-        liveHost = liveTarget.host;
+        liveHost = liveHostOrNull;
         // Update the cached host to the live value for audit accuracy.
         service.touch(gate.session, liveHost);
       } catch (error) {
@@ -565,7 +564,6 @@ function buildMethods(
 
       const resolution = await resolveBrowserFill(
         db,
-        config,
         secretKey,
         liveHost,
         {

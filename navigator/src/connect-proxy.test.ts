@@ -1,7 +1,9 @@
 /**
  * Unit tests for the per-session loopback CONNECT proxy
- * (navigator/src/connect-proxy.ts): method/authority/auth/policy rejections,
- * the fail-closed browser-facing status mapping for openStream failures
+ * (navigator/src/connect-proxy.ts): method/authority/auth rejections,
+ * forwarding of every well-formed authenticated CONNECT to openStream (port
+ * enforcement is the exclave policy dialer's job at the far end), the
+ * fail-closed browser-facing status mapping for openStream failures
  * (exact status lines, safe default for unmapped codes, never an invalid
  * status line), and the raw pipe
  * (backpressure + half-close) once a stream is established. The tunnel
@@ -22,6 +24,8 @@ let echoServer: net.Server;
 let echoPort: number;
 /** When set, openStream rejects with this error (fail-closed error path). */
 let openError: Error | null = null;
+/** Every (host, port) the main proxy forwarded to openStream. */
+const openCalls: Array<{ host: string; port: number }> = [];
 
 beforeAll(async () => {
   echoServer = net.createServer((sock) => {
@@ -34,9 +38,8 @@ beforeAll(async () => {
   proxy = await serveConnectProxy({
     username: USERNAME,
     password: PASSWORD,
-    allowlist: ["example.com", "*.example.org"],
-    allowedPorts: [443],
-    openStream: (_host, _port) => {
+    openStream: (host, port) => {
+      openCalls.push({ host, port });
       if (openError !== null) return Promise.reject(openError);
       return new Promise((resolve, reject) => {
         const sock = net.connect({ host: "127.0.0.1", port: echoPort });
@@ -126,32 +129,6 @@ describe("connect-proxy rejections", () => {
     const res = await rawRequest(connectRequest("example.com:443", wrong));
     expect(res.status).toBe(407);
     res.socket.destroy();
-  });
-
-  test("a host outside the allowlist is 403 (even with valid auth)", async () => {
-    const res = await rawRequest(connectRequest("evil.example.net:443", AUTH));
-    expect(res.status).toBe(403);
-    res.socket.destroy();
-  });
-
-  test("a port outside the allowed set is 403", async () => {
-    const res = await rawRequest(connectRequest("example.com:8443", AUTH));
-    expect(res.status).toBe(403);
-    res.socket.destroy();
-  });
-
-  test("wildcard allowlist entries match subdomains", async () => {
-    // *.example.org allows a.example.org; the open itself fails (502) because
-    // openError is set — proving the policy gate passed and the transport
-    // gate is what answered.
-    openError = new Error("no READY tunnel connection available");
-    try {
-      const res = await rawRequest(connectRequest("a.example.org:443", AUTH));
-      expect(res.status).toBe(502);
-      res.socket.destroy();
-    } finally {
-      openError = null;
-    }
   });
 
   test("transport failure is 502 (fail-closed: no tunnel, no egress)", async () => {
@@ -254,6 +231,18 @@ describe("connect-proxy open failure status mapping", () => {
 });
 
 describe("connect-proxy pipe", () => {
+  test("a well-formed authenticated CONNECT to an arbitrary port is forwarded to openStream", async () => {
+    // The proxy no longer checks ports: any well-formed, authenticated
+    // CONNECT is forwarded, and the exclave policy dialer enforces port
+    // 443 + public IPs at the far end of the tunnel.
+    openCalls.length = 0;
+    const res = await rawRequest(connectRequest("example.com:8443", AUTH));
+    expect(res.status).toBe(200);
+    expect(statusLine(res)).toBe("HTTP/1.1 200 Connection Established");
+    expect(openCalls).toEqual([{ host: "example.com", port: 8443 }]);
+    res.socket.destroy();
+  });
+
   test("established CONNECT pipes raw bytes both ways", async () => {
     const res = await rawRequest(connectRequest("example.com:443", AUTH));
     expect(res.status).toBe(200);
@@ -324,8 +313,6 @@ describe("connect-proxy open timeout", () => {
     const proxySlow = await serveConnectProxy({
       username: USERNAME,
       password: PASSWORD,
-      allowlist: ["example.com"],
-      allowedPorts: [443],
       openStream: (_host, _port) =>
         new Promise((resolve) => {
           setTimeout(() => {
@@ -360,8 +347,6 @@ describe("connect-proxy open timeout", () => {
     const proxyFast = await serveConnectProxy({
       username: USERNAME,
       password: PASSWORD,
-      allowlist: ["example.com"],
-      allowedPorts: [443],
       openStream: (_host, _port) =>
         new Promise((resolve, reject) => {
           const sock = net.connect({ host: "127.0.0.1", port: echoPort });

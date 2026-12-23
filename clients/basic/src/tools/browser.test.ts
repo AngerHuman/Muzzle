@@ -397,10 +397,6 @@ describe("browser_fill_secret", () => {
     const api = new MockBrowserApi();
     const tool = new BrowserFillSecretTool(api);
     const cases: [string, string][] = [
-      [
-        "muzzle: secret_not_opted_in: Secret is not opted in for browser fill.",
-        "secret_not_opted_in",
-      ],
       ["muzzle: secret_unsupported: Secret cannot be used for browser fill.", "secret_unsupported"],
       [
         "muzzle: secret_pending: Secret is pending metadata from its external source.",

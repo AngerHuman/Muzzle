@@ -152,8 +152,6 @@ function openInput(overrides: Record<string, unknown> = {}) {
     token: TOKEN,
     grantExpiresAt: Date.now() + 60_000,
     hubBootId: BOOT_ID,
-    allowlist: ["example.com"],
-    allowedPorts: [443],
     ...overrides,
   };
 }

@@ -378,7 +378,6 @@ beforeAll(async () => {
     ingressHost: "127.0.0.1",
     ingressPort: ctx.ingress.port,
     ingressSpkiPins: [pin],
-    allowlist: ["example.com"],
     allowedPorts: [ctx.targetPort],
   };
 });
@@ -598,17 +597,17 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
     manager.stop("test done");
   });
 
-  test("denies a CONNECT outside the allowlist with 403 policy_denied", async () => {
+  test("denies a CONNECT to a disallowed port with 403 policy_denied", async () => {
     const sessionId = "bs_deny";
     const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
     manager.start();
     expect(await manager.waitReady(5_000)).toBe(true);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
 
-    const { status, code, sock } = await ctx.ingress.claimConnect(
-      sessionId,
-      `evil.example.net:${ctx.targetPort}`,
-    );
+    // Port 1 is not in the grant's allowedPorts: the check-only gate denies
+    // before any DNS resolution or dial, and the wire maps bad_port to
+    // 403 policy_denied.
+    const { status, code, sock } = await ctx.ingress.claimConnect(sessionId, "example.com:1");
     expect(status).toBe(403);
     expect(code).toBe("policy_denied");
     sock.destroy();
@@ -616,9 +615,9 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
   });
 
   test("denies a CONNECT to a non-public answer with 403 policy_denied (dns_denied mapping)", async () => {
-    // Same allowlisted host, but the resolver returns a private answer and
-    // the test-only knob is OFF for this manager. The wire maps the policy
-    // denial (dns_denied) to 403 policy_denied.
+    // The resolver returns a private answer and the test-only knob is OFF
+    // for this manager. The wire maps the policy denial (dns_denied) to
+    // 403 policy_denied.
     const sessionId = "bs_dns";
     const manager = new EgressManager({
       grant: { ...ctx.grant, sessionId },

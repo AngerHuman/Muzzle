@@ -1,4 +1,3 @@
-export { hostAllowed } from "@muzzle/protocol/egress-policy";
 export { type BrowserFillValues, type FillResolution, resolveBrowserFill } from "./fill-policy";
 export { NavigatorClient, NavigatorError } from "./navigator-client";
 export {

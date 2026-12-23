@@ -1,10 +1,12 @@
 /**
  * Exclave egress policy dialer: the SSRF/DNS-rebinding gate every OPEN
- * passes through before any byte reaches a target.
+ * passes through before any byte reaches a target. This is the single owner
+ * of the egress target invariants — port membership and the public-IP rule.
+ * There is deliberately NO domain allowlist: which sites the agent visits is
+ * the agent's decision, not the transport's.
  *
- * Enforcement (defense in depth — the Hub ops layer and the navigator
- * loopback proxy check the same allowlist independently):
- * - allowlist membership (exact or "*.example.com") and port membership;
+ * Enforcement:
+ * - port membership (HTTPS: 443 only in production);
  * - resolve ALL A/AAA answers fresh at dial time — STRICT all-address rule:
  *   ONE non-public/special answer (rebinding, split-horizon DNS, mixed
  *   answers) denies the whole dial, unlike the retired connector which
@@ -21,14 +23,9 @@
  */
 import dns from "node:dns";
 import net from "node:net";
-import { hostAllowed, isPublicIp } from "@muzzle/protocol/egress-policy";
+import { isPublicIp } from "@muzzle/protocol/egress-policy";
 
-export type PolicyErrorCode =
-  | "not_allowed"
-  | "bad_port"
-  | "resolve_failed"
-  | "dns_denied"
-  | "dial_failed";
+export type PolicyErrorCode = "bad_port" | "resolve_failed" | "dns_denied" | "dial_failed";
 
 export class PolicyError extends Error {
   constructor(
@@ -41,8 +38,6 @@ export class PolicyError extends Error {
 }
 
 export interface PolicyDialerOptions {
-  /** Domain allowlist (exact or "*.example.com"). Empty denies everything. */
-  allowlist: string[];
   /** Allowed destination ports. Production: [443] only. */
   allowedPorts: number[];
   /** Test-only: skip the public-IP rule entirely. Default false. */
@@ -62,19 +57,16 @@ async function defaultResolveAll(host: string): Promise<string[]> {
 }
 
 /**
- * Check-only policy gate (allowlist + port). Throws PolicyError on denial.
+ * Check-only policy gate (port). Throws PolicyError on denial.
  */
-export function checkHostPort(opts: PolicyDialerOptions, host: string, port: number): void {
-  if (!hostAllowed(opts.allowlist, host)) {
-    throw new PolicyError("not_allowed", `host ${host} is not in the allowlist`);
-  }
+export function checkHostPort(opts: PolicyDialerOptions, port: number): void {
   if (!opts.allowedPorts.includes(port)) {
     throw new PolicyError("bad_port", `port ${port} is not allowed`);
   }
 }
 
 /**
- * Full gate + dial: re-check allowlist/port, resolve ALL A/AAAA answers
+ * Full gate + dial: re-check the port, resolve ALL A/AAAA answers
  * fresh, deny when any answer is non-public/special (DNS rebinding / SSRF),
  * then dial only the validated IPs. Returns the connected socket.
  *
@@ -86,7 +78,7 @@ export async function dialTarget(
   host: string,
   port: number,
 ): Promise<net.Socket> {
-  checkHostPort(opts, host, port);
+  checkHostPort(opts, port);
   const allowPrivate = opts.allowPrivateTargets === true;
   const deadline = Date.now() + (opts.dialTimeoutMs ?? 10_000);
 

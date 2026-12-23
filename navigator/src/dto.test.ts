@@ -26,8 +26,6 @@ describe("OpenSessionDto", () => {
     token: "a".repeat(64),
     grantExpiresAt: 1_800_000_000_000,
     hubBootId: "123e4567-e89b-42d3-a456-426614174000",
-    allowlist: ["example.com", "*.example.org"],
-    allowedPorts: [443],
   };
 
   test("accepts a valid open session body", () => {
@@ -73,30 +71,9 @@ describe("OpenSessionDto", () => {
     expect(r.ok).toBe(false);
   });
 
-  test("allowlist shape: empty is shape-valid (deny-all), oversized/overlong rejected", () => {
-    expect(OpenSessionDto.validate({ ...validBody, allowlist: [] }).ok).toBe(true); // empty denies all, shape-valid
-    expect(OpenSessionDto.validate({ ...validBody, allowlist: ["a".repeat(254)] }).ok).toBe(false);
-    expect(
-      OpenSessionDto.validate({
-        ...validBody,
-        allowlist: Array.from({ length: 65 }, (_, i) => `h${i}.example`),
-      }).ok,
-    ).toBe(false);
-    expect(OpenSessionDto.validate({ ...validBody, allowlist: "example.com" }).ok).toBe(false);
-  });
-
-  test("rejects out-of-range or non-integer allowedPorts", () => {
-    for (const ports of [[0], [65536], [443.5], ["443"], [443, 0]]) {
-      const r = OpenSessionDto.validate({ ...validBody, allowedPorts: ports });
-      expect(r.ok).toBe(false);
-    }
-  });
-
   test("rejects missing required fields", () => {
     const { token: _t, ...noToken } = validBody;
     expect(OpenSessionDto.validate(noToken).ok).toBe(false);
-    const { allowlist: _a, ...noAllowlist } = validBody;
-    expect(OpenSessionDto.validate(noAllowlist).ok).toBe(false);
   });
 });
 

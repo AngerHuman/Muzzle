@@ -11,12 +11,10 @@ import { BrowserService } from "../src/features/browser/service";
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return loadConfig(
     {
-      browserEnabled: true,
       navigatorUrl: "http://127.0.0.1:1",
       navigatorToken: "test-navigator-token",
       // Dev opt-in: the stub navigator is not a real TLS endpoint.
       browserAllowInsecureNavigator: true,
-      browserAllowlist: ["example.com"],
       browserEgressIngressHost: "navigator.test",
       browserEgressIngressSpkiPins: ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw=="],
       browserGrantTtlMs: 60_000,
@@ -51,6 +49,35 @@ function makeNavigatorStub(calls: NavigatorStubCalls): NavigatorClient {
     },
   } as unknown as NavigatorClient;
 }
+
+describe("BrowserService readiness", () => {
+  test("no navigator URL reads as disabled (the URL is the enable signal)", () => {
+    const service = new BrowserService({
+      config: makeConfig({ navigatorUrl: undefined }),
+      navigator: makeNavigatorStub({ open: [], close: [], revokeStale: [] }),
+      log: () => {},
+    });
+    expect(service.ready()).toEqual({ ok: false, reason: "disabled" });
+  });
+
+  test("a navigator URL without a token reads as navigator_not_configured", () => {
+    const service = new BrowserService({
+      config: makeConfig({ navigatorToken: undefined }),
+      navigator: makeNavigatorStub({ open: [], close: [], revokeStale: [] }),
+      log: () => {},
+    });
+    expect(service.ready()).toEqual({ ok: false, reason: "navigator_not_configured" });
+  });
+
+  test("a fully configured navigator reads as ready", () => {
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub({ open: [], close: [], revokeStale: [] }),
+      log: () => {},
+    });
+    expect(service.ready()).toEqual({ ok: true });
+  });
+});
 
 describe("BrowserService grant expiry", () => {
   test("the idle sweep closes a grant-expired session with reason grant_expired", async () => {

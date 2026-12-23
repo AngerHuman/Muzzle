@@ -3,8 +3,10 @@
  * (`docs/design/navigator.md`).
  *
  * Seven tools wrap the seven Hub ops one-to-one. The Hub owns the session
- * lifecycle, the egress policy (HTTPS/443 + allowlist) and the secret
- * resolution (local vault or external provider); the navigator only ever
+ * lifecycle, target URL shape (HTTPS scheme) and the secret
+ * resolution (local vault or external provider); the exclave policy dialer
+ * is the single owner of port 443 + SSRF/public-IP enforcement on every
+ * CONNECT; the navigator only ever
  * receives the fields a fill needs. The tools themselves ride the same mTLS
  * ops plane as the secrets tools — the only client->navigator traffic in the
  * whole client is the egress DATA path: after `browser.open` the EgressManager
@@ -182,15 +184,19 @@ export class BrowserOpenTool extends Tool {
 }
 
 /**
- * `browser_navigate` — navigate a session to an HTTPS URL. The Hub enforces
- * HTTPS/443 and the domain allowlist before the navigator sees the URL;
- * disallowed hosts answer `not_allowed`.
+ * `browser_navigate` — navigate a session to an HTTPS URL. The Hub validates
+ * the URL shape (https scheme, no credentials) before the navigator sees it.
+ * There is no host allowlist and no Hub-side port check — the exclave policy
+ * dialer is the single owner of port 443 + SSRF/public-IP enforcement on
+ * every egress CONNECT (redirects and subresources included); a refused
+ * CONNECT surfaces back as `not_allowed`.
  */
 export class BrowserNavigateTool extends Tool {
   name = "browser_navigate";
   description =
-    "Navigate a browser session to an https:// URL. The Hub enforces HTTPS/443 and the domain allowlist; " +
-    "disallowed hosts or ports are refused (not_allowed). Returns {url, title} of the final page plus " +
+    "Navigate a browser session to an https:// URL. Egress targets are enforced by the exclave policy dialer " +
+    "(HTTPS port 443, public IPs only); a refused CONNECT surfaces back as not_allowed. " +
+    "Returns {url, title} of the final page plus " +
     "challenge state: {detected, kind} when an anti-bot interstitial is showing (cloudflare / anubis / " +
     "generic; kind null with detected true means the scan could not verify the page). " +
     "On a challenge page, take a browser_snapshot and complete the challenge with browser_act " +
@@ -201,7 +207,7 @@ export class BrowserNavigateTool extends Tool {
       sessionId: { type: "string", description: "Session id from browser_open" },
       url: {
         type: "string",
-        description: "https:// URL to navigate to (must be allowlisted on the Hub)",
+        description: "https:// URL to navigate to",
       },
     },
     required: ["sessionId", "url"],
@@ -300,8 +306,9 @@ export class BrowserActTool extends Tool {
 /**
  * `browser_fill_secret` — fill a login form from a vault secret, addressed by
  * its key name. The Hub resolves the secret (local vault or external
- * provider-bound), checks the opt-in and the session's allowed domains, and
- * sends only the username/password fields to the navigator. Values are never
+ * provider-bound), checks the secret's own `allowed_domains` policy against
+ * the session's live host, and sends only the username/password fields to the
+ * navigator. Values are never
  * returned — only the list of filled field names plus a status. Secrets
  * carrying MFA/TOTP material are refused with human_required; there is NO
  * human-takeover flow — anti-bot challenges are completed by the agent itself
@@ -311,7 +318,8 @@ export class BrowserFillSecretTool extends Tool {
   name = "browser_fill_secret";
   description =
     "Fill a login form from a secret addressed by its key name (secretKey). " +
-    "The Hub resolves the secret (local vault or external provider), checks opt-in and allowed domains, " +
+    "The Hub resolves the secret (local vault or external provider) and checks the secret's own " +
+    "allowed_domains policy against the session's live host, " +
     "and fills matching username/password inputs — values are never returned. " +
     'Returns {filled: [field names], status}: status is "filled", "no_form" (no matching input on ' +
     'the page), or "challenge" (an anti-bot interstitial is showing — complete it with browser_act ' +

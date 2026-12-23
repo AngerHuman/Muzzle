@@ -4,7 +4,7 @@
  * Owns the browser session registry (bound to the calling exclave AND the
  * Hub tunnel session), issues the per-session egress grant (256-bit token,
  * grant expiry, Hub boot id, navigator ingress endpoint + SPKI pin,
- * allowlist) and drives the navigator control client. The data path is
+ * allowed ports) and drives the navigator control client. The data path is
  * per-stream TLS: the exclave dials OUT to the navigator egress ingress
  * (:9444) with the grant; the Hub never proxies browser traffic.
  *
@@ -21,11 +21,7 @@
  * the ops audit log through the audit policy in ops.ts.
  */
 import { randomBytes } from "node:crypto";
-import {
-  EGRESS_ALLOWED_PORTS,
-  type EgressGrant,
-  hostAllowed,
-} from "@muzzle/protocol/egress-policy";
+import { EGRESS_ALLOWED_PORTS, type EgressGrant } from "@muzzle/protocol/egress-policy";
 import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import { NavigatorClient, NavigatorError } from "./navigator-client";
@@ -116,14 +112,15 @@ export class BrowserService {
     return this.hubBootId;
   }
 
-  /** Fail-closed readiness: enabled AND minimally configured. */
+  /** Fail-closed readiness: a configured navigator URL AND minimally configured. */
   ready(): { ok: true } | { ok: false; reason: string } {
     const c = this.deps.config;
-    if (!c.browserEnabled) return { ok: false, reason: "disabled" };
-    if (!c.navigatorUrl || !c.navigatorToken) {
+    // A configured MUZZLE_NAVIGATOR_URL is itself the enable signal; an
+    // absent URL keeps the browser runtime disabled (fail-closed).
+    if (!c.navigatorUrl) return { ok: false, reason: "disabled" };
+    if (!c.navigatorToken) {
       return { ok: false, reason: "navigator_not_configured" };
     }
-    if (c.browserAllowlist.length === 0) return { ok: false, reason: "allowlist_empty" };
     if (!c.browserEgressIngressHost) return { ok: false, reason: "egress_ingress_host_missing" };
     if (c.browserEgressIngressSpkiPins.length === 0) {
       return { ok: false, reason: "egress_ingress_spki_pin_missing" };
@@ -312,7 +309,9 @@ export class BrowserService {
         // Accepted-pin list (current+next during rotation); the exclave
         // accepts the handshake when the presented pin is any entry.
         ingressSpkiPins: [...c.browserEgressIngressSpkiPins],
-        allowlist: [...c.browserAllowlist],
+        // Port config for the SINGLE owner of port enforcement — the exclave
+        // policy dialer consumes this from the grant (HTTPS: [443]). Neither
+        // the Hub ops layer nor the navigator proxy re-checks ports.
         allowedPorts: [...EGRESS_ALLOWED_PORTS],
       };
       try {
@@ -324,8 +323,6 @@ export class BrowserService {
             token,
             grantExpiresAt,
             hubBootId: this.hubBootId,
-            allowlist: grant.allowlist,
-            allowedPorts: grant.allowedPorts,
             // Per-result budget so a valid navigator response (snapshot,
             // screenshot) can never exceed the Hub->exclave ops frame cap:
             // the navigator refuses oversized results with a structured
@@ -565,7 +562,6 @@ export type BrowserServiceErrorCode =
   | "session_terminated"
   | "not_allowed"
   | "not_found"
-  | "secret_not_opted_in"
   | "secret_unsupported"
   | "secret_pending"
   | "human_required"
@@ -606,9 +602,4 @@ export function asBrowserServiceError(error: unknown): BrowserServiceError {
     return new BrowserServiceError("navigator_error", "Navigator request failed.");
   }
   return new BrowserServiceError("navigator_error", "Navigator request failed.");
-}
-
-/** Domain check shared by navigate and fill_secret (session host vs allowlist). */
-export function sessionHostAllowed(config: ServerConfig, host: string): boolean {
-  return hostAllowed(config.browserAllowlist, host);
 }

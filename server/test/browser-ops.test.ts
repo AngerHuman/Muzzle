@@ -31,8 +31,6 @@ import {
 } from "./helpers";
 
 const NAVIGATOR_TOKEN = "test-navigator-token";
-const ALLOWLIST = ["login.test", "example.com"];
-const OPT_IN = ["poc-login"];
 const SECRET_PASSWORD = "s3cret-poc-password";
 const INGRESS_HOST = "navigator.test";
 const INGRESS_PORT = 9444;
@@ -83,13 +81,10 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-browser-ops-"));
   const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
   const ctx = await makeTestServer({
-    browserEnabled: true,
     navigatorUrl: navigator.url,
     navigatorToken: NAVIGATOR_TOKEN,
     // The fake navigator serves plain HTTP — explicit dev opt-in.
     browserAllowInsecureNavigator: true,
-    browserAllowlist: ALLOWLIST,
-    browserOptInSecrets: OPT_IN,
     browserEgressIngressHost: INGRESS_HOST,
     browserEgressIngressPort: INGRESS_PORT,
     browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
@@ -220,7 +215,6 @@ async function openSession(stack: BrowserStack): Promise<OpenedSession> {
   expect(grant.ingressHost).toBe(INGRESS_HOST);
   expect(grant.ingressPort).toBe(INGRESS_PORT);
   expect(grant.ingressSpkiPins).toEqual(INGRESS_SPKI_PINS);
-  expect(grant.allowlist).toEqual(ALLOWLIST);
   expect(grant.allowedPorts).toEqual([443]);
   // The navigator received the matching egress registration (same token,
   // expiry and boot id) — and no proxy URL anymore.
@@ -230,8 +224,6 @@ async function openSession(stack: BrowserStack): Promise<OpenedSession> {
   expect(openBody.token).toBe(grant.token);
   expect(openBody.grantExpiresAt).toBe(grant.grantExpiresAt);
   expect(openBody.hubBootId).toBe(grant.hubBootId);
-  expect(openBody.allowlist).toEqual(ALLOWLIST);
-  expect(openBody.allowedPorts).toEqual([443]);
   expect(openBody.proxyUrl).toBeUndefined();
   return { sessionId, grant };
 }
@@ -280,34 +272,24 @@ describe("fail-closed defaults", () => {
     await connection.closed.catch(() => {});
   });
 
-  test("enabled with an empty allowlist stays not-ready (deny all)", async () => {
-    const stack = await setupBrowserStack({ browserAllowlist: [] });
-    const ready = stack.ctx.instance.browserService?.ready();
-    expect(ready).toEqual({ ok: false, reason: "allowlist_empty" });
-    expect(stack.welcome.capabilities.some((c) => c.startsWith("browser."))).toBe(false);
-  });
-
-  test("enabled without navigator config fails startup loudly", async () => {
+  test("a configured navigator URL without its token fails startup loudly", async () => {
     await expect(
       makeTestServer({
-        browserEnabled: true,
-        browserAllowlist: ALLOWLIST,
+        navigatorUrl: "https://navigator.test:9300",
         browserEgressIngressHost: INGRESS_HOST,
         browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
       }),
     ).rejects.toThrow(/MUZZLE_NAVIGATOR_URL/);
   });
 
-  test("enabled without the egress ingress endpoint fails startup loudly", async () => {
+  test("a configured navigator URL without the egress ingress endpoint fails startup loudly", async () => {
     const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
     try {
       await expect(
         makeTestServer({
-          browserEnabled: true,
           navigatorUrl: navigator.url,
           navigatorToken: NAVIGATOR_TOKEN,
           browserAllowInsecureNavigator: true,
-          browserAllowlist: ALLOWLIST,
         }),
       ).rejects.toThrow(/MUZZLE_BROWSER_EGRESS_INGRESS_HOST/);
     } finally {
@@ -315,19 +297,17 @@ describe("fail-closed defaults", () => {
     }
   });
 
-  test("enabled with a plaintext navigator URL and insecure mode off fails startup (no token sent)", async () => {
+  test("a plaintext navigator URL with insecure mode off fails startup (no token sent)", async () => {
     const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
     try {
       await expect(
         makeTestServer({
-          browserEnabled: true,
           navigatorUrl: navigator.url, // http:// — insecure mode NOT opted in
           navigatorToken: NAVIGATOR_TOKEN,
-          browserAllowlist: ALLOWLIST,
           browserEgressIngressHost: INGRESS_HOST,
           browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
         }),
-      ).rejects.toThrow(/https:\/\/ MUZZLE_NAVIGATOR_URL/);
+      ).rejects.toThrow(/MUZZLE_NAVIGATOR_URL must be https:\/\//);
       // Startup refused before the service sent its first authenticated request.
       expect(navigator.requests).toHaveLength(0);
     } finally {
@@ -335,27 +315,23 @@ describe("fail-closed defaults", () => {
     }
   });
 
-  test("enabled with an https navigator URL but no CA cert and insecure mode off fails startup", async () => {
+  test("an https navigator URL with no CA cert and insecure mode off fails startup", async () => {
     await expect(
       makeTestServer({
-        browserEnabled: true,
         navigatorUrl: "https://navigator.test:9300",
         navigatorToken: NAVIGATOR_TOKEN,
-        browserAllowlist: ALLOWLIST,
         browserEgressIngressHost: INGRESS_HOST,
         browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
       }),
     ).rejects.toThrow(/MUZZLE_NAVIGATOR_CA_CERT/);
   });
 
-  test("enabled with an unreadable CA cert path and insecure mode off fails startup", async () => {
+  test("an unreadable CA cert path with insecure mode off fails startup", async () => {
     await expect(
       makeTestServer({
-        browserEnabled: true,
         navigatorUrl: "https://navigator.test:9300",
         navigatorToken: NAVIGATOR_TOKEN,
         navigatorCaCert: "/nonexistent/muzzle-test-ca.pem",
-        browserAllowlist: ALLOWLIST,
         browserEgressIngressHost: INGRESS_HOST,
         browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
       }),
@@ -406,34 +382,45 @@ describe("browser.open", () => {
 });
 
 describe("browser.navigate policy", () => {
-  test("https/443 + allowlist are enforced Hub-side before the navigator is called", async () => {
+  test("https scheme is validated Hub-side; ports and hosts are not (dialer owns port enforcement)", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
     const before = stack.navigator.requests.length;
 
-    const evil = await callOp(stack.conn, "browser.navigate", {
-      sessionId: opened.sessionId,
-      url: "https://evil.test/",
-    });
-    expect(evil.type).toBe(MESSAGE_TYPE.ERROR);
-    expect(evil.code).toBe("not_allowed");
-
+    // A non-HTTPS URL is refused Hub-side before the navigator is called.
     const plainHttp = await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
       url: "http://login.test/",
     });
     expect(plainHttp.type).toBe(MESSAGE_TYPE.ERROR);
     expect(plainHttp.code).toBe("bad_request");
+    expect(stack.navigator.requests.length).toBe(before);
 
+    // No Hub-side port check: an HTTPS URL on a non-443 port is allowed
+    // Hub-side — the navigator is called and the op returns a result. Port
+    // membership (443) plus SSRF/public-IP are enforced solely by the
+    // exclave policy dialer on every egress CONNECT.
+    const beforePort = stack.navigator.requests.length;
     const wrongPort = await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
       url: "https://login.test:8443/",
     });
-    expect(wrongPort.type).toBe(MESSAGE_TYPE.ERROR);
-    expect(wrongPort.code).toBe("not_allowed");
+    expect(wrongPort.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(wrongPort.result.title).toBe("Fake Title");
+    expect(stack.navigator.requests.length).toBeGreaterThan(beforePort);
 
-    // No navigate request reached the navigator for any refused URL.
-    expect(stack.navigator.requests.length).toBe(before);
+    // No host allowlist: any HTTPS host is allowed and the Hub records
+    // the navigation to the final host.
+    const other = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://evil.test/",
+    });
+    expect(other.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(other.result.title).toBe("Fake Title");
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBe("evil.test");
 
     const ok = await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
@@ -568,23 +555,6 @@ describe("browser.fill_secret", () => {
     }
   });
 
-  test("refuses a secret that is not opted in", async () => {
-    const stack = await setupBrowserStack();
-    await createLoginSecret(stack, "other-login");
-    const opened = await openSession(stack);
-    await callOp(stack.conn, "browser.navigate", {
-      sessionId: opened.sessionId,
-      url: "https://login.test/",
-    });
-    const res = await callOp(stack.conn, "browser.fill_secret", {
-      sessionId: opened.sessionId,
-      secretKey: "other-login",
-    });
-    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
-    expect(res.code).toBe("secret_not_opted_in");
-    expect(stack.navigator.fillBodies.length).toBe(0);
-  });
-
   test("fails closed before any navigation (no session host yet)", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
@@ -636,23 +606,28 @@ describe("browser.fill_secret", () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
     const opened = await openSession(stack);
-    // Navigate to an allowlisted host.
     await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
       url: "https://login.test/",
     });
-    // Simulate a client-side redirect to a NON-allowlisted host: the fake
-    // navigator's live URL changes without a Hub-mediated navigate.
+    // Simulate a client-side redirect to a different HTTPS/443 host: the fake
+    // navigator's live URL changes without a Hub-mediated navigate. There is
+    // no host allowlist, so the fill follows the live host — the navigator
+    // receives the LIVE host as expectedHost, not the cached one.
     stack.navigator.sessionUrls.set(opened.sessionId, "https://evil.test/phish");
     const res = await callOp(stack.conn, "browser.fill_secret", {
       sessionId: opened.sessionId,
       secretKey: "poc-login",
     });
-    // The Hub fetched the live URL, saw the non-allowlisted host, and denied
-    // BEFORE resolving any secret material or calling the navigator fill.
-    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
-    expect(res.code).toBe("not_allowed");
-    expect(stack.navigator.fillBodies.length).toBe(0);
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(stack.navigator.fillBodies.length).toBe(1);
+    const fillBody = stack.navigator.fillBodies[0] as Record<string, unknown>;
+    expect(fillBody.expectedHost).toBe("evil.test");
+    // The cached host follows the live URL for audit accuracy.
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBe("evil.test");
   });
 
   test("fill_secret denies when the live URL is non-HTTPS", async () => {
@@ -680,7 +655,7 @@ describe("browser.fill_secret", () => {
     expect(session?.currentHost).toBeNull();
   });
 
-  test("fill_secret denies an unallowlisted live URL and clears the cached host", async () => {
+  test("fill_secret allows a live URL on a non-443 port — the dialer owns port enforcement", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
     const opened = await openSession(stack);
@@ -688,19 +663,19 @@ describe("browser.fill_secret", () => {
       sessionId: opened.sessionId,
       url: "https://login.test/",
     });
-    // Simulate a client-side redirect to a host outside the allowlist.
-    stack.navigator.sessionUrls.set(opened.sessionId, "https://evil.test/");
+    // Simulate a client-side redirect to a non-443 port: the Hub applies no
+    // port check to the live URL (the exclave policy dialer owns port
+    // enforcement on every egress CONNECT), so the fill succeeds and the
+    // navigator receives the live host as expectedHost.
+    stack.navigator.sessionUrls.set(opened.sessionId, "https://login.test:8443/");
     const res = await callOp(stack.conn, "browser.fill_secret", {
       sessionId: opened.sessionId,
       secretKey: "poc-login",
     });
-    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
-    expect(res.code).toBe("not_allowed");
-    expect(stack.navigator.fillBodies.length).toBe(0);
-    const session = stack.ctx.instance.browserService
-      ?.listSessions()
-      .find((s) => s.sessionId === opened.sessionId);
-    expect(session?.currentHost).toBeNull();
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(stack.navigator.fillBodies.length).toBe(1);
+    const fillBody = stack.navigator.fillBodies[0] as Record<string, unknown>;
+    expect(fillBody.expectedHost).toBe("login.test");
   });
 });
 
@@ -757,23 +732,6 @@ describe("browser.fill_secret — external (provider-bound) secrets", () => {
     });
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("not_allowed");
-    expect(stack.navigator.fillBodies.length).toBe(0);
-  });
-
-  test("external secret that is not opted in → secret_not_opted_in", async () => {
-    const stack = await setupBrowserStack();
-    insertExternalLoginSecret(stack, "ext-login");
-    const opened = await openSession(stack);
-    await callOp(stack.conn, "browser.navigate", {
-      sessionId: opened.sessionId,
-      url: "https://login.test/",
-    });
-    const res = await callOp(stack.conn, "browser.fill_secret", {
-      sessionId: opened.sessionId,
-      secretKey: "ext-login",
-    });
-    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
-    expect(res.code).toBe("secret_not_opted_in");
     expect(stack.navigator.fillBodies.length).toBe(0);
   });
 });

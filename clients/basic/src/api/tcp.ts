@@ -790,9 +790,6 @@ class EgressGrantDto extends Validator {
   @IsArrayOf("string")
   ingressSpkiPins: string[];
 
-  @IsArrayOf("string")
-  allowlist: string[];
-
   @Custom(grantPortsInRange)
   @IsArrayOf("number")
   allowedPorts: number[];
@@ -825,7 +822,6 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
       ingressHost: grant.ingressHost,
       ingressPort: grant.ingressPort,
       ingressSpkiPins: [...grant.ingressSpkiPins],
-      allowlist: [...grant.allowlist],
       allowedPorts: [...grant.allowedPorts],
     },
   };

@@ -387,8 +387,6 @@ describe("killAll cancellation", () => {
       token: "a".repeat(64),
       grantExpiresAt: Date.now() + 60_000,
       hubBootId: "123e4567-e89b-42d3-a456-426614174000",
-      allowlist: ["example.com"],
-      allowedPorts: [443],
     };
     try {
       await openSession(input);
@@ -420,8 +418,6 @@ describe("openSession without egress ingress", () => {
         token: "a".repeat(64),
         grantExpiresAt: Date.now() + 60_000,
         hubBootId: "123e4567-e89b-42d3-a456-426614174000",
-        allowlist: ["example.com"],
-        allowedPorts: [443],
       }),
     ).rejects.toThrow("egress ingress not configured");
     expect(sessionCount()).toBe(0);
@@ -482,8 +478,6 @@ describe.skipIf(!hasOpenssl)("closeSession during an in-flight open", () => {
         token: "a".repeat(64),
         grantExpiresAt: Date.now() + 60_000,
         hubBootId: "123e4567-e89b-42d3-a456-426614174000",
-        allowlist: ["example.com"],
-        allowedPorts: [443],
       };
       const openPromise = openSession(input);
       // Same tick: the in-flight registration is already visible, so the

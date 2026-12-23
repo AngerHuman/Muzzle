@@ -48,7 +48,6 @@ export const WEB_PASSWORD = process.env.MUZZLE_WEB_PASSWORD ?? "browser-e2e-web-
 export const NAVIGATOR_TOKEN = process.env.MUZZLE_NAVIGATOR_TOKEN ?? "browser-e2e-navigator-token";
 export const TARGET_PASSWORD = "s3cret]poc[pass";
 export const TARGET_URL = "https://login.poc.test/";
-export const DISALLOWED_URL = "https://disallowed.example/";
 /** The exclave agent's static IP on target_net — the only peer the target may see. */
 export const EXCLAVE_TARGET_IP = process.env.MUZZLE_BROWSER_EXCLAVE_TARGET_IP ?? "172.30.0.11";
 

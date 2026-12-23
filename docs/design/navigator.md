@@ -35,7 +35,7 @@ agent --MCP/ops--> exclave --mTLS TCP (muzzle-tcp-v2)--> Hub
                           │ HTTP CONNECT host:port → 200 | error → raw bytes
                           │
                         exclave host (clients/basic EgressManager)
-                          │ policy dialer: allowlist + 443 +
+                          │ policy dialer: 443-only + SSRF +
                           │ all-A/AAAA-public + dial validated IP
                           ▼
                         target:443 (sees the EXCLAVE host IP)
@@ -56,12 +56,19 @@ agent --MCP/ops--> exclave --mTLS TCP (muzzle-tcp-v2)--> Hub
   default-drops OUTPUT (fail-closed, verified) except loopback and replies on
   the two inbound service ports, and rejects all UDP — complementing
   `block_webrtc: true` in the launcher.
-- HTTPS/443 only; domain allowlist enforced on the navigator proxy, re-checked
-  on the exclave dialer (strict all-address public-IP rule), and pre-checked
-  Hub-side on every navigate. No open proxy (non-CONNECT → 405, bad auth →
-  407, disallowed host/port → 403; egress open failures map to 403 policy
-  denial / 502 dial failure / 503 active-stream cap / 504 open timeout — the
-  full mapping lives in the ADR).
+- HTTPS-only, with NO domain allowlist anywhere: the Hub validates only the
+  `https://` URL shape on every navigate (initial + final redirect URL) and on
+  the `fill_secret` live-URL check — no port check Hub-side. Port 443 + the
+  strict all-address public-IP (SSRF) rule are enforced SOLELY by the exclave
+  policy dialer on every egress CONNECT (its port config is the grant's
+  `allowedPorts:[443]`); the navigator loopback proxy forwards every
+  well-formed, authenticated CONNECT with no port or host checks. Which sites
+  the agent visits is the agent's decision — redirects and subresources to
+  other hosts are followed, and every egress CONNECT still passes the dialer's
+  port + SSRF checks; a dialer refusal surfaces back through the tunnel as a
+  browser-facing 403. No open proxy (non-CONNECT → 405, bad auth → 407; egress
+  open failures map to 403 policy denial / 502 dial failure / 503 active-stream
+  cap / 504 open timeout — the full mapping lives in the ADR).
 - `browser.open` is **fail-closed**: the exclave client waits for the first
   READY before returning `{sessionId}` to the agent; on failure it stops the
   pool and best-effort closes the session.
@@ -83,14 +90,15 @@ navigator/                       @muzzle/navigator workspace package (root
                                 pools, CONNECT negotiation, stale retry,
                                 revoke, grant-expiry timers
   src/connect-proxy.ts          per-session loopback CONNECT proxy (Basic auth,
-                                allowlist/443, backpressure + half-close)
+                                no port/host checks — dialer-owned policy,
+                                backpressure + half-close)
 clients/basic/src/egress/       exclave side: manager.ts (READY pool, SPKI pin,
                                 backoff, revoke, phase-1 client + phase-2
                                 CONNECT server), policy-dialer.ts (strict
                                 all-public DNS rule, one shared dial deadline)
 packages/protocol/src/egress-policy.ts
-                                shared hostAllowed + isPublicIp + wire
-                                constants + the EgressGrant shape
+                                shared isPublicIp + wire constants +
+                                the EgressGrant shape
 server/src/features/browser/    Hub side: service (session registry + grant
                                 issuance + hubBootId), navigator client, fill
                                 policy, ops handler + audit policy
@@ -195,11 +203,23 @@ Notes:
 ## Configuration
 
 Hub env (the `MUZZLE_BROWSER_*` / `MUZZLE_NAVIGATOR_*` set, all fail-closed):
-the canonical table lives in [server/README.md](../server/README.md) §4.
-With the feature enabled, Hub startup refuses an insecure or unpinned control
-channel (non-`https://` `MUZZLE_NAVIGATOR_URL`, or a missing/unreadable
+the canonical table lives in [server/README.md](../server/README.md) §4. A
+configured `MUZZLE_NAVIGATOR_URL` is itself the enable signal — an absent URL
+means the browser runtime is disabled (fail-closed; `BrowserService.ready()`
+answers `{ok:false, reason:"disabled"}`), and a URL without its mandatory
+pieces (token, CA cert, egress ingress host + SPKI pins) fails Hub startup
+loudly. With the URL configured, Hub startup refuses an insecure or unpinned
+control channel (non-`https://` `MUZZLE_NAVIGATOR_URL`, or a missing/unreadable
 `MUZZLE_NAVIGATOR_CA_CERT`) unless `MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1`
-is explicitly set.
+is explicitly set. There is no domain allowlist and no per-secret opt-in list
+anywhere (Hub, navigator proxy, exclave dialer) — which sites the agent visits
+is the agent's decision. The surviving egress invariants each have a single
+owner: port 443 + the SSRF/public-IP check in the exclave policy dialer (the
+SOLE enforcement point — the Hub validates only the `https://` URL shape on
+navigate and the navigator proxy performs no port or host checks), the
+secret's own `allowed_domains` in the Hub `browser.fill_secret` policy, and
+audit/navigation logging Hub-side. The 0.7.1 `*` wildcard workaround existed
+only for the removed allowlist and is gone with it.
 
 Exclave-side env (clients/basic): `MUZZLE_EGRESS_POOL_SIZE` (READY pool
 target, 1..8, default 4 — the max is aligned with the navigator's per-session
@@ -216,7 +236,10 @@ runbook): [navigator/README.md](../navigator/README.md).
 `browser.open` returns — inside the **internal op result only** — a grant:
 `{sessionId, exclaveId, token (256-bit CSPRNG hex), grantExpiresAt, hubBootId,
 ingressHost, ingressPort, ingressSpkiPins (list of accepted pins),
-allowlist, allowedPorts:[443]}`.
+allowedPorts:[443]}` — no host list rides in the grant; `allowedPorts` stays as
+the exclave policy dialer's port CONFIG (the single owner's enforcement input,
+consumed only by the exclave client — no duplicate port check Hub-side or in
+the navigator proxy); which sites the agent visits is the agent's decision.
 The exclave client's `TcpApi` consumes it, starts the `EgressManager`, waits
 for the first READY (fail-closed) and returns only `{sessionId}` to the MCP
 tool. The token never appears in MCP responses, audit rows or logs.
@@ -284,7 +307,7 @@ and the periodic presence pass — `browser.fill_secret` re-resolves the live
 secret value and re-checks `allowed_domains` against the live page URL at
 fill time and fails closed (`secret_pending`) while an import is stale, so
 a running session never acts on stale credential material. Static env
-configuration (`MUZZLE_BROWSER_ALLOWLIST`, `..._OPT_IN_SECRETS`, the SPKI
+configuration (the navigator URL/token/CA, the ingress host/port and the SPKI
 pin list) is read at Hub startup: changing it requires a Hub restart, which
 mints a new `hubBootId` and invalidates every outstanding grant (startup
 `revoke-stale` + per-request boot-id check) — the static-config invalidation
@@ -294,9 +317,13 @@ path, no hook needed.
 
 - **TOCTOU host policy** (fill_secret): the Hub fetches the live page URL from
   the navigator at fill time — the cached `currentHost` is never trusted.
-  HTTPS/443 + allowlist + secret `allowed_domains` are re-checked against the
-  live host before any secret material is resolved. The navigator independently
-  re-checks the live URL host immediately before filling.
+  The live URL must be `https://` (scheme/shape only — no Hub-side port check;
+  port 443 is enforced solely by the exclave dialer on egress) and the
+  secret's own `allowed_domains` (when configured) are
+  re-checked against the live host before any secret material is resolved.
+  The navigator's `assertLiveHost` independently verifies HTTPS + port 443 +
+  host equality immediately before filling — a page-identity TOCTOU check,
+  not egress port enforcement.
 - **Password target type**: the navigator verifies the target element is
   `<input type="password">` before filling a password field, and rejects
   password inputs for username fills.
@@ -478,15 +505,19 @@ redaction guard and the fill target-type check). Sessions bind to
 `browser.fill_secret`: the secret is addressed by key
 only. **TOCTOU protection**: the Hub does NOT trust the cached `currentHost` —
 at fill time it fetches the LIVE page URL from the navigator (new `url`
-control route), requires HTTPS/443, and validates the live host against the
-allowlist AND the secret's `allowed_domains` before resolving any secret
-material. The expected live host is passed to the navigator, which
-independently re-checks `new URL(page.url())` immediately before filling and
-fails closed on mismatch/non-HTTPS/unparseable. The Hub checks, in order and
-before any provider is touched: the opt-in
-list, the live session host against the allowlist, the secret's own
-`allowed_domains` (corrupt JSON denies — fail-closed, never allow-all), login
-secret type, and TOTP/MFA absence (session binding is
+control route), requires an `https://` URL (scheme/shape only — no port
+check), and validates the live host against the
+secret's own `allowed_domains` (when configured) before resolving any secret
+material. The expected live host is passed to the navigator, whose
+`assertLiveHost` independently re-checks `new URL(page.url())` immediately
+before filling (HTTPS + port 443 + host equality — a page-identity TOCTOU
+check) and fails closed on mismatch/non-HTTPS/non-443/unparseable. The Hub checks, in order and
+before any provider is touched: the secret exists, the secret's own
+`allowed_domains` (when configured) covers the live session host — exact or
+`*.example.com` subdomain matching, case-insensitive; corrupt JSON denies
+(fail-closed, never allow-all), unconfigured means NO domain restriction, and
+a legacy bare `*` entry matches nothing (it denies everything) — login secret
+type, and TOTP/MFA absence (session binding is
 enforced by the ops layer first). It then resolves **only** username/password —
 from the local vault for local secrets, or through the external provider
 (`ProviderRegistry` + reveal single-flight, the same port `secrets.get` uses)
@@ -539,7 +570,7 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   Hub.
 - **Errors** preserve the Hub's codes verbatim in the tool error message
   (`browser_disabled`, `session_not_found`, `session_terminated`, `not_allowed`,
-  `secret_not_opted_in`, `secret_unsupported`, `secret_pending`, `not_found`,
+  `secret_unsupported`, `secret_pending`, `not_found`,
   `human_required`, `upstream_unavailable/auth/timeout/rate_limited`,
   `rate_limited`, `navigator_error`, `bad_request`). No secret values or
   provider payloads appear in any error.
@@ -561,7 +592,9 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   block screenshot disclosure of revealed passwords"); screenshot behavior is
   unchanged until that ticket lands.
 - **Proxy-refusal mapping**: a Firefox `NS_ERROR_PROXY_FORBIDDEN`
-  navigation failure (egress-allowlist denial at the per-session proxy) is
+  navigation failure (an egress-policy denial surfaced through the per-session
+  proxy — a dialer refusal: bad port or non-public IP; the proxy itself
+  performs no port or host checks) is
   answered by the navigator with the structured code `not_allowed`, which the
   Hub maps onto its own `not_allowed` op error instead of the generic
   `navigator_error`.
@@ -580,8 +613,11 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 - Compose e2e suite: `bun run test:e2e:browser` — covers the full login flow
   via the ops wire path over the real per-stream TLS tunnel (real Camoucat →
   loopback proxy → ingress READY pool → exclave agent dialer → target),
-  grant shape + fail-closed tunnel bring-up, allowlist enforcement (direct +
-  redirect), ingress auth negative (wrong-token phase-1 request → `401 auth`), 407
+  grant shape + fail-closed tunnel bring-up, egress policy enforcement
+  (a non-443 port or non-public target refused at the exclave dialer,
+  surfacing as a browser-facing 403; a redirect to another host is followed
+  and stopped at the exclave dialer), ingress auth negative (wrong-token phase-1
+  request → `401 auth`), 407
   unauthenticated proxy CONNECT, target-sees-exclave-IP proof, navigator
   egress lockdown (OUTPUT default-drop, no direct target/internet, UDP
   REJECT), control-channel auth (401/200/plaintext-rejected), lifecycle
@@ -605,7 +641,7 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   no-leak (local and external paths, mock provider registry), audit
   suppression, teardown, idle TTL, health loss.
 - Shared policy tests: `bun test packages/protocol/src/egress-policy.test.ts`
-  — `hostAllowed` + the full `isPublicIp` range table.
+  — the full `isPublicIp` range table.
 
 ## Limitations (current scope)
 
@@ -717,8 +753,9 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   Without it, launches fail intermittently with EROFS.
 - Firefox bypasses HTTP proxies for localhost hostnames — the target uses
   `login.poc.test`, resolved only on the exclave side (`extra_hosts`).
-- Camoucat `geoip` must be explicit (`false`); auto-geoip CONNECTs to ip-echo
-  services through the proxy and fails on the allowlist.
+- Camoucat `geoip` must be explicit (`false`); auto-geoip CONNECTs to
+  third-party ip-echo services through the session's egress path without the
+  agent asking for it.
 - The ingress SPKI pin is computed from the served certificate
   (`openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER | openssl
   dgst -sha256 -binary | openssl base64`, prefixed `sha256/`) and must be
