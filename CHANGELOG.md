@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.13](https://github.com/AngerHuman/Muzzle/compare/v0.7.12...v0.7.13) (2026-12-23)
+
+
+### Bug Fixes
+
+* MCP tool errors as isError results + Hermes-safe browser error texts ([c672eea](https://github.com/AngerHuman/Muzzle/commit/c672eeaeb53c1138890ead403f6a9455c82b1a1b))
+* return MCP tool failures as isError results and avoid transport marker texts ([80afcd1](https://github.com/AngerHuman/Muzzle/commit/80afcd1f5287268d87841d90934581c61f76e6c1))
+
 ## [0.7.12](https://github.com/AngerHuman/Muzzle/compare/v0.7.11...v0.7.12) (2026-12-23)
 
 
