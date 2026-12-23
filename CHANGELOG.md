@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.8](https://github.com/AngerHuman/Muzzle/compare/v0.7.7...v0.7.8) (2026-12-23)
+
+
+### Bug Fixes
+
+* tolerate wedged frames in screenshot masking ([7a13581](https://github.com/AngerHuman/Muzzle/commit/7a13581984497588a45a708b6c8ce5a971564cfb))
+* tolerate wedged frames in screenshot masking ([b64cc26](https://github.com/AngerHuman/Muzzle/commit/b64cc2666d0edf1bcee5c1068f26491ef7c28ddb))
+
 ## [0.7.7](https://github.com/AngerHuman/Muzzle/compare/v0.7.6...v0.7.7) (2026-12-23)
 
 
