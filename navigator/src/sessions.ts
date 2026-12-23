@@ -249,11 +249,17 @@ interface Session {
    */
   injectedPasswords: Set<string>;
   /**
-   * Marker stamped on the main frame's globalThis to detect document changes
-   * (a new document has a fresh globalThis without the marker; a hash-only
-   * navigation keeps the same document and the marker survives). Null when
-   * no marker has been stamped yet.
+   * Marker stamped on the main frame's globalThis to detect document changes.
+   * The marker is defined via Object.defineProperty with writable:false,
+   * configurable:false under a RANDOM per-stamp key, so page JS cannot delete
+   * or overwrite it — the only way it disappears is a real document
+   * navigation (a new document gets a fresh globalThis). A hash-only
+   * navigation keeps the same document and the marker survives.
+   * documentMarkerKey is null when no marker has been (successfully) stamped;
+   * documentMarker holds the random value. Both are reset on detected
+   * navigation and on teardown.
    */
+  documentMarkerKey: string | null;
   documentMarker: string | null;
 }
 
@@ -313,30 +319,69 @@ function withSessionLock<T>(session: Session, fn: () => Promise<T>): Promise<T> 
 //
 // A per-document marker on the main frame's globalThis detects real document
 // navigations: a new document gets a fresh globalThis WITHOUT the marker,
-// while a hash-only navigation (same document) keeps it. The marker value
-// itself is a random per-stamp token — it carries no page content.
+// while a hash-only navigation (same document) keeps it.
+//
+// Security properties (Antigravity review fix):
+// - The marker is defined via Object.defineProperty with writable:false and
+//   configurable:false, so page JS CANNOT delete or overwrite it — the only
+//   way it disappears is a real document navigation (fresh globalThis).
+// - The property key is RANDOM per stamp (not a fixed constant), so page JS
+//   cannot pre-emptively squat or target it.
+// - The stamp is VERIFIED by reading back the property descriptor; a page
+//   that neutered Object.defineProperty causes stamp failure, which leaves
+//   documentMarkerKey null — and the change-check then fails CLOSED (keeps
+//   the passwords) instead of clearing them.
 // ---------------------------------------------------------------------------
 
-/** globalThis key the document marker is stamped under. */
-const DOCUMENT_MARKER_KEY = "__muzzle_doc_marker__";
-
 /**
- * Stamp a fresh random marker on the main frame's globalThis and record it
+ * Stamp a fresh random marker on the main frame's globalThis as a
+ * non-writable, non-configurable property under a random key, and record it
  * on the session. Called when a password is injected (so the session has a
- * baseline for the document the password went into). Best-effort: a failure
- * leaves documentMarker null, which the change-check treats as "unknown".
+ * baseline for the document the password went into).
+ *
+ * Fail-closed: any failure (evaluate error, defineProperty neutered by page
+ * JS, verification mismatch) leaves documentMarkerKey null. The
+ * change-check treats a null key as "cannot verify" and KEEPS the passwords
+ * rather than clearing them.
  */
 async function stampDocumentMarker(session: Session, page: Page): Promise<void> {
+  const key = `__muzzle_doc_${randomBytes(8).toString("hex")}`;
   const marker = randomBytes(8).toString("hex");
   try {
-    await page.evaluate(
+    const verified = await page.evaluate(
       (arg: { key: string; value: string }) => {
-        (globalThis as unknown as Record<string, unknown>)[arg.key] = arg.value;
+        try {
+          Object.defineProperty(globalThis, arg.key, {
+            value: arg.value,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        } catch {
+          return false;
+        }
+        // Verify the stamp actually took and is tamper-proof. Page JS could
+        // have replaced Object.defineProperty with a no-op; reading back the
+        // descriptor catches that.
+        const desc = Object.getOwnPropertyDescriptor(globalThis, arg.key);
+        return (
+          desc !== undefined &&
+          desc.value === arg.value &&
+          desc.writable === false &&
+          desc.configurable === false
+        );
       },
-      { key: DOCUMENT_MARKER_KEY, value: marker },
+      { key, value: marker },
     );
-    session.documentMarker = marker;
+    if (verified === true) {
+      session.documentMarkerKey = key;
+      session.documentMarker = marker;
+    } else {
+      session.documentMarkerKey = null;
+      session.documentMarker = null;
+    }
   } catch {
+    session.documentMarkerKey = null;
     session.documentMarker = null;
   }
 }
@@ -344,25 +389,41 @@ async function stampDocumentMarker(session: Session, page: Page): Promise<void> 
 /**
  * Clear injectedPasswords when the main-frame document changed since the
  * marker was stamped (a real navigation — not a hash-only change, which
- * keeps the same document and marker). Fail-closed direction: when the
- * marker cannot be read (page gone, evaluate error), the passwords are KEPT
- * (not cleared) — an unverifiable document must not silently drop the
- * protection. Runs under the session lock; callers pass the session's page.
+ * keeps the same document and marker).
+ *
+ * Fail-closed semantics (Antigravity review fix):
+ * - If no marker was ever successfully stamped (documentMarkerKey null —
+ *   e.g. stamp failure), RETURN EARLY without clearing. Clearing on an
+ *   unverifiable document would be fail-open.
+ * - If the marker read fails (page gone, evaluate error), KEEP the
+ *   passwords — an unverifiable document must not silently drop protection.
+ * - The marker is non-configurable/non-writable, so page JS cannot delete
+ *   or forge it; a missing/mismatched marker can only mean a real document
+ *   navigation.
+ *
+ * Runs under the session lock; callers pass the session's page.
  */
 async function clearInjectedPasswordsOnDocumentChange(session: Session, page: Page): Promise<void> {
   if (session.injectedPasswords.size === 0) return; // fast path
+  // Fail-closed: never stamped successfully → cannot verify the document →
+  // keep the passwords (do NOT clear).
+  const markerKey = session.documentMarkerKey;
+  if (markerKey === null) return;
   let pageMarker: unknown;
   try {
-    pageMarker = await page.evaluate(
-      (key: string) => (globalThis as unknown as Record<string, unknown>)[key],
-      DOCUMENT_MARKER_KEY,
-    );
+    pageMarker = await page.evaluate((key: string) => {
+      const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+      return desc !== undefined ? desc.value : undefined;
+    }, markerKey);
   } catch {
     return; // cannot verify — keep the passwords (fail-closed)
   }
   if (pageMarker === session.documentMarker) return; // same document
-  // Document changed: the injected passwords belonged to the old document.
+  // Marker is gone or different. Since the property is non-configurable and
+  // non-writable, page JS cannot have removed or altered it — this can only
+  // be a real document navigation (fresh globalThis without the marker).
   session.injectedPasswords.clear();
+  session.documentMarkerKey = null;
   session.documentMarker = null;
 }
 
@@ -381,6 +442,7 @@ async function teardownSession(session: Session, sessionId: string, reason: stri
   // Wipe the injected-password set on teardown — the values must not outlive
   // the session in memory any longer than necessary.
   session.injectedPasswords.clear();
+  session.documentMarkerKey = null;
   session.documentMarker = null;
   egressIngress?.revokeSession(sessionId, reason);
   await withTimeout(
@@ -686,6 +748,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         lock: Promise.resolve(),
         closed: false,
         injectedPasswords: new Set<string>(),
+        documentMarkerKey: null,
         documentMarker: null,
       };
       sessions.set(input.sessionId, session);
@@ -1525,16 +1588,58 @@ const SCREENSHOT_BLOCKED_MESSAGE =
   "screenshot withheld: a filled password is visible in plain text; hide it or navigate away before taking a screenshot";
 
 /**
- * Run the in-page reveal scan in every frame of the page, each call bounded
- * by the screenshot timeout. Read-only: the scan never mutates the DOM.
+ * Compute the origin (protocol + host + port) of a URL for same-origin
+ * comparison. Returns null for unparseable URLs. `about:blank` and
+ * `about:srcdoc` frames inherit their parent's origin, so they are treated
+ * as same-origin with the main frame.
+ */
+function frameOrigin(url: string, mainOrigin: string): string | null {
+  if (url === "about:blank" || url === "about:srcdoc") return mainOrigin;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Run the in-page reveal scan in every SAME-ORIGIN frame of the page, each
+ * call bounded by the screenshot timeout. Read-only: the scan never mutates
+ * the DOM.
+ *
+ * Cross-origin frames NEVER receive the password values (Antigravity review
+ * fix): a third-party iframe's page JS could hook String.prototype.includes
+ * or array methods and steal the passwords passed as the evaluate argument.
+ * Due to SOP, a cross-origin frame cannot read the injected password from
+ * another frame's DOM anyway, so scanning it is unnecessary — the password
+ * can only appear in the injection frame or same-origin frames.
+ *
  * Unlike the capture itself, a scan timeout does NOT taint the session — the
  * scan is advisory protection layered on top of the capture's own bounded
  * timeout; a wedged scan fails the screenshot closed instead.
+ *
+ * Fail-closed (Antigravity review fix): if page.frames() returns an empty
+ * list (detached/crashed page), throw so the caller blocks the screenshot
+ * rather than silently passing with zero results.
  */
 async function runRevealScan(page: Page, passwords: string[]): Promise<RevealScanResult[]> {
+  const frames = page.frames();
+  if (frames.length === 0) {
+    throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+  }
+  // Main frame origin — the reference for same-origin comparison.
+  let mainOrigin: string;
+  try {
+    mainOrigin = new URL(page.url()).origin;
+  } catch {
+    throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+  }
   const request: RevealScanRequest = { passwords };
   const results: RevealScanResult[] = [];
-  for (const frame of page.frames()) {
+  for (const frame of frames) {
+    // Cross-origin frames never receive the password values.
+    const origin = frameOrigin(frame.url(), mainOrigin);
+    if (origin === null || origin !== mainOrigin) continue;
     const result = await withTimeout(
       frame.evaluate(revealScanOp, request),
       SCREENSHOT_TIMEOUT_MS,
@@ -1549,18 +1654,25 @@ async function runRevealScan(page: Page, passwords: string[]): Promise<RevealSca
 /**
  * Fail-closed reveal gate: throw screenshot_blocked_sensitive when any frame
  * reveals an injected password in plain text, or when the scan cannot run
- * (evaluation error, detached frame, timeout). The password values never
- * appear in the error — only the fixed actionable message.
+ * (evaluation error, detached frame, timeout, empty frame list). The
+ * password values never appear in the error — only the fixed actionable
+ * message.
+ *
+ * Malformed results fail closed (Antigravity review fix): a result whose
+ * `found` field is not exactly `false` (undefined, wrong type, missing)
+ * blocks the screenshot rather than causing an unhandled TypeError or
+ * silently passing.
  */
 async function assertNoRevealedPassword(page: Page, passwords: string[]): Promise<void> {
   let results: RevealScanResult[];
   try {
     results = await runRevealScan(page, passwords);
-  } catch {
+  } catch (err) {
+    if (err instanceof NavigatorError) throw err;
     throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
   }
   for (const result of results) {
-    if (result.found === true) {
+    if (result?.found !== false) {
       throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
     }
   }
@@ -1611,10 +1723,18 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
     // Native Playwright timeout plus a backstop that taints the session
     // when a capture is wedged past both. Every capture masks password
     // inputs with a solid black box.
-    const mask = [
-      page.locator('input[type="password"]'),
-      page.locator('input[autocomplete*="password" i]'),
-    ];
+    //
+    // Mask locators are built across ALL frames (Antigravity review fix):
+    // page.locator() only pierces the main frame, so password inputs inside
+    // iframes (fill_secret supports frame-qualified fNeN refs) would
+    // otherwise render unmasked. Frames with no matching inputs contribute
+    // locators that simply match nothing — Playwright handles empty masks.
+    const mask = page
+      .frames()
+      .flatMap((frame) => [
+        frame.locator('input[type="password"]'),
+        frame.locator('input[autocomplete*="password" i]'),
+      ]);
     const capture = (quality: number): Promise<Buffer> =>
       withTimeout(
         page.screenshot({

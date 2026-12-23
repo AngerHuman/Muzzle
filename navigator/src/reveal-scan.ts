@@ -14,29 +14,36 @@
  * Approach: the navigator keeps a RAM-only Set of every password value it
  * injected this document (never logged, never in errors or responses). While
  * that set is non-empty, screenshot() runs this read-only scan across all
- * page frames and open shadow roots before AND after the capture:
+ * same-origin page frames and open shadow roots before AND after the capture:
  *
  *   A) any input/textarea whose value equals or contains an injected
  *      password while its type is NOT "password" (a Show-password toggle or
- *      a page that swapped the element);
- *   B) any visible text node containing an injected password (page JS
- *      copying the value into rendered text). Only passwords of length >= 4
- *      are matched, to avoid tiny-string false positives.
+ *      a page that swapped the element). EXACT matches (value === password)
+ *      are detected regardless of password length; substring matches require
+ *      length >= 4 to avoid tiny-string false positives.
+ *   B) any rendered text containing an injected password (page JS copying
+ *      the value into a div/span/toast). Text is checked at the ELEMENT
+ *      level via textContent, so passwords split across adjacent text nodes
+ *      or inline spans (pass<span>word</span>) are detected. EXACT matches
+ *      are detected regardless of length; substring matches require
+ *      length >= 4.
  *
  * A match — or a scan that cannot run (evaluation error, detached frame,
  * timeout) — fails the screenshot closed with screenshot_blocked_sensitive.
  * The scan is read-only: it never mutates the DOM, so page JS cannot observe
  * it and the page state is untouched.
  *
- * The password values cross into the page as the evaluate argument (the page
- * already knows its own DOM content, so this leaks nothing to the page); only
- * a boolean `found` crosses back — never which password matched or where.
+ * Visibility semantics (Antigravity review fix): only inline
+ * `display: none` skips a subtree — it genuinely prevents rendering and
+ * descendants cannot override it. `visibility: hidden` and the `hidden`
+ * attribute are NOT treated as hiding: a descendant can override
+ * visibility with `visibility: visible`, and author CSS can override the
+ * hidden attribute with `display: block`. Scanning those subtrees is
+ * fail-closed (a false positive blocks, a false negative would leak).
  *
  * Known boundaries (accepted, documented):
- * - visibility is best-effort: inline style display/visibility and the
- *   `hidden` attribute are honored; stylesheet-driven hiding (CSS classes)
- *   is not computed, so a password in a class-hidden element still blocks
- *   (fail-closed direction — a false positive, never a false negative);
+ * - stylesheet-driven `display: none` (CSS classes) is not computed, so a
+ *   password in a class-hidden element still blocks (fail-closed direction);
  * - a page that renders the password via canvas/WebGL or an image cannot be
  *   detected by DOM inspection (out of scope for the MVP).
  */
@@ -44,7 +51,8 @@
 export interface RevealScanRequest {
   /**
    * The injected password values to look for. Passed as the evaluate
-   * argument; never logged, never returned.
+   * argument to SAME-ORIGIN frames only (see runRevealScan in sessions.ts);
+   * never logged, never returned.
    */
   passwords: string[];
 }
@@ -54,7 +62,7 @@ export interface RevealScanResult {
   found: boolean;
 }
 
-/** Minimum password length matched in text nodes (avoids tiny-string false positives). */
+/** Minimum password length for SUBSTRING matches (avoids tiny-string false positives). */
 const MIN_MATCH_LENGTH = 4;
 
 // Structural DOM interfaces only — the navigator workspace has no DOM lib.
@@ -69,14 +77,14 @@ interface RevealDomEl extends RevealDomNode {
   tagName?: string;
   type?: string;
   value?: string;
-  hidden?: boolean;
-  style?: { display?: string; visibility?: string } | null;
+  style?: { display?: string } | null;
   shadowRoot?: RevealDomNode | null;
 }
 
 /**
  * The in-page half of the reveal scan, executed via frame.evaluate in every
- * frame of the page.
+ * SAME-ORIGIN frame of the page (cross-origin frames never receive the
+ * password values — see runRevealScan in sessions.ts).
  *
  * SELF-CONTAINED BY CONTRACT: Playwright serializes this function's source
  * and runs it inside the page, so it may reference ONLY its parameter and
@@ -96,12 +104,19 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
     throw new Error("reveal scan: no document");
   }
 
-  // Only passwords long enough to avoid tiny-string false positives.
-  const needles: string[] = [];
+  const passwords: string[] = [];
   for (const p of request.passwords) {
-    if (typeof p === "string" && p.length >= MIN_MATCH_LENGTH) needles.push(p);
+    if (typeof p === "string" && p.length > 0) passwords.push(p);
   }
-  if (needles.length === 0) return { found: false };
+  if (passwords.length === 0) return { found: false };
+
+  // Substring needles: only passwords long enough to avoid tiny-string
+  // false positives. Exact matches are checked separately against ALL
+  // passwords regardless of length.
+  const substringNeedles: string[] = [];
+  for (const p of passwords) {
+    if (p.length >= MIN_MATCH_LENGTH) substringNeedles.push(p);
+  }
 
   const asArray = (list: ArrayLike<unknown> | undefined): unknown[] => {
     const out: unknown[] = [];
@@ -111,33 +126,49 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
     return out;
   };
 
-  // Best-effort visibility: inline styles and the hidden attribute only
-  // (stylesheet-driven hiding is not computed — see the module header).
-  const isHiddenEl = (el: RevealDomEl): boolean => {
-    if (el.hidden === true) return true;
-    const style = el.style;
-    if (style != null) {
-      if (style.display === "none") return true;
-      if (style.visibility === "hidden" || style.visibility === "collapse") return true;
+  /**
+   * Check a candidate string against the injected passwords.
+   * Exact match (candidate === password) detects any password regardless of
+   * length — a short password appearing verbatim as a complete value/text
+   * is a real reveal, not a false positive. Substring match (candidate
+   * contains password) requires length >= 4 to avoid tiny-string false
+   * positives like "a" or "ab" matching everywhere.
+   */
+  const matches = (candidate: string): boolean => {
+    if (candidate === "") return false;
+    for (const p of passwords) {
+      if (candidate === p) return true; // exact match, any length
+    }
+    for (const needle of substringNeedles) {
+      if (candidate.includes(needle)) return true;
     }
     return false;
   };
 
-  const matches = (haystack: string): boolean => {
-    for (const needle of needles) {
-      if (haystack.includes(needle)) return true;
-    }
-    return false;
+  /**
+   * Only inline `display: none` skips a subtree: it genuinely prevents
+   * rendering and descendants cannot override it. `visibility: hidden` and
+   * the `hidden` attribute are deliberately NOT honored — a descendant can
+   * override visibility with `visibility: visible`, and author CSS can
+   * override the hidden attribute with `display: block`. Scanning those
+   * subtrees is fail-closed (Antigravity review fix).
+   */
+  const isDisplayNone = (el: RevealDomEl): boolean => {
+    const style = el.style;
+    return style != null && style.display === "none";
   };
 
   // Iterative walk (no recursion depth limit), piercing shadow roots — the
   // same traversal style as the editable-content op. Each stack entry carries
-  // whether any ancestor is hidden, so text under a hidden subtree is skipped.
-  const stack: Array<{ node: RevealDomNode; hidden: boolean }> = [{ node: doc, hidden: false }];
+  // whether any ancestor has inline display:none, so only genuinely
+  // unrendered subtrees are skipped.
+  const stack: Array<{ node: RevealDomNode; displayNone: boolean }> = [
+    { node: doc, displayNone: false },
+  ];
   while (stack.length > 0) {
-    const entry = stack.pop() as { node: RevealDomNode; hidden: boolean };
+    const entry = stack.pop() as { node: RevealDomNode; displayNone: boolean };
     const node = entry.node;
-    const hidden = entry.hidden;
+    const displayNone = entry.displayNone;
     const children = asArray(node.childNodes);
     for (let i = 0; i < children.length; i++) {
       const child = children[i] as RevealDomEl;
@@ -147,6 +178,7 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
         // (A) form control holding an injected password while NOT a
         // password input — checked regardless of visibility (a hidden
         // type=text input holding the password is still a reveal risk).
+        // Exact value match is detected for passwords of ANY length.
         if (tag === "input" || tag === "textarea") {
           const type = tag === "input" ? (child.type ?? "").toLowerCase() : "";
           const value = child.value ?? "";
@@ -154,18 +186,21 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
             return { found: true };
           }
         }
-        const childHidden = hidden || isHiddenEl(child);
+        const childDisplayNone = displayNone || isDisplayNone(child);
+        // (B) rendered text: check the element's concatenated textContent so
+        // passwords split across adjacent text nodes or inline spans
+        // (pass<span>word</span>) are detected (Antigravity review fix).
+        // Skipped only inside a genuine display:none subtree.
+        if (!childDisplayNone) {
+          const text = child.textContent ?? "";
+          if (text !== "" && matches(text)) {
+            return { found: true };
+          }
+        }
         if (child.shadowRoot != null) {
-          stack.push({ node: child.shadowRoot, hidden: childHidden });
+          stack.push({ node: child.shadowRoot, displayNone: childDisplayNone });
         }
-        stack.push({ node: child, hidden: childHidden });
-      } else if (nodeType === 3) {
-        // (B) visible text node containing an injected password.
-        if (hidden) continue;
-        const text = child.textContent ?? "";
-        if (text !== "" && matches(text)) {
-          return { found: true };
-        }
+        stack.push({ node: child, displayNone: childDisplayNone });
       }
     }
   }

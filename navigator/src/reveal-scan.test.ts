@@ -7,16 +7,20 @@
  * - (A) input/textarea holding an injected password while type is not
  *   "password" (Show-password toggle, page-swapped element) — found;
  * - (A) password input (type="password") holding the value — NOT found;
- * - (B) visible text node containing an injected password — found;
- * - (B) text under a hidden subtree (inline display:none / visibility:hidden
- *   / hidden attribute) — NOT found;
+ * - (A) exact value match detected for passwords of ANY length (Antigravity
+ *   review fix); substring match requires length >= 4;
+ * - (B) rendered text containing an injected password — found, checked at the
+ *   ELEMENT level via textContent so passwords split across adjacent text
+ *   nodes or inline spans are detected (Antigravity review fix);
+ * - (B) only inline display:none skips a subtree; visibility:hidden and the
+ *   hidden attribute are NOT honored (descendants can override them) —
+ *   scanning those subtrees is fail-closed (Antigravity review fix);
  * - shadow-root piercing for both (A) and (B);
- * - passwords shorter than 4 chars are not matched (tiny-string false
- *   positives);
  * - fail-closed shape: no document -> throws.
  *
  * The screenshot() orchestration around the op (pre/post scan, fail-closed
- * mapping, mask options) is tested in sessions-open.test.ts.
+ * mapping, mask options, cross-origin frame filtering) is tested in
+ * sessions-open.test.ts.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { revealScanOp } from "./reveal-scan";
@@ -156,7 +160,7 @@ describe("reveal scan (A): form controls", () => {
     expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
   });
 
-  test("hidden type=text input holding the password is still found (fail-closed)", () => {
+  test("display:none type=text input holding the password is still found (fail-closed)", () => {
     const doc = new FakeDocument();
     const el = inputEl({ type: "text", value: PASSWORD });
     el.style = { display: "none" };
@@ -178,14 +182,32 @@ describe("reveal scan (A): form controls", () => {
     doc.append(inputEl({ type: "text", value: "second-secret" }));
     expect(runScan(doc, ["first-secret", "second-secret"])).toEqual({ found: true });
   });
+
+  test("FIX 2: short password EXACT value match is found regardless of length", () => {
+    const doc = new FakeDocument();
+    doc.append(inputEl({ type: "text", value: "ab" }));
+    expect(runScan(doc, ["ab"])).toEqual({ found: true });
+  });
+
+  test("FIX 2: short password SUBSTRING match in input value is NOT found (false-positive guard)", () => {
+    const doc = new FakeDocument();
+    doc.append(inputEl({ type: "text", value: "xxabxx" }));
+    expect(runScan(doc, ["ab"])).toEqual({ found: false });
+  });
+
+  test("FIX 2: single-char password exact value match is found", () => {
+    const doc = new FakeDocument();
+    doc.append(inputEl({ type: "text", value: "x" }));
+    expect(runScan(doc, ["x"])).toEqual({ found: true });
+  });
 });
 
 // ---------------------------------------------------------------------------
-// (B) visible text nodes
+// (B) rendered text (element-level textContent)
 // ---------------------------------------------------------------------------
 
-describe("reveal scan (B): visible text nodes", () => {
-  test("visible text node containing the password is found", () => {
+describe("reveal scan (B): rendered text", () => {
+  test("visible text containing the password is found", () => {
     const doc = new FakeDocument();
     const div = new FakeEl();
     div.append(new FakeText(`your password is ${PASSWORD}`));
@@ -201,7 +223,7 @@ describe("reveal scan (B): visible text nodes", () => {
     expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
   });
 
-  test("text under display:none is NOT found", () => {
+  test("text under display:none is NOT found (genuinely unrendered)", () => {
     const doc = new FakeDocument();
     const div = new FakeEl();
     div.style = { display: "none" };
@@ -210,25 +232,7 @@ describe("reveal scan (B): visible text nodes", () => {
     expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
   });
 
-  test("text under visibility:hidden is NOT found", () => {
-    const doc = new FakeDocument();
-    const div = new FakeEl();
-    div.style = { visibility: "hidden" };
-    div.append(new FakeText(PASSWORD));
-    doc.append(div);
-    expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
-  });
-
-  test("text under the hidden attribute is NOT found", () => {
-    const doc = new FakeDocument();
-    const div = new FakeEl();
-    div.hidden = true;
-    div.append(new FakeText(PASSWORD));
-    doc.append(div);
-    expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
-  });
-
-  test("text inside a nested hidden ancestor is NOT found", () => {
+  test("text inside a nested display:none ancestor is NOT found", () => {
     const doc = new FakeDocument();
     const outer = new FakeEl();
     outer.style = { display: "none" };
@@ -237,6 +241,36 @@ describe("reveal scan (B): visible text nodes", () => {
     outer.append(inner);
     doc.append(outer);
     expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
+  });
+
+  test("FIX 2: text under visibility:hidden IS found (descendant can override with visibility:visible)", () => {
+    const doc = new FakeDocument();
+    const div = new FakeEl();
+    div.style = { visibility: "hidden" };
+    div.append(new FakeText(PASSWORD));
+    doc.append(div);
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
+  });
+
+  test("FIX 2: text under the hidden attribute IS found (author CSS can override with display:block)", () => {
+    const doc = new FakeDocument();
+    const div = new FakeEl();
+    div.hidden = true;
+    div.append(new FakeText(PASSWORD));
+    doc.append(div);
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
+  });
+
+  test("FIX 2: visibility:hidden parent with visibility:visible child is found", () => {
+    const doc = new FakeDocument();
+    const outer = new FakeEl();
+    outer.style = { visibility: "hidden" };
+    const inner = new FakeEl();
+    inner.style = { visibility: "visible" };
+    inner.append(new FakeText(PASSWORD));
+    outer.append(inner);
+    doc.append(outer);
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
   });
 
   test("text inside a shadow root is found", () => {
@@ -250,7 +284,28 @@ describe("reveal scan (B): visible text nodes", () => {
     expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
   });
 
-  test("password shorter than 4 chars is not matched in text (no tiny-string false positives)", () => {
+  test("FIX 2: password split across adjacent text nodes is found (element textContent)", () => {
+    const doc = new FakeDocument();
+    const div = new FakeEl();
+    div.append(new FakeText("s3cret"));
+    div.append(new FakeText("-pass"));
+    doc.append(div);
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
+  });
+
+  test("FIX 2: password split across inline spans is found (pass<span>word</span>)", () => {
+    const doc = new FakeDocument();
+    const div = new FakeEl();
+    div.append(new FakeText("s3cret"));
+    const span = new FakeEl();
+    span.tagName = "span";
+    span.append(new FakeText("-pass"));
+    div.append(span);
+    doc.append(div);
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
+  });
+
+  test("password shorter than 4 chars SUBSTRING in text is NOT matched (false-positive guard)", () => {
     const doc = new FakeDocument();
     const div = new FakeEl();
     div.append(new FakeText("abc is a common substring"));
@@ -258,7 +313,7 @@ describe("reveal scan (B): visible text nodes", () => {
     expect(runScan(doc, ["abc"])).toEqual({ found: false });
   });
 
-  test("password of exactly 4 chars IS matched in text", () => {
+  test("password of exactly 4 chars IS matched as substring in text", () => {
     const doc = new FakeDocument();
     const div = new FakeEl();
     div.append(new FakeText("the code is abcd today"));
@@ -266,10 +321,12 @@ describe("reveal scan (B): visible text nodes", () => {
     expect(runScan(doc, ["abcd"])).toEqual({ found: true });
   });
 
-  test("password shorter than 4 chars is not matched in input values either", () => {
+  test("FIX 2: short password EXACT text match is found regardless of length", () => {
     const doc = new FakeDocument();
-    doc.append(inputEl({ type: "text", value: "abc" }));
-    expect(runScan(doc, ["abc"])).toEqual({ found: false });
+    const div = new FakeEl();
+    div.append(new FakeText("ab"));
+    doc.append(div);
+    expect(runScan(doc, ["ab"])).toEqual({ found: true });
   });
 });
 
