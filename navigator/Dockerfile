@@ -9,6 +9,13 @@ FROM oven/bun:1.5.0
 # entrypoint drops root via setpriv (util-linux, part of the base image)
 # with all capabilities removed after applying the lockdown.
 #
+# tini: minimal init wrapped around the supervisor by the entrypoint (and
+# compose's init: true adds docker-init as PID 1 on top). Round-2 finding:
+# bun as PID 1 does not reap orphaned Firefox grandchildren reparented to
+# it — defunct processes accumulated until the cgroup pids_limit was
+# exhausted and session opens failed with 500. tini reaps adopted orphans
+# and forwards signals; it needs no privileges.
+#
 # xvfb: the navigator launches Camoucat with headless: "virtual" — the
 # launcher (camoucore virtdisplay.js) starts a per-session Xvfb IN the
 # supervisor process (found via `which Xvfb` on the supervisor's PATH,
@@ -19,7 +26,7 @@ FROM oven/bun:1.5.0
 # a 1777 tmpfs; the entrypoint pre-creates /tmp/.X11-unix (1777).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       iptables ca-certificates xvfb \
+       iptables ca-certificates xvfb tini \
        libgtk-3-0 libdbus-glib-1-2 libxt6 libx11-xcb1 libasound2 \
        libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0 \
        libpango-1.0-0 libcairo2 libatspi2.0-0 libcups2 libdrm2 libnss3 libnspr4 \

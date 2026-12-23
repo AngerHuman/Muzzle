@@ -77,9 +77,35 @@
  *   and emptying the root would destroy the document structure. The root is
  *   descended into without an editability test, so a body-level editable is
  *   still found.
+ *
+ * Reactive-editor fallback tier (round-2 finding: CKEditor 5 demo pages,
+ * tickets C18/C26/C27): a reactive editor observes the DOM mutations the
+ * clear performs and re-renders its content from its internal model within
+ * a microtask of the clear returning — before the capture runs — so the
+ * post-capture scan correctly refuses every snapshot (fail-closed, but a
+ * permanent lockout on mainstream editors). The fallback tier NEVER mutates
+ * editable content: "hide" sets inline `display: none` on each non-empty
+ * editable region (Playwright's aria capture — verified against the pinned
+ * playwright-core injected script — excludes computed-display:none subtrees
+ * in every snapshot mode, because they have no rendered box), the capture
+ * runs, and "verifyHidden" re-checks with getComputedStyle (mirroring
+ * Playwright's own ancestor walk) that every non-empty editable region is
+ * STILL display:none — a page that reverted the hiding refuses the snapshot
+ * (fail-closed). "restoreHidden" puts the previous inline display back,
+ * guarded so page changes made during the window are never clobbered. The
+ * returned snapshot omits the editable elements themselves (their content
+ * cannot be shown safely); everything else — toolbars, static content — is
+ * captured normally. Residual (documented, same class as the clear tier's):
+ * the verify checks the state at scan time, not the captured past.
  */
 
-export type EditableContentOp = "clear" | "scan" | "restore";
+export type EditableContentOp =
+  | "clear"
+  | "scan"
+  | "restore"
+  | "hide"
+  | "verifyHidden"
+  | "restoreHidden";
 
 export interface EditableContentRequest {
   op: EditableContentOp;
@@ -95,9 +121,11 @@ export interface EditableContentResult {
   cleared?: number;
   /** scan: whether any non-empty editable content exists right now. */
   found?: boolean;
-  /** restore: how many regions were refilled / left alone (guard fired). */
+  /** restore/restoreHidden: how many regions were refilled / left alone (guard fired). */
   restored?: number;
   skipped?: number;
+  /** hide: how many editable regions were hidden from the capture. */
+  hidden?: number;
 }
 
 // Structural DOM interfaces only — the navigator workspace has no DOM lib.
@@ -116,6 +144,11 @@ interface EditableDomEl extends EditableDomNode {
   textContent?: string | null;
   tagName?: string;
   shadowRoot?: EditableDomNode | null;
+  /** Inline style — the hide tier sets display:none here. */
+  style?: { display?: string } | null;
+  /** Ancestor walk for the verifyHidden computed-display check. */
+  parentElement?: EditableDomEl | null;
+  getRootNode?: () => { host?: EditableDomEl | null } | null;
 }
 
 /** Document-level shape the op reads (designMode, documentElement). */
@@ -126,7 +159,10 @@ interface EditableDomDocument extends EditableDomNode {
 
 interface EditableStashEntry {
   target: EditableDomNode;
-  nodes: unknown[];
+  /** clear/restore: the original child nodes. */
+  nodes?: unknown[];
+  /** hide/restoreHidden: the previous inline display value. */
+  display?: string;
 }
 
 /**
@@ -156,14 +192,14 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   };
 
   if (doc === undefined || doc.childNodes === undefined) {
-    // Detached frame / no document. clear and scan fail closed (the caller
-    // maps the throw to snapshot_unredactable); restore is a no-op — the
-    // frame is gone, its stash died with it.
-    if (op === "restore") return { restored: 0, skipped: 0 };
+    // Detached frame / no document. clear, scan, hide and verifyHidden fail
+    // closed (the caller maps the throw to snapshot_unredactable); the
+    // restores are no-ops — the frame is gone, its stash died with it.
+    if (op === "restore" || op === "restoreHidden") return { restored: 0, skipped: 0 };
     throw new Error("editable content op: no document");
   }
 
-  if (op === "restore") {
+  if (op === "restore" || op === "restoreHidden") {
     const stashKey = request.stashKey;
     const stash = (stashKey === undefined ? undefined : g[stashKey]) as
       | { entries: EditableStashEntry[] }
@@ -176,7 +212,20 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
     // contains them is re-attached.
     for (let i = stash.entries.length - 1; i >= 0; i--) {
       const entry = stash.entries[i] as EditableStashEntry;
-      const target = entry.target;
+      const target = entry.target as EditableDomEl;
+      if (op === "restoreHidden") {
+        // Guard: only put the previous inline display back while our
+        // display:none is still in effect — a page change made during the
+        // capture window is never clobbered.
+        const style = target.style;
+        if (target.isConnected === true && style != null && style.display === "none") {
+          style.display = entry.display ?? "";
+          restored += 1;
+        } else {
+          skipped += 1;
+        }
+        continue;
+      }
       // Guard: only refill a region that is still connected AND still empty.
       // Content added during the capture window is never clobbered; a region
       // whose element left the document keeps its stash detached (the nodes
@@ -184,7 +233,7 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
       const connected = target.isConnected === true;
       const empty = asArray(target.childNodes).length === 0;
       if (connected && empty && typeof target.append === "function") {
-        target.append(...entry.nodes);
+        target.append(...(entry.nodes ?? []));
         restored += 1;
       } else {
         skipped += 1;
@@ -211,11 +260,13 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   const rootEl = doc.documentElement ?? null;
   const isHeadEl = (el: EditableDomEl): boolean => (el.tagName ?? "").toLowerCase() === "head";
 
-  if (op === "scan") {
-    // Read-only: does any non-empty editable content exist right now?
-    // Used after the capture to catch content that appeared in the window.
-    // Iterative childNodes walk (no recursion depth limit), piercing shadow
-    // roots — the same traversal the clear uses.
+  // Outermost non-empty editable regions — the choosing walk shared by
+  // clear, hide, scan and verifyHidden. The walk never descends into a
+  // chosen region: nested editables are covered by their outermost editable
+  // ancestor (they leave the rendered tree with it and are restored with
+  // it), so each region is chosen exactly once.
+  const collectRegions = (): EditableDomEl[] => {
+    const chosen: EditableDomEl[] = [];
     const stack: EditableDomNode[] = [doc];
     while (stack.length > 0) {
       const node = stack.pop() as EditableDomNode;
@@ -224,8 +275,8 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
         const child = children[i] as EditableDomEl;
         if (child.nodeType !== 1) continue;
         if (rootEl !== null && child === rootEl) {
-          // Document root: descend without an editability test (it is never
-          // a target itself — emptying it would detach <body>).
+          // Document root: descend without an editability test (never a
+          // target — emptying it would detach <head>/<body>).
           if (child.shadowRoot != null) stack.push(child.shadowRoot);
           stack.push(child);
           continue;
@@ -235,54 +286,92 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
           child.isContentEditable === true &&
           ((child.textContent ?? "") as string).trim() !== ""
         ) {
-          return { found: true };
+          chosen.push(child);
+          continue;
         }
         if (child.shadowRoot != null) stack.push(child.shadowRoot);
         stack.push(child);
       }
     }
+    return chosen;
+  };
+
+  if (op === "scan") {
+    // Read-only: does any non-empty editable content exist right now?
+    // Used after the capture to catch content that appeared in the window.
+    return { found: collectRegions().length > 0 };
+  }
+
+  if (op === "verifyHidden") {
+    // Fail-closed mirror of the aria capture's own exclusion walk (verified
+    // against the pinned playwright-core injected script): a non-empty
+    // editable region cannot appear in the capture only while it — or an
+    // ancestor, through shadow hosts — computes to display:none. Any region
+    // that is visible right now refuses the snapshot.
+    const getComputedStyleFn = g.getComputedStyle as
+      | ((el: unknown) => { display?: unknown } | null)
+      | undefined;
+    const hiddenByDisplayNone = (el: EditableDomEl): boolean => {
+      if (typeof getComputedStyleFn !== "function") return false;
+      let node: EditableDomEl | null = el;
+      while (node !== null) {
+        let display = "";
+        try {
+          const style = getComputedStyleFn.call(g, node);
+          display = String(style?.display ?? "");
+        } catch {
+          return false; // unreadable style — fail closed (treat as visible)
+        }
+        if (display === "none") return true;
+        const parent: EditableDomEl | null = node.parentElement ?? null;
+        if (parent !== null) {
+          node = parent;
+          continue;
+        }
+        const root: { host?: EditableDomEl | null } | null =
+          typeof node.getRootNode === "function" ? node.getRootNode() : null;
+        node = root?.host ?? null;
+      }
+      return false;
+    };
+    for (const region of collectRegions()) {
+      if (!hiddenByDisplayNone(region)) return { found: true };
+    }
     return { found: false };
   }
 
-  // op === "clear"
+  // op === "clear" or op === "hide"
   const stashKey = request.stashKey;
-  if (stashKey === undefined) throw new Error("editable content op: clear requires a stash key");
+  if (stashKey === undefined) {
+    throw new Error("editable content op: clear/hide requires a stash key");
+  }
   // Publish the stash BEFORE mutating anything: the entries array is captured
   // by reference, so even a mid-walk throw leaves a restorable stash behind.
   const stash: { entries: EditableStashEntry[] } = { entries: [] };
   g[stashKey] = stash;
 
-  // Phase A — choose the regions to clear, WITHOUT mutating anything. The
-  // walk never descends into a chosen region: nested editables are removed
-  // from the rendered tree together with their outermost editable ancestor,
-  // so each region is chosen exactly once and no post-mutation ancestry check
-  // (contains() stops working on detached nodes) is ever needed.
-  const chosen: EditableDomEl[] = [];
-  const stack: EditableDomNode[] = [doc];
-  while (stack.length > 0) {
-    const node = stack.pop() as EditableDomNode;
-    const children = asArray(node.childNodes);
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i] as EditableDomEl;
-      if (child.nodeType !== 1) continue;
-      if (rootEl !== null && child === rootEl) {
-        // Document root: descend without an editability test (never a
-        // target — emptying it would detach <head>/<body>).
-        if (child.shadowRoot != null) stack.push(child.shadowRoot);
-        stack.push(child);
-        continue;
+  const chosen = collectRegions();
+
+  if (op === "hide") {
+    // Reactive-editor fallback tier: never mutate editable content — remove
+    // the regions from the capture by hiding them (computed display:none
+    // subtrees are excluded from the aria capture in every mode). verifyHidden
+    // re-checks the hiding after the capture; restoreHidden puts the previous
+    // inline display back.
+    for (let i = 0; i < chosen.length; i++) {
+      const el = chosen[i] as EditableDomEl;
+      const style = el.style;
+      if (style == null) {
+        throw new Error("editable content op: style unavailable");
       }
-      if (isHeadEl(child)) continue; // head content is never captured
-      if (child.isContentEditable === true && ((child.textContent ?? "") as string).trim() !== "") {
-        chosen.push(child);
-        continue; // phase B empties light DOM + shadow root; no descent
-      }
-      if (child.shadowRoot != null) stack.push(child.shadowRoot);
-      stack.push(child);
+      stash.entries.push({ target: el, display: style.display ?? "" });
+      style.display = "none";
     }
+    return { hidden: chosen.length };
   }
 
-  // Phase B — empty the chosen regions, stashing the ORIGINAL child nodes.
+  // op === "clear" — Phase B: empty the chosen regions, stashing the ORIGINAL
+  // child nodes.
   for (let i = 0; i < chosen.length; i++) {
     const el = chosen[i] as EditableDomEl;
     if (typeof el.replaceChildren !== "function") {

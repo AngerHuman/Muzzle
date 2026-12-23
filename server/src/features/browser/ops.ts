@@ -95,6 +95,14 @@ type BrowserErrorCode =
   | "screenshot_blocked_sensitive"
   | "screenshot_unmaskable"
   | "snapshot_unredactable"
+  | "snapshot_not_settled"
+  | "snapshot_capture_failed"
+  | "act_timeout"
+  | "act_fill_disabled"
+  | "act_fill_not_fillable"
+  | "act_dialog_auto_dismissed"
+  | "fill_cross_origin_target"
+  | "fill_target_unresolvable"
   | "upstream_unavailable"
   | "upstream_auth"
   | "upstream_timeout"
@@ -132,6 +140,17 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
     "Screenshot refused: a page frame could not be verified for password masking.",
   snapshot_unredactable:
     "Snapshot refused: the page's editable content could not be safely cleared for capture.",
+  snapshot_not_settled:
+    "Snapshot is empty because the page did not settle into renderable content; retry shortly.",
+  snapshot_capture_failed: "Snapshot capture failed on the page.",
+  act_timeout:
+    "Browser action timed out; it may already have been applied — take a snapshot before retrying.",
+  act_fill_disabled: "Fill target is disabled or read-only.",
+  act_fill_not_fillable: "Fill target is not a fillable element.",
+  act_dialog_auto_dismissed:
+    "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
+  fill_cross_origin_target: "Fill target is in a cross-origin frame.",
+  fill_target_unresolvable: "Fill target could not be resolved on the page.",
   upstream_unavailable: "External secret source is unavailable.",
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",

@@ -649,9 +649,12 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   `human_required`, `upstream_unavailable/auth/timeout/rate_limited`,
   `rate_limited`, `navigator_error`, `bad_request`, plus the structured
   navigator codes the Hub passes through: `snapshot_too_large`,
-  `snapshot_timeout`, `snapshot_unredactable`, `screenshot_timeout`,
+  `snapshot_timeout`, `snapshot_unredactable`, `snapshot_not_settled`,
+  `snapshot_capture_failed`, `screenshot_timeout`,
   `screenshot_too_large`, `artifact_too_large`, `screenshot_blocked_sensitive`,
-  `screenshot_unmaskable`, `click_at_out_of_viewport`). No secret values or
+  `screenshot_unmaskable`, `click_at_out_of_viewport`, `act_timeout`,
+  `act_fill_disabled`, `act_fill_not_fillable`, `act_dialog_auto_dismissed`,
+  `fill_cross_origin_target`, `fill_target_unresolvable`). No secret values or
   provider payloads appear in any error. A tool execution failure answers a
   standard MCP `tools/call` result — `{ content: [{ type: "text", text }],
   isError: true }` (modern revisions also carry `resultType: "complete"`) —

@@ -8,7 +8,9 @@
  * - outermost-only clearing (nested editables go away with their ancestor);
  * - the restore guards (never clobber content added during the capture
  *   window; skip detached regions);
- * - fail-closed shapes (no document, missing stash key).
+ * - fail-closed shapes (no document, missing stash key);
+ * - the reactive-editor fallback tier: hide/verifyHidden/restoreHidden
+ *   (display:none hiding, computed-style ancestor walk, restore guards).
  *
  * The snapshot() orchestration around the op (phase ordering, fail-closed
  * mapping, restore-in-finally) is tested in sessions-open.test.ts.
@@ -37,6 +39,18 @@ class FakeNode {
       node = node.parent;
     }
     return false;
+  }
+
+  /** Real-DOM shape: parentElement is null inside a shadow tree. */
+  get parentElement(): FakeEl | null {
+    return this.parent instanceof FakeEl ? this.parent : null;
+  }
+
+  /** Real-DOM shape: the shadow root (with host) or the document. */
+  getRootNode(): FakeNode {
+    let node: FakeNode = this;
+    while (node.parent !== null) node = node.parent;
+    return node;
   }
 
   append(...nodes: FakeNode[]): void {
@@ -76,6 +90,8 @@ class FakeEl extends FakeNode {
   isContentEditable = false;
   tagName = "div";
   shadowRoot: FakeShadowRoot | null = null;
+  /** Inline style — the hide tier reads/writes display here. */
+  style: { display: string } = { display: "" };
 
   attachShadow(): FakeShadowRoot {
     const root = new FakeShadowRoot();
@@ -118,6 +134,32 @@ function withDocument(doc: FakeDocument | undefined, fn: () => void): void {
   } finally {
     if (previous === undefined) delete g.document;
     else g.document = previous;
+  }
+}
+
+/**
+ * Install a fake document AND a fake getComputedStyle (the verifyHidden op
+ * reads computed display off globalThis) for the duration of one test. The
+ * fake computed style reports the element's own inline display, like the
+ * real getComputedStyle does — the op walks ancestors itself.
+ */
+function withDom(
+  doc: FakeDocument | undefined,
+  computedDisplay: (el: FakeNode) => string,
+  fn: () => void,
+): void {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const previousDoc = g.document;
+  const previousGcs = g.getComputedStyle;
+  g.document = doc;
+  g.getComputedStyle = (el: unknown) => ({ display: computedDisplay(el as FakeNode) });
+  try {
+    fn();
+  } finally {
+    if (previousDoc === undefined) delete g.document;
+    else g.document = previousDoc;
+    if (previousGcs === undefined) delete g.getComputedStyle;
+    else g.getComputedStyle = previousGcs;
   }
 }
 
@@ -561,6 +603,158 @@ describe("designMode and document structure", () => {
     doc.append(el({ editable: true, text: "secret" }));
     withDocument(doc, () => {
       expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reactive-editor fallback tier — hide / verifyHidden / restoreHidden
+// (round-2 finding: CKEditor re-renders cleared content within a microtask,
+// so the clear tier refuses every snapshot; the hide tier never mutates
+// content, it removes the regions from the capture via display:none).
+// ---------------------------------------------------------------------------
+
+describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () => {
+  /** Fake computed style: the element's own inline display, like the real one. */
+  const visibleDisplay = (node: FakeNode): string =>
+    node instanceof FakeEl ? node.style.display || "block" : "block";
+
+  test("hide sets display:none on non-empty editables only; restoreHidden puts the previous value back", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret" });
+    editable.style.display = "inline-block"; // previous inline value
+    const emptyEditable = el({ editable: true });
+    const staticEl = el({ text: "static" });
+    doc.append(editable, emptyEditable, staticEl);
+
+    withDom(doc, visibleDisplay, () => {
+      expect(editableContentOp({ op: "hide", stashKey: STASH })).toEqual({ hidden: 1 });
+      expect(editable.style.display).toBe("none");
+      // Content is NOT mutated — the editor's state survives the window.
+      expect(editable.textContent).toBe("secret");
+      expect(emptyEditable.style.display).toBe("");
+      expect(staticEl.style.display).toBe("");
+
+      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: false });
+
+      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+        restored: 1,
+        skipped: 0,
+      });
+      expect(editable.style.display).toBe("inline-block");
+      // The stash is consumed.
+      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 0,
+      });
+    });
+  });
+
+  test("verifyHidden refuses while a non-empty editable is visible", () => {
+    const doc = new FakeDocument();
+    doc.append(el({ editable: true, text: "secret" }));
+    withDom(doc, visibleDisplay, () => {
+      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: true });
+    });
+  });
+
+  test("verifyHidden accepts a region hidden by an ANCESTOR's display:none (ancestor walk)", () => {
+    const doc = new FakeDocument();
+    const wrapper = el({});
+    wrapper.style.display = "none";
+    const editable = el({ editable: true, text: "secret" });
+    wrapper.append(editable);
+    doc.append(wrapper);
+    withDom(doc, visibleDisplay, () => {
+      // The region itself carries no inline display; the walk finds the wrapper.
+      expect(editable.style.display).toBe("");
+      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: false });
+    });
+  });
+
+  test("verifyHidden walks through shadow hosts", () => {
+    const doc = new FakeDocument();
+    const host = el({});
+    host.style.display = "none";
+    const shadow = host.attachShadow();
+    shadow.append(el({ editable: true, text: "shadow secret" }));
+    doc.append(host);
+    withDom(doc, visibleDisplay, () => {
+      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: false });
+    });
+  });
+
+  test("verifyHidden fails closed when getComputedStyle is unavailable", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret" });
+    editable.style.display = "none";
+    doc.append(editable);
+    const g = globalThis as unknown as Record<string, unknown>;
+    const previousDoc = g.document;
+    const previousGcs = g.getComputedStyle;
+    g.document = doc;
+    delete g.getComputedStyle;
+    try {
+      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: true });
+    } finally {
+      if (previousDoc === undefined) delete g.document;
+      else g.document = previousDoc;
+      if (previousGcs === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = previousGcs;
+    }
+  });
+
+  test("restoreHidden never clobbers a page change made during the window", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret" });
+    doc.append(editable);
+    withDom(doc, visibleDisplay, () => {
+      expect(editableContentOp({ op: "hide", stashKey: STASH })).toEqual({ hidden: 1 });
+      // Page JS re-shows the region itself during the capture window.
+      editable.style.display = "block";
+      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 1,
+      });
+      expect(editable.style.display).toBe("block");
+    });
+  });
+
+  test("restoreHidden skips a region that left the document", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret" });
+    const wrapper = el({ children: [editable] });
+    doc.append(wrapper);
+    withDom(doc, visibleDisplay, () => {
+      expect(editableContentOp({ op: "hide", stashKey: STASH })).toEqual({ hidden: 1 });
+      wrapper.replaceChildren();
+      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 1,
+      });
+    });
+  });
+
+  test("hide/verifyHidden fail closed (no document, designMode, missing stash key); restoreHidden is a no-op without a document", () => {
+    withDocument(undefined, () => {
+      expect(() => editableContentOp({ op: "hide", stashKey: STASH })).toThrow("no document");
+      expect(() => editableContentOp({ op: "verifyHidden" })).toThrow("no document");
+      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 0,
+      });
+    });
+    const designModeDoc = new FakeDocument();
+    designModeDoc.designMode = "on";
+    withDocument(designModeDoc, () => {
+      expect(() => editableContentOp({ op: "hide", stashKey: STASH })).toThrow(
+        "designMode document",
+      );
+      expect(() => editableContentOp({ op: "verifyHidden" })).toThrow("designMode document");
+    });
+    const plain = new FakeDocument();
+    withDocument(plain, () => {
+      expect(() => editableContentOp({ op: "hide" })).toThrow("stash key");
     });
   });
 });

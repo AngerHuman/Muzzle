@@ -39,7 +39,7 @@ import {
   sessionCount,
   setEgressIngress,
   snapshot,
-  TYPE_CHUNK_WEDGE_TIMEOUT_MS,
+  TYPE_SOFT_DEADLINE_MS,
   typeTextBounded,
   UnknownSessionError,
 } from "./sessions";
@@ -586,33 +586,31 @@ describe("browser child env scrub (buildBrowserEnv)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// typeTextBounded — T21: humanized typing must not ride past the act
-// backstop and destroy the session. Driver-side humanize adds per-keystroke
-// delay outside Playwright's native timeout accounting, so typing is chunked
-// under a soft deadline: reaching the deadline BETWEEN chunks fails with a
-// structured non-tainting error; only a wedged chunk trips onWedge.
+// typeTextBounded — T21 + regression R1: humanized typing must neither ride
+// past the act backstop nor be cut by a per-chunk bound. Driver-side humanize
+// adds per-keystroke delay outside Playwright's native timeout accounting
+// (production: ~125 ms/char, so one 64-char chunk takes ~8 s). Typing is
+// chunked under a soft deadline: reaching the deadline BETWEEN chunks fails
+// with a structured non-tainting error; normal slow chunks are awaited to
+// completion (there is no per-chunk taint); only a genuinely wedged chunk is
+// caught by the outer act backstop, like any other wedged action.
 // ---------------------------------------------------------------------------
 
-describe("typeTextBounded (T21 typing budget)", () => {
+describe("typeTextBounded (T21 typing budget, R1)", () => {
   const locatorOf = (fn: (text: string) => Promise<void>) => ({
     pressSequentially: (text: string) => fn(text),
   });
 
-  test("short text types in one chunk without wedging", async () => {
+  test("short text types in one chunk", async () => {
     const calls: string[] = [];
-    let wedged = false;
     await typeTextBounded(
       locatorOf(async (t) => {
         calls.push(t);
       }),
       "hello",
-      { chunkChars: 64, softDeadlineMs: 5_000, wedgeTimeoutMs: 1_000 },
-      () => {
-        wedged = true;
-      },
+      { chunkChars: 64, softDeadlineMs: 5_000 },
     );
     expect(calls).toEqual(["hello"]);
-    expect(wedged).toBe(false);
   });
 
   test("long text is split into bounded chunks", async () => {
@@ -622,8 +620,7 @@ describe("typeTextBounded (T21 typing budget)", () => {
         calls.push(t);
       }),
       "a".repeat(150),
-      { chunkChars: 64, softDeadlineMs: 60_000, wedgeTimeoutMs: 1_000 },
-      () => {},
+      { chunkChars: 64, softDeadlineMs: 60_000 },
     );
     expect(calls.map((c) => c.length)).toEqual([64, 64, 22]);
     expect(calls.join("")).toBe("a".repeat(150));
@@ -636,90 +633,83 @@ describe("typeTextBounded (T21 typing budget)", () => {
         calls.push(t);
       }),
       "",
-      { chunkChars: 64, softDeadlineMs: 5_000, wedgeTimeoutMs: 1_000 },
-      () => {},
+      { chunkChars: 64, softDeadlineMs: 5_000 },
     );
     expect(calls).toEqual([]);
   });
 
-  test("reaching the soft deadline BETWEEN chunks throws structured, WITHOUT wedging", async () => {
+  test("reaching the soft deadline BETWEEN chunks throws structured act_timeout", async () => {
     // Each chunk takes ~25 ms; the 60 ms deadline passes between chunks, so
     // the error is the clean non-tainting path (nothing is in flight).
-    let wedged = false;
     const err = await typeTextBounded(
       locatorOf(async () => {
         await Bun.sleep(25);
       }),
       "a".repeat(1000),
-      { chunkChars: 10, softDeadlineMs: 60, wedgeTimeoutMs: 500 },
-      () => {
-        wedged = true;
-      },
+      { chunkChars: 10, softDeadlineMs: 60 },
     ).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NavigatorError);
     expect((err as NavigatorError).code).toBe("act_timeout");
     expect((err as Error).message).toContain("partially entered");
-    expect(wedged).toBe(false);
   });
 
-  test("a wedged chunk (never settles) calls onWedge and throws", async () => {
-    let wedged = false;
-    const err = await typeTextBounded(
-      locatorOf(() => new Promise<void>(() => {})),
-      "abc",
-      { chunkChars: 64, softDeadlineMs: 20, wedgeTimeoutMs: 300 },
-      () => {
-        wedged = true;
-      },
-    ).catch((e: unknown) => e);
-    expect(wedged).toBe(true);
-    expect(err).toBeInstanceOf(NavigatorError);
-    expect((err as NavigatorError).code).toBe("act_timeout");
-  }, 10_000);
-
-  test("review fix: a normal chunk started with little remaining finishes WITHOUT wedging", async () => {
-    // Antigravity review of the first T21 fix: bounding each chunk by
-    // `remaining + 1 s` meant a normal ~2.2 s humanized chunk started at
-    // ~360 ms remaining tripped onWedge and destroyed the session. The wedge
-    // bound is now independent of the remaining budget. Simulate exactly
-    // that: the chunk takes longer than the remaining soft deadline AND
-    // longer than the old `remaining + 1 s` bound, and the fake IGNORES the
-    // native timeout option (humanized delays sit outside Playwright's
-    // timeout accounting). The chunk must complete, the next loop iteration
-    // throws the clean non-tainting error, and onWedge is NOT called.
-    let wedged = false;
+  test("R1: a normal slow humanized chunk is awaited to completion, never cut by a per-chunk bound", async () => {
+    // Production humanize needs ~8 s for one 64-char chunk; the old 8 s
+    // per-chunk wedge bound misfired on exactly this and tainted the session
+    // at ~8 s (even for 100 chars). Simulate at 1/10 scale: chunks take
+    // 800 ms and IGNORE the native timeout option (humanized delays sit
+    // outside Playwright's timeout accounting). Each chunk must complete;
+    // the next between-chunks check throws the clean non-tainting error.
     const calls: string[] = [];
+    const started = Date.now();
     const err = await typeTextBounded(
       {
         pressSequentially: async (text: string, _options?: { timeout?: number }) => {
           void _options; // native timeout ignored, like driver-side humanize
           calls.push(text);
-          await Bun.sleep(1_200); // > remaining (100 ms) and > old bound (1100 ms)
+          await Bun.sleep(800);
         },
       },
-      "a".repeat(100),
-      { chunkChars: 64, softDeadlineMs: 100, wedgeTimeoutMs: 5_000 },
-      () => {
-        wedged = true;
-      },
+      "a".repeat(200),
+      { chunkChars: 64, softDeadlineMs: 1_000 },
     ).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NavigatorError);
     expect((err as NavigatorError).code).toBe("act_timeout");
     expect((err as Error).message).toContain("partially entered");
-    expect(wedged).toBe(false);
-    // The slow chunk completed before the deadline check stopped typing.
+    // Both in-flight chunks completed before the deadline check stopped typing.
+    expect(calls.length).toBe(2);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1_500);
+  }, 15_000);
+
+  test("R1: a chunk slower than the remaining budget still completes before the deadline error", async () => {
+    // The chunk starts with 100 ms remaining but needs 1.2 s; the native
+    // timeout is ignored (humanize). It must finish, then the next
+    // between-chunks check throws the non-tainting error.
+    const calls: string[] = [];
+    const err = await typeTextBounded(
+      {
+        pressSequentially: async (text: string, _options?: { timeout?: number }) => {
+          void _options;
+          calls.push(text);
+          await Bun.sleep(1_200);
+        },
+      },
+      "a".repeat(100),
+      { chunkChars: 64, softDeadlineMs: 100 },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NavigatorError);
+    expect((err as NavigatorError).code).toBe("act_timeout");
+    expect((err as Error).message).toContain("partially entered");
     expect(calls.length).toBe(1);
     expect(calls[0]?.length).toBe(64);
   }, 15_000);
 
-  test("the production budget is sane (below the act backstop)", () => {
-    expect(DEFAULT_TYPE_BUDGET.softDeadlineMs).toBeGreaterThan(0);
-    expect(DEFAULT_TYPE_BUDGET.wedgeTimeoutMs).toBe(TYPE_CHUNK_WEDGE_TIMEOUT_MS);
-    // Worst case: soft deadline (25 s) + one full wedge bound (8 s) = 33 s,
-    // still under the 35 s outer act backstop.
-    expect(DEFAULT_TYPE_BUDGET.softDeadlineMs + DEFAULT_TYPE_BUDGET.wedgeTimeoutMs).toBeLessThan(
-      35_000,
-    );
+  test("the production budget leaves room for one slow chunk under the act backstop", () => {
+    expect(DEFAULT_TYPE_BUDGET.softDeadlineMs).toBe(TYPE_SOFT_DEADLINE_MS);
     expect(DEFAULT_TYPE_BUDGET.chunkChars).toBeGreaterThan(0);
+    // Worst case for normal typing: soft deadline (25 s) + one production
+    // humanized chunk (~8 s at ~125 ms/char) ≈ 33 s, still under the 35 s
+    // outer act backstop (ACT_TIMEOUT_MS + backstop margin).
+    expect(DEFAULT_TYPE_BUDGET.softDeadlineMs + 8_000).toBeLessThan(35_000);
   });
 });

@@ -1339,8 +1339,16 @@ describe("navigator error-code mapping", () => {
       "snapshot_too_large",
       "snapshot_timeout",
       "snapshot_unredactable",
+      "snapshot_not_settled",
+      "snapshot_capture_failed",
       "screenshot_timeout",
       "click_at_out_of_viewport",
+      "act_timeout",
+      "act_fill_disabled",
+      "act_fill_not_fillable",
+      "act_dialog_auto_dismissed",
+      "fill_cross_origin_target",
+      "fill_target_unresolvable",
     ];
     for (const code of structuredCodes) {
       const mapped = asBrowserServiceError(new NavigatorError("raw navigator text", 500, code));

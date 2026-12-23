@@ -761,8 +761,16 @@ export type BrowserServiceErrorCode =
   | "snapshot_too_large"
   | "snapshot_timeout"
   | "snapshot_unredactable"
+  | "snapshot_not_settled"
+  | "snapshot_capture_failed"
   | "screenshot_timeout"
   | "click_at_out_of_viewport"
+  | "act_timeout"
+  | "act_fill_disabled"
+  | "act_fill_not_fillable"
+  | "act_dialog_auto_dismissed"
+  | "fill_cross_origin_target"
+  | "fill_target_unresolvable"
   | "upstream_unavailable"
   | "upstream_auth"
   | "upstream_timeout"
@@ -805,6 +813,15 @@ const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
     message:
       "Snapshot refused: the page's editable content could not be safely cleared for capture.",
   },
+  snapshot_not_settled: {
+    code: "snapshot_not_settled",
+    message:
+      "Snapshot is empty because the page did not settle into renderable content; retry shortly.",
+  },
+  snapshot_capture_failed: {
+    code: "snapshot_capture_failed",
+    message: "Snapshot capture failed on the page.",
+  },
   screenshot_timeout: {
     code: "screenshot_timeout",
     message: "Screenshot timed out while capturing the page.",
@@ -812,6 +829,32 @@ const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
   click_at_out_of_viewport: {
     code: "click_at_out_of_viewport",
     message: "Click coordinates are outside the current page viewport.",
+  },
+  act_timeout: {
+    code: "act_timeout",
+    message:
+      "Browser action timed out; it may already have been applied — take a snapshot before retrying.",
+  },
+  act_fill_disabled: {
+    code: "act_fill_disabled",
+    message: "Fill target is disabled or read-only.",
+  },
+  act_fill_not_fillable: {
+    code: "act_fill_not_fillable",
+    message: "Fill target is not a fillable element.",
+  },
+  act_dialog_auto_dismissed: {
+    code: "act_dialog_auto_dismissed",
+    message:
+      "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
+  },
+  fill_cross_origin_target: {
+    code: "fill_cross_origin_target",
+    message: "Fill target is in a cross-origin frame.",
+  },
+  fill_target_unresolvable: {
+    code: "fill_target_unresolvable",
+    message: "Fill target could not be resolved on the page.",
   },
 };
 

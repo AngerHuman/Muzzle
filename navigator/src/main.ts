@@ -3,6 +3,7 @@ import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
 import { envControlHost, envControlToken, envOptionalPath, envPort } from "./env";
 import { resolveNavigatorKnobEnv } from "./env-knobs";
+import { startPidsGauge } from "./pids-gauge";
 import {
   CAMOUCAT_ENTRY,
   configureBrowserLaunch,
@@ -197,6 +198,13 @@ logLine({
   tls: tlsKeyPath !== undefined,
 });
 
+// cgroup pids pressure gauge (round-2 zombie-pid finding): advisory
+// visibility when the process count approaches the container's pids_limit.
+// Reaping itself lives at the container layer (compose init: true / the
+// entrypoint's tini wrap); the gauge only logs. Silent outside a
+// cgroup-limited container.
+const stopPidsGauge = startPidsGauge(logLine);
+
 let shuttingDown = false;
 const shutdown = (signal: string): void => {
   if (shuttingDown) return;
@@ -215,6 +223,7 @@ const shutdown = (signal: string): void => {
     // against the stopped ingress (setEgressIngress(null) makes that
     // explicit).
     server.stop();
+    stopPidsGauge();
     await ingress.stop().catch(() => {});
     setEgressIngress(null);
     await killAll().catch(() => {});

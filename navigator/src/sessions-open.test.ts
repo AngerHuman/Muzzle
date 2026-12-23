@@ -938,10 +938,11 @@ describe("snapshot editable-content handling", () => {
       await expect(snapshot(SESSION)).rejects.toMatchObject({
         code: "snapshot_unredactable",
       });
-      // Bounded retries on the transient-failure path; the clear never
-      // succeeded, so no stash exists and the restore phase does not
+      // Bounded retries on the transient-failure path (4 attempts per cycle,
+      // 3 cycles — round-2 churn tolerance), then the refusal. The clear
+      // never succeeded, so no stash exists and the restore phase does not
       // attempt the frame.
-      expect(ops).toEqual(["clear", "clear", "clear"]);
+      expect(ops).toEqual(Array(12).fill("clear"));
       expect(probeCalls).toBe(0);
       // The session survives the refusal (the op failed, the session did not).
       expect(sessionCount()).toBe(1);
@@ -950,7 +951,11 @@ describe("snapshot editable-content handling", () => {
     }
   });
 
-  test("editable content appearing during the capture refuses the snapshot", async () => {
+  test("editable content re-appearing during every capture refuses after the hidden fallback also fails (fail-closed)", async () => {
+    // Round-2 reactive-editor shape (CKEditor): the clear tier's post-capture
+    // scan keeps finding re-dirtied content, so the driver retries the cycle
+    // and then runs the hidden fallback tier — which also refuses when the
+    // page keeps the regions visible (verifyHidden found).
     const ops: string[] = [];
     configureBrowserLaunch({
       launcher: async () =>
@@ -960,6 +965,8 @@ describe("snapshot editable-content handling", () => {
             ops.push(request.op);
             if (request.op === "clear") return { cleared: 1 };
             if (request.op === "scan") return { found: true }; // reappeared mid-capture
+            if (request.op === "hide") return { hidden: 1 };
+            if (request.op === "verifyHidden") return { found: true }; // still visible
             return { restored: 1, skipped: 0 };
           },
         }),
@@ -969,7 +976,66 @@ describe("snapshot editable-content handling", () => {
       await expect(snapshot(SESSION)).rejects.toMatchObject({
         code: "snapshot_unredactable",
       });
-      expect(ops).toEqual(["clear", "scan", "restore"]);
+      // 3 clear-tier cycles, then one hidden-fallback cycle — each fully
+      // restored in its finally.
+      expect(ops).toEqual([
+        "clear",
+        "scan",
+        "restore",
+        "clear",
+        "scan",
+        "restore",
+        "clear",
+        "scan",
+        "restore",
+        "hide",
+        "verifyHidden",
+        "restoreHidden",
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("reactive-editor fallback: the hidden tier succeeds when the regions stay hidden (round-2 CKEditor fix)", async () => {
+    // The clear tier keeps refusing (scan finds re-dirtied content), but the
+    // hidden tier verifies the regions stayed display:none through the
+    // capture — the snapshot is returned without the editable elements
+    // instead of locking the agent out permanently.
+    const ops: string[] = [];
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as EditableContentRequest;
+            ops.push(request.op);
+            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "scan") return { found: true }; // re-dirtied every cycle
+            if (request.op === "hide") return { hidden: 1 };
+            if (request.op === "verifyHidden") return { found: false }; // stayed hidden
+            return { restored: 1, skipped: 0 };
+          },
+        }),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      expect(ops).toEqual([
+        "clear",
+        "scan",
+        "restore",
+        "clear",
+        "scan",
+        "restore",
+        "clear",
+        "scan",
+        "restore",
+        "hide",
+        "verifyHidden",
+        "restoreHidden",
+      ]);
+      expect(sessionCount()).toBe(1);
     } finally {
       await closeSession(SESSION);
     }
@@ -1190,12 +1256,13 @@ describe("snapshot editable-content frame classification", () => {
     try {
       const { snapshot: out } = await snapshot(SESSION);
       expect(out).toContain("Fake");
-      // Bounded retries on the wedged frame in the clear and scan phases,
-      // then skipped (not refused). The wedged frame never received a stash,
-      // so the restore phase does not touch it at all (no false-alarm log,
-      // no wedged-evaluate block in the finally).
-      expect(wedgedOps.filter((op) => op === "clear")).toHaveLength(3);
-      expect(wedgedOps.filter((op) => op === "scan")).toHaveLength(3);
+      // Bounded retries on the wedged frame in the clear and scan phases
+      // (4 attempts per phase — round-2 growing backoff), then skipped (not
+      // refused). The wedged frame never received a stash, so the restore
+      // phase does not touch it at all (no false-alarm log, no wedged-
+      // evaluate block in the finally).
+      expect(wedgedOps.filter((op) => op === "clear")).toHaveLength(4);
+      expect(wedgedOps.filter((op) => op === "scan")).toHaveLength(4);
       expect(wedgedOps.filter((op) => op === "restore")).toHaveLength(0);
       // The healthy frame ran the full clear → scan → restore cycle.
       expect(mainOps).toEqual(["clear", "scan", "restore"]);
@@ -1227,9 +1294,10 @@ describe("snapshot editable-content frame classification", () => {
       const { snapshot: out } = await snapshot(SESSION);
       expect(out).toContain("Fake");
       expect(mainOps).toEqual(["clear", "scan", "restore"]);
-      // Clear phase skips the detached frame; it never received a stash, so
-      // the restore phase does not attempt it either.
-      expect(detachedOps).toEqual(["clear", "clear", "clear"]);
+      // Clear phase skips the detached frame (4 bounded attempts first); it
+      // never received a stash, so the restore phase does not attempt it
+      // either.
+      expect(detachedOps).toEqual(["clear", "clear", "clear", "clear"]);
     } finally {
       await closeSession(SESSION);
     }
@@ -1257,8 +1325,10 @@ describe("snapshot editable-content frame classification", () => {
     await openSession(openInput());
     try {
       await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
-      expect(probeCalls).toBe(0); // short-circuited before the probe
-      expect(stuckOps).toEqual(["clear", "clear", "clear"]); // no restore: no stash
+      expect(probeCalls).toBe(0); // short-circuited before the probe, every cycle
+      // 4 attempts per cycle x 3 cycles (round-2 churn tolerance); no
+      // restore: the clear never succeeded, so no stash exists.
+      expect(stuckOps).toEqual(Array(12).fill("clear"));
       expect(sessionCount()).toBe(1); // refused, not tainted
     } finally {
       await closeSession(SESSION);
@@ -1295,11 +1365,15 @@ describe("snapshot editable-content frame classification", () => {
     }
   });
 
-  test("a scan-listed frame that detaches during phase 3 refuses (fail-closed)", async () => {
-    // Review fix: a frame present at scan start may have rendered editable
-    // content into the already-captured text; detaching during the scan must
-    // not let the snapshot through unverified. (The clear phase still skips
-    // detached frames — see the detach test above.)
+  test("a scan-listed frame that detaches during phase 3: the refused cycle's capture is discarded and the retry succeeds without the frame", async () => {
+    // Review fix, round-2 extension: a frame present at scan start may have
+    // rendered editable content into the already-captured text, so the cycle
+    // that saw the detach REFUSES (fail-closed) and its capture is discarded.
+    // The retry re-lists frames and re-captures from scratch — the detached
+    // frame is gone from the page, so the new capture provably excludes it
+    // and the snapshot can succeed. (A detach that persists as an attached
+    // but unevaluable committed frame still refuses every cycle — see the
+    // committed-frame test above.)
     const frameOps: string[] = [];
     let detached = false;
     const vanishing: FakeFrameSpec = {
@@ -1319,9 +1393,13 @@ describe("snapshot editable-content frame classification", () => {
     });
     await openSession(openInput());
     try {
-      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
-      expect(frameOps).toEqual(["clear", "scan", "scan", "scan"]);
-      expect(sessionCount()).toBe(1); // refused, not tainted
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      // Cycle 1: clear, then 4 bounded scan attempts (the detach fires on
+      // the first) — refused. Cycle 2: the frame is absent from the fresh
+      // listing, so it receives no further ops and the capture succeeds.
+      expect(frameOps).toEqual(["clear", "scan", "scan", "scan", "scan"]);
+      expect(sessionCount()).toBe(1);
     } finally {
       await closeSession(SESSION);
     }
@@ -1357,9 +1435,10 @@ describe("snapshot editable-content frame classification", () => {
     try {
       await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
       // The good frame was cleared, then the bad frame refused mid-clear:
-      // the finally still restored the good frame's stash.
-      expect(goodOps).toEqual(["clear", "restore"]);
-      expect(badOps).toEqual(["clear", "clear", "clear"]); // no stash, no restore
+      // the finally still restored the good frame's stash — in every one of
+      // the 3 refused cycles (round-2 retry driver).
+      expect(goodOps).toEqual(["clear", "restore", "clear", "restore", "clear", "restore"]);
+      expect(badOps).toEqual(Array(12).fill("clear")); // no stash, no restore
       expect(sessionCount()).toBe(1);
     } finally {
       await closeSession(SESSION);
@@ -1915,7 +1994,11 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     try {
       const err = await act(SESSION, { action: "click_at", x: 5, y: 5 }).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(NavigatorError);
-      expect((err as NavigatorError).message).toBe("action click_at failed");
+      // A native-timeout-shaped error maps to the structured act_timeout
+      // code with a fixed message — the raw error (which echoed page
+      // content) is never propagated.
+      expect((err as NavigatorError).code).toBe("act_timeout");
+      expect((err as NavigatorError).message).toBe("action click_at timed out");
       expect((err as NavigatorError).message).not.toContain("CHALLENGE-SECRET-CONTENT");
       expect(String(err)).not.toContain("CHALLENGE-SECRET-CONTENT");
     } finally {
