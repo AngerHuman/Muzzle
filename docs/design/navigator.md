@@ -549,7 +549,15 @@ executes a plain `page.mouse.click(x, y)` bounded
 by the same act timeout + backstop taint as every other action. Use it when an
 element is rendered but absent from the aria snapshot (a challenge widget in
 a closed shadow root / unevaluable iframe, e.g. the Cloudflare Turnstile
-checkbox on rutracker.org) — prefer ref clicks whenever a ref exists ·
+checkbox on rutracker.org) — prefer ref clicks whenever a ref exists. For the
+click to register inside the cross-origin Turnstile iframe the launch sets
+`disable_coop: true` (camoucore sets
+`browser.tabs.remote.useCrossOriginOpenerPolicy=false`; ticket
+`bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74`, Camoucat
+issue #150 — without it the humanized mouse moves over the widget but clicks
+never activate the checkbox). Trade-off: camoucore warns disabling COOP can
+potentially be detected by sophisticated WAFs; accepted deliberately (the
+warning is suppressed by `i_know_what_im_doing: true`) ·
 `browser.fill_secret {sessionId, secretKey, ref?, field?}` → the filled field
 NAMES, never values, plus `status` (`filled` / `no_form` / `challenge`) ·
 `browser.screenshot {sessionId}` → an artifact descriptor
@@ -713,7 +721,10 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   widget is rendered but absent from the aria snapshot (closed shadow DOM /
   unevaluable iframe — the real rutracker.org Turnstile case), the agent
   falls back to `browser_act` `click_at` with viewport pixel coordinates read
-  off a screenshot.
+  off a screenshot; that click only lands because the launch also sets
+  `disable_coop: true` (COOP off, so the cross-origin/OOPIF widget iframe is
+  not process-isolated — see the `click_at` note above; WAF-detectability
+  trade-off documented there).
 
 ## Verification
 
@@ -807,7 +818,11 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   distinguishes `no_form` from `challenge` instead of answering a blind
   `{filled: []}`. The agent completes challenges itself in the same session
   (Turnstile checkbox via its frame-qualified `fNeN` ref; the launch runs
-  `humanize: true`) — human takeover remains out of scope.
+  `humanize: true` and `disable_coop: true` — the latter keeps the
+  cross-origin Turnstile iframe in the same process group so `click_at`
+  clicks register; Camoucat issue #150, ticket
+  `bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74`) — human
+  takeover remains out of scope.
 
 ## Binary streaming Phase 1 (ticket `bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq`)
 
@@ -994,6 +1009,18 @@ TTL/revoke/restart — never forever, never in Hub logs/audit (metadata only).
   it), the loopback-proxy policy path, per-session cleanup (processes +
   lock/socket files) and concurrent-session display allocation all
   verified. Cost: one extra process per session (~30-60 MB RSS Xvfb).
+- **COOP disabled on every launch** (`disable_coop: true` in
+  `navigator/src/sessions.ts`): camoucore sets the Firefox pref
+  `browser.tabs.remote.useCrossOriginOpenerPolicy=false`, so cross-origin
+  iframes (OOPIFs) are not isolated into a separate process group and
+  synthetic mouse clicks dispatched into them — the Cloudflare Turnstile
+  checkbox on rutracker.org — actually register (Camoucat issue #150;
+  ticket `bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74`;
+  verified end-to-end: click_at at the checkbox center + navigate to
+  login.php cleared the challenge). Fingerprint trade-off: camoucore warns
+  that disabling COOP can potentially be detected by sophisticated WAFs —
+  a deliberate, required trade-off, unconditional (no env knob); the leak
+  warning is suppressed by the already-set `i_know_what_im_doing: true`.
 - The launcher writes a fontconfig runtime conf into the cache dir at every
   launch (hash varies with the container's font set) — the cache mount is
   read-only (:ro, kernel-enforced EROFS), so the compose file overlays a

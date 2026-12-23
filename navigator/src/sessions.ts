@@ -256,6 +256,16 @@ export interface CamoucatLaunchOptions {
   block_webrtc?: boolean;
   i_know_what_im_doing?: boolean;
   /**
+   * Mirrors camoucore's LaunchOptions.disable_coop: sets the Firefox pref
+   * browser.tabs.remote.useCrossOriginOpenerPolicy=false, so cross-origin
+   * iframes (OOPIFs) are NOT put in a separate cross-origin isolated process
+   * group and mouse events dispatched into them (e.g. the Cloudflare
+   * Turnstile checkbox) actually register. Trade-off (camoucore warning):
+   * disabling COOP can potentially be detected by sophisticated WAFs —
+   * accepted deliberately, see the launch comment below.
+   */
+  disable_coop?: boolean;
+  /**
    * Mirrors camoucore's HumanizeSetting (boolean | Record<string, unknown> |
    * null): `true` runs myuri human-like mouse paths/clicks/typing/scroll on
    * every input channel, driver-side. The browser never humanizes input
@@ -1126,6 +1136,22 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       // The headed virtual display above is what makes the humanized mouse
       // path real. Verified against the pinned camoucore 0.8.3: aria-ref
       // click/fill/type/press all work with humanize enabled.
+      //
+      // disable_coop: true (ticket
+      // bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74, Camoucat
+      // issue #150): with the default Cross-Origin-Opener-Policy, the
+      // Cloudflare Turnstile widget runs in a cross-origin/OOPIF iframe and
+      // synthetic mouse clicks dispatched into it never activate the
+      // checkbox (humanized mouse movement alone is not enough). Camoucat's
+      // disable_coop sets browser.tabs.remote.useCrossOriginOpenerPolicy=false
+      // so the widget iframe stays in the same process group and the real
+      // click_at at the checkbox center passes — verified end-to-end on
+      // rutracker.org: after click + navigate to login.php the challenge
+      // cleared and the real login form appeared. Trade-off: camoucore warns
+      // that disabling COOP can potentially be detected by sophisticated WAFs
+      // (a fingerprinting signal); it is a deliberate, required trade-off for
+      // interactive Turnstile checkbox clicks. i_know_what_im_doing: true
+      // (already set below) is what suppresses that leak warning.
       const launch = browserLaunch.launcher ?? Camoucat;
       const launchPromise = launch({
         headless: "virtual",
@@ -1137,6 +1163,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         },
         geoip: false,
         block_webrtc: true,
+        disable_coop: true,
         i_know_what_im_doing: true,
         env: buildBrowserEnv(),
         ...(browserLaunch.executablePath !== undefined
