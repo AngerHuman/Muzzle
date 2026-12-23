@@ -9,6 +9,7 @@ import {
   editableContentOp,
 } from "./editable-content";
 import { EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
+import { type RevealScanRequest, type RevealScanResult, revealScanOp } from "./reveal-scan";
 
 /**
  * Session manager around the official Camoucat npm launcher (ESM-only, driven
@@ -238,6 +239,22 @@ interface Session {
   lock: Promise<void>;
   /** Set the moment close/taint starts; ops check it under the lock. */
   closed: boolean;
+  /**
+   * RAM-only set of every password value injected into the CURRENT document
+   * via fillSecret (ticket bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
+   * Never logged, never in errors or responses. While non-empty, screenshot()
+   * runs a reveal scan (reveal-scan.ts) and blocks on any plain-text reveal.
+   * Cleared on real main-frame document navigation (not hash-only) and on
+   * teardown/close.
+   */
+  injectedPasswords: Set<string>;
+  /**
+   * Marker stamped on the main frame's globalThis to detect document changes
+   * (a new document has a fresh globalThis without the marker; a hash-only
+   * navigation keeps the same document and the marker survives). Null when
+   * no marker has been stamped yet.
+   */
+  documentMarker: string | null;
 }
 
 const sessions = new Map<string, Session>();
@@ -290,6 +307,65 @@ function withSessionLock<T>(session: Session, fn: () => Promise<T>): Promise<T> 
   return run;
 }
 
+// ---------------------------------------------------------------------------
+// Injected-password tracking (screenshot disclosure protection, ticket
+// bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
+//
+// A per-document marker on the main frame's globalThis detects real document
+// navigations: a new document gets a fresh globalThis WITHOUT the marker,
+// while a hash-only navigation (same document) keeps it. The marker value
+// itself is a random per-stamp token — it carries no page content.
+// ---------------------------------------------------------------------------
+
+/** globalThis key the document marker is stamped under. */
+const DOCUMENT_MARKER_KEY = "__muzzle_doc_marker__";
+
+/**
+ * Stamp a fresh random marker on the main frame's globalThis and record it
+ * on the session. Called when a password is injected (so the session has a
+ * baseline for the document the password went into). Best-effort: a failure
+ * leaves documentMarker null, which the change-check treats as "unknown".
+ */
+async function stampDocumentMarker(session: Session, page: Page): Promise<void> {
+  const marker = randomBytes(8).toString("hex");
+  try {
+    await page.evaluate(
+      (arg: { key: string; value: string }) => {
+        (globalThis as unknown as Record<string, unknown>)[arg.key] = arg.value;
+      },
+      { key: DOCUMENT_MARKER_KEY, value: marker },
+    );
+    session.documentMarker = marker;
+  } catch {
+    session.documentMarker = null;
+  }
+}
+
+/**
+ * Clear injectedPasswords when the main-frame document changed since the
+ * marker was stamped (a real navigation — not a hash-only change, which
+ * keeps the same document and marker). Fail-closed direction: when the
+ * marker cannot be read (page gone, evaluate error), the passwords are KEPT
+ * (not cleared) — an unverifiable document must not silently drop the
+ * protection. Runs under the session lock; callers pass the session's page.
+ */
+async function clearInjectedPasswordsOnDocumentChange(session: Session, page: Page): Promise<void> {
+  if (session.injectedPasswords.size === 0) return; // fast path
+  let pageMarker: unknown;
+  try {
+    pageMarker = await page.evaluate(
+      (key: string) => (globalThis as unknown as Record<string, unknown>)[key],
+      DOCUMENT_MARKER_KEY,
+    );
+  } catch {
+    return; // cannot verify — keep the passwords (fail-closed)
+  }
+  if (pageMarker === session.documentMarker) return; // same document
+  // Document changed: the injected passwords belonged to the old document.
+  session.injectedPasswords.clear();
+  session.documentMarker = null;
+}
+
 /**
  * Teardown shared by closeSession and taintSession. Order matters: the
  * ingress revoke comes FIRST — it kills the READY pool and every active
@@ -302,6 +378,10 @@ async function teardownSession(session: Session, sessionId: string, reason: stri
     clearTimeout(session.grantExpiryTimer);
     session.grantExpiryTimer = null;
   }
+  // Wipe the injected-password set on teardown — the values must not outlive
+  // the session in memory any longer than necessary.
+  session.injectedPasswords.clear();
+  session.documentMarker = null;
   egressIngress?.revokeSession(sessionId, reason);
   await withTimeout(
     session.proxy.stop(),
@@ -605,6 +685,8 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         grantExpiryTimer: null,
         lock: Promise.resolve(),
         closed: false,
+        injectedPasswords: new Set<string>(),
+        documentMarker: null,
       };
       sessions.set(input.sessionId, session);
       scheduleGrantExpiry(session, input.sessionId);
@@ -675,6 +757,10 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     // Challenge state of the final page, so an interstitial is surfaced as
     // an explicit state instead of looking like a failed navigation.
     const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
+    // A completed goto may have loaded a new document — drop any injected
+    // passwords from the previous document (hash-only navigations keep the
+    // same document and marker, so they do not clear).
+    await clearInjectedPasswordsOnDocumentChange(session, page);
     return { url: page.url(), title, challenge };
   });
 }
@@ -1163,6 +1249,9 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
     } catch {
       title = null;
     }
+    // A click/press may have triggered a page-initiated navigation — drop
+    // injected passwords if the main-frame document changed.
+    await clearInjectedPasswordsOnDocumentChange(session, page);
     return { url: urlAfter, title, urlChanged: urlAfter !== urlBefore };
   });
 }
@@ -1283,6 +1372,13 @@ async function executeFillSecret(
     // lock no navigator operation can navigate in between, and a
     // page-initiated navigation fails this second check closed.
     assertLiveHost(page, input.expectedHost);
+    // Track the injected password for screenshot disclosure protection
+    // (RAM-only, never logged) and stamp the document marker so a later
+    // navigation can be detected.
+    if (field === "password") {
+      session.injectedPasswords.add(value);
+      await stampDocumentMarker(session, page);
+    }
     await fillLocator(locator, value, field);
     filled.push(field);
     return { filled, status: "filled" };
@@ -1309,6 +1405,10 @@ async function executeFillSecret(
       if (target !== null) {
         await assertFieldTargetType(target, "password");
         assertLiveHost(page, input.expectedHost);
+        // Track the injected password for screenshot disclosure protection
+        // (RAM-only, never logged) and stamp the document marker.
+        session.injectedPasswords.add(password);
+        await stampDocumentMarker(session, page);
         await fillLocator(target, password, "password");
         filled.push("password");
       }
@@ -1420,24 +1520,110 @@ export interface ScreenshotResult {
   mimeType: string;
 }
 
+/** Structured error message for a blocked screenshot — actionable, no secrets. */
+const SCREENSHOT_BLOCKED_MESSAGE =
+  "screenshot withheld: a filled password is visible in plain text; hide it or navigate away before taking a screenshot";
+
 /**
- * Screenshot with adaptive JPEG compression: starts at quality 80 and steps
- * down (then downscales) until the base64 result fits the ops frame budget.
- * Uncompressed screenshots of real pages routinely exceed the 128 KiB wire
- * cap; JPEG at moderate quality is 5-10x smaller and visually adequate for
- * agent consumption (screenshots are always served as image/jpeg). Returns the smallest attempt that fits, or throws if even the
- * lowest quality cannot fit (the Hub maps this to screenshot_too_large).
+ * Run the in-page reveal scan in every frame of the page, each call bounded
+ * by the screenshot timeout. Read-only: the scan never mutates the DOM.
+ * Unlike the capture itself, a scan timeout does NOT taint the session — the
+ * scan is advisory protection layered on top of the capture's own bounded
+ * timeout; a wedged scan fails the screenshot closed instead.
+ */
+async function runRevealScan(page: Page, passwords: string[]): Promise<RevealScanResult[]> {
+  const request: RevealScanRequest = { passwords };
+  const results: RevealScanResult[] = [];
+  for (const frame of page.frames()) {
+    const result = await withTimeout(
+      frame.evaluate(revealScanOp, request),
+      SCREENSHOT_TIMEOUT_MS,
+      "screenshot reveal scan timed out",
+      "screenshot_timeout",
+    );
+    results.push(result);
+  }
+  return results;
+}
+
+/**
+ * Fail-closed reveal gate: throw screenshot_blocked_sensitive when any frame
+ * reveals an injected password in plain text, or when the scan cannot run
+ * (evaluation error, detached frame, timeout). The password values never
+ * appear in the error — only the fixed actionable message.
+ */
+async function assertNoRevealedPassword(page: Page, passwords: string[]): Promise<void> {
+  let results: RevealScanResult[];
+  try {
+    results = await runRevealScan(page, passwords);
+  } catch {
+    throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+  }
+  for (const result of results) {
+    if (result.found === true) {
+      throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+    }
+  }
+}
+
+/**
+ * Screenshot with adaptive JPEG compression and disclosure protection:
+ * starts at quality 80 and steps down (then downscales) until the base64
+ * result fits the ops frame budget. Uncompressed screenshots of real pages
+ * routinely exceed the 128 KiB wire cap; JPEG at moderate quality is 5-10x
+ * smaller and visually adequate for agent consumption (screenshots are
+ * always served as image/jpeg). Returns the smallest attempt that fits, or
+ * throws if even the lowest quality cannot fit (the Hub maps this to
+ * screenshot_too_large).
+ *
+ * Disclosure protection (ticket
+ * bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba): while the
+ * session holds injected passwords (fill_secret ran on this document), a
+ * read-only reveal scan runs across all frames and shadow roots BEFORE the
+ * capture and AGAIN after it (TOCTOU — a reveal that appeared during the
+ * capture window discards the buffer). Any reveal — or a scan that cannot
+ * run — fails closed with screenshot_blocked_sensitive. Every capture also
+ * passes a Playwright mask over password inputs (input[type=password],
+ * input[autocomplete*=password]) with maskColor #000000, so password fields
+ * render as solid black boxes even when no reveal is detected.
  */
 export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
     const { page } = session;
+
+    // Drop injected passwords if the main-frame document changed since they
+    // were injected (a real navigation — not hash-only).
+    await clearInjectedPasswordsOnDocumentChange(session, page);
+
+    // Snapshot the password set for this capture. While non-empty, the
+    // pre/post reveal scans run; the values never leave this process except
+    // as the in-page scan argument.
+    const passwords = [...session.injectedPasswords];
+    const scanNeeded = passwords.length > 0;
+
+    // Pre-capture reveal scan — fail closed on any reveal or scan failure.
+    if (scanNeeded) {
+      await assertNoRevealedPassword(page, passwords);
+    }
+
     // Native Playwright timeout plus a backstop that taints the session
-    // when a capture is wedged past both.
+    // when a capture is wedged past both. Every capture masks password
+    // inputs with a solid black box.
+    const mask = [
+      page.locator('input[type="password"]'),
+      page.locator('input[autocomplete*="password" i]'),
+    ];
     const capture = (quality: number): Promise<Buffer> =>
       withTimeout(
-        page.screenshot({ type: "jpeg", quality, timeout: SCREENSHOT_TIMEOUT_MS }),
+        page.screenshot({
+          type: "jpeg",
+          quality,
+          timeout: SCREENSHOT_TIMEOUT_MS,
+          mask,
+          maskColor: "#000000",
+        }),
         SCREENSHOT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
         "screenshot timed out",
         "screenshot_timeout",
@@ -1449,50 +1635,64 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
     // Each capture attempt is bounded by SCREENSHOT_TIMEOUT_MS.
     const base64Limit = screenshotBase64Limit(session.maxResultBytes);
     const qualities = [80, 60, 40, 20];
+    let result: ScreenshotResult | null = null;
     for (const quality of qualities) {
       const buf = await capture(quality);
       const base64 = buf.toString("base64");
       if (base64.length <= base64Limit) {
-        return { imageBase64: base64, mimeType: "image/jpeg" };
+        result = { imageBase64: base64, mimeType: "image/jpeg" };
+        break;
       }
     }
 
-    // Last resort: downscale the viewport, then re-shoot. The original viewport
-    // is restored in `finally` — even when the screenshot throws, the page must
-    // not stay resized for subsequent operations.
-    const originalViewport = page.viewportSize() ?? { width: 1280, height: 720 };
-    try {
-      await withTimeout(
-        page.setViewportSize({
-          width: Math.max(320, Math.floor(originalViewport.width / 2)),
-          height: Math.max(240, Math.floor(originalViewport.height / 2)),
-        }),
-        PAGE_META_TIMEOUT_MS,
-        "viewport resize timed out",
-        "screenshot_timeout",
-        () => taintSession(sessionId, "viewport resize timeout"),
-      );
-      const buf = await capture(20);
-      const base64 = buf.toString("base64");
-      if (base64.length <= base64Limit) {
-        return { imageBase64: base64, mimeType: "image/jpeg" };
+    if (result === null) {
+      // Last resort: downscale the viewport, then re-shoot. The original
+      // viewport is restored in `finally` — even when the screenshot throws,
+      // the page must not stay resized for subsequent operations.
+      const originalViewport = page.viewportSize() ?? { width: 1280, height: 720 };
+      try {
+        await withTimeout(
+          page.setViewportSize({
+            width: Math.max(320, Math.floor(originalViewport.width / 2)),
+            height: Math.max(240, Math.floor(originalViewport.height / 2)),
+          }),
+          PAGE_META_TIMEOUT_MS,
+          "viewport resize timed out",
+          "screenshot_timeout",
+          () => taintSession(sessionId, "viewport resize timeout"),
+        );
+        const buf = await capture(20);
+        const base64 = buf.toString("base64");
+        if (base64.length <= base64Limit) {
+          result = { imageBase64: base64, mimeType: "image/jpeg" };
+        }
+      } catch (err) {
+        // Viewport manipulation or capture failed; fall through to the error.
+        // The finally block still restores the original viewport.
+        if (err instanceof NavigatorError) throw err;
+      } finally {
+        // The restore is bounded as well — a wedged restore must not hang the
+        // session lock.
+        await withTimeout(
+          page.setViewportSize(originalViewport),
+          PAGE_META_TIMEOUT_MS,
+          "viewport restore timed out",
+          "screenshot_timeout",
+        ).catch(() => {});
       }
-    } catch (err) {
-      // Viewport manipulation or capture failed; fall through to the error.
-      // The finally block still restores the original viewport.
-      if (err instanceof NavigatorError) throw err;
-    } finally {
-      // The restore is bounded as well — a wedged restore must not hang the
-      // session lock.
-      await withTimeout(
-        page.setViewportSize(originalViewport),
-        PAGE_META_TIMEOUT_MS,
-        "viewport restore timed out",
-        "screenshot_timeout",
-      ).catch(() => {});
     }
 
-    throw new NavigatorError("screenshot too large", "screenshot_too_large");
+    if (result === null) {
+      throw new NavigatorError("screenshot too large", "screenshot_too_large");
+    }
+
+    // Post-capture TOCTOU scan: a reveal that appeared during the capture
+    // window discards the buffer and fails closed.
+    if (scanNeeded) {
+      await assertNoRevealedPassword(page, passwords);
+    }
+
+    return result;
   });
 }
 

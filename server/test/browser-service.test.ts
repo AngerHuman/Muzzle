@@ -206,3 +206,41 @@ describe("BrowserService grant expiry", () => {
     }
   });
 });
+
+describe("BrowserService screenshot-blocked audit event", () => {
+  test("recordScreenshotBlocked emits session.screenshot_blocked with session id only", async () => {
+    const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
+    const lifecycle: Array<{
+      event: string;
+      session: { sessionId: string };
+      detail?: Record<string, unknown>;
+    }> = [];
+    const logEntries: Array<Record<string, unknown>> = [];
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls),
+      log: (entry) => {
+        logEntries.push(entry);
+      },
+      onLifecycle: (event, session, detail) => {
+        lifecycle.push({ event, session, detail });
+      },
+    });
+    try {
+      const { session } = await service.open("ex1", "hub1");
+      service.recordScreenshotBlocked(session);
+      const event = lifecycle.find((e) => e.event === "session.screenshot_blocked");
+      expect(event).toBeDefined();
+      expect(event?.session.sessionId).toBe(session.sessionId);
+      // The structured log entry carries the event + session id only — no
+      // page content, no secret values.
+      const logEntry = logEntries.find((e) => e.event === "session.screenshot_blocked");
+      expect(logEntry).toBeDefined();
+      expect(logEntry?.sessionId).toBe(session.sessionId);
+      expect(JSON.stringify(logEntry)).not.toContain("password");
+      expect(JSON.stringify(logEntry)).not.toContain("s3cret");
+    } finally {
+      await service.stop();
+    }
+  });
+});

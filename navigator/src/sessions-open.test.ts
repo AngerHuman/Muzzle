@@ -884,3 +884,382 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Screenshot disclosure protection (ticket
+// bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba)
+//
+// A purpose-built fake browser: a mutable fake DOM the REAL revealScanOp runs
+// against (via frame.evaluate, like Playwright in the browser), a globalThis
+// marker the document-marker stamp/check reads and writes (via page.evaluate),
+// recorded screenshot options (mask/maskColor), and a scriptable fill path.
+// ---------------------------------------------------------------------------
+
+describe("screenshot disclosure protection", () => {
+  const SESSION = "bs_open-test-1";
+  const PASSWORD = "s3cret-disclosure-pass";
+  const MARKER_KEY = "__muzzle_doc_marker__";
+
+  // --- minimal fake DOM (same shape as reveal-scan.test.ts) ---
+  class FakeNode {
+    readonly nodeType: number = 0;
+    childNodes: FakeNode[] = [];
+    parent: FakeNode | null = null;
+    append(...nodes: FakeNode[]): void {
+      for (const node of nodes) {
+        node.parent = this;
+        this.childNodes.push(node);
+      }
+    }
+    get textContent(): string {
+      let out = "";
+      for (const child of this.childNodes) out += child.textContent;
+      return out;
+    }
+  }
+  class FakeText extends FakeNode {
+    override readonly nodeType = 3;
+    constructor(private readonly text: string) {
+      super();
+    }
+    override get textContent(): string {
+      return this.text;
+    }
+  }
+  class FakeEl extends FakeNode {
+    override readonly nodeType = 1;
+    tagName = "div";
+    type = "";
+    value = "";
+    hidden = false;
+    style: { display?: string; visibility?: string } | null = null;
+    shadowRoot: FakeNode | null = null;
+  }
+  class FakeDocument extends FakeNode {
+    override readonly nodeType = 9;
+  }
+
+  interface DisclosureFakeState {
+    /** The fake DOM the reveal scan runs against. Mutable between ops. */
+    document: FakeDocument;
+    /** The globalThis marker value (simulates the page window). */
+    marker: unknown;
+    /** When true, frame.evaluate throws (wedged/detached frame). */
+    evaluateThrows: boolean;
+    /** Recorded page.screenshot options, one entry per capture call. */
+    screenshotOptions: Array<Record<string, unknown>>;
+    /** Hook run after each screenshot capture (simulates mid-capture page JS). */
+    afterCapture?: () => void;
+    /** Recorded fill values. */
+    fillValues: string[];
+    /** Tag/type the fill target-type check reads. */
+    fieldInfo: { tag: string; type: string };
+    /** Whether the generic password selector matches a visible input. */
+    passwordVisible: boolean;
+    /** Whether the generic username selector matches a visible input. */
+    usernameVisible: boolean;
+    /** Current page URL. */
+    url: string;
+    /** Screenshot buffer size in bytes. */
+    screenshotBytes: number;
+  }
+
+  function makeDisclosureFakeBrowser(state: DisclosureFakeState): Browser {
+    const g = globalThis as unknown as Record<string, unknown>;
+
+    const frame = {
+      evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+        if (state.evaluateThrows) throw new Error("frame detached");
+        // Run the REAL in-page function against the fake document, like
+        // Playwright would inside the browser.
+        const previous = g.document;
+        g.document = state.document;
+        try {
+          return fn(arg);
+        } finally {
+          if (previous === undefined) delete g.document;
+          else g.document = previous;
+        }
+      },
+    };
+
+    const locatorStub = (selector: string) => ({
+      first: () => locatorStub(selector),
+      isVisible: async () => {
+        if (selector === 'input[type="password"]') return state.passwordVisible;
+        if (selector === 'input[autocomplete="username"]') return state.usernameVisible;
+        return false;
+      },
+      evaluate: async () => state.fieldInfo,
+      fill: async (value: string) => {
+        state.fillValues.push(value);
+      },
+      ariaSnapshot: async () => '- heading "Fake"',
+    });
+
+    const page = {
+      frames: () => [frame],
+      locator: (selector: string) => locatorStub(selector),
+      // page.evaluate runs the REAL marker stamp/check functions. The
+      // globalThis marker property is forwarded to state.marker for the
+      // duration of the call (simulating the page window).
+      evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+        const realGlobal = globalThis as unknown as Record<string, unknown>;
+        const hadKey = MARKER_KEY in realGlobal;
+        const saved = realGlobal[MARKER_KEY];
+        Object.defineProperty(realGlobal, MARKER_KEY, {
+          get: () => state.marker,
+          set: (v: unknown) => {
+            state.marker = v;
+          },
+          configurable: true,
+        });
+        try {
+          return fn(arg);
+        } finally {
+          if (hadKey) {
+            Object.defineProperty(realGlobal, MARKER_KEY, {
+              value: saved,
+              writable: true,
+              configurable: true,
+            });
+          } else {
+            delete realGlobal[MARKER_KEY];
+          }
+        }
+      },
+      goto: async (url: string) => {
+        state.url = url;
+      },
+      url: () => state.url,
+      title: async () => "Fake",
+      screenshot: async (options: Record<string, unknown>) => {
+        state.screenshotOptions.push(options);
+        state.afterCapture?.();
+        return Buffer.alloc(state.screenshotBytes, 0xab);
+      },
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    return {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+  }
+
+  function makeState(overrides: Partial<DisclosureFakeState> = {}): DisclosureFakeState {
+    return {
+      document: new FakeDocument(),
+      marker: null,
+      evaluateThrows: false,
+      screenshotOptions: [],
+      fillValues: [],
+      fieldInfo: { tag: "input", type: "password" },
+      passwordVisible: true,
+      usernameVisible: false,
+      url: "https://example.com/",
+      screenshotBytes: 100,
+      ...overrides,
+    };
+  }
+
+  /** Adds a password input holding `value` to the fake DOM. */
+  function addPasswordInput(state: DisclosureFakeState, value: string, type = "password"): FakeEl {
+    const el = new FakeEl();
+    el.tagName = "input";
+    el.type = type;
+    el.value = value;
+    state.document.append(el);
+    return el;
+  }
+
+  test("fillSecret(password) with input still type=password -> screenshot succeeds, mask+maskColor passed", async () => {
+    const state = makeState();
+    // The fake DOM mirrors what the page looks like after the fill: a
+    // type=password input holding the value (NOT a reveal).
+    addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      expect(state.fillValues).toEqual([PASSWORD]);
+
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      // Every capture passed the mask locators and maskColor.
+      expect(state.screenshotOptions.length).toBeGreaterThan(0);
+      for (const opts of state.screenshotOptions) {
+        expect(opts.maskColor).toBe("#000000");
+        expect(Array.isArray(opts.mask)).toBe(true);
+        expect((opts.mask as unknown[]).length).toBe(2);
+      }
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("Show password (input type flips to text) -> screenshot blocked with screenshot_blocked_sensitive", async () => {
+    const state = makeState();
+    const input = addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      // The page's Show-password toggle flips the input to type=text.
+      input.type = "text";
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+      // No capture was taken (the pre-scan blocked before any screenshot).
+      expect(state.screenshotOptions.length).toBe(0);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("password copied into a visible div/text -> screenshot blocked", async () => {
+    const state = makeState();
+    addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      // Page JS copies the password into a visible toast div.
+      const toast = new FakeEl();
+      toast.append(new FakeText(`Saved password: ${PASSWORD}`));
+      state.document.append(toast);
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+      expect(state.screenshotOptions.length).toBe(0);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("reveal scan evaluate throws -> fail closed with screenshot_blocked_sensitive", async () => {
+    const state = makeState();
+    addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      state.evaluateThrows = true;
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigation to a new document clears injectedPasswords -> screenshot succeeds", async () => {
+    const state = makeState();
+    addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      // Simulate a real document navigation: the new document has a fresh
+      // globalThis WITHOUT the marker, and a fresh DOM.
+      state.marker = null;
+      state.document = new FakeDocument();
+      await navigate(SESSION, "https://example.com/other");
+      // injectedPasswords was cleared by the navigate op's document-change
+      // check, so no reveal scan runs and the capture succeeds.
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("hash-only navigation (same document, marker survives) does NOT clear injectedPasswords", async () => {
+    const state = makeState();
+    const input = addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      // Hash-only navigation: same document, marker survives. Then the page
+      // reveals the password — the protection must still be active.
+      input.type = "text";
+      await navigate(SESSION, "https://example.com/#section");
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("username-only fill leaves injectedPasswords empty -> screenshot succeeds without scan", async () => {
+    const state = makeState({
+      fieldInfo: { tag: "input", type: "text" },
+      passwordVisible: false,
+      usernameVisible: true,
+    });
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        username: "alice",
+        expectedHost: "example.com",
+      });
+      expect(fill).toEqual({ filled: ["username"], status: "filled" });
+      // No password was injected, so no reveal scan runs and the capture
+      // succeeds.
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      expect(state.screenshotOptions.length).toBeGreaterThan(0);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("screenshot with no fill at all succeeds (no scan, mask still passed)", async () => {
+    const state = makeState();
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      for (const opts of state.screenshotOptions) {
+        expect(opts.maskColor).toBe("#000000");
+      }
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("TOCTOU: reveal appearing during capture discards the buffer", async () => {
+    const state = makeState();
+    const input = addPasswordInput(state, PASSWORD, "password");
+    // After the first capture completes, the page reveals the password
+    // (simulates page JS flipping the input mid-capture). The post-capture
+    // scan must catch it and discard the buffer.
+    state.afterCapture = () => {
+      input.type = "text";
+    };
+    configureBrowserLaunch({ launcher: async () => makeDisclosureFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+      // The capture ran (buffer was taken) but was discarded.
+      expect(state.screenshotOptions.length).toBeGreaterThan(0);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});

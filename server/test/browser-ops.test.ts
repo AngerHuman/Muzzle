@@ -859,6 +859,27 @@ describe("browser.screenshot", () => {
     expect(res.result.mimeType).toBe("image/jpeg");
     expect(typeof res.result.imageBase64).toBe("string");
   });
+
+  test("a navigator screenshot_blocked_sensitive answer maps to the structured op error", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failScreenshotCode = "screenshot_blocked_sensitive";
+    try {
+      const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("screenshot_blocked_sensitive");
+      // No secret material in the error frame.
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+      // The session survives the refusal (the op failed, the session did not).
+      const after = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
+      expect(after.type).toBe(MESSAGE_TYPE.RESULT);
+      // The ops audit log recorded the refused screenshot with the code.
+      const rows = opsLogRows(stack, "browser.screenshot");
+      expect(rows.some((r) => r.error_code === "screenshot_blocked_sensitive")).toBe(true);
+    } finally {
+      stack.navigator.failScreenshotCode = null;
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

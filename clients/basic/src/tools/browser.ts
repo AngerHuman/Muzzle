@@ -365,12 +365,23 @@ export class BrowserFillSecretTool extends Tool {
  * `image` content block (not JSON text). The navigator compresses adaptively
  * (JPEG quality ladder + downscale) to fit the Hub's ops frame budget; if even
  * the minimum quality cannot fit, the Hub answers `screenshot_too_large`.
+ *
+ * Disclosure protection: password inputs are masked (solid black boxes) in
+ * every capture. After a fill_secret, the navigator also scans the page for
+ * the injected password rendered in plain text (a Show-password toggle or
+ * page JS copying the value into visible text) and refuses the screenshot
+ * with `screenshot_blocked_sensitive` until the password is hidden or the
+ * page navigates away. There is no human-takeover flow.
  */
 export class BrowserScreenshotTool extends Tool {
   name = "browser_screenshot";
   description =
     "Capture a screenshot of the current page. Returns a native MCP image content block " +
     "(JPEG, adaptively compressed to fit the Hub's ops frame limit). " +
+    "Password inputs are always masked (solid black boxes). " +
+    "After a fill_secret, if the filled password is visible in plain text (e.g. a Show-password " +
+    "toggle was clicked), the call fails with screenshot_blocked_sensitive — hide the password " +
+    "or navigate away, then retry. " +
     "If the page is too complex even at minimum quality, the call fails with screenshot_too_large.";
   inputSchema = {
     type: "object",
