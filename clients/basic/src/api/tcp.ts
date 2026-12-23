@@ -1,4 +1,4 @@
-import type { EgressGrant } from "@muzzle/protocol/egress-policy";
+import { type EgressGrant, isEgressAllowedPorts } from "@muzzle/protocol/egress-policy";
 import type {
   SudoGrantEnvelope,
   SudoReportParams,
@@ -738,15 +738,18 @@ function grantPinsWellFormed(value: unknown): boolean | string {
   return true;
 }
 
-/** Every allowed port must be an integer in 1..65535 (array shape owns non-arrays). */
-function grantPortsInRange(value: unknown): boolean | string {
-  if (!Array.isArray(value)) return true;
-  for (const port of value) {
-    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535) {
-      return "allowedPorts items must be integers in 1..65535";
-    }
-  }
-  return true;
+/**
+ * Every allowed port must be a member of the shared EGRESS_ALLOWED_PORTS
+ * (HTTPS-only) — the SSOT F03 invariant. The array/item-type shape is owned
+ * by @IsArrayOf below; this predicate enforces the protocol-level subset so
+ * a grant carrying [80], [443, 80] or [] fails the open CLOSED at the client
+ * boundary instead of widening the dialer past HTTPS.
+ */
+function grantPortsAreEgressSubset(value: unknown): boolean | string {
+  if (!Array.isArray(value)) return true; // array shape owned by @IsArrayOf
+  return isEgressAllowedPorts(value)
+    ? true
+    : "allowedPorts must be a non-empty subset of EGRESS_ALLOWED_PORTS (HTTPS: [443])";
 }
 
 /**
@@ -790,7 +793,7 @@ class EgressGrantDto extends Validator {
   @IsArrayOf("string")
   ingressSpkiPins: string[];
 
-  @Custom(grantPortsInRange)
+  @Custom(grantPortsAreEgressSubset)
   @IsArrayOf("number")
   allowedPorts: number[];
 }

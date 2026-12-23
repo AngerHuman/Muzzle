@@ -155,29 +155,6 @@ function readHead(sock: tls.TLSSocket, label: string, timeoutMs = 5_000): Promis
   });
 }
 
-/** Read exactly `n` payload bytes off a socket, resuming it first. */
-function readPayload(sock: tls.TLSSocket, n: number, timeoutMs = 5_000): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    let buf = Buffer.alloc(0);
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error("readPayload timed out"));
-    }, timeoutMs);
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      sock.off("data", onData);
-    };
-    const onData = (chunk: Buffer): void => {
-      buf = Buffer.concat([buf, chunk]);
-      if (buf.length < n) return;
-      cleanup();
-      resolve(buf.subarray(0, n));
-    };
-    sock.on("data", onData);
-    sock.resume();
-  });
-}
-
 /** Minimal ExclaveSession fake: records ops, delivers scripted answers. */
 class FakeSession implements ExclaveSession {
   readonly sentOps: Op[] = [];
@@ -484,14 +461,15 @@ afterAll(async () => {
 interface ApiOptions {
   ingressPort?: number;
   grantExpiresAt?: number;
-  allowedPorts?: number[];
 }
 
 /**
  * TcpApi whose browser.open op is answered with the given grant. The grant's
  * auth fields are also registered on the fake ingress so its phase-1
  * validation mirrors the real ingress. Returns the grant so tests can
- * register the same session on the real ingress.
+ * register the same session on the real ingress. The grant always carries
+ * the canonical HTTPS-only allowedPorts ([443]) — the only list the strict
+ * grant DTO accepts (SSOT F03).
  */
 function makeApi(
   sessionId: string,
@@ -507,7 +485,7 @@ function makeApi(
     ingressHost: "127.0.0.1",
     ingressPort: opts.ingressPort ?? ctx.ingress.port,
     ingressSpkiPins: pins,
-    allowedPorts: opts.allowedPorts ?? [443],
+    allowedPorts: [443],
   };
   ctx.ingress.registerSession(sessionId, {
     token: grant.token,
@@ -587,29 +565,27 @@ describe.skipIf(!hasOpenssl)(
       await waitFor(() => ctx.ingress.parkedFor(sessionId).length === 0, 5_000, "pool teardown");
     });
 
-    test("data plane: a CONNECT through the TcpApi-created manager echoes end-to-end", async () => {
-      // IP-literal target: the TcpApi-created manager gets no resolver
-      // injection, so the dial must not depend on DNS. The loopback literal
-      // passes only because makeApi sets the test-only allowPrivateTargets
-      // knob (production denies non-public IPs).
-      const sessionId = "bs_real-echo";
-      const { api, session } = makeApi(sessionId, [ctx.pin], {
-        allowedPorts: [ctx.echoPort],
-      });
+    test("SSOT F03: a CONNECT to a non-443 port is denied end-to-end through the TcpApi path", async () => {
+      // The grant carries the canonical HTTPS-only allowedPorts ([443]) —
+      // the only list the strict grant DTO accepts. A CONNECT to any other
+      // port (here the ephemeral echo port) must be denied with 403
+      // policy_denied at the policy dialer, before any byte reaches the
+      // target. Positive data-plane coverage (echo through an allowed port)
+      // lives in manager.test.ts, which constructs the EgressManager
+      // directly with the test-only allowNonEgressPorts knob.
+      const sessionId = "bs_real-port-deny";
+      const { api, session } = makeApi(sessionId, [ctx.pin]);
       const pending = api.browserOpen();
       await sleep(10);
       session.answerLastOp();
       await expect(pending).resolves.toEqual({ sessionId });
       await waitFor(() => ctx.ingress.parkedFor(sessionId).length >= 1, 5_000, "parked READY conn");
-      const { status, sock } = await ctx.ingress.claimConnect(
+      const { status, code, sock } = await ctx.ingress.claimConnect(
         sessionId,
         `127.0.0.1:${ctx.echoPort}`,
       );
-      expect(status).toBe(200);
-      const payload = "real-path-ping";
-      sock.write(payload);
-      const echoed = await readPayload(sock, payload.length);
-      expect(echoed.toString("latin1")).toBe(payload);
+      expect(status).toBe(403);
+      expect(code).toBe("policy_denied");
       sock.destroy();
       api.stopAllEgress("test done");
     });

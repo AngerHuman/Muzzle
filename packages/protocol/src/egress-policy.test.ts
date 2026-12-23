@@ -13,6 +13,7 @@ import {
   EGRESS_READY_PATH,
   EGRESS_UPGRADE_TOKEN,
   EgressOpenError,
+  isEgressAllowedPorts,
   isPublicIp,
   parseConnectAuthority,
 } from "./egress-policy";
@@ -229,6 +230,43 @@ describe("HTTP CONNECT over TLS wire constants", () => {
 
   test("allowed ports are HTTPS-only", () => {
     expect([...EGRESS_ALLOWED_PORTS]).toEqual([443]);
+  });
+
+  describe("isEgressAllowedPorts (shared grant-boundary predicate)", () => {
+    test("accepts the canonical HTTPS-only list", () => {
+      expect(isEgressAllowedPorts([443])).toBe(true);
+      expect(isEgressAllowedPorts([...EGRESS_ALLOWED_PORTS])).toBe(true);
+    });
+
+    test("rejects ports outside EGRESS_ALLOWED_PORTS", () => {
+      expect(isEgressAllowedPorts([80])).toBe(false);
+      expect(isEgressAllowedPorts([8443])).toBe(false);
+      expect(isEgressAllowedPorts([443, 80])).toBe(false);
+      expect(isEgressAllowedPorts([80, 443])).toBe(false);
+      expect(isEgressAllowedPorts([0])).toBe(false);
+      expect(isEgressAllowedPorts([65_536])).toBe(false);
+      expect(isEgressAllowedPorts([1])).toBe(false);
+    });
+
+    test("rejects non-integer and non-number entries", () => {
+      expect(isEgressAllowedPorts([44.3])).toBe(false);
+      expect(isEgressAllowedPorts([Number.NaN])).toBe(false);
+      expect(isEgressAllowedPorts([Number.POSITIVE_INFINITY])).toBe(false);
+      expect(isEgressAllowedPorts(["443"])).toBe(false);
+      expect(isEgressAllowedPorts([null])).toBe(false);
+      expect(isEgressAllowedPorts([undefined])).toBe(false);
+      expect(isEgressAllowedPorts([true])).toBe(false);
+      expect(isEgressAllowedPorts([{}])).toBe(false);
+    });
+
+    test("rejects empty arrays and non-arrays", () => {
+      expect(isEgressAllowedPorts([])).toBe(false);
+      expect(isEgressAllowedPorts("443")).toBe(false);
+      expect(isEgressAllowedPorts(443)).toBe(false);
+      expect(isEgressAllowedPorts(null)).toBe(false);
+      expect(isEgressAllowedPorts(undefined)).toBe(false);
+      expect(isEgressAllowedPorts({ length: 1, 0: 443 })).toBe(false);
+    });
   });
 
   test("header names are lower-case wire contract", () => {
