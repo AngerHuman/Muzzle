@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.7.15](https://github.com/AngerHuman/Muzzle/compare/v0.7.14...v0.7.15) (2026-12-23)
+
+
+### Bug Fixes
+
+* browser error-code/client/protocol findings from 0.7.14 testing ([19e744d](https://github.com/AngerHuman/Muzzle/commit/19e744d090cefa77d77e4d50ada9af2297b7707b))
+* harden Navigator snapshots, fill secret, reveal scan and session handling ([d9964c8](https://github.com/AngerHuman/Muzzle/commit/d9964c82a64318b300559a91b23ada74ef3d23e8))
+* Navigator findings from 0.7.14 browser MCP testing ([487d123](https://github.com/AngerHuman/Muzzle/commit/487d123cdd6487bdaa63f54e0dcfdf71ece599fe))
+* preserve browser error codes and harden client/protocol edge cases ([46ae6a1](https://github.com/AngerHuman/Muzzle/commit/46ae6a128d5e316525d996a6d8d62ccfc516367b))
+
 ## [0.7.14](https://github.com/AngerHuman/Muzzle/compare/v0.7.13...v0.7.14) (2026-12-23)
 
 
