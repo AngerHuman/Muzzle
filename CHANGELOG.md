@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## [0.8.0](https://github.com/AngerHuman/Muzzle/compare/v0.7.6...v0.8.0) (2026-12-23)
+## [0.7.7](https://github.com/AngerHuman/Muzzle/compare/v0.7.6...v0.7.7) (2026-12-23)
 
 
 ### Features
