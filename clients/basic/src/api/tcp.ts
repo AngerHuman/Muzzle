@@ -34,6 +34,7 @@ import {
   assertValidField,
   type BrowserActParams,
   type BrowserActResult,
+  type BrowserChallengeState,
   type BrowserCloseResult,
   type BrowserFillSecretResult,
   type BrowserNavigateResult,
@@ -830,25 +831,68 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
   };
 }
 
+function readChallengeState(value: unknown): BrowserChallengeState | undefined {
+  // Optional for version skew: an older Hub does not send the field.
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || typeof value.detected !== "boolean") {
+    throw new Error("muzzle: browser op returned a malformed challenge state");
+  }
+  const kind = value.kind;
+  if (kind !== null && kind !== "cloudflare" && kind !== "anubis" && kind !== "generic") {
+    throw new Error("muzzle: browser op returned a malformed challenge state");
+  }
+  return { detected: value.detected, kind };
+}
+
 function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
   if (typeof result.url !== "string" || typeof result.title !== "string") {
     throw new Error("muzzle: browser.navigate returned a malformed result");
   }
-  return { url: result.url, title: result.title };
+  const challenge = readChallengeState(result.challenge);
+  return {
+    url: result.url,
+    title: result.title,
+    ...(challenge !== undefined ? { challenge } : {}),
+  };
 }
 
 function readBrowserSnapshotResult(result: Record<string, unknown>): BrowserSnapshotResult {
   if (typeof result.snapshot !== "string") {
     throw new Error("muzzle: browser.snapshot returned a malformed result");
   }
-  return { snapshot: result.snapshot };
+  const challenge = readChallengeState(result.challenge);
+  return {
+    snapshot: result.snapshot,
+    ...(challenge !== undefined ? { challenge } : {}),
+  };
 }
 
 function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
   if (typeof result.ok !== "boolean") {
     throw new Error("muzzle: browser.act returned a malformed result");
   }
-  return { ok: result.ok };
+  // Post-action state is optional for version skew (older Hubs answer
+  // {ok} only); when present it must be well-formed.
+  const out: BrowserActResult = { ok: result.ok };
+  if (result.url !== undefined) {
+    if (typeof result.url !== "string") {
+      throw new Error("muzzle: browser.act returned a malformed result");
+    }
+    out.url = result.url;
+  }
+  if (result.title !== undefined) {
+    if (typeof result.title !== "string" && result.title !== null) {
+      throw new Error("muzzle: browser.act returned a malformed result");
+    }
+    out.title = result.title;
+  }
+  if (result.urlChanged !== undefined) {
+    if (typeof result.urlChanged !== "boolean") {
+      throw new Error("muzzle: browser.act returned a malformed result");
+    }
+    out.urlChanged = result.urlChanged;
+  }
+  return out;
 }
 
 function readBrowserFillSecretResult(result: Record<string, unknown>): BrowserFillSecretResult {
@@ -856,7 +900,22 @@ function readBrowserFillSecretResult(result: Record<string, unknown>): BrowserFi
   if (!Array.isArray(filled) || !filled.every((f) => typeof f === "string")) {
     throw new Error("muzzle: browser.fill_secret returned a malformed result");
   }
-  return { filled: [...new Set<string>(filled)] };
+  const out: BrowserFillSecretResult = { filled: [...new Set<string>(filled)] };
+  // Status/challenge are optional for version skew (older Hubs answer
+  // {filled} only); when present they must be well-formed.
+  if (result.status !== undefined) {
+    if (
+      result.status !== "filled" &&
+      result.status !== "no_form" &&
+      result.status !== "challenge"
+    ) {
+      throw new Error("muzzle: browser.fill_secret returned a malformed result");
+    }
+    out.status = result.status;
+  }
+  const challenge = readChallengeState(result.challenge);
+  if (challenge !== undefined) out.challenge = challenge;
+  return out;
 }
 
 function readBrowserScreenshotResult(result: Record<string, unknown>): BrowserScreenshotResult {

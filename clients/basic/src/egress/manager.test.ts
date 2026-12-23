@@ -902,3 +902,27 @@ describe("egressOptionsFromEnv", () => {
     );
   });
 });
+
+describe.skipIf(!hasOpenssl)("EgressManager teardown robustness (crash defense)", () => {
+  test("stop() survives a throwing onStop callback (no uncaught exception)", () => {
+    // stop() runs from timer and event callbacks; a throwing subscriber must
+    // not escape as an uncaughtException that kills the stdio process.
+    const manager = makeManager({
+      grant: { ...ctx.grant, sessionId: "bs_stop_throws" },
+      onStop: () => {
+        throw new Error("subscriber exploded");
+      },
+    });
+    expect(() => manager.stop("test")).not.toThrow();
+    expect(manager.isStopped).toBe(true);
+    // Idempotent even after the throwing callback.
+    expect(() => manager.stop("again")).not.toThrow();
+  });
+
+  test("stop() on a never-started manager is safe and idempotent", () => {
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId: "bs_never_started" } });
+    expect(() => manager.stop("test")).not.toThrow();
+    expect(() => manager.stop("again")).not.toThrow();
+    expect(manager.isStopped).toBe(true);
+  });
+});

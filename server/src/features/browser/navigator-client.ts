@@ -50,6 +50,32 @@ export interface NavigatorSessionOpen {
 export interface NavigatorNavigateResult {
   url: string;
   title: string;
+  /** Challenge/interstitial state of the final page (see the navigator). */
+  challenge: NavigatorChallengeState;
+}
+
+/**
+ * Challenge/interstitial recognition state, produced by the navigator's
+ * in-page scan. `detected: true, kind: null` means UNVERIFIABLE (the scan
+ * could not run) — fail-closed, never a false "clean".
+ */
+export interface NavigatorChallengeState {
+  detected: boolean;
+  kind: "cloudflare" | "anubis" | "generic" | null;
+}
+
+export interface NavigatorActResult {
+  url: string;
+  title: string | null;
+  urlChanged: boolean;
+}
+
+export type NavigatorFillStatus = "filled" | "no_form" | "challenge";
+
+export interface NavigatorFillSecretResult {
+  filled: string[];
+  status: NavigatorFillStatus;
+  challenge?: NavigatorChallengeState;
 }
 
 export interface NavigatorAct {
@@ -207,7 +233,9 @@ export class NavigatorClient {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, { url });
   }
 
-  snapshot(sessionId: string): Promise<{ ok: boolean; snapshot: string }> {
+  snapshot(
+    sessionId: string,
+  ): Promise<{ ok: boolean; snapshot: string; challenge: NavigatorChallengeState }> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {});
   }
 
@@ -220,14 +248,14 @@ export class NavigatorClient {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/url`, {});
   }
 
-  act(sessionId: string, act: NavigatorAct): Promise<{ ok: boolean }> {
+  act(sessionId: string, act: NavigatorAct): Promise<{ ok: boolean } & NavigatorActResult> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/act`, act);
   }
 
   fillSecret(
     sessionId: string,
     fill: NavigatorFillSecret,
-  ): Promise<{ ok: boolean; filled: string[] }> {
+  ): Promise<{ ok: boolean } & NavigatorFillSecretResult> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/fill-secret`, fill);
   }
 

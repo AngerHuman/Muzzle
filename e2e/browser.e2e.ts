@@ -347,23 +347,35 @@ test("flow: protected page visible in the same context after login", async () =>
   expect(snapshot2).toContain("Logged in as alice");
 });
 
-test("snapshot is refused fail-closed on pages with contenteditable content", async () => {
+test("snapshot of a contenteditable page succeeds without leaking editable text", async () => {
   // The /editable target page carries a non-empty contenteditable div whose
-  // text renders byte-identically to static text in the aria snapshot — the
-  // string redactor cannot distinguish it, so the navigator must REFUSE the
-  // snapshot (structured code) instead of risking a leak.
+  // text renders byte-identically to static text in the aria snapshot. The
+  // navigator clears the editable regions around the capture and restores
+  // them afterwards (ticket
+  // bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4), so the
+  // snapshot SUCCEEDS — but the editable text must never appear in it, and
+  // the element itself stays visible with its ref.
   const nav = await callOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/editable",
   });
   ctx.opResponses.push(nav.raw);
   expect(nav.ok).toBe(true);
+  // navigate carries the challenge state of the final page (clean here).
+  expect(nav.result?.challenge).toEqual({ detected: false, kind: null });
   const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
   ctx.opResponses.push(snap.raw);
-  expect(snap.ok).toBe(false);
-  expect(snap.code).toBe("snapshot_unredactable");
+  expect(snap.ok).toBe(true);
+  const text = String(snap.result?.snapshot ?? "");
   // The raw editable text must never appear in any response.
   expect(snap.raw).not.toContain("EDITABLE-SECRET-TEXT");
+  expect(text).not.toContain("EDITABLE-SECRET-TEXT");
+  // The page structure (heading) and the emptied editable element survive.
+  // Refs may be frame-qualified (fNeN): Playwright prefixes them with the
+  // frame's seq, which grows across same-page navigations.
+  expect(text).toContain("Editable");
+  expect(/\[ref=(?:f\d+)?e\d+\]/.test(text)).toBe(true);
+  expect(snap.result?.challenge).toEqual({ detected: false, kind: null });
   // Restore the login page for the following policy tests.
   const back = await callOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,

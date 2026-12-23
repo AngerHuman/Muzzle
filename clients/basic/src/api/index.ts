@@ -65,6 +65,18 @@ export interface BrowserActParams {
   key?: string;
 }
 
+/**
+ * Challenge/interstitial state of the page, produced by the navigator's
+ * in-page scan (Cloudflare "Just a moment..." / Turnstile, Anubis, generic
+ * anti-bot walls). `detected: true, kind: null` means UNVERIFIABLE — the
+ * scan could not run; fail-closed, never a false "clean". Optional for
+ * version skew: an older Hub does not send it.
+ */
+export interface BrowserChallengeState {
+  detected: boolean;
+  kind: "cloudflare" | "anubis" | "generic" | null;
+}
+
 export interface BrowserOpenResult {
   sessionId: string;
 }
@@ -72,20 +84,38 @@ export interface BrowserOpenResult {
 export interface BrowserNavigateResult {
   url: string;
   title: string;
+  /** Challenge state of the final page; absent on older Hubs. */
+  challenge?: BrowserChallengeState;
 }
 
 export interface BrowserSnapshotResult {
   /** Aria snapshot with `eN` refs; password values are masked by construction. */
   snapshot: string;
+  /** Challenge state of the page; absent on older Hubs. */
+  challenge?: BrowserChallengeState;
 }
 
 export interface BrowserActResult {
   ok: boolean;
+  /** Post-action page state (Phase 0 feedback); absent on older Hubs. */
+  url?: string;
+  title?: string | null;
+  urlChanged?: boolean;
 }
+
+export type BrowserFillStatus = "filled" | "no_form" | "challenge";
 
 export interface BrowserFillSecretResult {
   /** Field names that were filled — never values. */
   filled: string[];
+  /**
+   * "filled" — a field was filled; "no_form" — no matching input on the
+   * page; "challenge" — an interstitial is showing (or could not be ruled
+   * out), so the fill was not attempted blindly. Absent on older Hubs.
+   */
+  status?: BrowserFillStatus;
+  /** Present when status is "challenge". */
+  challenge?: BrowserChallengeState;
 }
 
 export interface BrowserScreenshotResult {

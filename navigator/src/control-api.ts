@@ -227,25 +227,44 @@ async function handle(
         const body = await readValidatedBody(req, NavigateDto);
         if (!body.ok) return body.response;
         const result = await navigate(route.sessionId, body.value.url);
-        return json(200, { ok: true, url: result.url, title: result.title });
+        return json(200, {
+          ok: true,
+          url: result.url,
+          title: result.title,
+          challenge: result.challenge,
+        });
       }
       case "snapshot": {
         const body = await readValidatedBody(req, SnapshotDto);
         if (!body.ok) return body.response;
-        const ariaSnapshot = await snapshot(route.sessionId);
-        return json(200, { ok: true, snapshot: ariaSnapshot });
+        const result = await snapshot(route.sessionId);
+        return json(200, {
+          ok: true,
+          snapshot: result.snapshot,
+          challenge: result.challenge,
+        });
       }
       case "act": {
         const body = await readValidatedBody(req, ActDto);
         if (!body.ok) return body.response;
-        await act(route.sessionId, body.value);
-        return json(200, { ok: true });
+        const result = await act(route.sessionId, body.value);
+        return json(200, {
+          ok: true,
+          url: result.url,
+          title: result.title,
+          urlChanged: result.urlChanged,
+        });
       }
       case "fillSecret": {
         const body = await readValidatedBody(req, FillSecretDto);
         if (!body.ok) return body.response;
         const result = await fillSecret(route.sessionId, body.value);
-        return json(200, { ok: true, filled: result.filled });
+        return json(200, {
+          ok: true,
+          filled: result.filled,
+          status: result.status,
+          ...(result.challenge !== undefined ? { challenge: result.challenge } : {}),
+        });
       }
       case "screenshot": {
         const body = await readValidatedBody(req, ScreenshotDto);

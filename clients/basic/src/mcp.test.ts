@@ -727,3 +727,75 @@ describe("conversation state across an activation", () => {
     expect(decodeMcpState('{"era":"legacy","initialized":"yes"}')).toBeUndefined();
   });
 });
+
+describe("error-path robustness (the stdio process must never die on a tool failure)", () => {
+  class ThrowingTool extends Tool {
+    readonly name = "thrower";
+    readonly description = "throwing tool";
+    readonly inputSchema = { type: "object", properties: {} };
+
+    constructor(private readonly thrown: unknown) {
+      super({} as Api);
+    }
+
+    async execute(_input: unknown): Promise<unknown> {
+      throw this.thrown;
+    }
+  }
+
+  test("a tool throwing a plain string still answers -32000 with that message", async () => {
+    const handler = makeHandlerWith([new ThrowingTool("string failure")]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+    const response = await handler.handle({
+      id: 1,
+      method: "tools/call",
+      params: { name: "thrower", arguments: {} },
+    });
+    expect(errorOf(response)).toEqual({ code: -32000, message: "string failure" });
+  });
+
+  test("a tool throwing a null-prototype object still answers exactly once", async () => {
+    // String(value) throws for null-prototype objects — the error-formatting
+    // path itself must not become a second crash that kills the process.
+    const hostile = Object.create(null) as Record<string, unknown>;
+    const handler = makeHandlerWith([new ThrowingTool(hostile)]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+    const response = await handler.handle({
+      id: 7,
+      method: "tools/call",
+      params: { name: "thrower", arguments: {} },
+    });
+    const error = errorOf(response);
+    expect(error.code).toBe(-32000);
+    expect(typeof error.message).toBe("string");
+    expect(response?.id).toBe(7);
+  });
+
+  test("a tool whose result cannot be serialized still answers -32000", async () => {
+    // JSON.stringify throws on a circular result — inside runToolCall's try,
+    // so it must surface as an error answer, not an unhandled rejection.
+    class CircularTool extends Tool {
+      readonly name = "circular";
+      readonly description = "circular tool";
+      readonly inputSchema = { type: "object", properties: {} };
+
+      constructor() {
+        super({} as Api);
+      }
+
+      async execute(): Promise<unknown> {
+        const value: Record<string, unknown> = {};
+        value.self = value;
+        return value;
+      }
+    }
+    const handler = makeHandlerWith([new CircularTool()]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+    const response = await handler.handle({
+      id: 3,
+      method: "tools/call",
+      params: { name: "circular", arguments: {} },
+    });
+    expect(errorOf(response).code).toBe(-32000);
+  });
+});

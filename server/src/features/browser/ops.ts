@@ -97,11 +97,11 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   secret_not_opted_in: "Secret is not opted in for browser fill.",
   secret_unsupported: "Secret cannot be used for browser fill.",
   secret_pending: "Secret is pending metadata from its external source.",
-  human_required: "This step needs a human (MFA/CAPTCHA); out of current scope.",
+  human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
   navigator_error: "Navigator request failed.",
   screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
   snapshot_unredactable:
-    "Snapshot refused: the page contains editable content the redactor cannot safely handle.",
+    "Snapshot refused: the page's editable content could not be safely cleared for capture.",
   upstream_unavailable: "External secret source is unavailable.",
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",
@@ -111,7 +111,9 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-const REF_RE = /^e[0-9]+$/;
+// Snapshot ref: "e12" in the main frame, "f1e2" frame-qualified inside an
+// iframe (the aria snapshot pierces iframe documents — see the navigator DTO).
+const REF_RE = /^(?:f[0-9]+)?e[0-9]+$/;
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
 const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
 
@@ -460,7 +462,11 @@ function buildMethods(
           });
         }
         service.recordNavigation(gate.session, finalTarget.host);
-        return sendOk(ctx.conn, ctx.opId, { url: result.url, title: result.title });
+        return sendOk(ctx.conn, ctx.opId, {
+          url: result.url,
+          title: result.title,
+          challenge: result.challenge,
+        });
       } catch (error) {
         return failOp(ctx, gate.session, error);
       }
@@ -475,12 +481,17 @@ function buildMethods(
         const result = await service.navigator.snapshot(params.value.sessionId);
         service.touch(gate.session);
         // The navigator returns an aria snapshot with input values redacted
-        // (raw aria snapshots include form control values).
-        return sendOk(ctx.conn, ctx.opId, { snapshot: result.snapshot });
+        // (raw aria snapshots include form control values) plus the
+        // challenge state of the page.
+        return sendOk(ctx.conn, ctx.opId, {
+          snapshot: result.snapshot,
+          challenge: result.challenge,
+        });
       } catch (error) {
-        // Fail-closed: the navigator refuses snapshots of pages with
-        // unredactable (contenteditable) content — pass the structured code
-        // through so the agent sees the refusal, not a generic failure.
+        // Fail-closed: the navigator refuses snapshots it cannot safely
+        // capture (editable content that could not be cleared/verified) —
+        // pass the structured code through so the agent sees the refusal,
+        // not a generic failure.
         if (error instanceof NavigatorError && error.code === "snapshot_unredactable") {
           return sendErr(ctx.conn, ctx.opId, "snapshot_unredactable");
         }
@@ -498,9 +509,16 @@ function buildMethods(
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       try {
-        await service.navigator.act(sessionId, { action, ref, text, key });
+        const result = await service.navigator.act(sessionId, { action, ref, text, key });
         service.touch(gate.session);
-        return sendOk(ctx.conn, ctx.opId, { ok: true });
+        // Post-action page state (Phase 0 feedback) instead of a bare
+        // {ok:true}: the agent can see whether the action navigated.
+        return sendOk(ctx.conn, ctx.opId, {
+          ok: true,
+          url: result.url,
+          title: result.title,
+          urlChanged: result.urlChanged,
+        });
       } catch (error) {
         return failOp(ctx, gate.session, error);
       }
@@ -599,7 +617,13 @@ function buildMethods(
         }
         const result = await service.navigator.fillSecret(sessionId, fillRequest);
         service.recordFillSecret(gate.session, secretKey, result.filled);
-        return sendOk(ctx.conn, ctx.opId, { filled: result.filled });
+        // Field names only, never values — plus the fill status so a
+        // challenge page ("not ready") is distinguishable from "no form".
+        return sendOk(ctx.conn, ctx.opId, {
+          filled: result.filled,
+          status: result.status,
+          ...(result.challenge !== undefined ? { challenge: result.challenge } : {}),
+        });
       } catch (error) {
         return failOp(ctx, gate.session, error);
       }

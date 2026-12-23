@@ -1,0 +1,447 @@
+/**
+ * Unit tests for the in-page editable-content op (navigator/src/editable-content.ts).
+ *
+ * The op is self-contained by contract (Playwright serializes its source into
+ * the page), so it is tested here by calling it directly in Bun against a fake
+ * globalThis.document — the same code path the browser runs. Covered:
+ * - clear/scan/restore round-trip on plain, nested, and shadow-DOM editables;
+ * - outermost-only clearing (nested editables go away with their ancestor);
+ * - the restore guards (never clobber content added during the capture
+ *   window; skip detached regions);
+ * - fail-closed shapes (no document, missing stash key).
+ *
+ * The snapshot() orchestration around the op (phase ordering, fail-closed
+ * mapping, restore-in-finally) is tested in sessions-open.test.ts.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { editableContentOp } from "./editable-content";
+
+// ---------------------------------------------------------------------------
+// Minimal fake DOM — exactly the surface the in-page op touches.
+// ---------------------------------------------------------------------------
+
+class FakeNode {
+  readonly nodeType: number = 0;
+  childNodes: FakeNode[] = [];
+  parent: FakeNode | null = null;
+
+  get isConnected(): boolean {
+    let node: FakeNode | null = this;
+    while (node !== null) {
+      if (node instanceof FakeDocument) return true;
+      // Shadow-including tree: continue from the shadow root's host.
+      if (node instanceof FakeShadowRoot) {
+        node = node.host;
+        continue;
+      }
+      node = node.parent;
+    }
+    return false;
+  }
+
+  append(...nodes: FakeNode[]): void {
+    for (const node of nodes) {
+      node.parent = this;
+      this.childNodes.push(node);
+    }
+  }
+
+  replaceChildren(...nodes: FakeNode[]): void {
+    for (const child of this.childNodes) child.parent = null;
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+
+  get textContent(): string {
+    let out = "";
+    for (const child of this.childNodes) out += child.textContent;
+    return out;
+  }
+}
+
+class FakeText extends FakeNode {
+  override readonly nodeType = 3;
+
+  constructor(private readonly text: string) {
+    super();
+  }
+
+  override get textContent(): string {
+    return this.text;
+  }
+}
+
+class FakeEl extends FakeNode {
+  override readonly nodeType = 1;
+  isContentEditable = false;
+  shadowRoot: FakeShadowRoot | null = null;
+
+  attachShadow(): FakeShadowRoot {
+    const root = new FakeShadowRoot();
+    root.host = this;
+    this.shadowRoot = root;
+    return root;
+  }
+}
+
+class FakeShadowRoot extends FakeNode {
+  override readonly nodeType = 11;
+  host: FakeEl | null = null;
+
+  override get isConnected(): boolean {
+    return this.host === null ? false : this.host.isConnected;
+  }
+}
+
+class FakeDocument extends FakeNode {
+  override readonly nodeType = 9;
+}
+
+function el(options: { editable?: boolean; text?: string; children?: FakeNode[] }): FakeEl {
+  const node = new FakeEl();
+  node.isContentEditable = options.editable === true;
+  if (options.text !== undefined) node.append(new FakeText(options.text));
+  if (options.children !== undefined) node.append(...options.children);
+  return node;
+}
+
+/** Install a fake document on globalThis for the duration of one test. */
+function withDocument(doc: FakeDocument | undefined, fn: () => void): void {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const previous = g.document;
+  g.document = doc;
+  try {
+    fn();
+  } finally {
+    if (previous === undefined) delete g.document;
+    else g.document = previous;
+  }
+}
+
+const STASH = "__test_stash__";
+
+// The repo's test preload (web/test/setup.ts) registers a happy-dom
+// globalThis.document for the whole `bun test` process — these tests must
+// restore whatever document was there before, never delete it.
+const ORIGINAL_DOCUMENT = (globalThis as unknown as Record<string, unknown>).document;
+
+afterEach(() => {
+  const g = globalThis as unknown as Record<string, unknown>;
+  if (ORIGINAL_DOCUMENT === undefined) delete g.document;
+  else g.document = ORIGINAL_DOCUMENT;
+  delete g[STASH];
+});
+
+// ---------------------------------------------------------------------------
+// clear / scan / restore round-trip
+// ---------------------------------------------------------------------------
+
+describe("editableContentOp clear+scan+restore", () => {
+  test("clears a plain editable, scan sees nothing, restore brings the nodes back", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret typed text" });
+    const staticText = el({ text: "ordinary page text" });
+    doc.append(editable, staticText);
+
+    withDocument(doc, () => {
+      const cleared = editableContentOp({ op: "clear", stashKey: STASH });
+      expect(cleared.cleared).toBe(1);
+      expect(editable.textContent).toBe("");
+      expect(editable.childNodes.length).toBe(0);
+      // Static text is untouched.
+      expect(staticText.textContent).toBe("ordinary page text");
+
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+
+      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      expect(restored).toEqual({ restored: 1, skipped: 0 });
+      expect(editable.textContent).toBe("secret typed text");
+      // The stash is consumed.
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 0,
+      });
+    });
+  });
+
+  test("a page without editables clears nothing and restores nothing", () => {
+    const doc = new FakeDocument();
+    doc.append(el({ text: "static" }));
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 0 });
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 0,
+      });
+    });
+  });
+
+  test("whitespace-only editable content is not cleared (nothing to leak)", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "   \n\t " });
+    doc.append(editable);
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 0 });
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+    });
+  });
+
+  test("multiple independent editables are each cleared and restored", () => {
+    const doc = new FakeDocument();
+    const a = el({ editable: true, text: "first secret" });
+    const b = el({ editable: true, text: "second secret" });
+    doc.append(a, el({ text: "between" }), b);
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 2 });
+      expect(a.textContent).toBe("");
+      expect(b.textContent).toBe("");
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 2,
+        skipped: 0,
+      });
+      expect(a.textContent).toBe("first secret");
+      expect(b.textContent).toBe("second secret");
+    });
+  });
+
+  test("scan detects non-empty editable content (read-only)", () => {
+    const doc = new FakeDocument();
+    doc.append(el({ editable: true, text: "typed secret" }));
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: true });
+      // Scan must not mutate anything.
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: true });
+    });
+  });
+
+  test("deeply nested static structure around an editable is walked iteratively", () => {
+    const doc = new FakeDocument();
+    let cursor: FakeNode = doc;
+    for (let i = 0; i < 500; i++) {
+      const wrapper = el({});
+      cursor.append(wrapper);
+      cursor = wrapper;
+    }
+    const editable = el({ editable: true, text: "deep secret" });
+    cursor.append(editable);
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 1,
+        skipped: 0,
+      });
+      expect(editable.textContent).toBe("deep secret");
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Nested editables — outermost-only clearing
+// ---------------------------------------------------------------------------
+
+describe("nested editables", () => {
+  test("a nested editable goes away with its outermost ancestor and is restored with it", () => {
+    const doc = new FakeDocument();
+    // Real DOM: isContentEditable is inherited, so the inner div reports true.
+    const inner = el({ editable: true, text: "inner secret" });
+    const outer = el({ editable: true, children: [inner] });
+    outer.append(new FakeText("outer secret"));
+    doc.append(outer);
+
+    withDocument(doc, () => {
+      // Only the outermost region is chosen — the walk never descends into a
+      // chosen region, so the inner content leaves the rendered tree with its
+      // ancestor and is restored with it.
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(outer.textContent).toBe("");
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 1,
+        skipped: 0,
+      });
+      expect(outer.textContent).toBe("inner secretouter secret");
+      expect(inner.textContent).toBe("inner secret");
+      expect(inner.parent).toBe(outer);
+    });
+  });
+
+  test("an editable nested in static wrappers inside an editable is still outermost-only", () => {
+    const doc = new FakeDocument();
+    const deep = el({ editable: true, text: "deep secret" });
+    const wrapper = el({ children: [deep] });
+    const outer = el({ editable: true, children: [wrapper] });
+    doc.append(outer);
+
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 1,
+        skipped: 0,
+      });
+      expect(deep.textContent).toBe("deep secret");
+      expect(deep.parent).toBe(wrapper);
+      expect(wrapper.parent).toBe(outer);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Shadow DOM
+// ---------------------------------------------------------------------------
+
+describe("shadow DOM", () => {
+  test("an editable inside a shadow root is cleared and restored", () => {
+    const doc = new FakeDocument();
+    const host = el({ text: "host light text" });
+    const shadow = host.attachShadow();
+    const innerEditable = el({ editable: true, text: "shadow secret" });
+    shadow.append(innerEditable);
+    doc.append(host);
+
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(innerEditable.textContent).toBe("");
+      // The host's own light text is static and untouched.
+      expect(host.textContent).toBe("host light text");
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 1,
+        skipped: 0,
+      });
+      expect(innerEditable.textContent).toBe("shadow secret");
+    });
+  });
+
+  test("an editable host's own shadow content is cleared too (replaceChildren spares it)", () => {
+    const doc = new FakeDocument();
+    const host = el({ editable: true, text: "light secret" });
+    const shadow = host.attachShadow();
+    shadow.append(new FakeText("shadow secret"));
+    doc.append(host);
+
+    withDocument(doc, () => {
+      // One chosen region (the host), but two stash entries: light + shadow.
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(host.textContent).toBe("");
+      expect(shadow.textContent).toBe("");
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 2,
+        skipped: 0,
+      });
+      expect(host.textContent).toBe("light secret");
+      expect(shadow.textContent).toBe("shadow secret");
+    });
+  });
+
+  test("an editable inside the shadow root of an editable host is not double-cleared", () => {
+    const doc = new FakeDocument();
+    const host = el({ editable: true, text: "light secret" });
+    const shadow = host.attachShadow();
+    const innerEditable = el({ editable: true, text: "shadow secret" });
+    shadow.append(innerEditable);
+    doc.append(host);
+
+    withDocument(doc, () => {
+      // The walk never descends into the chosen host: the inner editable goes
+      // away with the host's shadow root and is restored with it — one chosen
+      // region, two stash entries (host light + host shadow).
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(host.textContent).toBe("");
+      expect(shadow.textContent).toBe("");
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 2,
+        skipped: 0,
+      });
+      expect(host.textContent).toBe("light secret");
+      expect(innerEditable.textContent).toBe("shadow secret");
+      expect(innerEditable.parent).toBe(shadow);
+    });
+  });
+
+  test("scan pierces shadow roots", () => {
+    const doc = new FakeDocument();
+    const host = el({});
+    const shadow = host.attachShadow();
+    shadow.append(el({ editable: true, text: "shadow secret" }));
+    doc.append(host);
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "scan" })).toEqual({ found: true });
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Restore guards
+// ---------------------------------------------------------------------------
+
+describe("restore guards", () => {
+  test("content added during the capture window is never clobbered", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "original secret" });
+    doc.append(editable);
+
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      // Page JS (or the user) types new content while the capture runs.
+      editable.append(new FakeText("new content"));
+      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      expect(restored).toEqual({ restored: 0, skipped: 1 });
+      // The new content survives; the stashed original is dropped, not merged.
+      expect(editable.textContent).toBe("new content");
+    });
+  });
+
+  test("a region whose element left the document is skipped", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "original secret" });
+    const wrapper = el({ children: [editable] });
+    doc.append(wrapper);
+
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      // The page re-renders and drops the region mid-capture.
+      wrapper.replaceChildren();
+      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      expect(restored).toEqual({ restored: 0, skipped: 1 });
+    });
+  });
+
+  test("restore with no stash is a no-op", () => {
+    const doc = new FakeDocument();
+    withDocument(doc, () => {
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 0,
+      });
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fail-closed shapes
+// ---------------------------------------------------------------------------
+
+describe("fail-closed shapes", () => {
+  test("clear and scan throw without a document; restore is a no-op", () => {
+    withDocument(undefined, () => {
+      expect(() => editableContentOp({ op: "clear", stashKey: STASH })).toThrow("no document");
+      expect(() => editableContentOp({ op: "scan" })).toThrow("no document");
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 0,
+        skipped: 0,
+      });
+    });
+  });
+
+  test("clear requires a stash key", () => {
+    const doc = new FakeDocument();
+    withDocument(doc, () => {
+      expect(() => editableContentOp({ op: "clear" })).toThrow("stash key");
+    });
+  });
+});

@@ -315,6 +315,23 @@ describe("browser_act", () => {
     ).rejects.toThrow("ref must look like e12");
     expect(api.calls).toEqual([]);
   });
+
+  test("accepts a frame-qualified ref (iframe challenge widget, e.g. Turnstile)", async () => {
+    // The aria snapshot pierces cross-origin iframes; refs inside frame N
+    // are fNeM. The agent clicks the Cloudflare checkbox through this shape.
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({ sessionId: "sess-1", action: "click", ref: "f1e2" });
+    expect(api.calls[0]?.args[1]).toEqual({
+      action: "click",
+      ref: "f1e2",
+      text: undefined,
+      key: undefined,
+    });
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "f1xe2" }),
+    ).rejects.toThrow("ref must look like e12");
+  });
 });
 
 describe("browser_fill_secret", () => {

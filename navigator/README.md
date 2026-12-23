@@ -225,7 +225,15 @@ capabilities and cannot read the key material or the supervisor env.
 
 **Browser launch mode — headed on a per-session virtual display**: sessions
 launch Camoucat with `headless: "virtual"` (the camoucore `Headless` type),
-not Firefox's native headless mode. The launcher (camoucore `virtdisplay.js`)
+not Firefox's native headless mode, and with `humanize: true` (camoucore
+`HumanizeSetting`: myuri human-like mouse paths/clicks, typing and scroll on
+every input channel, applied driver-side by the launcher). The headed
+display is what makes the humanized mouse path real, and humanized input is
+what lets the agent click anti-bot challenge checkboxes (Cloudflare
+Turnstile "Verify you are human") itself in the same session — verified
+against the pinned camoucore 0.8.3: aria-ref click/fill/type/press all work
+with humanize enabled, including frame-qualified `fNeN` refs inside
+cross-origin iframes. The launcher (camoucore `virtdisplay.js`)
 starts one **Xvfb per session inside the supervisor process** (uid 1000 — it
 does NOT go through the uid-split wrapper), resolved via `which Xvfb` on the
 supervisor's PATH and spawned under `setpriv --pdeathsig TERM`, with the
@@ -265,17 +273,26 @@ the X screen if ever needed). The image therefore installs the Debian
   after the `: ` delimiter that follows the metadata markers is replaced
   with `[REDACTED]`. Static text, headings and structure are preserved.
   Snapshots use `ariaSnapshot({ mode: "ai" })` so interactable elements
-  carry `[ref=eN]` markers for the `act`/`fill-secret` ref flow.
+  carry `[ref=eN]` markers for the `act`/`fill-secret` ref flow (refs inside
+  an iframe are frame-qualified, `fNeN` — the snapshot pierces cross-origin
+  iframe documents, so a Turnstile checkbox is clickable through its ref).
   **Fail-closed**: malformed value-carrying lines are redacted wholesale,
-  block-scalar content (`: |`/`: >`) and bare-colon subtrees are redacted,
-  and when the page carries non-empty contenteditable content (which renders
-  byte-identically to static text) the snapshot is REFUSED with
-  `snapshot_unredactable` rather than risking a leak. Full
-  multiline/contenteditable value-redaction coverage is tracked in ticket
-  `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`
-  ("Navigator: snapshot redaction for multiline and contenteditable values");
-  until it lands, pages with rich-text editors cannot be snapshotted
-  (fail-closed).
+  block-scalar content (`: |`/`: >`) and bare-colon subtrees are redacted.
+- **Contenteditable regions are captured empty and restored** (ticket
+  `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`): text typed
+  into a contenteditable renders byte-identically to static text in the aria
+  snapshot, so no string rule can redact it. Instead the snapshot operation
+  briefly empties the editable regions IN THE PAGE around the capture — one
+  atomic `frame.evaluate` per frame clears them (original child nodes
+  stashed under a random key, shadow roots included), the aria snapshot is
+  captured while they are empty, a post-capture scan refuses the snapshot if
+  editable content reappeared in the window, and the original nodes are
+  re-appended afterwards (only where the element is still connected and
+  still empty — content added meanwhile is never clobbered). A clear or scan
+  that cannot run (evaluation error, detached frame, timeout) still REFUSES
+  the snapshot with `snapshot_unredactable` — fail-closed is preserved; a
+  restore failure only logs. See `navigator/src/editable-content.ts` for the
+  full threat model and its documented boundaries.
 - **One browser launch per session**: the proxy is a launch-level option, not a
   per-context one, so a session's egress path and identity are fixed for its
   lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to ip-echo
@@ -351,13 +368,19 @@ not the restarts.
 
 - `ignoreHTTPSErrors` exists as a per-session flag for self-signed test targets;
   production targets should use strict public-CA TLS.
-- Snapshot redaction is fail-closed (mechanism and coverage ticket: see
-  "Security notes" above) — pages carrying unredactable editable content are
-  REFUSED with `snapshot_unredactable`, never leaked.
+- Snapshot redaction is fail-closed (mechanism: see "Security notes" above) —
+  a capture that cannot be verified safe is REFUSED with
+  `snapshot_unredactable`, never leaked; editable regions are captured empty
+  and restored, so rich-text and challenge pages stay snapshottable.
 - Identity is stable **within** a session (one launch per session) but redrawn
   per launch by default; pass `fingerprint`/`fingerprint_preset` later if a target
   must see a consistent identity across sessions.
-- No MFA/CAPTCHA handling; no persistent profiles; single page per session.
+- No MFA/CAPTCHA human takeover; no persistent profiles; single page per
+  session. Anti-bot interstitials (Cloudflare/Anubis) are detected and
+  reported as challenge state on navigate/snapshot/fill_secret, and the agent
+  completes them itself in the same session via `browser_act` on the
+  snapshot refs (the launch runs `humanize: true` — myuri human-like
+  mouse/keyboard/scroll — on the per-session virtual display).
 - Duplicate `sessionId` is rejected with a `500 navigator_error` ("duplicate
   session") — the Hub is expected to use unique ids.
 - The launcher's geoip leak warning is not suppressible; the WebRTC/canvas

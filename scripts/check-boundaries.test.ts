@@ -17,6 +17,11 @@ import { basename, join, resolve } from "node:path";
  * 4. Every `server/src/features/<feature>/repository.ts` never imports
  *    `./validation` or `./routes` (the DB layer must not depend on the layers
  *    above it).
+ * 5. `clients/basic/src/egress/` is deployed SELF-CONTAINED (the browser-e2e
+ *    image copies only that directory, see e2e/browser/Dockerfile), so no
+ *    file in it may import a relative specifier that escapes the tree
+ *    (`../…`). A cross-tree import here is a packaging bug that only shows
+ *    up as "Cannot find module" inside the image.
  */
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -81,6 +86,18 @@ describe("boundaries: feature repositories stay below validation/routes", () => 
   test("no repository.ts imports ./validation or ./routes", () => {
     const offenders = listFiles("server/src/features/*/repository.ts").filter((file) =>
       specifiersOf(file).some((spec) => spec === "./validation" || spec === "./routes"),
+    );
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("boundaries: the egress tree is self-contained", () => {
+  test("no clients/basic/src/egress file imports from outside the tree", () => {
+    // The tree is copied wholesale into the browser-e2e exclave image and
+    // deployed on its own — a relative import escaping it (../…) resolves
+    // to a file the image does not contain.
+    const offenders = listFiles("clients/basic/src/egress/**/*.ts").filter((file) =>
+      specifiersOf(file).some((spec) => spec.startsWith("../")),
     );
     expect(offenders).toEqual([]);
   });

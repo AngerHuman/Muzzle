@@ -163,8 +163,39 @@ describe("ActDto", () => {
     expect(r.ok).toBe(true);
   });
 
+  test("accepts a frame-qualified aria ref (iframe content, e.g. Turnstile)", () => {
+    // The body aria snapshot pierces iframe documents; Playwright qualifies
+    // refs inside frame N as fNeM. Challenge widgets live in cross-origin
+    // iframes, so these refs must validate at every layer.
+    for (const ref of ["f1e2", "f12e345", "f0e1"]) {
+      const r = ActDto.validate({ action: "click", ref });
+      expect(r.ok).toBe(true);
+    }
+    const fill = FillSecretDto.validate({
+      expectedHost: "login.example.com",
+      ref: "f1e2",
+      field: "username",
+      username: "x",
+    });
+    expect(fill.ok).toBe(true);
+  });
+
   test("rejects malformed refs", () => {
-    for (const ref of ["e", "e0x", "ref12", "e-1", "E12", "e 12"]) {
+    for (const ref of [
+      "e",
+      "e0x",
+      "ref12",
+      "e-1",
+      "E12",
+      "e 12",
+      "f1e",
+      "fe2",
+      "f1xe2",
+      "f1e2e3",
+      "e2f1",
+      "f-1e2",
+      "F1e2",
+    ]) {
       const r = ActDto.validate({ action: "click", ref });
       expect(r.ok).toBe(false);
     }

@@ -11,7 +11,8 @@
  *  - GET  /redirect  302 to a disallowed host (proves redirect blocking)
  *  - GET  /echo-peer plain-text peer address (proves which IP the target sees)
  *  - GET  /editable  page with non-empty contenteditable content (proves the
- *                    navigator refuses unredactable snapshots, fail-closed)
+ *                    navigator captures it with the editable regions emptied
+ *                    and restored — the text never appears in the snapshot)
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
@@ -116,8 +117,9 @@ export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
       } else if (req.method === "GET" && req.url === "/editable") {
         // A page with non-empty contenteditable content. The aria
         // snapshot renders it byte-identically to static text, so the
-        // navigator must REFUSE the snapshot (fail-closed) rather than risk
-        // leaking editable text — the e2e asserts snapshot_unredactable.
+        // navigator clears the region around the capture and restores it
+        // afterwards — the e2e asserts the snapshot succeeds WITHOUT the
+        // editable text in it.
         res.setHeader("content-type", "text/html");
         res.end(
           `<html><body><h1>Editable</h1>` +

@@ -1,7 +1,13 @@
 import { randomBytes } from "node:crypto";
 import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
+import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 import type { ActAction, SecretField } from "./dto";
+import {
+  type EditableContentRequest,
+  type EditableContentResult,
+  editableContentOp,
+} from "./editable-content";
 import { EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
 
 /**
@@ -119,6 +125,14 @@ export interface CamoucatLaunchOptions {
   geoip?: string | boolean;
   block_webrtc?: boolean;
   i_know_what_im_doing?: boolean;
+  /**
+   * Mirrors camoucore's HumanizeSetting (boolean | Record<string, unknown> |
+   * null): `true` runs myuri human-like mouse paths/clicks/typing/scroll on
+   * every input channel, driver-side. The browser never humanizes input
+   * itself; each Playwright input call still reaches the page as the one
+   * native-looking event it asks for.
+   */
+  humanize?: boolean | Record<string, unknown> | null;
   /** Scrubbed child environment (allowlist — no supervisor secrets). */
   env?: Record<string, string>;
   /** Custom browser executable (the uid-split wrapper in compose). */
@@ -483,9 +497,19 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       // "disconnected" listener and kill on launch-failure paths), and
       // pdeathsig kills Xvfb if this process dies — every close/taint/
       // expiry/cancel path below goes through browser.close().
+      //
+      // humanize: true (camoucore HumanizeSetting): myuri human-like mouse
+      // paths/clicks/typing/scroll on every input channel, applied
+      // driver-side by the launcher. Challenge pages (Cloudflare Turnstile
+      // etc.) score synthetic instant input; humanized input is what lets
+      // the agent click "Verify you are human" itself in the same session.
+      // The headed virtual display above is what makes the humanized mouse
+      // path real. Verified against the pinned camoucore 0.8.3: aria-ref
+      // click/fill/type/press all work with humanize enabled.
       const launch = browserLaunch.launcher ?? Camoucat;
       const launchPromise = launch({
         headless: "virtual",
+        humanize: true,
         proxy: {
           server: `http://127.0.0.1:${proxy.port}`,
           username: proxyUsername,
@@ -613,6 +637,8 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
 export interface NavigateResult {
   url: string;
   title: string;
+  /** Challenge/interstitial state of the final page (see challenge.ts). */
+  challenge: ChallengeState;
 }
 
 export async function navigate(sessionId: string, url: string): Promise<NavigateResult> {
@@ -649,7 +675,10 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
       "navigate_timeout",
       () => taintSession(sessionId, "title read timeout"),
     );
-    return { url: page.url(), title };
+    // Challenge state of the final page, so an interstitial is surfaced as
+    // an explicit state instead of looking like a failed navigation.
+    const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
+    return { url: page.url(), title, challenge };
   });
 }
 
@@ -842,127 +871,193 @@ export function redactSnapshotValues(snapshot: string): string {
 }
 
 /**
- * Snapshot with form-control values redacted from the snapshot string.
+ * Snapshot with form-control values redacted and editable regions cleared.
  *
- * Playwright's aria snapshot includes input/textarea/select values
- * as `: value` suffixes. The redaction parser (redactSnapshotValues) handles
- * adversarial values containing `]`, `[`, `:`, quotes, and bracket-pairs
- * correctly because it parses the line structure rather than scanning for
- * patterns.
+ * Two defenses compose here:
+ * - FORM CONTROLS (input/textarea/select): pure snapshot-string redaction
+ *   (redactSnapshotValues) — NO DOM mutation. A DOM save/clear/restore via
+ *   querySelectorAll would be unsafe for controls: input[type=file] throws
+ *   InvalidStateError on value restore, select[multiple] loses all but one
+ *   selection, page JS can observe the cleared values, and shadow DOM
+ *   controls are not reached by querySelectorAll.
+ * - CONTENTEDITABLE regions: text typed into them renders byte-identically
+ *   to static text in the aria snapshot (verified on the pinned Camoucat
+ *   build: contenteditable keeps its per-tag implicit role, it does NOT
+ *   become a `textbox`), so no string rule can redact it. Instead the
+ *   editable regions are briefly EMPTIED IN THE PAGE around the capture —
+ *   see editable-content.ts for the full threat model (atomic per-frame
+ *   clear, original-node stash, guarded restore, post-capture scan). The
+ *   snapshot then shows the editable element with its accessible name and
+ *   ref but no content, so challenge pages stay snapshottable and
+ *   clickable without leaking editable values.
  *
- * NO DOM mutation is performed: a DOM save/clear/restore via querySelectorAll
- * would be unsafe:
- * - input[type=file] throws InvalidStateError on value restore, aborting
- *   restore for subsequent controls (data loss);
- * - select[multiple] loses all but one selection on restore;
- * - page JS can observe the cleared values during the capture window;
- * - shadow DOM controls are not reached by querySelectorAll.
- *
- * Pure snapshot-string redaction avoids all of these issues.
- *
- * Fail-closed additions:
- * - every operation runs under the per-session lock, with a backstop timeout
- *   that taints the session (a wedged capture cannot mutate a live session);
- * - contenteditable text renders byte-identically to static text in the aria
- *   snapshot, so the string parser cannot tell them apart — when the page
- *   carries non-empty editable content the snapshot is REFUSED with an
- *   explicit error instead of risking a leak — fail-closed until
- *   contenteditable redaction is supported.
+ * Fail-closed is preserved for both: a clear/scan that cannot run
+ * (evaluation error, detached frame, timeout) refuses the snapshot with
+ * snapshot_unredactable, and editable content that appears during the
+ * capture window refuses it too. Every operation runs under the per-session
+ * lock with a backstop timeout that taints the session.
  */
-export async function snapshot(sessionId: string): Promise<string> {
+export interface SnapshotResult {
+  snapshot: string;
+  /** Challenge/interstitial state of the page (see challenge.ts). */
+  challenge: ChallengeState;
+}
+
+export async function snapshot(sessionId: string): Promise<SnapshotResult> {
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
     const { page } = session;
-    await assertSnapshotRedactable(page, sessionId);
-    // mode "ai" emits [ref=eN] markers for interactable elements.
-    // Bounded snapshot timeout — a wedged page must not hang the
-    // control API forever.
-    const raw = await withTimeout(
-      page.locator("body").ariaSnapshot({ mode: "ai" }),
-      SNAPSHOT_TIMEOUT_MS,
-      "snapshot timed out",
-      "snapshot_timeout",
-      () => taintSession(sessionId, "snapshot timeout"),
-    );
-    // Enforce the per-result budget — a pathological page must not blow past
-    // the ops frame cap on the Hub->exclave wire. Compared against the
-    // JSON-encoded length: aria snapshots escape newlines/quotes, which
-    // inflates them well beyond their raw byte count.
-    if (JSON.stringify(raw).length > snapshotByteLimit(session.maxResultBytes)) {
-      throw new NavigatorError("snapshot too large", "snapshot_too_large");
-    }
-    // Re-check after the capture: editable content that appeared during the
-    // capture must not slip through either.
-    await assertSnapshotRedactable(page, sessionId);
-    // Redact form-control values from the snapshot string. The parser handles
-    // all adversarial value shapes (brackets, colons, quotes, bracket-pairs).
-    return redactSnapshotValues(raw);
-  });
-}
-
-/**
- * Fail-closed guard: refuse the snapshot when any frame carries non-empty
- * contenteditable content — including inside shadow roots, which aria
- * snapshots pierce. Such text renders as `- generic [ref=eN]: text` —
- * byte-identical in shape to static leaf text — so no string-level rule can
- * distinguish a secret typed into a contenteditable from ordinary page text.
- * Every frame is checked (cross-origin iframes included); a failed check —
- * evaluation error, detached frame, timeout — fails closed as well.
- */
-async function assertSnapshotRedactable(page: Page, sessionId: string): Promise<void> {
-  try {
-    for (const frame of page.frames()) {
-      const found = await withTimeout(
-        frame.evaluate(() => {
-          // Runs in the browser where DOM types exist; this workspace has no
-          // DOM lib, hence the structural casts.
-          interface DomEl {
-            isContentEditable?: boolean;
-            textContent?: string | null;
-            shadowRoot?: { querySelectorAll: (sel: string) => ArrayLike<unknown> } | null;
-          }
-          interface DomRoot {
-            querySelectorAll: (sel: string) => ArrayLike<unknown>;
-          }
-          const doc = (globalThis as unknown as { document?: DomRoot }).document;
-          if (doc === undefined) return true; // fail closed
-          // Iterative walk (no recursion depth limit) covering the light DOM
-          // and every nested shadow root.
-          const stack: DomEl[] = [];
-          const pushAll = (root: DomRoot): void => {
-            const all = root.querySelectorAll("*");
-            for (let i = 0; i < all.length; i++) stack.push(all[i] as DomEl);
-          };
-          pushAll(doc);
-          while (stack.length > 0) {
-            const el = stack.pop() as DomEl;
-            if (el.isContentEditable === true && (el.textContent ?? "").trim() !== "") {
-              return true;
-            }
-            if (el.shadowRoot != null) pushAll(el.shadowRoot);
-          }
-          return false;
-        }),
+    // Random per-op key: the stashed childNodes live in the page under this
+    // key between the clear and the restore.
+    const stashKey = `__muzzle_editable_${randomBytes(8).toString("hex")}`;
+    let text: string;
+    try {
+      // Phase 1 — clear every frame's editable regions. Any failure refuses
+      // the snapshot (fail-closed), exactly like the old contenteditable
+      // guard did.
+      await clearEditableContent(page, sessionId, stashKey);
+      // Phase 2 — capture. mode "ai" emits [ref=eN] markers for interactable
+      // elements (frame-qualified fNeN inside iframes). Bounded snapshot
+      // timeout — a wedged page must not hang the control API forever.
+      const raw = await withTimeout(
+        page.locator("body").ariaSnapshot({ mode: "ai" }),
         SNAPSHOT_TIMEOUT_MS,
         "snapshot timed out",
         "snapshot_timeout",
         () => taintSession(sessionId, "snapshot timeout"),
       );
-      if (found) {
-        throw new NavigatorError(
-          "snapshot withheld: page contains unredactable editable content",
-          "snapshot_unredactable",
-        );
+      // Phase 3 — verify: editable content that appeared during the capture
+      // window (page JS refilling a region, a new iframe) must not slip
+      // through. Frames are re-listed, so an iframe added mid-capture is
+      // scanned too.
+      await assertNoEditableContent(page, sessionId);
+      // Enforce the per-result budget — a pathological page must not blow
+      // past the ops frame cap on the Hub->exclave wire. Compared against
+      // the JSON-encoded length: aria snapshots escape newlines/quotes,
+      // which inflates them well beyond their raw byte count.
+      if (JSON.stringify(raw).length > snapshotByteLimit(session.maxResultBytes)) {
+        throw new NavigatorError("snapshot too large", "snapshot_too_large");
       }
+      // Redact form-control values from the snapshot string. The parser
+      // handles all adversarial value shapes (brackets, colons, quotes,
+      // bracket-pairs).
+      text = redactSnapshotValues(raw);
+    } finally {
+      // Phase 4 — restore the stashed nodes, best-effort per frame. A restore
+      // failure cannot leak (the capture already ran on empty regions); it can
+      // only leave a region empty, which is logged without page details.
+      await restoreEditableContent(page, sessionId, stashKey);
     }
+    // Challenge state is scanned AFTER the restore so the cleared window
+    // stays as short as possible.
+    const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
+    return { snapshot: text, challenge };
+  });
+}
+
+/**
+ * Run the in-page editable-content op in every frame of the page, each call
+ * bounded by the snapshot timeout (a wedged frame taints the session, like
+ * every other snapshot-phase operation).
+ */
+async function runEditableContentOp(
+  page: Page,
+  sessionId: string,
+  request: EditableContentRequest,
+): Promise<EditableContentResult[]> {
+  const results: EditableContentResult[] = [];
+  for (const frame of page.frames()) {
+    const result = await withTimeout(
+      frame.evaluate(editableContentOp, request),
+      SNAPSHOT_TIMEOUT_MS,
+      "snapshot timed out",
+      "snapshot_timeout",
+      () => taintSession(sessionId, "snapshot timeout"),
+    );
+    results.push(result);
+  }
+  return results;
+}
+
+/**
+ * Phase 1: empty every non-empty editable region in every frame (light DOM
+ * and shadow roots). Fail-closed: any evaluation error, detached frame or
+ * timeout refuses the snapshot with snapshot_unredactable (a timeout keeps
+ * its own structured code, like every other bounded snapshot phase).
+ */
+async function clearEditableContent(
+  page: Page,
+  sessionId: string,
+  stashKey: string,
+): Promise<void> {
+  try {
+    await runEditableContentOp(page, sessionId, { op: "clear", stashKey });
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
-    // Evaluation error, detached frame, wedged frame — fail closed.
     throw new NavigatorError(
       "snapshot withheld: cannot verify page content",
       "snapshot_unredactable",
     );
+  }
+}
+
+/**
+ * Phase 3: refuse the snapshot if any frame carries non-empty editable
+ * content AFTER the capture — content that appeared during the capture
+ * window would otherwise be in the returned snapshot unverified. Fail-closed
+ * on evaluation errors as well.
+ */
+async function assertNoEditableContent(page: Page, sessionId: string): Promise<void> {
+  let results: EditableContentResult[];
+  try {
+    results = await runEditableContentOp(page, sessionId, { op: "scan" });
+  } catch (err) {
+    if (err instanceof NavigatorError) throw err;
+    throw new NavigatorError(
+      "snapshot withheld: cannot verify page content",
+      "snapshot_unredactable",
+    );
+  }
+  for (const result of results) {
+    if (result.found === true) {
+      throw new NavigatorError(
+        "snapshot withheld: editable content appeared during capture",
+        "snapshot_unredactable",
+      );
+    }
+  }
+}
+
+/**
+ * Phase 4: put the stashed child nodes back. Best-effort per frame — a
+ * detached frame or a wedged evaluate is logged (event names and session id
+ * only, never page content) and skipped; the guard inside the in-page op
+ * never clobbers content added during the capture window.
+ */
+async function restoreEditableContent(
+  page: Page,
+  sessionId: string,
+  stashKey: string,
+): Promise<void> {
+  let frames: ReturnType<Page["frames"]>;
+  try {
+    frames = page.frames();
+  } catch {
+    return; // page already gone (tainted/torn down) — nothing to restore into
+  }
+  for (const frame of frames) {
+    try {
+      const request: EditableContentRequest = { op: "restore", stashKey };
+      await withTimeout(
+        frame.evaluate(editableContentOp, request),
+        SNAPSHOT_TIMEOUT_MS,
+        "snapshot timed out",
+        "snapshot_timeout",
+      );
+    } catch {
+      logLine({ event: "snapshot.editable_restore_failed", sessionId });
+    }
   }
 }
 
@@ -973,19 +1068,40 @@ export interface ActInput {
   key?: string;
 }
 
+export interface ActResult {
+  /** The live page URL after the action. */
+  url: string;
+  /**
+   * The page title after the action, or null when the (bounded) title read
+   * failed. Best-effort by design: a meta-read failure must not mask a
+   * successful action — the agent must not retry a click that already
+   * landed.
+   */
+  title: string | null;
+  /** Whether the action changed the page URL (a click-initiated navigation
+   * may still be in flight when this is read — take a snapshot to observe
+   * it). */
+  urlChanged: boolean;
+}
+
 /**
  * Whitelisted actions only — no evaluate, no arbitrary selectors, no file://,
  * no navigation. Targets are aria-ref locators from a previous snapshot, so
- * the agent never touches raw CDP/Playwright selectors.
+ * the agent never touches raw CDP/Playwright selectors. Refs inside
+ * (cross-origin) iframes are frame-qualified (fNeN) and resolve through the
+ * same aria-ref locator — that is how the agent clicks a Turnstile checkbox.
  *
  * Serialized under the per-session lock; each action carries a native
  * Playwright timeout plus a backstop that taints the session when wedged.
+ * Returns the post-action page state so the agent gets feedback instead of
+ * a bare {ok:true}.
  */
-export async function act(sessionId: string, input: ActInput): Promise<void> {
+export async function act(sessionId: string, input: ActInput): Promise<ActResult> {
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
     const { page } = session;
+    const urlBefore = page.url();
     const target = (ref: string): Locator => page.locator(`aria-ref=${ref}`);
     const run = (action: string, fn: () => Promise<void>): Promise<void> =>
       withTimeout(
@@ -1034,6 +1150,23 @@ export async function act(sessionId: string, input: ActInput): Promise<void> {
         break;
       }
     }
+    // Post-action state (Phase 0 feedback). The URL read is synchronous; the
+    // title read is bounded and best-effort — a meta-read failure must not
+    // mask a successful action (the agent must not retry a click that
+    // already landed).
+    const urlAfter = page.url();
+    let title: string | null = null;
+    try {
+      title = await withTimeout(
+        page.title(),
+        PAGE_META_TIMEOUT_MS,
+        "page title read timed out",
+        "act_timeout",
+      );
+    } catch {
+      title = null;
+    }
+    return { url: urlAfter, title, urlChanged: urlAfter !== urlBefore };
   });
 }
 
@@ -1054,6 +1187,16 @@ export interface FillSecretInput {
 
 export interface FillSecretResult {
   filled: string[];
+  /**
+   * "filled" — at least one field was filled; "no_form" — no matching input
+   * exists on the page; "challenge" — an interstitial/challenge page is
+   * showing (or could not be ruled out), so a fill would be blind. This
+   * distinguishes "not ready" from "no form" instead of returning a bare
+   * {filled: []} for both.
+   */
+  status: "filled" | "no_form" | "challenge";
+  /** Present when status is "challenge" — what the scan found. */
+  challenge?: ChallengeState;
 }
 
 const USERNAME_SELECTORS = [
@@ -1145,7 +1288,7 @@ async function executeFillSecret(
     assertLiveHost(page, input.expectedHost);
     await fillLocator(locator, value, field);
     filled.push(field);
-    return { filled };
+    return { filled, status: "filled" };
   }
 
   // Generic fill (no ref): fill only the fields that were provided.
@@ -1174,7 +1317,18 @@ async function executeFillSecret(
       }
     }
   }
-  return { filled };
+  if (filled.length > 0) {
+    return { filled, status: "filled" };
+  }
+  // Nothing was filled: distinguish "no form on this page" from "a
+  // challenge/interstitial is showing" so the agent does not retry the fill
+  // blindly against an anti-bot wall. The scan is fail-closed — an
+  // unverifiable page reports as a challenge, never as a clean "no_form".
+  const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
+  if (challenge.detected) {
+    return { filled, status: "challenge", challenge };
+  }
+  return { filled, status: "no_form" };
 }
 
 /**
