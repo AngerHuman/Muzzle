@@ -244,8 +244,8 @@ function makeAttest(pins: string[]): Attest {
 }
 
 /** The `PeerIdentity` the kernel hands the notify port for an accepted socket. */
-function makePeer(remoteAddress = "10.0.0.1"): PeerIdentity {
-  return { fingerprint: FP_A, remoteAddress };
+function makePeer(remoteAddress = "10.0.0.1", fingerprint: string = FP_A): PeerIdentity {
+  return { fingerprint, remoteAddress };
 }
 
 function makeOp(opId: number, method: string, params: unknown): Op {
@@ -260,6 +260,25 @@ function makeReady(): Ready {
     expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
     trustEpoch: 0,
   };
+}
+
+/**
+ * F01: simulates a full successful admission — `onAttest` stages the DB
+ * mutations in per-tunnel memory, `onAdmitted` commits them. Tests that
+ * assert persisted exclave state use this instead of calling `onAttest`
+ * alone (which now stages without touching the DB).
+ */
+async function attestAndAdmit(
+  rig: Rig,
+  exclaveId: string,
+  attest: Attest,
+): Promise<Awaited<ReturnType<HubAuthPort["onAttest"]>>> {
+  const tunnel = new FakeTunnel();
+  const decision = await rig.ports.authPort.onAttest(exclaveId, attest, tunnel);
+  if (decision.ok) {
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, decision.ready, makePeer());
+  }
+  return decision;
 }
 
 interface OpLogRow {
@@ -309,7 +328,7 @@ describe("resolvePeer", () => {
     expect(getExclaveRow(rig.db, "ex_revoked")?.last_seen_at).toBeNull();
   });
 
-  test("known certificate: ok with the exclave id and a last_seen_at stamp", async () => {
+  test("known certificate: ok with the exclave id, NO DB mutation (F01: read-only)", async () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
@@ -318,7 +337,30 @@ describe("resolvePeer", () => {
       remoteAddress: "10.0.0.1",
     });
     expect(decision).toEqual({ ok: true, exclaveId: "ex_1" });
-    expect(getExclaveRow(rig.db, "ex_1")?.last_seen_at).not.toBeNull();
+    // F01: resolvePeer is read-only. The liveness stamp is staged and
+    // committed only in onAdmitted after the READY write succeeds.
+    expect(getExclaveRow(rig.db, "ex_1")?.last_seen_at).toBeNull();
+  });
+
+  test("next-cert match: resolvePeer is truly read-only, no promotion staged (F01)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    // Simulate a pending rebuild: next_cert_fingerprint is set.
+    rig.db.query("UPDATE exclaves SET next_cert_fingerprint = ? WHERE id = ?").run(FP_B, "ex_1");
+
+    const decision = await rig.ports.authPort.resolvePeer({
+      fingerprint: FP_B,
+      remoteAddress: "10.0.0.1",
+    });
+    expect(decision).toEqual({ ok: true, exclaveId: "ex_1" });
+
+    // F01: resolvePeer stages nothing. The promotion runs at commit time in
+    // commitStaged against the admitted tunnel's own peer.fingerprint.
+    const row = rig.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get("ex_1") as { cert_fingerprint: string; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBe(FP_A);
+    expect(row.next_cert_fingerprint).toBe(FP_B);
   });
 });
 
@@ -393,18 +435,18 @@ describe("onHello", () => {
 });
 
 describe("onAttest", () => {
-  test("stores the pins hash and answers READY with the ops capabilities", async () => {
+  test("answers READY with the ops capabilities; DB untouched until onAdmitted (F01)", async () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
-    const decision = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A, FP_B]));
+    const tunnel = new FakeTunnel();
+    const decision = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A, FP_B]), tunnel);
     expect(decision.ok).toBe(true);
     if (!decision.ok) return;
 
-    expect(getExclaveRow(rig.db, "ex_1")?.last_pins_hash).toBe(
-      pinsHashOfFingerprints([FP_A, FP_B]),
-    );
-    expect(getExclaveRow(rig.db, "ex_1")?.last_seen_at).not.toBeNull();
+    // F01: onAttest only stages — the DB is not mutated yet.
+    expect(getExclaveRow(rig.db, "ex_1")?.last_pins_hash).toBeNull();
+    expect(getExclaveRow(rig.db, "ex_1")?.last_seen_at).toBeNull();
 
     const ready = decision.ready;
     expect(ready.type).toBe(MESSAGE_TYPE.READY);
@@ -412,17 +454,47 @@ describe("onAttest", () => {
     expect(ready.sudoEnabled).toBe(false);
     expect(ready.trustEpoch).toBe(0);
     expect(Date.parse(ready.expiresAt)).toBeGreaterThan(Date.now());
+
+    // F01: onAdmitted commits the staged mutations.
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, ready, makePeer());
+    expect(getExclaveRow(rig.db, "ex_1")?.last_pins_hash).toBe(
+      pinsHashOfFingerprints([FP_A, FP_B]),
+    );
+    expect(getExclaveRow(rig.db, "ex_1")?.last_seen_at).not.toBeNull();
   });
 
-  test("a malformed pin set leaves last_pins_hash untouched", async () => {
+  test("a malformed pin set stages no pins hash; liveness still commits on admission", async () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
-    const decision = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A, "sha256/xx"]));
+    const decision = await attestAndAdmit(rig, "ex_1", makeAttest([FP_A, "sha256/xx"]));
     expect(decision.ok).toBe(true);
     expect(getExclaveRow(rig.db, "ex_1")?.last_pins_hash).toBeNull();
     // Liveness is still stamped: only the pin hash is dropped.
     expect(getExclaveRow(rig.db, "ex_1")?.last_seen_at).not.toBeNull();
+  });
+
+  test("F01: onAdmissionFailed discards staged mutations — DB untouched", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const tunnel = new FakeTunnel();
+    const decision = await rig.ports.authPort.onAttest(
+      "ex_1",
+      { ...makeAttest([FP_A, FP_B]), posture: { a: 1 }, binaryVersion: "0.1.5" },
+      tunnel,
+    );
+    expect(decision.ok).toBe(true);
+
+    // The tunnel fails admission (e.g. READY write failed, slot rejected).
+    rig.ports.notifyPort.onAdmissionFailed?.("ex_1", tunnel, makePeer());
+
+    // Nothing was committed: no pins hash, no liveness, no posture, no version.
+    const row = getExclaveRow(rig.db, "ex_1");
+    expect(row?.last_pins_hash).toBeNull();
+    expect(row?.last_seen_at).toBeNull();
+    expect(row?.last_posture_json).toBeNull();
+    expect(row?.binary_version).toBeNull();
   });
 
   // -------------------------------------------------------------------------
@@ -434,7 +506,7 @@ describe("onAttest", () => {
     seedExclave(rig.db, "ex_1", FP_A);
 
     const posture = { execd: { reachable: true }, load: 0.5 };
-    const decision = await rig.ports.authPort.onAttest("ex_1", {
+    const decision = await attestAndAdmit(rig, "ex_1", {
       ...makeAttest([FP_A]),
       posture,
     });
@@ -450,14 +522,14 @@ describe("onAttest", () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
-    await rig.ports.authPort.onAttest("ex_1", { ...makeAttest([FP_A]), posture: { a: 1 } });
+    await attestAndAdmit(rig, "ex_1", { ...makeAttest([FP_A]), posture: { a: 1 } });
     const stored = getExclaveRow(rig.db, "ex_1");
     expect(stored?.last_posture_json).toBe(JSON.stringify({ a: 1 }));
     expect(stored?.last_posture_at).not.toBeNull();
 
     // A second handshake with the current binaries' empty posture must not
     // wipe what the first one recorded.
-    await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]));
+    await attestAndAdmit(rig, "ex_1", makeAttest([FP_A]));
     const after = getExclaveRow(rig.db, "ex_1");
     expect(after?.last_posture_json).toBe(stored?.last_posture_json);
     expect(after?.last_posture_at).toBe(stored?.last_posture_at);
@@ -471,7 +543,7 @@ describe("onAttest", () => {
     const posture = { blob: "x".repeat(8 * 1024 - 11) };
     expect(Buffer.byteLength(JSON.stringify(posture), "utf8")).toBe(8 * 1024);
 
-    const decision = await rig.ports.authPort.onAttest("ex_1", { ...makeAttest([FP_A]), posture });
+    const decision = await attestAndAdmit(rig, "ex_1", { ...makeAttest([FP_A]), posture });
     expect(decision.ok).toBe(true);
     expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBe(JSON.stringify(posture));
   });
@@ -487,7 +559,7 @@ describe("onAttest", () => {
     };
     let decision: Awaited<ReturnType<HubAuthPort["onAttest"]>>;
     try {
-      decision = await rig.ports.authPort.onAttest("ex_1", {
+      decision = await attestAndAdmit(rig, "ex_1", {
         ...makeAttest([FP_A]),
         posture: { blob: "x".repeat(9 * 1024) },
       });
@@ -513,7 +585,7 @@ describe("onAttest", () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
-    const decision = await rig.ports.authPort.onAttest("ex_1", {
+    const decision = await attestAndAdmit(rig, "ex_1", {
       ...makeAttest([FP_A]),
       binaryVersion: "0.1.5",
     });
@@ -527,7 +599,7 @@ describe("onAttest", () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
-    await rig.ports.authPort.onAttest("ex_1", {
+    await attestAndAdmit(rig, "ex_1", {
       ...makeAttest([FP_A]),
       binaryVersion: "  0.1.5  ",
     });
@@ -540,7 +612,7 @@ describe("onAttest", () => {
     seedExclave(rig.db, "ex_1", FP_A);
 
     for (const version of ["99.0.0", "0.0.1", "1.0.0-rc.1"]) {
-      const decision = await rig.ports.authPort.onAttest("ex_1", {
+      const decision = await attestAndAdmit(rig, "ex_1", {
         ...makeAttest([FP_A]),
         binaryVersion: version,
       });
@@ -553,7 +625,7 @@ describe("onAttest", () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
-    await rig.ports.authPort.onAttest("ex_1", {
+    await attestAndAdmit(rig, "ex_1", {
       ...makeAttest([FP_A]),
       binaryVersion: "0.1.5",
     });
@@ -565,10 +637,17 @@ describe("onAttest", () => {
     };
     let decision: Awaited<ReturnType<HubAuthPort["onAttest"]>>;
     try {
-      decision = await rig.ports.authPort.onAttest("ex_1", {
-        ...makeAttest([FP_A]),
-        binaryVersion: "not-a-version",
-      });
+      // F01: onAttest alone (no onAdmitted) — the malformed version is
+      // reported and dropped; nothing is staged, so nothing can overwrite
+      // the previously committed value.
+      decision = await rig.ports.authPort.onAttest(
+        "ex_1",
+        {
+          ...makeAttest([FP_A]),
+          binaryVersion: "not-a-version",
+        },
+        new FakeTunnel(),
+      );
     } finally {
       console.warn = originalWarn;
     }
@@ -591,7 +670,7 @@ describe("onAttest", () => {
     };
     let decision: Awaited<ReturnType<HubAuthPort["onAttest"]>>;
     try {
-      decision = await rig.ports.authPort.onAttest("ex_1", {
+      decision = await attestAndAdmit(rig, "ex_1", {
         ...makeAttest([FP_A]),
         binaryVersion: `1.0.0+${"x".repeat(80)}`,
       });
@@ -615,7 +694,7 @@ describe("onAttest", () => {
       warnings.push(String(message));
     };
     try {
-      await rig.ports.authPort.onAttest("ex_1", { ...makeAttest([FP_A]), binaryVersion: "   " });
+      await attestAndAdmit(rig, "ex_1", { ...makeAttest([FP_A]), binaryVersion: "   " });
     } finally {
       console.warn = originalWarn;
     }
@@ -634,7 +713,11 @@ describe("Ready.sudoEnabled", () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
 
-    const decision = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]));
+    const decision = await rig.ports.authPort.onAttest(
+      "ex_1",
+      makeAttest([FP_A]),
+      new FakeTunnel(),
+    );
     expect(decision.ok).toBe(true);
     if (!decision.ok) return;
     expect(decision.ready.sudoEnabled).toBe(false);
@@ -655,16 +738,24 @@ describe("Ready.sudoEnabled", () => {
     seedExclave(rig.db, "ex_2", FP_B);
 
     const posture = { sudo: { policy: "gate" } };
-    const admitted = await rig.ports.authPort.onAttest("ex_1", {
-      ...makeAttest([FP_A]),
-      posture,
-    });
+    const admitted = await rig.ports.authPort.onAttest(
+      "ex_1",
+      {
+        ...makeAttest([FP_A]),
+        posture,
+      },
+      new FakeTunnel(),
+    );
     expect(admitted.ok).toBe(true);
     if (!admitted.ok) return;
     expect(admitted.ready.sudoEnabled).toBe(true);
 
     // The hook decides per exclave: the other one stays sudo-less.
-    const rejected = await rig.ports.authPort.onAttest("ex_2", makeAttest([FP_B]));
+    const rejected = await rig.ports.authPort.onAttest(
+      "ex_2",
+      makeAttest([FP_B]),
+      new FakeTunnel(),
+    );
     expect(rejected.ok).toBe(true);
     if (!rejected.ok) return;
     expect(rejected.ready.sudoEnabled).toBe(false);
@@ -986,6 +1077,208 @@ describe("notifyPort", () => {
     expect(sessions[0]?.close_reason).toBe("superseded");
     expect(sessions[0]?.disconnected_at).not.toBeNull();
     expect(sessions[1]?.disconnected_at).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F01: admission is a transaction — staged state commits or is discarded
+// ---------------------------------------------------------------------------
+
+describe("F01 admission transaction", () => {
+  test("onConflict discards the challenger's staged mutations (rejected duplicate)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    // The incumbent holds the slot.
+    const incumbent = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.("ex_1", incumbent, makeReady(), makePeer("10.0.0.1"));
+
+    // The challenger completes the handshake: onHello + onAttest stage state.
+    const challenger = new FakeTunnel();
+    await rig.ports.authPort.onHello("ex_1", makeHello(), challenger);
+    const attest = await rig.ports.authPort.onAttest(
+      "ex_1",
+      { ...makeAttest([FP_A, FP_B]), posture: { evil: true }, binaryVersion: "9.9.9" },
+      challenger,
+    );
+    expect(attest.ok).toBe(true);
+
+    // The slot policy rejects the challenger (reject-new): onConflict fires.
+    rig.ports.notifyPort.onConflict?.("ex_1", incumbent, challenger, makePeer("10.9.0.2"));
+
+    // The challenger's staged state was discarded: no pins hash, no posture,
+    // no binary version from the rejected handshake leaked into the DB.
+    const row = getExclaveRow(rig.db, "ex_1");
+    expect(row?.last_pins_hash).toBeNull();
+    expect(row?.last_posture_json).toBeNull();
+    expect(row?.binary_version).toBeNull();
+    // The conflict itself is still counted.
+    expect(row?.conflict_count).toBe(1);
+  });
+
+  test("next-cert promotion commits on admission via the admitted peer's own fingerprint (F01)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    rig.db.query("UPDATE exclaves SET next_cert_fingerprint = ? WHERE id = ?").run(FP_B, "ex_1");
+
+    // resolvePeer is truly read-only: no promotion, no staging.
+    const decision = await rig.ports.authPort.resolvePeer({
+      fingerprint: FP_B,
+      remoteAddress: "10.0.0.1",
+    });
+    expect(decision).toEqual({ ok: true, exclaveId: "ex_1" });
+
+    const tunnel = new FakeTunnel();
+    await rig.ports.authPort.onHello("ex_1", makeHello(), tunnel);
+    const attest = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_B]), tunnel);
+    expect(attest.ok).toBe(true);
+    if (!attest.ok) return;
+
+    // Still not promoted: the domain has not accepted the session yet.
+    let row = rig.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get("ex_1") as { cert_fingerprint: string; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBe(FP_A);
+    expect(row.next_cert_fingerprint).toBe(FP_B);
+
+    // onAdmitted commits: the promotion runs against the admitted peer's own
+    // fingerprint (FP_B), guarded by next_cert_fingerprint = FP_B in SQL.
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, attest.ready, makePeer("10.0.0.1", FP_B));
+    row = rig.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get("ex_1") as { cert_fingerprint: string; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBe(FP_B);
+    expect(row.next_cert_fingerprint).toBeNull();
+  });
+
+  test("next-cert promotion never happens when admission fails (F01)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    rig.db.query("UPDATE exclaves SET next_cert_fingerprint = ? WHERE id = ?").run(FP_B, "ex_1");
+
+    await rig.ports.authPort.resolvePeer({ fingerprint: FP_B, remoteAddress: "10.0.0.1" });
+    const tunnel = new FakeTunnel();
+    await rig.ports.authPort.onHello("ex_1", makeHello(), tunnel);
+    await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_B]), tunnel);
+
+    // Admission fails (e.g. READY write failed): onAdmissionFailed discards.
+    // commitStaged is never called, so the promotion never runs.
+    rig.ports.notifyPort.onAdmissionFailed?.("ex_1", tunnel, makePeer("10.0.0.1", FP_B));
+
+    const row = rig.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get("ex_1") as { cert_fingerprint: string; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBe(FP_A);
+    expect(row.next_cert_fingerprint).toBe(FP_B);
+  });
+
+  test("ephemeral op path leaves the DB untouched (F01: resolvePeer is read-only)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    rig.db.query("UPDATE exclaves SET next_cert_fingerprint = ? WHERE id = ?").run(FP_B, "ex_1");
+
+    // resolvePeer stages nothing — it is truly read-only.
+    await rig.ports.authPort.resolvePeer({ fingerprint: FP_B, remoteAddress: "10.0.0.1" });
+
+    // The connection takes the ephemeral pre-HELLO op path and closes without
+    // ever reaching onHello/onAttest/onAdmitted. The kernel fires
+    // onAdmissionFailed from cleanup.
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmissionFailed?.("ex_1", tunnel, makePeer("10.0.0.1", FP_B));
+
+    // No cert change, no liveness stamp: nothing was ever staged.
+    const row = rig.db
+      .query(
+        "SELECT cert_fingerprint, next_cert_fingerprint, last_seen_at FROM exclaves WHERE id = ?",
+      )
+      .get("ex_1") as {
+      cert_fingerprint: string;
+      next_cert_fingerprint: string | null;
+      last_seen_at: string | null;
+    };
+    expect(row.cert_fingerprint).toBe(FP_A);
+    expect(row.next_cert_fingerprint).toBe(FP_B);
+    expect(row.last_seen_at).toBeNull();
+  });
+
+  test("concurrency: FP_A admission does not promote FP_B's next cert (F01 regression)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    rig.db.query("UPDATE exclaves SET next_cert_fingerprint = ? WHERE id = ?").run(FP_B, "ex_1");
+
+    // FP_B (the next cert) resolves first — read-only, stages nothing.
+    await rig.ports.authPort.resolvePeer({ fingerprint: FP_B, remoteAddress: "10.0.0.2" });
+
+    // FP_A (the current cert) connects and is admitted. Its commit runs
+    // promoteNextCertFingerprint with peer.fingerprint = FP_A, which the SQL
+    // guard (next_cert_fingerprint = FP_A) rejects: FP_B must NOT be promoted
+    // by FP_A's admission.
+    const tunnelA = new FakeTunnel();
+    await rig.ports.authPort.onHello("ex_1", makeHello(), tunnelA);
+    const attestA = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]), tunnelA);
+    expect(attestA.ok).toBe(true);
+    if (!attestA.ok) return;
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnelA, attestA.ready, makePeer("10.0.0.1", FP_A));
+
+    let row = rig.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get("ex_1") as { cert_fingerprint: string; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBe(FP_A);
+    expect(row.next_cert_fingerprint).toBe(FP_B);
+
+    // FP_A's tunnel closes: also must not promote FP_B.
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnelA, {
+      code: 1000,
+      reason: "exclave_closed",
+      initiatedBy: "peer",
+    });
+    row = rig.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get("ex_1") as { cert_fingerprint: string; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBe(FP_A);
+    expect(row.next_cert_fingerprint).toBe(FP_B);
+
+    // FP_B's own tunnel is admitted: NOW the promotion lands, because the
+    // commit runs with peer.fingerprint = FP_B matching next_cert_fingerprint.
+    const tunnelB = new FakeTunnel();
+    await rig.ports.authPort.onHello("ex_1", makeHello(), tunnelB);
+    const attestB = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_B]), tunnelB);
+    expect(attestB.ok).toBe(true);
+    if (!attestB.ok) return;
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnelB, attestB.ready, makePeer("10.0.0.2", FP_B));
+
+    row = rig.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get("ex_1") as { cert_fingerprint: string; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBe(FP_B);
+    expect(row.next_cert_fingerprint).toBeNull();
+  });
+
+  test("onClosed after onAdmitted does not double-commit or leak staged state", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const tunnel = new FakeTunnel();
+    await rig.ports.authPort.onHello("ex_1", makeHello(), tunnel);
+    const attest = await rig.ports.authPort.onAttest(
+      "ex_1",
+      { ...makeAttest([FP_A]), binaryVersion: "1.2.3" },
+      tunnel,
+    );
+    expect(attest.ok).toBe(true);
+    if (!attest.ok) return;
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, attest.ready, makePeer());
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBe("1.2.3");
+
+    // The tunnel closes later: onClosed fires. The staged state was already
+    // committed and cleared — this must be a safe no-op for the exclave row.
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnel, {
+      code: 1000,
+      reason: "exclave_closed",
+      initiatedBy: "peer",
+    });
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBe("1.2.3");
   });
 });
 

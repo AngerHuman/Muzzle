@@ -104,9 +104,15 @@ export interface HubAuthPort {
         retryable?: boolean;
       }
   >;
+  /**
+   * The `tunnel` the attest arrived on: hosts stage per-connection domain
+   * state (cert promotion, posture, liveness stamps) by it, so the same
+   * object reaches the notify port's `onAdmitted`/`onAdmissionFailed`.
+   */
   onAttest(
     exclaveId: ExclaveId,
     attest: Attest,
+    tunnel: Tunnel,
   ): Promise<
     | { ok: true; ready: Ready }
     | {
@@ -165,6 +171,18 @@ export interface HubNotifyPort {
     peer: PeerIdentity,
   ): void;
   onClosed?(exclaveId: ExclaveId, tunnel: Tunnel, info: TunnelCloseInfo): void;
+  /**
+   * The tunnel resolved an identity and began the handshake but never reached
+   * admission: the READY write failed, the slot policy rejected it, the
+   * handshake timed out, a phase violation closed it, or it took the
+   * ephemeral pre-HELLO op path. Hosts stage per-tunnel domain state (cert
+   * promotion, posture, liveness stamps) during the handshake and must
+   * discard it here — nothing was committed to the domain.
+   *
+   * Fires exactly once per non-admitted tunnel that resolved an exclave id,
+   * from the same cleanup path that fires `onClosed` for admitted ones.
+   */
+  onAdmissionFailed?(exclaveId: ExclaveId, tunnel: Tunnel, peer: PeerIdentity): void;
 }
 
 export interface HubServerOptions extends TunnelTimingOptions {
@@ -449,7 +467,14 @@ export function createHubServer(options: HubServerOptions): HubServer {
     /**
      * Slot admission: at most one admitted tunnel per exclave, with the
      * configured slot policy. Returns false when the new tunnel must lose the
-     * slot (reject-new); the caller then ends the read loop.
+     * slot (reject-new) or the READY write failed; the caller then ends the
+     * read loop.
+     *
+     * The READY write is the commit point: the slot, the phase flip and the
+     * `onAdmitted` notification happen only after it succeeds. A failed write
+     * means the peer never saw READY, so the tunnel must not hold the slot
+     * and the domain must not commit staged handshake state — `cleanup`
+     * fires `onAdmissionFailed` for that.
      */
     function admit(id: ExclaveId, ready: Ready): boolean {
       // The tunnel may have died while the attest decision was pending: a dead
@@ -470,15 +495,25 @@ export function createHubServer(options: HubServerOptions): HubServer {
           notifyQuietly(() => notify?.onConflict?.(id, old, tunnel, peer));
           return false;
         }
+        // Evict-old: the READY write is the commit point. Only displace the
+        // live tunnel once the newcomer's READY is on the wire — a dead
+        // socket must not kill a healthy session.
+        if (!tunnel.send(ready)) {
+          tunnel.close(1011, "ready write failed", { hard: true });
+          return false;
+        }
         admitted.set(id, tunnel);
         old.close(4410, "superseded");
         notifyQuietly(() => notify?.onEvicted?.(id, old, tunnel));
       } else {
+        if (!tunnel.send(ready)) {
+          tunnel.close(1011, "ready write failed", { hard: true });
+          return false;
+        }
         admitted.set(id, tunnel);
       }
       admittedFlag = true;
       clearTimeout(handshakeTimer);
-      tunnel.send(ready);
       phaseState.phase = "ready";
       notifyQuietly(() => notify?.onAdmitted?.(id, tunnel, ready, peer));
       return true;
@@ -536,9 +571,17 @@ export function createHubServer(options: HubServerOptions): HubServer {
         clearTimeout(drainTimer);
         drainTimers.delete(tunnel);
       }
-      if (exclaveId !== null && admittedFlag) {
-        if (admitted.get(exclaveId) === tunnel) admitted.delete(exclaveId);
-        notifyQuietly(() => notify?.onClosed?.(exclaveId, tunnel, info));
+      if (exclaveId !== null) {
+        if (admittedFlag) {
+          if (admitted.get(exclaveId) === tunnel) admitted.delete(exclaveId);
+          notifyQuietly(() => notify?.onClosed?.(exclaveId, tunnel, info));
+        } else {
+          // The tunnel resolved an identity but never reached admission
+          // (handshake timeout, phase violation, rejected attest, failed
+          // READY write, ephemeral op path): the domain discards any staged
+          // handshake state here instead of committing it.
+          notifyQuietly(() => notify?.onAdmissionFailed?.(exclaveId, tunnel, peer));
+        }
       }
     }
 
@@ -647,7 +690,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
           }
           let result: AttestDecision;
           try {
-            result = await auth.onAttest(exclaveId, msg);
+            result = await auth.onAttest(exclaveId, msg, tunnel);
           } catch {
             tunnel.close(1011, "port failure", { hard: true });
             break readLoop;
