@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.0](https://github.com/AngerHuman/Muzzle/compare/v0.7.6...v0.8.0) (2026-12-23)
+
+
+### Features
+
+* direct :9444 binary artifact channel for screenshots (streaming Phase 0) ([deff9c1](https://github.com/AngerHuman/Muzzle/commit/deff9c1f57fa2ce4a3589140e634b12e6c664b05))
+* direct :9444 binary artifact channel for screenshots (streaming Phase 0) ([ce25c47](https://github.com/AngerHuman/Muzzle/commit/ce25c47f12c77ea3472e4cbdaf7da760090ba001))
+
 ## [0.7.6](https://github.com/AngerHuman/Muzzle/compare/v0.7.5...v0.7.6) (2026-12-23)
 
 
