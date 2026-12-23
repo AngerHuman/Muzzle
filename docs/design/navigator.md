@@ -535,8 +535,10 @@ path, no hook needed.
 `browser.open` → `{sessionId}` (the egress grant rides only inside the
 internal op result — see "The grant and its lifecycle") ·
 `browser.navigate {sessionId, url}` → `{url, title, challenge}` ·
-`browser.snapshot {sessionId}` → aria snapshot with `eN` refs (frame-qualified
-`fNeN` inside iframes) + `challenge` ·
+`browser.snapshot {sessionId}` → aria snapshot with `eN` refs (main-frame
+refs may carry an `fN` prefix like `f1e12` after navigations/reloads;
+frame-qualified `fNeN` inside iframes — consumers must accept the `f?eN`
+shape everywhere) + `challenge` ·
 `browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` →
 `{ok, url, title, urlChanged}` (post-action state) ·
 `browser.act {sessionId, action: click_at, x, y}` → `{ok, url, title, urlChanged}`
@@ -558,6 +560,17 @@ issue #150 — without it the humanized mouse moves over the widget but clicks
 never activate the checkbox). Trade-off: camoucore warns disabling COOP can
 potentially be detected by sophisticated WAFs; accepted deliberately (the
 warning is suppressed by `i_know_what_im_doing: true`) ·
+Native browser-UI inputs are refused FAST with structured codes instead of
+wedging for the full action timeout (round-3 findings E02/E04/E23):
+`press` with a browser-chrome shortcut (new/close tab or window, tab
+switching, zoom, address-bar/chrome focus — combos the browser intercepts
+before the page) answers `act_native_shortcut`, and `click` on a native
+picker control (`<input type=date/time/datetime-local/month/week/color/
+file>`, whose click opens a browser-native dialog) answers
+`act_native_control`. Both refusals are fail-closed for page confinement —
+a refused shortcut can never open/close a tab or focus the address bar —
+and the click pre-check is best-effort (an unresolvable target falls
+through to the normal click path). ·
 `browser.fill_secret {sessionId, secretKey, ref?, field?}` → the filled field
 NAMES, never values, plus `status` (`filled` / `no_form` / `challenge`) ·
 `browser.screenshot {sessionId}` → an artifact descriptor
@@ -618,7 +631,7 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 | --------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `browser_open`        | `{recordVideo?}`                                 | `{sessionId}`                                                                                                                                            |
 | `browser_navigate`    | `{sessionId, url}`                               | `{url, title, challenge?}`                                                                                                                               |
-| `browser_snapshot`    | `{sessionId}`                                    | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs)                                                                                                        |
+| `browser_snapshot`    | `{sessionId}`                                    | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs — main-frame refs may carry an `fN` prefix after navigations)                                           |
 | `browser_act`         | `{sessionId, action, ref?, text?, key?, x?, y?}` | `{ok, url?, title?, urlChanged?}`                                                                                                                        |
 | `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`           | `{filled, status?, challenge?}`                                                                                                                          |
 | `browser_screenshot`  | `{sessionId}`                                    | MCP `image` content block (JPEG) — artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise |
@@ -636,7 +649,9 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   before the tunnel handshake completes.
 - **Input validation** uses `@muzzle/validator` DTOs (AGENTS.md) mirroring the
   Hub's op param DTOs: sessionId shape, https-only URL, action enum
-  (`click|fill|type|press|click_at`), ref shape (`eN`), secretKey shape, field
+  (`click|fill|type|press|click_at`), ref shape (`eN`, or `fNeN` — main-frame
+  refs may carry an `fN` prefix after navigations/reloads, so consumers must
+  accept `f?eN`, not parse `^e\d+$` only), secretKey shape, field
   enum (`username|password`), and `x`/`y` as non-negative integer viewport
   coordinates (0..100000). Bad input returns a tool error and never reaches
   the Hub. Companion-field rules (click needs ref; fill/type need ref+text;
@@ -649,11 +664,13 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   `human_required`, `upstream_unavailable/auth/timeout/rate_limited`,
   `rate_limited`, `navigator_error`, `bad_request`, plus the structured
   navigator codes the Hub passes through: `snapshot_too_large`,
-  `snapshot_timeout`, `snapshot_unredactable`, `snapshot_not_settled`,
+  `snapshot_timeout`, `snapshot_unredactable`, `snapshot_blocked_sensitive`,
+  `snapshot_not_settled`,
   `snapshot_capture_failed`, `screenshot_timeout`,
   `screenshot_too_large`, `artifact_too_large`, `screenshot_blocked_sensitive`,
   `screenshot_unmaskable`, `click_at_out_of_viewport`, `act_timeout`,
   `act_fill_disabled`, `act_fill_not_fillable`, `act_dialog_auto_dismissed`,
+  `act_native_shortcut`, `act_native_control`,
   `fill_cross_origin_target`, `fill_target_unresolvable`). No secret values or
   provider payloads appear in any error. A tool execution failure answers a
   standard MCP `tools/call` result — `{ content: [{ type: "text", text }],
@@ -697,9 +714,15 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   navigator keeps a RAM-only set of every password value injected via
   `fill_secret` on the current document (never logged, never in errors or
   responses; cleared on real main-frame document navigation — not hash-only —
-  and on teardown). While that set is non-empty, `screenshot` runs a
+  and on teardown). While that set is non-empty, `screenshot` AND `snapshot`
+  run a
   read-only reveal scan across all SAME-ORIGIN frames and open shadow roots
-  before AND after the capture (TOCTOU). Cross-origin frames are SKIPPED and
+  before AND after the capture (TOCTOU) — round-3 finding E38 extended the
+  scan to the snapshot channel, which previously leaked a password mirrored
+  into visible text while the screenshot was already blocked. The snapshot
+  additionally runs a string-level backstop on the returned (value-redacted)
+  text, so a password that reached the aria capture through an accessible
+  name (aria-label etc.) refuses the snapshot too. Cross-origin frames are SKIPPED and
   never receive the password values — a deliberate security decision: a
   third-party iframe's page JS could hook the evaluate argument and steal the
   passwords, and due to SOP a cross-origin frame cannot read the injected
@@ -708,8 +731,9 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   injected password
   while its type is not `password` (Show-password toggle, page-swapped
   element), or any visible text node containing an injected password
-  (length >= 4), fails the screenshot closed with
-  `screenshot_blocked_sensitive` — as does a scan that cannot run in a
+  (length >= 4), fails the operation closed with
+  `screenshot_blocked_sensitive` / `snapshot_blocked_sensitive` — as does a
+  scan that cannot run in a
   same-origin frame (evaluation error, detached frame, timeout). Every capture also passes a
   Playwright mask over password inputs (`input[type=password]`,
   `input[autocomplete*=password]`) with `maskColor #000000`, so password
@@ -747,7 +771,8 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   secrets carrying MFA/TOTP material — there is no human-takeover flow; the
   agent completes challenge pages itself via `browser_act` on the snapshot
   refs (the navigator launches with `humanize: true`, and iframe refs are
-  frame-qualified `fNeN`, so the Turnstile checkbox is clickable). When the
+  frame-qualified `fNeN` — main-frame refs may carry an `fN` prefix after
+  navigations too — so the Turnstile checkbox is clickable). When the
   widget is rendered but absent from the aria snapshot (closed shadow DOM /
   unevaluable iframe — the real rutracker.org Turnstile case), the agent
   falls back to `browser_act` `click_at` with viewport pixel coordinates read

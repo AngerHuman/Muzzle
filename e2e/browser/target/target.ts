@@ -50,6 +50,14 @@
  *                    type="text" (proves the screenshot disclosure protection:
  *                    browser_screenshot is blocked while the password is
  *                    revealed, and succeeds once it is hidden again)
+ *  - GET  /mirror    round-3 E38 fixture: a password input whose value page
+ *                    JS copies into a visible <span> on every input event.
+ *                    After browser_fill_secret the filled password is mirrored
+ *                    into RENDERED TEXT, so browser_snapshot must be refused
+ *                    with snapshot_blocked_sensitive (and never contain the
+ *                    password) exactly like browser_screenshot is blocked with
+ *                    screenshot_blocked_sensitive; navigating away clears the
+ *                    protection and the snapshot succeeds again
  *  - POST /api/login JSON login endpoint for the /inline page (401 on bad
  *                    credentials, 200 + session cookie on success)
  *
@@ -303,6 +311,26 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
         // e2e: inline error without navigation, Show-password toggle.
         res.setHeader("content-type", "text/html");
         res.end(inlinePage);
+      } else if (req.method === "GET" && req.url === "/mirror") {
+        // Round-3 E38 fixture: the page copies the filled password into a
+        // visible <span> on every input event. Playwright's fill dispatches
+        // an input event, so after browser_fill_secret the password is
+        // mirrored into RENDERED TEXT — the snapshot reveal scan must refuse
+        // the snapshot closed (snapshot_blocked_sensitive) instead of
+        // returning the plaintext, exactly like the screenshot channel.
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><body>` +
+            `<h1>Mirror login</h1>` +
+            `<input id="pass" type="password" autocomplete="current-password" aria-label="Password" />` +
+            `<span id="mirror"></span>` +
+            `<script>` +
+            `document.getElementById("pass").addEventListener("input", function () {` +
+            `  document.getElementById("mirror").textContent = this.value;` +
+            `});` +
+            `</script>` +
+            `</body></html>`,
+        );
       } else if (req.method === "POST" && req.url === "/api/login") {
         // JSON login endpoint for the /inline page. 401 on bad credentials
         // (the page shows an inline error WITHOUT navigating), 200 + session

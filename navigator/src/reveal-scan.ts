@@ -96,6 +96,36 @@ export interface RevealScanResult {
 }
 
 /**
+ * Node-side mirror of revealScanOp's in-page `matches()` predicate, used by
+ * the snapshot path as a string-level backstop on the captured (and
+ * value-redacted) snapshot text: a line that contains an injected password
+ * refuses the snapshot even when the DOM walk found nothing (e.g. the page
+ * put the password into an aria-label/accessible name, which is attributes
+ * rather than rendered text and therefore invisible to the DOM scan but
+ * present in the aria capture).
+ *
+ * Semantics are IDENTICAL to the in-page predicate — keep the two in sync:
+ * - exact match (candidate === password) detects any password regardless of
+ *   length;
+ * - substring match (candidate contains password) requires password length
+ *   >= 4 to avoid tiny-string false positives.
+ *
+ * The minimum length (4) is duplicated as an inline literal inside
+ * revealScanOp (serialized-function contract); this node-side copy is a
+ * plain module binding. The vm serialization tests in reveal-scan.test.ts
+ * pin the in-page literal; the unit tests below pin this one.
+ */
+export function textContainsInjectedPassword(candidate: string, passwords: string[]): boolean {
+  if (candidate === "") return false;
+  for (const p of passwords) {
+    if (typeof p !== "string" || p.length === 0) continue;
+    if (candidate === p) return true; // exact match, any length
+    if (p.length >= 4 && candidate.includes(p)) return true;
+  }
+  return false;
+}
+
+/**
  * Global key of the closed-shadow-root registry installed by
  * installClosedShadowRegistry. Fixed (not random) because both the init
  * script and this serialized scan must agree on it; the property is defined
