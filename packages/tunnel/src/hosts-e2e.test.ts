@@ -305,10 +305,10 @@ function makeHub(link: Link, overrides: HubOverrides = {}): HubRig {
       const impl = overrides.auth?.onHello;
       return impl !== undefined ? impl(id, hello, tunnel) : { ok: true, welcome: makeWelcome() };
     },
-    onAttest: async (id, attest) => {
+    onAttest: async (id, attest, tunnel) => {
       counters.onAttest++;
       const impl = overrides.auth?.onAttest;
-      return impl !== undefined ? impl(id, attest) : { ok: true, ready: makeReady() };
+      return impl !== undefined ? impl(id, attest, tunnel) : { ok: true, ready: makeReady() };
     },
   };
   const onEnrollImpl = overrides.auth?.onEnroll;

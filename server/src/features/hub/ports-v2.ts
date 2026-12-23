@@ -402,6 +402,85 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
    */
   const sessionIdsByTunnel = new WeakMap<Tunnel, string>();
 
+  // ---------------------------------------------------------------------------
+  // Staged admission state (F01: admission is a transaction)
+  // ---------------------------------------------------------------------------
+  //
+  // DB mutations that the handshake used to apply inline (liveness stamps,
+  // posture, binary version) are staged in per-tunnel memory and committed
+  // only when the domain admission accepts the session (`onAdmitted` →
+  // `hub.admit()` returns "accept"). A tunnel that never reaches admission
+  // (`onAdmissionFailed`, `onConflict`, or a domain-level conflict) has its
+  // staged state discarded: a failed handshake or an ephemeral pre-HELLO op
+  // must not mutate live exclave identity, rotation or posture.
+  //
+  // Cert promotion is NOT staged: `resolvePeer` is truly read-only, and the
+  // promotion runs at commit time against the admitted tunnel's own
+  // `peer.fingerprint`. The SQL guard `WHERE id = ? AND next_cert_fingerprint
+  // = ?` makes it a no-op unless that exact fingerprint is the pending next
+  // cert — so a connection that resolved via the current or previous
+  // fingerprint can never promote a different connection's next cert.
+
+  /**
+   * The DB mutations staged for one tunnel during the handshake. Committed
+   * in `onAdmitted` after the domain accepts, discarded in
+   * `onAdmissionFailed`/`onConflict`/`onClosed`.
+   */
+  interface StagedAdmission {
+    /** Liveness stamp from `onAttest`, with the pins hash. */
+    touchSeen?: { pinsHash?: string };
+    /** Posture JSON from `onAttest` (already size-checked). */
+    postureJson?: string;
+    /** Product version from `onAttest` (already validated). */
+    binaryVersion?: string;
+  }
+
+  /** Staged mutations keyed by the tunnel they belong to. */
+  const stagedByTunnel = new Map<Tunnel, StagedAdmission>();
+
+  function stageFor(tunnel: Tunnel): StagedAdmission {
+    let staged = stagedByTunnel.get(tunnel);
+    if (staged === undefined) {
+      staged = {};
+      stagedByTunnel.set(tunnel, staged);
+    }
+    return staged;
+  }
+
+  /** Discards every staged mutation for a tunnel that will never be admitted. */
+  function discardStaged(tunnel: Tunnel): void {
+    stagedByTunnel.delete(tunnel);
+    sessionIdsByTunnel.delete(tunnel);
+  }
+
+  /**
+   * Commits every staged mutation for an admitted tunnel, atomically. Runs
+   * inside `onAdmitted` only AFTER `hub.admit()` returned "accept" — the
+   * kernel already wrote READY successfully and the domain slot accepted the
+   * session, so the transaction commits. The cert promotion rides the
+   * admitted tunnel's own `peer.fingerprint`, guarded by
+   * `next_cert_fingerprint = ?` in the SQL UPDATE: a no-op unless this
+   * connection presented the pending next cert.
+   */
+  function commitStaged(exclaveId: ExclaveId, tunnel: Tunnel, peer: PeerIdentity): void {
+    const staged = stagedByTunnel.get(tunnel);
+    stagedByTunnel.delete(tunnel);
+    db.transaction(() => {
+      if (peer.fingerprint) {
+        promoteNextCertFingerprint(db, exclaveId, peer.fingerprint, config.updateCertGraceMs);
+      }
+      if (staged?.touchSeen !== undefined) {
+        touchExclaveSeen(db, exclaveId, undefined, staged.touchSeen.pinsHash);
+      }
+      if (staged?.postureJson !== undefined) {
+        updateExclavePosture(db, exclaveId, staged.postureJson);
+      }
+      if (staged?.binaryVersion !== undefined) {
+        updateExclaveBinaryVersion(db, exclaveId, staged.binaryVersion);
+      }
+    })();
+  }
+
   function connectionFor(
     exclaveId: ExclaveId,
     tunnel: Tunnel,
@@ -440,6 +519,14 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // exclave (`docs/design/self-update.md`): the current identity, the
       // rebuilt one waiting for its first handshake, and the previous one
       // inside its grace window (a host that fell back to `.prev`).
+      //
+      // F01: this port is truly READ-ONLY — it stages nothing. The cert
+      // promotion runs at commit time in `commitStaged` against the admitted
+      // tunnel's own `peer.fingerprint` (SQL-guarded by
+      // `next_cert_fingerprint = ?`), and the liveness stamp is staged by
+      // `onAttest`. A connection that fails the handshake, loses the slot
+      // arbitration or takes the ephemeral pre-HELLO op path must not mutate
+      // live exclave state.
       const resolved = peer.fingerprint
         ? resolveExclaveByCertFingerprint(db, peer.fingerprint)
         : undefined;
@@ -455,20 +542,6 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         return { ok: false, code: 4403, reason: "revoked" };
       }
 
-      // The rebuilt binary's first successful handshake promotes its identity:
-      // from here on this certificate is `cert_fingerprint`, and the one it
-      // replaced keeps working until the grace window closes — the rollback
-      // path. Guarded by `next_cert_fingerprint`, so two racing handshakes
-      // promote once; the revoked check above has already run.
-      if (resolved.match === "next" && peer.fingerprint) {
-        promoteNextCertFingerprint(db, exclave.id, peer.fingerprint, config.updateCertGraceMs);
-      }
-
-      // Stamped only after the revoked check: a revoked exclave must not
-      // update last_seen_at. The remote address travels with the
-      // `PeerIdentity` the kernel hands to `onAdmitted`/`onConflict`, so no
-      // side table is needed here.
-      touchExclaveSeen(db, exclave.id);
       return { ok: true, exclaveId: exclave.id };
     },
 
@@ -501,7 +574,15 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       };
     },
 
-    async onAttest(exclaveId: ExclaveId, attest) {
+    async onAttest(exclaveId: ExclaveId, attest, tunnel: Tunnel) {
+      // F01: every DB mutation below is STAGED in per-tunnel memory and
+      // committed only in `onAdmitted` after `hub.admit()` accepts — the
+      // kernel's READY write succeeded and the domain admitted the session.
+      // A rejected attest, a lost slot arbitration, a failed READY write or
+      // a domain-level conflict discards the staged state via
+      // `onAdmissionFailed`/`onConflict` without touching the DB.
+      const staged = stageFor(tunnel);
+
       // Rotation-gate attestation: the binary reports the fingerprints of the
       // server-pin set baked into it. Malformed entries are dropped; a fully
       // valid set is hashed for the rotation gate.
@@ -509,7 +590,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         attest.pins.length > 0 && attest.pins.every((pin) => SHA256_HEX_RE.test(pin))
           ? pinsHashOfFingerprints(attest.pins)
           : undefined;
-      touchExclaveSeen(db, exclaveId, undefined, pinsHash);
+      staged.touchSeen = { pinsHash };
 
       // Posture persistence (Step 0.3): a non-empty plain object is stored as
       // JSON when it fits the cap. An empty `{}` (what the current binaries
@@ -522,7 +603,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         const postureJson = JSON.stringify(posture);
         const postureBytes = Buffer.byteLength(postureJson, "utf8");
         if (postureBytes <= MAX_POSTURE_BYTES) {
-          updateExclavePosture(db, exclaveId, postureJson);
+          staged.postureJson = postureJson;
         } else {
           console.warn(
             `[muzzle-server] attest posture for exclave ${exclaveId} is ${postureBytes} bytes ` +
@@ -545,7 +626,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             `${attestedVersion.issues[0]?.message ?? "is invalid"}; ignored`,
         );
       } else if (attestedVersion.value.binaryVersion !== undefined) {
-        updateExclaveBinaryVersion(db, exclaveId, attestedVersion.value.binaryVersion);
+        staged.binaryVersion = attestedVersion.value.binaryVersion;
       }
 
       return {
@@ -727,11 +808,21 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           decision = hub.admit(connection);
         }
         if (decision.type === "conflict") {
+          // F01: the domain refused admission even after eviction. The
+          // kernel already sent READY, but the domain never accepted the
+          // session — discard the staged handshake mutations instead of
+          // committing them.
           console.warn(
             `[muzzle-server] session conflict after eviction:` +
               ` exclave ${exclaveId} could not be admitted`,
           );
+          discardStaged(tunnel);
+          return;
         }
+        // F01: the domain accepted the session — this is the transaction's
+        // commit point. Apply every staged DB mutation atomically, including
+        // the cert promotion guarded by the admitted peer's own fingerprint.
+        commitStaged(exclaveId, tunnel, peer);
       });
     },
 
@@ -745,9 +836,11 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     onConflict(exclaveId: ExclaveId, _existing: Tunnel, challenger: Tunnel, peer: PeerIdentity) {
       const occurredAt = new Date().toISOString();
       recordConflict(db, exclaveId, occurredAt);
-      // The challenger lost the slot and never admitted a session: drop the
-      // welcome id it minted, so the map holds live tunnels only.
-      sessionIdsByTunnel.delete(challenger);
+      // F01: the challenger lost the slot and never admitted a session.
+      // Discard every staged handshake mutation (liveness, posture, binary
+      // version) — a rejected duplicate must not mutate live exclave state
+      // — and drop the welcome id it minted.
+      discardStaged(challenger);
 
       const record = getExclaveRecord(db, exclaveId, hub);
       if (!record) return;
@@ -762,7 +855,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     onClosed(exclaveId: ExclaveId, tunnel: Tunnel, info) {
       const connection = connections.get(tunnel);
       connections.delete(tunnel);
-      sessionIdsByTunnel.delete(tunnel);
+      // Defensive: an admitted tunnel's staged state was already committed
+      // and cleared by `onAdmitted`; this catches any leftover.
+      discardStaged(tunnel);
       // Drop the reverse index only when the closing tunnel is still the
       // indexed one: a superseded tunnel's late close must not un-index the
       // replacement that already took the slot.
@@ -773,6 +868,14 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       appContext.run(connection.identity.ctx, () => {
         hub.closed(connection, closeReasonFor(info.code, info.reason));
       });
+    },
+
+    onAdmissionFailed(_exclaveId: ExclaveId, tunnel: Tunnel, _peer: PeerIdentity) {
+      // F01: the tunnel resolved an identity but never reached admission
+      // (handshake timeout, phase violation, rejected attest, failed READY
+      // write, ephemeral pre-HELLO op). Discard every staged handshake
+      // mutation — nothing was committed to the domain.
+      discardStaged(tunnel);
     },
   };
 
