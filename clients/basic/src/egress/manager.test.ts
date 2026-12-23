@@ -900,6 +900,53 @@ describe("egressOptionsFromEnv", () => {
       READY_TIMEOUT_MS,
     );
   });
+
+  test("production gate: NODE_ENV=production refuses ALLOW_PRIVATE_TARGETS=1 without the allowance", () => {
+    expect(() =>
+      egressOptionsFromEnv({
+        NODE_ENV: "production",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }),
+    ).toThrow(/MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS/);
+    expect(() =>
+      egressOptionsFromEnv({
+        NODE_ENV: "production",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }),
+    ).toThrow(/MUZZLE_ALLOW_INSECURE_KNOBS/);
+  });
+
+  test("production gate: the explicit harness allowance lifts the production refusal", () => {
+    const opts = egressOptionsFromEnv({
+      NODE_ENV: "production",
+      MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      MUZZLE_ALLOW_INSECURE_KNOBS: "1",
+    });
+    expect(opts.allowPrivateTargets).toBe(true);
+  });
+
+  test("production gate: dev/test modes never refuse the knob", () => {
+    expect(
+      egressOptionsFromEnv({ MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1" }).allowPrivateTargets,
+    ).toBe(true);
+    expect(
+      egressOptionsFromEnv({
+        NODE_ENV: "test",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }).allowPrivateTargets,
+    ).toBe(true);
+    expect(
+      egressOptionsFromEnv({
+        NODE_ENV: "development",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }).allowPrivateTargets,
+    ).toBe(true);
+  });
+
+  test("production gate: production without the knob enabled starts clean", () => {
+    expect(() => egressOptionsFromEnv({ NODE_ENV: "production" })).not.toThrow();
+    expect(egressOptionsFromEnv({ NODE_ENV: "production" }).allowPrivateTargets).toBe(false);
+  });
 });
 
 describe.skipIf(!hasOpenssl)("EgressManager teardown robustness (crash defense)", () => {

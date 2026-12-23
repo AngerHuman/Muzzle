@@ -1,17 +1,19 @@
 /**
  * Unit tests for the per-session loopback CONNECT proxy
- * (navigator/src/connect-proxy.ts): method/authority/auth rejections,
- * forwarding of every well-formed authenticated CONNECT to openStream (port
- * enforcement is the exclave policy dialer's job at the far end), the
- * fail-closed browser-facing status mapping for openStream failures
+ * (navigator/src/connect-proxy.ts): method/authority/auth rejections, the
+ * node:http front-end parse failures (malformed request line → 400, header
+ * overflow → 431), forwarding of every well-formed authenticated CONNECT to
+ * openStream (port enforcement is the exclave policy dialer's job at the far
+ * end), the fail-closed browser-facing status mapping for openStream failures
  * (exact status lines, safe default for unmapped codes, never an invalid
- * status line), and the raw pipe
- * (backpressure + half-close) once a stream is established. The tunnel
- * stream is an injected fake (a loopback echo server), so no ingress or
- * browser is involved.
+ * status line), the AbortSignal cancel when the browser socket dies mid-open,
+ * and the raw pipe (backpressure + half-close) once a stream is established.
+ * The tunnel stream is an injected fake (a loopback echo server), so no
+ * ingress or browser is involved.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import net from "node:net";
+import type { Duplex } from "node:stream";
 import { EgressOpenError } from "@muzzle/protocol/egress-policy";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 
@@ -140,6 +142,19 @@ describe("connect-proxy rejections", () => {
     } finally {
       openError = null;
     }
+  });
+
+  test("a malformed request line is 400 (node:http clientError path)", async () => {
+    const res = await rawRequest("garbage line here\r\n\r\n");
+    expect(res.status).toBe(400);
+    res.socket.destroy();
+  });
+
+  test("a head over the 16 KiB cap is 431 (node:http header overflow path)", async () => {
+    const bigHeader = `CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Pad: ${"a".repeat(17 * 1024)}\r\n\r\n`;
+    const res = await rawRequest(bigHeader);
+    expect(res.status).toBe(431);
+    res.socket.destroy();
   });
 });
 
@@ -377,6 +392,40 @@ describe("connect-proxy open timeout", () => {
       res.socket.destroy();
     } finally {
       await proxyFast.stop();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AbortSignal — browser socket death cancels the in-flight openStream claim
+// ---------------------------------------------------------------------------
+
+describe("connect-proxy abort on browser close", () => {
+  test("a browser socket that dies mid-open aborts the in-flight openStream claim", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const proxyAbort = await serveConnectProxy({
+      username: USERNAME,
+      password: PASSWORD,
+      openStream: (_host, _port, signal) => {
+        capturedSignal = signal;
+        // Never resolves: the claim stays in flight until the abort fires.
+        return new Promise<Duplex>(() => {});
+      },
+      openTimeoutMs: 10_000,
+    });
+    try {
+      const sock = net.connect({ host: "127.0.0.1", port: proxyAbort.port });
+      await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+      sock.write(connectRequest("example.com:443", AUTH));
+      // Wait until openStream has been called with its signal.
+      await new Promise((r) => setTimeout(r, 100));
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal?.aborted).toBe(false);
+      sock.destroy();
+      await new Promise((r) => setTimeout(r, 100));
+      expect(capturedSignal?.aborted).toBe(true);
+    } finally {
+      await proxyAbort.stop();
     }
   });
 });

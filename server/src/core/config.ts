@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 import { DEFAULT_EXCLAVE_TCP_PORT, MAX_PORT } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
@@ -121,7 +122,12 @@ export interface ServerConfig {
   navigatorToken?: string;
   /** CA cert file path for the HTTPS navigator control channel (self-signed). */
   navigatorCaCert?: string;
-  /** Dev-only opt-in to allow plaintext HTTP navigator URL without CA cert. Default false. */
+  /**
+   * Dev-only opt-in to allow plaintext HTTP navigator URL without CA cert.
+   * Default false. REFUSED at startup under NODE_ENV=production unless the
+   * explicit dev/test harness allowance (MUZZLE_ALLOW_INSECURE_KNOBS=1) is
+   * set — see @muzzle/protocol/insecure-knobs.
+   */
   browserAllowInsecureNavigator: boolean;
   /**
    * Host the EXCLAVE dials for the navigator egress ingress (TLS :9444).
@@ -177,6 +183,9 @@ export interface ServerConfig {
   /**
    * POC-only: pass ignoreHTTPSErrors to navigator contexts (self-signed test
    * targets). Default false — production targets must present valid TLS.
+   * REFUSED at startup under NODE_ENV=production unless the explicit dev/test
+   * harness allowance (MUZZLE_ALLOW_INSECURE_KNOBS=1) is set — see
+   * @muzzle/protocol/insecure-knobs.
    */
   browserIgnoreHTTPSErrors: boolean;
 }
@@ -485,6 +494,20 @@ function boolEnv(raw: string | undefined): boolean {
   return raw === "1" || lower === "true" || lower === "yes";
 }
 
+/** A "0"/"1" flag env value (DTO-parsed); blank/absent/junk reads as unset. */
+class FlagEnvDto extends Validator {
+  @IsIn(["0", "1"])
+  @IsString()
+  @IsOptional()
+  value?: string;
+}
+
+/** DTO-parsed "0"/"1" flag (used for the insecure-knob harness allowance). */
+function flagEnv(raw: string | undefined): boolean {
+  const result = FlagEnvDto.validate({ value: raw });
+  return result.ok && result.value.value === "1";
+}
+
 /**
  * Reads the current env name, falling back to the pre-exclave one for a
  * deprecation window. The fallback warns instead of failing so an upgraded
@@ -538,6 +561,34 @@ export function loadConfig(
     certAlgEnv("MUZZLE_EXCLAVE_CERT_ALG", env.MUZZLE_EXCLAVE_CERT_ALG, "ml-dsa-65");
   const { password, passwordSource } = resolvePassword(env, overrides);
   const isProd = (env.NODE_ENV ?? "development") === "production";
+  // Resolved insecure-knob values, hoisted so the production gate below can
+  // see them — the gate runs on the RESOLVED value (override or env).
+  const browserAllowInsecureNavigator =
+    overrides.browserAllowInsecureNavigator ?? boolEnv(env.MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR);
+  const browserIgnoreHTTPSErrors =
+    overrides.browserIgnoreHTTPSErrors ?? boolEnv(env.MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS);
+  // Production gate for the test-only/insecure browser knobs (shared policy:
+  // @muzzle/protocol/insecure-knobs). NODE_ENV=production + an enabled knob
+  // + no explicit dev/test harness allowance fails Hub startup loudly,
+  // before any listener binds. Dev/test modes never refuse.
+  const insecureKnobAllowance = flagEnv(env[INSECURE_KNOB_ALLOWANCE_ENV]);
+  const knobRefusals = [
+    insecureKnobRefusal({
+      knob: "MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR",
+      enabled: browserAllowInsecureNavigator,
+      production: isProd,
+      allowance: insecureKnobAllowance,
+    }),
+    insecureKnobRefusal({
+      knob: "MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS",
+      enabled: browserIgnoreHTTPSErrors,
+      production: isProd,
+      allowance: insecureKnobAllowance,
+    }),
+  ].filter((refusal): refusal is string => refusal !== null);
+  if (knobRefusals.length > 0) {
+    throw new Error(knobRefusals.join("; "));
+  }
   const corsRaw =
     env.MUZZLE_CORS_ORIGIN ?? (isProd ? "" : "http://localhost:3000,http://localhost:5173");
   const heartbeatIntervalMs =
@@ -650,9 +701,7 @@ export function loadConfig(
     navigatorUrl: overrides.navigatorUrl ?? trimmedEnv(env.MUZZLE_NAVIGATOR_URL),
     navigatorToken: overrides.navigatorToken ?? trimmedEnv(env.MUZZLE_NAVIGATOR_TOKEN),
     navigatorCaCert: overrides.navigatorCaCert ?? trimmedEnv(env.MUZZLE_NAVIGATOR_CA_CERT),
-    browserAllowInsecureNavigator:
-      overrides.browserAllowInsecureNavigator ??
-      boolEnv(env.MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR),
+    browserAllowInsecureNavigator,
     browserEgressIngressHost:
       overrides.browserEgressIngressHost ?? trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_HOST),
     browserEgressIngressPort:
@@ -681,7 +730,6 @@ export function loadConfig(
     browserMaxSessionsPerExclave:
       overrides.browserMaxSessionsPerExclave ??
       positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 1),
-    browserIgnoreHTTPSErrors:
-      overrides.browserIgnoreHTTPSErrors ?? boolEnv(env.MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS),
+    browserIgnoreHTTPSErrors,
   };
 }

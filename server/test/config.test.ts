@@ -582,3 +582,61 @@ describe("configuration", () => {
     );
   });
 });
+
+describe("insecure-knob production gate (shared policy: @muzzle/protocol/insecure-knobs)", () => {
+  test("NODE_ENV=production refuses MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS=1 without the allowance", () => {
+    expect(() =>
+      loadConfig({}, { NODE_ENV: "production", MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1" }),
+    ).toThrow(/MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS/);
+    expect(() =>
+      loadConfig({}, { NODE_ENV: "production", MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1" }),
+    ).toThrow(/MUZZLE_ALLOW_INSECURE_KNOBS/);
+  });
+
+  test("NODE_ENV=production refuses MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 without the allowance", () => {
+    expect(() =>
+      loadConfig({}, { NODE_ENV: "production", MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR: "1" }),
+    ).toThrow(/MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR/);
+  });
+
+  test("the gate runs on the RESOLVED value: a production env refuses an enabled override too", () => {
+    expect(() =>
+      loadConfig({ browserIgnoreHTTPSErrors: true }, { NODE_ENV: "production" }),
+    ).toThrow(/MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS/);
+  });
+
+  test("the explicit harness allowance lifts the production refusal", () => {
+    const config = loadConfig(
+      {},
+      {
+        NODE_ENV: "production",
+        MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1",
+        MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR: "1",
+        MUZZLE_ALLOW_INSECURE_KNOBS: "1",
+      },
+    );
+    expect(config.browserIgnoreHTTPSErrors).toBe(true);
+    expect(config.browserAllowInsecureNavigator).toBe(true);
+  });
+
+  test("dev/test modes never refuse the knobs", () => {
+    for (const nodeEnv of [undefined, "development", "test"]) {
+      const config = loadConfig(
+        {},
+        {
+          ...(nodeEnv !== undefined ? { NODE_ENV: nodeEnv } : {}),
+          MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1",
+          MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR: "1",
+        },
+      );
+      expect(config.browserIgnoreHTTPSErrors).toBe(true);
+      expect(config.browserAllowInsecureNavigator).toBe(true);
+    }
+  });
+
+  test("production without the knobs enabled loads clean", () => {
+    const config = loadConfig({}, { NODE_ENV: "production" });
+    expect(config.browserIgnoreHTTPSErrors).toBe(false);
+    expect(config.browserAllowInsecureNavigator).toBe(false);
+  });
+});
