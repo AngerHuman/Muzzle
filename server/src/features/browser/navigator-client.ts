@@ -102,10 +102,14 @@ export interface NavigatorFillSecretResult {
 }
 
 export interface NavigatorAct {
-  action: "click" | "fill" | "type" | "press";
+  action: "click" | "fill" | "type" | "press" | "click_at";
   ref?: string;
   text?: string;
   key?: string;
+  /** Viewport pixel x coordinate (click_at only; the navigator bounds-checks it against the live viewport). */
+  x?: number;
+  /** Viewport pixel y coordinate (click_at only). */
+  y?: number;
 }
 
 export interface NavigatorFillSecret {

@@ -31,11 +31,15 @@ import {
   IsBoolean,
   IsDefined,
   IsIn,
+  IsInt,
   IsOptional,
   IsString,
   Matches,
+  Max,
   MaxLength,
+  Min,
   STRICT_VALIDATE_OPTIONS,
+  ValidateIf,
   Validator,
 } from "@muzzle/validator";
 import type { BrowserAction, BrowserScreenshotResult } from "../api";
@@ -55,6 +59,14 @@ const URL_MESSAGE = "url must be an https:// URL without credentials";
 const SECRET_KEY_MESSAGE = `secretKey must be 1-${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
 const ROOT_MESSAGE = "arguments must be an object";
+
+/**
+ * Absolute cap for one `click_at` viewport coordinate — a wire-shape bound
+ * only; the navigator fail-closes against the live viewport (the real bound).
+ */
+const MAX_CLICK_COORD = 100_000;
+const COORD_MESSAGE = `x/y must be non-negative integer viewport coordinates (0..${MAX_CLICK_COORD})`;
+const ACTIONS_MESSAGE = "action must be one of click, fill, type, press, click_at";
 
 class SessionIdDto extends Validator {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
@@ -88,18 +100,23 @@ class ActDto extends Validator {
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
 
-  @IsIn(["click", "fill", "type", "press"], "action must be one of click, fill, type, press")
-  @IsString("action must be one of click, fill, type, press")
+  @IsIn(["click", "fill", "type", "press", "click_at"], ACTIONS_MESSAGE)
+  @IsString(ACTIONS_MESSAGE)
   action: BrowserAction;
 
-  // ref is REQUIRED for all four actions (mirror of the navigator's ActDto):
-  // every whitelisted action targets an aria ref from a previous snapshot.
+  // ref is REQUIRED for click/fill/type/press (mirror of the navigator's
+  // ActDto): every ref-targeting action addresses an aria ref from a previous
+  // snapshot. FORBIDDEN for click_at, which targets viewport coordinates x/y
+  // instead — @ValidateIf (bottom-most, so it runs first) skips the ref checks
+  // when the action is click_at; the companion rule below rejects a ref that
+  // is present together with click_at.
   // Decorator order is bottom-up: @IsDefined sits closest to the field so an
   // absent ref fails with the required-message before @IsString sees it.
   @Matches(REF_RE, REF_MESSAGE)
   @IsString(REF_MESSAGE)
-  @IsDefined("ref is required for every browser_act action (click/fill/type/press)")
-  ref: string;
+  @IsDefined("ref is required for click/fill/type/press (click_at takes x/y instead)")
+  @ValidateIf((o) => o.action !== "click_at")
+  ref?: string;
 
   @MaxLength(4096, "text must be at most 4096 characters")
   @IsString("text must be a string")
@@ -110,6 +127,25 @@ class ActDto extends Validator {
   @IsString("key must be a string")
   @IsOptional()
   key?: string;
+
+  // Viewport pixel x coordinate for click_at (top-left origin); REQUIRED for
+  // click_at, unchecked (but rejected by the companion rule) for the ref
+  // actions — @ValidateIf runs first and stops the chain when the action is
+  // not click_at.
+  @Max(MAX_CLICK_COORD, COORD_MESSAGE)
+  @Min(0, COORD_MESSAGE)
+  @IsInt(COORD_MESSAGE)
+  @IsDefined("x is required for click_at")
+  @ValidateIf((o) => o.action === "click_at")
+  x?: number;
+
+  // Viewport pixel y coordinate for click_at — same rules as x.
+  @Max(MAX_CLICK_COORD, COORD_MESSAGE)
+  @Min(0, COORD_MESSAGE)
+  @IsInt(COORD_MESSAGE)
+  @IsDefined("y is required for click_at")
+  @ValidateIf((o) => o.action === "click_at")
+  y?: number;
 
   static override readonly validateOptions: CompileOptions = {
     ...STRICT_VALIDATE_OPTIONS,
@@ -142,16 +178,37 @@ class FillSecretDto extends Validator {
   };
 }
 
-/** Domain logic on top of the DTO shapes (mirrors the Hub's companion rule). */
-function actCompanionsOk(action: string, ref?: string, text?: string, key?: string): boolean {
+/**
+ * Domain logic on top of the DTO shapes (mirrors the Hub's companion rule).
+ * click_at is the coordinate fallback for elements rendered but absent from
+ * the aria snapshot (shadow-DOM / unevaluable challenge widgets): it needs
+ * x+y and no ref/text/key. The ref actions must not carry x/y (they were
+ * unknown keys — rejected by the strict options — before click_at existed).
+ */
+function actCompanionsOk(
+  action: string,
+  ref?: string,
+  text?: string,
+  key?: string,
+  x?: number,
+  y?: number,
+): boolean {
   switch (action) {
     case "click":
-      return ref !== undefined;
+      return ref !== undefined && x === undefined && y === undefined;
     case "fill":
     case "type":
-      return ref !== undefined && text !== undefined;
+      return ref !== undefined && text !== undefined && x === undefined && y === undefined;
     case "press":
-      return ref !== undefined && key !== undefined;
+      return ref !== undefined && key !== undefined && x === undefined && y === undefined;
+    case "click_at":
+      return (
+        x !== undefined &&
+        y !== undefined &&
+        ref === undefined &&
+        text === undefined &&
+        key === undefined
+      );
     default:
       return false;
   }
@@ -275,33 +332,40 @@ export class BrowserSnapshotTool extends Tool {
 }
 
 /**
- * `browser_act` — one whitelisted action on a snapshot ref: click, fill, type
- * or press. No arbitrary selectors, no evaluate, no raw CDP.
+ * `browser_act` — one whitelisted action: click/fill/type/press on a snapshot
+ * ref, or click_at at viewport pixel coordinates. No arbitrary selectors, no
+ * evaluate, no raw CDP.
  */
 export class BrowserActTool extends Tool {
   name = "browser_act";
   description =
-    "Perform one action on a snapshot ref (eN from browser_snapshot, or fNeN inside an iframe): " +
-    "click (ref), fill (ref+text), type (ref+text), press (ref+key). " +
+    "Perform one whitelisted action on a browser session: " +
+    "click (ref), fill (ref+text), type (ref+text), press (ref+key) on a snapshot ref " +
+    "(eN from browser_snapshot, or fNeN inside an iframe), or click_at (x+y) at viewport " +
+    "pixel coordinates (top-left origin, within the current viewport). " +
     "Action-only whitelist — no arbitrary selectors, no JavaScript evaluation. " +
+    "Prefer ref clicks; use click_at as the fallback when an element is rendered " +
+    "(e.g. a challenge widget in a shadow DOM or an unevaluable iframe, like the " +
+    "Cloudflare Turnstile checkbox) but absent from the aria snapshot, so no ref exists — " +
+    "read its position from a browser_snapshot box or a browser_screenshot. " +
     "Returns {ok, url, title, urlChanged}: the page state after the action. " +
     "A click-initiated navigation may still be in flight when urlChanged is read — " +
     "take a browser_snapshot to observe the result. " +
     "Use this to complete anti-bot challenges yourself (e.g. click the Turnstile " +
-    '"Verify you are human" checkbox ref) — there is no human-takeover flow.';
+    '"Verify you are human" checkbox) — there is no human-takeover flow.';
   inputSchema = {
     type: "object",
     properties: {
       sessionId: { type: "string", description: "Session id from browser_open" },
       action: {
         type: "string",
-        enum: ["click", "fill", "type", "press"],
+        enum: ["click", "fill", "type", "press", "click_at"],
         description: "The action to perform",
       },
       ref: {
         type: "string",
         description:
-          "Snapshot ref from browser_snapshot; required for all actions. Main-frame refs look like e12; refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2",
+          "Snapshot ref from browser_snapshot; required for click/fill/type/press (not allowed for click_at). Main-frame refs look like e12; refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2",
       },
       text: {
         type: "string",
@@ -311,20 +375,31 @@ export class BrowserActTool extends Tool {
         type: "string",
         description: "Key name for press (e.g. Enter, Tab)",
       },
+      x: {
+        type: "integer",
+        description:
+          "Viewport pixel x coordinate for click_at (top-left origin); required for click_at only, must be inside the current viewport",
+      },
+      y: {
+        type: "integer",
+        description:
+          "Viewport pixel y coordinate for click_at (top-left origin); required for click_at only, must be inside the current viewport",
+      },
     },
-    required: ["sessionId", "action", "ref"],
+    required: ["sessionId", "action"],
   };
 
   async execute(input: unknown) {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, action, ref, text, key } = validated.value;
-    if (!actCompanionsOk(action, ref, text, key)) {
+    const { sessionId, action, ref, text, key, x, y } = validated.value;
+    if (!actCompanionsOk(action, ref, text, key, x, y)) {
       throw new Error(
-        "Invalid input: click needs ref; fill/type need ref+text; press needs ref+key.",
+        "Invalid input: click needs ref; fill/type need ref+text; press needs ref+key; " +
+          "click_at needs x+y and no ref/text/key.",
       );
     }
-    return await this.api.browserAct(sessionId, { action, ref, text, key });
+    return await this.api.browserAct(sessionId, { action, ref, text, key, x, y });
   }
 }
 

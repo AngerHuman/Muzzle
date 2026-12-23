@@ -539,6 +539,17 @@ internal op result — see "The grant and its lifecycle") ·
 `fNeN` inside iframes) + `challenge` ·
 `browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` →
 `{ok, url, title, urlChanged}` (post-action state) ·
+`browser.act {sessionId, action: click_at, x, y}` → `{ok, url, title, urlChanged}`
+— the coordinate fallback: `x`/`y` are viewport pixel coordinates (top-left
+origin, non-negative integers capped at 100000 on the wire), the navigator
+fail-closes (`click_at_out_of_viewport`) when they fall outside the live
+viewport (`page.viewportSize()`, or `window.innerWidth/Height` under
+camoucat's noViewport launch, where the spoofed window IS the viewport), and
+executes a plain `page.mouse.click(x, y)` bounded
+by the same act timeout + backstop taint as every other action. Use it when an
+element is rendered but absent from the aria snapshot (a challenge widget in
+a closed shadow root / unevaluable iframe, e.g. the Cloudflare Turnstile
+checkbox on rutracker.org) — prefer ref clicks whenever a ref exists ·
 `browser.fill_secret {sessionId, secretKey, ref?, field?}` → the filled field
 NAMES, never values, plus `status` (`filled` / `no_form` / `challenge`) ·
 `browser.screenshot {sessionId}` → an artifact descriptor
@@ -595,15 +606,15 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                  | Args                                     | Returns                                           |
-| --------------------- | ---------------------------------------- | ------------------------------------------------- |
-| `browser_open`        | `{}`                                     | `{sessionId}`                                     |
-| `browser_navigate`    | `{sessionId, url}`                       | `{url, title, challenge?}`                        |
-| `browser_snapshot`    | `{sessionId}`                            | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs) |
-| `browser_act`         | `{sessionId, action, ref?, text?, key?}` | `{ok, url?, title?, urlChanged?}`                 |
-| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`   | `{filled, status?, challenge?}`                   |
-| `browser_screenshot`  | `{sessionId}`                            | MCP `image` content block (JPEG)                  |
-| `browser_close`       | `{sessionId}`                            | `{ok: true}`                                      |
+| Tool                  | Args                                             | Returns                                           |
+| --------------------- | ------------------------------------------------ | ------------------------------------------------- |
+| `browser_open`        | `{}`                                             | `{sessionId}`                                     |
+| `browser_navigate`    | `{sessionId, url}`                               | `{url, title, challenge?}`                        |
+| `browser_snapshot`    | `{sessionId}`                                    | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs) |
+| `browser_act`         | `{sessionId, action, ref?, text?, key?, x?, y?}` | `{ok, url?, title?, urlChanged?}`                 |
+| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`           | `{filled, status?, challenge?}`                   |
+| `browser_screenshot`  | `{sessionId}`                                    | MCP `image` content block (JPEG)                  |
+| `browser_close`       | `{sessionId}`                                    | `{ok: true}`                                      |
 
 - **Listing is static, calls are fail-closed.** The tools always appear in
   `tools/list` (same pattern as the secrets tools). A Hub that did not
@@ -613,10 +624,12 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   before the tunnel handshake completes.
 - **Input validation** uses `@muzzle/validator` DTOs (AGENTS.md) mirroring the
   Hub's op param DTOs: sessionId shape, https-only URL, action enum
-  (`click|fill|type|press`), ref shape (`eN`), secretKey shape, field enum
-  (`username|password`). Bad input returns a tool error and never reaches the
-  Hub. Companion-field rules (click needs ref; fill/type need ref+text; press
-  needs ref+key; ref needs field) are enforced client-side identically to the
+  (`click|fill|type|press|click_at`), ref shape (`eN`), secretKey shape, field
+  enum (`username|password`), and `x`/`y` as non-negative integer viewport
+  coordinates (0..100000). Bad input returns a tool error and never reaches
+  the Hub. Companion-field rules (click needs ref; fill/type need ref+text;
+  press needs ref+key; click_at needs x+y and no ref/text/key; ref actions
+  take no x/y; ref needs field) are enforced client-side identically to the
   Hub.
 - **Errors** preserve the Hub's codes verbatim in the tool error message
   (`browser_disabled`, `session_not_found`, `session_terminated`, `not_allowed`,
@@ -696,7 +709,11 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   secrets carrying MFA/TOTP material — there is no human-takeover flow; the
   agent completes challenge pages itself via `browser_act` on the snapshot
   refs (the navigator launches with `humanize: true`, and iframe refs are
-  frame-qualified `fNeN`, so the Turnstile checkbox is clickable).
+  frame-qualified `fNeN`, so the Turnstile checkbox is clickable). When the
+  widget is rendered but absent from the aria snapshot (closed shadow DOM /
+  unevaluable iframe — the real rutracker.org Turnstile case), the agent
+  falls back to `browser_act` `click_at` with viewport pixel coordinates read
+  off a screenshot.
 
 ## Verification
 

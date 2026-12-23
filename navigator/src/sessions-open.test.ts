@@ -1480,6 +1480,18 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     onAction?: (action: string) => void;
     /** Tag/type the fill target-type check reads. */
     fieldInfo?: { tag: string; type: string };
+    /** Viewport reported by page.viewportSize(); undefined = default 1280x720, null = no fixed viewport. */
+    viewport?: { width: number; height: number } | null;
+    /** window.innerWidth/innerHeight the page.evaluate fallback reads (noViewport mode). */
+    windowSize?: { innerWidth: number; innerHeight: number };
+    /** When set, the page.evaluate viewport read throws (wedged frame). */
+    windowReadError?: boolean;
+    /** Every page.mouse.click(x, y) call, in order. */
+    mouseClicks?: [number, number][];
+    /** Called when a coordinate click lands; may mutate the state. */
+    onMouseClick?: (x: number, y: number) => void;
+    /** When set, page.mouse.click throws this raw (unsanitized) error. */
+    mouseClickError?: Error;
   }
 
   function makeStateFakeBrowser(state: FakePageState): Browser {
@@ -1526,8 +1538,31 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
       url: () => state.url,
       title: async () => state.title,
       screenshot: async () => Buffer.alloc(0),
-      viewportSize: () => ({ width: 1280, height: 720 }),
+      viewportSize: () =>
+        state.viewport === undefined ? { width: 1280, height: 720 } : state.viewport,
       setViewportSize: async () => {},
+      mouse: {
+        click: async (x: number, y: number) => {
+          if (state.mouseClickError !== undefined) throw state.mouseClickError;
+          state.mouseClicks?.push([x, y]);
+          state.onMouseClick?.(x, y);
+        },
+      },
+      evaluate: async (fn: () => unknown) => {
+        // Run the real in-page function with a fake `window`, like
+        // Playwright would inside the browser.
+        if (state.windowReadError === true) {
+          throw new Error("evaluate: Execution context was destroyed");
+        }
+        const previous = g.window;
+        g.window = state.windowSize ?? { innerWidth: 1280, innerHeight: 720 };
+        try {
+          return fn();
+        } finally {
+          if (previous === undefined) delete g.window;
+          else g.window = previous;
+        }
+      },
     } as unknown as Page;
     const context = {
       newPage: async () => page,
@@ -1570,6 +1605,194 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
       const result = await act(SESSION, { action: "click", ref: "f1e2" });
       expect(result.urlChanged).toBe(false);
       expect(result.url).toBe("https://example.com/");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act click_at calls page.mouse.click with the exact viewport coordinates", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/challenge",
+      title: "Just a moment...",
+      mouseClicks: [],
+      onMouseClick: () => {
+        state.title = "Verified";
+      },
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, { action: "click_at", x: 350, y: 175 });
+      expect(state.mouseClicks).toEqual([[350, 175]]);
+      expect(result).toEqual({
+        url: "https://example.com/challenge",
+        title: "Verified",
+        urlChanged: false,
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act click_at accepts the viewport corner coordinates (0,0) and (width-1, height-1)", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      mouseClicks: [],
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await act(SESSION, { action: "click_at", x: 0, y: 0 });
+      await act(SESSION, { action: "click_at", x: 1279, y: 719 });
+      expect(state.mouseClicks).toEqual([
+        [0, 0],
+        [1279, 719],
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act click_at fails closed outside the viewport and never calls mouse.click", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      mouseClicks: [],
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      // Default fake viewport is 1280x720: x >= 1280 or y >= 720 is outside;
+      // negative and non-integer coordinates are refused as well (the DTO
+      // already rejects them on the wire; act() is the runtime backstop).
+      const outside: [number, number][] = [
+        [1280, 0],
+        [0, 720],
+        [100_000, 100_000],
+        [-1, 5],
+        [5, -1],
+        [1.5, 5],
+        [5, 2.5],
+      ];
+      for (const [x, y] of outside) {
+        await expect(act(SESSION, { action: "click_at", x, y })).rejects.toMatchObject({
+          code: "click_at_out_of_viewport",
+          message: "click_at coordinates are outside the viewport",
+        });
+      }
+      expect(state.mouseClicks).toEqual([]);
+      // A refused coordinate click does not taint the session.
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act click_at under noViewport falls back to window.innerWidth/innerHeight", async () => {
+    // camoucat launches with noViewport (the spoofed window IS the viewport),
+    // so page.viewportSize() is null and the live inner size is the coordinate
+    // space: (1500, 900) is inside a 1920x1080 window but outside the default
+    // 1280x720 fixed viewport — it must be accepted here.
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      viewport: null,
+      windowSize: { innerWidth: 1920, innerHeight: 1080 },
+      mouseClicks: [],
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await act(SESSION, { action: "click_at", x: 350, y: 175 });
+      await act(SESSION, { action: "click_at", x: 1500, y: 900 });
+      expect(state.mouseClicks).toEqual([
+        [350, 175],
+        [1500, 900],
+      ]);
+      // ...but still outside the 1920x1080 window bounds.
+      await expect(act(SESSION, { action: "click_at", x: 1920, y: 10 })).rejects.toMatchObject({
+        code: "click_at_out_of_viewport",
+      });
+      await expect(act(SESSION, { action: "click_at", x: 10, y: 1080 })).rejects.toMatchObject({
+        code: "click_at_out_of_viewport",
+      });
+      expect(state.mouseClicks).toEqual([
+        [350, 175],
+        [1500, 900],
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act click_at fails closed when neither viewportSize nor the window read works", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      viewport: null,
+      windowReadError: true,
+      mouseClicks: [],
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await expect(act(SESSION, { action: "click_at", x: 10, y: 10 })).rejects.toMatchObject({
+        code: "click_at_out_of_viewport",
+      });
+      expect(state.mouseClicks).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act click_at requires x+y and rejects ref/text/key companions without clicking", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      mouseClicks: [],
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await expect(act(SESSION, { action: "click_at", x: 5 })).rejects.toMatchObject({
+        message: "click_at requires x and y",
+      });
+      await expect(act(SESSION, { action: "click_at", y: 5 })).rejects.toMatchObject({
+        message: "click_at requires x and y",
+      });
+      await expect(
+        act(SESSION, { action: "click_at", x: 5, y: 5, ref: "e1" }),
+      ).rejects.toMatchObject({ message: "click_at takes no ref/text/key — coordinates only" });
+      await expect(
+        act(SESSION, { action: "click_at", x: 5, y: 5, text: "a" }),
+      ).rejects.toMatchObject({ message: "click_at takes no ref/text/key — coordinates only" });
+      await expect(
+        act(SESSION, { action: "click_at", x: 5, y: 5, key: "Enter" }),
+      ).rejects.toMatchObject({ message: "click_at takes no ref/text/key — coordinates only" });
+      expect(state.mouseClicks).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act click_at sanitizes a raw mouse error (no page content leaks into the message)", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      mouseClicks: [],
+      mouseClickError: new Error(
+        'Timeout 30000ms exceeded. waiting for element "CHALLENGE-SECRET-CONTENT"',
+      ),
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const err = await act(SESSION, { action: "click_at", x: 5, y: 5 }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).message).toBe("action click_at failed");
+      expect((err as NavigatorError).message).not.toContain("CHALLENGE-SECRET-CONTENT");
+      expect(String(err)).not.toContain("CHALLENGE-SECRET-CONTENT");
     } finally {
       await closeSession(SESSION);
     }

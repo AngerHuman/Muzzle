@@ -56,7 +56,7 @@ export interface SecretListPaging {
 // --- browser (navigator) ops ---------------------------------------------------
 
 /** The action-only whitelist the Hub accepts on `browser.act`. */
-export type BrowserAction = "click" | "fill" | "type" | "press";
+export type BrowserAction = "click" | "fill" | "type" | "press" | "click_at";
 
 /** `browser.act` params; companion fields are per-action (see the Hub DTO). */
 export interface BrowserActParams {
@@ -64,6 +64,10 @@ export interface BrowserActParams {
   ref?: string;
   text?: string;
   key?: string;
+  /** Viewport pixel x coordinate (click_at only). */
+  x?: number;
+  /** Viewport pixel y coordinate (click_at only). */
+  y?: number;
 }
 
 /**

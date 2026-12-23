@@ -184,6 +184,33 @@ describe("DTO validation", () => {
     expect(res.status).toBe(422);
   });
 
+  test("act click_at with invalid coordinates returns 422 (never reaches the session)", async () => {
+    const badBodies = [
+      { action: "click_at" }, // both missing
+      { action: "click_at", x: 1 }, // y missing
+      { action: "click_at", y: 1 }, // x missing
+      { action: "click_at", x: -1, y: 1 }, // negative
+      { action: "click_at", x: 1, y: 2.5 }, // float
+      { action: "click_at", x: "1", y: 2 }, // string
+      { action: "click_at", x: 100_001, y: 2 }, // over cap
+      { action: "click_at", x: 1, y: 2, ref: "e1" }, // ref companion conflict
+      { action: "click_at", x: 1, y: 2, text: "a" }, // text companion conflict
+      { action: "click_at", x: 1, y: 2, key: "Enter" }, // key companion conflict
+      { action: "click_at", x: 1, y: 2, extra: 1 }, // unknown key
+      { action: "click", ref: "e1", x: 1, y: 2 }, // x/y on a ref action
+    ];
+    for (const body of badBodies) {
+      const res = await fetch(`${baseUrl}/sessions/s1/act`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
   test("non-object body returns 422", async () => {
     const res = await fetch(`${baseUrl}/sessions/s1/snapshot`, {
       method: "POST",

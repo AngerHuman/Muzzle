@@ -27,10 +27,13 @@ import {
 import {
   IsBoolean,
   IsIn,
+  IsInt,
   IsOptional,
   IsString,
   Matches,
+  Max,
   MaxLength,
+  Min,
   STRICT_VALIDATE_OPTIONS,
   Transform,
   Validator,
@@ -166,14 +169,20 @@ class NavigateParamsDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
+/**
+ * Absolute cap for one `click_at` viewport coordinate — a wire-shape bound
+ * only; the navigator fail-closes against the live viewport (the real bound).
+ */
+const MAX_CLICK_COORD = 100_000;
+
 class ActParamsDto extends Validator {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
 
-  @IsIn(["click", "fill", "type", "press"])
+  @IsIn(["click", "fill", "type", "press", "click_at"])
   @IsString()
-  action: "click" | "fill" | "type" | "press";
+  action: "click" | "fill" | "type" | "press" | "click_at";
 
   // Decorator order is bottom-up: @IsOptional sits closest to the field so an
   // absent value short-circuits before the type/constraint checks run.
@@ -191,6 +200,21 @@ class ActParamsDto extends Validator {
   @IsString()
   @IsOptional()
   key?: string;
+
+  // Viewport pixel coordinates for click_at (top-left origin). Non-negative
+  // integers bounded by MAX_CLICK_COORD; required/forbidden per action is the
+  // actCompanionsOk domain rule below.
+  @Max(MAX_CLICK_COORD)
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  x?: number;
+
+  @Max(MAX_CLICK_COORD)
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  y?: number;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -217,16 +241,37 @@ class FillSecretParamsDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-/** action/companion requirements are domain logic on top of the DTO shapes. */
-function actCompanionsOk(action: string, ref?: string, text?: string, key?: string): boolean {
+/**
+ * action/companion requirements are domain logic on top of the DTO shapes.
+ * click_at is the coordinate fallback for elements rendered but absent from
+ * the aria snapshot (shadow-DOM/unevaluable challenge widgets): it needs x+y
+ * and no ref/text/key. The ref actions must not carry x/y (they were unknown
+ * keys — rejected by the strict options — before click_at existed).
+ */
+function actCompanionsOk(
+  action: string,
+  ref?: string,
+  text?: string,
+  key?: string,
+  x?: number,
+  y?: number,
+): boolean {
   switch (action) {
     case "click":
-      return ref !== undefined;
+      return ref !== undefined && x === undefined && y === undefined;
     case "fill":
     case "type":
-      return ref !== undefined && text !== undefined;
+      return ref !== undefined && text !== undefined && x === undefined && y === undefined;
     case "press":
-      return ref !== undefined && key !== undefined;
+      return ref !== undefined && key !== undefined && x === undefined && y === undefined;
+    case "click_at":
+      return (
+        x !== undefined &&
+        y !== undefined &&
+        ref === undefined &&
+        text === undefined &&
+        key === undefined
+      );
     default:
       return false;
   }
@@ -626,14 +671,18 @@ function buildMethods(
     "browser.act": async (_db, ctx) => {
       const params = ActParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
-      const { sessionId, action, ref, text, key } = params.value;
-      if (!actCompanionsOk(action, ref, text, key)) {
+      const { sessionId, action, ref, text, key, x, y } = params.value;
+      if (!actCompanionsOk(action, ref, text, key, x, y)) {
         return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "action_companions" });
       }
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       try {
-        const result = await service.navigator.act(sessionId, { action, ref, text, key });
+        // click_at coordinates are viewport pixels, not sensitive content —
+        // they ride the op params to the navigator like ref/text/key do, and
+        // browser.act records no audit row (metadata-only audit conventions
+        // unchanged: coordinates are not secrets and never reach a log row).
+        const result = await service.navigator.act(sessionId, { action, ref, text, key, x, y });
         service.touch(gate.session);
         // Post-action page state (Phase 0 feedback) instead of a bare
         // {ok:true}: the agent can see whether the action navigated.

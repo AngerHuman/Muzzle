@@ -454,6 +454,88 @@ test("snapshot of a page with a loading iframe succeeds without leaking editable
   expect(back.ok).toBe(true);
 });
 
+test("op: browser.act click_at clicks a closed-shadow-DOM widget by viewport coordinates (challenge fallback)", async () => {
+  // /coords is shaped like the real rutracker Turnstile page (ticket
+  // bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74): the
+  // "Verify you are human" checkbox lives in a CLOSED shadow root, which the
+  // aria snapshot does not pierce — so the snapshot has no ref for it and a
+  // ref click is impossible. click_at at viewport pixel coordinates is the
+  // fallback. The widget host sits at left:200px top:150px sized 300x50, so
+  // its center is the deterministic viewport point (350, 175) on the default
+  // 1280x720 viewport.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/coords",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(before.raw);
+  expect(before.ok).toBe(true);
+  const beforeText = String(before.result?.snapshot ?? "");
+  expect(beforeText).toContain("not-clicked");
+  // The closed shadow root is absent from the aria snapshot — no ref exists
+  // for the widget (the exact gap click_at fills).
+  expect(beforeText).not.toContain("Verify you are human");
+  expect(before.raw).not.toContain("Verify you are human");
+  const click = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "click_at",
+    x: 350,
+    y: 175,
+  });
+  ctx.opResponses.push(click.raw);
+  expect(click.ok).toBe(true);
+  expect(click.result?.urlChanged).toBe(false);
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(true);
+  // The coordinate click landed on the shadow widget and flipped the state.
+  expect(String(after.result?.snapshot ?? "")).toContain("shadow-widget-clicked");
+  // Out-of-viewport coordinates are refused by the navigator (fail closed —
+  // the DTO cap of 100000 passes, the live viewport check rejects).
+  const outside = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "click_at",
+    x: 99_999,
+    y: 99_999,
+  });
+  ctx.opResponses.push(outside.raw);
+  expect(outside.ok).toBe(false);
+  // Negative coordinates are refused by the Hub DTO with bad_request.
+  const negative = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "click_at",
+    x: -5,
+    y: 10,
+  });
+  ctx.opResponses.push(negative.raw);
+  expect(negative.ok).toBe(false);
+  expect(negative.code).toBe("bad_request");
+  // ref + click_at is a companion conflict — bad_request.
+  const conflict = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "click_at",
+    x: 350,
+    y: 175,
+    ref: "e1",
+  });
+  ctx.opResponses.push(conflict.raw);
+  expect(conflict.ok).toBe(false);
+  expect(conflict.code).toBe("bad_request");
+  // The page state is unchanged by the refused calls.
+  const finalSnap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(finalSnap.raw);
+  expect(String(finalSnap.result?.snapshot ?? "")).toContain("shadow-widget-clicked");
+  // Restore the login page for the following tests.
+  const back = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(back.raw);
+  expect(back.ok).toBe(true);
+});
+
 test("screenshot on /frame-loading succeeds despite the never-committing /hang iframe (disclosure masking intact)", async () => {
   // Turnstile-interstitial shape, screenshot leg (ticket
   // bafyreia45kletk72gpwbyjxoycalfkh5p7tcdjq47rntjkta5otf3cfxkm): the

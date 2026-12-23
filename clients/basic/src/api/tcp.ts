@@ -356,6 +356,8 @@ export class TcpApi extends Api implements UpdateTransport {
     if (params.ref !== undefined) opParams.ref = params.ref;
     if (params.text !== undefined) opParams.text = params.text;
     if (params.key !== undefined) opParams.key = params.key;
+    if (params.x !== undefined) opParams.x = params.x;
+    if (params.y !== undefined) opParams.y = params.y;
     const result = await this.request("browser.act", opParams, {
       timeoutMs: BROWSER_OP_TIMEOUT_MS,
     });

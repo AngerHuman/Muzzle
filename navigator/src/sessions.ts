@@ -1972,6 +1972,51 @@ export interface ActInput {
   ref?: string;
   text?: string;
   key?: string;
+  /** Viewport pixel x coordinate (click_at only). */
+  x?: number;
+  /** Viewport pixel y coordinate (click_at only). */
+  y?: number;
+}
+
+/**
+ * The live viewport bounds in CSS pixels for click_at: page.viewportSize()
+ * when the context has a fixed viewport, else the window's inner size —
+ * camoucat launches with noViewport (the spoofed window IS the page
+ * viewport), so viewportSize() is null there and window.innerWidth/Height
+ * is the coordinate space page.mouse uses. Null when neither can be read
+ * (the caller fail-closes). The read is bounded; this is runtime domain
+ * state, not DTO-shaped wire input.
+ */
+async function viewportBounds(page: Page): Promise<{ width: number; height: number } | null> {
+  const fixed = page.viewportSize();
+  if (fixed !== null) return fixed;
+  try {
+    const inner = await withTimeout(
+      page.evaluate(() => {
+        // In-page function: read `window` off globalThis (the navigator
+        // compiles without the DOM lib — same pattern as challenge.ts).
+        const g = globalThis as unknown as {
+          window?: { innerWidth?: number; innerHeight?: number };
+        };
+        return { width: g.window?.innerWidth ?? 0, height: g.window?.innerHeight ?? 0 };
+      }),
+      PAGE_META_TIMEOUT_MS,
+      "viewport read timed out",
+      "act_timeout",
+    );
+    if (
+      inner !== null &&
+      Number.isInteger(inner.width) &&
+      Number.isInteger(inner.height) &&
+      inner.width > 0 &&
+      inner.height > 0
+    ) {
+      return { width: inner.width, height: inner.height };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export interface ActResult {
@@ -1992,10 +2037,16 @@ export interface ActResult {
 
 /**
  * Whitelisted actions only — no evaluate, no arbitrary selectors, no file://,
- * no navigation. Targets are aria-ref locators from a previous snapshot, so
- * the agent never touches raw CDP/Playwright selectors. Refs inside
- * (cross-origin) iframes are frame-qualified (fNeN) and resolve through the
- * same aria-ref locator — that is how the agent clicks a Turnstile checkbox.
+ * no navigation. Ref actions (click/fill/type/press) target aria-ref locators
+ * from a previous snapshot, so the agent never touches raw CDP/Playwright
+ * selectors. Refs inside (cross-origin) iframes are frame-qualified (fNeN)
+ * and resolve through the same aria-ref locator — that is how the agent
+ * clicks a Turnstile checkbox. click_at is the coordinate fallback for
+ * elements that are rendered but ABSENT from the aria snapshot (e.g. a
+ * challenge widget inside a closed shadow root or an unevaluable iframe):
+ * it clicks at viewport pixel coordinates (top-left origin) and fails closed
+ * when the coordinates fall outside the live viewport (page.viewportSize(),
+ * or the window inner size under camoucat's noViewport launch).
  *
  * Serialized under the per-session lock; each action carries a native
  * Playwright timeout plus a backstop that taints the session when wedged.
@@ -2053,6 +2104,40 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           throw new NavigatorError("press requires ref and key");
         }
         await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
+        break;
+      }
+      case "click_at": {
+        const { x, y } = input;
+        if (x === undefined || y === undefined) {
+          throw new NavigatorError("click_at requires x and y");
+        }
+        if (input.ref !== undefined || input.text !== undefined || input.key !== undefined) {
+          throw new NavigatorError("click_at takes no ref/text/key — coordinates only");
+        }
+        // Domain bounds check (the viewport is runtime state, not DTO shape —
+        // the DTO already caps x/y at MAX_CLICK_COORD): viewport pixel
+        // coordinates, top-left origin, integers inside [0,width)x[0,height).
+        // Fail closed when the bounds cannot be read or the point is outside
+        // them — a click must never land on an unintended target.
+        const bounds = await viewportBounds(page);
+        if (
+          bounds === null ||
+          !Number.isInteger(x) ||
+          !Number.isInteger(y) ||
+          x < 0 ||
+          y < 0 ||
+          x >= bounds.width ||
+          y >= bounds.height
+        ) {
+          throw new NavigatorError(
+            "click_at coordinates are outside the viewport",
+            "click_at_out_of_viewport",
+          );
+        }
+        // page.mouse.click takes viewport coordinates and has no per-call
+        // timeout option; the shared `run` wrapper bounds it with
+        // ACT_TIMEOUT_MS + the backstop taint like every other action.
+        await run("click_at", () => page.mouse.click(x, y));
         break;
       }
     }
