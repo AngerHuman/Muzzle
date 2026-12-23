@@ -79,6 +79,24 @@ export async function createLoginSecret(): Promise<void> {
     throw new Error(`secret create failed: ${res.status} ${await res.text()}`);
 }
 
+/**
+ * A login secret with a deliberately WRONG password, for the screenshot
+ * disclosure e2e: submitting the /inline form with it produces a failed-login
+ * inline error WITHOUT navigation (the page stays on the same document).
+ */
+export async function createWrongLoginSecret(): Promise<void> {
+  const res = await hubApi("/api/secrets", {
+    method: "POST",
+    body: JSON.stringify({
+      key: "poc-login-wrong",
+      type: "login",
+      data: { type: "login", username: "alice", password: "wrong-password-for-e2e" },
+    }),
+  });
+  if (res.status !== 201)
+    throw new Error(`secret create failed: ${res.status} ${await res.text()}`);
+}
+
 export interface WireConn {
   send(message: WireMessage): void;
   waitFor<T>(predicate: (m: unknown) => boolean, timeoutMs?: number): Promise<T>;

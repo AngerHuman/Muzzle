@@ -554,6 +554,16 @@ export class BrowserService {
     // The secret KEY is not a value; filled lists field names only.
     this.emit("session.fill_secret", session, { secretKey, filled });
   }
+
+  /**
+   * Records a screenshot refusal (the navigator answered
+   * screenshot_blocked_sensitive — a filled password is visible in plain
+   * text). Session id and event only: never page content, never the secret.
+   */
+  recordScreenshotBlocked(session: BrowserSession): void {
+    this.touch(session);
+    this.emit("session.screenshot_blocked", session);
+  }
 }
 
 export type BrowserServiceErrorCode =

@@ -616,16 +616,28 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   answers `screenshot_too_large`. The client allows a 60 s deadline for the
   transfer. Tools opt into native content by returning `{ $mcpContent: [...] }`
   from `execute()`; all other tools keep their JSON text results unchanged.
-  **Exposure limitation (accepted risk, tracked separately)**: aria snapshots
-  redact form values, but a screenshot shows the page as rendered — an agent
-  can click a "Show password" toggle and then screenshot, revealing a filled
-  password visually. This is inherent to any screenshot capability; treat
-  `browser_screenshot` results as sensitive and scope the tool accordingly
-  (operational mitigation, not technical). Blocking logic is tracked in a
-  separate ticket (Anytype
-  `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`, "Navigator:
-  block screenshot disclosure of revealed passwords"); screenshot behavior is
-  unchanged until that ticket lands.
+  **Disclosure protection** (ticket
+  `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`): the
+  navigator keeps a RAM-only set of every password value injected via
+  `fill_secret` on the current document (never logged, never in errors or
+  responses; cleared on real main-frame document navigation — not hash-only —
+  and on teardown). While that set is non-empty, `screenshot` runs a
+  read-only reveal scan across all frames and open shadow roots before AND
+  after the capture (TOCTOU): any input/textarea holding an injected password
+  while its type is not `password` (Show-password toggle, page-swapped
+  element), or any visible text node containing an injected password
+  (length >= 4), fails the screenshot closed with
+  `screenshot_blocked_sensitive` — as does a scan that cannot run
+  (evaluation error, detached frame, timeout). Every capture also passes a
+  Playwright mask over password inputs (`input[type=password]`,
+  `input[autocomplete*=password]`) with `maskColor #000000`, so password
+  fields render as solid black boxes. The Hub maps the structured code
+  through to the agent and emits a `session.screenshot_blocked` lifecycle
+  event (session id only — never page content or secrets). Known boundaries:
+  visibility is best-effort (inline styles / hidden attribute; stylesheet-driven
+  hiding is not computed — fail-closed direction); canvas/WebGL-rendered
+  secrets are out of scope. Streaming/live-view gating is a separate future
+  phase.
 - **Proxy-refusal mapping**: a Firefox `NS_ERROR_PROXY_FORBIDDEN`
   navigation failure (an egress-policy denial surfaced through the per-session
   proxy — a dialer refusal: bad port or non-public IP; the proxy itself

@@ -72,6 +72,7 @@ import {
   callOp,
   connectExclave,
   createLoginSecret,
+  createWrongLoginSecret,
   hubApi,
   mintExclave,
   setHubToken,
@@ -159,6 +160,9 @@ beforeAll(async () => {
   const creds = await mintExclave();
   ctx.exclaveId = creds.exclaveId;
   await createLoginSecret();
+  // Created in beforeAll (not mid-suite): POST /api/secrets triggers
+  // onBrowserPolicyChanged which force-terminates ALL live browser sessions.
+  await createWrongLoginSecret();
 
   const { conn, capabilities } = await connectExclave(creds);
   ctx.conn = conn;
@@ -384,6 +388,164 @@ test("snapshot of a contenteditable page succeeds without leaking editable text"
   });
   ctx.opResponses.push(back.raw);
   expect(back.ok).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// Screenshot disclosure protection (ticket
+// bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba)
+//
+// Drives the /inline target page (JS-driven login: inline error without
+// navigation, Show-password toggle) through a dedicated session:
+//   1. failed login -> inline error, NO navigation -> screenshot SUCCEEDS
+//      (password field still type=password, masked; error text visible);
+//   2. Show password -> input flips to type=text -> screenshot BLOCKED with
+//      screenshot_blocked_sensitive;
+//   3. Hide password again -> screenshot SUCCEEDS;
+//   4. reveal + navigate away -> injectedPasswords cleared -> SUCCEEDS.
+// ---------------------------------------------------------------------------
+
+test("screenshot disclosure: failed-login inline error, reveal block, hide/navigate recovery", async () => {
+  // Dedicated session (the wrong-password secret was created in beforeAll —
+  // creating a secret mid-suite would force-terminate all live sessions).
+  const { sessionId } = await openSession();
+  const sid = sessionId;
+
+  try {
+    // Navigate to the JS-driven inline login page.
+    const nav = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/inline",
+    });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+
+    // Snapshot to get the form refs.
+    const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap.raw);
+    expect(snap.ok).toBe(true);
+    const snapText = String(snap.result?.snapshot ?? "");
+    const submitRef = /button "Log in"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapText)?.[1];
+    const toggleRef = /button "Show password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapText)?.[1];
+    expect(submitRef).toBeDefined();
+    expect(toggleRef).toBeDefined();
+
+    // Fill the WRONG-password secret.
+    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+      sessionId: sid,
+      secretKey: "poc-login-wrong",
+    });
+    ctx.opResponses.push(fill.raw);
+    expect(fill.ok).toBe(true);
+    expect(JSON.stringify(fill.result?.filled)).toContain("password");
+
+    // (1) Submit -> failed login -> inline error WITHOUT navigation.
+    const click = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: submitRef as string,
+    });
+    ctx.opResponses.push(click.raw);
+    expect(click.ok).toBe(true);
+    // The login fetch is async — wait for the inline error to render.
+    await sleep(1500);
+    // The URL must NOT have changed (same document, no navigation).
+    expect(click.result?.urlChanged).toBe(false);
+
+    // Verify the inline error is visible in a fresh snapshot.
+    const snapErr = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snapErr.raw);
+    expect(snapErr.ok).toBe(true);
+    expect(String(snapErr.result?.snapshot ?? "")).toContain("Invalid username or password");
+
+    // Screenshot SUCCEEDS: the password field is still type=password
+    // (masked by the navigator), the inline error text is visible but does
+    // not contain the password.
+    const shot1 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot1.raw);
+    expect(shot1.ok).toBe(true);
+    expect(shot1.result?.mimeType).toBe("image/jpeg");
+
+    // (2) Show password -> input flips to type=text -> screenshot BLOCKED.
+    // Re-snapshot for a fresh toggle ref (the submit changed the page).
+    const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap2.raw);
+    const toggleRef2 = /button "Show password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snap2.result?.snapshot ?? ""),
+    )?.[1];
+    expect(toggleRef2).toBeDefined();
+    const toggle = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: toggleRef2 as string,
+    });
+    ctx.opResponses.push(toggle.raw);
+    expect(toggle.ok).toBe(true);
+
+    const shotBlocked = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shotBlocked.raw);
+    expect(shotBlocked.ok).toBe(false);
+    expect(shotBlocked.code).toBe("screenshot_blocked_sensitive");
+    // No password material in the error response.
+    expect(shotBlocked.raw).not.toContain("wrong-password-for-e2e");
+
+    // (3) Hide password again -> screenshot SUCCEEDS.
+    const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap3.raw);
+    const hideRef = /button "Hide password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snap3.result?.snapshot ?? ""),
+    )?.[1];
+    expect(hideRef).toBeDefined();
+    const hide = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: hideRef as string,
+    });
+    ctx.opResponses.push(hide.raw);
+    expect(hide.ok).toBe(true);
+
+    const shot2 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot2.raw);
+    expect(shot2.ok).toBe(true);
+
+    // (4) Reveal again, then navigate away -> injectedPasswords cleared on
+    // document change -> screenshot SUCCEEDS on the new page.
+    const snap4 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap4.raw);
+    const showRef2 = /button "Show password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snap4.result?.snapshot ?? ""),
+    )?.[1];
+    expect(showRef2).toBeDefined();
+    const show2 = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: showRef2 as string,
+    });
+    ctx.opResponses.push(show2.raw);
+    expect(show2.ok).toBe(true);
+
+    // Confirm it is blocked again while revealed.
+    const shotBlocked2 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shotBlocked2.raw);
+    expect(shotBlocked2.ok).toBe(false);
+    expect(shotBlocked2.code).toBe("screenshot_blocked_sensitive");
+
+    // Navigate away (real document change) -> protection clears.
+    const navAway = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: TARGET_URL,
+    });
+    ctx.opResponses.push(navAway.raw);
+    expect(navAway.ok).toBe(true);
+
+    const shot3 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot3.raw);
+    expect(shot3.ok).toBe(true);
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+  }
 });
 
 // ---------------------------------------------------------------------------

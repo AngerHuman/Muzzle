@@ -53,6 +53,9 @@ services:
       MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "${BROWSER_E2E_INGRESS_SPKI_PINS:?set BROWSER_E2E_INGRESS_SPKI_PINS (the e2e harness exports it)}"
       MUZZLE_BROWSER_SESSION_IDLE_MS: "600000"
       MUZZLE_BROWSER_HEALTH_MS: "5000"
+      # Allow a second concurrent session per exclave: the screenshot
+      # disclosure test opens a dedicated session alongside the main one.
+      MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE: "2"
       # Test-only: the login target presents a cert from the e2e CA, which
       # Firefox does not trust; production targets must present valid TLS.
       # The image sets NODE_ENV=production, so the shared insecure-knob gate

@@ -78,6 +78,7 @@ type BrowserErrorCode =
   | "human_required"
   | "navigator_error"
   | "screenshot_too_large"
+  | "screenshot_blocked_sensitive"
   | "snapshot_unredactable"
   | "upstream_unavailable"
   | "upstream_auth"
@@ -97,6 +98,8 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
   navigator_error: "Navigator request failed.",
   screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
+  screenshot_blocked_sensitive:
+    "Screenshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a screenshot.",
   snapshot_unredactable:
     "Snapshot refused: the page's editable content could not be safely cleared for capture.",
   upstream_unavailable: "External secret source is unavailable.",
@@ -646,6 +649,16 @@ function buildMethods(
       } catch (error) {
         if (error instanceof NavigatorError && error.code === "screenshot_too_large") {
           return sendErr(ctx.conn, ctx.opId, "screenshot_too_large");
+        }
+        if (error instanceof NavigatorError && error.code === "screenshot_blocked_sensitive") {
+          // The navigator refused the capture: a filled password is visible
+          // in plain text (Show-password toggle, page JS copying the value
+          // into rendered text) or the reveal scan could not run. Emit the
+          // audit event (session id only — never page content or secrets)
+          // and pass the structured code through so the agent sees the
+          // refusal, not a generic failure.
+          service.recordScreenshotBlocked(gate.session);
+          return sendErr(ctx.conn, ctx.opId, "screenshot_blocked_sensitive");
         }
         return failOp(ctx, gate.session, error);
       }

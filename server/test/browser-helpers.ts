@@ -30,6 +30,12 @@ export interface FakeNavigator {
    */
   failNavigateCode: string | null;
   /**
+   * When set, the screenshot route answers 500 {error: <code>} instead of
+   * succeeding (structured navigator error-code mapping tests, e.g.
+   * screenshot_blocked_sensitive).
+   */
+  failScreenshotCode: string | null;
+  /**
    * When set, the close route answers 500 without recording the call
    * (fail-closed teardown tests: the local teardown must not depend on the
    * navigator close succeeding).
@@ -69,6 +75,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     failHealth: false,
     openGate: null as Promise<void> | null,
     failNavigateCode: null as string | null,
+    failScreenshotCode: null as string | null,
     failClose: false,
     challengeState: null as { detected: boolean; kind: string | null } | null,
     actResult: null as { url?: string; title?: string | null; urlChanged?: boolean } | null,
@@ -186,6 +193,15 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
             });
           }
           case "screenshot":
+            if (state.failScreenshotCode !== null) {
+              return Response.json(
+                {
+                  error: state.failScreenshotCode,
+                  message: "screenshot withheld: a filled password is visible in plain text",
+                },
+                { status: 500 },
+              );
+            }
             return Response.json({
               ok: true,
               imageBase64: Buffer.from("fake-jpeg").toString("base64"),
@@ -228,6 +244,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failNavigateCode(v: string | null) {
       state.failNavigateCode = v;
+    },
+    get failScreenshotCode() {
+      return state.failScreenshotCode;
+    },
+    set failScreenshotCode(v: string | null) {
+      state.failScreenshotCode = v;
     },
     get failClose() {
       return state.failClose;
