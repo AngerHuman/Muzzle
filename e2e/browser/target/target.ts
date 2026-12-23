@@ -16,6 +16,21 @@
  *  - GET  /editable  page with non-empty contenteditable content (proves the
  *                    navigator captures it with the editable regions emptied
  *                    and restored — the text never appears in the snapshot)
+ *  - GET  /frame-loading
+ *                    page shaped like the Cloudflare Turnstile interstitial
+ *                    (ticket bafyreiftxtlm7en3psbbpumibienw2qmerytrhcya4izaid7pm4s3pid64):
+ *                    a main-frame editable secret, a loaded child iframe
+ *                    carrying its own editable secret, and a LOADING iframe
+ *                    (added after the load event, pointing at /hang) that
+ *                    never commits a document — the snapshot must succeed
+ *                    without leaking any editable text
+ *  - GET  /frame-child
+ *                    child frame page for /frame-loading (static marker, an
+ *                    editable secret, and an interactive checkbox whose
+ *                    frame-qualified fNeN ref proves the browser_act click
+ *                    path inside iframes)
+ *  - GET  /hang     accepts the request and never responds (keeps an iframe
+ *                    navigation pending forever)
  *  - GET  /inline    JS-driven login form: submit shows an inline error
  *                    WITHOUT navigation (failed login stays diagnosable), plus
  *                    a "Show password" toggle that flips the input to
@@ -58,6 +73,10 @@ export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
   const host = opts.host ?? "0.0.0.0";
   const password = opts.password ?? DEFAULT_TARGET_PASSWORD;
   const log = opts.log ?? ((m: string) => console.log(m));
+
+  // Sockets held open by /hang — destroyed on stop() so teardown cannot
+  // hang on a never-answered request.
+  const hangingSockets = new Set<net.Socket>();
 
   // One JSON line per request — greppable proof of the observed peer address.
   const record = (req: http.IncomingMessage) => {
@@ -182,6 +201,45 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
             `<div contenteditable="true">EDITABLE-SECRET-TEXT</div>` +
             `</body></html>`,
         );
+      } else if (req.method === "GET" && req.url === "/hang") {
+        // Never respond: the requesting iframe navigation stays pending
+        // forever (the frame never commits a document). The socket is
+        // tracked so stop() can destroy it.
+        hangingSockets.add(req.socket);
+        req.socket.on("close", () => hangingSockets.delete(req.socket));
+      } else if (req.method === "GET" && req.url === "/frame-child") {
+        // Child frame page for /frame-loading: a static marker (proves the
+        // frame was captured, not skipped), an editable secret (proves the
+        // in-frame clear ran — a skipped capturable frame would leak it),
+        // and an interactive checkbox (proves interactive controls inside
+        // iframes get frame-qualified fNeN refs — the browser_act click
+        // path for challenge widgets like the Turnstile checkbox).
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<html><body><p>child static marker</p>` +
+            `<div contenteditable="true">CHILD-EDITABLE-SECRET-TEXT</div>` +
+            `<label><input type="checkbox" /> Verify you are human</label>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/frame-loading") {
+        // Turnstile-interstitial shape: the loading iframe is added AFTER
+        // the load event (like the Cloudflare challenge script adds the
+        // widget iframe), so navigation's load wait is not blocked while
+        // the frame still never commits a document.
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<html><body><h1>Frame loading</h1>` +
+            `<div contenteditable="true">MAIN-EDITABLE-SECRET-TEXT</div>` +
+            `<iframe src="/frame-child"></iframe>` +
+            `<script>` +
+            `window.addEventListener("load", function () {` +
+            `  var f = document.createElement("iframe");` +
+            `  f.src = "/hang";` +
+            `  document.body.appendChild(f);` +
+            `});` +
+            `</script>` +
+            `</body></html>`,
+        );
       } else if (req.method === "GET" && req.url === "/inline") {
         // JS-driven login page for the screenshot disclosure protection
         // e2e: inline error without navigation, Show-password toggle.
@@ -222,6 +280,10 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
   log(`target https up on ${host}:${httpsPort}`);
   return {
     httpsPort,
-    stop: () => new Promise<void>((res) => httpsServer.close(() => res())),
+    stop: () =>
+      new Promise<void>((res) => {
+        for (const socket of hangingSockets) socket.destroy();
+        httpsServer.close(() => res());
+      }),
   };
 }

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
-import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
+import type { Browser, BrowserContext, Frame, Locator, Page } from "playwright-core";
 import { ArtifactStore, ArtifactStoreError } from "./artifact-store";
 import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
@@ -1060,11 +1060,15 @@ export function redactSnapshotValues(snapshot: string): string {
  *   ref but no content, so challenge pages stay snapshottable and
  *   clickable without leaking editable values.
  *
- * Fail-closed is preserved for both: a clear/scan that cannot run
- * (evaluation error, detached frame, timeout) refuses the snapshot with
- * snapshot_unredactable, and editable content that appears during the
- * capture window refuses it too. Every operation runs under the per-session
- * lock with a backstop timeout that taints the session.
+ * Fail-closed is preserved for both: a clear/scan that cannot run on an
+ * attached frame whose content can appear in the capture refuses the
+ * snapshot with snapshot_unredactable, and editable content that appears
+ * during the capture window refuses it too. Frames that are provably unable
+ * to contribute content to the capture (detached, or never committed a
+ * document — the wedged Turnstile widget iframe case) are skipped instead
+ * of refusing the whole snapshot; see runEditableContentOp. Every operation
+ * runs under the per-session lock with a backstop timeout that taints the
+ * session.
  */
 export interface SnapshotResult {
   snapshot: string;
@@ -1080,12 +1084,15 @@ export async function snapshot(sessionId: string): Promise<SnapshotResult> {
     // Random per-op key: the stashed childNodes live in the page under this
     // key between the clear and the restore.
     const stashKey = `__muzzle_editable_${randomBytes(8).toString("hex")}`;
+    // Frames whose Phase-1 clear SUCCEEDED — the only frames holding a
+    // stash under stashKey, hence the only frames the restore may touch.
+    const clearedFrames = new Set<Frame>();
     let text: string;
     try {
       // Phase 1 — clear every frame's editable regions. Any failure refuses
       // the snapshot (fail-closed), exactly like the old contenteditable
       // guard did.
-      await clearEditableContent(page, sessionId, stashKey);
+      await clearEditableContent(page, sessionId, stashKey, clearedFrames);
       // Phase 2 — capture. mode "ai" emits [ref=eN] markers for interactable
       // elements (frame-qualified fNeN inside iframes). Bounded snapshot
       // timeout — a wedged page must not hang the control API forever.
@@ -1113,10 +1120,11 @@ export async function snapshot(sessionId: string): Promise<SnapshotResult> {
       // bracket-pairs).
       text = redactSnapshotValues(raw);
     } finally {
-      // Phase 4 — restore the stashed nodes, best-effort per frame. A restore
-      // failure cannot leak (the capture already ran on empty regions); it can
-      // only leave a region empty, which is logged without page details.
-      await restoreEditableContent(page, sessionId, stashKey);
+      // Phase 4 — restore the stashed nodes, best-effort per frame, ONLY in
+      // the frames whose clear succeeded. A restore failure cannot leak (the
+      // capture already ran on empty regions); it can only leave a region
+      // empty, which is logged without page details.
+      await restoreEditableContent(page, sessionId, stashKey, clearedFrames);
     }
     // Challenge state is scanned AFTER the restore so the cleared window
     // stays as short as possible.
@@ -1126,42 +1134,266 @@ export async function snapshot(sessionId: string): Promise<SnapshotResult> {
 }
 
 /**
- * Run the in-page editable-content op in every frame of the page, each call
- * bounded by the snapshot timeout (a wedged frame taints the session, like
- * every other snapshot-phase operation).
+ * Per-frame options for runEditableContentOp.
+ */
+interface EditableOpOptions {
+  /**
+   * Phase 1 (clear) only: filled with every frame whose op SUCCEEDED, so the
+   * restore phase refills exactly those frames. Skipped/untouched frames
+   * never received a stash under the op key, so restoring them only
+   * produced false-alarm logs and could block the finally on a wedged
+   * evaluate. Safe because the in-page op's only post-mutation throw is the
+   * replaceChildren guard, which cannot fire on any real browser's
+   * Element/ShadowRoot — and a context that dies mid-op takes its document
+   * (and the stash on its globalThis) with it.
+   */
+  succeeded?: Set<Frame>;
+  /**
+   * Phase 3 (scan) only: a frame that was listed at scan start but is
+   * DETACHED when its op persistently fails must fail closed — it may have
+   * rendered editable content during the capture window that is already in
+   * the captured text, and detaching cannot unverified it away. Phase 1
+   * (clear) leaves this false: the capture has not run yet, so a detached
+   * frame contributes nothing to it.
+   */
+  failClosedOnDetach?: boolean;
+}
+
+/**
+ * Run the in-page editable-content op in every frame of the page.
+ *
+ * Per-frame evaluation failures are CLASSIFIED instead of failing the whole
+ * snapshot. Root cause (ticket
+ * bafyreiftxtlm7en3psbbpumibienw2qmerytrhcya4izaid7pm4s3pid64): the
+ * Cloudflare Turnstile widget iframe on the rutracker.org interstitial sits
+ * in page.frames() with NO committed document (frame.url() === "") while
+ * every frame.evaluate fails with "Execution context was destroyed, most
+ * likely because of a navigation" — persistently, not transiently. The old
+ * fail-fast loop refused the entire snapshot for that one frame
+ * (snapshot_unredactable), locking the agent out of the challenge page even
+ * though the aria capture itself succeeds and omits the wedged frame
+ * (Playwright's server-side ariaSnapshotForFrame wraps each child-frame
+ * capture in `catch { return []; }` — a frame whose capture fails
+ * contributes no content to the page snapshot).
+ *
+ * Classification of a persistently failing frame (after bounded retries),
+ * in order:
+ * - no longer attached (absent from a fresh page.frames()): Phase 1 skips
+ *   (the capture has not run yet, a detached frame renders nothing);
+ *   Phase 3 REFUSES (failClosedOnDetach) — the frame was listed at scan
+ *   start and may have rendered editable content into the already-captured
+ *   text;
+ * - frame.url() !== "" (a document HAS committed): refused immediately,
+ *   without probing — a committed frame may hold real content and no probe
+ *   can prove its omission from the capture;
+ * - otherwise (never committed a document) the capturability probe runs:
+ *   probe success → refused (the initial document can appear in a capture);
+ *   probe inconclusive → the URL is re-checked (the frame may have
+ *   committed during the probe window) and refused if it did; only a frame
+ *   that still has no committed document AND an inconclusive probe is
+ *   skipped — it holds at most the initial empty document.
+ *
+ * Timeouts keep their own semantics: a wedged evaluate taints the session
+ * exactly like every other bounded snapshot phase and is NOT retried (no
+ * timeout taint loops).
+ *
+ * Residual timing (predates this classification): the post-capture scan
+ * verifies the frames' CURRENT state, not the captured past — editable
+ * content that appears and disappears (or whose frame navigates) entirely
+ * within the capture→scan window evades it.
+ *
+ * Returns the results of the frames the op actually ran on; skipped frames
+ * contribute no result.
  */
 async function runEditableContentOp(
   page: Page,
   sessionId: string,
   request: EditableContentRequest,
+  options: EditableOpOptions = {},
 ): Promise<EditableContentResult[]> {
   const results: EditableContentResult[] = [];
   for (const frame of page.frames()) {
-    const result = await withTimeout(
-      frame.evaluate(editableContentOp, request),
-      SNAPSHOT_TIMEOUT_MS,
-      "snapshot timed out",
-      "snapshot_timeout",
-      () => taintSession(sessionId, "snapshot timeout"),
-    );
-    results.push(result);
+    const result = await runFrameEditableContentOp(page, sessionId, frame, request, options);
+    if (result !== null) {
+      results.push(result);
+      options.succeeded?.add(frame);
+    }
   }
   return results;
 }
 
+/** Bounded retries for one frame's op — rides through transient navigation gaps. */
+const FRAME_OP_MAX_ATTEMPTS = 3;
+/** Delay between per-frame op retries. */
+const FRAME_OP_RETRY_DELAY_MS = 150;
+/**
+ * Native bound for the capturability probe. Healthy frames answer in
+ * milliseconds; a wedged frame hangs until the bound fires. Deliberately
+ * shorter than the capture's own SNAPSHOT_TIMEOUT_MS — see
+ * probeFrameCapturable for what that means.
+ */
+const FRAME_CAPTURABLE_PROBE_TIMEOUT_MS = 2_000;
+/** Backstop margin above the probe's native timeout (fires only if the native timeout misbehaves). */
+const FRAME_PROBE_BACKSTOP_MS = 500;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Whether the frame is still attached to the page (present in a fresh
+ * page.frames() list). A page that is already gone counts as detached — the
+ * capture fails regardless in that case.
+ */
+function isFrameAttached(page: Page, frame: Frame): boolean {
+  try {
+    return page.frames().includes(frame);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The frame's URL, or a non-empty placeholder when it cannot be read
+ * (unreadable ⇒ treated as "has a committed document" ⇒ fail-closed).
+ */
+function frameUrl(frame: Frame): string {
+  try {
+    return frame.url();
+  } catch {
+    return "?";
+  }
+}
+
+/**
+ * Best-effort capturability probe for a frame whose editable-content op
+ * persistently failed AND that has no committed document. Runs the same
+ * per-frame aria snapshot call the page capture walks child frames through,
+ * over the document root (":root" — verified against the pinned build to
+ * match HTML, SVG and empty initial documents, where "body,frameset"
+ * misses non-HTML documents).
+ *
+ * Returns true ONLY on success: the frame's content can appear in a
+ * capture. Any error or either timeout bound returns false (INCONCLUSIVE) —
+ * the caller then decides with frame.url().
+ *
+ * Honest bounds of this heuristic — it is NOT a formal proof that the
+ * capture omitted the frame:
+ * - the probe is deliberately MORE inclusive than the capture's own child
+ *   traversal (which uses "body,frameset" and omits e.g. SVG documents), so
+ *   a probe success never understates capturability — it only ever causes
+ *   conservative fail-closed refusals;
+ * - the probe bound (2s) is shorter than the capture's own bound
+ *   (SNAPSHOT_TIMEOUT_MS): a frame that would become capturable only after
+ *   the probe bound is inconclusive, and inconclusive results skip ONLY
+ *   when frame.url() === "" still holds after the probe — Playwright sets a
+ *   frame's URL solely on navigation commit and never resets it, so such a
+ *   frame holds at most the initial empty document;
+ * - a destroyed context disables both this probe and the capture's child
+ *   call (both evaluate in the frame), which the capture omits
+ *   server-side (ariaSnapshotForFrame wraps child captures in
+ *   `catch { return []; }`).
+ *
+ * The probe never taints the session: a slow probe is not a wedged op. The
+ * withTimeout backstop guarantees the session lock is released even if the
+ * native Playwright timeout misbehaves; either bound firing maps to
+ * inconclusive, never to a session taint.
+ */
+async function probeFrameCapturable(frame: Frame): Promise<boolean> {
+  try {
+    await withTimeout(
+      frame
+        .locator(":root")
+        .ariaSnapshot({ mode: "ai", timeout: FRAME_CAPTURABLE_PROBE_TIMEOUT_MS }),
+      FRAME_CAPTURABLE_PROBE_TIMEOUT_MS + FRAME_PROBE_BACKSTOP_MS,
+      "frame capturability probe timed out",
+      "frame_probe_timeout",
+      // no onTimeout: probing must never taint the session
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run the op on ONE frame with bounded retries, then classify a persistent
+ * non-timeout failure (see runEditableContentOp). Returns null when the
+ * frame is skipped as provably unable to contribute content to the capture.
+ */
+async function runFrameEditableContentOp(
+  page: Page,
+  sessionId: string,
+  frame: Frame,
+  request: EditableContentRequest,
+  options: EditableOpOptions,
+): Promise<EditableContentResult | null> {
+  for (let attempt = 1; attempt <= FRAME_OP_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await withTimeout(
+        frame.evaluate(editableContentOp, request),
+        SNAPSHOT_TIMEOUT_MS,
+        "snapshot timed out",
+        "snapshot_timeout",
+        () => taintSession(sessionId, "snapshot timeout"),
+      );
+    } catch (err) {
+      // A bounded timeout taints the session and keeps its structured code —
+      // never retried, never reclassified.
+      if (err instanceof NavigatorError) throw err;
+      if (attempt < FRAME_OP_MAX_ATTEMPTS) await delay(FRAME_OP_RETRY_DELAY_MS);
+    }
+  }
+  // Persistent non-timeout evaluation failure — classify. The thrown errors
+  // carry fixed messages only (raw Playwright errors can echo page content
+  // and must never propagate); the callers map them to snapshot_unredactable.
+  if (!isFrameAttached(page, frame)) {
+    if (options.failClosedOnDetach === true) {
+      throw new Error("editable content op: frame detached during scan");
+    }
+    return null; // clear phase: detached frames render nothing; capture has not run
+  }
+  if (frameUrl(frame) !== "") {
+    // A document has committed and the frame is unevaluable — fail closed
+    // WITHOUT probing: the frame may hold real content and no probe can
+    // prove its omission from the capture.
+    throw new Error("editable content op: frame not inspectable");
+  }
+  const capturable = await probeFrameCapturable(frame);
+  // Re-check: the frame may have committed a document during the probe window.
+  if (frameUrl(frame) !== "") {
+    throw new Error("editable content op: frame committed during probe");
+  }
+  if (capturable) {
+    throw new Error("editable content op: frame capturable but not inspectable");
+  }
+  return null; // never committed + inconclusive probe → at most the initial empty document
+}
+
 /**
  * Phase 1: empty every non-empty editable region in every frame (light DOM
- * and shadow roots). Fail-closed: any evaluation error, detached frame or
- * timeout refuses the snapshot with snapshot_unredactable (a timeout keeps
- * its own structured code, like every other bounded snapshot phase).
+ * and shadow roots). Fail-closed for any attached frame whose content can
+ * appear in the capture but could not be cleared (see runEditableContentOp
+ * for the classification); detached frames and frames that never committed
+ * a document are skipped as provably unable to contribute content. A
+ * timeout keeps its own structured code, like every other bounded snapshot
+ * phase. Every frame whose clear SUCCEEDED is recorded in clearedFrames —
+ * filled incrementally so the finally's restore still refills the frames
+ * cleared so far when a later frame refuses the snapshot.
  */
 async function clearEditableContent(
   page: Page,
   sessionId: string,
   stashKey: string,
+  clearedFrames: Set<Frame>,
 ): Promise<void> {
   try {
-    await runEditableContentOp(page, sessionId, { op: "clear", stashKey });
+    await runEditableContentOp(
+      page,
+      sessionId,
+      { op: "clear", stashKey },
+      { succeeded: clearedFrames },
+    );
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
     throw new NavigatorError(
@@ -1174,13 +1406,22 @@ async function clearEditableContent(
 /**
  * Phase 3: refuse the snapshot if any frame carries non-empty editable
  * content AFTER the capture — content that appeared during the capture
- * window would otherwise be in the returned snapshot unverified. Fail-closed
- * on evaluation errors as well.
+ * window would otherwise be in the returned snapshot unverified. Frames are
+ * re-listed, so an iframe added mid-capture is scanned too. Fail-closed on
+ * evaluation errors per the same classification as phase 1, with one
+ * difference: a frame that was listed at scan start but DETACHED when its
+ * op persistently fails refuses the snapshot (failClosedOnDetach) — it may
+ * have rendered editable content into the already-captured text.
  */
 async function assertNoEditableContent(page: Page, sessionId: string): Promise<void> {
   let results: EditableContentResult[];
   try {
-    results = await runEditableContentOp(page, sessionId, { op: "scan" });
+    results = await runEditableContentOp(
+      page,
+      sessionId,
+      { op: "scan" },
+      { failClosedOnDetach: true },
+    );
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
     throw new NavigatorError(
@@ -1199,23 +1440,24 @@ async function assertNoEditableContent(page: Page, sessionId: string): Promise<v
 }
 
 /**
- * Phase 4: put the stashed child nodes back. Best-effort per frame — a
- * detached frame or a wedged evaluate is logged (event names and session id
- * only, never page content) and skipped; the guard inside the in-page op
- * never clobbers content added during the capture window.
+ * Phase 4: put the stashed child nodes back — ONLY in the frames whose
+ * Phase-1 clear succeeded (the only frames holding a stash under stashKey).
+ * Skipped/untouched frames never received a stash, so restoring them only
+ * produced false-alarm logs and could block the finally on a wedged
+ * evaluate. Best-effort per frame — a restore failure cannot leak (the
+ * capture already ran on empty regions); it can only leave a region empty,
+ * which is logged without page details. Frames that detached since the
+ * clear are skipped: their stash died with the frame. The guard inside the
+ * in-page op never clobbers content added during the capture window.
  */
 async function restoreEditableContent(
   page: Page,
   sessionId: string,
   stashKey: string,
+  frames: Set<Frame>,
 ): Promise<void> {
-  let frames: ReturnType<Page["frames"]>;
-  try {
-    frames = page.frames();
-  } catch {
-    return; // page already gone (tainted/torn down) — nothing to restore into
-  }
   for (const frame of frames) {
+    if (!isFrameAttached(page, frame)) continue; // stash died with the frame
     try {
       const request: EditableContentRequest = { op: "restore", stashKey };
       await withTimeout(

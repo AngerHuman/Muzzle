@@ -127,13 +127,19 @@ interface FakeBrowserOptions {
   frameEvaluate?: (fn: (arg: unknown) => unknown, arg: unknown) => Promise<unknown>;
   /** Replace the canned aria snapshot text with a dynamic capture. */
   ariaSnapshot?: () => Promise<string>;
+  /**
+   * Replace the frame's locator (default: an empty object). Used by the
+   * capturability probe (frame.locator("body,frameset").ariaSnapshot) when
+   * a frame's evaluate persistently fails.
+   */
+  frameLocator?: (selector: string) => unknown;
 }
 
 function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOptions = {}): Browser {
   const frame = {
     evaluate: options.frameEvaluate ?? (async () => false), // no contenteditable content
     url: () => "https://example.com/",
-    locator: () => ({}),
+    locator: options.frameLocator ?? (() => ({})),
   };
   const page = {
     frames: () => [frame],
@@ -807,18 +813,26 @@ describe("snapshot editable-content handling", () => {
     }
   });
 
-  test("a clear failure refuses the snapshot with snapshot_unredactable (fail-closed)", async () => {
+  test("a clear failure on an attached committed frame refuses the snapshot (fail-closed)", async () => {
     const ops: string[] = [];
+    let probeCalls = 0;
     configureBrowserLaunch({
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
             const request = arg as EditableContentRequest;
             ops.push(request.op);
-            // Detached frame / evaluation error on clear — and on the
-            // best-effort restore that the finally still attempts.
+            // Evaluation error on clear.
             throw new Error("frame detached");
           },
+          // The capturability probe must NOT run: the frame's URL is
+          // committed, so the classification refuses at the short-circuit.
+          frameLocator: () => ({
+            ariaSnapshot: async () => {
+              probeCalls += 1;
+              return "- generic [ref=e1]";
+            },
+          }),
         }),
     });
     await openSession(openInput());
@@ -826,8 +840,11 @@ describe("snapshot editable-content handling", () => {
       await expect(snapshot(SESSION)).rejects.toMatchObject({
         code: "snapshot_unredactable",
       });
-      // The restore was still attempted in the finally.
-      expect(ops).toEqual(["clear", "restore"]);
+      // Bounded retries on the transient-failure path; the clear never
+      // succeeded, so no stash exists and the restore phase does not
+      // attempt the frame.
+      expect(ops).toEqual(["clear", "clear", "clear"]);
+      expect(probeCalls).toBe(0);
       // The session survives the refusal (the op failed, the session did not).
       expect(sessionCount()).toBe(1);
     } finally {
@@ -952,6 +969,475 @@ describe("snapshot editable-content handling", () => {
                 editable.textContent === "" ? "" : `: ${editable.textContent}`
               }`,
           }),
+      });
+      await openSession(openInput());
+      try {
+        const { snapshot: out } = await snapshot(SESSION);
+        expect(out).not.toContain("typed secret");
+        expect(out).toContain('- generic "Notes" [ref=e2]');
+        // The region was restored afterwards.
+        expect(editable.textContent).toBe("typed secret");
+      } finally {
+        await closeSession(SESSION);
+      }
+    } finally {
+      if (previous === undefined) delete g.document;
+      else g.document = previous;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Snapshot editable-content frame classification (Turnstile regression,
+// ticket bafyreiftxtlm7en3psbbpumibienw2qmerytrhcya4izaid7pm4s3pid64)
+//
+// Multi-frame fake browser: each frame models one classification input —
+// its URL ("" = never committed a document, like the wedged Cloudflare
+// Turnstile widget iframe on the rutracker.org interstitial), its evaluate
+// behavior, its capturability probe behavior, and its attachment.
+// ---------------------------------------------------------------------------
+
+describe("snapshot editable-content frame classification", () => {
+  const SESSION = "bs_open-test-1";
+
+  interface FakeFrameSpec {
+    /** frame.url() — "" models a frame that never committed a document. */
+    url: string | (() => string);
+    /** Op behavior, like Playwright's frame.evaluate(fn, arg). */
+    evaluate: (fn: (arg: unknown) => unknown, arg: unknown) => Promise<unknown>;
+    /** Capturability probe behavior (default "ok" = probe succeeds). */
+    probe?: "ok" | "fail";
+    /** Hook fired when the capturability probe runs (call counting / url mutation). */
+    onProbe?: () => void;
+    /** Attachment check (default: always attached). */
+    attached?: () => boolean;
+  }
+
+  function makeFrameBrowser(
+    frames: FakeFrameSpec[],
+    capture: string | (() => Promise<string>),
+  ): Browser {
+    const built = frames.map((spec) => ({
+      spec,
+      frame: {
+        evaluate: spec.evaluate,
+        url: () => (typeof spec.url === "function" ? spec.url() : spec.url),
+        locator: (selector: string) => ({
+          ariaSnapshot: async () => {
+            if (selector !== ":root") throw new Error("unexpected probe selector");
+            spec.onProbe?.();
+            if (spec.probe === "fail") throw new Error("probe: frame not capturable");
+            return "- generic [ref=e1]";
+          },
+        }),
+      },
+    }));
+    const page = {
+      frames: () =>
+        built
+          .filter(({ spec }) => (spec.attached ? spec.attached() : true))
+          .map(({ frame }) => frame),
+      locator: () => ({
+        ariaSnapshot: typeof capture === "string" ? async () => capture : capture,
+      }),
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    return {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+  }
+
+  /** A healthy frame whose op answers canned results and records the ops. */
+  function healthyFrame(ops: string[], url = "https://example.com/"): FakeFrameSpec {
+    return {
+      url,
+      evaluate: async (_fn, arg) => {
+        const request = arg as EditableContentRequest;
+        ops.push(request.op);
+        if (request.op === "clear") return { cleared: 1 };
+        if (request.op === "scan") return { found: false };
+        return { restored: 1, skipped: 0 };
+      },
+    };
+  }
+
+  test("a wedged never-committed frame (empty URL, unevaluable, not capturable) is skipped — the Turnstile case", async () => {
+    // Reproduces the rutracker.org interstitial shape: a healthy main frame
+    // plus the Turnstile widget iframe that sits in page.frames() with no
+    // committed document while every evaluate fails with "Execution context
+    // was destroyed". The old fail-fast loop refused the whole snapshot;
+    // the classification skips the wedged frame.
+    const mainOps: string[] = [];
+    const wedgedOps: string[] = [];
+    const wedged: FakeFrameSpec = {
+      url: "",
+      probe: "fail",
+      evaluate: async (_fn, arg) => {
+        wedgedOps.push((arg as EditableContentRequest).op);
+        throw new Error(
+          "evaluate: Execution context was destroyed, most likely because of a navigation.",
+        );
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([healthyFrame(mainOps), wedged], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      // Bounded retries on the wedged frame in the clear and scan phases,
+      // then skipped (not refused). The wedged frame never received a stash,
+      // so the restore phase does not touch it at all (no false-alarm log,
+      // no wedged-evaluate block in the finally).
+      expect(wedgedOps.filter((op) => op === "clear")).toHaveLength(3);
+      expect(wedgedOps.filter((op) => op === "scan")).toHaveLength(3);
+      expect(wedgedOps.filter((op) => op === "restore")).toHaveLength(0);
+      // The healthy frame ran the full clear → scan → restore cycle.
+      expect(mainOps).toEqual(["clear", "scan", "restore"]);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a frame detached mid-op is skipped in the clear phase and the snapshot succeeds", async () => {
+    const mainOps: string[] = [];
+    const detachedOps: string[] = [];
+    // Present in the first page.frames() listing (so the op is attempted and
+    // fails), gone from the fresh re-listing the classification checks.
+    let listings = 0;
+    const detached: FakeFrameSpec = {
+      url: "https://example.com/gone",
+      attached: () => listings++ === 0,
+      evaluate: async (_fn, arg) => {
+        detachedOps.push((arg as EditableContentRequest).op);
+        throw new Error("frame detached");
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([healthyFrame(mainOps), detached], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      expect(mainOps).toEqual(["clear", "scan", "restore"]);
+      // Clear phase skips the detached frame; it never received a stash, so
+      // the restore phase does not attempt it either.
+      expect(detachedOps).toEqual(["clear", "clear", "clear"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a committed frame that cannot be inspected refuses WITHOUT probing (fail-closed)", async () => {
+    // Review fix: the url!=="" short-circuit refuses before the probe, so a
+    // committed-but-unevaluable frame costs no probe window and cannot be
+    // talked out of refusal by an inconclusive probe.
+    const stuckOps: string[] = [];
+    let probeCalls = 0;
+    const stuck: FakeFrameSpec = {
+      url: "https://example.com/widget",
+      onProbe: () => {
+        probeCalls += 1;
+      },
+      evaluate: async (_fn, arg) => {
+        stuckOps.push((arg as EditableContentRequest).op);
+        throw new Error("evaluate: Execution context was destroyed");
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([healthyFrame([]), stuck], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
+      expect(probeCalls).toBe(0); // short-circuited before the probe
+      expect(stuckOps).toEqual(["clear", "clear", "clear"]); // no restore: no stash
+      expect(sessionCount()).toBe(1); // refused, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a frame that commits a document during the probe window refuses (fail-closed)", async () => {
+    // Review fix: the URL is re-checked after the probe — a frame that was
+    // never-committed at the first check but commits while the probe runs
+    // may now hold real content and must not be skipped.
+    let url = "";
+    let probeCalls = 0;
+    const committing: FakeFrameSpec = {
+      url: () => url,
+      probe: "fail", // inconclusive probe
+      onProbe: () => {
+        probeCalls += 1;
+        url = "https://example.com/committed"; // commits during the probe window
+      },
+      evaluate: async () => {
+        throw new Error("evaluate: Execution context was destroyed");
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([healthyFrame([]), committing], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
+      expect(probeCalls).toBe(1);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a scan-listed frame that detaches during phase 3 refuses (fail-closed)", async () => {
+    // Review fix: a frame present at scan start may have rendered editable
+    // content into the already-captured text; detaching during the scan must
+    // not let the snapshot through unverified. (The clear phase still skips
+    // detached frames — see the detach test above.)
+    const frameOps: string[] = [];
+    let detached = false;
+    const vanishing: FakeFrameSpec = {
+      url: "https://example.com/vanishing",
+      attached: () => !detached,
+      evaluate: async (_fn, arg) => {
+        const request = arg as EditableContentRequest;
+        frameOps.push(request.op);
+        if (request.op === "clear") return { cleared: 1 };
+        // Scan phase: the op fails and the frame detaches mid-scan.
+        detached = true;
+        throw new Error("frame detached");
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([vanishing], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
+      expect(frameOps).toEqual(["clear", "scan", "scan", "scan"]);
+      expect(sessionCount()).toBe(1); // refused, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("frames cleared before a later frame refuses are still restored", async () => {
+    // Review fix: the succeeded-set is filled incrementally, so the finally's
+    // restore refills the frames cleared so far even when a later frame
+    // refuses the snapshot mid-clear.
+    const goodOps: string[] = [];
+    const good: FakeFrameSpec = {
+      url: "https://example.com/",
+      evaluate: async (_fn, arg) => {
+        const request = arg as EditableContentRequest;
+        goodOps.push(request.op);
+        if (request.op === "clear") return { cleared: 1 };
+        if (request.op === "scan") return { found: false };
+        return { restored: 1, skipped: 0 };
+      },
+    };
+    const badOps: string[] = [];
+    const bad: FakeFrameSpec = {
+      url: "https://example.com/bad",
+      evaluate: async (_fn, arg) => {
+        badOps.push((arg as EditableContentRequest).op);
+        throw new Error("evaluate: Execution context was destroyed");
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([good, bad], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
+      // The good frame was cleared, then the bad frame refused mid-clear:
+      // the finally still restored the good frame's stash.
+      expect(goodOps).toEqual(["clear", "restore"]);
+      expect(badOps).toEqual(["clear", "clear", "clear"]); // no stash, no restore
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an empty-URL frame whose capturability probe succeeds still refuses (fail-closed guard)", async () => {
+    // Guard case: a never-committed frame is skipped only when its content
+    // is provably NOT capturable. If the probe succeeds, the frame's
+    // (initial) document can appear in the capture — refuse rather than
+    // risk leaking editable content written into it.
+    let probeCalls = 0;
+    const guarded: FakeFrameSpec = {
+      url: "",
+      probe: "ok",
+      onProbe: () => {
+        probeCalls += 1;
+      },
+      evaluate: async () => {
+        throw new Error("evaluate: Execution context was destroyed");
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([healthyFrame([]), guarded], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
+      expect(probeCalls).toBeGreaterThanOrEqual(1);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a transiently failing frame is retried bounded and then succeeds", async () => {
+    const ops: string[] = [];
+    let failures = 2;
+    const flaky: FakeFrameSpec = {
+      url: "https://example.com/flaky",
+      evaluate: async (_fn, arg) => {
+        const request = arg as EditableContentRequest;
+        ops.push(request.op);
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("evaluate: Execution context was destroyed");
+        }
+        if (request.op === "clear") return { cleared: 0 };
+        if (request.op === "scan") return { found: false };
+        return { restored: 0, skipped: 0 };
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([flaky], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      // clear failed twice then succeeded; scan and restore succeeded first try.
+      expect(ops).toEqual(["clear", "clear", "clear", "scan", "restore"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a timeout error is not retried and keeps its structured code", async () => {
+    const ops: string[] = [];
+    const wedged: FakeFrameSpec = {
+      url: "https://example.com/wedged",
+      evaluate: async (_fn, arg) => {
+        ops.push((arg as EditableContentRequest).op);
+        // Simulates the withTimeout rejection (a wedged evaluate).
+        throw new NavigatorError("snapshot timed out", "snapshot_timeout");
+      },
+    };
+    configureBrowserLaunch({
+      launcher: async () => makeFrameBrowser([wedged], '- heading "Fake"'),
+    });
+    await openSession(openInput());
+    try {
+      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_timeout" });
+      // The clear phase attempted the frame exactly once (no retry loop on
+      // timeouts); the clear never succeeded, so no stash exists and the
+      // finally's restore does not attempt the frame at all.
+      expect(ops).toEqual(["clear"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a wedged frame next to a real editable secret: snapshot succeeds and the secret never leaks", async () => {
+    // The full Turnstile-page shape with the REAL in-page op on the main
+    // frame: an editable region holding a secret, plus the wedged widget
+    // iframe. The capture renders the editable's CURRENT text, so the
+    // secret can only stay out of the snapshot if the clear actually ran.
+    class N {
+      readonly nodeType: number = 0;
+      childNodes: N[] = [];
+      parent: N | null = null;
+      get isConnected(): boolean {
+        let node: N | null = this;
+        while (node !== null) {
+          if ((node as unknown as { __doc?: boolean }).__doc === true) return true;
+          node = node.parent;
+        }
+        return false;
+      }
+      append(...nodes: N[]): void {
+        for (const node of nodes) {
+          node.parent = this;
+          this.childNodes.push(node);
+        }
+      }
+      replaceChildren(...nodes: N[]): void {
+        for (const child of this.childNodes) child.parent = null;
+        this.childNodes = [];
+        this.append(...nodes);
+      }
+      get textContent(): string {
+        return this.childNodes.map((child) => child.textContent).join("");
+      }
+    }
+    class T extends N {
+      override readonly nodeType = 3;
+      constructor(private readonly text: string) {
+        super();
+      }
+      override get textContent(): string {
+        return this.text;
+      }
+    }
+    class E extends N {
+      override readonly nodeType = 1;
+      isContentEditable = false;
+      shadowRoot: N | null = null;
+    }
+    class D extends N {
+      override readonly nodeType = 9;
+      readonly __doc = true;
+    }
+
+    const doc = new D();
+    const editable = new E();
+    editable.isContentEditable = true;
+    editable.append(new T("typed secret"));
+    doc.append(editable);
+
+    const g = globalThis as unknown as Record<string, unknown>;
+    const previous = g.document;
+    g.document = doc;
+    try {
+      const mainFrame: FakeFrameSpec = {
+        url: "https://example.com/",
+        // Run the REAL in-page function against the fake document.
+        evaluate: async (fn, arg) => (fn as (a: unknown) => unknown)(arg),
+      };
+      const wedged: FakeFrameSpec = {
+        url: "",
+        probe: "fail",
+        evaluate: async () => {
+          throw new Error(
+            "evaluate: Execution context was destroyed, most likely because of a navigation.",
+          );
+        },
+      };
+      configureBrowserLaunch({
+        launcher: async () =>
+          makeFrameBrowser(
+            [mainFrame, wedged],
+            async () =>
+              // The capture renders the editable's CURRENT text.
+              `- generic [ref=e1]:\n  - generic "Notes" [ref=e2]${
+                editable.textContent === "" ? "" : `: ${editable.textContent}`
+              }`,
+          ),
       });
       await openSession(openInput());
       try {

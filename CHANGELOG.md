@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.7.6](https://github.com/AngerHuman/Muzzle/compare/v0.7.5...v0.7.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* accept cancel reason string in execd strict DTO ([47413e9](https://github.com/AngerHuman/Muzzle/commit/47413e9c39da60aa06d00972c7b40b92d3297942))
+* reject unknown keys on policy-bearing DTOs (SSOT F02) ([6fbd4d3](https://github.com/AngerHuman/Muzzle/commit/6fbd4d3372ef1be34d8ebf50161a29de5bcd645d))
+* reject unknown keys on policy-bearing DTOs (SSOT F02) ([47068e5](https://github.com/AngerHuman/Muzzle/commit/47068e56ac0c4c816c40936e1de044845c307ce7))
+* tolerate unevaluable never-committed frames in snapshot redaction ([4fb0360](https://github.com/AngerHuman/Muzzle/commit/4fb03603dec7a2637c6754ff456dfda9cb1df391))
+* tolerate unevaluable never-committed frames in snapshot redaction ([731d997](https://github.com/AngerHuman/Muzzle/commit/731d9975791e34dac6a6469de2c7fe6a046ca77f))
+
 ## [0.7.5](https://github.com/AngerHuman/Muzzle/compare/v0.7.4...v0.7.5) (2026-12-23)
 
 
