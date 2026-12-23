@@ -19,12 +19,9 @@
  * needs, never the whole secret) and never come back.
  */
 
-import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
-import {
-  MEDIA_ARTIFACT_ID_RE,
-  MEDIA_RANGE_HEADER_RE,
-  type MediaArtifactDescriptor,
-} from "@muzzle/protocol/egress-policy";
+import type { BrowserActAction } from "@muzzle/protocol/browser-dto";
+import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
+import { MEDIA_ARTIFACT_ID_RE, type MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import { IsString, Matches, STRICT_VALIDATE_OPTIONS, Validator } from "@muzzle/validator";
 import { isRecord } from "../../core/validation";
 
@@ -92,7 +89,7 @@ export interface NavigatorFillSecretResult {
 }
 
 export interface NavigatorAct {
-  action: "click" | "fill" | "type" | "press" | "click_at";
+  action: BrowserActAction;
   ref?: string;
   text?: string;
   key?: string;
@@ -153,18 +150,6 @@ class ArtifactIdPathDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-/**
- * The Range header the Hub relays to the navigator control API — charset
- * shape only (the navigator classifies single/multi/satisfiable).
- */
-class RelayRangeHeaderDto extends Validator {
-  @Matches(MEDIA_RANGE_HEADER_RE, "Range must be a bytes range")
-  @IsString()
-  range: string;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
 export interface NavigatorHealth {
   ok: boolean;
   sessions: number;
@@ -203,31 +188,37 @@ export class NavigatorClient {
 
   private readonly baseUrl: string;
 
+  /**
+   * Fail-closed transport policy, enforced at every fetch choke point: with
+   * insecure mode off, no authenticated request ever leaves for a plaintext
+   * HTTP or unpinned-HTTPS navigator. One shared check for call() and
+   * fetchArtifactStream() — the copies this replaces had drifted apart.
+   */
+  private assertTransportAllowed(): void {
+    if (this.allowInsecure) return;
+    if (!this.baseUrl.startsWith("https://")) {
+      throw new NavigatorError(
+        "navigator control channel must use https:// (allowInsecure is for local development only)",
+        0,
+        "insecure_transport",
+      );
+    }
+    if (this.tlsOptions === undefined) {
+      throw new NavigatorError(
+        "navigator control channel requires a pinned CA cert (caCertPath)",
+        0,
+        "insecure_transport",
+      );
+    }
+  }
+
   private async call<T>(
     method: string,
     path: string,
     body?: unknown,
     timeoutMs = this.timeoutMs,
   ): Promise<T> {
-    // Fail-closed transport policy, enforced at the single fetch choke
-    // point: with insecure mode off, no authenticated request ever leaves
-    // for a plaintext HTTP or unpinned-HTTPS navigator.
-    if (!this.allowInsecure) {
-      if (!this.baseUrl.startsWith("https://")) {
-        throw new NavigatorError(
-          "navigator control channel must use https:// (allowInsecure is for local development only)",
-          0,
-          "insecure_transport",
-        );
-      }
-      if (this.tlsOptions === undefined) {
-        throw new NavigatorError(
-          "navigator control channel requires a pinned CA cert (caCertPath)",
-          0,
-          "insecure_transport",
-        );
-      }
-    }
+    this.assertTransportAllowed();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -378,13 +369,18 @@ export class NavigatorClient {
   }
 
   /**
-   * Phase 1 Web-UI relay primitive: stream one artifact download from the
+   * Phase 1 admin-relay primitive: stream one artifact download from the
    * navigator control API (`GET /sessions/:id/artifacts/:id`, Bearer
    * control-token auth, Hub-only) WITHOUT buffering the body — the raw
    * fetch Response is returned and the caller relays status/headers/body.
+   * No Web UI consumer is implemented yet: this is the secured backend
+   * contract the operator-authenticated Hub relay route (routes.ts) exposes
+   * for a future Phase 2 UI/API client.
    * Optional single `Range` header (RFC 9110) is forwarded; the navigator
-   * answers 200/206/416. Path segments are DTO-validated before they are ever
-   * interpolated into the URL. Bounded by timeoutMs (AbortController).
+   * answers 200/206/416. Path segments and the Range header are DTO-validated
+   * (the shared @muzzle/protocol/egress-dto MediaRangeHeaderDto) before they
+   * are ever interpolated into the URL or relayed. Bounded by timeoutMs
+   * (AbortController).
    */
   async fetchArtifactStream(
     sessionId: string,
@@ -397,27 +393,12 @@ export class NavigatorClient {
       throw new NavigatorError("malformed artifact path", 0, "bad_request");
     }
     if (opts.range !== undefined) {
-      const parsedRange = RelayRangeHeaderDto.validate({ range: opts.range });
+      const parsedRange = MediaRangeHeaderDto.validate({ range: opts.range });
       if (!parsedRange.ok) {
         throw new NavigatorError("malformed Range header", 0, "bad_request");
       }
     }
-    if (!this.allowInsecure) {
-      if (!this.baseUrl.startsWith("https://")) {
-        throw new NavigatorError(
-          "navigator control channel must use https:// (allowInsecure is for local development only)",
-          0,
-          "insecure_transport",
-        );
-      }
-      if (this.tlsOptions === undefined) {
-        throw new NavigatorError(
-          "navigator control channel requires a pinned CA cert (caCertPath)",
-          0,
-          "insecure_transport",
-        );
-      }
-    }
+    this.assertTransportAllowed();
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
     const controller = new AbortController();
     let timedOut = false;
@@ -430,7 +411,7 @@ export class NavigatorClient {
       controller.abort();
     }, timeoutMs);
     timer.unref?.();
-    // Forward a downstream (Web UI client) disconnect to the upstream fetch.
+    // Forward a downstream (relay client) disconnect to the upstream fetch.
     const downstream = opts.signal;
     const onDownstreamAbort = (): void => {
       controller.abort();

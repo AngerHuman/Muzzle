@@ -1,13 +1,20 @@
 /**
- * Browser feature: the Web-UI artifact relay (Phase 1 binary streaming,
- * ticket bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq).
+ * Browser feature: the operator-admin artifact relay (Phase 1 binary
+ * streaming, ticket bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq).
+ *
+ * NO Web UI consumer is implemented yet. This route is the secured,
+ * operator-authenticated BACKEND CONTRACT a future Phase 2 UI/API client
+ * will call — it ships now (deliberately, since 0.7.9) so the contract is
+ * fixed, tested and audit-shaped before any consumer exists. Do not remove
+ * it as "dead code": the closed-recording access state and the navigator
+ * fetchArtifactStream primitive it depends on are part of that contract.
  *
  * Endpoint: `GET /api/browser/sessions/:sessionId/artifacts/:artifactId` —
  * operator-authenticated (requireAdmin, same convention as every /api
- * admin route; no open unauthenticated route exists). The Web UI cannot dial
- * the navigator itself, so the Hub proxies the navigator's CONTROL-API
- * artifact route (`GET /sessions/:id/artifacts/:id` on :9300, Bearer
- * control token, Hub-only network) with Range (RFC 9110) passthrough:
+ * admin route; no open unauthenticated route exists). An operator console
+ * cannot dial the navigator itself, so the Hub proxies the navigator's
+ * CONTROL-API artifact route (`GET /sessions/:id/artifacts/:id` on :9300,
+ * Bearer control token, Hub-only network) with Range (RFC 9110) passthrough:
  * 200 whole-artifact, 206 single range with Content-Range, 416 with an
  * unsatisfiable Content-Range (star slash total), 404 unknown session/artifact.
  *
@@ -31,18 +38,13 @@
  *   (MEDIA_RELAY_TIMEOUT_MS) that also covers a stalled body, and a downstream
  *   client abort is forwarded upstream.
  *
- * The Muzzle UI screens that would consume this are paused — this is the
- * secured backend contract a future UI or API client calls.
+ * The Muzzle UI screens that would consume this are not implemented yet —
+ * this is the secured backend contract a future Phase 2 UI or API client
+ * calls (see the header note above).
  */
-import { MEDIA_ARTIFACT_ID_RE, MEDIA_RANGE_HEADER_RE } from "@muzzle/protocol/egress-policy";
-import {
-  IsOptional,
-  IsString,
-  Matches,
-  MaxLength,
-  STRICT_VALIDATE_OPTIONS,
-  Validator,
-} from "@muzzle/validator";
+import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
+import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
+import { IsString, Matches, STRICT_VALIDATE_OPTIONS, Validator } from "@muzzle/validator";
 import { HttpError } from "../../core/errors";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
@@ -63,17 +65,6 @@ class ArtifactPathDto extends Validator {
   @Matches(MEDIA_ARTIFACT_ID_RE)
   @IsString()
   artifactId: string;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
-/** The incoming Range header — charset shape only; the navigator classifies. */
-class RelayRangeHeaderDto extends Validator {
-  @MaxLength(128)
-  @Matches(MEDIA_RANGE_HEADER_RE, "Range must be a bytes range")
-  @IsString()
-  @IsOptional()
-  range?: string;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -110,7 +101,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserRouteDeps): v
         throw new HttpError(404, "Not found.");
       }
       const { sessionId, artifactId } = parsedPath.value;
-      const parsedRange = RelayRangeHeaderDto.validate({
+      const parsedRange = MediaRangeHeaderDto.validate({
         range: req.headers.get("range") ?? undefined,
       });
       if (!parsedRange.ok) {
@@ -127,8 +118,8 @@ export function registerBrowserRoutes(router: Router, deps: BrowserRouteDeps): v
         upstream = await service.navigator.fetchArtifactStream(sessionId, artifactId, {
           range: parsedRange.value.range,
           timeoutMs: MEDIA_RELAY_TIMEOUT_MS,
-          // A Web UI client disconnect aborts the upstream fetch and releases
-          // the relay deadline immediately.
+          // A downstream client disconnect aborts the upstream fetch and
+          // releases the relay deadline immediately.
           signal: req.signal,
         });
       } catch (error) {
@@ -142,7 +133,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserRouteDeps): v
         throw error;
       }
       // Only the navigator's 200/206/416 answers pass through — a raw upstream
-      // error body (401/404/429/500 JSON) must never leak to the Web UI.
+      // error body (401/404/429/500 JSON) must never leak to the relay client.
       // Anything else cancels the upstream body (which also releases the relay
       // deadline) and maps to a sanitized status.
       if (upstream.status !== 200 && upstream.status !== 206 && upstream.status !== 416) {

@@ -14,6 +14,7 @@
     "./daemon-unit": "./src/daemon-unit.ts",
     "./egress-policy": "./src/egress-policy.ts",
     "./egress-dto": "./src/egress-dto.ts",
+    "./browser-dto": "./src/browser-dto.ts",
     "./host-state": "./src/host-state.ts",
     "./http-body": "./src/http-body.ts",
     "./insecure-knobs": "./src/insecure-knobs.ts",

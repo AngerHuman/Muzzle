@@ -430,6 +430,30 @@ describe.skipIf(!hasOpenssl)("phase 1: POST /egress/ready upgrade", () => {
     missing.sock.destroy();
   });
 
+  test("a duplicated grant header is answered 400 bad_request (fail closed)", async () => {
+    // A duplicated header is ambiguous: node:http surfaces it as a string[]
+    // (rejected by the DTO's @IsString) or joined with ", " (rejected by the
+    // id-shape @Matches) — either way parseReadyHeaders fails closed with no
+    // manual typeof loop. Raw request text because the helper map cannot
+    // express a duplicate key.
+    const raw =
+      `POST ${EGRESS_READY_PATH} HTTP/1.1\r\n` +
+      "Host: ingress.test\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Upgrade: ${EGRESS_UPGRADE_TOKEN}\r\n` +
+      `Authorization: Bearer ${TOKEN}\r\n` +
+      `${EGRESS_HEADER_SESSION_ID}: ${SESSION_ID}\r\n` +
+      `${EGRESS_HEADER_SESSION_ID}: other-session\r\n` +
+      `${EGRESS_HEADER_EXCLAVE_ID}: ${EXCLAVE_ID}\r\n` +
+      `${EGRESS_HEADER_HUB_BOOT_ID}: ${HUB_BOOT_ID}\r\n` +
+      `${EGRESS_HEADER_GRANT_EXPIRES_AT}: ${GRANT_EXPIRES_AT}\r\n` +
+      "\r\n";
+    const res = await phase1(ctx.port, raw);
+    expect(res.status).toBe(400);
+    expect(res.code).toBe("bad_request");
+    res.sock.destroy();
+  });
+
   test("a Content-Length body framing is rejected 400 bad_request", async () => {
     const res = await phase1(ctx.port, readyRequest({ headers: { "Content-Length": "5" } }));
     expect(res.status).toBe(400);

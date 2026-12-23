@@ -184,6 +184,27 @@ describe("DTO validation", () => {
     expect(res.status).toBe(422);
   });
 
+  test("act with missing action companions returns 422 (DTO-level, not a late runtime error)", async () => {
+    // The shared browser-act contract enforces the companion rule in the DTO:
+    // fill/type without text and press without key used to pass the DTO and
+    // fail later at runtime in sessions.ts act() (a 500 navigator_error).
+    for (const body of [
+      { action: "click" }, // ref missing
+      { action: "fill", ref: "e1" }, // text missing
+      { action: "type", ref: "e1" }, // text missing
+      { action: "press", ref: "e1" }, // key missing
+    ]) {
+      const res = await fetch(`${baseUrl}/sessions/s1/act`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
   test("act click_at with invalid coordinates returns 422 (never reaches the session)", async () => {
     const badBodies = [
       { action: "click_at" }, // both missing

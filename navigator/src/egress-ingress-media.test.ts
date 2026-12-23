@@ -926,6 +926,20 @@ describe("media path: Range (RFC 9110) single-range support", () => {
     }
   });
 
+  test("400 bad_request for a Range header over the shared 128-char cap", async () => {
+    // The shared @muzzle/protocol/egress-dto MediaRangeHeaderDto caps the
+    // header at 128 chars on every surface (the ingress copy this replaced
+    // had no length cap at all).
+    const artifactId = storeArtifact(Buffer.from("0123456789abcdef"));
+    const overCap = `bytes=${"0".repeat(200)}-1`;
+    const { res, sock } = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: overCap } }),
+    );
+    expect(res.status).toBe(400);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("bad_request");
+    sock.destroy();
+  });
+
   test("a Range request for an unknown artifact still answers 404", async () => {
     const { res, sock } = await sendMedia(
       mediaRequest({ artifactId: "f".repeat(32), headers: { Range: "bytes=0-1" } }),

@@ -1,19 +1,7 @@
-import {
-  CoerceNumber,
-  IsBlankAsAbsent,
-  IsInt,
-  IsNotEmpty,
-  IsOptional,
-  IsString,
-  Max,
-  MaxLength,
-  Min,
-  Trim,
-  Validator,
-} from "@muzzle/validator";
 import { ArtifactStore } from "./artifact-store";
 import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
+import { envControlHost, envControlToken, envOptionalPath, envPort } from "./env";
 import { resolveNavigatorKnobEnv } from "./env-knobs";
 import {
   CAMOUCAT_ENTRY,
@@ -64,73 +52,17 @@ import {
  * configured. The exclave pins the ingress certificate's SPKI (delivered in
  * the Hub grant), so TLS is not terminated at any load balancer.
  *
- * Decorator order is TC39 bottom-up: IsString → Trim → IsBlankAsAbsent →
- * CoerceNumber → IsInt → Min/Max, so a blank port reads as absent and takes
- * the fallback instead of coercing to 0.
+ * The env DTOs and parsing helpers live in ./env (unit-testable; decorator
+ * order is TC39 bottom-up there: IsString -> Trim -> IsBlankAsAbsent ->
+ * CoerceNumber -> IsInt -> Min/Max, so a blank port reads as absent and
+ * takes the fallback instead of coercing to 0).
  */
 
-class PortEnvDto extends Validator {
-  @Max(65535)
-  @Min(1)
-  @IsInt()
-  @CoerceNumber()
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  value?: number;
-}
-
-class ControlTokenEnvDto extends Validator {
-  @IsNotEmpty()
-  @IsString()
-  value: string;
-}
-
-class OptionalPathEnvDto extends Validator {
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
-/**
- * Control API bind address. A non-empty host string; Bun.serve fails
- * closed at startup when the address cannot be bound (startOrExit exits).
- */
-class ControlHostEnvDto extends Validator {
-  @MaxLength(255)
-  @IsNotEmpty()
-  @Trim()
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
-function envPort(raw: string | undefined, fallback: number): number {
-  const result = PortEnvDto.validate({ value: raw });
-  return result.ok && result.value.value !== undefined ? result.value.value : fallback;
-}
-
-function envOptionalPath(raw: string | undefined): string | undefined {
-  const result = OptionalPathEnvDto.validate({ value: raw });
-  if (!result.ok) return undefined;
-  const v = result.value.value;
-  return typeof v === "string" && v.trim() !== "" ? v : undefined;
-}
-
-/** Control bind host; loopback default so an unconfigured bind stays local. */
-function envControlHost(raw: string | undefined): string {
-  const result = ControlHostEnvDto.validate({ value: raw });
-  if (!result.ok) return "127.0.0.1";
-  const v = result.value.value;
-  return typeof v === "string" && v !== "" ? v : "127.0.0.1";
-}
-
-const tokenResult = ControlTokenEnvDto.validate({ value: process.env.NAVIGATOR_CONTROL_TOKEN });
-if (!tokenResult.ok) {
+const token = envControlToken(process.env.NAVIGATOR_CONTROL_TOKEN);
+if (token === null) {
   logLine({ event: "navigator.start.failed", error: "NAVIGATOR_CONTROL_TOKEN is required" });
   process.exit(1);
 }
-const token = tokenResult.value.value;
 
 // Browser child launch configuration. The entrypoint exports these when
 // it prepares the uid-split wrapper; local development leaves them unset and
