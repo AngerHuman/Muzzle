@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## [0.7.5](https://github.com/AngerHuman/Muzzle/compare/v0.7.4...v0.7.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* Antigravity security review MUST-FIX items for screenshot disclosure ([6b70372](https://github.com/AngerHuman/Muzzle/commit/6b70372593c23fdf8bac3eee6d9790cc54ad304e))
+* clean up navigator followups (HTTP proxy, body reader, insecure gates) ([239ccb4](https://github.com/AngerHuman/Muzzle/commit/239ccb474fff8edd26ee035750e9d47b3896f0c0))
+* clean up navigator followups (HTTP proxy, body reader, insecure gates) ([3125665](https://github.com/AngerHuman/Muzzle/commit/312566511191706e7d5c8973694eb8e7254d853c))
+* enforce EGRESS_ALLOWED_PORTS at grant boundaries (SSOT F03) ([35715d1](https://github.com/AngerHuman/Muzzle/commit/35715d17c96a02a92a34c17fcdcc48b6a00b347c))
+* enforce EGRESS_ALLOWED_PORTS at grant boundaries (SSOT F03) ([a2bf3aa](https://github.com/AngerHuman/Muzzle/commit/a2bf3aa800118f122487dec0e712ef03b46ebac5))
+* make Hub admission/attestation transactional (SSOT F01) ([29cfd17](https://github.com/AngerHuman/Muzzle/commit/29cfd17576d04a1adba6b2df9fce0acc3589dbcd))
+* make Hub admission/attestation transactional (SSOT F01) ([bd43703](https://github.com/AngerHuman/Muzzle/commit/bd437032331501e53c249ce4c1a56174db6932d0))
+* mask screenshots by default and block on password reveal ([6a70084](https://github.com/AngerHuman/Muzzle/commit/6a700843958467717deea733d78a5c058a8fad71))
+* mask screenshots by default and block on password reveal ([57df40b](https://github.com/AngerHuman/Muzzle/commit/57df40b74d3f4e24ff9d5c8d938dae6817079cb6))
+
 ## [0.7.4](https://github.com/AngerHuman/Muzzle/compare/v0.7.3...v0.7.4) (2026-12-23)
 
 
