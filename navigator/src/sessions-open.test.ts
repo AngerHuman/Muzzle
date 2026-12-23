@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 import type { Browser, BrowserContext, Page } from "playwright-core";
+import { ArtifactStore } from "./artifact-store";
 import type { EditableContentRequest } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
 import {
@@ -32,11 +33,14 @@ import {
   openSession,
   revokeStaleHubSessions,
   screenshot,
+  screenshotArtifact,
   screenshotBase64Limit,
   sessionCount,
+  setArtifactStore,
   setEgressIngress,
   snapshot,
   snapshotByteLimit,
+  UnknownSessionError,
 } from "./sessions";
 
 const hasOpenssl = Bun.which("openssl") !== null;
@@ -46,6 +50,9 @@ const BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
 
 let dir: string;
 let ingress: EgressIngress;
+let artifactStore: ArtifactStore;
+/** The artifact store's structured log lines (metadata only) for assertions. */
+const storeLogs: Record<string, unknown>[] = [];
 
 beforeAll(async () => {
   if (!hasOpenssl) throw new Error("openssl is required for these tests");
@@ -82,6 +89,9 @@ beforeAll(async () => {
   });
   await ingress.start();
   setEgressIngress(ingress);
+  artifactStore = new ArtifactStore({ log: (fields) => storeLogs.push(fields) });
+  ingress.setArtifacts(artifactStore);
+  setArtifactStore(artifactStore);
 });
 
 afterEach(async () => {
@@ -91,6 +101,8 @@ afterEach(async () => {
 
 afterAll(async () => {
   setEgressIngress(null);
+  setArtifactStore(null);
+  artifactStore.wipeAll();
   await ingress.stop().catch(() => {});
   rmSync(dir, { recursive: true, force: true });
 });
@@ -248,6 +260,294 @@ describe("per-result size budget", () => {
     } finally {
       await closeSession("bs_open-test-1");
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Artifact-mode screenshot (Phase 0 binary streaming, ticket
+// bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq)
+// ---------------------------------------------------------------------------
+
+describe("screenshotArtifact (Phase 0 binary streaming)", () => {
+  test("stores the capture and returns a metadata-only descriptor", async () => {
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: "",
+      screenshotBytes: 100,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(controls) });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const { artifact } = await screenshotArtifact("bs_open-test-1");
+      expect(artifact.artifactId).toMatch(/^[0-9a-f]{32}$/);
+      expect(artifact.mimeType).toBe("image/jpeg");
+      expect(artifact.byteLength).toBe(100);
+      expect(artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(artifact.expiresAt).toBeGreaterThan(Date.now());
+      // The descriptor carries no bytes/base64.
+      expect(JSON.stringify(artifact)).not.toContain("q6s");
+      // Stored, bound to (session, exclave, boot) — a wrong binding misses.
+      const stored = artifactStore.get(
+        "bs_open-test-1",
+        artifact.artifactId,
+        "ex_open-test-1",
+        BOOT_ID,
+      );
+      expect(stored).not.toBeNull();
+      expect(stored?.data.length).toBe(100);
+      expect(
+        artifactStore.get("bs_open-test-1", artifact.artifactId, "ex_other", BOOT_ID),
+      ).toBeNull();
+    } finally {
+      await closeSession("bs_open-test-1");
+    }
+  });
+
+  test("a capture over the 2 MiB artifact cap fails with artifact_too_large", async () => {
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: "",
+      screenshotBytes: 3 * 1024 * 1024,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(controls) });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      await expect(screenshotArtifact("bs_open-test-1")).rejects.toMatchObject({
+        code: "artifact_too_large",
+      });
+      expect(artifactStore.artifactCount("bs_open-test-1")).toBe(0);
+    } finally {
+      await closeSession("bs_open-test-1");
+    }
+  });
+
+  test("closeSession wipes the session's artifacts", async () => {
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: "",
+      screenshotBytes: 100,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(controls) });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    const { artifact } = await screenshotArtifact("bs_open-test-1");
+    expect(artifactStore.artifactCount("bs_open-test-1")).toBe(1);
+    await closeSession("bs_open-test-1");
+    expect(artifactStore.artifactCount("bs_open-test-1")).toBe(0);
+    expect(
+      artifactStore.get("bs_open-test-1", artifact.artifactId, "ex_open-test-1", BOOT_ID),
+    ).toBeNull();
+  });
+
+  test("a post-capture reveal blocks the screenshot before any store put (TOCTOU)", async () => {
+    // Fake browser whose reveal scan passes pre-capture and fails
+    // post-capture, plus a fill-capable page so a password gets injected.
+    let scans = 0;
+    let stamped: string | null = null;
+    const frame = {
+      evaluate: async () => ({ found: scans++ > 0 }),
+      url: () => "https://example.com/",
+      locator: () => ({}),
+    };
+    const page = {
+      frames: () => [frame],
+      locator: (sel: string) =>
+        sel.startsWith("aria-ref=")
+          ? {
+              evaluate: async () => ({ tag: "input", type: "password" }),
+              fill: async () => {},
+            }
+          : { ariaSnapshot: async () => "" },
+      evaluate: async (_fn: unknown, arg: unknown) => {
+        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
+          stamped = (arg as { value: string }).value;
+          return true;
+        }
+        return stamped;
+      },
+      screenshot: async () => Buffer.alloc(100, 0xab),
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    const browser = {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const fill = await fillSecret("bs_open-test-1", {
+        password: "hunter2-e2e",
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.filled).toEqual(["password"]);
+      storeLogs.length = 0;
+      await expect(screenshotArtifact("bs_open-test-1")).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+      // The blocked capture was never stored and never logged (metadata
+      // only, and here not even metadata: the post-scan ran before put).
+      expect(artifactStore.artifactCount("bs_open-test-1")).toBe(0);
+      expect(
+        storeLogs.some(
+          (line) => line.event === "artifact.stored" && line.sessionId === "bs_open-test-1",
+        ),
+      ).toBe(false);
+    } finally {
+      await closeSession("bs_open-test-1");
+    }
+  });
+
+  test("a post-capture reveal is not masked by a near-full quota (blocked, not quota_exceeded)", async () => {
+    // Same post-capture reveal fake, but the session store is nearly full:
+    // the reveal must still surface as screenshot_blocked_sensitive, and the
+    // pre-existing artifact must remain untouched.
+    let scans = 0;
+    let stamped: string | null = null;
+    const frame = {
+      evaluate: async () => ({ found: scans++ > 0 }),
+      url: () => "https://example.com/",
+      locator: () => ({}),
+    };
+    const page = {
+      frames: () => [frame],
+      locator: (sel: string) =>
+        sel.startsWith("aria-ref=")
+          ? {
+              evaluate: async () => ({ tag: "input", type: "password" }),
+              fill: async () => {},
+            }
+          : { ariaSnapshot: async () => "" },
+      evaluate: async (_fn: unknown, arg: unknown) => {
+        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
+          stamped = (arg as { value: string }).value;
+          return true;
+        }
+        return stamped;
+      },
+      screenshot: async () => Buffer.alloc(100, 0xab),
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    const browser = {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+    configureBrowserLaunch({ launcher: async () => browser });
+
+    const tightStore = new ArtifactStore({ sessionQuotaBytes: 150 });
+    setArtifactStore(tightStore);
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      // Pre-fill the session quota to 100 of 150 bytes so a 100-byte capture
+      // would overflow it if the post-scan ordering were wrong.
+      tightStore.put({
+        sessionId: "bs_open-test-1",
+        exclaveId: "ex_open-test-1",
+        hubBootId: BOOT_ID,
+        mimeType: "image/jpeg",
+        data: Buffer.alloc(100, 0x01),
+      });
+      const fill = await fillSecret("bs_open-test-1", {
+        password: "hunter2-e2e",
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.filled).toEqual(["password"]);
+      await expect(screenshotArtifact("bs_open-test-1")).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+      // The quota error must not mask the sensitive-content block, and the
+      // pre-existing artifact survives (no store put happened at all).
+      expect(tightStore.artifactCount("bs_open-test-1")).toBe(1);
+    } finally {
+      await closeSession("bs_open-test-1");
+      setArtifactStore(artifactStore);
+    }
+  });
+
+  test("a pre-capture reveal blocks the screenshot before capture and stores nothing", async () => {
+    // The very first reveal scan already fails: capture must never run and
+    // nothing may enter the artifact store or its log.
+    let captures = 0;
+    let stamped: string | null = null;
+    const frame = {
+      evaluate: async () => ({ found: true }),
+      url: () => "https://example.com/",
+      locator: () => ({}),
+    };
+    const page = {
+      frames: () => [frame],
+      locator: (sel: string) =>
+        sel.startsWith("aria-ref=")
+          ? {
+              evaluate: async () => ({ tag: "input", type: "password" }),
+              fill: async () => {},
+            }
+          : { ariaSnapshot: async () => "" },
+      evaluate: async (_fn: unknown, arg: unknown) => {
+        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
+          stamped = (arg as { value: string }).value;
+          return true;
+        }
+        return stamped;
+      },
+      screenshot: async () => {
+        captures += 1;
+        return Buffer.alloc(100, 0xab);
+      },
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    const browser = {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const fill = await fillSecret("bs_open-test-1", {
+        password: "hunter2-e2e",
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.filled).toEqual(["password"]);
+      storeLogs.length = 0;
+      await expect(screenshotArtifact("bs_open-test-1")).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+      expect(captures).toBe(0);
+      expect(artifactStore.artifactCount("bs_open-test-1")).toBe(0);
+      expect(
+        storeLogs.some(
+          (line) => line.event === "artifact.stored" && line.sessionId === "bs_open-test-1",
+        ),
+      ).toBe(false);
+    } finally {
+      await closeSession("bs_open-test-1");
+    }
+  });
+
+  test("screenshotArtifact throws UnknownSessionError for an unknown session", async () => {
+    await expect(screenshotArtifact("bs_unknown")).rejects.toBeInstanceOf(UnknownSessionError);
   });
 });
 

@@ -137,6 +137,13 @@ const READY_TTL_MS = 60 * 60 * 1000;
  */
 class TunnelExclaveConnection implements ExclaveConnection {
   sessionId = "";
+  /**
+   * Capabilities the peer advertised in its HELLO (assigned in
+   * `connectionFor` from `helloCapabilitiesByTunnel`). Feature handlers read
+   * this to gate behavior (e.g. direct media fetch over the navigator
+   * ingress vs inline base64).
+   */
+  helloCapabilities: readonly string[] = [];
   closeReason: CloseReason | undefined;
   /** opId -> start time; fills the `durationMs` of the RESULT frame. */
   private readonly opStartedAt = new Map<number, number>();
@@ -401,6 +408,13 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
    * held alive by the map.
    */
   const sessionIdsByTunnel = new WeakMap<Tunnel, string>();
+  /**
+   * The HELLO `capabilities` each tunnel's peer advertised, captured in
+   * `onHello` and handed to the connection in `connectionFor` so op handlers
+   * can gate on them through `OpsPeer.helloCapabilities`. Weak keys: a
+   * closing tunnel's entry dies with it.
+   */
+  const helloCapabilitiesByTunnel = new WeakMap<Tunnel, readonly string[]>();
 
   // ---------------------------------------------------------------------------
   // Staged admission state (F01: admission is a transaction)
@@ -451,6 +465,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   function discardStaged(tunnel: Tunnel): void {
     stagedByTunnel.delete(tunnel);
     sessionIdsByTunnel.delete(tunnel);
+    helloCapabilitiesByTunnel.delete(tunnel);
   }
 
   /**
@@ -504,6 +519,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       hub,
     );
     connection.sessionId = sessionId;
+    connection.helloCapabilities = helloCapabilitiesByTunnel.get(tunnel) ?? [];
     connections.set(tunnel, connection);
     return connection;
   }
@@ -545,12 +561,15 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       return { ok: true, exclaveId: exclave.id };
     },
 
-    async onHello(_exclaveId: ExclaveId, _hello: Hello, tunnel: Tunnel) {
+    async onHello(_exclaveId: ExclaveId, hello: Hello, tunnel: Tunnel) {
       const descriptor = ops.describe();
       // One id per tunnel, minted exactly once: the WELCOME carries it and
       // `onAdmitted` reuses it for the session row.
       const sessionId = crypto.randomUUID();
       sessionIdsByTunnel.set(tunnel, sessionId);
+      // The peer's advertised HELLO capabilities (feature gating input for
+      // op handlers, e.g. browser_direct_media_v1).
+      helloCapabilitiesByTunnel.set(tunnel, [...hello.capabilities]);
       return {
         ok: true as const,
         welcome: Welcome.build({

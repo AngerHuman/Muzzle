@@ -56,7 +56,7 @@
  * Liveness note (Bun/Node with allowHalfOpen): a peer FIN/RST surfaces as
  * 'end', not 'close' — every loss path listens to both.
  */
-import { randomUUID, X509Certificate } from "node:crypto";
+import { createHash, randomUUID, X509Certificate } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
@@ -71,6 +71,11 @@ import {
   EGRESS_UPGRADE_TOKEN,
   type EgressGrant,
   formatConnectAuthority,
+  MEDIA_ARTIFACT_ID_RE,
+  MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_SHA256_RE,
+  type MediaArtifactDescriptor,
+  mediaArtifactPath,
   parseConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
@@ -113,6 +118,193 @@ export const RECONNECT_CAP_MS = 5_000;
 export const KEEPALIVE_MS = 30_000;
 /** Phase-1 request deadline (headers + 101 response). */
 export const PHASE1_REQUEST_TIMEOUT_MS = 10_000;
+/**
+ * Deadline for one header-only media artifact download (GET
+ * /media/artifacts/:id) — the payload is at most 2 MiB over the pinned TLS
+ * stream, so this only bounds a wedged ingress.
+ */
+export const ARTIFACT_FETCH_TIMEOUT_MS = 30_000;
+
+/**
+ * Structured failure of one artifact download. The message never carries
+ * the grant token, the artifact bytes or the URL — only the wire code and
+ * HTTP status (plus sizes where they are metadata, not content).
+ */
+export class FetchArtifactError extends Error {
+  constructor(
+    readonly code: string,
+    readonly httpStatus: number,
+    message?: string,
+  ) {
+    super(message ?? `artifact fetch failed: ${code}`);
+    this.name = "FetchArtifactError";
+  }
+}
+
+export interface FetchArtifactOptions {
+  /** Hard cap on the downloaded bytes. Default MEDIA_MAX_ARTIFACT_BYTES (2 MiB). */
+  maxBytes?: number;
+  /** Whole-request deadline ms. Default ARTIFACT_FETCH_TIMEOUT_MS. */
+  timeoutMs?: number;
+  /** Test seam: override the ingress dial (default: pinned TLS connect). */
+  dialIngress?: (grant: EgressGrant) => Promise<tls.TLSSocket>;
+}
+
+/**
+ * Download one media artifact from the navigator ingress (:9444) with the
+ * session grant — the SAME per-stream TLS + SPKI pin + grant headers as the
+ * READY pool (defaultDialIngress), then a header-only
+ * `GET /media/artifacts/:id`. Validates the status (200), Content-Length and
+ * Content-Type against the descriptor, enforces maxBytes while streaming the
+ * body, and verifies the sha256 of the received bytes. Returns the raw bytes.
+ *
+ * Failures are structured FetchArtifactErrors (code + HTTP status) and never
+ * leak the grant token or the bytes. Exported standalone so the e2e driver
+ * and tests can fetch without a running pool.
+ */
+export async function fetchArtifactBytes(
+  grant: EgressGrant,
+  artifact: MediaArtifactDescriptor,
+  opts: FetchArtifactOptions = {},
+): Promise<Buffer> {
+  const maxBytes = opts.maxBytes ?? MEDIA_MAX_ARTIFACT_BYTES;
+  // Fail closed BEFORE dialing: the artifactId rides into the request path
+  // and the sha256 is a comparison value — both must be well-formed, else a
+  // malformed/hostile descriptor is never dialed (review fix).
+  if (!MEDIA_ARTIFACT_ID_RE.test(artifact.artifactId)) {
+    throw new FetchArtifactError(
+      "bad_descriptor",
+      0,
+      "artifact descriptor has a malformed artifactId",
+    );
+  }
+  if (!MEDIA_SHA256_RE.test(artifact.sha256)) {
+    throw new FetchArtifactError("bad_descriptor", 0, "artifact descriptor has a malformed sha256");
+  }
+  // Fail closed BEFORE dialing: a descriptor over the cap is refused locally.
+  if (!Number.isInteger(artifact.byteLength) || artifact.byteLength < 1) {
+    throw new FetchArtifactError("bad_descriptor", 0, "artifact descriptor has a bad byteLength");
+  }
+  if (artifact.byteLength > maxBytes) {
+    throw new FetchArtifactError(
+      "oversize",
+      0,
+      `artifact declares ${artifact.byteLength} bytes, over the ${maxBytes}-byte cap`,
+    );
+  }
+  if (Date.now() >= grant.grantExpiresAt) {
+    throw new FetchArtifactError("grant_expired", 410);
+  }
+  const dial = opts.dialIngress ?? ((g: EgressGrant) => defaultDialIngress(g, DIAL_TIMEOUT_MS));
+  // The media GET is Connection: close — the dialed socket is single-use.
+  const sock = await dial(grant);
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      let settled = false;
+      const fail = (err: FetchArtifactError): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+      // Bun note (same as phase 1): createConnection is honored only with NO
+      // agent option; the unique fake host keeps the global agent key unique
+      // and the real ingress authority rides in the explicit Host header.
+      const req = http.request({
+        method: "GET",
+        path: mediaArtifactPath(artifact.artifactId),
+        host: `media-${randomUUID()}`,
+        port: 1,
+        headers: {
+          Host: formatConnectAuthority(grant.ingressHost, grant.ingressPort),
+          Authorization: `Bearer ${grant.token}`,
+          [EGRESS_HEADER_SESSION_ID]: grant.sessionId,
+          [EGRESS_HEADER_EXCLAVE_ID]: grant.exclaveId,
+          [EGRESS_HEADER_HUB_BOOT_ID]: grant.hubBootId,
+          [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(grant.grantExpiresAt),
+          Connection: "close",
+        },
+        createConnection: () => sock,
+      });
+      const timer = setTimeout(() => {
+        req.destroy(new Error("artifact fetch timed out"));
+      }, opts.timeoutMs ?? ARTIFACT_FETCH_TIMEOUT_MS);
+      timer.unref?.();
+      req.on("response", (res) => {
+        const status = res.statusCode ?? 0;
+        if (status !== 200) {
+          const codeHeader = res.headers[EGRESS_HEADER_ERROR];
+          const code = typeof codeHeader === "string" ? codeHeader : `http_${status}`;
+          res.resume();
+          fail(new FetchArtifactError(code, status));
+          return;
+        }
+        // Validate the framing against the descriptor before reading the body.
+        const contentLength = res.headers["content-length"];
+        if (contentLength !== String(artifact.byteLength)) {
+          res.resume();
+          fail(new FetchArtifactError("bad_content_length", status));
+          return;
+        }
+        const contentType = res.headers["content-type"];
+        if (contentType !== artifact.mimeType) {
+          res.resume();
+          fail(new FetchArtifactError("bad_mime", status));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          if (settled) return;
+          total += chunk.length;
+          if (total > maxBytes) {
+            // Settle FIRST (req.destroy() emits 'error' synchronously, which
+            // would otherwise win the race with the transport error).
+            fail(
+              new FetchArtifactError("oversize", status, `body exceeded the ${maxBytes}-byte cap`),
+            );
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const body = Buffer.concat(chunks);
+          if (body.length !== artifact.byteLength) {
+            reject(new FetchArtifactError("bad_length", status));
+            return;
+          }
+          const sha256 = createHash("sha256").update(body).digest("hex");
+          if (sha256 !== artifact.sha256) {
+            reject(new FetchArtifactError("sha_mismatch", status));
+            return;
+          }
+          resolve(body);
+        });
+        res.on("error", () => {
+          fail(new FetchArtifactError("transport", status));
+        });
+      });
+      req.on("error", (err) => {
+        fail(
+          new FetchArtifactError(
+            "transport",
+            0,
+            err instanceof Error ? `artifact fetch transport failed: ${err.message}` : undefined,
+          ),
+        );
+      });
+      req.end();
+    });
+  } finally {
+    // Single-use media socket: always destroy after the round-trip (the
+    // server also answers Connection: close).
+    sock.destroy();
+  }
+}
 /** Phase-2 request-head cap: a CONNECT line + Host header are tiny. */
 export const PHASE2_MAX_HEADER_SIZE = 8192;
 /**
@@ -369,6 +561,49 @@ export class EgressManager {
       timer.unref?.();
       this.readyWaiters.add(finish);
     });
+  }
+
+  /**
+   * Download one media artifact (Phase 0: a screenshot) from the navigator
+   * ingress over a fresh per-stream TLS connection with the session grant —
+   * the same dial/SPKI pin/ready semantics as the pool. Validates status,
+   * Content-Length, MIME and sha256 against the descriptor and enforces
+   * maxBytes (default 2 MiB). Returns the raw bytes; failures are structured
+   * FetchArtifactErrors that never leak the token or the bytes. A fatal
+   * session verdict on the wire (auth / revoked / grant_expired /
+   * boot_id_mismatch) stops the pool, exactly like a phase-1 rejection.
+   */
+  async fetchArtifact(
+    artifact: MediaArtifactDescriptor,
+    opts: { maxBytes?: number; timeoutMs?: number } = {},
+  ): Promise<Buffer> {
+    if (this.stopped) {
+      throw new FetchArtifactError("stopped", 0, "egress manager is stopped");
+    }
+    try {
+      return await fetchArtifactBytes(this.grant, artifact, {
+        ...opts,
+        dialIngress: this.dialIngress,
+      });
+    } catch (err) {
+      if (err instanceof PinMismatchError) {
+        // Wrong server identity — fatal, never retry (matches openConnection).
+        this.stop("pin_mismatch");
+        throw err;
+      }
+      if (
+        err instanceof FetchArtifactError &&
+        (err.code === "auth" ||
+          err.code === "revoked" ||
+          err.code === "grant_expired" ||
+          err.code === "boot_id_mismatch")
+      ) {
+        // The session verdict is fatal for the whole tunnel — same semantics
+        // as a phase-1 rejection.
+        this.stop(`media_${err.code}`);
+      }
+      throw err;
+    }
   }
 
   /**

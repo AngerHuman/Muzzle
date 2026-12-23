@@ -11,6 +11,7 @@ import {
   Trim,
   Validator,
 } from "@muzzle/validator";
+import { ArtifactStore } from "./artifact-store";
 import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
 import { resolveNavigatorKnobEnv } from "./env-knobs";
@@ -20,6 +21,7 @@ import {
   killAll,
   logLine,
   revokeStaleHubSessions,
+  setArtifactStore,
   setEgressIngress,
 } from "./sessions";
 
@@ -196,11 +198,18 @@ if (ingressKeyPath === undefined || ingressCertPath === undefined) {
 // never answer 200 while the ingress is unconfigured. openSession already
 // refuses to run without an ingress (fail-closed), so this ordering makes
 // the whole surface consistent from the first request the control API serves.
+// Session-scoped RAM artifact store for binary media (Phase 0 screenshots):
+// hard per-session quota (~25 MiB), short artifact expiry, wiped on session
+// close/teardown/grant revoke/navigator teardown. Served by the ingress media
+// path (GET /media/artifacts/:id) and written by screenshotArtifact().
+const artifactStore = new ArtifactStore({ log: logLine });
+
 const ingress = new EgressIngress({
   host: ingressHost,
   port: ingressPort,
   tlsKeyPath: ingressKeyPath,
   tlsCertPath: ingressCertPath,
+  artifacts: artifactStore,
   log: logLine,
 });
 
@@ -212,6 +221,7 @@ try {
   process.exit(1);
 }
 setEgressIngress(ingress);
+setArtifactStore(artifactStore);
 
 function startOrExit(
   portNumber: number,

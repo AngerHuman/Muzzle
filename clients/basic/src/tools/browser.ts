@@ -363,9 +363,13 @@ export class BrowserFillSecretTool extends Tool {
 
 /**
  * `browser_screenshot` — a screenshot of the current page as a native MCP
- * `image` content block (not JSON text). The navigator compresses adaptively
- * (JPEG quality ladder + downscale) to fit the Hub's ops frame budget; if even
- * the minimum quality cannot fit, the Hub answers `screenshot_too_large`.
+ * `image` content block (not JSON text). This client advertises
+ * `browser_direct_media_v1` in HELLO, so the Hub answers a metadata-only
+ * artifact descriptor and TcpApi fetches the raw bytes over the direct
+ * :9444 media path (EgressManager.fetchArtifact, sha256-validated, 2 MiB
+ * cap) and base64-codes them locally; against an older Hub the answer stays
+ * inline base64 within the ops frame budget (`screenshot_too_large` when
+ * even the minimum quality cannot fit).
  *
  * Disclosure protection: password inputs are masked (solid black boxes) in
  * every capture. After a fill_secret, the navigator also scans the page for
@@ -378,12 +382,12 @@ export class BrowserScreenshotTool extends Tool {
   name = "browser_screenshot";
   description =
     "Capture a screenshot of the current page. Returns a native MCP image content block " +
-    "(JPEG, adaptively compressed to fit the Hub's ops frame limit). " +
-    "Password inputs are always masked (solid black boxes). " +
+    "(JPEG). Password inputs are always masked (solid black boxes). " +
     "After a fill_secret, if the filled password is visible in plain text (e.g. a Show-password " +
     "toggle was clicked), the call fails with screenshot_blocked_sensitive — hide the password " +
     "or navigate away, then retry. " +
-    "If the page is too complex even at minimum quality, the call fails with screenshot_too_large.";
+    "If the capture exceeds the 2 MiB media artifact limit, the call fails with artifact_too_large " +
+    "(inline fallback on an older Hub: screenshot_too_large).";
   inputSchema = {
     type: "object",
     properties: {

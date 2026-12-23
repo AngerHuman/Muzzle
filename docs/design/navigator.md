@@ -85,10 +85,19 @@ navigator/                       @muzzle/navigator workspace package (root
   docker-entrypoint.sh          egress lockdown (OUTPUT default-drop + UDP
                                 REJECT, verified), then setpriv drop + exec
   src/{main,control-api,sessions,dto}.ts
+  src/artifact-store.ts         session-scoped RAM store for media artifacts
+                                (hard per-session quota, TTL, wipe on
+                                close/teardown/revoke, id bound to
+                                session+exclave+boot+expiry; metadata-only
+                                logs — never bytes)
   src/egress-ingress.ts         TLS ingress :9444 (raw accept + TLS wrap),
                                 phase-1 HTTP upgrade auth, per-session READY
                                 pools, CONNECT negotiation, stale retry,
-                                revoke, grant-expiry timers
+                                revoke, grant-expiry timers, plus the Phase 0
+                                header-only media route
+                                `GET /media/artifacts/:id` (bounded
+                                activeMediaStreams, revoke/expiry destroy
+                                in-flight downloads and wipe the store)
   src/connect-proxy.ts          per-session loopback CONNECT proxy (Basic auth,
                                 no port/host checks — dialer-owned policy,
                                 backpressure + half-close)
@@ -528,8 +537,10 @@ internal op result — see "The grant and its lifecycle") ·
 `{ok, url, title, urlChanged}` (post-action state) ·
 `browser.fill_secret {sessionId, secretKey, ref?, field?}` → the filled field
 NAMES, never values, plus `status` (`filled` / `no_form` / `challenge`) ·
-`browser.screenshot {sessionId}` → `image/jpeg` base64 (see the exposure
-limitation under "MCP tools") · `browser.close {sessionId}`.
+`browser.screenshot {sessionId}` → an artifact descriptor
+`{artifactId, mimeType, byteLength, sha256, expiresAt}` for clients that
+advertised `browser_direct_media_v1`, else legacy `image/jpeg` base64 (see
+"MCP tools") · `browser.close {sessionId}`.
 
 No raw cookies, CDP, network interception, `file://`, or arbitrary browser
 commands exist anywhere on the path, and there is no agent-facing `evaluate` —
@@ -610,12 +621,28 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   `rate_limited`, `navigator_error`, `bad_request`). No secret values or
   provider payloads appear in any error.
 - **Screenshots** return a native MCP `image` content block (not JSON text).
-  The navigator compresses adaptively — JPEG quality ladder (80→60→40→20) then
-  viewport downscale — until the base64 result fits the ops frame budget
-  (~96 KiB base64 target). If even the minimum quality cannot fit, the Hub
-  answers `screenshot_too_large`. The client allows a 60 s deadline for the
-  transfer. Tools opt into native content by returning `{ $mcpContent: [...] }`
-  from `execute()`; all other tools keep their JSON text results unchanged.
+  Binary streaming Phase 0 (ticket
+  `bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq`): the navigator
+  captures ONE bounded-quality JPEG (no resize ladder, no viewport downscale),
+  stores it in the session-scoped RAM ArtifactStore (hard ~25 MiB/session quota,
+  short expiry, wipe on close/teardown/revoke, 128-bit id bound to
+  (sessionId, exclaveId, hubBootId, expiresAt)) and answers a metadata-only
+  descriptor `{artifactId, mimeType, byteLength, sha256, expiresAt}` (≤ 2 MiB).
+  The Hub passes the descriptor through in the `browser.screenshot` op result
+  ONLY to clients that advertised `browser_direct_media_v1` in HELLO (and
+  records the descriptor metadata in the audit row before the fetch); the
+  exclave downloads the raw bytes itself over the direct :9444 media path
+  (`GET /media/artifacts/:id`, header-only, grant-authenticated, SPKI-pinned,
+  sha256-validated, ≤ 2 MiB) and base64-codes them locally into the MCP image
+  block. Clients without the capability keep the legacy inline base64 answer
+  (bounded quality ladder ≤ 96 KiB ops-frame budget, `screenshot_too_large`
+  last resort). The Hub never relays media bytes. Tools opt into native
+  content by returning `{ $mcpContent: [...] }` from `execute()`; all other
+  tools keep their JSON text results unchanged.
+  **Phase 1 is deferred** (per the ticket): HTTP `Range`/206 partial-content
+  requests on the media route and the `:9300` Web-UI relay of artifacts are
+  NOT implemented in Phase 0 — the media route answers whole-artifact 200s
+  only, and the Web UI gets no artifact access.
   **Disclosure protection** (ticket
   `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`): the
   navigator keeps a RAM-only set of every password value injected via

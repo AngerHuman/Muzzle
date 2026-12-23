@@ -1,0 +1,806 @@
+/**
+ * Unit tests for the media path of the navigator egress ingress
+ * (navigator/src/egress-ingress.ts): header-only `GET /media/artifacts/:id`
+ * over the same per-stream TLS :9444 listener, authenticated by the SAME
+ * grant headers as phase 1 (EgressReadyHeadersDto, timing-safe tokenOk,
+ * tombstones 410, grantExpiresAt, hubBootId — reused verbatim via
+ * authenticateGrant).
+ *
+ * Coverage: 200 raw-byte download with the exact framing (Content-Length,
+ * Content-Type, nosniff, no-store), non-GET / Transfer-Encoding / non-zero
+ * Content-Length / malformed id rejections (400), bad token and unknown
+ * session (401, collapsed), tombstone (410 revoked), expired grant
+ * (410 grant_expired), boot-id mismatch (409), unknown artifact (404),
+ * artifact bound to a different boot (404), the activeMediaStreams cap
+ * (429 media_stream_cap, separate from the CONNECT cap), and revokeSession
+ * destroying an in-flight download synchronously.
+ *
+ * Requests/responses are raw HTTP bytes on real TLS sockets (same style as
+ * egress-ingress.test.ts) so the tests stay deterministic.
+ */
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import tls from "node:tls";
+import {
+  EGRESS_HEADER_ERROR,
+  EGRESS_HEADER_EXCLAVE_ID,
+  EGRESS_HEADER_GRANT_EXPIRES_AT,
+  EGRESS_HEADER_HUB_BOOT_ID,
+  EGRESS_HEADER_SESSION_ID,
+  EGRESS_READY_PATH,
+  EGRESS_UPGRADE_TOKEN,
+  MEDIA_ARTIFACTS_PATH_PREFIX,
+} from "@muzzle/protocol/egress-policy";
+import { ArtifactStore } from "./artifact-store";
+import {
+  EgressIngress,
+  type EgressIngressOptions,
+  type IngressSessionConfig,
+} from "./egress-ingress";
+
+const hasOpenssl = Bun.which("openssl") !== null;
+
+const SESSION_ID = "bs_media-1";
+const EXCLAVE_ID = "ex_media-1";
+const TOKEN = "c".repeat(64);
+const HUB_BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
+const OTHER_BOOT_ID = "999e4567-e89b-42d3-a456-426614174000";
+/**
+ * The exact grant expiry the session is registered with — authenticateGrant
+ * requires header equality with the registered value, so tests must reuse
+ * this constant in both places.
+ */
+const GRANT_EXPIRES_AT = Date.now() + 3_600_000;
+
+const dir = mkdtempSync(join(tmpdir(), "muzzle-navigator-media-"));
+let ingress: EgressIngress;
+let port: number;
+let store: ArtifactStore;
+
+beforeAll(async () => {
+  if (!hasOpenssl) throw new Error("openssl is required for the media ingress tests");
+  const run = (args: string[]): void => {
+    const result = Bun.spawnSync({
+      cmd: ["openssl", ...args],
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(`openssl ${args.join(" ")} failed: ${result.stderr.toString()}`);
+    }
+  };
+  run([
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    "ingress.key",
+    "-out",
+    "ingress.crt",
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+  ]);
+  store = new ArtifactStore({ log: () => {} });
+  ingress = new EgressIngress({
+    host: "127.0.0.1",
+    port: 0,
+    tlsKeyPath: join(dir, "ingress.key"),
+    tlsCertPath: join(dir, "ingress.crt"),
+    artifacts: store,
+    openTimeoutMs: 1_000,
+  });
+  port = await ingress.start();
+  ingress.registerSession({
+    sessionId: SESSION_ID,
+    exclaveId: EXCLAVE_ID,
+    token: TOKEN,
+    grantExpiresAt: GRANT_EXPIRES_AT,
+    hubBootId: HUB_BOOT_ID,
+  });
+});
+
+afterAll(async () => {
+  await ingress.stop();
+  store.wipeAll();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function makeIngress(options: Partial<EgressIngressOptions> = {}): EgressIngress {
+  return new EgressIngress({
+    host: "127.0.0.1",
+    port: 0,
+    tlsKeyPath: join(dir, "ingress.key"),
+    tlsCertPath: join(dir, "ingress.crt"),
+    artifacts: store,
+    ...options,
+  });
+}
+
+function sessionConfig(overrides: Partial<IngressSessionConfig> = {}): IngressSessionConfig {
+  return {
+    sessionId: SESSION_ID,
+    exclaveId: EXCLAVE_ID,
+    token: TOKEN,
+    grantExpiresAt: GRANT_EXPIRES_AT,
+    hubBootId: HUB_BOOT_ID,
+    ...overrides,
+  };
+}
+
+/** Dial the ingress TLS listener and resolve on secureConnect. */
+function dial(targetPort: number): Promise<tls.TLSSocket> {
+  return new Promise((resolve, reject) => {
+    const sock = tls.connect({ host: "127.0.0.1", port: targetPort, rejectUnauthorized: false });
+    sock.once("secureConnect", () => {
+      sock.on("error", () => {});
+      resolve(sock);
+    });
+    sock.once("error", reject);
+  });
+}
+
+/** Buffered reader over a socket's data events (real-time deadlines). */
+class SockReader {
+  private buf = Buffer.alloc(0);
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(sock: tls.TLSSocket) {
+    sock.on("data", (chunk: Buffer) => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      for (const wake of this.waiters.splice(0)) wake();
+    });
+  }
+
+  async readUntil(marker: string, timeoutMs = 5_000): Promise<Buffer> {
+    const needle = Buffer.from(marker, "latin1");
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      const idx = this.buf.indexOf(needle);
+      if (idx !== -1) {
+        const out = this.buf.subarray(0, idx + needle.length);
+        this.buf = this.buf.subarray(idx + needle.length);
+        return out;
+      }
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error(`timed out waiting for ${marker}`);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  async readBytes(count: number, timeoutMs = 5_000): Promise<Buffer> {
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      if (this.buf.length >= count) {
+        const out = this.buf.subarray(0, count);
+        this.buf = this.buf.subarray(count);
+        return out;
+      }
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error(`timed out waiting for ${count} bytes`);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+}
+
+function waitClose(sock: tls.TLSSocket, timeoutMs = 5_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("socket did not close")), timeoutMs);
+    sock.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+interface MediaRequestOverrides {
+  method?: string;
+  artifactId?: string;
+  extraPath?: string;
+  headers?: Record<string, string | null>;
+  trail?: string;
+  token?: string;
+  sessionId?: string;
+  exclaveId?: string;
+  hubBootId?: string;
+  grantExpiresAt?: number;
+}
+
+/** Build a raw media request text (default: a well-formed header-only GET). */
+function mediaRequest(overrides: MediaRequestOverrides = {}): string {
+  const artifactId = overrides.artifactId ?? "0".repeat(32);
+  const extraPath = overrides.extraPath ?? "";
+  const headers: Record<string, string | null> = {
+    Host: "ingress.test",
+    Authorization: `Bearer ${overrides.token ?? TOKEN}`,
+    [EGRESS_HEADER_SESSION_ID]: overrides.sessionId ?? SESSION_ID,
+    [EGRESS_HEADER_EXCLAVE_ID]: overrides.exclaveId ?? EXCLAVE_ID,
+    [EGRESS_HEADER_HUB_BOOT_ID]: overrides.hubBootId ?? HUB_BOOT_ID,
+    [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(overrides.grantExpiresAt ?? GRANT_EXPIRES_AT),
+    Connection: "close",
+    ...Object.fromEntries(Object.entries(overrides.headers ?? {}).map(([k, v]) => [k, v])),
+  };
+  let out = `${overrides.method ?? "GET"} ${MEDIA_ARTIFACTS_PATH_PREFIX}${artifactId}${extraPath} HTTP/1.1\r\n`;
+  for (const [key, value] of Object.entries(headers)) {
+    if (value !== null) out += `${key}: ${value}\r\n`;
+  }
+  out += "\r\n";
+  if (overrides.trail !== undefined) out += overrides.trail;
+  return out;
+}
+
+interface MediaResponse {
+  status: number;
+  headers: Record<string, string>;
+  head: string;
+}
+
+/** Send one raw media request and read the response head (body not read). */
+async function sendMedia(
+  request: string,
+  readBody = false,
+): Promise<{ res: MediaResponse; reader: SockReader; sock: tls.TLSSocket; body: Buffer }> {
+  const sock = await dial(port);
+  const reader = new SockReader(sock);
+  sock.write(request);
+  const headBuf = await reader.readUntil("\r\n\r\n");
+  const head = headBuf.toString("latin1");
+  const lines = head.split("\r\n");
+  const status = Number((lines[0] ?? "").split(" ")[1] ?? "0");
+  const headers: Record<string, string> = {};
+  for (const line of lines.slice(1)) {
+    if (line === "") break;
+    const idx = line.indexOf(":");
+    if (idx !== -1) headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+  }
+  let body: Buffer = Buffer.alloc(0);
+  if (readBody) {
+    const length = Number(headers["content-length"] ?? "0");
+    if (length > 0) body = await reader.readBytes(length);
+  }
+  return { res: { status, headers, head }, reader, sock, body };
+}
+
+/** Store one artifact for the default session binding and return its id. */
+function storeArtifact(data: Buffer, overrides: Record<string, unknown> = {}): string {
+  const descriptor = store.put({
+    sessionId: SESSION_ID,
+    exclaveId: EXCLAVE_ID,
+    hubBootId: HUB_BOOT_ID,
+    mimeType: "image/jpeg",
+    data,
+    ...overrides,
+  });
+  return descriptor.artifactId;
+}
+
+describe("media path: header-only GET /media/artifacts/:id", () => {
+  test("200 streams the raw bytes with the exact framing", async () => {
+    const payload = Buffer.from("fake-jpeg-bytes-\x00\x01\x02-binary");
+    const artifactId = storeArtifact(payload);
+    const { res, sock, body } = await sendMedia(mediaRequest({ artifactId }), true);
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toBe("image/jpeg");
+    expect(res.headers["content-length"]).toBe(String(payload.length));
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(res.headers.connection).toBe("close");
+    expect(body.equals(payload)).toBe(true);
+    sock.destroy();
+  });
+
+  test("Content-Length: 0 is accepted as an empty body (Bun client auto-appends it)", async () => {
+    const artifactId = storeArtifact(Buffer.from("cl-zero"));
+    const { res, sock } = await sendMedia(
+      mediaRequest({ artifactId, headers: { "Content-Length": "0" } }),
+    );
+    expect(res.status).toBe(200);
+    sock.destroy();
+  });
+
+  test("non-GET methods on the media path are rejected 400 bad_request", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"));
+    const { res, sock } = await sendMedia(mediaRequest({ artifactId, method: "POST" }));
+    expect(res.status).toBe(400);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("bad_request");
+    sock.destroy();
+  });
+
+  test("Transfer-Encoding and non-zero Content-Length are rejected 400", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"));
+    const te = await sendMedia(
+      mediaRequest({
+        artifactId,
+        headers: { "Transfer-Encoding": "chunked" },
+        trail: "0\r\n\r\n",
+      }),
+    );
+    expect(te.res.status).toBe(400);
+    expect(te.res.headers[EGRESS_HEADER_ERROR]).toBe("bad_request");
+    te.sock.destroy();
+    const cl = await sendMedia(
+      mediaRequest({ artifactId, headers: { "Content-Length": "5" }, trail: "hello" }),
+    );
+    expect(cl.res.status).toBe(400);
+    expect(cl.res.headers[EGRESS_HEADER_ERROR]).toBe("bad_request");
+    cl.sock.destroy();
+    // A MALFORMED Content-Length ("5x") never reaches the handler: the HTTP
+    // parser itself rejects it (clientError) and the socket is destroyed —
+    // fail-closed either way, so assert the connection dies.
+    const malformedSock = await dial(port);
+    malformedSock.on("error", () => {});
+    malformedSock.write(mediaRequest({ artifactId, headers: { "Content-Length": "5x" } }));
+    await waitClose(malformedSock, 3_000);
+  });
+
+  test("malformed artifact ids and paths are rejected 400", async () => {
+    const short = await sendMedia(mediaRequest({ artifactId: "abc" }));
+    expect(short.res.status).toBe(400);
+    expect(short.res.headers[EGRESS_HEADER_ERROR]).toBe("bad_request");
+    short.sock.destroy();
+    // Non-hex 32-char id.
+    const nonHex = await sendMedia(mediaRequest({ artifactId: "z".repeat(32) }));
+    expect(nonHex.res.status).toBe(400);
+    nonHex.sock.destroy();
+    // Extra path segment.
+    const extra = await sendMedia(mediaRequest({ extraPath: "/more" }));
+    expect(extra.res.status).toBe(400);
+    extra.sock.destroy();
+    // Query string rides into the segment and fails the hex DTO.
+    const query = await sendMedia(mediaRequest({ extraPath: "?x=1" }));
+    expect(query.res.status).toBe(400);
+    query.sock.destroy();
+  });
+
+  test("bad token and unknown session both answer 401 auth (collapsed)", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"));
+    const badToken = await sendMedia(mediaRequest({ artifactId, token: "d".repeat(64) }));
+    expect(badToken.res.status).toBe(401);
+    expect(badToken.res.headers[EGRESS_HEADER_ERROR]).toBe("auth");
+    badToken.sock.destroy();
+    const unknown = await sendMedia(mediaRequest({ artifactId, sessionId: "bs_nope" }));
+    expect(unknown.res.status).toBe(401);
+    expect(unknown.res.headers[EGRESS_HEADER_ERROR]).toBe("auth");
+    unknown.sock.destroy();
+  });
+
+  test("wrong exclave id answers 401 auth", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"));
+    const { res, sock } = await sendMedia(mediaRequest({ artifactId, exclaveId: "ex_other" }));
+    expect(res.status).toBe(401);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("auth");
+    sock.destroy();
+  });
+
+  test("wrong hub boot id answers 409 boot_id_mismatch", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"));
+    const { res, sock } = await sendMedia(mediaRequest({ artifactId, hubBootId: OTHER_BOOT_ID }));
+    expect(res.status).toBe(409);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("boot_id_mismatch");
+    sock.destroy();
+  });
+
+  test("an expired grant answers 410 grant_expired", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"));
+    // Move the clock past the registered grant expiry; the request still
+    // carries the registered value (equality check passes, future check
+    // fails). Reset with setSystemTime() (no arg): passing a Date freezes the
+    // mock clock instead of restoring real time.
+    setSystemTime(new Date(GRANT_EXPIRES_AT + 1_000));
+    try {
+      const { res, sock } = await sendMedia(mediaRequest({ artifactId }));
+      expect(res.status).toBe(410);
+      expect(res.headers[EGRESS_HEADER_ERROR]).toBe("grant_expired");
+      sock.destroy();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("a revoked (tombstoned) session answers 410 revoked", async () => {
+    const local = makeIngress();
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-revoked" }));
+    const artifactId = storeArtifact(Buffer.from("x"), { sessionId: "bs_media-revoked" });
+    local.revokeSession("bs_media-revoked", "test");
+    const sock = await dial(localPort);
+    const reader = new SockReader(sock);
+    sock.write(mediaRequest({ artifactId, sessionId: "bs_media-revoked" }));
+    const head = (await reader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(head).toContain("410");
+    expect(head).toContain(`${EGRESS_HEADER_ERROR}: revoked`);
+    sock.destroy();
+    await local.stop();
+  });
+
+  test("an unknown (well-formed) artifact id answers 404 not_found", async () => {
+    const { res, sock } = await sendMedia(mediaRequest({ artifactId: "f".repeat(32) }));
+    expect(res.status).toBe(404);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("not_found");
+    sock.destroy();
+  });
+
+  test("an artifact stored under a different boot id is not served (404)", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"), { hubBootId: OTHER_BOOT_ID });
+    const { res, sock } = await sendMedia(mediaRequest({ artifactId }));
+    expect(res.status).toBe(404);
+    sock.destroy();
+  });
+
+  test("no artifact store configured answers 404 (fail-closed)", async () => {
+    const local = makeIngress({ artifacts: null });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-nostore" }));
+    const sock = await dial(localPort);
+    const reader = new SockReader(sock);
+    sock.write(mediaRequest({ sessionId: "bs_media-nostore" }));
+    const head = (await reader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(head).toContain("404");
+    sock.destroy();
+    await local.stop();
+  });
+});
+
+describe("media path: activeMediaStreams cap and revoke", () => {
+  test("the per-session media cap answers 429 and revoke destroys an in-flight download", async () => {
+    // A dedicated ingress with a media cap of 1 and a store that allows a
+    // large payload, so the first download stays in flight (the client
+    // reads only the head, never drains the body).
+    const bigStore = new ArtifactStore({
+      sessionQuotaBytes: 256 * 1024 * 1024,
+      maxArtifactBytes: 128 * 1024 * 1024,
+      artifactTtlMs: 60_000,
+      log: () => {},
+    });
+    const local = makeIngress({ artifacts: bigStore, maxActiveMediaStreamsPerSession: 1 });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-cap" }));
+    const big = Buffer.alloc(64 * 1024 * 1024, 0xab); // far beyond kernel buffers
+    const artifactId = bigStore.put({
+      sessionId: "bs_media-cap",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "image/jpeg",
+      data: big,
+    }).artifactId;
+
+    // First download: read only the response head; the body is never
+    // drained, so the media socket stays active.
+    const first = await dial(localPort);
+    const firstReader = new SockReader(first);
+    first.write(mediaRequest({ artifactId, sessionId: "bs_media-cap" }));
+    const firstHead = (await firstReader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(firstHead).toContain("200");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(local.activeMediaCount("bs_media-cap")).toBe(1);
+
+    // Second download while the first is active: 429 media_stream_cap.
+    const second = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-cap" }),
+    );
+    expect(second.res.status).toBe(429);
+    expect(second.res.headers[EGRESS_HEADER_ERROR]).toBe("media_stream_cap");
+    second.sock.destroy();
+
+    // Revoke destroys the in-flight download synchronously.
+    const closed = waitClose(first);
+    local.revokeSession("bs_media-cap", "test");
+    await closed;
+    expect(local.activeMediaCount("bs_media-cap")).toBe(0);
+
+    // After revoke the tombstone answers 410 revoked.
+    const third = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-cap" }),
+    );
+    expect(third.res.status).toBe(410);
+    expect(third.res.headers[EGRESS_HEADER_ERROR]).toBe("revoked");
+    third.sock.destroy();
+
+    await local.stop();
+    bigStore.wipeAll();
+  });
+});
+
+/** sendMedia against an explicit port (dedicated ingress instances). */
+async function sendMediaTo(
+  targetPort: number,
+  request: string,
+): Promise<{ res: MediaResponse; sock: tls.TLSSocket }> {
+  const sock = await dial(targetPort);
+  const reader = new SockReader(sock);
+  sock.write(request);
+  const head = (await reader.readUntil("\r\n\r\n")).toString("latin1");
+  const lines = head.split("\r\n");
+  const status = Number((lines[0] ?? "").split(" ")[1] ?? "0");
+  const headers: Record<string, string> = {};
+  for (const line of lines.slice(1)) {
+    if (line === "") break;
+    const idx = line.indexOf(":");
+    if (idx !== -1) headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+  }
+  return { res: { status, headers, head }, sock };
+}
+
+/** Build a raw phase-1 READY POST for a session id on a dedicated ingress. */
+function readyRequest(sessionId: string): string {
+  return (
+    `POST ${EGRESS_READY_PATH} HTTP/1.1\r\n` +
+    "Host: ingress.test\r\n" +
+    "Connection: Upgrade\r\n" +
+    `Upgrade: ${EGRESS_UPGRADE_TOKEN}\r\n` +
+    `Authorization: Bearer ${TOKEN}\r\n` +
+    `${EGRESS_HEADER_SESSION_ID}: ${sessionId}\r\n` +
+    `${EGRESS_HEADER_EXCLAVE_ID}: ${EXCLAVE_ID}\r\n` +
+    `${EGRESS_HEADER_HUB_BOOT_ID}: ${HUB_BOOT_ID}\r\n` +
+    `${EGRESS_HEADER_GRANT_EXPIRES_AT}: ${GRANT_EXPIRES_AT}\r\n\r\n`
+  );
+}
+
+describe("media path: grant binding edge cases", () => {
+  test("a grantExpiresAt header that differs from the registered value answers 401 auth", async () => {
+    const artifactId = storeArtifact(Buffer.from("x"));
+    const { res, sock } = await sendMedia(
+      mediaRequest({ artifactId, grantExpiresAt: GRANT_EXPIRES_AT + 1 }),
+    );
+    expect(res.status).toBe(401);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("auth");
+    sock.destroy();
+  });
+
+  test("an artifact of session A requested with session B's valid grant answers 404", async () => {
+    const local = makeIngress();
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-a" }));
+    local.registerSession(
+      sessionConfig({ sessionId: "bs_media-b", exclaveId: "ex_media-b", token: "e".repeat(64) }),
+    );
+    const artifactId = storeArtifact(Buffer.from("x"), { sessionId: "bs_media-a" });
+    const theft = await sendMediaTo(
+      localPort,
+      mediaRequest({
+        artifactId,
+        sessionId: "bs_media-b",
+        exclaveId: "ex_media-b",
+        token: "e".repeat(64),
+      }),
+    );
+    expect(theft.res.status).toBe(404);
+    expect(theft.res.headers[EGRESS_HEADER_ERROR]).toBe("not_found");
+    theft.sock.destroy();
+    await local.stop();
+  });
+
+  test("an expired artifact answers 404 not_found", async () => {
+    const ttlStore = new ArtifactStore({ artifactTtlMs: 60, log: () => {} });
+    const local = makeIngress({ artifacts: ttlStore });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-ttl" }));
+    const artifactId = ttlStore.put({
+      sessionId: "bs_media-ttl",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "image/jpeg",
+      data: Buffer.from("x"),
+    }).artifactId;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const { res, sock } = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-ttl" }),
+    );
+    expect(res.status).toBe(404);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("not_found");
+    sock.destroy();
+    await local.stop();
+    ttlStore.wipeAll();
+  });
+});
+
+describe("media path: artifact store wipe on revoke and grant expiry", () => {
+  test("revokeSession wipes the session's artifacts from RAM", async () => {
+    const localStore = new ArtifactStore({ log: () => {} });
+    const local = makeIngress({ artifacts: localStore });
+    await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-wipe" }));
+    localStore.put({
+      sessionId: "bs_media-wipe",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "image/jpeg",
+      data: Buffer.from("secret-bytes"),
+    });
+    expect(localStore.artifactCount("bs_media-wipe")).toBe(1);
+    local.revokeSession("bs_media-wipe", "test");
+    expect(localStore.artifactCount("bs_media-wipe")).toBe(0);
+    await local.stop();
+    localStore.wipeAll();
+  });
+
+  test("grant expiry revokes the session and wipes its artifacts from RAM", async () => {
+    const localStore = new ArtifactStore({ log: () => {} });
+    const local = makeIngress({ artifacts: localStore });
+    const localPort = await local.start();
+    const expiresAt = Date.now() + 300;
+    local.registerSession(
+      sessionConfig({ sessionId: "bs_media-expiring", grantExpiresAt: expiresAt }),
+    );
+    const artifactId = localStore.put({
+      sessionId: "bs_media-expiring",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "image/jpeg",
+      data: Buffer.from("secret-bytes"),
+    }).artifactId;
+    expect(localStore.artifactCount("bs_media-expiring")).toBe(1);
+    // Let the grant-expiry timer fire revokeSession("grant_expired").
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(localStore.artifactCount("bs_media-expiring")).toBe(0);
+    const after = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-expiring", grantExpiresAt: expiresAt }),
+    );
+    expect(after.res.status).toBe(410);
+    expect(after.res.headers[EGRESS_HEADER_ERROR]).toBe("revoked");
+    after.sock.destroy();
+    await local.stop();
+    localStore.wipeAll();
+  });
+});
+
+describe("media path: media cap is independent of the CONNECT cap", () => {
+  test("a saturated media cap still allows phase-1 READY parking (101)", async () => {
+    const bigStore = new ArtifactStore({
+      sessionQuotaBytes: 256 * 1024 * 1024,
+      maxArtifactBytes: 128 * 1024 * 1024,
+      artifactTtlMs: 60_000,
+      log: () => {},
+    });
+    const local = makeIngress({ artifacts: bigStore, maxActiveMediaStreamsPerSession: 1 });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-indep" }));
+    const big = Buffer.alloc(64 * 1024 * 1024, 0xab);
+    const artifactId = bigStore.put({
+      sessionId: "bs_media-indep",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "image/jpeg",
+      data: big,
+    }).artifactId;
+
+    // Hold one media download open (head read, body never drained).
+    const first = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-indep" }),
+    );
+    expect(first.res.status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(local.activeMediaCount("bs_media-indep")).toBe(1);
+
+    // Second media download: 429 media_stream_cap (media cap hit)...
+    const second = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-indep" }),
+    );
+    expect(second.res.status).toBe(429);
+    expect(second.res.headers[EGRESS_HEADER_ERROR]).toBe("media_stream_cap");
+    second.sock.destroy();
+
+    // ...while the CONNECT path is untouched: a phase-1 READY POST still
+    // upgrades to 101 and parks in the READY pool.
+    const readySock = await dial(localPort);
+    const readyReader = new SockReader(readySock);
+    readySock.write(readyRequest("bs_media-indep"));
+    const readyHead = (await readyReader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(readyHead).toContain("101");
+    expect(local.activeMediaCount("bs_media-indep")).toBe(1);
+
+    first.sock.destroy();
+    readySock.destroy();
+    await local.stop();
+    bigStore.wipeAll();
+  });
+});
+
+describe("media path: destroy-fallback timer hygiene", () => {
+  test("the 10s media destroy fallback is cleared after a normal and after an aborted download", async () => {
+    // Spy on setTimeout/clearTimeout and track handles armed with exactly
+    // the media fallback delay (10_000 ms, navigator/src/egress-ingress.ts)
+    // so the assertion is scoped to media fallback timers only.
+    const FALLBACK_MS = 10_000;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const armed: Array<{ handle: unknown; ms: number }> = [];
+    const cleared = new Set<unknown>();
+    globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+      const handle = realSetTimeout(fn, ms, ...args);
+      armed.push({ handle, ms: ms ?? 0 });
+      return handle;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: unknown) => {
+      cleared.add(handle);
+      return realClearTimeout(handle as Parameters<typeof realClearTimeout>[0]);
+    }) as typeof clearTimeout;
+    try {
+      const bigStore = new ArtifactStore({
+        sessionQuotaBytes: 256 * 1024 * 1024,
+        maxArtifactBytes: 128 * 1024 * 1024,
+        artifactTtlMs: 60_000,
+        log: () => {},
+      });
+      const local = makeIngress({ artifacts: bigStore });
+      const localPort = await local.start();
+      local.registerSession(sessionConfig({ sessionId: "bs_media-timer" }));
+      const baseline = armed.filter((t) => t.ms === FALLBACK_MS).length;
+
+      // (a) normal download: full body drained, res.end completes -> the
+      // fallback armed for this socket must have been cleared by release().
+      const smallId = bigStore.put({
+        sessionId: "bs_media-timer",
+        exclaveId: EXCLAVE_ID,
+        hubBootId: HUB_BOOT_ID,
+        mimeType: "image/jpeg",
+        data: Buffer.from("timer-normal"),
+      }).artifactId;
+      // One reader per socket: head and body must come from the same
+      // SockReader (each reader buffers its own copy of every chunk).
+      const okSock = await dial(localPort);
+      const okReader = new SockReader(okSock);
+      okSock.write(mediaRequest({ artifactId: smallId, sessionId: "bs_media-timer" }));
+      const okHead = (await okReader.readUntil("\r\n\r\n")).toString("latin1");
+      expect(okHead).toContain("200");
+      const okLen = Number(/content-length: (\d+)/i.exec(okHead)?.[1] ?? "0");
+      await okReader.readBytes(okLen);
+      await waitClose(okSock);
+      await new Promise((resolve) => realSetTimeout(resolve, 50));
+
+      // (b) aborted download: big payload, client destroys without draining
+      // -> socket close -> release() must clear the fallback too.
+      const bigId = bigStore.put({
+        sessionId: "bs_media-timer",
+        exclaveId: EXCLAVE_ID,
+        hubBootId: HUB_BOOT_ID,
+        mimeType: "image/jpeg",
+        data: Buffer.alloc(64 * 1024 * 1024, 0xab),
+      }).artifactId;
+      const abort = await sendMediaTo(
+        localPort,
+        mediaRequest({ artifactId: bigId, sessionId: "bs_media-timer" }),
+      );
+      expect(abort.res.status).toBe(200);
+      abort.sock.destroy();
+      await waitClose(abort.sock);
+      await new Promise((resolve) => realSetTimeout(resolve, 50));
+
+      const mediaTimers = armed.slice(baseline).filter((t) => t.ms === FALLBACK_MS);
+      expect(mediaTimers.length).toBe(2);
+      for (const t of mediaTimers) {
+        expect(cleared.has(t.handle)).toBe(true);
+      }
+      expect(local.activeMediaCount("bs_media-timer")).toBe(0);
+      await local.stop();
+      bigStore.wipeAll();
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
+  });
+});

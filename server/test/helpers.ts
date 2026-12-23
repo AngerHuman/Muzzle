@@ -322,6 +322,8 @@ interface ConnectOpts {
   posture?: object;
   /** Override the `Attest.binaryVersion` (defaults to the compiled-in product version). */
   binaryVersion?: string;
+  /** HELLO `capabilities` the test client advertises (default: none). */
+  helloCapabilities?: readonly string[];
 }
 
 /**
@@ -339,7 +341,7 @@ export async function openExclave(
 ): Promise<{ connection: TcpConnection; welcome: Welcome; ready: Ready }> {
   const credentials = resolveCredentials(credentialsInput);
   const connection = await connectExclaveTcp(ctx, credentials, opts);
-  connection.send(makeHello());
+  connection.send(makeHello(opts.helloCapabilities ?? []));
   const welcome = await connection.waitFor<Welcome>((message) =>
     isMessage(message, MESSAGE_TYPE.WELCOME),
   );
@@ -350,8 +352,8 @@ export async function openExclave(
   return { connection, welcome: reconcileWelcome(ctx, credentials.exclaveId, welcome), ready };
 }
 
-/** The full HELLO the test client sends; the hub's `onHello` ignores the fields. */
-export function makeHello(): WireMessage {
+/** The full HELLO the test client sends; `capabilities` defaults to none. */
+export function makeHello(capabilities: readonly string[] = []): WireMessage {
   return {
     type: MESSAGE_TYPE.HELLO,
     tenant: "test",
@@ -360,7 +362,7 @@ export function makeHello(): WireMessage {
     bootId: crypto.randomUUID(),
     nonce: crypto.randomUUID(),
     resume: null,
-    capabilities: [],
+    capabilities: [...capabilities],
     clientTime: new Date().toISOString(),
   };
 }

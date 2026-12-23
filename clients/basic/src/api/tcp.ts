@@ -1,4 +1,12 @@
-import { type EgressGrant, isEgressAllowedPorts } from "@muzzle/protocol/egress-policy";
+import {
+  type EgressGrant,
+  isEgressAllowedPorts,
+  MEDIA_ARTIFACT_ID_RE,
+  MEDIA_ARTIFACT_MIME_TYPES,
+  MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_SHA256_RE,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
 import type {
   SudoGrantEnvelope,
   SudoReportParams,
@@ -13,12 +21,14 @@ import {
   ArrayMinSize,
   Custom,
   IsArrayOf,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsString,
   Matches,
   Max,
   Min,
+  STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
 import type { ErrorMessage } from "@muzzle/wire";
@@ -89,6 +99,12 @@ export interface EgressManagerLike {
   start(): void;
   waitReady(timeoutMs: number): Promise<boolean>;
   stop(reason?: string): void;
+  /**
+   * Download one media artifact over the direct :9444 ingress path
+   * (Phase 0 binary streaming). Present on the real EgressManager; absent on
+   * test doubles — a descriptor answer without it fails closed.
+   */
+  fetchArtifact?(artifact: MediaArtifactDescriptor, opts?: { maxBytes?: number }): Promise<Buffer>;
 }
 
 /** Deadline for one artifact chunk: generous, because it moves 48 KiB over the tunnel. */
@@ -358,7 +374,25 @@ export class TcpApi extends Api implements UpdateTransport {
       { sessionId },
       { timeoutMs: BROWSER_SCREENSHOT_TIMEOUT_MS },
     );
-    return readBrowserScreenshotResult(result);
+    const parsed = readBrowserScreenshotResult(result);
+    // Descriptor answer (Hub saw our browser_direct_media_v1 HELLO
+    // capability): fetch the raw bytes over the direct :9444 media path via
+    // the session's egress manager, validate against the descriptor, and
+    // base64 locally for the native MCP image block. No base64 ever rode
+    // the ops frame.
+    if (parsed.artifact !== undefined) {
+      const manager = this.egressManagers.get(sessionId);
+      if (manager === undefined || manager.fetchArtifact === undefined) {
+        throw new Error(
+          "muzzle: browser.screenshot: no egress tunnel available for the media artifact",
+        );
+      }
+      const bytes = await manager.fetchArtifact(parsed.artifact, {
+        maxBytes: MEDIA_MAX_ARTIFACT_BYTES,
+      });
+      return { imageBase64: bytes.toString("base64"), mimeType: parsed.artifact.mimeType };
+    }
+    return { imageBase64: parsed.imageBase64, mimeType: parsed.mimeType };
   }
 
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
@@ -917,7 +951,61 @@ function readBrowserFillSecretResult(result: Record<string, unknown>): BrowserFi
   return out;
 }
 
-function readBrowserScreenshotResult(result: Record<string, unknown>): BrowserScreenshotResult {
+/**
+ * The media artifact descriptor inside a browser.screenshot op result —
+ * DTO-validated (AGENTS.md): a malformed descriptor fails the call closed
+ * instead of being dialed.
+ */
+class MediaArtifactDescriptorDto extends Validator {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+
+  @IsIn([...MEDIA_ARTIFACT_MIME_TYPES])
+  @IsString()
+  mimeType: string;
+
+  @Max(MEDIA_MAX_ARTIFACT_BYTES)
+  @Min(1)
+  @IsInt()
+  byteLength: number;
+
+  @Matches(MEDIA_SHA256_RE)
+  @IsString()
+  sha256: string;
+
+  @Min(0)
+  @IsInt()
+  expiresAt: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+interface ParsedScreenshotResult {
+  imageBase64: string;
+  mimeType: string;
+  artifact?: MediaArtifactDescriptor;
+}
+
+/**
+ * The browser.screenshot answer is a union (wire-framing exception, like the
+ * other answer guards in this file): the legacy inline `{imageBase64,
+ * mimeType}` for Hubs/clients without the direct-media capability, or an
+ * `{artifact: descriptor}` the client fetches over the direct :9444 path.
+ * The descriptor itself is DTO-validated.
+ */
+function readBrowserScreenshotResult(result: Record<string, unknown>): ParsedScreenshotResult {
+  if (isRecord(result.artifact)) {
+    const parsed = MediaArtifactDescriptorDto.validate(result.artifact);
+    if (!parsed.ok) {
+      throw new Error("muzzle: browser.screenshot returned a malformed artifact descriptor");
+    }
+    return {
+      imageBase64: "",
+      mimeType: "",
+      artifact: parsed.value as MediaArtifactDescriptor,
+    };
+  }
   if (typeof result.imageBase64 !== "string" || typeof result.mimeType !== "string") {
     throw new Error("muzzle: browser.screenshot returned a malformed result");
   }
