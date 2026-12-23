@@ -20,6 +20,7 @@
  * sessions bound to a Hub tunnel session when that tunnel ends.
  */
 import type { Database } from "bun:sqlite";
+import { BROWSER_REF_RE, BrowserActFieldsDto } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
   type MediaArtifactDescriptor,
@@ -27,13 +28,10 @@ import {
 import {
   IsBoolean,
   IsIn,
-  IsInt,
   IsOptional,
   IsString,
   Matches,
-  Max,
   MaxLength,
-  Min,
   STRICT_VALIDATE_OPTIONS,
   Transform,
   Validator,
@@ -134,9 +132,6 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-// Snapshot ref: "e12" in the main frame, "f1e2" frame-qualified inside an
-// iframe (the aria snapshot pierces iframe documents — see the navigator DTO).
-const REF_RE = /^(?:f[0-9]+)?e[0-9]+$/;
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
 const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
 
@@ -174,53 +169,17 @@ class NavigateParamsDto extends Validator {
 }
 
 /**
- * Absolute cap for one `click_at` viewport coordinate — a wire-shape bound
- * only; the navigator fail-closes against the live viewport (the real bound).
+ * `browser.act` params: the SHARED browser_act contract
+ * (@muzzle/protocol/browser-dto BrowserActFieldsDto — action whitelist, ref
+ * shape, coordinate caps, text/key caps and the companion rule) plus this
+ * surface's sessionId. The companion rule runs inside the shared DTO, so a
+ * missing/conflicting companion answers bad_request here instead of reaching
+ * the navigator (which enforces the same contract on its control DTO).
  */
-const MAX_CLICK_COORD = 100_000;
-
-class ActParamsDto extends Validator {
+class ActParamsDto extends BrowserActFieldsDto {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
-
-  @IsIn(["click", "fill", "type", "press", "click_at"])
-  @IsString()
-  action: "click" | "fill" | "type" | "press" | "click_at";
-
-  // Decorator order is bottom-up: @IsOptional sits closest to the field so an
-  // absent value short-circuits before the type/constraint checks run.
-  @Matches(REF_RE)
-  @IsString()
-  @IsOptional()
-  ref?: string;
-
-  @MaxLength(4096)
-  @IsString()
-  @IsOptional()
-  text?: string;
-
-  @MaxLength(64)
-  @IsString()
-  @IsOptional()
-  key?: string;
-
-  // Viewport pixel coordinates for click_at (top-left origin). Non-negative
-  // integers bounded by MAX_CLICK_COORD; required/forbidden per action is the
-  // actCompanionsOk domain rule below.
-  @Max(MAX_CLICK_COORD)
-  @Min(0)
-  @IsInt()
-  @IsOptional()
-  x?: number;
-
-  @Max(MAX_CLICK_COORD)
-  @Min(0)
-  @IsInt()
-  @IsOptional()
-  y?: number;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class FillSecretParamsDto extends Validator {
@@ -232,7 +191,7 @@ class FillSecretParamsDto extends Validator {
   @Transform(parseSecretKey)
   secretKey: string;
 
-  @Matches(REF_RE)
+  @Matches(BROWSER_REF_RE)
   @IsString()
   @IsOptional()
   ref?: string;
@@ -243,42 +202,6 @@ class FillSecretParamsDto extends Validator {
   field?: "username" | "password";
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
-/**
- * action/companion requirements are domain logic on top of the DTO shapes.
- * click_at is the coordinate fallback for elements rendered but absent from
- * the aria snapshot (shadow-DOM/unevaluable challenge widgets): it needs x+y
- * and no ref/text/key. The ref actions must not carry x/y (they were unknown
- * keys — rejected by the strict options — before click_at existed).
- */
-function actCompanionsOk(
-  action: string,
-  ref?: string,
-  text?: string,
-  key?: string,
-  x?: number,
-  y?: number,
-): boolean {
-  switch (action) {
-    case "click":
-      return ref !== undefined && x === undefined && y === undefined;
-    case "fill":
-    case "type":
-      return ref !== undefined && text !== undefined && x === undefined && y === undefined;
-    case "press":
-      return ref !== undefined && key !== undefined && x === undefined && y === undefined;
-    case "click_at":
-      return (
-        x !== undefined &&
-        y !== undefined &&
-        ref === undefined &&
-        text === undefined &&
-        key === undefined
-      );
-    default:
-      return false;
-  }
 }
 
 interface OpContext {
@@ -359,22 +282,20 @@ function urlHost(url: string): string | null {
 }
 
 /**
- * The one audit policy object shared by every browser.* method:
- * - browser.act / browser.snapshot record NO row (no per-click spam);
- * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
- *   the ordinary row — their params carry sessionId/secretKey/url only,
- *   never secret or cookie values;
- * - onTeardown destroys the browser sessions bound to the ending Hub tunnel
- *   session and emits one synthetic browser.close row per destroyed session.
+ * Sanitized observation a successful artifact-mode op attaches to its
+ * outcome: the descriptor METADATA only (artifactId, mimeType, byteLength,
+ * sha256, expiresAt) — never bytes or base64 — so the audit row records what
+ * was stored BEFORE the exclave fetches the bytes. `key` is the audit-row
+ * params key the op writes: "artifact" for browser.screenshot (the stored
+ * capture) and "recording" for a Phase 1 browser.close carrying a finalized
+ * recording — exactly the row shape each op wrote before the two observation
+ * classes were merged into this one.
  */
-/**
- * Sanitized observation a successful artifact-mode browser.screenshot attaches
- * to its outcome: the descriptor METADATA only (artifactId, mimeType,
- * byteLength, sha256, expiresAt) — never bytes or base64 — so the audit row
- * records what was stored BEFORE the exclave fetches the bytes.
- */
-class ScreenshotArtifactObservation {
-  constructor(readonly artifact: MediaArtifactDescriptor) {}
+class ArtifactObservation {
+  constructor(
+    readonly artifact: MediaArtifactDescriptor,
+    readonly key: "artifact" | "recording",
+  ) {}
 
   /** The metadata-only shape written into the audit row's params. */
   metadata(): Record<string, unknown> {
@@ -389,23 +310,14 @@ class ScreenshotArtifactObservation {
 }
 
 /**
- * Phase 1: a closed recording session's browser.close carries the finalized
- * recording descriptor. Audit records the METADATA only — never bytes.
+ * The one audit policy object shared by every browser.* method:
+ * - browser.act / browser.snapshot record NO row (no per-click spam);
+ * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
+ *   the ordinary row — their params carry sessionId/secretKey/url only,
+ *   never secret or cookie values;
+ * - onTeardown destroys the browser sessions bound to the ending Hub tunnel
+ *   session and emits one synthetic browser.close row per destroyed session.
  */
-class RecordingArtifactObservation {
-  constructor(readonly artifact: MediaArtifactDescriptor) {}
-
-  metadata(): Record<string, unknown> {
-    return {
-      artifactId: this.artifact.artifactId,
-      mimeType: this.artifact.mimeType,
-      byteLength: this.artifact.byteLength,
-      sha256: this.artifact.sha256,
-      expiresAt: this.artifact.expiresAt,
-    };
-  }
-}
-
 class BrowserAuditPolicy implements OpAuditPolicy {
   constructor(private readonly service: BrowserService | null) {}
 
@@ -413,47 +325,35 @@ class BrowserAuditPolicy implements OpAuditPolicy {
     if (ctx.method === "browser.act" || ctx.method === "browser.snapshot") {
       return [];
     }
-    // Artifact-mode screenshot: record the descriptor metadata (never bytes)
-    // alongside the sessionId params, before the exclave fetches the artifact.
-    if (
-      ctx.method === "browser.screenshot" &&
-      ctx.outcome.audit instanceof ScreenshotArtifactObservation
-    ) {
-      const observation = ctx.outcome.audit;
-      const params =
-        isRecord(ctx.params) && typeof ctx.params.sessionId === "string"
-          ? { sessionId: ctx.params.sessionId }
-          : {};
-      return [
-        {
-          opId: ctx.opId,
-          params: { ...params, artifact: observation.metadata() },
-          status: ctx.outcome.status,
-          errorCode: ctx.outcome.errorCode,
-          durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
-        },
-      ];
-    }
-    // Phase 1: browser.close with a recording — the audit row records the
-    // descriptor metadata only (never bytes/base64).
-    if (
-      ctx.method === "browser.close" &&
-      ctx.outcome.audit instanceof RecordingArtifactObservation
-    ) {
-      const observation = ctx.outcome.audit;
-      const params =
-        isRecord(ctx.params) && typeof ctx.params.sessionId === "string"
-          ? { sessionId: ctx.params.sessionId }
-          : {};
-      return [
-        {
-          opId: ctx.opId,
-          params: { ...params, recording: observation.metadata() },
-          status: ctx.outcome.status,
-          errorCode: ctx.outcome.errorCode,
-          durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
-        },
-      ];
+    // Artifact-mode ops attach an ArtifactObservation: record the descriptor
+    // metadata (never bytes) under the op's key — "artifact" for
+    // browser.screenshot, "recording" for browser.close with a Phase 1
+    // recording — alongside the sessionId params, before the exclave
+    // fetches the artifact. The method must match the observation's key so a
+    // stray observation can never leak into another op's row.
+    const observation = ctx.outcome.audit;
+    if (observation instanceof ArtifactObservation) {
+      const methodKey =
+        ctx.method === "browser.screenshot"
+          ? "artifact"
+          : ctx.method === "browser.close"
+            ? "recording"
+            : null;
+      if (methodKey !== null && methodKey === observation.key) {
+        const params =
+          isRecord(ctx.params) && typeof ctx.params.sessionId === "string"
+            ? { sessionId: ctx.params.sessionId }
+            : {};
+        return [
+          {
+            opId: ctx.opId,
+            params: { ...params, [methodKey]: observation.metadata() },
+            status: ctx.outcome.status,
+            errorCode: ctx.outcome.errorCode,
+            durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
+          },
+        ];
+      }
     }
     return [ordinaryAuditRow(ctx)];
   }
@@ -676,9 +576,6 @@ function buildMethods(
       const params = ActParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       const { sessionId, action, ref, text, key, x, y } = params.value;
-      if (!actCompanionsOk(action, ref, text, key, x, y)) {
-        return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "action_companions" });
-      }
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       try {
@@ -827,7 +724,7 @@ function buildMethods(
           const result = await service.navigator.screenshotArtifact(params.value.sessionId);
           service.recordScreenshotArtifact(gate.session, result.artifact);
           const outcome = sendOk(ctx.conn, ctx.opId, { artifact: result.artifact });
-          outcome.audit = new ScreenshotArtifactObservation(result.artifact);
+          outcome.audit = new ArtifactObservation(result.artifact, "artifact");
           return outcome;
         }
         // Legacy inline path: the navigator compresses adaptively (bounded
@@ -889,7 +786,7 @@ function buildMethods(
       const recording = outcome !== false ? outcome.recording : null;
       if (recording !== null && directMedia) {
         const ok = sendOk(ctx.conn, ctx.opId, { ok: true, recording });
-        ok.audit = new RecordingArtifactObservation(recording);
+        ok.audit = new ArtifactObservation(recording, "recording");
         return ok;
       }
       return sendOk(ctx.conn, ctx.opId, { ok: true });

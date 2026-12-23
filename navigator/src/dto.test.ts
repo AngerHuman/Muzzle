@@ -9,14 +9,11 @@
 import { describe, expect, test } from "bun:test";
 import {
   ActDto,
-  CloseDto,
+  EmptyBodyDto,
   FillSecretDto,
-  KillDto,
   NavigateDto,
   OpenSessionDto,
-  ScreenshotDto,
   SessionPathDto,
-  SnapshotDto,
 } from "./dto";
 
 describe("OpenSessionDto", () => {
@@ -113,19 +110,32 @@ describe("NavigateDto", () => {
   });
 });
 
-describe("ActDto", () => {
-  test("accepts each whitelisted action (with its ref)", () => {
-    for (const action of ["click", "fill", "type", "press"]) {
-      const r = ActDto.validate({ action, ref: "e1" });
-      expect(r.ok).toBe(true);
-    }
+describe("ActDto (shared @muzzle/protocol/browser-dto contract)", () => {
+  test("accepts each whitelisted action with its required companions", () => {
+    // The companion rule is enforced at the DTO (shared contract): click
+    // needs ref, fill/type need ref+text, press needs ref+key.
+    expect(ActDto.validate({ action: "click", ref: "e1" }).ok).toBe(true);
+    expect(ActDto.validate({ action: "fill", ref: "e1", text: "a" }).ok).toBe(true);
+    expect(ActDto.validate({ action: "type", ref: "e1", text: "a" }).ok).toBe(true);
+    expect(ActDto.validate({ action: "press", ref: "e1", key: "Enter" }).ok).toBe(true);
+    expect(ActDto.validate({ action: "click_at", x: 1, y: 2 }).ok).toBe(true);
   });
 
-  test("requires ref for all four actions", () => {
+  test("requires ref for all four ref actions", () => {
     for (const action of ["click", "fill", "type", "press"]) {
       const r = ActDto.validate({ action });
       expect(r.ok).toBe(false);
     }
+  });
+
+  test("requires text for fill/type and key for press (422, not a late runtime error)", () => {
+    // The shared companion rule runs in the DTO now — the navigator used to
+    // accept these bodies and fail later at runtime in sessions.ts act().
+    expect(ActDto.validate({ action: "fill", ref: "e1" }).ok).toBe(false);
+    expect(ActDto.validate({ action: "type", ref: "e1" }).ok).toBe(false);
+    expect(ActDto.validate({ action: "press", ref: "e1" }).ok).toBe(false);
+    // click carries no required text/key companion.
+    expect(ActDto.validate({ action: "click", ref: "e1" }).ok).toBe(true);
   });
 
   test("rejects non-whitelisted actions", () => {
@@ -353,20 +363,20 @@ describe("SessionPathDto", () => {
   });
 });
 
-describe("empty-body DTOs", () => {
-  test("SnapshotDto/ScreenshotDto/CloseDto/KillDto accept an empty object", () => {
-    for (const Dto of [SnapshotDto, ScreenshotDto, CloseDto, KillDto]) {
-      const r = Dto.validate({});
-      expect(r.ok).toBe(true);
-    }
+describe("EmptyBodyDto", () => {
+  test("accepts an empty object", () => {
+    const r = EmptyBodyDto.validate({});
+    expect(r.ok).toBe(true);
   });
 
-  test("empty-body DTOs reject non-object bodies", () => {
-    for (const Dto of [SnapshotDto, ScreenshotDto, CloseDto, KillDto]) {
-      expect(Dto.validate(null).ok).toBe(false);
-      expect(Dto.validate("string").ok).toBe(false);
-      expect(Dto.validate(42).ok).toBe(false);
-      expect(Dto.validate([1, 2]).ok).toBe(false);
-    }
+  test("rejects non-object bodies", () => {
+    expect(EmptyBodyDto.validate(null).ok).toBe(false);
+    expect(EmptyBodyDto.validate("string").ok).toBe(false);
+    expect(EmptyBodyDto.validate(42).ok).toBe(false);
+    expect(EmptyBodyDto.validate([1, 2]).ok).toBe(false);
+  });
+
+  test("rejects unknown keys (STRICT)", () => {
+    expect(EmptyBodyDto.validate({ extra: 1 }).ok).toBe(false);
   });
 });

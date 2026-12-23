@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
   mediaContentRange,
   mediaUnsatisfiableContentRange,
@@ -9,16 +10,12 @@ import type { ValidatorClass } from "@muzzle/validator";
 import {
   ActDto,
   ArtifactIdDto,
-  CloseDto,
+  EmptyBodyDto,
   FillSecretDto,
-  KillDto,
-  MediaRangeHeaderDto,
   NavigateDto,
   OpenSessionDto,
   RevokeStaleDto,
-  ScreenshotDto,
   SessionPathDto,
-  SnapshotDto,
 } from "./dto";
 import {
   act,
@@ -112,9 +109,10 @@ function matchRoute(pathname: string): MatchedRoute | null {
     if (name === undefined) return null;
     return { name, sessionId: rawId };
   }
-  // Phase 1 Web-UI relay: GET /sessions/:sessionId/artifacts/:artifactId
-  // (control-token auth, Hub-only — the Web UI reaches artifacts only
-  // through the Hub proxying this route).
+  // Phase 1 admin artifact relay: GET /sessions/:sessionId/artifacts/:artifactId
+  // (control-token auth, Hub-only — operators reach artifacts only through
+  // the Hub proxying this route; no Web UI consumer exists yet, this is the
+  // backend contract for a future Phase 2 UI/API client).
   const artifactMatch = /^\/sessions\/([^/]+)\/artifacts\/([^/]+)$/.exec(pathname);
   if (artifactMatch !== null) {
     const sessionId = artifactMatch[1];
@@ -228,7 +226,7 @@ async function handle(
         });
       }
       case "snapshot": {
-        const body = await readValidatedBody(req, SnapshotDto);
+        const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
         const result = await snapshot(route.sessionId);
         return json(200, {
@@ -260,7 +258,7 @@ async function handle(
         });
       }
       case "screenshot": {
-        const body = await readValidatedBody(req, ScreenshotDto);
+        const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
         const result = await screenshot(route.sessionId);
         return json(200, {
@@ -274,19 +272,19 @@ async function handle(
         // session-scoped ArtifactStore and answered as a metadata-only
         // descriptor — the Hub passes it to capable clients, which fetch the
         // raw bytes over the direct :9444 media path. No base64 here.
-        const body = await readValidatedBody(req, ScreenshotDto);
+        const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
         const result = await screenshotArtifact(route.sessionId);
         return json(200, { ok: true, artifact: result.artifact });
       }
       case "getUrl": {
-        const body = await readValidatedBody(req, SnapshotDto);
+        const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
         const url = getCurrentUrl(route.sessionId);
         return json(200, { ok: true, url });
       }
       case "closeSession": {
-        const body = await readValidatedBody(req, CloseDto);
+        const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
         // Phase 1: the close answer carries the finalized recording
         // descriptor (metadata only) when the session recorded video.
@@ -371,7 +369,7 @@ async function handle(
         });
       }
       case "killAll": {
-        const body = await readValidatedBody(req, KillDto);
+        const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
         await killAll();
         return json(200, { ok: true });

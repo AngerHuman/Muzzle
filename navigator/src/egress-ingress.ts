@@ -25,6 +25,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
+import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
   EGRESS_HEADER_ERROR,
   EGRESS_HEADER_EXCLAVE_ID,
@@ -43,21 +44,12 @@ import {
   MEDIA_ARTIFACT_ID_RE,
   MEDIA_ARTIFACTS_PATH_PREFIX,
   MEDIA_ERROR_STATUS,
-  MEDIA_RANGE_HEADER_RE,
   type MediaErrorCode,
   mediaContentRange,
   mediaUnsatisfiableContentRange,
   resolveMediaRange,
 } from "@muzzle/protocol/egress-policy";
-import {
-  CoerceNumber,
-  IsInt,
-  IsOptional,
-  IsString,
-  Matches,
-  Min,
-  Validator,
-} from "@muzzle/validator";
+import { CoerceNumber, IsInt, IsString, Matches, Min, Validator } from "@muzzle/validator";
 import type { StoredArtifact } from "./artifact-store";
 
 /** Max time a raw pre-TLS connection has to complete the TLS handshake. */
@@ -216,36 +208,48 @@ class MediaArtifactIdDto extends Validator {
 }
 
 /**
- * The optional Range header of a media download, DTO-validated at the wire
- * boundary (AGENTS.md). Only the charset-level shape is checked here — the
- * single/multi/satisfiable classification is the shared domain logic
- * resolveMediaRange() in @muzzle/protocol/egress-policy.
+ * Body-framing check shared by the phase-1 READY handler and the media
+ * handler — one set of framing rules for both header-only paths (the copies
+ * this replaces were duplicated and could drift).
+ *
+ * Bun's node:http client AUTO-APPENDS `Content-Length: 0` to empty POSTs (it
+ * cannot be suppressed via headers), so a zero Content-Length is a genuinely
+ * empty body and is accepted. Rejected: any Transfer-Encoding, a non-zero
+ * Content-Length, or a malformed Content-Length value. (Low-level wire
+ * framing, not DTO shape — AGENTS.md documented exception.)
  */
-class MediaRangeHeaderDto extends Validator {
-  @Matches(MEDIA_RANGE_HEADER_RE, "Range must be a bytes range")
-  @IsString()
-  @IsOptional()
-  range?: string;
+function hasRequestBody(headers: http.IncomingHttpHeaders): boolean {
+  const contentLength = headers["content-length"];
+  const transferEncoding = headers["transfer-encoding"];
+  return (
+    transferEncoding !== undefined ||
+    (contentLength !== undefined &&
+      (typeof contentLength !== "string" ||
+        !/^[0-9]+$/.test(contentLength) ||
+        Number(contentLength) > 0))
+  );
 }
 
 /** Parse + DTO-validate the phase-1 grant headers. Null on any invalid shape. */
 function parseReadyHeaders(headers: http.IncomingHttpHeaders): ReadyHeaders | null {
+  // The authorization header is wire parsing, not DTO shape: node:http gives
+  // string | string[] | undefined, and a duplicated/ambiguous header fails
+  // closed to an empty token (the DTO then rejects it).
   const rawAuth = headers.authorization;
   const auth = typeof rawAuth === "string" ? rawAuth : "";
   const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : "";
-  const raw = {
+  // The remaining grant headers go straight into the DTO: node:http's
+  // string | string[] | undefined values are rejected by @IsString (a
+  // duplicated header is ambiguous — fail closed), and grantExpiresAt is
+  // coerced by @CoerceNumber only after @IsString has rejected non-strings
+  // (bottom-up decorator order), so arrays never reach the coercion.
+  const result = EgressReadyHeadersDto.validate({
     sessionId: headers[EGRESS_HEADER_SESSION_ID],
     exclaveId: headers[EGRESS_HEADER_EXCLAVE_ID],
     hubBootId: headers[EGRESS_HEADER_HUB_BOOT_ID],
     grantExpiresAt: headers[EGRESS_HEADER_GRANT_EXPIRES_AT],
     token,
-  };
-  // node:http gives string | string[] | undefined; collapse arrays (a
-  // duplicated header is ambiguous — fail closed).
-  for (const value of Object.values(raw)) {
-    if (typeof value !== "string") return null;
-  }
-  const result = EgressReadyHeadersDto.validate(raw);
+  });
   if (!result.ok) return null;
   return result.value as ReadyHeaders;
 }
@@ -927,19 +931,10 @@ export class EgressIngress {
       return;
     }
     // Reject body framing and pipelined bytes: phase 1 is header-only.
-    // Bun's node:http client AUTO-APPENDS `Content-Length: 0` to empty
-    // POSTs (it cannot be suppressed via headers), so a zero Content-Length
-    // is a genuinely empty body and is accepted.
-    // Rejected: any Transfer-Encoding, a non-zero Content-Length, or a
-    // malformed Content-Length value.
-    const contentLength = req.headers["content-length"];
-    const transferEncoding = req.headers["transfer-encoding"];
-    const hasBody =
-      transferEncoding !== undefined ||
-      (contentLength !== undefined &&
-        (typeof contentLength !== "string" ||
-          !/^[0-9]+$/.test(contentLength) ||
-          Number(contentLength) > 0));
+    // hasRequestBody owns the framing rules (Bun's client auto-appends
+    // `Content-Length: 0` to empty POSTs, so a zero Content-Length is a
+    // genuinely empty body and is accepted; any Transfer-Encoding, non-zero
+    // or malformed Content-Length is rejected).
     const connection = (req.headers.connection ?? "").toLowerCase();
     const upgrade = (req.headers.upgrade ?? "").toLowerCase();
     if (
@@ -947,7 +942,7 @@ export class EgressIngress {
       req.url !== EGRESS_READY_PATH ||
       !connection.includes("upgrade") ||
       upgrade !== EGRESS_UPGRADE_TOKEN ||
-      hasBody ||
+      hasRequestBody(req.headers) ||
       head.length > 0
     ) {
       this.log({ event: "egress.ingress.bad_request" });
@@ -1091,18 +1086,11 @@ export class EgressIngress {
       sock.destroy();
       return;
     }
-    // Body framing: phase-1 rules verbatim — a zero Content-Length is a
-    // genuinely empty body (Bun's client auto-appends it), anything else —
-    // Transfer-Encoding, non-zero or malformed Content-Length — is rejected.
-    const contentLength = req.headers["content-length"];
-    const transferEncoding = req.headers["transfer-encoding"];
-    const hasBody =
-      transferEncoding !== undefined ||
-      (contentLength !== undefined &&
-        (typeof contentLength !== "string" ||
-          !/^[0-9]+$/.test(contentLength) ||
-          Number(contentLength) > 0));
-    if (hasBody) {
+    // Body framing: phase-1 rules verbatim via the shared hasRequestBody
+    // helper — a zero Content-Length is a genuinely empty body (Bun's client
+    // auto-appends it), anything else — Transfer-Encoding, non-zero or
+    // malformed Content-Length — is rejected.
+    if (hasRequestBody(req.headers)) {
       this.log({ event: "egress.ingress.media_body_rejected" });
       this.terminalReject(sock, book, "bad_request");
       return;

@@ -1,0 +1,162 @@
+/**
+ * Unit tests for the shared browser_act contract
+ * (packages/protocol/src/browser-dto.ts) — the single declaration the
+ * exclave client tool, the Hub's browser.act op params and the navigator's
+ * control-API act body all validate against. These tests pin the contract
+ * itself: action whitelist, ref shape, coordinate caps, field constraints
+ * and the cross-field companion rule.
+ */
+import { describe, expect, test } from "bun:test";
+import {
+  ACT_COMPANIONS_MESSAGE,
+  actCompanionsOk,
+  BROWSER_ACT_ACTIONS,
+  BROWSER_ACT_ACTIONS_MESSAGE,
+  BROWSER_REF_MESSAGE,
+  BROWSER_REF_RE,
+  BrowserActFieldsDto,
+  CLICK_COORD_MESSAGE,
+  MAX_CLICK_COORD,
+} from "./browser-dto";
+
+describe("browser-act contract constants", () => {
+  test("the action whitelist is exactly the five whitelisted actions", () => {
+    expect([...BROWSER_ACT_ACTIONS]).toEqual(["click", "fill", "type", "press", "click_at"]);
+  });
+
+  test("the ref shape accepts main-frame and frame-qualified refs only", () => {
+    for (const ref of ["e1", "e12", "f1e2", "f12e345", "f0e1"]) {
+      expect(BROWSER_REF_RE.test(ref)).toBe(true);
+    }
+    for (const ref of ["e", "e0x", "ref12", "e-1", "E12", "f1e", "fe2", "f1xe2", "e2f1", ""]) {
+      expect(BROWSER_REF_RE.test(ref)).toBe(false);
+    }
+  });
+
+  test("the companion predicate encodes one rule for every surface", () => {
+    // click: ref required, no x/y.
+    expect(actCompanionsOk("click", "e1", undefined, undefined, undefined, undefined)).toBe(true);
+    expect(actCompanionsOk("click", undefined, undefined, undefined, undefined, undefined)).toBe(
+      false,
+    );
+    expect(actCompanionsOk("click", "e1", undefined, undefined, 1, undefined)).toBe(false);
+    // fill/type: ref+text required, no x/y.
+    expect(actCompanionsOk("fill", "e1", "a", undefined, undefined, undefined)).toBe(true);
+    expect(actCompanionsOk("fill", "e1", undefined, undefined, undefined, undefined)).toBe(false);
+    expect(actCompanionsOk("type", "e1", "a", undefined, undefined, undefined)).toBe(true);
+    expect(actCompanionsOk("type", "e1", undefined, undefined, undefined, undefined)).toBe(false);
+    // press: ref+key required, no x/y.
+    expect(actCompanionsOk("press", "e1", undefined, "Enter", undefined, undefined)).toBe(true);
+    expect(actCompanionsOk("press", "e1", undefined, undefined, undefined, undefined)).toBe(false);
+    // click_at: x+y required, no ref/text/key.
+    expect(actCompanionsOk("click_at", undefined, undefined, undefined, 1, 2)).toBe(true);
+    expect(actCompanionsOk("click_at", undefined, undefined, undefined, 1, undefined)).toBe(false);
+    expect(actCompanionsOk("click_at", "e1", undefined, undefined, 1, 2)).toBe(false);
+    expect(actCompanionsOk("click_at", undefined, "a", undefined, 1, 2)).toBe(false);
+    expect(actCompanionsOk("click_at", undefined, undefined, "Enter", 1, 2)).toBe(false);
+    // Unknown actions fail closed.
+    expect(actCompanionsOk("evaluate", "e1", undefined, undefined, undefined, undefined)).toBe(
+      false,
+    );
+  });
+
+  test("the companion message keeps the substrings surface tests match on", () => {
+    for (const substring of [
+      "ref is required",
+      "fill/type need ref+text",
+      "press needs ref+key",
+      "click_at needs x+y and no ref/text/key",
+    ]) {
+      expect(ACT_COMPANIONS_MESSAGE).toContain(substring);
+    }
+  });
+});
+
+describe("BrowserActFieldsDto", () => {
+  test("accepts each action with its required companions", () => {
+    expect(BrowserActFieldsDto.validate({ action: "click", ref: "e1" }).ok).toBe(true);
+    expect(BrowserActFieldsDto.validate({ action: "fill", ref: "e1", text: "a" }).ok).toBe(true);
+    expect(BrowserActFieldsDto.validate({ action: "type", ref: "e1", text: "a" }).ok).toBe(true);
+    expect(BrowserActFieldsDto.validate({ action: "press", ref: "e1", key: "Enter" }).ok).toBe(
+      true,
+    );
+    expect(BrowserActFieldsDto.validate({ action: "click_at", x: 350, y: 175 }).ok).toBe(true);
+  });
+
+  test("rejects unknown actions with the actions message", () => {
+    const r = BrowserActFieldsDto.validate({ action: "evaluate", ref: "e1" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_ACT_ACTIONS_MESSAGE);
+  });
+
+  test("rejects missing companions with the shared companion message", () => {
+    for (const body of [
+      { action: "click" },
+      { action: "fill", ref: "e1" },
+      { action: "type", ref: "e1" },
+      { action: "press", ref: "e1" },
+      { action: "click_at" },
+      { action: "click_at", x: 1 },
+      { action: "click_at", x: 1, y: 2, ref: "e1" },
+      { action: "click", ref: "e1", x: 1, y: 2 },
+    ]) {
+      const r = BrowserActFieldsDto.validate(body);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_COMPANIONS_MESSAGE);
+    }
+  });
+
+  test("rejects malformed refs with the ref message", () => {
+    const r = BrowserActFieldsDto.validate({ action: "click", ref: "#btn" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_REF_MESSAGE);
+  });
+
+  test("enforces the text and key length caps", () => {
+    expect(
+      BrowserActFieldsDto.validate({ action: "fill", ref: "e1", text: "a".repeat(4096) }).ok,
+    ).toBe(true);
+    expect(
+      BrowserActFieldsDto.validate({ action: "fill", ref: "e1", text: "a".repeat(4097) }).ok,
+    ).toBe(false);
+    expect(
+      BrowserActFieldsDto.validate({ action: "press", ref: "e1", key: "a".repeat(64) }).ok,
+    ).toBe(true);
+    expect(
+      BrowserActFieldsDto.validate({ action: "press", ref: "e1", key: "a".repeat(65) }).ok,
+    ).toBe(false);
+  });
+
+  test("enforces the click_at coordinate caps and integer shape", () => {
+    expect(BrowserActFieldsDto.validate({ action: "click_at", x: 0, y: 0 }).ok).toBe(true);
+    expect(
+      BrowserActFieldsDto.validate({ action: "click_at", x: MAX_CLICK_COORD, y: MAX_CLICK_COORD })
+        .ok,
+    ).toBe(true);
+    // All of these pass the companion rule (x+y present, no ref/text/key) and
+    // then fail the coordinate field checks with the shared coordinate message.
+    for (const body of [
+      { action: "click_at", x: -1, y: 1 },
+      { action: "click_at", x: 1.5, y: 1 },
+      { action: "click_at", x: "1", y: 1 },
+      { action: "click_at", x: MAX_CLICK_COORD + 1, y: 1 },
+      { action: "click_at", x: Number.NaN, y: 0 },
+    ]) {
+      const r = BrowserActFieldsDto.validate(body);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(CLICK_COORD_MESSAGE);
+    }
+  });
+
+  test("rejects unknown keys (STRICT)", () => {
+    const r = BrowserActFieldsDto.validate({ action: "click", ref: "e1", extra: 1 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+  });
+
+  test("rejects non-object input", () => {
+    expect(BrowserActFieldsDto.validate(null).ok).toBe(false);
+    expect(BrowserActFieldsDto.validate("click").ok).toBe(false);
+    expect(BrowserActFieldsDto.validate([1]).ok).toBe(false);
+  });
+});

@@ -288,8 +288,9 @@ describe("browser_act", () => {
   test("rejects missing companion fields per action", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserActTool(api);
-    // click without ref: ref is required for ALL actions (DTO level now,
-    // mirroring the navigator's ActDto).
+    // The companion rule runs inside the shared browser-act DTO
+    // (@muzzle/protocol/browser-dto) this tool's ActDto extends — one
+    // contract with the Hub op params and the navigator control DTO.
     await expect(tool.execute({ sessionId: "sess-1", action: "click" })).rejects.toThrow(
       "ref is required",
     );

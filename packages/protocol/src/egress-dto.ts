@@ -14,9 +14,11 @@
 import {
   IsIn,
   IsInt,
+  IsOptional,
   IsString,
   Matches,
   Max,
+  MaxLength,
   Min,
   STRICT_VALIDATE_OPTIONS,
   Validator,
@@ -25,6 +27,7 @@ import {
   MEDIA_ARTIFACT_ID_RE,
   MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
+  MEDIA_RANGE_HEADER_RE,
   MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
 } from "./egress-policy";
@@ -63,6 +66,33 @@ export class MediaArtifactDescriptorDto extends Validator implements MediaArtifa
   @Min(0)
   @IsInt()
   expiresAt: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/** Length cap of the optional Range header (RFC 9110) on a media download. */
+export const MEDIA_RANGE_HEADER_MAX_LENGTH = 128;
+
+/**
+ * The optional Range header of a media artifact download (RFC 9110), shared
+ * by every surface that reads or relays one: the navigator's ingress media
+ * path, the navigator's control-API artifact route, the Hub's admin relay
+ * route and the Hub's navigator client. Charset-level shape only — the
+ * single/multi/satisfiable classification is the shared resolveMediaRange()
+ * domain logic in ./egress-policy.
+ *
+ * One cap everywhere (MEDIA_RANGE_HEADER_MAX_LENGTH): the copies this DTO
+ * replaces disagreed on the length bound, which let an over-long header pass
+ * one surface and fail another. STRICT options: unknown keys are rejected.
+ * @IsOptional sits at the bottom so an absent header short-circuits before
+ * @IsString sees it; a duplicated header (node:http string[]) fails @IsString.
+ */
+export class MediaRangeHeaderDto extends Validator {
+  @MaxLength(MEDIA_RANGE_HEADER_MAX_LENGTH, "Range must be a bytes range")
+  @Matches(MEDIA_RANGE_HEADER_RE, "Range must be a bytes range")
+  @IsString()
+  @IsOptional()
+  range?: string;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

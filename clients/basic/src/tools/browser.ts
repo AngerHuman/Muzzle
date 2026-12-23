@@ -25,48 +25,44 @@
  * policy bypass.
  */
 
+import {
+  BROWSER_REF_MESSAGE,
+  BROWSER_REF_RE,
+  BrowserActFieldsDto,
+} from "@muzzle/protocol/browser-dto";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import {
   type CompileOptions,
   IsBoolean,
-  IsDefined,
   IsIn,
-  IsInt,
   IsOptional,
   IsString,
   Matches,
-  Max,
   MaxLength,
-  Min,
   STRICT_VALIDATE_OPTIONS,
-  ValidateIf,
   Validator,
 } from "@muzzle/validator";
-import type { BrowserAction, BrowserScreenshotResult } from "../api";
+import type { BrowserScreenshotResult } from "../api";
 import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
 
 // --- shared DTO shapes (mirror the Hub's op param DTOs) -------------------------
+//
+// The browser_act contract itself (action whitelist, ref shape, coordinate
+// caps, text/key caps and the companion rule) is NOT declared here: ActDto
+// extends the shared @muzzle/protocol/browser-dto BrowserActFieldsDto, the
+// same contract the Hub's browser.act op params and the navigator's
+// control-API act body validate against, so the three surfaces cannot drift.
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const SESSION_ID_MESSAGE =
   "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores";
-const REF_RE = /^(?:f[0-9]+)?e[0-9]+$/;
-const REF_MESSAGE = "ref must look like e12 (or f1e2 inside an iframe) — a snapshot ref";
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
 const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
 const URL_MESSAGE = "url must be an https:// URL without credentials";
 const SECRET_KEY_MESSAGE = `secretKey must be 1-${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
 const ROOT_MESSAGE = "arguments must be an object";
-
-/**
- * Absolute cap for one `click_at` viewport coordinate — a wire-shape bound
- * only; the navigator fail-closes against the live viewport (the real bound).
- */
-const MAX_CLICK_COORD = 100_000;
-const COORD_MESSAGE = `x/y must be non-negative integer viewport coordinates (0..${MAX_CLICK_COORD})`;
-const ACTIONS_MESSAGE = "action must be one of click, fill, type, press, click_at";
 
 class SessionIdDto extends Validator {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
@@ -95,57 +91,18 @@ class NavigateDto extends Validator {
   };
 }
 
-class ActDto extends Validator {
+/**
+ * `browser_act` input: the SHARED browser_act contract
+ * (@muzzle/protocol/browser-dto BrowserActFieldsDto — action whitelist, ref
+ * shape, coordinate caps, text/key caps and the companion rule) plus this
+ * surface's sessionId. The companion rule runs inside the shared DTO, so a
+ * missing/conflicting companion fails here with the shared message instead
+ * of a late Hub/navigator error.
+ */
+class ActDto extends BrowserActFieldsDto {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
-
-  @IsIn(["click", "fill", "type", "press", "click_at"], ACTIONS_MESSAGE)
-  @IsString(ACTIONS_MESSAGE)
-  action: BrowserAction;
-
-  // ref is REQUIRED for click/fill/type/press (mirror of the navigator's
-  // ActDto): every ref-targeting action addresses an aria ref from a previous
-  // snapshot. FORBIDDEN for click_at, which targets viewport coordinates x/y
-  // instead — @ValidateIf (bottom-most, so it runs first) skips the ref checks
-  // when the action is click_at; the companion rule below rejects a ref that
-  // is present together with click_at.
-  // Decorator order is bottom-up: @IsDefined sits closest to the field so an
-  // absent ref fails with the required-message before @IsString sees it.
-  @Matches(REF_RE, REF_MESSAGE)
-  @IsString(REF_MESSAGE)
-  @IsDefined("ref is required for click/fill/type/press (click_at takes x/y instead)")
-  @ValidateIf((o) => o.action !== "click_at")
-  ref?: string;
-
-  @MaxLength(4096, "text must be at most 4096 characters")
-  @IsString("text must be a string")
-  @IsOptional()
-  text?: string;
-
-  @MaxLength(64, "key must be at most 64 characters")
-  @IsString("key must be a string")
-  @IsOptional()
-  key?: string;
-
-  // Viewport pixel x coordinate for click_at (top-left origin); REQUIRED for
-  // click_at, unchecked (but rejected by the companion rule) for the ref
-  // actions — @ValidateIf runs first and stops the chain when the action is
-  // not click_at.
-  @Max(MAX_CLICK_COORD, COORD_MESSAGE)
-  @Min(0, COORD_MESSAGE)
-  @IsInt(COORD_MESSAGE)
-  @IsDefined("x is required for click_at")
-  @ValidateIf((o) => o.action === "click_at")
-  x?: number;
-
-  // Viewport pixel y coordinate for click_at — same rules as x.
-  @Max(MAX_CLICK_COORD, COORD_MESSAGE)
-  @Min(0, COORD_MESSAGE)
-  @IsInt(COORD_MESSAGE)
-  @IsDefined("y is required for click_at")
-  @ValidateIf((o) => o.action === "click_at")
-  y?: number;
 
   static override readonly validateOptions: CompileOptions = {
     ...STRICT_VALIDATE_OPTIONS,
@@ -162,8 +119,8 @@ class FillSecretDto extends Validator {
   @IsString(SECRET_KEY_MESSAGE)
   secretKey: string;
 
-  @Matches(REF_RE, REF_MESSAGE)
-  @IsString(REF_MESSAGE)
+  @Matches(BROWSER_REF_RE, BROWSER_REF_MESSAGE)
+  @IsString(BROWSER_REF_MESSAGE)
   @IsOptional()
   ref?: string;
 
@@ -179,41 +136,15 @@ class FillSecretDto extends Validator {
 }
 
 /**
- * Domain logic on top of the DTO shapes (mirrors the Hub's companion rule).
+ * Domain logic note: the act companion rule (which of ref/text/key/x/y must
+ * be present or absent per action) is NOT re-checked here — it lives in the
+ * shared BrowserActFieldsDto this tool's ActDto extends (one contract across
+ * the client tool, the Hub op params and the navigator control DTO).
  * click_at is the coordinate fallback for elements rendered but absent from
  * the aria snapshot (shadow-DOM / unevaluable challenge widgets): it needs
  * x+y and no ref/text/key. The ref actions must not carry x/y (they were
  * unknown keys — rejected by the strict options — before click_at existed).
  */
-function actCompanionsOk(
-  action: string,
-  ref?: string,
-  text?: string,
-  key?: string,
-  x?: number,
-  y?: number,
-): boolean {
-  switch (action) {
-    case "click":
-      return ref !== undefined && x === undefined && y === undefined;
-    case "fill":
-    case "type":
-      return ref !== undefined && text !== undefined && x === undefined && y === undefined;
-    case "press":
-      return ref !== undefined && key !== undefined && x === undefined && y === undefined;
-    case "click_at":
-      return (
-        x !== undefined &&
-        y !== undefined &&
-        ref === undefined &&
-        text === undefined &&
-        key === undefined
-      );
-    default:
-      return false;
-  }
-}
-
 function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Error {
   return new Error(result.issues?.[0]?.message ?? "Invalid input.");
 }
@@ -397,12 +328,6 @@ export class BrowserActTool extends Tool {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     const { sessionId, action, ref, text, key, x, y } = validated.value;
-    if (!actCompanionsOk(action, ref, text, key, x, y)) {
-      throw new Error(
-        "Invalid input: click needs ref; fill/type need ref+text; press needs ref+key; " +
-          "click_at needs x+y and no ref/text/key.",
-      );
-    }
     return await this.api.browserAct(sessionId, { action, ref, text, key, x, y });
   }
 }
