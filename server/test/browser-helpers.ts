@@ -36,6 +36,12 @@ export interface FakeNavigator {
    */
   failScreenshotCode: string | null;
   /**
+   * When true, the screenshot-artifact route answers 200 with a malformed
+   * artifact descriptor (bad artifactId) instead of a valid one (client-side
+   * DTO validation / malformed_response mapping tests).
+   */
+  malformedArtifact: boolean;
+  /**
    * When set, the close route answers 500 without recording the call
    * (fail-closed teardown tests: the local teardown must not depend on the
    * navigator close succeeding).
@@ -76,6 +82,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     openGate: null as Promise<void> | null,
     failNavigateCode: null as string | null,
     failScreenshotCode: null as string | null,
+    malformedArtifact: false,
     failClose: false,
     challengeState: null as { detected: boolean; kind: string | null } | null,
     actResult: null as { url?: string; title?: string | null; urlChanged?: boolean } | null,
@@ -127,7 +134,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         return Response.json({ ok: true, sessionId: b.sessionId }, { status: 201 });
       }
       const m =
-        /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|close|url)$/.exec(
+        /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|screenshot-artifact|close|url)$/.exec(
           url.pathname,
         );
       if (m) {
@@ -207,6 +214,39 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               imageBase64: Buffer.from("fake-jpeg").toString("base64"),
               mimeType: "image/jpeg",
             });
+          case "screenshot-artifact":
+            if (state.failScreenshotCode !== null) {
+              return Response.json(
+                {
+                  error: state.failScreenshotCode,
+                  message: "screenshot withheld: a filled password is visible in plain text",
+                },
+                { status: 500 },
+              );
+            }
+            if (state.malformedArtifact) {
+              // Well-formed envelope, malformed descriptor (bad id shape).
+              return Response.json({
+                ok: true,
+                artifact: {
+                  artifactId: "not-a-valid-id",
+                  mimeType: "image/jpeg",
+                  byteLength: 9,
+                  sha256: "b".repeat(64),
+                  expiresAt: Date.now() + 300_000,
+                },
+              });
+            }
+            return Response.json({
+              ok: true,
+              artifact: {
+                artifactId: "a".repeat(32),
+                mimeType: "image/jpeg",
+                byteLength: 9,
+                sha256: "b".repeat(64),
+                expiresAt: Date.now() + 300_000,
+              },
+            });
           case "close":
             if (state.failClose) return Response.json({ error: "down" }, { status: 500 });
             closeCalls.push(sessionId);
@@ -250,6 +290,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failScreenshotCode(v: string | null) {
       state.failScreenshotCode = v;
+    },
+    get malformedArtifact() {
+      return state.malformedArtifact;
+    },
+    set malformedArtifact(v: boolean) {
+      state.malformedArtifact = v;
     },
     get failClose() {
       return state.failClose;

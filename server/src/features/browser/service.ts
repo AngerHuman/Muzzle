@@ -21,7 +21,11 @@
  * the ops audit log through the audit policy in ops.ts.
  */
 import { randomBytes } from "node:crypto";
-import { EGRESS_ALLOWED_PORTS, type EgressGrant } from "@muzzle/protocol/egress-policy";
+import {
+  EGRESS_ALLOWED_PORTS,
+  type EgressGrant,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
 import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import { NavigatorClient, NavigatorError } from "./navigator-client";
@@ -563,6 +567,22 @@ export class BrowserService {
   recordScreenshotBlocked(session: BrowserSession): void {
     this.touch(session);
     this.emit("session.screenshot_blocked", session);
+  }
+
+  /**
+   * Records a stored screenshot artifact BEFORE the exclave fetches the bytes
+   * (Phase 0 binary streaming). Descriptor METADATA only — artifactId,
+   * mimeType, byteLength, sha256, expiresAt; never bytes or base64.
+   */
+  recordScreenshotArtifact(session: BrowserSession, artifact: MediaArtifactDescriptor): void {
+    this.touch(session);
+    this.emit("session.screenshot", session, {
+      artifactId: artifact.artifactId,
+      mimeType: artifact.mimeType,
+      byteLength: artifact.byteLength,
+      sha256: artifact.sha256,
+      expiresAt: artifact.expiresAt,
+    });
   }
 }
 

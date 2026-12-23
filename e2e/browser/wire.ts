@@ -39,11 +39,11 @@ export interface ExclaveCredentials {
   tcpPort: number;
 }
 
-export async function mintExclave(): Promise<ExclaveCredentials> {
+export async function mintExclave(name = "browser-e2e-driver"): Promise<ExclaveCredentials> {
   const build = await hubApi("/api/exclaves/build", {
     method: "POST",
     body: JSON.stringify({
-      name: "browser-e2e-driver",
+      name,
       baseUrl: HUB,
       port: HUB_PORT,
       target: "bun-linux-x64",
@@ -110,7 +110,10 @@ export interface ExclaveConn {
 }
 
 /** The exclave mTLS TCP wire client (same handshake the exclave client uses). */
-export async function connectExclave(creds: ExclaveCredentials): Promise<ExclaveConn> {
+export async function connectExclave(
+  creds: ExclaveCredentials,
+  opts: { capabilities?: string[] } = {},
+): Promise<ExclaveConn> {
   const messages: WireMessage[] = [];
   const reader = new WireFrameReader();
   let closedResolve!: (v: unknown) => void;
@@ -212,7 +215,7 @@ export async function connectExclave(creds: ExclaveCredentials): Promise<Exclave
     bootId: crypto.randomUUID(),
     nonce: crypto.randomUUID(),
     resume: null,
-    capabilities: [],
+    capabilities: [...(opts.capabilities ?? [])],
     clientTime: new Date().toISOString(),
   } as WireMessage);
   const welcome = await conn.waitFor<{ capabilities: string[]; sessionId: string }>(

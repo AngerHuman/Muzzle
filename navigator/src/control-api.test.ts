@@ -341,6 +341,25 @@ describe("unknown session", () => {
     expect(body.error).toBe("unknown_session");
   });
 
+  test("screenshot-artifact on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/screenshot-artifact`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("screenshot-artifact rejects a wrong method (405)", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/screenshot-artifact`, {
+      method: "GET",
+      headers: { ...auth() },
+    });
+    expect(res.status).toBe(405);
+  });
+
   test("url on an unknown session returns 404 unknown_session", async () => {
     const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/url`, {
       method: "POST",

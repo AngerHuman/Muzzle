@@ -23,6 +23,14 @@ export interface OpsPeer {
    */
   readonly sessionId?: string;
   /**
+   * Capabilities the peer advertised in its HELLO (client -> server
+   * direction); absent/empty when it sent none. The only wire change for
+   * feature gating: e.g. `browser_direct_media_v1` tells the Hub the
+   * exclave fetches media artifacts itself over the navigator ingress
+   * instead of receiving inline base64.
+   */
+  readonly helloCapabilities?: readonly string[];
+  /**
    * Sends a JSON payload; false ⇒ the frame did not leave whole (the socket is gone
    * or its send window is full). Never throws. Not an ack: true means the transport
    * accepted the bytes, not that the exclave received them.

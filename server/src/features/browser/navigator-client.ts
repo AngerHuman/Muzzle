@@ -18,6 +18,23 @@
  * Secret values cross this channel ONLY inside fillSecret (the fields a fill
  * needs, never the whole secret) and never come back.
  */
+import {
+  MEDIA_ARTIFACT_ID_RE,
+  MEDIA_ARTIFACT_MIME_TYPES,
+  MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_SHA256_RE,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
+import {
+  IsIn,
+  IsInt,
+  IsString,
+  Matches,
+  Max,
+  Min,
+  STRICT_VALIDATE_OPTIONS,
+  Validator,
+} from "@muzzle/validator";
 import { isRecord } from "../../core/validation";
 
 export class NavigatorError extends Error {
@@ -102,6 +119,43 @@ export interface NavigatorFillSecret {
 export interface NavigatorScreenshot {
   imageBase64: string;
   mimeType: string;
+}
+
+/**
+ * The media artifact descriptor the navigator returns from
+ * `POST /sessions/:id/screenshot-artifact` (Phase 0 binary streaming).
+ * Metadata ONLY — never bytes/base64. DTO-validated at this boundary
+ * (AGENTS.md): a malformed descriptor fails the op closed instead of
+ * reaching the exclave.
+ */
+class MediaArtifactDescriptorDto extends Validator {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+
+  @IsIn([...MEDIA_ARTIFACT_MIME_TYPES])
+  @IsString()
+  mimeType: string;
+
+  @Max(MEDIA_MAX_ARTIFACT_BYTES)
+  @Min(1)
+  @IsInt()
+  byteLength: number;
+
+  @Matches(MEDIA_SHA256_RE)
+  @IsString()
+  sha256: string;
+
+  @Min(0)
+  @IsInt()
+  expiresAt: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+export interface NavigatorScreenshotArtifact {
+  ok: true;
+  artifact: MediaArtifactDescriptor;
 }
 
 export interface NavigatorHealth {
@@ -261,6 +315,31 @@ export class NavigatorClient {
 
   screenshot(sessionId: string): Promise<{ ok: boolean } & NavigatorScreenshot> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/screenshot`, {});
+  }
+
+  /**
+   * Artifact-mode screenshot (Phase 0 binary streaming): the navigator
+   * stores the capture in its session-scoped ArtifactStore and answers a
+   * metadata-only descriptor; the exclave fetches the raw bytes over the
+   * direct :9444 media path (the Hub never relays media bytes). The answer
+   * is DTO-validated — a malformed descriptor fails closed.
+   */
+  async screenshotArtifact(sessionId: string): Promise<NavigatorScreenshotArtifact> {
+    const raw = await this.call<unknown>(
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/screenshot-artifact`,
+      {},
+    );
+    const record = isRecord(raw) ? raw : {};
+    const parsed = MediaArtifactDescriptorDto.validate(record.artifact);
+    if (!parsed.ok) {
+      throw new NavigatorError(
+        "navigator answered a malformed artifact descriptor",
+        502,
+        "malformed_response",
+      );
+    }
+    return { ok: true, artifact: parsed.value as MediaArtifactDescriptor };
   }
 
   closeSession(sessionId: string): Promise<{ ok: boolean }> {

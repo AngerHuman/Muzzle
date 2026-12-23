@@ -42,6 +42,12 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  BROWSER_DIRECT_MEDIA_CAPABILITY,
+  type EgressGrant,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
+import { fetchArtifactBytes } from "../clients/basic/src/egress/manager";
+import {
   certsDir,
   compose,
   composeExec,
@@ -73,6 +79,7 @@ import {
   connectExclave,
   createLoginSecret,
   createWrongLoginSecret,
+  type ExclaveCredentials,
   hubApi,
   mintExclave,
   setHubToken,
@@ -82,6 +89,7 @@ import {
 interface Ctx {
   conn: WireConn;
   exclaveId: string;
+  creds: ExclaveCredentials;
   capabilities: string[];
   hubToNavigator: string;
   opResponses: string[];
@@ -95,7 +103,11 @@ const ctx = {} as Ctx;
 let stackStarted = false;
 
 /** browser.open + grant handoff + wait for the exclave agent's READY marker. */
-async function openSession(): Promise<{ sessionId: string; grantToken: string }> {
+async function openSession(): Promise<{
+  sessionId: string;
+  grantToken: string;
+  grant: EgressGrant;
+}> {
   const open = await callOp(ctx.conn, "browser.open", {});
   ctx.opResponses.push(open.raw);
   if (!open.ok) {
@@ -128,7 +140,7 @@ async function openSession(): Promise<{ sessionId: string; grantToken: string }>
   // pool (the e2e equivalent of the client's fail-closed waitReady).
   writeGrant(sessionId, grant);
   await waitForTunnelReady(sessionId, 90_000);
-  return { sessionId, grantToken };
+  return { sessionId, grantToken, grant: grant as unknown as EgressGrant };
 }
 
 beforeAll(async () => {
@@ -159,6 +171,7 @@ beforeAll(async () => {
 
   const creds = await mintExclave();
   ctx.exclaveId = creds.exclaveId;
+  ctx.creds = creds;
   await createLoginSecret();
   // Created in beforeAll (not mid-suite): POST /api/secrets triggers
   // onBrowserPolicyChanged which force-terminates ALL live browser sessions.
@@ -464,6 +477,10 @@ test("screenshot disclosure: failed-login inline error, reveal block, hide/navig
     ctx.opResponses.push(shot1.raw);
     expect(shot1.ok).toBe(true);
     expect(shot1.result?.mimeType).toBe("image/jpeg");
+    // The main driver advertises NO browser_direct_media_v1 capability, so
+    // the Hub answers the legacy inline base64 (fallback path pinned).
+    expect(typeof shot1.result?.imageBase64).toBe("string");
+    expect(shot1.result?.artifact).toBeUndefined();
 
     // (2) Show password -> input flips to type=text -> screenshot BLOCKED.
     // Re-snapshot for a fresh toggle ref (the submit changed the page).
@@ -545,6 +562,72 @@ test("screenshot disclosure: failed-login inline error, reveal block, hide/navig
     ctx.opResponses.push(close.raw);
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Binary streaming Phase 0: browser_screenshot via the direct :9444 artifact
+// path (ticket bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq).
+// A second exclave connection advertises browser_direct_media_v1 in HELLO;
+// the Hub answers browser.screenshot with a metadata-only artifact
+// descriptor (no base64 in the op result) and the driver fetches the raw
+// bytes directly from the navigator ingress (published on the host as
+// 127.0.0.1:19444) with the session grant — the same TLS + SPKI pin + grant
+// semantics as the READY pool.
+// ---------------------------------------------------------------------------
+
+test("media: browser_screenshot via the direct :9444 artifact path (browser_direct_media_v1)", async () => {
+  const creds2 = await mintExclave("browser-e2e-driver-media");
+  const { conn: conn2 } = await connectExclave(creds2, {
+    capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+  });
+  try {
+    const open = await callOp(conn2, "browser.open", {});
+    ctx.opResponses.push(open.raw);
+    expect(open.ok).toBe(true);
+    const sid = open.result?.sessionId as string;
+    const grant = open.result?.grant as unknown as EgressGrant;
+    expect(grant?.sessionId).toBe(sid);
+    writeGrant(sid, grant);
+    await waitForTunnelReady(sid, 90_000);
+
+    const nav = await callOp(conn2, "browser.navigate", { sessionId: sid, url: TARGET_URL });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+
+    const shot = await callOp(conn2, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot.raw);
+    expect(shot.ok).toBe(true);
+    // Descriptor only — no base64 ever rode the ops frame.
+    expect(shot.result?.imageBase64).toBeUndefined();
+    const artifact = shot.result?.artifact as MediaArtifactDescriptor;
+    expect(artifact.artifactId).toMatch(/^[0-9a-f]{32}$/);
+    expect(artifact.mimeType).toBe("image/jpeg");
+    expect(artifact.byteLength).toBeGreaterThan(0);
+    expect(artifact.byteLength).toBeLessThanOrEqual(2 * 1024 * 1024);
+    expect(artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(artifact.expiresAt).toBeGreaterThan(Date.now());
+
+    // Fetch the raw bytes over the direct :9444 path (host-published 19444).
+    const hostGrant: EgressGrant = { ...grant, ingressHost: "127.0.0.1", ingressPort: 19444 };
+    const bytes = await fetchArtifactBytes(hostGrant, artifact);
+    expect(bytes.length).toBe(artifact.byteLength);
+    expect(bytes[0]).toBe(0xff);
+    expect(bytes[1]).toBe(0xd8); // JPEG magic
+    // fetchArtifactBytes already verified the sha256 against the descriptor.
+
+    // After browser.close the navigator session is revoked: the same fetch
+    // now answers 410 revoked (tombstone) — the artifact is gone with it.
+    const close = await callOp(conn2, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    expect(close.ok).toBe(true);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+    await expect(fetchArtifactBytes(hostGrant, artifact)).rejects.toMatchObject({
+      code: "revoked",
+    });
+  } finally {
+    conn2.close();
   }
 });
 

@@ -9,7 +9,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { EgressGrant } from "@muzzle/protocol/egress-policy";
+import { BROWSER_DIRECT_MEDIA_CAPABILITY, type EgressGrant } from "@muzzle/protocol/egress-policy";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
 import { NavigatorError } from "../src/features/browser/navigator-client";
@@ -77,7 +77,10 @@ async function callOp(
   return { result: {}, ...frame } as unknown as OpReply;
 }
 
-async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise<BrowserStack> {
+async function setupBrowserStack(
+  overrides: Partial<ServerConfig> = {},
+  connectOpts: { helloCapabilities?: readonly string[] } = {},
+): Promise<BrowserStack> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-browser-ops-"));
   const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
   const ctx = await makeTestServer({
@@ -95,7 +98,7 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
   await ctx.login();
   const built = await ctx.buildMockExclave();
   const creds = built.credentials;
-  const { connection, welcome } = await openExclave(ctx, creds);
+  const { connection, welcome } = await openExclave(ctx, creds, connectOpts);
   const stack: BrowserStack = {
     ctx,
     navigator,
@@ -892,6 +895,134 @@ describe("browser.screenshot", () => {
     expect(res.type).toBe(MESSAGE_TYPE.RESULT);
     expect(res.result.mimeType).toBe("image/jpeg");
     expect(typeof res.result.imageBase64).toBe("string");
+  });
+
+  test("a client advertising browser_direct_media_v1 gets a descriptor, not base64", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      {
+        helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+      },
+    );
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    // Descriptor only — no base64 in the op result.
+    expect(res.result.imageBase64).toBeUndefined();
+    const artifact = res.result.artifact as Record<string, unknown>;
+    expect(artifact.artifactId).toMatch(/^[0-9a-f]{32}$/);
+    expect(artifact.mimeType).toBe("image/jpeg");
+    expect(typeof artifact.byteLength).toBe("number");
+    expect(artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(typeof artifact.expiresAt).toBe("number");
+    // The Hub called the artifact route on the navigator.
+    const paths = stack.navigator.requests.map((r) => r.path);
+    expect(paths).toContain(`/sessions/${opened.sessionId}/screenshot-artifact`);
+    expect(paths).not.toContain(`/sessions/${opened.sessionId}/screenshot`);
+    // The audit row carries the descriptor metadata (never bytes/base64).
+    const rows = opsLogRows(stack, "browser.screenshot");
+    expect(rows).toHaveLength(1);
+    const rowParams = JSON.parse(rows[0]?.params ?? "{}") as Record<string, unknown>;
+    expect(rowParams.sessionId).toBe(opened.sessionId);
+    const rowArtifact = rowParams.artifact as Record<string, unknown>;
+    expect(rowArtifact.artifactId).toBe(artifact.artifactId);
+    expect(rowArtifact.byteLength).toBe(artifact.byteLength);
+    expect(rowParams.imageBase64).toBeUndefined();
+  });
+
+  test("a client without the capability keeps the inline base64 fallback", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(typeof res.result.imageBase64).toBe("string");
+    expect(res.result.mimeType).toBe("image/jpeg");
+    expect(res.result.artifact).toBeUndefined();
+    // The Hub used the legacy inline route on the navigator.
+    const paths = stack.navigator.requests.map((r) => r.path);
+    expect(paths).toContain(`/sessions/${opened.sessionId}/screenshot`);
+    expect(paths).not.toContain(`/sessions/${opened.sessionId}/screenshot-artifact`);
+  });
+
+  test("screenshot_blocked_sensitive maps through on the descriptor path too", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      {
+        helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+      },
+    );
+    const opened = await openSession(stack);
+    stack.navigator.failScreenshotCode = "screenshot_blocked_sensitive";
+    try {
+      const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("screenshot_blocked_sensitive");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failScreenshotCode = null;
+    }
+  });
+
+  test("artifact_too_large on the descriptor path maps to the structured op error", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      {
+        helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+      },
+    );
+    const opened = await openSession(stack);
+    stack.navigator.failScreenshotCode = "artifact_too_large";
+    try {
+      const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("artifact_too_large");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failScreenshotCode = null;
+    }
+  });
+
+  test("a quota overflow on the descriptor path maps to navigator_error (not masked)", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      {
+        helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+      },
+    );
+    const opened = await openSession(stack);
+    stack.navigator.failScreenshotCode = "artifact_quota_exceeded";
+    try {
+      const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      // artifact_quota_exceeded is a navigator-side capacity failure, not a
+      // client-visible structured code: it surfaces as navigator_error.
+      expect(res.code).toBe("navigator_error");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failScreenshotCode = null;
+    }
+  });
+
+  test("a malformed artifact descriptor maps to navigator_error (fail closed)", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      {
+        helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+      },
+    );
+    const opened = await openSession(stack);
+    stack.navigator.malformedArtifact = true;
+    try {
+      const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      // The navigator-client DTO rejects the descriptor (malformed_response)
+      // and the op surfaces the generic structured failure, never bytes.
+      expect(res.code).toBe("navigator_error");
+      expect(JSON.stringify(res)).not.toContain("not-a-valid-id");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.malformedArtifact = false;
+    }
   });
 
   test("a navigator screenshot_blocked_sensitive answer maps to the structured op error", async () => {

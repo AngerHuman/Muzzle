@@ -1193,6 +1193,143 @@ describe("TcpApi browser egress", () => {
 });
 
 // ---------------------------------------------------------------------------
+// browser.screenshot descriptor path (Phase 0 binary streaming): a Hub that
+// saw the browser_direct_media_v1 HELLO capability answers {artifact: {...}}
+// and TcpApi fetches the raw bytes via the session's EgressManager
+// (fetchArtifact), validating against the descriptor; the inline base64
+// answer (old exclaves) passes through unchanged.
+// ---------------------------------------------------------------------------
+
+describe("TcpApi browser.screenshot descriptor path", () => {
+  const GRANT = {
+    sessionId: "bs_shot-1",
+    exclaveId: "ex_test",
+    token: "a".repeat(64),
+    grantExpiresAt: 1_800_000_000_000,
+    hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+    ingressHost: "navigator.example",
+    ingressPort: 9444,
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+    allowedPorts: [443],
+  };
+
+  const ARTIFACT = {
+    artifactId: "f".repeat(32),
+    mimeType: "image/jpeg",
+    byteLength: 12,
+    sha256: "b".repeat(64),
+    expiresAt: 1_800_000_000_000,
+  };
+
+  class FetchManager {
+    started = false;
+    stoppedWith: string | null = null;
+    readonly fetchCalls: Array<{ artifact: unknown; maxBytes?: number }> = [];
+    constructor(private readonly payload: Buffer | Error) {}
+    start(): void {
+      this.started = true;
+    }
+    waitReady(): Promise<boolean> {
+      return Promise.resolve(true);
+    }
+    stop(reason?: string): void {
+      this.stoppedWith = reason ?? "stopped";
+    }
+    fetchArtifact(artifact: unknown, opts?: { maxBytes?: number }): Promise<Buffer> {
+      this.fetchCalls.push({ artifact, maxBytes: opts?.maxBytes });
+      if (this.payload instanceof Error) return Promise.reject(this.payload);
+      return Promise.resolve(this.payload);
+    }
+  }
+
+  function shotSession(): FakeExclaveSession {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = ["browser.open", "browser.close", "browser.screenshot"];
+    return session;
+  }
+
+  /** Open a browser session so the manager is registered, then answer a screenshot op. */
+  async function openAndShoot(
+    manager: FetchManager,
+    result: Record<string, unknown>,
+  ): Promise<{ session: FakeExclaveSession; api: TcpApi; pending: Promise<unknown> }> {
+    const session = shotSession();
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    const open = api.browserOpen();
+    session.emitAnswer(
+      OpResult.build({
+        opId: session.lastOp().opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: GRANT },
+      }),
+    );
+    await open;
+    const pending = api.browserScreenshot(GRANT.sessionId);
+    session.emitAnswer(
+      OpResult.build({
+        opId: session.lastOp().opId,
+        durationMs: 1,
+        result,
+      }),
+    );
+    return { session, api, pending };
+  }
+
+  test("a descriptor answer is fetched via the manager and returned as base64 image", async () => {
+    const manager = new FetchManager(Buffer.from("raw-jpeg-bytes"));
+    const { pending } = await openAndShoot(manager, { artifact: ARTIFACT });
+    const out = (await pending) as { imageBase64: string; mimeType: string };
+    expect(out.imageBase64).toBe(Buffer.from("raw-jpeg-bytes").toString("base64"));
+    expect(out.mimeType).toBe("image/jpeg");
+    expect(manager.fetchCalls).toEqual([{ artifact: ARTIFACT, maxBytes: 2 * 1024 * 1024 }]);
+  });
+
+  test("a descriptor answer without a registered manager fails closed", async () => {
+    const session = shotSession();
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => new FetchManager(Buffer.from("x")), readyTimeoutMs: 1_000 },
+    });
+    const pending = api.browserScreenshot(GRANT.sessionId);
+    session.emitAnswer(
+      OpResult.build({
+        opId: session.lastOp().opId,
+        durationMs: 1,
+        result: { artifact: ARTIFACT },
+      }),
+    );
+    await expect(pending).rejects.toThrow("no egress tunnel available");
+  });
+
+  test("a fetch failure surfaces as a structured error", async () => {
+    const manager = new FetchManager(new Error("artifact fetch failed: sha_mismatch"));
+    const { pending } = await openAndShoot(manager, { artifact: ARTIFACT });
+    await expect(pending).rejects.toThrow("sha_mismatch");
+  });
+
+  test("a malformed descriptor fails closed before any fetch", async () => {
+    const manager = new FetchManager(Buffer.from("x"));
+    const { pending } = await openAndShoot(manager, {
+      artifact: { ...ARTIFACT, sha256: "not-hex" },
+    });
+    await expect(pending).rejects.toThrow("malformed artifact descriptor");
+    expect(manager.fetchCalls).toEqual([]);
+  });
+
+  test("the inline base64 answer (old Hub / old exclave) passes through unchanged", async () => {
+    const manager = new FetchManager(Buffer.from("x"));
+    const { pending } = await openAndShoot(manager, {
+      imageBase64: "aGVsbG8=",
+      mimeType: "image/jpeg",
+    });
+    const out = (await pending) as { imageBase64: string; mimeType: string };
+    expect(out).toEqual({ imageBase64: "aGVsbG8=", mimeType: "image/jpeg" });
+    expect(manager.fetchCalls).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Browser op result readers: the new optional fields (challenge state,
 // post-action act state, fill status) — pass-through, version-skew tolerance
 // (absent fields from an older Hub), and fail-closed malformed shapes.

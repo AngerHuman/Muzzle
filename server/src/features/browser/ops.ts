@@ -21,6 +21,10 @@
  */
 import type { Database } from "bun:sqlite";
 import {
+  BROWSER_DIRECT_MEDIA_CAPABILITY,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
+import {
   IsIn,
   IsOptional,
   IsString,
@@ -79,6 +83,7 @@ type BrowserErrorCode =
   | "human_required"
   | "navigator_error"
   | "screenshot_too_large"
+  | "artifact_too_large"
   | "screenshot_blocked_sensitive"
   | "snapshot_unredactable"
   | "upstream_unavailable"
@@ -99,6 +104,7 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
   navigator_error: "Navigator request failed.",
   screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
+  artifact_too_large: "Screenshot exceeds the 2 MiB media artifact limit.",
   screenshot_blocked_sensitive:
     "Screenshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a screenshot.",
   snapshot_unredactable:
@@ -291,12 +297,54 @@ function urlHost(url: string): string | null {
  * - onTeardown destroys the browser sessions bound to the ending Hub tunnel
  *   session and emits one synthetic browser.close row per destroyed session.
  */
+/**
+ * Sanitized observation a successful artifact-mode browser.screenshot attaches
+ * to its outcome: the descriptor METADATA only (artifactId, mimeType,
+ * byteLength, sha256, expiresAt) — never bytes or base64 — so the audit row
+ * records what was stored BEFORE the exclave fetches the bytes.
+ */
+class ScreenshotArtifactObservation {
+  constructor(readonly artifact: MediaArtifactDescriptor) {}
+
+  /** The metadata-only shape written into the audit row's params. */
+  metadata(): Record<string, unknown> {
+    return {
+      artifactId: this.artifact.artifactId,
+      mimeType: this.artifact.mimeType,
+      byteLength: this.artifact.byteLength,
+      sha256: this.artifact.sha256,
+      expiresAt: this.artifact.expiresAt,
+    };
+  }
+}
+
 class BrowserAuditPolicy implements OpAuditPolicy {
   constructor(private readonly service: BrowserService | null) {}
 
   onOp(ctx: OpAuditContext): OpAuditRow[] {
     if (ctx.method === "browser.act" || ctx.method === "browser.snapshot") {
       return [];
+    }
+    // Artifact-mode screenshot: record the descriptor metadata (never bytes)
+    // alongside the sessionId params, before the exclave fetches the artifact.
+    if (
+      ctx.method === "browser.screenshot" &&
+      ctx.outcome.audit instanceof ScreenshotArtifactObservation
+    ) {
+      const observation = ctx.outcome.audit;
+      const params =
+        isRecord(ctx.params) && typeof ctx.params.sessionId === "string"
+          ? { sessionId: ctx.params.sessionId }
+          : {};
+      return [
+        {
+          opId: ctx.opId,
+          params: { ...params, artifact: observation.metadata() },
+          status: ctx.outcome.status,
+          errorCode: ctx.outcome.errorCode,
+          durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
+        },
+      ];
     }
     return [ordinaryAuditRow(ctx)];
   }
@@ -644,11 +692,30 @@ function buildMethods(
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
       if (!gate.ok) return gate.outcome;
+      // Hybrid compatibility (Phase 0 binary streaming): a client that
+      // advertised `browser_direct_media_v1` in HELLO gets a metadata-only
+      // artifact descriptor (no base64 in the op result) and fetches the raw
+      // bytes itself over the direct :9444 media path; the Hub never relays
+      // media bytes. A client without the capability keeps the legacy inline
+      // base64 answer (<= 96 KiB ops-frame budget).
+      const directMedia =
+        ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
       try {
-        // The navigator compresses adaptively (JPEG quality ladder + downscale)
-        // to fit the ops frame budget. If even the minimum quality cannot fit,
-        // it throws NavigatorError with code "screenshot_too_large" — mapped
-        // by structured code, not message substring.
+        if (directMedia) {
+          // The navigator stores the capture (up to 2 MiB) in its
+          // session-scoped ArtifactStore and answers the descriptor. The
+          // descriptor metadata is recorded (audit row + lifecycle log)
+          // BEFORE the exclave fetches the bytes — never bytes/base64.
+          const result = await service.navigator.screenshotArtifact(params.value.sessionId);
+          service.recordScreenshotArtifact(gate.session, result.artifact);
+          const outcome = sendOk(ctx.conn, ctx.opId, { artifact: result.artifact });
+          outcome.audit = new ScreenshotArtifactObservation(result.artifact);
+          return outcome;
+        }
+        // Legacy inline path: the navigator compresses adaptively (bounded
+        // JPEG quality ladder) to fit the ops frame budget. If even the
+        // minimum quality cannot fit, it throws NavigatorError with code
+        // "screenshot_too_large" — mapped by structured code, not substring.
         const result = await service.navigator.screenshot(params.value.sessionId);
         service.touch(gate.session);
         return sendOk(ctx.conn, ctx.opId, {
@@ -658,6 +725,9 @@ function buildMethods(
       } catch (error) {
         if (error instanceof NavigatorError && error.code === "screenshot_too_large") {
           return sendErr(ctx.conn, ctx.opId, "screenshot_too_large");
+        }
+        if (error instanceof NavigatorError && error.code === "artifact_too_large") {
+          return sendErr(ctx.conn, ctx.opId, "artifact_too_large");
         }
         if (error instanceof NavigatorError && error.code === "screenshot_blocked_sensitive") {
           // The navigator refused the capture: a filled password is visible

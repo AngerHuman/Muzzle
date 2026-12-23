@@ -39,8 +39,14 @@ import {
   EgressOpenError,
   type EgressReadyErrorCode,
   formatConnectAuthority,
+  MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION,
+  MEDIA_ARTIFACT_ID_RE,
+  MEDIA_ARTIFACTS_PATH_PREFIX,
+  MEDIA_ERROR_STATUS,
+  type MediaErrorCode,
 } from "@muzzle/protocol/egress-policy";
 import { CoerceNumber, IsInt, IsString, Matches, Min, Validator } from "@muzzle/validator";
+import type { StoredArtifact } from "./artifact-store";
 
 /** Max time a raw pre-TLS connection has to complete the TLS handshake. */
 export const TLS_HANDSHAKE_TIMEOUT_MS = 5_000;
@@ -54,6 +60,12 @@ export const OPEN_TIMEOUT_MS = 10_000;
 export const MAX_READY_PER_SESSION = 8;
 /** Max active (CONNECT-negotiated) streams per session. */
 export const MAX_ACTIVE_STREAMS_PER_SESSION = 64;
+/**
+ * Max active media downloads (GET /media/artifacts/:id) per session —
+ * deliberately separate from the CONNECT stream cap above. Default from
+ * @muzzle/protocol/egress-policy (4).
+ */
+export { MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION };
 /** Max raw connections worldwide still pre-TLS-handshake. */
 export const MAX_PRE_TLS_CONNS_GLOBAL = 64;
 /** Max connections worldwide post-handshake but pre-phase-1-auth. */
@@ -72,6 +84,32 @@ export const READY_IDLE_MS = 10 * 60_000;
 export const REVOKED_TOMBSTONE_MS = 10 * 60_000;
 /** Destroy fallback after a terminal reject's end() (allowHalfOpen safety). */
 const TERMINAL_DESTROY_FALLBACK_MS = 500;
+/**
+ * Fallback that destroys a media-download socket whose response was sent but
+ * whose peer never closed (a wedged client must not hold a media slot).
+ */
+const MEDIA_STREAM_DESTROY_FALLBACK_MS = 10_000;
+
+/**
+ * The artifact lookup slice the ingress serves media downloads from (the
+ * navigator's ArtifactStore implements it). Null means no media route: every
+ * /media/ request answers 404 not_found (fail-closed).
+ */
+export interface ArtifactLookup {
+  get(
+    sessionId: string,
+    artifactId: string,
+    exclaveId: string,
+    hubBootId: string,
+  ): StoredArtifact | null;
+  /**
+   * Wipe every artifact of one session (optional; the navigator's
+   * ArtifactStore implements it). Called from revokeSession so grant expiry
+   * and revocation wipe the RAM bytes immediately, not only on session
+   * close or the artifact TTL.
+   */
+  wipeSession?(sessionId: string): number;
+}
 
 export interface IngressSessionConfig {
   sessionId: string;
@@ -95,11 +133,15 @@ export interface EgressIngressOptions {
   openTimeoutMs?: number;
   maxReadyPerSession?: number;
   maxActiveStreamsPerSession?: number;
+  /** Max active media downloads per session. Default 4 (see protocol). */
+  maxActiveMediaStreamsPerSession?: number;
   maxPreTlsConnsGlobal?: number;
   maxPreAuthConnsGlobal?: number;
   readyIdleMs?: number;
   /** Revoked-session tombstone TTL ms. Default 10 min. */
   revokedTombstoneMs?: number;
+  /** Artifact store serving GET /media/artifacts/:id (wired by main.ts). */
+  artifacts?: ArtifactLookup | null;
   /** Structured log sink; event names + ids only, never tokens. */
   log?: (fields: Record<string, unknown>) => void;
 }
@@ -149,6 +191,16 @@ interface ReadyHeaders {
   token: string;
 }
 
+/**
+ * Media path segment DTO: /media/artifacts/<artifactId> where the id is a
+ * 128-bit random hex string (AGENTS.md: DTO-validated, not handwritten).
+ */
+class MediaArtifactIdDto extends Validator {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+}
+
 /** Parse + DTO-validate the phase-1 grant headers. Null on any invalid shape. */
 function parseReadyHeaders(headers: http.IncomingHttpHeaders): ReadyHeaders | null {
   const rawAuth = headers.authorization;
@@ -182,6 +234,12 @@ interface SessionState {
   readyPool: PooledConn[];
   activeStreams: Set<tls.TLSSocket>;
   /**
+   * Active media downloads (GET /media/artifacts/:id responses in flight).
+   * Tracked separately from activeStreams (CONNECT) with their own cap, so
+   * revokeSession/grant expiry/session close destroy them synchronously.
+   */
+  activeMediaStreams: Set<tls.TLSSocket>;
+  /**
    * Sockets claimed from the pool whose CONNECT negotiation is in flight.
    * Tracked separately from activeStreams so revokeSession/expiry destroy
    * them too — a socket is never untracked between pool-shift and 200.
@@ -193,7 +251,7 @@ interface SessionState {
 
 /** Per-connection bookkeeping shared between the raw handler and phase 1. */
 interface ConnBook {
-  phase: "pre-tls" | "pre-auth" | "ready" | "stream";
+  phase: "pre-tls" | "pre-auth" | "ready" | "stream" | "media";
   session: SessionState | null;
   authed: boolean;
   counted: boolean;
@@ -211,6 +269,7 @@ class StaleConnError extends Error {
 const STATUS_TEXT: Record<number, string> = {
   400: "Bad Request",
   401: "Unauthorized",
+  404: "Not Found",
   409: "Conflict",
   410: "Gone",
   429: "Too Many Requests",
@@ -220,6 +279,16 @@ function tokenOk(presented: string, expected: string): boolean {
   const a = Buffer.from(presented, "utf8");
   const b = Buffer.from(expected, "utf8");
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** Terminal-reject code: phase-1 (READY) codes plus the media-path codes. */
+type RejectCode = EgressReadyErrorCode | MediaErrorCode;
+
+function rejectStatus(code: RejectCode): number {
+  if (code in EGRESS_READY_ERROR_STATUS) {
+    return EGRESS_READY_ERROR_STATUS[code as EgressReadyErrorCode];
+  }
+  return MEDIA_ERROR_STATUS[code as MediaErrorCode];
 }
 
 export class EgressIngress {
@@ -245,10 +314,12 @@ export class EgressIngress {
   private readonly openTimeoutMs: number;
   private readonly maxReadyPerSession: number;
   private readonly maxActiveStreamsPerSession: number;
+  private readonly maxActiveMediaStreamsPerSession: number;
   private readonly maxPreTlsConnsGlobal: number;
   private readonly maxPreAuthConnsGlobal: number;
   private readonly readyIdleMs: number;
   private readonly revokedTombstoneMs: number;
+  private artifacts: ArtifactLookup | null;
   private readonly log: (fields: Record<string, unknown>) => void;
 
   constructor(private readonly opts: EgressIngressOptions) {
@@ -258,10 +329,13 @@ export class EgressIngress {
     this.maxReadyPerSession = opts.maxReadyPerSession ?? MAX_READY_PER_SESSION;
     this.maxActiveStreamsPerSession =
       opts.maxActiveStreamsPerSession ?? MAX_ACTIVE_STREAMS_PER_SESSION;
+    this.maxActiveMediaStreamsPerSession =
+      opts.maxActiveMediaStreamsPerSession ?? MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION;
     this.maxPreTlsConnsGlobal = opts.maxPreTlsConnsGlobal ?? MAX_PRE_TLS_CONNS_GLOBAL;
     this.maxPreAuthConnsGlobal = opts.maxPreAuthConnsGlobal ?? MAX_PRE_AUTH_CONNS_GLOBAL;
     this.readyIdleMs = opts.readyIdleMs ?? READY_IDLE_MS;
     this.revokedTombstoneMs = opts.revokedTombstoneMs ?? REVOKED_TOMBSTONE_MS;
+    this.artifacts = opts.artifacts ?? null;
     this.log = opts.log ?? (() => {});
     this.secureContext = tls.createSecureContext({
       key: fs.readFileSync(opts.tlsKeyPath),
@@ -281,7 +355,22 @@ export class EgressIngress {
       this.onPhase1Upgrade(req, socket as tls.TLSSocket, head),
     );
     this.phase1Server.on("request", (req, res) => {
-      // Any non-upgrade request on the ingress is a protocol violation.
+      // Header-only binary media downloads ride the same per-stream TLS
+      // connection, authenticated by the same grant headers as phase 1.
+      if (req.method === "GET" && req.url?.startsWith(MEDIA_ARTIFACTS_PATH_PREFIX) === true) {
+        void this.onMediaRequest(req, res).catch(() => {
+          // A defect in the media handler must not escape into the http
+          // server's event emission: answer generically and destroy.
+          this.log({ event: "egress.ingress.media_error" });
+          try {
+            res.destroy();
+          } catch {
+            // already gone
+          }
+        });
+        return;
+      }
+      // Any other non-upgrade request on the ingress is a protocol violation.
       this.log({ event: "egress.ingress.bad_request", method: req.method, url: req.url });
       res.writeHead(400, {
         [EGRESS_HEADER_ERROR]: "bad_request",
@@ -345,6 +434,7 @@ export class EgressIngress {
       revoked: false,
       readyPool: [],
       activeStreams: new Set(),
+      activeMediaStreams: new Set(),
       pendingStreams: new Set(),
       waiters: [],
       grantExpiryTimer: null,
@@ -415,6 +505,15 @@ export class EgressIngress {
       sock.destroy();
     }
     session.activeStreams.clear();
+    // Active media downloads die with the session too — revoke, grant expiry
+    // and session close destroy them synchronously through this path.
+    for (const sock of [...session.activeMediaStreams]) {
+      sock.destroy();
+    }
+    session.activeMediaStreams.clear();
+    // Wipe the session's stored media artifacts (RAM) on revoke/expiry too —
+    // not only on session close or the per-artifact TTL (review fix).
+    this.artifacts?.wipeSession?.(sessionId);
     this.notifyWaiters(session);
     // Drop the entry so session/token retention cannot grow unbounded.
     // In-flight openStream callers hold their own reference and observe
@@ -467,6 +566,16 @@ export class EgressIngress {
   /** In-flight CONNECT count of a session (tests + health introspection). */
   pendingCount(sessionId: string): number {
     return this.sessions.get(sessionId)?.pendingStreams.size ?? 0;
+  }
+
+  /** Active media-download count of a session (tests + health introspection). */
+  activeMediaCount(sessionId: string): number {
+    return this.sessions.get(sessionId)?.activeMediaStreams.size ?? 0;
+  }
+
+  /** Wire the artifact store that serves GET /media/artifacts/:id. */
+  setArtifacts(artifacts: ArtifactLookup | null): void {
+    this.artifacts = artifacts;
   }
 
   /** Pre-TLS raw connection count (tests + health introspection). */
@@ -744,38 +853,12 @@ export class EgressIngress {
       this.terminalReject(sock, book, "bad_request");
       return;
     }
-    const found = this.sessions.get(headers.sessionId);
-    if (found === undefined || found.revoked) {
-      // Unknown session and bad token both answer 401 auth — no
-      // session-enumeration oracle. A tombstoned id answers 410 revoked so
-      // the revocation stays observable until the tombstone expires.
-      if (this.revokedTombstones.has(headers.sessionId)) {
-        this.terminalReject(sock, book, "revoked");
-      } else {
-        this.terminalReject(sock, book, "auth");
-      }
+    const authed = this.authenticateGrant(headers);
+    if (!authed.ok) {
+      this.terminalReject(sock, book, authed.code);
       return;
     }
-    if (headers.exclaveId !== found.cfg.exclaveId) {
-      this.terminalReject(sock, book, "auth");
-      return;
-    }
-    if (!tokenOk(headers.token, found.cfg.token)) {
-      this.terminalReject(sock, book, "auth");
-      return;
-    }
-    if (headers.grantExpiresAt !== found.cfg.grantExpiresAt) {
-      this.terminalReject(sock, book, "auth");
-      return;
-    }
-    if (headers.grantExpiresAt <= Date.now()) {
-      this.terminalReject(sock, book, "grant_expired");
-      return;
-    }
-    if (headers.hubBootId !== found.cfg.hubBootId) {
-      this.terminalReject(sock, book, "boot_id_mismatch");
-      return;
-    }
+    const found = authed.session;
     if (found.readyPool.length >= this.maxReadyPerSession) {
       this.terminalReject(sock, book, "pool_full");
       return;
@@ -834,13 +917,190 @@ export class EgressIngress {
   }
 
   /**
+   * The grant authentication sequence shared by phase 1 (POST /egress/ready)
+   * and the media path (GET /media/artifacts/:id) — identical semantics:
+   * unknown session and bad token both answer 401 auth (no enumeration
+   * oracle), a tombstoned id answers 410 revoked, then exclave id,
+   * timing-safe token, grant-expiry equality + future, Hub boot id.
+   */
+  private authenticateGrant(
+    headers: ReadyHeaders,
+  ): { ok: true; session: SessionState } | { ok: false; code: RejectCode } {
+    const found = this.sessions.get(headers.sessionId);
+    if (found === undefined || found.revoked) {
+      // Unknown session and bad token both answer 401 auth — no
+      // session-enumeration oracle. A tombstoned id answers 410 revoked so
+      // the revocation stays observable until the tombstone expires.
+      if (this.revokedTombstones.has(headers.sessionId)) {
+        return { ok: false, code: "revoked" };
+      }
+      return { ok: false, code: "auth" };
+    }
+    if (headers.exclaveId !== found.cfg.exclaveId) {
+      return { ok: false, code: "auth" };
+    }
+    if (!tokenOk(headers.token, found.cfg.token)) {
+      return { ok: false, code: "auth" };
+    }
+    if (headers.grantExpiresAt !== found.cfg.grantExpiresAt) {
+      return { ok: false, code: "auth" };
+    }
+    if (headers.grantExpiresAt <= Date.now()) {
+      return { ok: false, code: "grant_expired" };
+    }
+    if (headers.hubBootId !== found.cfg.hubBootId) {
+      return { ok: false, code: "boot_id_mismatch" };
+    }
+    return { ok: true, session: found };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Media path: header-only GET /media/artifacts/:id (binary artifact download)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Serve one artifact download. Header-only GET authenticated by the same
+   * grant as phase 1 (reused verbatim: EgressReadyHeadersDto, timing-safe
+   * tokenOk, tombstones 410, grantExpiresAt, hubBootId). Rejects non-GET
+   * (routed away before this), Transfer-Encoding, any non-zero or malformed
+   * Content-Length (a request body is a smuggling vector), malformed path
+   * ids and grant headers. The 200 response streams the raw bytes with
+   * Content-Length, Content-Type, X-Content-Type-Options: nosniff and no
+   * caching; the socket is tracked in the session's activeMediaStreams
+   * (bounded, separate from the CONNECT cap) so revokeSession / grant expiry
+   * / session close destroy it synchronously.
+   */
+  private async onMediaRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const sock = req.socket as tls.TLSSocket;
+    const book = this.books.get(sock);
+    if (book === undefined || book.phase !== "pre-auth") {
+      // Not a live pre-auth connection (e.g. a pipelined second request on a
+      // media socket): nothing to answer, just destroy.
+      sock.destroy();
+      return;
+    }
+    // Body framing: phase-1 rules verbatim — a zero Content-Length is a
+    // genuinely empty body (Bun's client auto-appends it), anything else —
+    // Transfer-Encoding, non-zero or malformed Content-Length — is rejected.
+    const contentLength = req.headers["content-length"];
+    const transferEncoding = req.headers["transfer-encoding"];
+    const hasBody =
+      transferEncoding !== undefined ||
+      (contentLength !== undefined &&
+        (typeof contentLength !== "string" ||
+          !/^[0-9]+$/.test(contentLength) ||
+          Number(contentLength) > 0));
+    if (hasBody) {
+      this.log({ event: "egress.ingress.media_body_rejected" });
+      this.terminalReject(sock, book, "bad_request");
+      return;
+    }
+    // Path: /media/artifacts/<artifactId> with the id DTO-validated.
+    const segment = (req.url ?? "").slice(MEDIA_ARTIFACTS_PATH_PREFIX.length);
+    const parsedId = MediaArtifactIdDto.validate({ artifactId: segment });
+    if (!parsedId.ok || segment.includes("/")) {
+      this.log({ event: "egress.ingress.media_bad_path" });
+      this.terminalReject(sock, book, "bad_request");
+      return;
+    }
+    const artifactId = parsedId.value.artifactId;
+    const headers = parseReadyHeaders(req.headers);
+    if (headers === null) {
+      this.terminalReject(sock, book, "bad_request");
+      return;
+    }
+    const authed = this.authenticateGrant(headers);
+    if (!authed.ok) {
+      this.terminalReject(sock, book, authed.code);
+      return;
+    }
+    const session = authed.session;
+    // The artifact must exist AND be bound to this (session, exclave, boot).
+    const artifact = this.artifacts?.get(
+      headers.sessionId,
+      artifactId,
+      headers.exclaveId,
+      headers.hubBootId,
+    );
+    if (artifact === null || artifact === undefined) {
+      this.log({ event: "egress.ingress.media_not_found", sessionId: headers.sessionId });
+      this.terminalReject(sock, book, "not_found");
+      return;
+    }
+    if (session.activeMediaStreams.size >= this.maxActiveMediaStreamsPerSession) {
+      this.log({ event: "egress.ingress.media_cap", sessionId: headers.sessionId });
+      this.terminalReject(sock, book, "media_stream_cap");
+      return;
+    }
+    // Authenticated: leave pre-auth (release the pre-auth slot + phase-1
+    // timer) exactly like the READY path, then track the download.
+    book.phase = "media";
+    book.authed = true;
+    book.session = session;
+    if (book.phase1Timer !== null) {
+      clearTimeout(book.phase1Timer);
+      book.phase1Timer = null;
+    }
+    if (book.counted) {
+      book.counted = false;
+      this.preAuthConns -= 1;
+    }
+    session.activeMediaStreams.add(sock);
+    // The bounded destroy fallback (a peer that never closes after the
+    // response must not hold a media slot forever) is cleared on EVERY
+    // release path — res.end completion and socket close/error — so no
+    // timer is retained after a normal or aborted download (review fix).
+    let fallback: ReturnType<typeof setTimeout> | null = null;
+    const release = (): void => {
+      if (fallback !== null) {
+        clearTimeout(fallback);
+        fallback = null;
+      }
+      session.activeMediaStreams.delete(sock);
+    };
+    sock.once("close", release);
+    sock.once("error", () => {
+      release();
+      sock.destroy();
+    });
+    this.log({
+      event: "egress.media.open",
+      sessionId: headers.sessionId,
+      artifactId,
+      byteLength: artifact.byteLength,
+    });
+    // Raw bytes with the exact framing: Content-Length, Content-Type,
+    // nosniff, no caching. Connection: close — the socket is single-use.
+    res.writeHead(200, {
+      "Content-Type": artifact.mimeType,
+      "Content-Length": String(artifact.byteLength),
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+      Connection: "close",
+    });
+    res.end(artifact.data, () => {
+      release();
+      sock.destroy();
+    });
+    // Arm the fallback only when the socket is still alive; release() clears it.
+    if (!sock.destroyed) {
+      fallback = setTimeout(() => {
+        fallback = null;
+        release();
+        sock.destroy();
+      }, MEDIA_STREAM_DESTROY_FALLBACK_MS);
+      fallback.unref?.();
+    }
+  }
+
+  /**
    * Single terminal reject: answer the standard error status with
    * X-Muzzle-Error + Connection: close, then end+destroy exactly once
    * (end callback destroy plus a bounded fallback — never a bare end with
    * allowHalfOpen, which would leave the write side open forever).
    */
-  private terminalReject(sock: tls.TLSSocket, book: ConnBook, code: EgressReadyErrorCode): void {
-    const status = EGRESS_READY_ERROR_STATUS[code];
+  private terminalReject(sock: tls.TLSSocket, book: ConnBook, code: RejectCode): void {
+    const status = rejectStatus(code);
     this.log({ event: "egress.ingress.rejected", code, status });
     if (book.phase1Timer !== null) {
       clearTimeout(book.phase1Timer);

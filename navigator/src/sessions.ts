@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
+import { ArtifactStore, ArtifactStoreError } from "./artifact-store";
 import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 import type { ActAction, SecretField } from "./dto";
@@ -218,6 +220,11 @@ interface Session {
   /** The per-session loopback CONNECT proxy (stopped at closeSession). */
   proxy: ConnectProxyHandle;
   /**
+   * Exclave id of the grant — artifacts stored for this session are bound to
+   * it (the media path re-checks it on every download).
+   */
+  exclaveId: string;
+  /**
    * Hub boot id of the grant — stale-boot sessions are revoked en masse.
    */
   hubBootId: string;
@@ -274,6 +281,18 @@ let egressIngress: EgressIngress | null = null;
 
 export function setEgressIngress(ingress: EgressIngress | null): void {
   egressIngress = ingress;
+}
+
+/**
+ * The session-scoped artifact store (binary media, Phase 0 screenshots) wired
+ * in by main.ts. The egress ingress serves downloads from it (setArtifacts);
+ * screenshotArtifact() stores captures into it. Null until wired —
+ * screenshotArtifact fails closed without it.
+ */
+let artifactStore: ArtifactStore | null = null;
+
+export function setArtifactStore(store: ArtifactStore | null): void {
+  artifactStore = store;
 }
 
 /**
@@ -444,6 +463,9 @@ async function teardownSession(session: Session, sessionId: string, reason: stri
   session.injectedPasswords.clear();
   session.documentMarkerKey = null;
   session.documentMarker = null;
+  // Wipe the session's media artifacts (close / teardown / grant revoke) —
+  // no artifact bytes outlive the session.
+  artifactStore?.wipeSession(sessionId);
   egressIngress?.revokeSession(sessionId, reason);
   await withTimeout(
     session.proxy.stop(),
@@ -741,6 +763,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         context,
         page,
         proxy: proxy as ConnectProxyHandle,
+        exclaveId: input.exclaveId,
         hubBootId: input.hubBootId,
         grantExpiresAt: input.grantExpiresAt,
         maxResultBytes: input.maxResultBytes ?? MAX_SNAPSHOT_BYTES,
@@ -1583,6 +1606,33 @@ export interface ScreenshotResult {
   mimeType: string;
 }
 
+/**
+ * The artifact-mode screenshot answer: a descriptor with metadata ONLY
+ * (never bytes/base64). The Hub passes it through in the op result for
+ * clients that advertised `browser_direct_media_v1`; the exclave then
+ * downloads the raw bytes over the direct :9444 media path.
+ */
+export interface ScreenshotArtifactResult {
+  artifact: MediaArtifactDescriptor;
+}
+
+/**
+ * Bounded JPEG quality of the artifact capture. Phase 0 binary streaming
+ * (ticket bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq) removed
+ * the multi-step resize ladder and the viewport downscale: the artifact
+ * budget is 2 MiB (an order above the old 96 KiB ops-frame budget), so ONE
+ * capture at a fixed bounded quality is enough — no ladder, no resize.
+ */
+const SCREENSHOT_ARTIFACT_QUALITY = 80;
+
+/**
+ * Legacy inline-mode quality ladder (bounded steps only — the viewport
+ * downscale hack is gone). Used solely for clients that did not advertise
+ * `browser_direct_media_v1`, whose op result must stay within the 96 KiB
+ * base64 ops-frame budget.
+ */
+const INLINE_SCREENSHOT_QUALITIES = [80, 60, 40, 20];
+
 /** Structured error message for a blocked screenshot — actionable, no secrets. */
 const SCREENSHOT_BLOCKED_MESSAGE =
   "screenshot withheld: a filled password is visible in plain text; hide it or navigate away before taking a screenshot";
@@ -1679,140 +1729,151 @@ async function assertNoRevealedPassword(page: Page, passwords: string[]): Promis
 }
 
 /**
- * Screenshot with adaptive JPEG compression and disclosure protection:
- * starts at quality 80 and steps down (then downscales) until the base64
- * result fits the ops frame budget. Uncompressed screenshots of real pages
- * routinely exceed the 128 KiB wire cap; JPEG at moderate quality is 5-10x
- * smaller and visually adequate for agent consumption (screenshots are
- * always served as image/jpeg). Returns the smallest attempt that fits, or
- * throws if even the lowest quality cannot fit (the Hub maps this to
- * screenshot_too_large).
- *
- * Disclosure protection (ticket
- * bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba): while the
- * session holds injected passwords (fill_secret ran on this document), a
- * read-only reveal scan runs across all frames and shadow roots BEFORE the
- * capture and AGAIN after it (TOCTOU — a reveal that appeared during the
- * capture window discards the buffer). Any reveal — or a scan that cannot
- * run — fails closed with screenshot_blocked_sensitive. Every capture also
- * passes a Playwright mask over password inputs (input[type=password],
- * input[autocomplete*=password]) with maskColor #000000, so password fields
- * render as solid black boxes even when no reveal is detected.
+ * Run one screenshot body under the full disclosure protection, shared by
+ * both result modes: pre-capture reveal scan, the cross-frame password mask,
+ * the bounded capture with its taint backstop, and the post-capture TOCTOU
+ * scan. The password values never leave this process except as the in-page
+ * scan argument. A reveal — or a scan that cannot run — fails closed with
+ * screenshot_blocked_sensitive (ticket
+ * bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
+ */
+async function withScreenshotProtection<T>(
+  session: Session,
+  sessionId: string,
+  body: (capture: (quality: number) => Promise<Buffer>) => Promise<T>,
+): Promise<T> {
+  if (session.closed) throw new UnknownSessionError();
+  const { page } = session;
+
+  // Drop injected passwords if the main-frame document changed since they
+  // were injected (a real navigation — not hash-only).
+  await clearInjectedPasswordsOnDocumentChange(session, page);
+
+  // Snapshot the password set for this capture. While non-empty, the
+  // pre/post reveal scans run; the values never leave this process except
+  // as the in-page scan argument.
+  const passwords = [...session.injectedPasswords];
+  const scanNeeded = passwords.length > 0;
+
+  // Pre-capture reveal scan — fail closed on any reveal or scan failure.
+  if (scanNeeded) {
+    await assertNoRevealedPassword(page, passwords);
+  }
+
+  // Native Playwright timeout plus a backstop that taints the session
+  // when a capture is wedged past both. Every capture masks password
+  // inputs with a solid black box.
+  //
+  // Mask locators are built across ALL frames (Antigravity review fix):
+  // page.locator() only pierces the main frame, so password inputs inside
+  // iframes (fill_secret supports frame-qualified fNeN refs) would
+  // otherwise render unmasked. Frames with no matching inputs contribute
+  // locators that simply match nothing — Playwright handles empty masks.
+  const mask = page
+    .frames()
+    .flatMap((frame) => [
+      frame.locator('input[type="password"]'),
+      frame.locator('input[autocomplete*="password" i]'),
+    ]);
+  const capture = (quality: number): Promise<Buffer> =>
+    withTimeout(
+      page.screenshot({
+        type: "jpeg",
+        quality,
+        timeout: SCREENSHOT_TIMEOUT_MS,
+        mask,
+        maskColor: "#000000",
+      }),
+      SCREENSHOT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+      "screenshot timed out",
+      "screenshot_timeout",
+      () => taintSession(sessionId, "screenshot timeout"),
+    );
+
+  const result = await body(capture);
+
+  // Post-capture TOCTOU scan: a reveal that appeared during the capture
+  // window discards the result and fails closed.
+  if (scanNeeded) {
+    await assertNoRevealedPassword(page, passwords);
+  }
+
+  return result;
+}
+
+/**
+ * Legacy inline screenshot (clients that did NOT advertise
+ * `browser_direct_media_v1` in HELLO): base64 JPEG inside the op result,
+ * bounded to the 96 KiB ops-frame budget via the bounded quality ladder
+ * (no viewport downscale anymore). Screenshots are always image/jpeg.
+ * Throws screenshot_too_large when even the lowest bounded quality cannot
+ * fit — an oversized inline result would blow the Hub->exclave ops frame
+ * cap and hard-close the tunnel, so the refusal stays fail-closed.
  */
 export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
   const session = getSession(sessionId);
-  return withSessionLock(session, async () => {
-    if (session.closed) throw new UnknownSessionError();
-    const { page } = session;
-
-    // Drop injected passwords if the main-frame document changed since they
-    // were injected (a real navigation — not hash-only).
-    await clearInjectedPasswordsOnDocumentChange(session, page);
-
-    // Snapshot the password set for this capture. While non-empty, the
-    // pre/post reveal scans run; the values never leave this process except
-    // as the in-page scan argument.
-    const passwords = [...session.injectedPasswords];
-    const scanNeeded = passwords.length > 0;
-
-    // Pre-capture reveal scan — fail closed on any reveal or scan failure.
-    if (scanNeeded) {
-      await assertNoRevealedPassword(page, passwords);
-    }
-
-    // Native Playwright timeout plus a backstop that taints the session
-    // when a capture is wedged past both. Every capture masks password
-    // inputs with a solid black box.
-    //
-    // Mask locators are built across ALL frames (Antigravity review fix):
-    // page.locator() only pierces the main frame, so password inputs inside
-    // iframes (fill_secret supports frame-qualified fNeN refs) would
-    // otherwise render unmasked. Frames with no matching inputs contribute
-    // locators that simply match nothing — Playwright handles empty masks.
-    const mask = page
-      .frames()
-      .flatMap((frame) => [
-        frame.locator('input[type="password"]'),
-        frame.locator('input[autocomplete*="password" i]'),
-      ]);
-    const capture = (quality: number): Promise<Buffer> =>
-      withTimeout(
-        page.screenshot({
-          type: "jpeg",
-          quality,
-          timeout: SCREENSHOT_TIMEOUT_MS,
-          mask,
-          maskColor: "#000000",
-        }),
-        SCREENSHOT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
-        "screenshot timed out",
-        "screenshot_timeout",
-        () => taintSession(sessionId, "screenshot timeout"),
-      );
-
-    // Quality ladder: step down until the result fits. Each step is a real
-    // screenshot capture (Playwright re-encodes), so the ladder is short.
-    // Each capture attempt is bounded by SCREENSHOT_TIMEOUT_MS.
-    const base64Limit = screenshotBase64Limit(session.maxResultBytes);
-    const qualities = [80, 60, 40, 20];
-    let result: ScreenshotResult | null = null;
-    for (const quality of qualities) {
-      const buf = await capture(quality);
-      const base64 = buf.toString("base64");
-      if (base64.length <= base64Limit) {
-        result = { imageBase64: base64, mimeType: "image/jpeg" };
-        break;
-      }
-    }
-
-    if (result === null) {
-      // Last resort: downscale the viewport, then re-shoot. The original
-      // viewport is restored in `finally` — even when the screenshot throws,
-      // the page must not stay resized for subsequent operations.
-      const originalViewport = page.viewportSize() ?? { width: 1280, height: 720 };
-      try {
-        await withTimeout(
-          page.setViewportSize({
-            width: Math.max(320, Math.floor(originalViewport.width / 2)),
-            height: Math.max(240, Math.floor(originalViewport.height / 2)),
-          }),
-          PAGE_META_TIMEOUT_MS,
-          "viewport resize timed out",
-          "screenshot_timeout",
-          () => taintSession(sessionId, "viewport resize timeout"),
-        );
-        const buf = await capture(20);
+  return withSessionLock(session, () =>
+    withScreenshotProtection(session, sessionId, async (capture) => {
+      // Quality ladder: step down until the base64 result fits. Each step is
+      // a real capture (Playwright re-encodes), bounded by SCREENSHOT_TIMEOUT_MS.
+      const base64Limit = screenshotBase64Limit(session.maxResultBytes);
+      for (const quality of INLINE_SCREENSHOT_QUALITIES) {
+        const buf = await capture(quality);
         const base64 = buf.toString("base64");
         if (base64.length <= base64Limit) {
-          result = { imageBase64: base64, mimeType: "image/jpeg" };
+          return { imageBase64: base64, mimeType: "image/jpeg" };
         }
-      } catch (err) {
-        // Viewport manipulation or capture failed; fall through to the error.
-        // The finally block still restores the original viewport.
-        if (err instanceof NavigatorError) throw err;
-      } finally {
-        // The restore is bounded as well — a wedged restore must not hang the
-        // session lock.
-        await withTimeout(
-          page.setViewportSize(originalViewport),
-          PAGE_META_TIMEOUT_MS,
-          "viewport restore timed out",
-          "screenshot_timeout",
-        ).catch(() => {});
       }
-    }
-
-    if (result === null) {
       throw new NavigatorError("screenshot too large", "screenshot_too_large");
-    }
+    }),
+  );
+}
 
-    // Post-capture TOCTOU scan: a reveal that appeared during the capture
-    // window discards the buffer and fails closed.
-    if (scanNeeded) {
-      await assertNoRevealedPassword(page, passwords);
+/**
+ * Artifact-mode screenshot (Phase 0 binary streaming, ticket
+ * bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq): ONE capture
+ * at a fixed bounded quality (no resize ladder, no viewport downscale — the
+ * 2 MiB artifact budget is an order above the old ops-frame budget), stored
+ * in the session-scoped ArtifactStore AFTER the disclosure protections, and
+ * returned as a metadata-only descriptor. The exclave downloads the raw
+ * bytes itself over the direct :9444 media path. A post-capture reveal
+ * (TOCTOU) deletes the stored artifact and fails closed — a blocked capture
+ * must never be served.
+ */
+export async function screenshotArtifact(sessionId: string): Promise<ScreenshotArtifactResult> {
+  const session = getSession(sessionId);
+  return withSessionLock(session, async () => {
+    const store = artifactStore;
+    if (store === null) {
+      throw new NavigatorError("artifact store not configured", "artifact_store_unconfigured");
     }
-
-    return result;
+    // Redaction ordering (review fix): withScreenshotProtection runs the
+    // post-capture TOCTOU reveal scan BEFORE returning the buffer, so
+    // store.put() below only ever sees fully verified bytes — unverified
+    // captures never transiently enter the ArtifactStore or its logs, and a
+    // quota overflow can never mask screenshot_blocked_sensitive (the scan
+    // has already decided before any quota is spent).
+    const buf = await withScreenshotProtection(session, sessionId, (capture) =>
+      capture(SCREENSHOT_ARTIFACT_QUALITY),
+    );
+    // Strictly AFTER the protection (incl. the post-capture scan) succeeds:
+    // only now do the bytes enter the store.
+    let descriptor: MediaArtifactDescriptor;
+    try {
+      descriptor = store.put({
+        sessionId,
+        exclaveId: session.exclaveId,
+        hubBootId: session.hubBootId,
+        mimeType: "image/jpeg",
+        data: buf,
+      });
+    } catch (err) {
+      if (err instanceof ArtifactStoreError) {
+        throw new NavigatorError(err.message, err.code);
+      }
+      throw err;
+    }
+    return { artifact: descriptor };
   });
 }
 
@@ -1864,6 +1925,9 @@ export async function killAll(): Promise<void> {
   for (const sessionId of [...sessions.keys()]) {
     await closeSession(sessionId).catch(() => {});
   }
+  // Belt-and-braces: wipe any artifact that outlived its session (navigator
+  // teardown wipes the whole store).
+  artifactStore?.wipeAll();
   // Wait for in-flight opens to settle. Cancelled opens reject with
   // NavigatorError("session cancelled during open") after tearing down;
   // allSettled absorbs those rejections.

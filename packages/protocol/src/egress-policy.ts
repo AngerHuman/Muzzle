@@ -426,6 +426,94 @@ export function parseConnectAuthority(authority: string): { host: string; port: 
   return { host, port };
 }
 
+// ---------------------------------------------------------------------------
+// Direct media artifacts over the egress ingress (:9444) — binary streaming
+// Phase 0 (ticket bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq)
+//
+// Media payloads (screenshots today, video/Range in later phases) never ride
+// the JSON control plane and are never relayed by the Hub: the exclave dials
+// the SAME per-stream TLS ingress with the SAME grant and downloads raw bytes
+// with a header-only `GET /media/artifacts/:id`. No binary frames exist in
+// packages/wire; the only control-plane change is the HELLO capability below.
+// ---------------------------------------------------------------------------
+
+/**
+ * HELLO capability a client advertises to receive media (e.g. screenshots) as
+ * an artifact descriptor fetched over the direct :9444 media channel instead
+ * of inline base64 in the op result. Clients that do not advertise it keep
+ * the legacy inline base64 path (<= 96 KiB ops-frame budget).
+ */
+export const BROWSER_DIRECT_MEDIA_CAPABILITY = "browser_direct_media_v1";
+
+/** Media artifact download path prefix on the egress ingress (:9444). */
+export const MEDIA_ARTIFACTS_PATH_PREFIX = "/media/artifacts/";
+
+/** Full media artifact path for one artifact id. */
+export function mediaArtifactPath(artifactId: string): string {
+  return `${MEDIA_ARTIFACTS_PATH_PREFIX}${artifactId}`;
+}
+
+/** Artifact id shape: 128-bit random, hex-encoded (16 bytes). */
+export const MEDIA_ARTIFACT_ID_RE = /^[0-9a-f]{32}$/;
+
+/** sha256 digest shape (lowercase hex, 32 bytes). */
+export const MEDIA_SHA256_RE = /^[0-9a-f]{64}$/;
+
+/** MIME types the navigator may store as a media artifact (Phase 0: JPEG). */
+export const MEDIA_ARTIFACT_MIME_TYPES = ["image/jpeg", "image/webp", "image/png"] as const;
+
+/** Hard per-artifact size cap (Phase 0 screenshot budget: 2 MiB binary). */
+export const MEDIA_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
+
+/** Hard per-session artifact store quota (~25 MiB of RAM/tmpfs). */
+export const MEDIA_SESSION_QUOTA_BYTES = 25 * 1024 * 1024;
+
+/** Short artifact expiry (epoch ms); artifacts die with the session anyway. */
+export const MEDIA_ARTIFACT_TTL_MS = 5 * 60_000;
+
+/** Max concurrent active media downloads per session (separate from CONNECT). */
+export const MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION = 4;
+
+/** Media-path rejection codes answered on the ingress (X-Muzzle-Error). */
+export const MEDIA_ERROR_CODES = [
+  "bad_request",
+  "auth",
+  "boot_id_mismatch",
+  "revoked",
+  "grant_expired",
+  "not_found",
+  "media_stream_cap",
+] as const;
+export type MediaErrorCode = (typeof MEDIA_ERROR_CODES)[number];
+
+/** HTTP status answered per media-path rejection code. */
+export const MEDIA_ERROR_STATUS: Record<MediaErrorCode, number> = {
+  bad_request: 400,
+  auth: 401,
+  boot_id_mismatch: 409,
+  revoked: 410,
+  grant_expired: 410,
+  not_found: 404,
+  media_stream_cap: 429,
+};
+
+/**
+ * A media artifact descriptor: metadata ONLY — never the bytes or their
+ * base64. The navigator stores the artifact (session-scoped RAM store) and
+ * returns this; the Hub passes it through in the op result (clients that
+ * advertised BROWSER_DIRECT_MEDIA_CAPABILITY) and records it in the audit
+ * row before the exclave fetches the bytes. `artifactId` is a random 128-bit
+ * id bound to (sessionId, exclaveId, hubBootId, expiresAt).
+ */
+export interface MediaArtifactDescriptor {
+  artifactId: string;
+  mimeType: string;
+  byteLength: number;
+  sha256: string;
+  /** Epoch ms when the artifact expires (and the grant-bound fetch dies). */
+  expiresAt: number;
+}
+
 /**
  * The per-session egress grant the Hub issues at `browser.open` and delivers
  * ONLY inside the internal op result consumed by the exclave client's

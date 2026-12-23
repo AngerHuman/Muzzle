@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
+import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig } from "./config";
+import { egressOptionsFromEnv } from "./egress/manager";
 import { messageOf } from "./egress/utils";
 import { collectPosture } from "./exclave/posture";
 import { createExclaveSession, type ExclaveSession } from "./exclave/session";
@@ -173,6 +175,21 @@ function getState() {
     const runtime = config.exclaveId === "" ? undefined : runtimePaths(config.exclaveId);
     if (runtime) recoverFromActivation(runtime);
 
+    // HELLO capabilities (static per binary, like the tool catalog): advertise
+    // `browser_direct_media_v1` only when the local egress tunnel is usable —
+    // the browser tools are statically listed and fail closed against a Hub
+    // without browser.*, and a Hub that sees the capability answers
+    // browser.screenshot with an artifact descriptor the client fetches over
+    // the direct :9444 media path via its EgressManager.
+    let helloCapabilities: string[] = [];
+    try {
+      egressOptionsFromEnv();
+      helloCapabilities = [BROWSER_DIRECT_MEDIA_CAPABILITY];
+    } catch {
+      // Egress misconfigured: advertise nothing — the TcpApi constructor
+      // below fails loudly on the same env anyway.
+      helloCapabilities = [];
+    }
     const session = createExclaveSession({
       baseUrl: config.baseUrl,
       tcpPort: config.tcpPort,
@@ -184,6 +201,7 @@ function getState() {
       identity: {
         // The version this binary was built with (ATTEST `binaryVersion`).
         binaryVersion: config.version,
+        capabilities: helloCapabilities,
         // Lazy posture: re-probed on every handshake, so a SIGHUP (grant-key
         // rotation, policy change) or a reconnect attests with fresh
         // `pinnedGrantKids`/`policyHash` and the current update state. The

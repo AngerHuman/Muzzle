@@ -24,6 +24,7 @@ import {
   navigate,
   openSession,
   screenshot,
+  screenshotArtifact,
   sessionCount,
   snapshot,
   UnknownSessionError,
@@ -49,6 +50,7 @@ type SessionRouteName =
   | "act"
   | "fillSecret"
   | "screenshot"
+  | "screenshotArtifact"
   | "closeSession"
   | "getUrl";
 type RouteName = GlobalRouteName | SessionRouteName;
@@ -65,6 +67,7 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   act: "POST",
   fillSecret: "POST",
   screenshot: "POST",
+  screenshotArtifact: "POST",
   closeSession: "POST",
   getUrl: "POST",
   killAll: "POST",
@@ -77,6 +80,7 @@ const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
   act: "act",
   "fill-secret": "fillSecret",
   screenshot: "screenshot",
+  "screenshot-artifact": "screenshotArtifact",
   close: "closeSession",
   url: "getUrl",
 };
@@ -239,6 +243,16 @@ async function handle(
           imageBase64: result.imageBase64,
           mimeType: result.mimeType,
         });
+      }
+      case "screenshotArtifact": {
+        // Binary streaming Phase 0: the capture is stored in the
+        // session-scoped ArtifactStore and answered as a metadata-only
+        // descriptor — the Hub passes it to capable clients, which fetch the
+        // raw bytes over the direct :9444 media path. No base64 here.
+        const body = await readValidatedBody(req, ScreenshotDto);
+        if (!body.ok) return body.response;
+        const result = await screenshotArtifact(route.sessionId);
+        return json(200, { ok: true, artifact: result.artifact });
       }
       case "getUrl": {
         const body = await readValidatedBody(req, SnapshotDto);
