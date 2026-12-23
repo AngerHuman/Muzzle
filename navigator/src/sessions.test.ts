@@ -23,6 +23,7 @@ import {
   buildBrowserEnv,
   closeSession,
   configureBrowserLaunch,
+  DEFAULT_TYPE_BUDGET,
   fillSecret,
   getCurrentUrl,
   killAll,
@@ -38,6 +39,8 @@ import {
   sessionCount,
   setEgressIngress,
   snapshot,
+  TYPE_CHUNK_WEDGE_TIMEOUT_MS,
+  typeTextBounded,
   UnknownSessionError,
 } from "./sessions";
 
@@ -256,6 +259,49 @@ describe("redactSnapshotValues", () => {
     const out = redactSnapshotValues(input);
     expect(out).not.toContain("SECRET");
     expect(out).toContain("[REDACTED]");
+  });
+
+  test("T10: combobox bare-colon parent keeps its option labels visible", () => {
+    // The 0.7.14 finding: every <select>'s options were redacted, blinding
+    // the agent. Option labels are static page content, not values.
+    const input = [
+      "- combobox [ref=f3e10]:",
+      '  - option "Please select an option"',
+      '  - option "Option 1"',
+      '  - option "Option 2"',
+      '- heading "After" [ref=e2]',
+    ].join("\n");
+    expect(redactSnapshotValues(input)).toBe(input);
+  });
+
+  test("T10: listbox bare-colon parent keeps its option labels visible", () => {
+    const input = [
+      '- listbox "Choices" [ref=e1]:',
+      '  - option "Alpha" [selected]',
+      '  - option "Beta"',
+    ].join("\n");
+    expect(redactSnapshotValues(input)).toBe(input);
+  });
+
+  test("T10: combobox inline selected value is still redacted", () => {
+    // The selected value renders as an inline `: value` suffix and stays
+    // redacted via the value-carrying role rule.
+    const input = '- combobox "Country" [ref=e1]: secret-selected-value';
+    const out = redactSnapshotValues(input);
+    expect(out).toContain("[REDACTED]");
+    expect(out).not.toContain("secret-selected-value");
+  });
+
+  test("T10: textbox bare-colon parent still redacts its subtree (multiline value)", () => {
+    // Multiline textbox values DO live on child lines — those stay redacted.
+    const input = [
+      '- textbox "Notes" [ref=e1]:',
+      '  - text: "secret line one"',
+      '- heading "After" [ref=e2]',
+    ].join("\n");
+    const out = redactSnapshotValues(input);
+    expect(out).not.toContain("secret line one");
+    expect(out).toContain('- heading "After" [ref=e2]');
   });
 });
 
@@ -536,5 +582,144 @@ describe("browser child env scrub (buildBrowserEnv)", () => {
       configureBrowserLaunch({});
       process.env = { ...ORIGINAL_ENV };
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// typeTextBounded — T21: humanized typing must not ride past the act
+// backstop and destroy the session. Driver-side humanize adds per-keystroke
+// delay outside Playwright's native timeout accounting, so typing is chunked
+// under a soft deadline: reaching the deadline BETWEEN chunks fails with a
+// structured non-tainting error; only a wedged chunk trips onWedge.
+// ---------------------------------------------------------------------------
+
+describe("typeTextBounded (T21 typing budget)", () => {
+  const locatorOf = (fn: (text: string) => Promise<void>) => ({
+    pressSequentially: (text: string) => fn(text),
+  });
+
+  test("short text types in one chunk without wedging", async () => {
+    const calls: string[] = [];
+    let wedged = false;
+    await typeTextBounded(
+      locatorOf(async (t) => {
+        calls.push(t);
+      }),
+      "hello",
+      { chunkChars: 64, softDeadlineMs: 5_000, wedgeTimeoutMs: 1_000 },
+      () => {
+        wedged = true;
+      },
+    );
+    expect(calls).toEqual(["hello"]);
+    expect(wedged).toBe(false);
+  });
+
+  test("long text is split into bounded chunks", async () => {
+    const calls: string[] = [];
+    await typeTextBounded(
+      locatorOf(async (t) => {
+        calls.push(t);
+      }),
+      "a".repeat(150),
+      { chunkChars: 64, softDeadlineMs: 60_000, wedgeTimeoutMs: 1_000 },
+      () => {},
+    );
+    expect(calls.map((c) => c.length)).toEqual([64, 64, 22]);
+    expect(calls.join("")).toBe("a".repeat(150));
+  });
+
+  test("empty text is a no-op", async () => {
+    const calls: string[] = [];
+    await typeTextBounded(
+      locatorOf(async (t) => {
+        calls.push(t);
+      }),
+      "",
+      { chunkChars: 64, softDeadlineMs: 5_000, wedgeTimeoutMs: 1_000 },
+      () => {},
+    );
+    expect(calls).toEqual([]);
+  });
+
+  test("reaching the soft deadline BETWEEN chunks throws structured, WITHOUT wedging", async () => {
+    // Each chunk takes ~25 ms; the 60 ms deadline passes between chunks, so
+    // the error is the clean non-tainting path (nothing is in flight).
+    let wedged = false;
+    const err = await typeTextBounded(
+      locatorOf(async () => {
+        await Bun.sleep(25);
+      }),
+      "a".repeat(1000),
+      { chunkChars: 10, softDeadlineMs: 60, wedgeTimeoutMs: 500 },
+      () => {
+        wedged = true;
+      },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NavigatorError);
+    expect((err as NavigatorError).code).toBe("act_timeout");
+    expect((err as Error).message).toContain("partially entered");
+    expect(wedged).toBe(false);
+  });
+
+  test("a wedged chunk (never settles) calls onWedge and throws", async () => {
+    let wedged = false;
+    const err = await typeTextBounded(
+      locatorOf(() => new Promise<void>(() => {})),
+      "abc",
+      { chunkChars: 64, softDeadlineMs: 20, wedgeTimeoutMs: 300 },
+      () => {
+        wedged = true;
+      },
+    ).catch((e: unknown) => e);
+    expect(wedged).toBe(true);
+    expect(err).toBeInstanceOf(NavigatorError);
+    expect((err as NavigatorError).code).toBe("act_timeout");
+  }, 10_000);
+
+  test("review fix: a normal chunk started with little remaining finishes WITHOUT wedging", async () => {
+    // Antigravity review of the first T21 fix: bounding each chunk by
+    // `remaining + 1 s` meant a normal ~2.2 s humanized chunk started at
+    // ~360 ms remaining tripped onWedge and destroyed the session. The wedge
+    // bound is now independent of the remaining budget. Simulate exactly
+    // that: the chunk takes longer than the remaining soft deadline AND
+    // longer than the old `remaining + 1 s` bound, and the fake IGNORES the
+    // native timeout option (humanized delays sit outside Playwright's
+    // timeout accounting). The chunk must complete, the next loop iteration
+    // throws the clean non-tainting error, and onWedge is NOT called.
+    let wedged = false;
+    const calls: string[] = [];
+    const err = await typeTextBounded(
+      {
+        pressSequentially: async (text: string, _options?: { timeout?: number }) => {
+          void _options; // native timeout ignored, like driver-side humanize
+          calls.push(text);
+          await Bun.sleep(1_200); // > remaining (100 ms) and > old bound (1100 ms)
+        },
+      },
+      "a".repeat(100),
+      { chunkChars: 64, softDeadlineMs: 100, wedgeTimeoutMs: 5_000 },
+      () => {
+        wedged = true;
+      },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NavigatorError);
+    expect((err as NavigatorError).code).toBe("act_timeout");
+    expect((err as Error).message).toContain("partially entered");
+    expect(wedged).toBe(false);
+    // The slow chunk completed before the deadline check stopped typing.
+    expect(calls.length).toBe(1);
+    expect(calls[0]?.length).toBe(64);
+  }, 15_000);
+
+  test("the production budget is sane (below the act backstop)", () => {
+    expect(DEFAULT_TYPE_BUDGET.softDeadlineMs).toBeGreaterThan(0);
+    expect(DEFAULT_TYPE_BUDGET.wedgeTimeoutMs).toBe(TYPE_CHUNK_WEDGE_TIMEOUT_MS);
+    // Worst case: soft deadline (25 s) + one full wedge bound (8 s) = 33 s,
+    // still under the 35 s outer act backstop.
+    expect(DEFAULT_TYPE_BUDGET.softDeadlineMs + DEFAULT_TYPE_BUDGET.wedgeTimeoutMs).toBeLessThan(
+      35_000,
+    );
+    expect(DEFAULT_TYPE_BUDGET.chunkChars).toBeGreaterThan(0);
   });
 });

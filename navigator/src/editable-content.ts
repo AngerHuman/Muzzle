@@ -66,7 +66,17 @@
  *   treated as static text;
  * - re-inserting an iframe node reloads it in browsers, so an editable region
  *   that contains an iframe sees that iframe reloaded on restore (rich-text
- *   regions do not normally contain iframes).
+ *   regions do not normally contain iframes);
+ * - document.designMode = "on" makes EVERY element report isContentEditable,
+ *   and the document root would be chosen as an editable host — emptying it
+ *   would detach <head>/<body> before the capture (0.7.14 test finding). Such
+ *   documents are REFUSED before any mutation (the caller maps the throw to
+ *   snapshot_unredactable) instead of being cleared;
+ * - the document element (<html>) and <head> are never clear/scan targets:
+ *   the aria capture is body-scoped, so head content cannot leak into it,
+ *   and emptying the root would destroy the document structure. The root is
+ *   descended into without an editability test, so a body-level editable is
+ *   still found.
  */
 
 export type EditableContentOp = "clear" | "scan" | "restore";
@@ -104,7 +114,14 @@ interface EditableDomNode {
 interface EditableDomEl extends EditableDomNode {
   isContentEditable?: boolean;
   textContent?: string | null;
+  tagName?: string;
   shadowRoot?: EditableDomNode | null;
+}
+
+/** Document-level shape the op reads (designMode, documentElement). */
+interface EditableDomDocument extends EditableDomNode {
+  designMode?: string;
+  documentElement?: EditableDomNode | null;
 }
 
 interface EditableStashEntry {
@@ -127,7 +144,7 @@ interface EditableStashEntry {
  */
 export function editableContentOp(request: EditableContentRequest): EditableContentResult {
   const g = globalThis as unknown as Record<string, unknown>;
-  const doc = g.document as EditableDomNode | undefined;
+  const doc = g.document as EditableDomDocument | undefined;
   const op = request.op;
 
   const asArray = (list: ArrayLike<unknown> | undefined): unknown[] => {
@@ -176,6 +193,24 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
     return { restored, skipped };
   }
 
+  // designMode documents (0.7.14 test finding): every element reports
+  // isContentEditable, so the walk would choose the document root as an
+  // editable host and emptying it would detach <head>/<body> before the
+  // capture. Refuse BEFORE mutating anything — the caller maps the throw to
+  // snapshot_unredactable (fail-closed, no DOM mutation). Restore above is
+  // deliberately exempt: it must always be able to put nodes back.
+  if (doc.designMode === "on") {
+    throw new Error("editable content op: designMode document");
+  }
+
+  // Document structure is never a clear/scan target: the aria capture is
+  // body-scoped, so <head> content cannot leak into it, and emptying the
+  // root element would detach <body> before the capture. The root element
+  // is descended into WITHOUT an editability test so body-level editables
+  // are still found; <head> is not descended into at all.
+  const rootEl = doc.documentElement ?? null;
+  const isHeadEl = (el: EditableDomEl): boolean => (el.tagName ?? "").toLowerCase() === "head";
+
   if (op === "scan") {
     // Read-only: does any non-empty editable content exist right now?
     // Used after the capture to catch content that appeared in the window.
@@ -188,6 +223,14 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
       for (let i = 0; i < children.length; i++) {
         const child = children[i] as EditableDomEl;
         if (child.nodeType !== 1) continue;
+        if (rootEl !== null && child === rootEl) {
+          // Document root: descend without an editability test (it is never
+          // a target itself — emptying it would detach <body>).
+          if (child.shadowRoot != null) stack.push(child.shadowRoot);
+          stack.push(child);
+          continue;
+        }
+        if (isHeadEl(child)) continue; // head content is never captured
         if (
           child.isContentEditable === true &&
           ((child.textContent ?? "") as string).trim() !== ""
@@ -222,6 +265,14 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
     for (let i = 0; i < children.length; i++) {
       const child = children[i] as EditableDomEl;
       if (child.nodeType !== 1) continue;
+      if (rootEl !== null && child === rootEl) {
+        // Document root: descend without an editability test (never a
+        // target — emptying it would detach <head>/<body>).
+        if (child.shadowRoot != null) stack.push(child.shadowRoot);
+        stack.push(child);
+        continue;
+      }
+      if (isHeadEl(child)) continue; // head content is never captured
       if (child.isContentEditable === true && ((child.textContent ?? "") as string).trim() !== "") {
         chosen.push(child);
         continue; // phase B empties light DOM + shadow root; no descent

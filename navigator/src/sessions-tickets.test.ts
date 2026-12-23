@@ -1,0 +1,1379 @@
+/**
+ * Integration tests for the 0.7.14 navigator fix tickets, using a fake
+ * browser launcher (the configureBrowserLaunch seam) against a real egress
+ * ingress and loopback proxy — the same pattern as sessions-open.test.ts.
+ *
+ * Covered tickets:
+ * - T4: fill_secret refuses cross-origin iframe targets (ref and generic);
+ *   same-origin iframe targets still fill.
+ * - T5: fill targets are ElementHandles bound to one document — a navigation
+ *   between resolution and injection detaches the handle and fails the fill
+ *   closed, and the password is never armed.
+ * - T6: generic fill inspects every match (hidden honeypot no longer shadows
+ *   the visible field), searches same-origin frames, and prefers same-form
+ *   username/password pairs.
+ * - T8: SPA pushState route transitions reconcile the injected-password set
+ *   via a prove-it-is-gone scan (fail-closed when the secret is still
+ *   present); real navigations clear; a failed marker stamp is re-attempted.
+ * - T9: browser_act fill refuses non-fillable targets (button, heading, file
+ *   input) with a sanitized error instead of silent no-op success.
+ * - T12: popups opened during an action are followed (adopted) and reported;
+ *   spontaneous popups are closed; JS dialogs are auto-dismissed and turn
+ *   the action into an explicit error; a closed active page reverts.
+ * - T19: non-HTML/bodiless documents snapshot via ":root" and capture
+ *   failures are sanitized.
+ *
+ * The fake browser runs the REAL in-page functions (marker stamp/check,
+ * reveal scan, challenge scan, target checks) inside per-frame node:vm
+ * contexts — each context is a fresh globalThis, so a simulated navigation
+ * naturally loses non-configurable marker properties, exactly like a real
+ * browser.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import vm from "node:vm";
+import type { Browser, BrowserContext, Page } from "playwright-core";
+import { EgressIngress } from "./egress-ingress";
+import {
+  act,
+  closeSession,
+  configureBrowserLaunch,
+  fillSecret,
+  killAll,
+  NavigatorError,
+  navigate,
+  openSession,
+  screenshot,
+  sessionCount,
+  setEgressIngress,
+  snapshot,
+} from "./sessions";
+
+const hasOpenssl = Bun.which("openssl") !== null;
+
+const TOKEN = "a".repeat(64);
+const BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
+const SESSION = "bs_ticket-test";
+const PASSWORD = "s3cret-ticket-pass";
+
+let dir: string;
+let ingress: EgressIngress;
+
+beforeAll(async () => {
+  if (!hasOpenssl) throw new Error("openssl is required for these tests");
+  dir = mkdtempSync(join(tmpdir(), "muzzle-navigator-tickets-"));
+  const result = Bun.spawnSync({
+    cmd: [
+      "openssl",
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      "ingress.key",
+      "-out",
+      "ingress.crt",
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=localhost",
+    ],
+    cwd: dir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(`openssl failed: ${result.stderr.toString()}`);
+  }
+  ingress = new EgressIngress({
+    host: "127.0.0.1",
+    port: 0,
+    tlsKeyPath: join(dir, "ingress.key"),
+    tlsCertPath: join(dir, "ingress.crt"),
+  });
+  await ingress.start();
+  setEgressIngress(ingress);
+});
+
+afterEach(async () => {
+  await killAll().catch(() => {});
+  configureBrowserLaunch({});
+});
+
+afterAll(async () => {
+  setEgressIngress(null);
+  await ingress.stop().catch(() => {});
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// Fake browser harness
+// ---------------------------------------------------------------------------
+
+/** A fake DOM node for the reveal scan (structural subset). */
+interface FakeDomNode {
+  nodeType: number;
+  tagName?: string;
+  type?: string;
+  value?: string;
+  textContent?: string;
+  childNodes?: FakeDomNode[];
+  style?: { display?: string } | null;
+  shadowRoot?: FakeDomNode | null;
+}
+
+const domText = (text: string): FakeDomNode => ({ nodeType: 3, textContent: text });
+const domEl = (
+  tagName: string,
+  children: FakeDomNode[] = [],
+  extra: Partial<FakeDomNode> = {},
+): FakeDomNode => ({ nodeType: 1, tagName, childNodes: children, ...extra });
+
+interface TicketField {
+  id: string;
+  /** Selector parts this field matches (e.g. 'input[type="password"]'). */
+  matches: string[];
+  tag?: string;
+  type?: string;
+  visible?: boolean;
+  editable?: boolean;
+  /** Form id — fields sharing one are pair candidates (T6). */
+  form?: string;
+  /** aria-ref that resolves to this field. */
+  ref?: string;
+  /** Cached fake handle (harness-internal). */
+  __handle?: unknown;
+  /** Cached fake element (harness-internal; identity matters for === checks). */
+  __el?: unknown;
+}
+
+interface TicketFrameSpec {
+  url: string;
+  title?: string;
+  bodyText?: string;
+  fields?: TicketField[];
+  /** DOM childNodes for the reveal scan (default: empty). Read lazily. */
+  dom?: FakeDomNode[];
+  evaluateThrows?: boolean;
+}
+
+interface TicketPageSpec {
+  url: string;
+  title?: string;
+  frames: TicketFrameSpec[];
+  snapshotText?: string;
+  /** Main-frame document shape for the snapshot root selector (T19). */
+  documentShape?: "html" | "svg" | "bodiless-html";
+  /** Hook run after each locator action; may simulate popups/dialogs. */
+  onAction?: (action: string, page: PageRuntime) => void;
+}
+
+interface FrameRuntime {
+  spec: TicketFrameSpec;
+  ctx: vm.Context;
+  /** Owning page — a navigation rebuilds page.frames, detaching old frames. */
+  pageRt?: PageRuntime;
+  /** Cached frame wrapper (stable identity across page.frames() calls). */
+  wrapper?: unknown;
+}
+
+interface PageRuntime {
+  spec: TicketPageSpec;
+  frames: FrameRuntime[];
+  closed: boolean;
+  handlers: Record<string, Array<(arg: unknown) => void>>;
+  page: Page;
+  /** Rebuild every frame context (fresh globalThis) — a real navigation. */
+  simulateNavigation: () => void;
+}
+
+interface HarnessState {
+  fillLog: Array<{ fieldId: string; value: string }>;
+  captureSelectors: string[];
+  actions: string[];
+  screenshotOptions: Array<Record<string, unknown>>;
+  pages: PageRuntime[];
+  /** Hook run after each handle evaluate — used to simulate mid-fill
+   *  navigation deterministically (T5). */
+  onHandleEvaluate?: () => void;
+}
+
+interface Harness {
+  browser: Browser;
+  state: HarnessState;
+  mainPage: PageRuntime;
+  simulateNavigation: () => void;
+  openPopup: (popupSpec: TicketPageSpec) => PageRuntime;
+  fireDialog: (pageRt: PageRuntime) => { dismissed: boolean };
+}
+
+const originOf = (url: string, mainOrigin: string): string => {
+  if (url === "about:blank" || url === "about:srcdoc") return mainOrigin;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "null";
+  }
+};
+
+function makeHarness(spec: TicketPageSpec): Harness {
+  const state: HarnessState = {
+    fillLog: [],
+    captureSelectors: [],
+    actions: [],
+    screenshotOptions: [],
+    pages: [],
+  };
+
+  const runInCtx = (ctx: vm.Context, fn: (arg?: unknown) => unknown, arg?: unknown): unknown => {
+    const fnStr = fn.toString();
+    const argStr = arg === undefined ? "undefined" : JSON.stringify(arg);
+    return vm.runInContext(`(${fnStr})(${argStr})`, ctx);
+  };
+
+  const buildFrameCtx = (
+    frameSpec: TicketFrameSpec,
+    mainOrigin: string,
+    shape: string,
+    topValue?: unknown,
+  ): vm.Context => {
+    // Getters, so test-side mutations of the spec (dom swaps, text changes)
+    // are visible to the in-page functions without rebuilding the context.
+    const documentObj = {
+      get title() {
+        return frameSpec.title ?? "";
+      },
+      get body() {
+        return shape === "svg" || shape === "bodiless-html"
+          ? null
+          : { innerText: frameSpec.bodyText ?? "" };
+      },
+      get childNodes() {
+        return frameSpec.dom ?? [];
+      },
+      documentElement: { tagName: shape === "svg" ? "svg" : "html" },
+      designMode: "off",
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const ctx = vm.createContext({
+      location: { origin: originOf(frameSpec.url, mainOrigin), href: frameSpec.url },
+      document: documentObj,
+      window: { innerWidth: 1280, innerHeight: 720 },
+      ...(topValue !== undefined ? { top: topValue } : {}),
+    });
+    return ctx;
+  };
+
+  /**
+   * SOP simulation for the same-origin top probe (T4 review fix): reading
+   * top.location.href throws for cross-origin frames and succeeds for
+   * same-origin ones — including about:blank/srcdoc frames, which inherit
+   * the main origin (originOf maps them to mainOrigin).
+   */
+  const makeTopProxy = (
+    frameSpec: TicketFrameSpec,
+    pageSpec: TicketPageSpec,
+    mainOrigin: string,
+  ) => ({
+    location: {
+      get href(): string {
+        const mainUrl = pageSpec.frames[0]?.url ?? pageSpec.url;
+        if (originOf(frameSpec.url, mainOrigin) === mainOrigin) return mainUrl;
+        throw new Error(
+          "SecurityError: Blocked a frame with origin from accessing a cross-origin frame.",
+        );
+      },
+    },
+  });
+
+  const makeFakeForm = (frameRt: FrameRuntime, field: TicketField) => ({
+    querySelectorAll: (selector: string) => {
+      const parts = selector.split(",");
+      // No visibility pre-filter: the REAL pairing callback must skip hidden
+      // honeypots itself (T6 review fix) — the fake elements carry
+      // getClientRects so the in-page check is exercised for real.
+      return (frameRt.spec.fields ?? [])
+        .filter(
+          (f) => f !== field && f.form === field.form && parts.some((p) => f.matches.includes(p)),
+        )
+        .map((f) => getFakeEl(frameRt, f));
+    },
+  });
+
+  const makeFakeEl = (frameRt: FrameRuntime, field: TicketField, handle: unknown): unknown => ({
+    tagName: (field.tag ?? "input").toUpperCase(),
+    type: field.type ?? "text",
+    isContentEditable: field.editable === true,
+    form: field.form !== undefined ? makeFakeForm(frameRt, field) : null,
+    parentElement: null,
+    getClientRects: () => (field.visible === false ? [] : [{}]),
+    __handle: handle,
+  });
+
+  /**
+   * Cached fake element per field — identity matters: the pairing callback
+   * excludes the password element via `candidate === el`, which only works
+   * if querySelectorAll returns the SAME object for the same field (like a
+   * real DOM).
+   */
+  const getFakeEl = (frameRt: FrameRuntime, field: TicketField): unknown => {
+    if (field.__el === undefined) {
+      field.__el = makeFakeEl(frameRt, field, getHandle(frameRt, field));
+    }
+    return field.__el;
+  };
+
+  const getHandle = (frameRt: FrameRuntime, field: TicketField): unknown => {
+    if (field.__handle !== undefined) return field.__handle;
+    const ctxAtResolve = frameRt.ctx;
+    // A handle is bound to its document: a navigation rebuilds the page's
+    // frame list (new FrameRuntime objects + fresh contexts), which detaches
+    // every previously resolved handle — exactly like a real browser.
+    const isAttached = () =>
+      frameRt.pageRt?.frames.includes(frameRt) === true && frameRt.ctx === ctxAtResolve;
+    const handle = {
+      evaluate: async (fn: (el: unknown) => unknown) => {
+        if (!isAttached()) throw new Error("element is not attached");
+        frameRt.ctx.__el = getFakeEl(frameRt, field);
+        const result = vm.runInContext(`(${fn.toString()})(__el)`, frameRt.ctx);
+        state.onHandleEvaluate?.();
+        return result;
+      },
+      evaluateHandle: async (fn: (el: unknown, arg: unknown) => unknown, arg: unknown) => {
+        if (!isAttached()) throw new Error("element is not attached");
+        frameRt.ctx.__el = getFakeEl(frameRt, field);
+        const result = vm.runInContext(
+          `(${fn.toString()})(__el, ${JSON.stringify(arg)})`,
+          frameRt.ctx,
+        ) as { __handle?: unknown } | null;
+        return {
+          asElement: () =>
+            result !== null && result.__handle !== undefined ? result.__handle : null,
+          dispose: async () => {},
+        };
+      },
+      fill: async (value: string) => {
+        if (!isAttached()) throw new Error("element is not attached");
+        state.fillLog.push({ fieldId: field.id, value });
+      },
+      dispose: async () => {},
+    };
+    field.__handle = handle;
+    return handle;
+  };
+
+  const makeLocator = (frameRt: FrameRuntime, pageRt: PageRuntime, selector: string) => {
+    const matches = (frameRt.spec.fields ?? []).filter((f) => f.matches.includes(selector));
+    const firstVisible = () => matches.find((f) => f.visible !== false);
+    return {
+      ariaSnapshot: async () => {
+        state.captureSelectors.push(selector);
+        return pageRt.spec.snapshotText ?? '- heading "Fake"';
+      },
+      nth: (i: number) => ({
+        isVisible: async () => (matches[i] !== undefined ? matches[i].visible !== false : false),
+        elementHandle: async () =>
+          matches[i] !== undefined && matches[i].visible !== false
+            ? getHandle(frameRt, matches[i] as TicketField)
+            : null,
+      }),
+      isVisible: async () => firstVisible() !== undefined,
+      elementHandle: async () => {
+        const f = firstVisible();
+        return f !== undefined ? getHandle(frameRt, f) : null;
+      },
+      click: async () => {
+        state.actions.push("click");
+        pageRt.spec.onAction?.("click", pageRt);
+      },
+      fill: async () => {
+        state.actions.push("fill");
+        pageRt.spec.onAction?.("fill", pageRt);
+      },
+      pressSequentially: async () => {
+        state.actions.push("type");
+        pageRt.spec.onAction?.("type", pageRt);
+      },
+      press: async () => {
+        state.actions.push("press");
+        pageRt.spec.onAction?.("press", pageRt);
+      },
+    };
+  };
+
+  const makePageRuntime = (pageSpec: TicketPageSpec, isMain: boolean): PageRuntime => {
+    const mainOrigin = originOf(pageSpec.frames[0]?.url ?? pageSpec.url, "https://example.com");
+    const shape = isMain ? (pageSpec.documentShape ?? "html") : "html";
+    const pageRt = {
+      spec: pageSpec,
+      frames: [] as FrameRuntime[],
+      closed: false,
+      handlers: {} as Record<string, Array<(arg: unknown) => void>>,
+      page: null as unknown as Page,
+      simulateNavigation: () => {},
+    } as PageRuntime;
+
+    const buildFrames = () => {
+      pageRt.frames = pageSpec.frames.map((frameSpec, index) => {
+        const isMainFrame = index === 0;
+        // Same-origin probe wiring (T4 review fix): the main frame's top is
+        // its own globalThis; iframe frames get an SOP-simulating proxy whose
+        // location.href getter throws for cross-origin frames and succeeds
+        // for same-origin ones (including inherited-origin about:blank).
+        const topValue = isMainFrame ? undefined : makeTopProxy(frameSpec, pageSpec, mainOrigin);
+        const ctx = buildFrameCtx(frameSpec, mainOrigin, isMainFrame ? shape : "html", topValue);
+        if (isMainFrame) {
+          vm.runInContext("globalThis.top = globalThis;", ctx);
+        }
+        return { spec: frameSpec, ctx, pageRt };
+      });
+    };
+    buildFrames();
+    pageRt.simulateNavigation = buildFrames;
+
+    const frameObjects = () =>
+      pageRt.frames.map((frameRt) => {
+        if (frameRt.wrapper === undefined) {
+          frameRt.wrapper = {
+            url: () => frameRt.spec.url,
+            evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+              if (frameRt.spec.evaluateThrows === true) throw new Error("frame detached");
+              return runInCtx(frameRt.ctx, fn, arg);
+            },
+            locator: (selector: string) => makeLocator(frameRt, pageRt, selector),
+          };
+        }
+        return frameRt.wrapper;
+      });
+
+    const findRefField = (ref: string): { frameRt: FrameRuntime; field: TicketField } | null => {
+      for (const frameRt of pageRt.frames) {
+        for (const field of frameRt.spec.fields ?? []) {
+          if (field.ref === ref) return { frameRt, field };
+        }
+      }
+      return null;
+    };
+
+    const page = {
+      frames: () => frameObjects(),
+      locator: (selector: string) => {
+        if (selector.startsWith("aria-ref=")) {
+          const ref = selector.slice("aria-ref=".length);
+          const found = findRefField(ref);
+          return {
+            elementHandle: async () =>
+              found !== null && found.field.visible !== false
+                ? getHandle(found.frameRt, found.field)
+                : null,
+            isVisible: async () => found !== null && found.field.visible !== false,
+            click: async () => {
+              state.actions.push("click");
+              pageSpec.onAction?.("click", pageRt);
+            },
+            fill: async () => {
+              state.actions.push("fill");
+              pageSpec.onAction?.("fill", pageRt);
+            },
+            pressSequentially: async () => {
+              state.actions.push("type");
+              pageSpec.onAction?.("type", pageRt);
+            },
+            press: async () => {
+              state.actions.push("press");
+              pageSpec.onAction?.("press", pageRt);
+            },
+          };
+        }
+        return makeLocator(pageRt.frames[0] as FrameRuntime, pageRt, selector);
+      },
+      evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) =>
+        runInCtx((pageRt.frames[0] as FrameRuntime).ctx, fn, arg),
+      goto: async (url: string) => {
+        pageSpec.url = url;
+        const main = pageSpec.frames[0];
+        if (main !== undefined) main.url = url;
+      },
+      url: () => pageSpec.url,
+      title: async () => pageSpec.title ?? "Fake",
+      screenshot: async (options: Record<string, unknown>) => {
+        state.screenshotOptions.push(options);
+        return Buffer.alloc(100, 0xab);
+      },
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+      mouse: {
+        click: async () => {
+          state.actions.push("click_at");
+          pageSpec.onAction?.("click_at", pageRt);
+        },
+      },
+      on: (event: string, cb: (arg: unknown) => void) => {
+        const handlers = pageRt.handlers[event] ?? [];
+        handlers.push(cb);
+        pageRt.handlers[event] = handlers;
+      },
+      close: async () => {
+        pageRt.closed = true;
+        for (const cb of pageRt.handlers.close ?? []) cb(undefined);
+      },
+      isClosed: () => pageRt.closed,
+    } as unknown as Page;
+    pageRt.page = page;
+    return pageRt;
+  };
+
+  const mainPage = makePageRuntime(spec, true);
+  state.pages.push(mainPage);
+
+  const contextHandlers: Record<string, Array<(p: Page) => void>> = {};
+  const context = {
+    newPage: async () => mainPage.page,
+    on: (event: string, cb: (p: Page) => void) => {
+      const handlers = contextHandlers[event] ?? [];
+      handlers.push(cb);
+      contextHandlers[event] = handlers;
+    },
+    pages: () => state.pages.filter((p) => !p.closed).map((p) => p.page),
+    close: async () => {
+      for (const p of state.pages) await p.page.close().catch(() => {});
+    },
+  } as unknown as BrowserContext;
+
+  const browser = {
+    newContext: async () => context,
+    close: async () => {},
+  } as unknown as Browser;
+
+  return {
+    browser,
+    state,
+    mainPage,
+    simulateNavigation: () => {
+      for (const p of state.pages) p.simulateNavigation();
+    },
+    openPopup: (popupSpec: TicketPageSpec) => {
+      const popupRt = makePageRuntime(popupSpec, false);
+      state.pages.push(popupRt);
+      for (const cb of contextHandlers.page ?? []) cb(popupRt.page);
+      return popupRt;
+    },
+    fireDialog: (pageRt: PageRuntime) => {
+      const dialog = {
+        dismissed: false,
+        dismiss: async () => {
+          dialog.dismissed = true;
+        },
+      };
+      for (const cb of pageRt.handlers.dialog ?? []) cb(dialog);
+      return dialog;
+    },
+  };
+}
+
+function openInput(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: SESSION,
+    exclaveId: "ex_ticket-test",
+    token: TOKEN,
+    grantExpiresAt: Date.now() + 60_000,
+    hubBootId: BOOT_ID,
+    maxResultBytes: 100_000,
+    ...overrides,
+  };
+}
+
+const USERNAME_SELECTOR = 'input[autocomplete="username"]';
+const PASSWORD_SELECTOR = 'input[type="password"]';
+
+const usernameField = (id: string, extra: Partial<TicketField> = {}): TicketField => ({
+  id,
+  matches: [USERNAME_SELECTOR],
+  type: "text",
+  ...extra,
+});
+
+const passwordField = (id: string, extra: Partial<TicketField> = {}): TicketField => ({
+  id,
+  matches: [PASSWORD_SELECTOR],
+  type: "password",
+  ...extra,
+});
+
+/** Points the main page (and its main frame) at a new URL — an SPA pushState. */
+const pushState = (harness: Harness, url: string): void => {
+  harness.mainPage.spec.url = url;
+  const main = harness.mainPage.spec.frames[0];
+  if (main !== undefined) main.url = url;
+};
+
+// ---------------------------------------------------------------------------
+// T4: cross-origin iframe fill refusal
+// ---------------------------------------------------------------------------
+
+describe("T4: fill_secret cross-origin iframe policy", () => {
+  test("a ref into a cross-origin iframe is refused; nothing is filled", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        { url: "https://example.com/", fields: [] },
+        {
+          url: "https://evil.example/iframe",
+          fields: [passwordField("evil-pw", { ref: "f1e1" })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const err = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "f1e1",
+        field: "password",
+        expectedHost: "example.com",
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toBe("fill target is in a cross-origin frame");
+      expect((err as NavigatorError).code).toBe("fill_cross_origin_target");
+      expect(harness.state.fillLog).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a ref into an about:blank iframe (inherited origin) still fills — SOP probe, not origin string", async () => {
+    // Review fix: location.origin is "null" for about:blank frames in
+    // Firefox, which made the old string comparison refuse these genuinely
+    // same-origin frames. The SOP top-probe accepts them, consistent with
+    // frameOrigin.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        { url: "https://example.com/", fields: [] },
+        {
+          url: "about:blank",
+          fields: [passwordField("blank-pw", { ref: "f1e1" })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "f1e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill).toEqual({ filled: ["password"], status: "filled" });
+      expect(harness.state.fillLog).toEqual([{ fieldId: "blank-pw", value: PASSWORD }]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a ref into a same-origin iframe still fills", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        { url: "https://example.com/", fields: [] },
+        {
+          url: "https://example.com/login-iframe",
+          fields: [passwordField("iframe-pw", { ref: "f1e1" })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "f1e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill).toEqual({ filled: ["password"], status: "filled" });
+      expect(harness.state.fillLog).toEqual([{ fieldId: "iframe-pw", value: PASSWORD }]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("generic fill finds a login form inside a same-origin iframe (T6 frame-aware)", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        { url: "https://example.com/", fields: [] },
+        {
+          url: "https://example.com/widget",
+          fields: [usernameField("iw", { form: "f1" }), passwordField("ip", { form: "f1" })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        username: "alice",
+        password: PASSWORD,
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      expect(harness.state.fillLog).toEqual([
+        { fieldId: "iw", value: "alice" },
+        { fieldId: "ip", value: PASSWORD },
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("generic fill never searches a cross-origin iframe (T4)", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        { url: "https://example.com/", fields: [] },
+        {
+          url: "https://evil.example/iframe",
+          fields: [usernameField("evil-u"), passwordField("evil-p")],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        username: "alice",
+        password: PASSWORD,
+        expectedHost: "example.com",
+      });
+      expect(fill).toEqual({ filled: [], status: "no_form" });
+      expect(harness.state.fillLog).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T5: TOCTOU — handle-bound fills fail closed on navigation
+// ---------------------------------------------------------------------------
+
+describe("T5: fill TOCTOU handle binding", () => {
+  test("a navigation during the target check detaches the handle; the fill fails closed and the password is never armed", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [passwordField("pw", { ref: "e1" })],
+          // The password is visible in the DOM from the start.
+          dom: [domEl("input", [], { type: "text", value: PASSWORD })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      // Deterministic mid-fill navigation: the first handle evaluate (the
+      // assertFillTarget read) triggers a real navigation afterwards. The
+      // handle was resolved against the old document, so the fill must fail.
+      harness.state.onHandleEvaluate = () => harness.simulateNavigation();
+      const err = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect(harness.state.fillLog).toEqual([]);
+      // The password was never armed (tracking happens only after a
+      // successful fill): a screenshot with the password visible in the DOM
+      // succeeds because no reveal scan runs without an armed set.
+      harness.state.onHandleEvaluate = undefined;
+      const shot = await screenshot(SESSION);
+      expect(shot.mimeType).toBe("image/jpeg");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T6: generic fill selection
+// ---------------------------------------------------------------------------
+
+describe("T6: generic fill selection", () => {
+  test("a hidden honeypot no longer shadows the visible password field", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [passwordField("honeypot", { visible: false }), passwordField("real-pw")],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        expectedHost: "example.com",
+      });
+      expect(fill).toEqual({ filled: ["password"], status: "filled" });
+      expect(harness.state.fillLog).toEqual([{ fieldId: "real-pw", value: PASSWORD }]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("username and password are paired within the same form", async () => {
+    // DOM order: form A holds only a password, form B holds username+password.
+    // Independent first-match selection would pair form A's password with
+    // form B's username — the pairing preference must choose form B's pair.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [
+            passwordField("pw-a", { form: "formA" }),
+            usernameField("user-b", { form: "formB" }),
+            passwordField("pw-b", { form: "formB" }),
+          ],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        username: "alice",
+        password: PASSWORD,
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      expect(harness.state.fillLog).toEqual([
+        { fieldId: "user-b", value: "alice" },
+        { fieldId: "pw-b", value: PASSWORD },
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("without a form pair, the first visible candidates are filled (fallback preserved)", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [usernameField("loose-user"), passwordField("loose-pw")],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        username: "alice",
+        password: PASSWORD,
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      expect(harness.state.fillLog).toEqual([
+        { fieldId: "loose-user", value: "alice" },
+        { fieldId: "loose-pw", value: PASSWORD },
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("review fix: a hidden honeypot username in the same form is skipped INSIDE the pairing loop", async () => {
+    // The first pairing implementation returned the first querySelectorAll
+    // match and checked visibility outside, so a hidden honeypot username
+    // earlier in the form returned null and the fill fell back to a
+    // cross-form independent selection (the decoy below, listed first).
+    // Visibility is now checked inside the loop: the honeypot is skipped and
+    // the visible same-form username is paired.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [
+            // Decoy visible username in a DIFFERENT form, listed first — the
+            // independent fallback would pick this one.
+            usernameField("decoy-user", { form: "formDecoy" }),
+            // The real form: hidden honeypot username first, then the visible one.
+            usernameField("honeypot-user", { form: "formA", visible: false }),
+            usernameField("real-user", { form: "formA" }),
+            passwordField("pw-a", { form: "formA" }),
+          ],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        username: "alice",
+        password: PASSWORD,
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      expect(harness.state.fillLog).toEqual([
+        { fieldId: "real-user", value: "alice" },
+        { fieldId: "pw-a", value: PASSWORD },
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T8: SPA route-transition reconciliation of injected passwords
+// ---------------------------------------------------------------------------
+
+describe("T8: SPA pushState injected-password reconciliation", () => {
+  const fillPassword = async () => {
+    const fill = await fillSecret(SESSION, {
+      password: PASSWORD,
+      ref: "e1",
+      field: "password",
+      expectedHost: "example.com",
+    });
+    expect(fill.status).toBe("filled");
+  };
+
+  test("pushState route change with the secret still in a password input KEEPS the set (fail-closed)", async () => {
+    const pwInput: FakeDomNode = domEl("input", [], { type: "password", value: PASSWORD });
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [pwInput],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      // SPA route transition: same document (marker survives), new path.
+      pushState(harness, "https://example.com/dashboard");
+      // Trigger reconciliation via an act, then reveal the password by
+      // flipping the input type — the set must still be armed.
+      await act(SESSION, { action: "click", ref: "e1" });
+      pwInput.type = "text";
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("pushState route change with the secret gone from the DOM CLEARS the set", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [domEl("input", [], { type: "password", value: PASSWORD })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      // The SPA moved on: the login form (and the secret) is gone from the
+      // DOM, and the route changed.
+      (harness.mainPage.spec.frames[0] as TicketFrameSpec).dom = [];
+      pushState(harness, "https://example.com/dashboard");
+      await act(SESSION, { action: "click", ref: "e1" });
+      // Proof the set was cleared: now plant the password as visible text —
+      // an armed set would block the screenshot, a cleared one would not.
+      (harness.mainPage.spec.frames[0] as TicketFrameSpec).dom = [
+        domEl("div", [domText(`leaked ${PASSWORD}`)]),
+      ];
+      const shot = await screenshot(SESSION);
+      expect(shot.mimeType).toBe("image/jpeg");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a real navigation clears the set (marker lost)", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      harness.simulateNavigation();
+      await navigate(SESSION, "https://example.com/other");
+      // Plant the password as visible text — a cleared set cannot block.
+      (harness.mainPage.spec.frames[0] as TicketFrameSpec).dom = [
+        domEl("div", [domText(`leaked ${PASSWORD}`)]),
+      ];
+      const shot = await screenshot(SESSION);
+      expect(shot.mimeType).toBe("image/jpeg");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a failed marker stamp is re-attempted on reconcile (fail-safe)", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const mainCtx = (harness.mainPage.frames[0] as FrameRuntime).ctx;
+      // Neuter Object.defineProperty so the fill-time stamp fails.
+      vm.runInContext(
+        "globalThis.__origDefineProperty = Object.defineProperty; Object.defineProperty = () => { throw new Error('neutered'); };",
+        mainCtx,
+      );
+      await fillPassword();
+      // Restore defineProperty, then trigger reconcile via an act: the
+      // re-stamp must succeed, re-baselining the marker.
+      vm.runInContext("Object.defineProperty = globalThis.__origDefineProperty;", mainCtx);
+      await act(SESSION, { action: "click", ref: "e1" });
+      // Now a real navigation must clear the set (the re-stamped marker is
+      // gone). Without the re-stamp the key would still be null and the set
+      // would be kept forever.
+      harness.simulateNavigation();
+      await navigate(SESSION, "https://example.com/other");
+      (harness.mainPage.spec.frames[0] as TicketFrameSpec).dom = [
+        domEl("div", [domText(`leaked ${PASSWORD}`)]),
+      ];
+      const shot = await screenshot(SESSION);
+      expect(shot.mimeType).toBe("image/jpeg");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T9: act fill refuses non-fillable targets
+// ---------------------------------------------------------------------------
+
+describe("T9: act fill target gate", () => {
+  const fillRef = async (ref: string) =>
+    act(SESSION, { action: "fill", ref, text: "hello" }).catch((e: unknown) => e);
+
+  test("fill on a button is refused with a sanitized error", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "btn", matches: [], tag: "button", ref: "e1" }],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const err = await fillRef("e1");
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toBe("fill target is not a fillable element");
+      expect((err as NavigatorError).code).toBe("act_fill_not_fillable");
+      expect(harness.state.fillLog).toEqual([]);
+      expect(sessionCount()).toBe(1); // refused, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fill on a file input is refused (no native file dialog path)", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "file", matches: [], tag: "input", type: "file", ref: "e1" }],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const err = await fillRef("e1");
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toBe("fill target is not a fillable element");
+      expect((err as NavigatorError).code).toBe("act_fill_not_fillable");
+      expect(harness.state.fillLog).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fill on a heading is refused", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        { url: "https://example.com/", fields: [{ id: "h", matches: [], tag: "h1", ref: "e1" }] },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const err = await fillRef("e1");
+      expect((err as Error).message).toBe("fill target is not a fillable element");
+      expect((err as NavigatorError).code).toBe("act_fill_not_fillable");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fill on a text input succeeds and records the value", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "txt", matches: [], tag: "input", type: "text", ref: "e1" }],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, { action: "fill", ref: "e1", text: "hello" });
+      expect(result.urlChanged).toBe(false);
+      expect(harness.state.fillLog).toEqual([{ fieldId: "txt", value: "hello" }]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fill on a contenteditable element succeeds", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "ed", matches: [], tag: "div", editable: true, ref: "e1" }],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await act(SESSION, { action: "fill", ref: "e1", text: "hello" });
+      expect(harness.state.fillLog).toEqual([{ fieldId: "ed", value: "hello" }]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T12: popups and JS dialogs
+// ---------------------------------------------------------------------------
+
+describe("T12: popups and JS dialogs", () => {
+  test("a popup opened during a click is followed and reported", async () => {
+    let harness: Harness;
+    harness = makeHarness({
+      url: "https://example.com/windows",
+      frames: [
+        { url: "https://example.com/windows", fields: [{ id: "link", matches: [], ref: "e1" }] },
+      ],
+      onAction: (action) => {
+        if (action === "click") {
+          harness.openPopup({
+            url: "https://example.com/windows/new",
+            title: "New Window",
+            frames: [{ url: "https://example.com/windows/new" }],
+            snapshotText: '- heading "New Window"',
+          });
+        }
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, { action: "click", ref: "e1" });
+      // The act result reports the POPUP's URL — the agent sees the follow.
+      expect(result.url).toBe("https://example.com/windows/new");
+      expect(result.urlChanged).toBe(true);
+      // Subsequent ops work on the popup.
+      const snap = await snapshot(SESSION);
+      expect(snap.snapshot).toContain("New Window");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a spontaneous popup (outside an action) is closed immediately", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [{ url: "https://example.com/", fields: [] }],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const popup = harness.openPopup({
+        url: "https://example.com/ad",
+        frames: [{ url: "https://example.com/ad" }],
+      });
+      // The context "page" handler closes non-action popups synchronously.
+      expect(popup.closed).toBe(true);
+      // The active page is unchanged.
+      const result = await act(SESSION, { action: "click_at", x: 5, y: 5 });
+      expect(result.url).toBe("https://example.com/");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a JS dialog during a click turns the action into an explicit error", async () => {
+    // Wrapper object: TS cannot track closure assignments to a plain local.
+    const dialogResult: { current: { dismissed: boolean } | null } = { current: null };
+    const harness = makeHarness({
+      url: "https://example.com/alerts",
+      frames: [
+        { url: "https://example.com/alerts", fields: [{ id: "btn", matches: [], ref: "e1" }] },
+      ],
+      onAction: (action, pageRt) => {
+        if (action === "click") {
+          dialogResult.current = harness.fireDialog(pageRt);
+        }
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const err = await act(SESSION, { action: "click", ref: "e1" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toContain("JavaScript dialog");
+      expect((err as NavigatorError).code).toBe("act_dialog_auto_dismissed");
+      expect(dialogResult.current?.dismissed).toBe(true);
+      expect(sessionCount()).toBe(1); // not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("when the followed popup closes, the session reverts to the previous page", async () => {
+    let popupRt: PageRuntime | null = null;
+    let harness: Harness;
+    harness = makeHarness({
+      url: "https://example.com/windows",
+      frames: [
+        { url: "https://example.com/windows", fields: [{ id: "link", matches: [], ref: "e1" }] },
+      ],
+      onAction: (action) => {
+        if (action === "click" && popupRt === null) {
+          popupRt = harness.openPopup({
+            url: "https://example.com/windows/new",
+            frames: [{ url: "https://example.com/windows/new" }],
+          });
+        }
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, { action: "click", ref: "e1" });
+      expect(result.url).toBe("https://example.com/windows/new");
+      // The popup finishes its flow and closes itself.
+      await (popupRt as PageRuntime | null)?.page.close();
+      // The next op works on the reverted (original) page.
+      const after = await act(SESSION, { action: "click_at", x: 5, y: 5 });
+      expect(after.url).toBe("https://example.com/windows");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T19: non-HTML / bodiless document snapshots
+// ---------------------------------------------------------------------------
+
+describe("T19: non-HTML document snapshots", () => {
+  test("an SVG document snapshots via :root instead of failing opaquely", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/shapes.svg",
+      documentShape: "svg",
+      snapshotText: '- image "rect"',
+      frames: [{ url: "https://example.com/shapes.svg" }],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const result = await snapshot(SESSION);
+      expect(result.snapshot).toContain("rect");
+      expect(harness.state.captureSelectors).toContain(":root");
+      expect(harness.state.captureSelectors).not.toContain("body");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a bodiless HTML document snapshots via :root", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/frameset",
+      documentShape: "bodiless-html",
+      snapshotText: "- generic",
+      frames: [{ url: "https://example.com/frameset" }],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION);
+      expect(harness.state.captureSelectors).toContain(":root");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an ordinary HTML document still captures via body", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      snapshotText: '- heading "Fake"',
+      frames: [{ url: "https://example.com/" }],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION);
+      expect(harness.state.captureSelectors).toContain("body");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
