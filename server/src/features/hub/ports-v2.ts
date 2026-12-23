@@ -73,8 +73,8 @@ export interface HubPortsV2Deps {
   ops: ExclaveOpsHandler;
   /**
    * Computes `Ready.sudoEnabled` from persisted state + the attested posture.
-   * Phase 0 wires no callback, so every exclave answers `false`; Phase 1
-   * supplies the sudo-domain resolver.
+   * Production wires the sudo-domain resolver in app.ts (`isExclaveSudoReady`);
+   * absent, every exclave answers `false`.
    */
   resolveSudoEnabled?: (exclaveId: string, posture: Record<string, unknown>) => boolean;
   /** Notified inline when an exclave acknowledges a hub `Event`. */
@@ -652,8 +652,8 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         ok: true as const,
         ready: Ready.build({
           capabilities: [...ops.describe().capabilities],
-          // Phase 0 wires no resolver: `Boolean(undefined)` keeps every exclave
-          // at `sudoEnabled: false` (the zero-behavior-change invariant).
+          // Absent resolver (not wired): `Boolean(undefined)` keeps every
+          // exclave at `sudoEnabled: false`; app.ts wires the sudo-domain one.
           sudoEnabled: Boolean(deps.resolveSudoEnabled?.(exclaveId, attest.posture)),
           expiresAt: new Date(Date.now() + READY_TTL_MS).toISOString(),
           trustEpoch: 0,

@@ -134,6 +134,7 @@ An empty string is treated as unset.
 | `MUZZLE_TLS_CERT_ALG` / `_DAYS`                                | `ml-dsa-65` / `3650`                                    | `ed25519` for rollback; lifetime of generated certs                                                                                                                                                                                                                             |
 | `MUZZLE_EXCLAVE_CERT_ALG`                                      | `ml-dsa-65`                                             | exclave client certificate algorithm                                                                                                                                                                                                                                            |
 | `MUZZLE_ROTATION_WINDOW_MS`                                    | `86400000`                                              | rotation-gate window: unseen longer → stale                                                                                                                                                                                                                                     |
+| `MUZZLE_UPDATE_CERT_GRACE_MS`                                  | `604800000` (7 days)                                    | grace window after an exclave update during which the PREVIOUS certificate fingerprint is still accepted (dual-fingerprint rotation; see docs/design/self-update.md)                                                                                                            |
 | `MUZZLE_EXCLAVE_TCP_PORT` / `_HOST`                            | `8443` / `0.0.0.0`                                      | mTLS listener; port `0` = ephemeral; legacy `MUZZLE_ENCLAVE_TCP_*`                                                                                                                                                                                                              |
 | `MUZZLE_EXCLAVE_MAX_CONNECTIONS` / `_MAX_PER_IP`               | `256` / `128`                                           | pre-auth socket caps: global and per-IP                                                                                                                                                                                                                                         |
 | `MUZZLE_SESSION_HEARTBEAT_MS` / `_TIMEOUT_MS`                  | `30000` / `90000`                                       | ping interval and silence timeout (`4408`); kernel `deadWindowMs`                                                                                                                                                                                                               |
@@ -268,45 +269,51 @@ All routes except `/api/health` and public auth steps require admin
 credentials. Errors are JSON `{ "error": "..." }`, request bodies are capped at
 1 000 000 bytes, and responses carry `cache-control: no-store`.
 
-| Method and path                         | Notes                                                                                                         |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `GET /api/health`                       | `{ok, mock, version, commit}`; public, no auth. `version` is the root `version.txt`, `commit` the image build |
-| `POST /api/auth/login`                  | `{password}` → `{token, user, expiresAt}`; does **not** set a cookie                                          |
-| `POST /api/auth/pair`                   | admin-only; `{code, expires_in}`                                                                              |
-| `POST /api/auth/pair/redeem`            | public (code = credential); sets HttpOnly cookie                                                              |
-| `POST /api/auth/pair/consume`           | public; returns bearer token for CLI                                                                          |
-| `GET /api/auth/session`                 | `{authenticated, user, expiresAt}`                                                                            |
-| `POST /api/auth/logout`                 | deletes session and clears cookie                                                                             |
-| `GET /api/exclaves`                     | list with live presence                                                                                       |
-| `POST /api/exclaves/build`              | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` on duplicate name                          |
-| `GET /api/exclaves/rotation-status`     | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}`                      |
-| `GET`/`DELETE /api/exclaves/:id`        | record; hard delete (row, artifact, live socket) → `204`                                                      |
-| `GET /api/exclaves/:id/download`        | streams artifact; `410` after revoke                                                                          |
-| `POST /api/exclaves/:id/revoke`         | `ExclaveRecord`; closes live session with `4403`                                                              |
-| `GET /api/exclaves/:id/sessions`        | session history for one exclave                                                                               |
-| `GET /api/secrets`                      | masked entries + provenance (origin, source, freshness, pending…)                                             |
-| `POST /api/secrets`                     | `201`; `data` up to 256 KiB, `note` up to 4 KiB                                                               |
-| `PATCH /api/secrets/:id`                | editing `value`/`data`/`type` on a bound secret → `422 value_managed_by_source`                               |
-| `DELETE /api/secrets/:id`               | `204`                                                                                                         |
-| `GET /api/sources`                      | `{sources}` + `bindingCount`                                                                                  |
-| `POST /api/sources`                     | `201`                                                                                                         |
-| `GET /api/sources/kinds`                | `{kinds}` — form descriptors; sole driver is `vaultwarden`                                                    |
-| `GET`/`PATCH`/`DELETE /api/sources/:id` | record, partial update, delete (`?force=1` unbinds secrets)                                                   |
-| `POST /api/sources/:id/probe`           | tests connection/decryption; success triggers sync                                                            |
-| `GET /api/sources/:id/items`            | source items as seen by the provider                                                                          |
-| `GET /api/sources/:id/bindings`         | `{bindings}`                                                                                                  |
-| `POST /api/sources/:id/sync`            | `{report}`; manual presence sync                                                                              |
-| `GET /api/secrets/:id/binding`          | secret binding; `404` if unbound                                                                              |
-| `POST /api/secrets/:id/unbind`          | unbind secret → `{secretId}` (also `DELETE /api/bindings/:secretId`)                                          |
-| `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                                 |
-| `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id cursor), `limit` 1..1000 (200)                          |
-| `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`                          |
-| `PATCH /api/exclaves/:id/sudo`          | `{enabled?}`; `409` for revoked/non-Linux target; enabling pre-execd (bootstrap) is allowed                   |
-| `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                                           |
-| `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before`, `limit` 1..200, `requestId`) → `{requests, nextBefore}`  |
-| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet; also accepts a Bearer download token |
-| `GET /api/sudo/rotation-status?kid=`    | rotation gate over `pinnedGrantKids` of enabled exclaves                                                      |
-| `GET /api/execd/download`               | Bearer-token-only (query ignored); streams `muzzle-execd` with `x-execd-sha256`; tokens minted over mTLS      |
+| Method and path                                              | Notes                                                                                                                                                                                               |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/health`                                            | `{ok, mock, version, commit}`; public, no auth. `version` is the root `version.txt`, `commit` the image build                                                                                       |
+| `POST /api/auth/login`                                       | `{password}` → `{token, user, expiresAt}`; does **not** set a cookie                                                                                                                                |
+| `POST /api/auth/pair`                                        | admin-only; `{code, expires_in}`                                                                                                                                                                    |
+| `POST /api/auth/pair/redeem`                                 | public (code = credential); sets HttpOnly cookie                                                                                                                                                    |
+| `POST /api/auth/pair/consume`                                | public; returns bearer token for CLI                                                                                                                                                                |
+| `GET /api/auth/session`                                      | `{authenticated, user, expiresAt}`                                                                                                                                                                  |
+| `POST /api/auth/logout`                                      | deletes session and clears cookie                                                                                                                                                                   |
+| `GET /api/exclaves`                                          | list with live presence                                                                                                                                                                             |
+| `POST /api/exclaves/build`                                   | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` on duplicate name                                                                                                                |
+| `GET /api/exclaves/rotation-status`                          | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}`                                                                                                            |
+| `GET`/`DELETE /api/exclaves/:id`                             | record; hard delete (row, artifact, live socket) → `204`                                                                                                                                            |
+| `GET /api/exclaves/:id/download`                             | streams artifact; `410` after revoke                                                                                                                                                                |
+| `POST /api/exclaves/:id/revoke`                              | `ExclaveRecord`; closes live session with `4403`                                                                                                                                                    |
+| `POST /api/exclaves/update-all`                              | fleet rebuild; mints new client credentials for every exclave (forces browser-session termination)                                                                                                  |
+| `POST /api/exclaves/:id/update`                              | rebuild one exclave (new certificate); forces that exclave's browser sessions to terminate                                                                                                          |
+| `POST /api/exclaves/:id/rollback`                            | `{allowDowngrade:true}` REQUIRED; reinstates the previous artifact + certificate                                                                                                                    |
+| `GET /api/exclaves/:id/release`                              | release metadata (current/previous versions) for the console                                                                                                                                        |
+| `GET /api/exclaves/:id/sessions`                             | session history for one exclave                                                                                                                                                                     |
+| `GET /api/secrets`                                           | masked entries + provenance (origin, source, freshness, pending…)                                                                                                                                   |
+| `POST /api/secrets`                                          | `201`; `data` up to 256 KiB, `note` up to 4 KiB                                                                                                                                                     |
+| `PATCH /api/secrets/:id`                                     | editing `value`/`data`/`type` on a bound secret → `422 value_managed_by_source`                                                                                                                     |
+| `DELETE /api/secrets/:id`                                    | `204`                                                                                                                                                                                               |
+| `GET /api/sources`                                           | `{sources}` + `bindingCount`                                                                                                                                                                        |
+| `POST /api/sources`                                          | `201`                                                                                                                                                                                               |
+| `GET /api/sources/kinds`                                     | `{kinds}` — form descriptors; sole driver is `vaultwarden`                                                                                                                                          |
+| `GET`/`PATCH`/`DELETE /api/sources/:id`                      | record, partial update, delete (`?force=1` unbinds secrets)                                                                                                                                         |
+| `POST /api/sources/:id/probe`                                | tests connection/decryption; success triggers sync                                                                                                                                                  |
+| `GET /api/sources/:id/items`                                 | source items as seen by the provider                                                                                                                                                                |
+| `GET /api/sources/:id/bindings`                              | `{bindings}`                                                                                                                                                                                        |
+| `POST /api/sources/:id/sync`                                 | `{report}`; manual presence sync                                                                                                                                                                    |
+| `GET /api/secrets/:id/binding`                               | secret binding; `404` if unbound                                                                                                                                                                    |
+| `POST /api/secrets/:id/unbind`                               | unbind secret → `{secretId}` (also `DELETE /api/bindings/:secretId`)                                                                                                                                |
+| `GET /api/sessions`                                          | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                                                                                                                       |
+| `GET /api/logs`                                              | `exclaveId`, `method`, `status=ok\|err`, `before` (id cursor), `limit` 1..1000 (200)                                                                                                                |
+| `GET /api/stats`                                             | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`                                                                                                                |
+| `PATCH /api/exclaves/:id/sudo`                               | `{enabled?}`; `409` for revoked/non-Linux target; enabling pre-execd (bootstrap) is allowed                                                                                                         |
+| `POST /api/exclaves/:id/sudo/revoke`                         | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                                                                                                                                 |
+| `GET /api/sudo/requests`                                     | sudo audit history (`exclaveId`, `status`, `before`, `limit` 1..200, `requestId`) → `{requests, nextBefore}`                                                                                        |
+| `GET /api/sudo/signing-keys`                                 | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet; also accepts a Bearer download token                                                                                       |
+| `GET /api/sudo/rotation-status?kid=`                         | rotation gate over `pinnedGrantKids` of enabled exclaves                                                                                                                                            |
+| `GET /api/execd/download`                                    | Bearer-token-only (query ignored); streams `muzzle-execd` with `x-execd-sha256`; tokens minted over mTLS                                                                                            |
+| `GET /api/execd/latest`                                      | latest public `execd-v*` release; feeds the console's "update available" badge                                                                                                                      |
+| `GET /api/browser/sessions/:sessionId/artifacts/:artifactId` | operator-authenticated (`requireAdmin`) Phase 1 artifact relay: streams navigator media bytes (screenshots / recordings) with Range passthrough (`200`/`206`/`416`/`404`); feature disabled → `404` |
 
 - `before` on `/api/logs` is an exclusive id cursor: responses return only rows
   with a smaller `id`; request `limit + 1` to check for more.
@@ -390,10 +397,18 @@ gets `4409 session_conflict` with structural `retryAfterMs = sessionStaleMs`
 and emits `session.conflict` to admins. A stale slot is evicted: the old tunnel
 closes with `4410 superseded` and the new one is admitted.
 
-**Ops.** Six methods: `secrets.list {limit?, offset?}`,
-`secrets.get {key, field?}`,
+**Ops.** The method catalog is `OPS_METHOD_NAMES` in
+`packages/protocol/src/vocabulary.ts` — the single source of truth read by the
+gateway's capability descriptor, the ops log and the console's method filter:
+`secrets.list {limit?, offset?}`, `secrets.get {key, field?}`,
 `secrets.inject {key, env, command, args?}`, `sudo.request`, `sudo.status`,
-`sudo.report`. `secrets.inject` is env-map only: `env` is a plain object of
+`sudo.report`, `sudo.execdDownloadToken` (the installer's one-shot mint over
+the ephemeral pre-HELLO path), `update.check` / `update.fetch` (self-update,
+docs/design/self-update.md), and the browser feature's `browser.open` /
+`browser.navigate` / `browser.snapshot` / `browser.act` / `browser.fill_secret`
+/ `browser.screenshot` / `browser.close` (absent from a Hub with the browser
+feature disabled — the handler then answers `browser_disabled`).
+`secrets.inject` is env-map only: `env` is a plain object of
 1..16 entries mapping environment variable names to fields of ONE secret
 (`{USER: "username", PASS: "password"}`; `text`/`note` use `{TOKEN: "value"}`),
 each name must pass `isAllowedInjectEnvVar` in `@muzzle/protocol` (syntax plus

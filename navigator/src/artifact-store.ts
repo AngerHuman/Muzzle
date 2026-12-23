@@ -11,7 +11,8 @@ import { IsIn, IsString, Matches, Validator } from "@muzzle/validator";
 
 /**
  * Navigator ArtifactStore: the session-scoped RAM store for binary media
- * artifacts (Phase 0: captured screenshots) — ticket
+ * artifacts (captured screenshots and recordVideo .webm recordings, per-MIME
+ * caps — 2 MiB images / 20 MiB video) — ticket
  * bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq.
  *
  * Properties (fail-closed):

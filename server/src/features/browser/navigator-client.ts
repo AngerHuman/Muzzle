@@ -319,8 +319,9 @@ export class NavigatorClient {
    * Artifact-mode screenshot (Phase 0 binary streaming): the navigator
    * stores the capture in its session-scoped ArtifactStore and answers a
    * metadata-only descriptor; the exclave fetches the raw bytes over the
-   * direct :9444 media path (the Hub never relays media bytes). The answer
-   * is DTO-validated — a malformed descriptor fails closed.
+   * direct :9444 media path (the Hub never relays media bytes on the agent ops
+   * path; the separate operator-authenticated admin relay streams them to the
+   * Web UI). The answer is DTO-validated — a malformed descriptor fails closed.
    */
   async screenshotArtifact(sessionId: string): Promise<NavigatorScreenshotArtifact> {
     const raw = await this.call<unknown>(

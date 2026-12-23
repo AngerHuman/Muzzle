@@ -216,7 +216,7 @@ Notes:
 ## Configuration
 
 Hub env (the `MUZZLE_BROWSER_*` / `MUZZLE_NAVIGATOR_*` set, all fail-closed):
-the canonical table lives in [server/README.md](../server/README.md) §4. A
+the canonical table lives in [server/README.md](../../server/README.md) §4. A
 configured `MUZZLE_NAVIGATOR_URL` is itself the enable signal — an absent URL
 means the browser runtime is disabled (fail-closed; `BrowserService.ready()`
 answers `{ok:false, reason:"disabled"}`), and a URL without its mandatory
@@ -244,7 +244,7 @@ off — skips the public-IP rule; the e2e agent sets it because
 below).
 
 Navigator-side env and the operator runbook (including the SPKI pin rotation
-runbook): [navigator/README.md](../navigator/README.md).
+runbook): [navigator/README.md](../../navigator/README.md).
 
 ### Production gate for the test-only/insecure knobs
 
@@ -469,7 +469,7 @@ path, no hook needed.
   the entrypoint additionally firewalls the control port on INPUT (lo drop +
   control-CIDR accept + drop) and destination-scopes its SYN-guarded OUTPUT
   reply rule — rule detail in
-  [navigator/README.md](../navigator/README.md). The e2e
+  [navigator/README.md](../../navigator/README.md). The e2e
   proves an egress_net container cannot reach :9300 while the Hub can.
 - **Browser/supervisor trust split**: the browser child runs as the
   dedicated `browser` uid (1001) via the setpriv wrapper
@@ -614,15 +614,19 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                  | Args                                             | Returns                                           |
-| --------------------- | ------------------------------------------------ | ------------------------------------------------- |
-| `browser_open`        | `{}`                                             | `{sessionId}`                                     |
-| `browser_navigate`    | `{sessionId, url}`                               | `{url, title, challenge?}`                        |
-| `browser_snapshot`    | `{sessionId}`                                    | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs) |
-| `browser_act`         | `{sessionId, action, ref?, text?, key?, x?, y?}` | `{ok, url?, title?, urlChanged?}`                 |
-| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`           | `{filled, status?, challenge?}`                   |
-| `browser_screenshot`  | `{sessionId}`                                    | MCP `image` content block (JPEG)                  |
-| `browser_close`       | `{sessionId}`                                    | `{ok: true}`                                      |
+| Tool                  | Args                                             | Returns                                                                                                                                                  |
+| --------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_open`        | `{recordVideo?}`                                 | `{sessionId}`                                                                                                                                            |
+| `browser_navigate`    | `{sessionId, url}`                               | `{url, title, challenge?}`                                                                                                                               |
+| `browser_snapshot`    | `{sessionId}`                                    | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs)                                                                                                        |
+| `browser_act`         | `{sessionId, action, ref?, text?, key?, x?, y?}` | `{ok, url?, title?, urlChanged?}`                                                                                                                        |
+| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`           | `{filled, status?, challenge?}`                                                                                                                          |
+| `browser_screenshot`  | `{sessionId}`                                    | MCP `image` content block (JPEG) — artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise |
+| `browser_close`       | `{sessionId}`                                    | `{ok, recording?}` — metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                 |
+
+`recordVideo` and the close-time recording descriptor are specified in
+"Binary streaming Phase 1" below; recording retrieval is operator/admin-only
+via the Hub artifact relay — no MCP tool fetches artifact bytes.
 
 - **Listing is static, calls are fail-closed.** The tools always appear in
   `tools/list` (same pattern as the secrets tools). A Hub that did not
@@ -670,7 +674,11 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   sha256-validated, ≤ 2 MiB) and base64-codes them locally into the MCP image
   block. Clients without the capability keep the legacy inline base64 answer
   (bounded quality ladder ≤ 96 KiB ops-frame budget, `screenshot_too_large`
-  last resort). The Hub never relays media bytes. Tools opt into native
+  last resort). The Hub never relays media bytes on the agent ops path — the
+  exclave fetches them directly over :9444; the separate operator-authenticated
+  Hub admin relay (`GET /api/browser/sessions/:sessionId/artifacts/:artifactId`,
+  Phase 1, see "Web-UI relay" below) streams artifact bytes to the Web UI.
+  Tools opt into native
   content by returning `{ $mcpContent: [...] }` from `execute()`; all other
   tools keep their JSON text results unchanged.
   **Phase 1 (implemented)**: HTTP `Range`/206 partial-content on the media
@@ -817,12 +825,17 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   the window) and refuses the snapshot with the structured error
   `snapshot_unredactable` (mapped through the Hub to the op error of the
   same name) whenever the clear or the post-capture verification scan cannot
-  run or finds content that reappeared mid-capture. Ticket
+  run on a capturable frame or finds content that reappeared mid-capture.
+  The semantics are per-frame: the clear phase SKIPS frames that are
+  detached or never committed a document (`frame.url()===""`) — they cannot
+  contribute content to the capture — but fails closed for any attached,
+  committed frame whose clear cannot run; the post-capture scan fails closed
+  on a frame that detached or changed mid-capture. Ticket
   `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4` ("Navigator:
   snapshot redaction for multiline and contenteditable values") is thereby
   addressed; the mechanism, threat model and documented boundaries live in
   `navigator/src/editable-content.ts` and
-  [navigator/README.md](../navigator/README.md) ("Security notes").
+  [navigator/README.md](../../navigator/README.md) ("Security notes").
 - **Challenge/interstitial recognition**: navigate, snapshot and fill_secret
   carry a `challenge` state (`{detected, kind}` — cloudflare / anubis /
   generic; `detected: true, kind: null` means the scan could not verify the
@@ -913,8 +926,9 @@ Web UI --GET /api/browser/sessions/:sessionId/artifacts/:artifactId--> Hub (:808
   control-token auth, DTO-validated path, the ArtifactStore's
   (sessionId, exclaveId, hubBootId) binding re-checked on every get, active
   streams bounded per session (same cap as the ingress) and destroyed on
-  close/revoke/teardown. Muzzle UI screens are paused by the user — this is
-  the secured backend contract a future UI or API client calls.
+  close/revoke/teardown. No Web UI consumer is implemented yet — this is
+  the secured backend contract for a future Phase 2 UI/API client
+  (operator-authenticated admin relay).
 
 ### Opt-in recordVideo (.webm) and the close-time conflict
 

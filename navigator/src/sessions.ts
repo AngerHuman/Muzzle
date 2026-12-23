@@ -82,7 +82,9 @@ class VideoDirEnvDto extends Validator {
 
 /**
  * How long a closed session's recording stays fetchable over the media paths
- * after close (default 5 min, clamped 1 s..1 h). The window is also bounded
+ * after close (default 5 min; the env DTO accepts 1 s..1 h and an out-of-range
+ * or junk value falls back to the default — nothing is clamped). The window is
+ * also bounded
  * by the grant expiry; at its end the ingress session is fully revoked
  * (artifacts wiped + tombstone) — see EgressIngress.suspendForMediaRetention.
  */
@@ -462,10 +464,10 @@ export function setEgressIngress(ingress: EgressIngress | null): void {
 }
 
 /**
- * The session-scoped artifact store (binary media, Phase 0 screenshots) wired
- * in by main.ts. The egress ingress serves downloads from it (setArtifacts);
- * screenshotArtifact() stores captures into it. Null until wired —
- * screenshotArtifact fails closed without it.
+ * The session-scoped artifact store (binary media: screenshots and recordVideo
+ * .webm recordings) wired in by main.ts. The egress ingress serves downloads
+ * from it (setArtifacts); screenshotArtifact() stores captures into it. Null
+ * until wired — screenshotArtifact fails closed without it.
  */
 let artifactStore: ArtifactStore | null = null;
 

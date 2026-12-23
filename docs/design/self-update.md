@@ -13,10 +13,10 @@ that:
   the existing mTLS ops plane;
 - the **exclave** (`clients/basic/src/update/*`), which polls, downloads,
   verifies, stages and activates — with no help from the agent;
-- the **console** (`web/src/pages/ExclavesPage.tsx`,
-  `components/ExclaveUpdateSection` inside `ExclaveDetailDialog.tsx`,
-  `components/UpdateBadge.tsx`), which shows the three states an operator has to
-  act on.
+- the **console** (`web/src/pages/ExclavesPage.tsx`, the release/update UI
+  inline in `web/src/components/ExclaveDetailDialog.tsx` — the `detail-release`
+  / `update-actions` section — and `components/UpdateBadge.tsx`), which shows
+  the three states an operator has to act on.
 
 ## 1. Why per-exclave binaries stay
 

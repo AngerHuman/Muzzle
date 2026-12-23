@@ -192,8 +192,8 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     // embedded here (build.sh passes every `MUZZLE_EMBED_*` through `--env`).
     MUZZLE_EMBED_VERSION: PRODUCT_VERSION,
     // The exclave's own id, so `--sudo-gate` knows which `<exclave>` entry of
-    // host.json's allowedExclaves (and which /opt/muzzle/agents/<id>/ path)
-    // belongs to the running binary.
+    // host.json's allowedExclaves (and which `~/.local/share/muzzle/<id>/`
+    // runtime dir) belongs to the running binary.
     MUZZLE_EMBED_EXCLAVE_ID: input.exclaveId,
   };
   delete env.MUZZLE_WEB_PASSWORD;

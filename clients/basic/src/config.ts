@@ -31,7 +31,8 @@ export interface Config {
    *
    * Not needed to serve MCP calls — the mTLS certificate carries the identity —
    * but `sudo ./muzzle-mcp --sudo-gate` needs it to name itself in
-   * `/opt/muzzle/agents/<exclaveId>/` and in `host.json`'s `allowedExclaves`.
+   * `host.json`'s `allowedExclaves` and to resolve its user-owned runtime dir
+   * `~/.local/share/muzzle/<exclaveId>/` (sudo-gate/paths.ts).
    * Empty when the binary was built without it; the installer refuses rather
    * than guessing.
    */
@@ -259,7 +260,7 @@ export function getConfig(input: ConfigInput = {}): Config {
     );
 
   // Trimmed like the socket path: an empty-after-trim build variable reads as
-  // "not embedded" instead of pointing at `/opt/muzzle/agents//`.
+  // "not embedded" instead of pointing at `~/.local/share/muzzle//`.
   const exclaveId =
     trimmedOrUndefined(
       TrimmedStringDto,

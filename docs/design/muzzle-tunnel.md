@@ -1,6 +1,6 @@
 # @muzzle/tunnel — design of the shared transport kernel for "exclave ↔ hub"
 
-Step 0: design document and public types (`packages/tunnel`). Step 0.1 fixed the boundaries of **B-lite**: the kernel stays a pure per-connection transport, while the session and the listener/hub move into two separate entrypoints. Step 0.2 renamed the entrypoints to domain names: **`/exclave`** (client side) and **`/hub`** (server side of the exclave channel). **Step 0.3 makes the tunnel symmetric**: one `Tunnel` type for both sides, operations are message types, and the host owns the role. "Hub" here means only the hub side of the exclave TCP channel; the admin WS frontend belongs to the host and is unknown to this package. The domain connects through ports. There is no runtime logic here yet — the codec arrived in Step 1 (`@muzzle/wire`), the kernel and hosts in Steps 3–4, and the Bun adapters in Step 5a (plain TCP) and 5b (TLS/pinning).
+Step 0: design document and public types (`packages/tunnel`). Step 0.1 fixed the boundaries of **B-lite**: the kernel stays a pure per-connection transport, while the session and the listener/hub move into two separate entrypoints. Step 0.2 renamed the entrypoints to domain names: **`/exclave`** (client side) and **`/hub`** (server side of the exclave channel). **Step 0.3 makes the tunnel symmetric**: one `Tunnel` type for both sides, operations are message types, and the host owns the role. "Hub" here means only the hub side of the exclave TCP channel; the admin WS frontend belongs to the host and is unknown to this package. The domain connects through ports. The runtime is implemented and in production: the codec arrived in Step 1 (`@muzzle/wire`), the kernel and hosts in Steps 3–4, the Bun adapters in Steps 5a (plain TCP) and 5b (TLS/pinning), and the production cutover completed in Step 6 (see "Adoption plan" below).
 
 ## Verdict
 
@@ -13,7 +13,7 @@ We introduce `@muzzle/tunnel` as the kernel for a single connection: framing, at
 Three hard rules follow from this:
 
 1. **No `role` and no two factories.** `Tunnel` has no `role` field, there is no `ExclaveTunnel`/`HubTunnel` and no `createExclaveTunnel`/`createHubTunnel`. There is one `createTunnel(options)`, identical for both sides.
-2. **No `sendOp`/`sendResult`/`sendEvent`/`sendDrainAck`.** The only outward method is `send(message: WireMessage)`: `op`, `result`, `error`, `event`, `eventAck`, `drain`, `drainAck`, `enroll`, `renew`, `certNext`, `hello`, `welcome`, `attest`, `ready` are all messages of one union type. The kernel does not interpret their semantics: it encodes, frames, and delivers them.
+2. **No `sendOp`/`sendResult`/`sendEvent`/`sendDrainAck` on the kernel.** The only outward `Tunnel` method is `send(message: WireMessage)`: `op`, `result`, `error`, `event`, `eventAck`, `drain`, `drainAck`, `enroll`, `renew`, `certNext`, `hello`, `welcome`, `attest`, `ready` are all messages of one union type. The kernel does not interpret their semantics: it encodes, frames, and delivers them. (This rule binds the kernel `Tunnel` only — the `HubServer` host additionally exposes the host-level protocol methods `drain()` and `sendEvent()`, which send through `send`; see "Public API" below.)
 3. **No protocol phase in the tunnel.** `TunnelState` is only the transport state (`idle`/`open`/`closing`/`closed`). The phases `handshaking`/`ready`/`draining` (`ProtocolPhase`), the `hello → welcome → attest → ready` order, and inline validation of allowed messages per phase live in the hosts: `ExclaveSession` (handshake initiator) and `HubServer` (responder + admit).
 
 The practical payoff: the kernel cannot be "confused about its side", there is one implementation and one test suite for framing/keepalive/close, and any domain asymmetry is visible where it belongs — in the two hosts.
@@ -21,7 +21,7 @@ The practical payoff: the kernel cannot be "confused about its side", there is o
 Above the kernel sit two independent entrypoints, each with its own host:
 
 - **`@muzzle/tunnel/exclave`** — `createExclaveSession(...)`. The exclave session owns dial, TLS pinning, `connectGen`, reconnect/backoff, and auto-renew; it creates a **new** `Tunnel` for every connection attempt, runs `for await (const msg of tunnel.listen())`, and dispatches messages to typed handlers. It does not know Bun: dialing goes through the `ExclaveDialer` port.
-- **`@muzzle/tunnel/hub`** — `createHubServer(...)`. The hub-side exclave listener owns `listen` (through the `HubListener` port), mTLS auth (through `HubAuthPort`), the registry `Map<ExclaveId, Tunnel>`, slot arbitration (≤1 admitted per exclave), and hub notifications (through `HubNotifyPort`); for each accept it creates a `Tunnel`, reads it through `for await`, and dispatches messages to the ports. **It serves ONLY the exclave TCP channel** — the admin WS stays in the host (`server/features/hub/transport-ws-admin.ts`); `HubNotifyPort` only notifies the hub. It does not know Bun/SQLite/admin bus: everything external is behind ports.
+- **`@muzzle/tunnel/hub`** — `createHubServer(...)`. The hub-side exclave listener owns `listen` (through the `HubListener` port), mTLS auth (through `HubAuthPort`), the registry `Map<ExclaveId, Tunnel>`, slot arbitration (≤1 admitted per exclave), and hub notifications (through `HubNotifyPort`); for each accept it creates a `Tunnel`, reads it through `for await`, and dispatches messages to the ports. **It serves ONLY the exclave TCP channel** — the admin WS stays in the host (`server/src/features/hub/transport-ws-admin.ts`); `HubNotifyPort` only notifies the hub. It does not know Bun/SQLite/admin bus: everything external is behind ports.
 
 The Bun adapters (`@muzzle/tunnel/bun`) are Step 5a (plain TCP) and Step 5b (TLS/pinning). At Step 0 only the ports are declared.
 
@@ -125,19 +125,16 @@ Message construction examples:
 
 ```ts
 Hello.build({
-  min: 1,
-  max: 1,
   tenant,
   agentId,
   instanceId,
   bootId,
   nonce,
-  resume: null,
+  resume: null, // or { token }
   capabilities: [],
   clientTime,
 });
 Welcome.build({
-  version: 1,
   sessionId,
   serverNonce,
   heartbeatMs,
@@ -197,7 +194,7 @@ Root does not import Node/Bun and does not pull in any host: client and server b
 
 `@muzzle/tunnel/bun` implements both transport ports over plain TCP (Step 5a) and TLS/mTLS (Step 5b). The adapter must buffer incoming bytes until `attach(hooks)` (with an upper bound): Bun `open`/`data` events fire before the host has built the `Tunnel`. `write` returns the number of accepted bytes (Bun writes partially); the kernel writer queues the remainder and waits for `drain`. For TLS, the listener publishes `AcceptedSocket` from the `handshake` event, not `open`: only there is the client certificate available. When verification is enabled (`rejectUnauthorized !== false`), any `authorizationError`, including Bun's "success + error", is a rejection; with `rejectUnauthorized: false` (the ENROLL branch with a not-yet-known certificate), the peer is handed to the hub and `resolvePeer` decides. The dialer accepts `pins` (sha256 hex) and `spkiPins` (RFC 7469); a mismatch terminates the socket and throws `ExclavePinError`, which the session turns into `4402`.
 
-`@muzzle/tunnel/hub` serves **only** the exclave TCP channel: listener, auth/admit, slots, and hub notifications. The admin WS frontend lives in the host (`server/features/hub/transport-ws-admin.ts`) and is not part of this package; `HubNotifyPort` only delivers hub notifications (`onAdmitted`/`onEvicted`/`onClosed`), not the admin bus.
+`@muzzle/tunnel/hub` serves **only** the exclave TCP channel: listener, auth/admit, slots, and hub notifications. The admin WS frontend lives in the host (`server/src/features/hub/transport-ws-admin.ts`) and is not part of this package; `HubNotifyPort` only delivers hub notifications (`onAdmitted`/`onEvicted`/`onClosed`), not the admin bus.
 
 The kernel was implemented in Step 3: `index.ts` re-exports both types and runtime, and `createTunnel` is an ordinary function. The API shape has not changed.
 
@@ -223,8 +220,8 @@ Signatures are not duplicated here — they live in the code:
 
 API-shape decisions — only what is not visible from the types:
 
-- **Six members in the outward API:** `send`, `listen`, `state`, `close` are functional; `start` and `closed` are auxiliary. There is no method per protocol operation: an operation is a message type, and the role belongs to the host.
-- **Hosts have exactly one protocol method — `HubServer.drain()`.** Everything else (including `hello`/`welcome`/`attest`/`ready`, `renew`, acks) is sent by the host via `send` or automatically inside handshake/dispatch. `drain` exists because only the hub owns the phase and the deadline timer.
+- **Seven members in the outward API:** `send`, `listen`, `state`, `close` and `lastActivityAt` are functional; `start` and `closed` are auxiliary. There is no method per protocol operation: an operation is a message type, and the role belongs to the host.
+- **Hosts have two protocol methods — `HubServer.drain()` and `HubServer.sendEvent()`.** Everything else (including `hello`/`welcome`/`attest`/`ready`, `renew`, acks) is sent by the host via `send` or automatically inside handshake/dispatch. `drain` exists because only the hub owns the phase and the deadline timer; `sendEvent` sends an `EVENT` on the admitted tunnel with a per-tunnel monotonic `eventId` (used by the sudo gate's `sudo.revoke`/`sudo.state` events).
 - **The transport seam is symmetric.** `HubListener` yields `AcceptedSocket { socket, attach }`, and `ExclaveDialer.dial(signal)` returns `ConnectedSocket { socket, attach }`. The host creates the `Tunnel`, calls `attach(hooks)`, and only then `tunnel.start()`; the adapter must not deliver incoming bytes before `attach` (buffer them). There is no relay in the session.
 - **`send(message)`, not a set of methods.** The sender — the host — knows which message it sends; the kernel must not have one method per protocol operation. In the exclave host the type is narrowed to `ExclaveOutboundMessage` (direction is checked by the compiler, without runtime `isOutboundAllowed`), while the runtime gate in `ExclaveSession.send()` is `state === "connected"`. `send` returns `boolean`, because "the socket is already dead / backlog overflowed" is the only thing the kernel can report synchronously.
 - **`listen()` is an async iterator, not a callback.** One consumer, `for await`, natural completion on close, no `onMessage` registration, and no race where data arrives before subscription. A second simultaneous consumer is a programmer error.
@@ -234,17 +231,17 @@ API-shape decisions — only what is not visible from the types:
 
 ## Symmetry: what actually differs
 
-| Area                                                              | Lives in                                                                |
-| ----------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| codec / framing / atomic write / keepalive / close policy         | shared (kernel), **identical on both sides**                            |
-| `send` / `listen` / `state` / `close`                             | shared (kernel), **identical on both sides**                            |
-| protocol phase and inline message validation                      | hosts                                                                   |
-| handshake order (who initiates, who responds)                     | hosts                                                                   |
-| dispatch messages to operations/events/ports                      | hosts                                                                   |
-| dial / TLS pin / connectGen / reconnect / auto-renew              | exclave host (`@muzzle/tunnel/exclave`)                                 |
-| listen / fingerprint→exclaveId / auth / slot arbitration / notify | hub host (`@muzzle/tunnel/hub`)                                         |
-| TCP/TLS accept, mTLS handshake, domain Telegram adapters          | ports (`@muzzle/tunnel/bun` — Step 5a/5b)                               |
-| admin WS frontend                                                 | host (`server/features/hub/transport-ws-admin.ts`), outside the package |
+| Area                                                              | Lives in                                                                    |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| codec / framing / atomic write / keepalive / close policy         | shared (kernel), **identical on both sides**                                |
+| `send` / `listen` / `state` / `close`                             | shared (kernel), **identical on both sides**                                |
+| protocol phase and inline message validation                      | hosts                                                                       |
+| handshake order (who initiates, who responds)                     | hosts                                                                       |
+| dispatch messages to operations/events/ports                      | hosts                                                                       |
+| dial / TLS pin / connectGen / reconnect / auto-renew              | exclave host (`@muzzle/tunnel/exclave`)                                     |
+| listen / fingerprint→exclaveId / auth / slot arbitration / notify | hub host (`@muzzle/tunnel/hub`)                                             |
+| TCP/TLS accept, mTLS handshake, domain Telegram adapters          | ports (`@muzzle/tunnel/bun` — Step 5a/5b)                                   |
+| admin WS frontend                                                 | host (`server/src/features/hub/transport-ws-admin.ts`), outside the package |
 
 ## Lifecycle (kernel, one connection)
 
@@ -318,7 +315,7 @@ idle → connecting → connected → backoff → connecting → …
 
 **Remains domain-owned:**
 
-- identity (certificates, pins, fingerprint), domain close-reason semantics, reconnect/backoff, session state, protocol phase, host hub modules, admin WS (`server/features/hub/transport-ws-admin.ts`).
+- identity (certificates, pins, fingerprint), domain close-reason semantics, reconnect/backoff, session state, protocol phase, host hub modules, admin WS (`server/src/features/hub/transport-ws-admin.ts`).
 
 **Replaced by hosts (and YAGNI facade simplifications):**
 

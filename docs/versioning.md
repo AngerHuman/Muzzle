@@ -8,21 +8,21 @@ no protocol negotiation.
 ## The single source of truth: `version.txt`
 
 ```
-version.txt      ->  0.3.0
+version.txt      ->  0.7.13
 ```
 
 `version.txt` at the repository root holds one `X.Y.Z` line and nothing else.
 Everything else derives from it:
 
-| Consumer                                    | How it gets the version                                                            |
-| ------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Hub (`server/`)                             | resolves the latest public `execd-v*` release; mint tokens carry its `version`     |
-| `GET /api/health`                           | `{ ok, mock, version, commit }` — `version` from the file, `commit` from the image |
-| Web console (`web/`)                        | reads the version from `/api/health`; the bundle carries none                      |
-| Exclave binary (`clients/basic/`)           | embedded at build time (`MUZZLE_EMBED_VERSION`), reported by `--version`           |
-| Exclave `ATTEST`                            | `binaryVersion` — what the binary was compiled as                                  |
-| MCP `serverInfo` (`initialize`, `discover`) | the same embedded version                                                          |
-| Container image                             | tags `X.Y.Z` / `X.Y` / `latest`, plus `org.opencontainers.image.version`           |
+| Consumer                                    | How it gets the version                                                                    |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Hub (`server/`)                             | reads the root `version.txt` at startup (`server/src/core/version.ts` → `PRODUCT_VERSION`) |
+| `GET /api/health`                           | `{ ok, mock, version, commit }` — `version` from the file, `commit` from the image         |
+| Web console (`web/`)                        | reads the version from `/api/health`; the bundle carries none                              |
+| Exclave binary (`clients/basic/`)           | embedded at build time (`MUZZLE_EMBED_VERSION`), reported by `--version`                   |
+| Exclave `ATTEST`                            | `binaryVersion` — what the binary was compiled as                                          |
+| MCP `serverInfo` (`initialize`, `discover`) | the same embedded version                                                                  |
+| Container image                             | tags `X.Y.Z` / `X.Y` / `latest`, plus `org.opencontainers.image.version`                   |
 
 No `package.json` in the workspace declares a `version` (every package is
 private), so a bump never touches them and `bun.lock` stays stable.
@@ -47,7 +47,7 @@ version and exits 0 before any config read, mTLS handshake or stdin handling, so
 it works on a machine that has no working credentials.
 
 **Consequence:** the exclave version is the Hub version _at build time_. An
-artifact built by `0.2.0` and running against a `0.2.1` Hub is a normal, working
+artifact built by `0.7.12` and running against a `0.7.13` Hub is a normal, working
 pair — the handshake is not blocked, the Hub shows it as `outdated`, and nothing
 else changes. A pair that straddles the 0.2.0 breaking wire change is the
 exception and must be rebuilt (see below).
@@ -63,8 +63,8 @@ Never edit `version.txt` by hand except to bootstrap. The release flow is
    It opens (or updates) a release PR that rewrites `version.txt` and
    `CHANGELOG.md` for the next version. Pre-1.0 bumping is capped at the minor:
    `"bump-minor-pre-major": true` makes both a `feat:` **and** a breaking
-   `feat!:` release a minor, so `0.1.5` + a feature (or a break) becomes
-   `0.2.0` — never a jump to `1.0.0`. `1.0.0` is a deliberate decision, not
+   `feat!:` release a minor, so (historical example) `0.1.5` + a feature (or a
+   break) becomes `0.2.0` — never a jump to `1.0.0`. `1.0.0` is a deliberate decision, not
    something a commit message can trigger; only `fix:`/`chore:` type changes
    stay a patch.
 3. Merging that PR makes release-please create the `vX.Y.Z` tag and the GitHub
@@ -75,11 +75,11 @@ Never edit `version.txt` by hand except to bootstrap. The release flow is
    release-please with `GITHUB_TOKEN` does not start another workflow, and the
    release pipeline is not allowed to depend on a PAT.
 
-Existing release tags (`v0.1.0` … `v0.3.0`, plus `execd-v2.1.0`) are historical
+Existing release tags (`v0.1.0` … `v0.7.13`, plus `execd-v2.1.0`) are historical
 and are never moved or deleted.
 
 `CHANGELOG.md` is maintained by release-please. Its current section is the
-latest release (`0.3.0`), generated from conventional commits; earlier
+latest release (`0.7.13`), generated from conventional commits; earlier
 hand-written notes remain history below the generated sections. Nobody edits
 the changelog by hand.
 
@@ -89,7 +89,7 @@ the changelog by hand.
   at startup, and `server/test/version.test.ts` checks the file, the manifest and
   the release config agree).
 - A `v*` tag equals `version.txt` (both `ci.yml` and `docker.yml` fail
-  otherwise), so `docker pull ghcr.io/angerhuman/muzzle:0.2.0` can never serve a
+  otherwise), so `docker pull ghcr.io/angerhuman/muzzle:0.7.13` can never serve a
   Hub that reports a different version.
 - A `main` push publishes `main` + `sha-*` tags and never moves `latest`; only a
   release produces `X.Y.Z`, `X.Y` and `latest`.
@@ -104,9 +104,9 @@ If the accumulated commits would not produce the intended version, push an empty
 commit whose footer pins it:
 
 ```
-chore: release 0.2.0
+chore: release 0.7.14   # example — pin the NEXT intended version
 
-Release-As: 0.2.0
+Release-As: 0.7.14
 ```
 
 ## What is _not_ a product version
@@ -124,7 +124,7 @@ negotiate. There is deliberately no `protocolVersion`/capabilities gate:
 - Feature-level differences are described by the advertised ops capabilities
   (`welcome.capabilities`), which are a method catalog, not a version negotiation.
 
-### 0.2.0 is a breaking wire change
+### 0.2.0 was a breaking wire change (historical)
 
 Muzzle does not support running a mixed fleet across a wire break. The handshake
 shape above (`HELLO` without `min`/`max`, `WELCOME` without `version`) is a

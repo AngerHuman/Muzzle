@@ -57,29 +57,40 @@ handshake layer. Production MUST set both. The Hub pins the CA via
 `MUZZLE_NAVIGATOR_CA_CERT`. Providing only one of key/cert fails closed at
 startup.
 
-| method | path                        | body                                                                                                              | response                                                                                                           |
-| ------ | --------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| GET    | `/health`                   | —                                                                                                                 | `200 {ok:true, sessions:<count>, version:"0.1.0"}`                                                                 |
-| POST   | `/sessions`                 | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, ignoreHTTPSErrors?}`                     | `201 {ok:true, sessionId}`                                                                                         |
-| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)                                                                  | `200 {ok:true, url, title}`                                                                                        |
-| POST   | `/sessions/:id/snapshot`    | empty object                                                                                                      | `200 {ok:true, snapshot}` (aria snapshot)                                                                          |
-| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                                                                              | `200 {ok:true}`                                                                                                    |
-| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?, expectedHost}` — `expectedHost` is REQUIRED (TOCTOU re-check) | `200 {ok:true, filled:[...]}`                                                                                      |
-| POST   | `/sessions/:id/screenshot`  | empty object                                                                                                      | `200 {ok:true, imageBase64, mimeType:"image/jpeg"}`                                                                |
-| POST   | `/sessions/:id/url`         | empty object                                                                                                      | `200 {ok:true, url}` (live page URL, TOCTOU)                                                                       |
-| POST   | `/sessions/:id/close`       | empty object                                                                                                      | `200 {ok:true}`                                                                                                    |
-| POST   | `/admin/kill`               | empty object                                                                                                      | `200 {ok:true}` (closes every session)                                                                             |
-| POST   | `/admin/revoke-stale`       | `RevokeStaleDto {hubBootId}` — Hub-startup stale-session revoke                                                   | `200 {ok:true, revoked:<count>}` (closes browser sessions + ingress registrations registered under older boot ids) |
+| method | path                                  | body                                                                                                                         | response                                                                                                                                                                                        |
+| ------ | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/health`                             | —                                                                                                                            | `200 {ok:true, sessions:<count>, version:"0.1.0"}`                                                                                                                                              |
+| POST   | `/sessions`                           | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, ignoreHTTPSErrors?, maxResultBytes?, recordVideo?}` | `201 {ok:true, sessionId}`                                                                                                                                                                      |
+| POST   | `/sessions/:id/navigate`              | `NavigateDto {url}` (https, optional path/query/fragment)                                                                    | `200 {ok:true, url, title, challenge?}`                                                                                                                                                         |
+| POST   | `/sessions/:id/snapshot`              | empty object                                                                                                                 | `200 {ok:true, snapshot, challenge?}` (aria snapshot)                                                                                                                                           |
+| POST   | `/sessions/:id/act`                   | `ActDto {action, ref?, text?, key?, x?, y?}`                                                                                 | `200 {ok:true, url, title, urlChanged}`                                                                                                                                                         |
+| POST   | `/sessions/:id/fill-secret`           | `FillSecretDto {username?, password?, ref?, field?, expectedHost}` — `expectedHost` is REQUIRED (TOCTOU re-check)            | `200 {ok:true, filled:[...], status, challenge?}`                                                                                                                                               |
+| POST   | `/sessions/:id/screenshot`            | empty object                                                                                                                 | `200 {ok:true, imageBase64, mimeType:"image/jpeg"}` (legacy inline)                                                                                                                             |
+| POST   | `/sessions/:id/screenshot-artifact`   | empty object                                                                                                                 | `200 {ok:true, artifact:{artifactId, mimeType, byteLength, sha256, expiresAt}}` — metadata-only descriptor; the bytes are fetched over the media paths                                          |
+| GET    | `/sessions/:id/artifacts/:artifactId` | — (optional `Range` header)                                                                                                  | `200` whole artifact / `206` single range (`Content-Range`) / `416` multi-range or unsatisfiable / `404` unknown session or artifact / `400` malformed Range / `429 {error:"media_stream_cap"}` |
+| POST   | `/sessions/:id/url`                   | empty object                                                                                                                 | `200 {ok:true, url}` (live page URL, TOCTOU)                                                                                                                                                    |
+| POST   | `/sessions/:id/close`                 | empty object                                                                                                                 | `200 {ok:true, recording?}` — `recording` is the metadata-only descriptor when the session had `recordVideo`                                                                                    |
+| POST   | `/admin/kill`                         | empty object                                                                                                                 | `200 {ok:true}` (closes every session)                                                                                                                                                          |
+| POST   | `/admin/revoke-stale`                 | `RevokeStaleDto {hubBootId}` — Hub-startup stale-session revoke                                                              | `200 {ok:true, revoked:<count>}` (closes browser sessions + ingress registrations registered under older boot ids)                                                                              |
 
 Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
 path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
 `413 {error:"payload_too_large"}`, `422 {error:"bad_request"}` (DTO validation or
-malformed JSON), `500 {error:"navigator_error", message:<sanitized>}`.
+malformed JSON), `429 {error:"media_stream_cap"}` (artifact route active-stream
+cap). A `NavigatorError` answer carries its structured code as `error`
+(e.g. `screenshot_blocked_sensitive`, `screenshot_unmaskable`,
+`snapshot_unredactable`, `screenshot_too_large`) with a sanitized `message`;
+unexpected errors answer `500 {error:"navigator_error", message:"internal error"}`.
 
 `act` actions are whitelisted to `click` / `fill` / `type` / `press` on
-`aria-ref=<ref>` locators taken from a previous snapshot — no `evaluate`, no
-arbitrary selectors, no `file://`, no navigation. `fill`/`type` require
-`ref`+`text`, `press` requires `ref`+`key`, `click` requires `ref`.
+`aria-ref=<ref>` locators taken from a previous snapshot, plus `click_at`
+at viewport pixel coordinates `x`/`y` — no `evaluate`, no arbitrary
+selectors, no `file://`, no navigation. Companion rules (DTO-enforced):
+`fill`/`type` require `ref`+`text`, `press` requires `ref`+`key`, `click`
+requires `ref`, and the ref actions take no `x`/`y`; `click_at` requires
+`x`+`y` (non-negative integers, wire-capped at 100000 — the live viewport
+is the real bound, checked fail-closed as `click_at_out_of_viewport`) and
+takes no `ref`/`text`/`key`.
 
 The snapshot is taken with Playwright's `ariaSnapshot({ mode: "ai" })`, which is
 **required**: it emits `[ref=eN]` markers for interactable elements, and the
@@ -106,27 +117,27 @@ receives the two fill fields, and TOTP/MFA material is refused Hub-side as
 
 ## Env vars
 
-| var                                  | required | meaning                                                                                                                                                                                                                                                                                                               |
-| ------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NAVIGATOR_CONTROL_TOKEN`            | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                                                                                                                                                                                                                                     |
-| `NAVIGATOR_PORT`                     | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                                                                                                                                                                                                                             |
-| `NAVIGATOR_CONTROL_HOST`             | no       | control API bind address, default `127.0.0.1`; compose pins the navigator_net static IP so egress_net peers cannot reach it                                                                                                                                                                                           |
-| `NAVIGATOR_CONTROL_SOURCE_CIDR`      | no       | control-port INPUT/OUTPUT firewall scope (compose: the navigator_net subnet); unset → no INPUT scoping                                                                                                                                                                                                                |
-| `NAVIGATOR_TLS_KEY`                  | no*      | TLS private key path; *required for HTTPS (production MUST set both key+cert)                                                                                                                                                                                                                                         |
-| `NAVIGATOR_TLS_CERT`                 | no*      | TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                                                                                                                                                                                                                                   |
-| `NAVIGATOR_ALLOW_INSECURE_HTTP`      | no       | dev-only opt-in (`1`) for a plaintext HTTP control channel; without it the navigator refuses to start when no TLS key/cert is configured. REFUSED at startup under `NODE_ENV=production` unless the explicit harness allowance `MUZZLE_ALLOW_INSECURE_KNOBS=1` is set (see docs/design/navigator.md §production gate) |
-| `NAVIGATOR_EGRESS_INGRESS_HOST`      | no       | egress ingress bind host, default `0.0.0.0`                                                                                                                                                                                                                                                                           |
-| `NAVIGATOR_EGRESS_INGRESS_PORT`      | no       | egress ingress port, default `9444`                                                                                                                                                                                                                                                                                   |
-| `NAVIGATOR_EGRESS_TLS_KEY` / `_CERT` | no*      | ingress TLS identity; *falls back to `NAVIGATOR_TLS_KEY`/`_CERT` — one of the two pairs is REQUIRED (the data path never runs plaintext)                                                                                                                                                                              |
-| `CAMOUCAT_ENTRY`                     | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path                                                                                                                                                                                                           |
-| `NAVIGATOR_BROWSER_EXECUTABLE_PATH`  | no       | browser executable override — the uid-split wrapper (exported by docker-entrypoint.sh); unset → launcher default                                                                                                                                                                                                      |
-| `NAVIGATOR_BROWSER_HOME`             | no       | browser child HOME (exported by the entrypoint as `/home/browser`); the child env is otherwise scrubbed to an allowlist                                                                                                                                                                                               |
-| `NAVIGATOR_VIDEO_DIR`                | no       | base dir for per-session Playwright recordVideo dirs; must be absolute and `..`-free. Default: the OS temp dir — in the container that is the compose `/tmp` tmpfs overlay (bounded, lost on restart; the rootfs is read-only)                                                                                        |
-| `NAVIGATOR_MEDIA_RETENTION_MS`       | no       | bounded post-close window (ms, clamped 1000..3600000, default 300000) during which a closed session's recording stays fetchable on the media paths; at its end the ingress session is fully revoked (artifacts wiped + 410 tombstone)                                                                                 |
-                                                                                                                                                                                               |
-| `CAMOUCAT_FPGEN_DATA` | no* | fpgen model dir; *required in practice — see pre-provisioning below |
-| `CAMOUCAT_VIRTUAL_DISPLAY_SIZE` | no | X screen for the per-session Xvfb (e.g. `1920x1080x24`); default is the camoucore Firefox-engine `1x1x24` — the rendered window follows the fingerprint identity, not the X screen |
-| `NODE_ENV` | no | set to `production` in the image |
+| var                                  | required | meaning                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NAVIGATOR_CONTROL_TOKEN`            | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                                                                                                                                                                                                                                                                                   |
+| `NAVIGATOR_PORT`                     | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                                                                                                                                                                                                                                                                           |
+| `NAVIGATOR_CONTROL_HOST`             | no       | control API bind address, default `127.0.0.1`; compose pins the navigator_net static IP so egress_net peers cannot reach it                                                                                                                                                                                                                                         |
+| `NAVIGATOR_CONTROL_SOURCE_CIDR`      | no       | control-port INPUT/OUTPUT firewall scope (compose: the navigator_net subnet); unset → no INPUT scoping                                                                                                                                                                                                                                                              |
+| `NAVIGATOR_TLS_KEY`                  | no*      | TLS private key path; *required for HTTPS (production MUST set both key+cert)                                                                                                                                                                                                                                                                                       |
+| `NAVIGATOR_TLS_CERT`                 | no*      | TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                                                                                                                                                                                                                                                                                 |
+| `NAVIGATOR_ALLOW_INSECURE_HTTP`      | no       | dev-only opt-in (`1`) for a plaintext HTTP control channel; without it the navigator refuses to start when no TLS key/cert is configured. REFUSED at startup under `NODE_ENV=production` unless the explicit harness allowance `MUZZLE_ALLOW_INSECURE_KNOBS=1` is set (see docs/design/navigator.md §production gate)                                               |
+| `NAVIGATOR_EGRESS_INGRESS_HOST`      | no       | egress ingress bind host, default `0.0.0.0`                                                                                                                                                                                                                                                                                                                         |
+| `NAVIGATOR_EGRESS_INGRESS_PORT`      | no       | egress ingress port, default `9444`                                                                                                                                                                                                                                                                                                                                 |
+| `NAVIGATOR_EGRESS_TLS_KEY` / `_CERT` | no*      | ingress TLS identity; *falls back to `NAVIGATOR_TLS_KEY`/`_CERT` — one of the two pairs is REQUIRED (the data path never runs plaintext)                                                                                                                                                                                                                            |
+| `CAMOUCAT_ENTRY`                     | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path                                                                                                                                                                                                                                                         |
+| `NAVIGATOR_BROWSER_EXECUTABLE_PATH`  | no       | browser executable override — the uid-split wrapper (exported by docker-entrypoint.sh); unset → launcher default                                                                                                                                                                                                                                                    |
+| `NAVIGATOR_BROWSER_HOME`             | no       | browser child HOME (exported by the entrypoint as `/home/browser`); the child env is otherwise scrubbed to an allowlist                                                                                                                                                                                                                                             |
+| `NAVIGATOR_VIDEO_DIR`                | no       | base dir for per-session Playwright recordVideo dirs; must be absolute and `..`-free. Default: the OS temp dir — in the container that is the compose `/tmp` tmpfs overlay (bounded, lost on restart; the rootfs is read-only)                                                                                                                                      |
+| `NAVIGATOR_MEDIA_RETENTION_MS`       | no       | bounded post-close window (ms, default `300000` = 5 min; accepted range 1000..3600000 — an out-of-range or junk value is rejected by the env DTO and FALLS BACK to the default, nothing is clamped) during which a closed session's recording stays fetchable on the media paths; at its end the ingress session is fully revoked (artifacts wiped + 410 tombstone) |
+| `PLAYWRIGHT_BROWSERS_PATH`           | no       | Playwright browser/ffmpeg registry dir override — read by `ffmpegAvailable()` to locate the pinned ffmpeg build (`ffmpeg-<rev>/`); default `~/.cache/ms-playwright` (the image bakes ffmpeg there at build time; a relative path resolves against the process cwd)                                                                                                  |
+| `CAMOUCAT_FPGEN_DATA`                | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                                                                                                                                                                                                                                                                                 |
+| `CAMOUCAT_VIRTUAL_DISPLAY_SIZE`      | no       | X screen for the per-session Xvfb (e.g. `1920x1080x24`); default is the camoucore Firefox-engine `1x1x24` — the rendered window follows the fingerprint identity, not the X screen                                                                                                                                                                                  |
+| `NODE_ENV`                           | no       | set to `production` in the image                                                                                                                                                                                                                                                                                                                                    |
 
 ## Browser cache, fpgen model and ffmpeg — build-time/runtime provisioning
 
@@ -319,11 +330,16 @@ the X screen if ever needed). The image therefore installs the Debian
   captured while they are empty, a post-capture scan refuses the snapshot if
   editable content reappeared in the window, and the original nodes are
   re-appended afterwards (only where the element is still connected and
-  still empty — content added meanwhile is never clobbered). A clear or scan
-  that cannot run (evaluation error, detached frame, timeout) still REFUSES
-  the snapshot with `snapshot_unredactable` — fail-closed is preserved; a
-  restore failure only logs. See `navigator/src/editable-content.ts` for the
-  full threat model and its documented boundaries.
+  still empty — content added meanwhile is never clobbered). Failure
+  semantics are per-frame and fail-closed for anything capturable: the
+  clear phase SKIPS frames that are detached or never committed a document
+  (`frame.url()===""`, e.g. the wedged Turnstile widget iframe) — they
+  cannot contribute content to the capture — but REFUSES the snapshot with
+  `snapshot_unredactable` for any attached, committed frame whose clear
+  cannot run (evaluation error, timeout); the post-capture verification
+  scan fails closed on a frame that detached or changed mid-capture, and a
+  restore failure only logs. See `navigator/src/editable-content.ts` for
+  the full threat model and its documented boundaries.
 - **One browser launch per session**: the proxy is a launch-level option, not a
   per-context one, so a session's egress path and identity are fixed for its
   lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to
@@ -387,14 +403,26 @@ not the restarts.
   `"navigation blocked by egress policy"` with the structured code
   `not_allowed`, which the Hub maps onto
   its own `not_allowed` op error.
-- **Screenshot exposure limitation (accepted risk, tracked separately)**:
-  snapshots redact form values, but a SCREENSHOT shows the page as rendered —
-  an agent can click a "Show password" toggle and then screenshot, revealing a
-  filled password visually. Treat `browser_screenshot` results as sensitive.
-  Blocking logic is tracked in ticket
-  `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`; the
+- **Screenshots are masked and reveal-blocked by default** (ticket
+  `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`): every
+  capture passes a Playwright mask over password inputs
+  (`input[type=password]`, `input[autocomplete*=password]`) in every frame
+  that can render them, so password fields render as solid black boxes
+  (`maskColor #000000`). While the session holds injected passwords (after
+  `fill-secret`, until a real document navigation), a read-only reveal scan
+  runs across all SAME-ORIGIN frames before AND after the capture: any
+  plain-text reveal (a Show-password toggle, page JS copying the value into
+  visible text) — or a scan that cannot run — fails the screenshot closed
+  with `screenshot_blocked_sensitive`. Constraints and known boundaries:
+  cross-origin frames are never scanned and never receive the password
+  values (SOP already confines an injected value to same-origin DOM);
+  visibility is best-effort (inline styles / hidden attribute —
+  stylesheet-driven hiding is not computed, fail-closed direction);
+  canvas/WebGL-rendered secrets are out of scope; a committed frame that
+  cannot be evaluated fails closed with `screenshot_unmaskable`. The
   agent-facing contract lives in
-  [docs/design/navigator.md](../docs/design/navigator.md) ("MCP tools").
+  [docs/design/navigator.md](../docs/design/navigator.md) ("MCP tools",
+  "Screenshots").
 - The control token comparison is handwritten constant-time
   (`crypto.timingSafeEqual` on equal-length buffers) — a documented AGENTS.md
   exception: byte-level credential comparison is not DTO-shaped input.

@@ -68,8 +68,9 @@ export interface ExclaveTcpTransportDeps {
    */
   ephemeralOps?: readonly string[];
   /**
-   * Computes `Ready.sudoEnabled` from persisted state + the attested posture
-   * (Step 0.3 wiring). Absent in Phase 0: every exclave answers `false`.
+   * Computes `Ready.sudoEnabled` from persisted state + the attested posture.
+   * Production wires the sudo-domain resolver in app.ts; absent, every
+   * exclave answers `false`.
    */
   resolveSudoEnabled?: (exclaveId: string, posture: Record<string, unknown>) => boolean;
   /** Notified inline when an exclave acknowledges a hub `Event` (Step 0.3 wiring). */

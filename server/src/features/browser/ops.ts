@@ -711,7 +711,9 @@ function buildMethods(
       // advertised `browser_direct_media_v1` in HELLO gets a metadata-only
       // artifact descriptor (no base64 in the op result) and fetches the raw
       // bytes itself over the direct :9444 media path; the Hub never relays
-      // media bytes. A client without the capability keeps the legacy inline
+      // media bytes on this agent ops path (the separate operator-authenticated
+      // admin relay in features/browser/routes.ts streams artifact bytes to
+      // the Web UI). A client without the capability keeps the legacy inline
       // base64 answer (<= 96 KiB ops-frame budget).
       const directMedia =
         ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;

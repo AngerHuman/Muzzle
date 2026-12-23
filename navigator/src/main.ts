@@ -130,8 +130,8 @@ if (ingressKeyPath === undefined || ingressCertPath === undefined) {
 // never answer 200 while the ingress is unconfigured. openSession already
 // refuses to run without an ingress (fail-closed), so this ordering makes
 // the whole surface consistent from the first request the control API serves.
-// Session-scoped RAM artifact store for binary media (Phase 0 screenshots):
-// hard per-session quota (~25 MiB), short artifact expiry, wiped on session
+// Session-scoped RAM artifact store for binary media (screenshots + recordVideo
+// .webm): hard per-session quota (~25 MiB), short artifact expiry, wiped on session
 // close/teardown/grant revoke/navigator teardown. Served by the ingress media
 // path (GET /media/artifacts/:id) and written by screenshotArtifact().
 const artifactStore = new ArtifactStore({ log: logLine });
