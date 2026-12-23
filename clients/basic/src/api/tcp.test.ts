@@ -988,6 +988,59 @@ describe("TcpApi browser egress", () => {
     expect(manager.stoppedWith).toBe("browser.close");
   });
 
+  test("a locally rejected browserClose keeps the live session's egress manager", async () => {
+    const session = browserSession();
+    session.advertisedCapabilities.push("secrets.get");
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      timeoutMs: 60_000,
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    await openWith(session, api);
+
+    // Occupy every in-flight op slot with ops that never answer, so the
+    // close is rejected by the local concurrency cap before anything
+    // reaches the wire (the A28 failure mode).
+    const hanging = [api.get("a"), api.get("b"), api.get("c"), api.get("d")];
+    for (const op of hanging) op.catch(() => {});
+    const sentBefore = session.sentOps.length;
+
+    await expect(api.browserClose("bs_1")).rejects.toThrow(
+      "muzzle: rate_limited: local concurrent-op cap reached",
+    );
+    // The close never reached the Hub...
+    expect(session.sentOps.length).toBe(sentBefore);
+    expect(session.sentOps.some((o) => o.method === "browser.close")).toBe(false);
+    // ...so the still-active session's egress tunnel — and the media
+    // artifact path that rides it — must stay up.
+    expect(manager.stoppedWith).toBeNull();
+  });
+
+  test("a Hub error answer to browserClose still stops the egress manager", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    await openWith(session, api);
+
+    // The close op was sent and the Hub answered session_not_found: the
+    // session is known dead, so the tunnel stops (fail-closed cleanup).
+    const closing = api.browserClose("bs_1");
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.close");
+    session.emitAnswer(
+      ErrorMessage.build({
+        opId: op.opId,
+        code: "session_not_found",
+        message: "Browser session is no longer open.",
+        retryable: false,
+      }),
+    );
+    await expect(closing).rejects.toThrow("muzzle: session_not_found");
+    expect(manager.stoppedWith).toBe("browser.close");
+  });
+
   test("a terminal/closed session state stops every egress manager", async () => {
     const session = browserSession();
     const manager = new FakeManager(true);

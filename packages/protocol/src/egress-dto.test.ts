@@ -23,6 +23,26 @@ describe("MediaRangeHeaderDto", () => {
     }
   });
 
+  test("accepts RFC 9110 optional whitespace around multi-range commas", () => {
+    // A37: "bytes=0-10, 20-30" is an RFC-valid multi-range — the DTO must
+    // pass it so resolveMediaRange answers 416 instead of the route
+    // answering 400 for a malformed header.
+    for (const range of [
+      "bytes=0-10, 20-30",
+      "bytes=0-10 ,20-30",
+      "bytes=0-10 , 20-30",
+      "bytes=0-10,\t20-30",
+    ]) {
+      const r = MediaRangeHeaderDto.validate({ range });
+      expect(r.ok).toBe(true);
+      if (r.ok) expect(r.value.range).toBe(range);
+    }
+    // Whitespace anywhere else stays invalid.
+    for (const range of ["bytes=0 - 1", "bytes= 0-1", "bytes=0-1 "]) {
+      expect(MediaRangeHeaderDto.validate({ range }).ok).toBe(false);
+    }
+  });
+
   test("rejects non-bytes and malformed ranges with the shared message", () => {
     for (const range of ["items=0-1", "bytes=abc", "bytes=", "Bytes=0-1", "bytes=0 - 1"]) {
       const r = MediaRangeHeaderDto.validate({ range });
@@ -32,8 +52,9 @@ describe("MediaRangeHeaderDto", () => {
   });
 
   test("charset-valid but semantically invalid ranges pass the DTO (resolveMediaRange classifies them)", () => {
-    // The DTO is charset-shape only; "bytes=1-2-3" matches ^bytes=[0-9,-]+$
-    // and the shared resolveMediaRange() domain logic answers syntax/416.
+    // The DTO is charset-shape only; "bytes=1-2-3" matches the shared
+    // MEDIA_RANGE_HEADER_RE charset and the shared resolveMediaRange() domain
+    // logic answers syntax/416.
     expect(MediaRangeHeaderDto.validate({ range: "bytes=1-2-3" }).ok).toBe(true);
     expect(MediaRangeHeaderDto.validate({ range: "bytes=5-2" }).ok).toBe(true);
   });

@@ -86,6 +86,10 @@ type BrowserErrorCode =
   | "secret_pending"
   | "human_required"
   | "navigator_error"
+  | "snapshot_too_large"
+  | "snapshot_timeout"
+  | "screenshot_timeout"
+  | "click_at_out_of_viewport"
   | "screenshot_too_large"
   | "artifact_too_large"
   | "screenshot_blocked_sensitive"
@@ -115,6 +119,11 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   secret_pending: "Secret is pending metadata from its external source.",
   human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
   navigator_error: "Navigator request failed.",
+  snapshot_too_large:
+    "Snapshot exceeds the ops frame size budget; try a lighter page or a screenshot instead.",
+  snapshot_timeout: "Snapshot timed out while capturing the page.",
+  screenshot_timeout: "Screenshot timed out while capturing the page.",
+  click_at_out_of_viewport: "Click coordinates are outside the current page viewport.",
   screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
   artifact_too_large: "Screenshot exceeds the 2 MiB media artifact limit.",
   screenshot_blocked_sensitive:
@@ -132,8 +141,12 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-// https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
-const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
+// https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
+// no C0 control characters or DEL (WHATWG URL parsing would silently strip
+// them, hiding malformed input instead of rejecting it). Keeps in sync with
+// the exclave client tool and the navigator control DTO.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s\x00-\x1f\x7f]*)?$/;
 
 class SessionParamsDto extends Validator {
   @Matches(SESSION_ID_RE)

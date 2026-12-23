@@ -266,6 +266,12 @@ describe("admin relay: GET /api/browser/sessions/:sessionId/artifacts/:artifactI
     const multi = await stack.ctx.api(base, { headers: { range: "bytes=0-1,3-4" } });
     expect(multi.status).toBe(416);
     expect(multi.headers.get("content-range")).toBe("bytes */16");
+
+    // RFC 9110 optional whitespace around the commas (A37): the OWS
+    // multi-range is relayed upstream and answers 416, not a Hub-side 400.
+    const owsMulti = await stack.ctx.api(base, { headers: { range: "bytes=0-1, 3-4" } });
+    expect(owsMulti.status).toBe(416);
+    expect(owsMulti.headers.get("content-range")).toBe("bytes */16");
   });
 
   test("a malformed Range header answers 400 at the Hub (never relayed)", async () => {

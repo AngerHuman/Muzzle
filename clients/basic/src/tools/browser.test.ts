@@ -171,6 +171,39 @@ describe("browser_navigate", () => {
     expect(api.calls).toEqual([]);
   });
 
+  test("rejects URLs with NUL/C0 control characters before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    // WHATWG new URL() would silently strip these — the DTO must reject
+    // them instead of normalizing malformed input (A05).
+    for (const url of [
+      "https://example.com/\u0000",
+      "https://example.com/\u0001",
+      "https://example.com/\u001f",
+      "https://example.com/\u007f",
+      "https://example.com/a\u0000b",
+      "https://example.com/\u0000path",
+    ]) {
+      await expect(tool.execute({ sessionId: "sess-1", url })).rejects.toThrow(
+        "url must be an https:// URL",
+      );
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects an IPv6 literal URL with wording that names the real reason", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    // No credentials are present — the old "without credentials" wording
+    // misled agents about why the URL was refused (B12).
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://[2606:4700:4700::1111]/" }),
+    ).rejects.toThrow(
+      "url must be an https:// URL without credentials, IPv6 literals or control characters",
+    );
+    expect(api.calls).toEqual([]);
+  });
+
   test("rejects a malformed sessionId before any Hub call", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserNavigateTool(api);
@@ -754,6 +787,54 @@ describe("MCP tools/call", () => {
     const parsed = JSON.parse(content[0]?.text ?? "{}") as BrowserOpenResult;
     expect(parsed.sessionId).toBe("sess-abc-123");
     expect(api.calls).toEqual([{ method: "browserOpen", args: [] }]);
+  });
+
+  test("rejects a string boolean at the MCP boundary — no coercion before the strict DTO (A30)", async () => {
+    const api = new MockBrowserApi();
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    // A30 observed recordVideo:"true" coerced to true live — that coercion
+    // happened in the harness MCP client, NOT in this repo's boundary: the
+    // handler passes params.arguments through untransformed and the strict
+    // DTO refuses the string. This test locks that in.
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: { name: "browser_open", arguments: { recordVideo: "true" } },
+    });
+    const result = resultOf(call);
+    expect(result.isError).toBe(true);
+    const content = result.content as { type: string; text: string }[];
+    expect(content[0]?.text).toContain("recordVideo must be a boolean value");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects an own __proto__ key at the MCP boundary — no silent stripping (A30)", async () => {
+    const api = new MockBrowserApi();
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    // JSON.parse (the wire decode) preserves __proto__ as an OWN key, and
+    // the strict DTO's unknown-key loop sees it — the key is rejected, not
+    // silently dropped. A30 observed it stripped live; that stripping
+    // happened in the harness MCP client before the request reached this repo.
+    const args = JSON.parse('{"sessionId":"sess-1","__proto__":{"polluted":true}}');
+    expect(Object.hasOwn(args, "__proto__")).toBe(true);
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: { name: "browser_close", arguments: args },
+    });
+    const result = resultOf(call);
+    expect(result.isError).toBe(true);
+    const content = result.content as { type: string; text: string }[];
+    expect(content[0]?.text).toContain('Unknown key "__proto__".');
+    expect(api.calls).toEqual([]);
+    // No prototype pollution either.
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 
   test("routes browser_fill_secret and returns only field names", async () => {

@@ -34,8 +34,10 @@ import {
 
 /** Session id shape; also the /sessions/:id path-segment shape. */
 export const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-/** Navigation target: https origin (host[:port]) with optional path/query/fragment, no credentials, no whitespace. */
-export const NAVIGATE_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
+/** Navigation target: https origin (host[:port]) with optional path/query/fragment; no credentials, whitespace, C0 controls or DEL (WHATWG URL parsing would silently strip them). Keeps in sync with the Hub op params and the exclave client tool. */
+export const NAVIGATE_URL_RE =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+  /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s\x00-\x1f\x7f]*)?$/;
 /** Per-session egress token: 256 bits, hex-encoded. */
 export const EGRESS_TOKEN_RE = /^[0-9a-f]{64}$/;
 /** Hub boot id: randomUUID() generated once per Hub process. */

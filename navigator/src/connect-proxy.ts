@@ -101,6 +101,10 @@ const OPEN_ERROR_STATUS_BY_CODE: Record<string, number> = {
   dial_failed: 502,
   no_ready: EGRESS_OPEN_STATUS_NO_READY,
   active_stream_cap: EGRESS_OPEN_STATUS_NO_READY,
+  // Every parked READY socket died mid-CONNECT and the bounded stale
+  // retries are exhausted: no usable tunnel remains — 503, not the
+  // codeless-transport 502 fallback.
+  stale_conn: EGRESS_OPEN_STATUS_NO_READY,
   timeout: EGRESS_OPEN_STATUS_TIMEOUT,
 };
 

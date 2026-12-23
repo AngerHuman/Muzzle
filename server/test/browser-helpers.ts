@@ -62,6 +62,18 @@ export interface FakeNavigator {
    */
   failNavigateCode: string | null;
   /**
+   * When set, the snapshot route answers 500 {error: <code>} instead of
+   * succeeding (structured navigator error-code mapping tests, e.g.
+   * snapshot_too_large).
+   */
+  failSnapshotCode: string | null;
+  /**
+   * When set, the act route answers 500 {error: <code>} instead of
+   * succeeding (structured navigator error-code mapping tests, e.g.
+   * click_at_out_of_viewport).
+   */
+  failActCode: string | null;
+  /**
    * When set, the screenshot route answers 500 {error: <code>} instead of
    * succeeding (structured navigator error-code mapping tests, e.g.
    * screenshot_blocked_sensitive).
@@ -118,6 +130,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     failHealth: false,
     openGate: null as Promise<void> | null,
     failNavigateCode: null as string | null,
+    failSnapshotCode: null as string | null,
+    failActCode: null as string | null,
     failScreenshotCode: null as string | null,
     malformedArtifact: false,
     failClose: false,
@@ -281,12 +295,24 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               url: sessionUrls.get(sessionId) ?? "about:blank",
             });
           case "snapshot":
+            if (state.failSnapshotCode !== null) {
+              return Response.json(
+                { error: state.failSnapshotCode, message: "snapshot failed" },
+                { status: 500 },
+              );
+            }
             return Response.json({
               ok: true,
               snapshot: '- heading "Fake"\n- textbox "user" [ref=e1]',
               challenge: state.challengeState ?? { detected: false, kind: null },
             });
           case "act":
+            if (state.failActCode !== null) {
+              return Response.json(
+                { error: state.failActCode, message: "action failed" },
+                { status: 500 },
+              );
+            }
             actBodies.push(body as Record<string, unknown>);
             return Response.json({
               ok: true,
@@ -422,6 +448,18 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failNavigateCode(v: string | null) {
       state.failNavigateCode = v;
+    },
+    get failSnapshotCode() {
+      return state.failSnapshotCode;
+    },
+    set failSnapshotCode(v: string | null) {
+      state.failSnapshotCode = v;
+    },
+    get failActCode() {
+      return state.failActCode;
+    },
+    set failActCode(v: string | null) {
+      state.failActCode = v;
     },
     get failScreenshotCode() {
       return state.failScreenshotCode;

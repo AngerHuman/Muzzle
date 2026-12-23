@@ -13,7 +13,10 @@ import { BROWSER_DIRECT_MEDIA_CAPABILITY, type EgressGrant } from "@muzzle/proto
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
 import { NavigatorError } from "../src/features/browser/navigator-client";
-import { asBrowserServiceError } from "../src/features/browser/service";
+import {
+  asBrowserServiceError,
+  type BrowserServiceErrorCode,
+} from "../src/features/browser/service";
 import { insertBindingRow } from "../src/features/external/repository";
 import { insertSecretRow } from "../src/features/secrets/repository";
 import { validateSecretCreate } from "../src/features/secrets/validation";
@@ -397,6 +400,22 @@ describe("browser.navigate policy", () => {
     });
     expect(plainHttp.type).toBe(MESSAGE_TYPE.ERROR);
     expect(plainHttp.code).toBe("bad_request");
+    expect(stack.navigator.requests.length).toBe(before);
+
+    // NUL/C0 control characters are refused Hub-side too — WHATWG URL
+    // parsing would silently strip them and hide the malformed input (A05).
+    for (const url of [
+      "https://login.test/\u0000",
+      "https://login.test/\u0001",
+      "https://login.test/a\u001fb",
+    ]) {
+      const res = await callOp(stack.conn, "browser.navigate", {
+        sessionId: opened.sessionId,
+        url,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("bad_request");
+    }
     expect(stack.navigator.requests.length).toBe(before);
 
     // No Hub-side port check: an HTTPS URL on a non-443 port is allowed
@@ -1271,6 +1290,39 @@ describe("navigator error-code mapping", () => {
     }
   });
 
+  test("a navigator snapshot_too_large answer keeps its structured code through the Hub", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failSnapshotCode = "snapshot_too_large";
+    try {
+      const res = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("snapshot_too_large");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failSnapshotCode = null;
+    }
+  });
+
+  test("a navigator click_at_out_of_viewport answer keeps its structured code through the Hub", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failActCode = "click_at_out_of_viewport";
+    try {
+      const res = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        action: "click_at",
+        x: 100000,
+        y: 100000,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("click_at_out_of_viewport");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failActCode = null;
+    }
+  });
+
   test("asBrowserServiceError maps structured codes and defaults to navigator_error", () => {
     const notAllowed = asBrowserServiceError(
       new NavigatorError("navigation blocked by egress policy", 500, "not_allowed"),
@@ -1282,6 +1334,26 @@ describe("navigator error-code mapping", () => {
       new NavigatorError("unknown session", 404, "unknown_session"),
     );
     expect(unknownSession.code).toBe("session_not_found");
+    // Agent-actionable structured codes pass through with Hub-controlled text.
+    const structuredCodes: BrowserServiceErrorCode[] = [
+      "snapshot_too_large",
+      "snapshot_timeout",
+      "snapshot_unredactable",
+      "screenshot_timeout",
+      "click_at_out_of_viewport",
+    ];
+    for (const code of structuredCodes) {
+      const mapped = asBrowserServiceError(new NavigatorError("raw navigator text", 500, code));
+      expect(mapped.code).toBe(code);
+      // The navigator's raw message is never echoed to the agent.
+      expect(mapped.message).not.toContain("raw navigator text");
+    }
+    // Capacity/internal codes stay on the generic navigator_error contract.
+    for (const code of ["artifact_quota_exceeded", "grant_expired", "ingress_not_configured"]) {
+      expect(asBrowserServiceError(new NavigatorError("boom", 500, code)).code).toBe(
+        "navigator_error",
+      );
+    }
   });
 });
 
