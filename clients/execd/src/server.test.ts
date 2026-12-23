@@ -401,6 +401,35 @@ describe("execd UDS server", () => {
     expect(executor.state.cancelCalls[0]).toEqual({ jti: "jti-1", callerUid: uid });
   });
 
+  test("cancel accepts the client reason string and rejects unknown keys", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+    const withReason = await request(socket, {
+      id: 61,
+      op: "cancel",
+      params: { jti: "jti-1", reason: "mcp_cancelled" },
+    });
+    expect(withReason.frame).toMatchObject({
+      id: 61,
+      ok: true,
+      result: { cancelled: true },
+    });
+    expect(executor.state.cancelCalls[0]).toEqual({ jti: "jti-1", callerUid: uid });
+    const unknown = await request(socket, {
+      id: 62,
+      op: "cancel",
+      params: { jti: "jti-1", bogus: true },
+    });
+    expect(unknown.frame).toMatchObject({
+      id: 62,
+      ok: false,
+      code: "bad_request",
+      retryable: false,
+    });
+    expect(executor.state.cancelCalls).toHaveLength(1);
+  });
+
   test("rejects malformed frames without dropping the connection", async () => {
     if (!linux) return;
     const { socketPath } = await start();

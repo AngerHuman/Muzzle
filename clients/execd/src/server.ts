@@ -148,6 +148,14 @@ class CancelParamsDto extends Validator {
   @IsString({ message: JTI_SHAPE_MESSAGE })
   jti: string;
 
+  // The client sends the cancellation reason alongside the jti
+  // (`ExecdClient.cancel(jti, reason)`); it is advisory/ignored by the server
+  // but part of the wire contract, so accept a string (and still reject every
+  // other unknown key).
+  @IsString({ message: "`reason` must be a string." })
+  @IsOptional()
+  reason?: string;
+
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
