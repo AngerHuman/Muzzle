@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.17](https://github.com/AngerHuman/Muzzle/compare/v0.7.16...v0.7.17) (2026-12-23)
+
+
+### Bug Fixes
+
+* close round-3 browser findings for 0.7.17 ([419f1fa](https://github.com/AngerHuman/Muzzle/commit/419f1fa4d8bf720d5504649fd729a93d71290ec0))
+* round-3 browser findings for 0.7.17 ([5526068](https://github.com/AngerHuman/Muzzle/commit/552606887e4634fb413ba3c4eb45a866a7f09682))
+
 ## [0.7.16](https://github.com/AngerHuman/Muzzle/compare/v0.7.15...v0.7.16) (2026-12-23)
 
 
