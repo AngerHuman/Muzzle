@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.7.14](https://github.com/AngerHuman/Muzzle/compare/v0.7.13...v0.7.14) (2026-12-23)
+
+
+### Miscellaneous Chores
+
+* release 0.7.14 ([bb81378](https://github.com/AngerHuman/Muzzle/commit/bb813784f09ab0551db1e045a5367e3cbff4000c))
+
 ## [0.7.13](https://github.com/AngerHuman/Muzzle/compare/v0.7.12...v0.7.13) (2026-12-23)
 
 
