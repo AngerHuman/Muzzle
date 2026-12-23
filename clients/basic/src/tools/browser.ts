@@ -244,16 +244,21 @@ export class BrowserNavigateTool extends Tool {
 
 /**
  * `browser_snapshot` — the aria snapshot of the current page with `eN` refs
- * for `browser_act` / `browser_fill_secret`. Input values are redacted by the
+ * (main-frame refs may carry an `fN` prefix like `f1e12` after navigations;
+ * iframe refs are frame-qualified `fNeN`) for `browser_act` /
+ * `browser_fill_secret`. Input values are redacted by the
  * navigator before the snapshot is returned; cookies never appear.
  */
 export class BrowserSnapshotTool extends Tool {
   name = "browser_snapshot";
   description =
-    "Get the aria snapshot of the current page: roles, names and eN refs for browser_act/browser_fill_secret. " +
-    "Refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2. " +
+    "Get the aria snapshot of the current page: roles, names and refs for browser_act/browser_fill_secret. " +
+    "Main-frame refs look like e12 and may carry a frame prefix (like f1e12) after navigations or reloads; " +
+    "refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2 — accept the f?eN shape everywhere. " +
     "Input values are redacted by the navigator and editable (contenteditable) regions are captured " +
     "empty and restored afterwards — typed values never appear; cookies and secret values never appear. " +
+    "While a filled password is visible in plain text on the page, the snapshot is refused with " +
+    "snapshot_blocked_sensitive (hide it or navigate away first). " +
     "Also returns the challenge state of the page ({detected, kind}).";
   inputSchema = {
     type: "object",
@@ -280,9 +285,13 @@ export class BrowserActTool extends Tool {
   description =
     "Perform one whitelisted action on a browser session: " +
     "click (ref), fill (ref+text), type (ref+text), press (ref+key) on a snapshot ref " +
-    "(eN from browser_snapshot, or fNeN inside an iframe), or click_at (x+y) at viewport " +
+    "(eN from browser_snapshot, possibly with an fN prefix like f1e12 after navigations; fNeN inside an iframe), " +
+    "or click_at (x+y) at viewport " +
     "pixel coordinates (top-left origin, within the current viewport). " +
     "Action-only whitelist — no arbitrary selectors, no JavaScript evaluation. " +
+    "Browser-chrome shortcuts (new/close tab or window, tab switching, zoom, address-bar focus) are refused " +
+    "fast with act_native_shortcut, and clicks on native picker controls (date/time/color/file inputs) with " +
+    "act_native_control — neither waits on the browser's native UI. " +
     "Prefer ref clicks; use click_at as the fallback when an element is rendered " +
     "(e.g. a challenge widget in a shadow DOM or an unevaluable iframe, like the " +
     "Cloudflare Turnstile checkbox) but absent from the aria snapshot, so no ref exists — " +
@@ -304,7 +313,7 @@ export class BrowserActTool extends Tool {
       ref: {
         type: "string",
         description:
-          "Snapshot ref from browser_snapshot; required for click/fill/type/press (not allowed for click_at). Main-frame refs look like e12; refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2",
+          "Snapshot ref from browser_snapshot; required for click/fill/type/press (not allowed for click_at). Main-frame refs look like e12 and may carry a frame prefix (like f1e12) after navigations or reloads; refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2 — accept the f?eN shape",
       },
       text: {
         type: "string",
@@ -371,7 +380,7 @@ export class BrowserFillSecretTool extends Tool {
       ref: {
         type: "string",
         description:
-          "Optional snapshot ref (eN, or fNeN inside an iframe) to target a specific input; requires field",
+          "Optional snapshot ref (eN, possibly with an fN prefix like f1e12 after navigations; fNeN inside an iframe) to target a specific input; requires field",
       },
       field: {
         type: "string",

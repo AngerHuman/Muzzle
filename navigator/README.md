@@ -79,7 +79,8 @@ path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
 malformed JSON), `429 {error:"media_stream_cap"}` (artifact route active-stream
 cap). A `NavigatorError` answer carries its structured code as `error`
 (e.g. `screenshot_blocked_sensitive`, `screenshot_unmaskable`,
-`snapshot_unredactable`, `screenshot_too_large`) with a sanitized `message`;
+`snapshot_unredactable`, `snapshot_blocked_sensitive`, `act_native_shortcut`,
+`act_native_control`, `screenshot_too_large`) with a sanitized `message`;
 unexpected errors answer `500 {error:"navigator_error", message:"internal error"}`.
 
 `act` actions are whitelisted to `click` / `fill` / `type` / `press` on
@@ -90,7 +91,12 @@ selectors, no `file://`, no navigation. Companion rules (DTO-enforced):
 requires `ref`, and the ref actions take no `x`/`y`; `click_at` requires
 `x`+`y` (non-negative integers, wire-capped at 100000 — the live viewport
 is the real bound, checked fail-closed as `click_at_out_of_viewport`) and
-takes no `ref`/`text`/`key`.
+takes no `ref`/`text`/`key`. Native browser-UI inputs are refused fast with
+structured codes instead of wedging for the full action timeout (round-3
+E02/E04/E23): `press` with a browser-chrome shortcut (tab/window
+management, tab switching, zoom, chrome focus) answers `act_native_shortcut`,
+and `click` on a native picker control (date/time/color/file input) answers
+`act_native_control` after a best-effort target pre-check.
 
 The snapshot is taken with Playwright's `ariaSnapshot({ mode: "ai" })`, which is
 **required**: it emits `[ref=eN]` markers for interactable elements, and the
@@ -434,7 +440,10 @@ not the restarts.
 - Snapshot redaction is fail-closed (mechanism: see "Security notes" above) —
   a capture that cannot be verified safe is REFUSED with
   `snapshot_unredactable`, never leaked; editable regions are captured empty
-  and restored, so rich-text and challenge pages stay snapshottable.
+  and restored, so rich-text and challenge pages stay snapshottable. While a
+  filled password is visible in plain text on the page, the snapshot is
+  refused with `snapshot_blocked_sensitive` (round-3 E38: the reveal scan
+  guards the snapshot channel exactly like the screenshot channel).
 - Identity is stable **within** a session (one launch per session) but redrawn
   per launch by default; pass `fingerprint`/`fingerprint_preset` later if a target
   must see a consistent identity across sessions.

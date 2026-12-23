@@ -51,10 +51,17 @@ export const BROWSER_ACT_ACTIONS_MESSAGE =
  * frame-qualified by Playwright ("f1e2" — frame 1, ref 2); the aria snapshot
  * of the body pierces iframe documents, so challenge widgets living in an
  * iframe (Cloudflare Turnstile) are addressable through the same ref flow.
+ *
+ * Round-3 finding E-3 (contract documentation): MAIN-FRAME refs are not
+ * guaranteed to stay bare "eN" — after navigations/reloads Playwright's
+ * frame counter can qualify them too ("f1e12", "f2e12", ...), and actions
+ * resolve those fine. Consumers must therefore accept the `f?eN` shape on
+ * the main frame as well, not parse `^e\d+$` only. The regex below already
+ * accepts both; this comment and the tool descriptions are the contract.
  */
 export const BROWSER_REF_RE = /^(?:f[0-9]+)?e[0-9]+$/;
 export const BROWSER_REF_MESSAGE =
-  "ref must look like e12 (or f1e2 inside an iframe) — a snapshot ref";
+  "ref must look like e12 (or f1e2 — frame-qualified; main-frame refs may also carry an fN prefix after navigations) — a snapshot ref";
 
 /**
  * Absolute cap for one `click_at` viewport coordinate (x or y): a wire-shape

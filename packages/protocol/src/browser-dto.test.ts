@@ -33,6 +33,16 @@ describe("browser-act contract constants", () => {
     }
   });
 
+  test("round-3 E-3: main-frame refs that gained an fN prefix after navigations are accepted", () => {
+    // Live observation (0.7.15): after navigations/reloads the main frame's
+    // refs come back as f1eN/f2eN/... while actions resolve them fine. The
+    // contract (regex + docs + tool descriptions) must accept the f?eN shape
+    // on the main frame too — consumers must not parse ^e\d+$ only.
+    for (const ref of ["f1e1", "f2e12", "f3e1", "f12e345"]) {
+      expect(BROWSER_REF_RE.test(ref)).toBe(true);
+    }
+  });
+
   test("the companion predicate encodes one rule for every surface", () => {
     // click: ref required, no x/y.
     expect(actCompanionsOk("click", "e1", undefined, undefined, undefined, undefined)).toBe(true);

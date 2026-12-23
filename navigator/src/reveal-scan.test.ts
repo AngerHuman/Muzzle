@@ -37,6 +37,7 @@ import {
   CLOSED_SHADOW_REGISTRY_KEY,
   installClosedShadowRegistry,
   revealScanOp,
+  textContainsInjectedPassword,
 } from "./reveal-scan";
 
 // ---------------------------------------------------------------------------
@@ -760,5 +761,64 @@ describe("serialization safety (fresh vm context, no module scope)", () => {
     // dot notation, so match the key substring, not the quoted literal.
     expect(revealScanOp.toString()).toContain(CLOSED_SHADOW_REGISTRY_KEY);
     expect(installClosedShadowRegistry.toString()).toContain(CLOSED_SHADOW_REGISTRY_KEY);
+  });
+});
+
+describe("textContainsInjectedPassword — snapshot string backstop (round-3 E38)", () => {
+  const password = "s3cret-ticket-pass";
+
+  test("a line containing the password as substring is caught (length >= 4)", () => {
+    expect(textContainsInjectedPassword(`- text: "${password}"`, [password])).toBe(true);
+    expect(textContainsInjectedPassword(`- generic "pw is ${password}" [ref=e2]`, [password])).toBe(
+      true,
+    );
+  });
+
+  test("an exact line match is caught for passwords of ANY length", () => {
+    expect(textContainsInjectedPassword("abc", ["abc"])).toBe(true);
+    expect(textContainsInjectedPassword("x", ["x"])).toBe(true);
+  });
+
+  test("short passwords do NOT substring-match (false-positive guard)", () => {
+    expect(textContainsInjectedPassword("the abc and def", ["abc"])).toBe(false);
+    expect(textContainsInjectedPassword("a line with x inside", ["x"])).toBe(false);
+  });
+
+  test("ordinary lines without the password are clean", () => {
+    expect(
+      textContainsInjectedPassword('- textbox "Password" [ref=e1]: [REDACTED]', [password]),
+    ).toBe(false);
+    expect(textContainsInjectedPassword("", [password])).toBe(false);
+    expect(textContainsInjectedPassword("anything", [])).toBe(false);
+    expect(textContainsInjectedPassword("anything", ["", null as unknown as string])).toBe(false);
+  });
+
+  test("semantics mirror the in-page matches() predicate (drift guard)", () => {
+    // The in-page predicate and this node-side copy must agree on the
+    // boundary cases; pin both sides here.
+    const candidates = [
+      "s3cret-ticket-pass",
+      "prefix s3cret-ticket-pass suffix",
+      "s3cret",
+      "ordinary text",
+      "",
+    ];
+    const passwords = ["s3cret-ticket-pass", "abc"];
+    for (const candidate of candidates) {
+      const nodeSide = textContainsInjectedPassword(candidate, passwords);
+      // In-page side: run the serialized op against a one-text-node document.
+      const ctx = vm.createContext({
+        document: {
+          childNodes: [{ nodeType: 3, textContent: candidate }],
+        },
+      });
+      const inPage = vm.runInContext(
+        `(${revealScanOp.toString()})(${JSON.stringify({ passwords })})`,
+        ctx,
+      ) as { found: boolean };
+      // The in-page scan accumulates rendered text per node; a single text
+      // node document makes its match decision on exactly this candidate.
+      expect(nodeSide).toBe(inPage.found);
+    }
   });
 });

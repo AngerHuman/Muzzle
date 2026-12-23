@@ -624,18 +624,18 @@ test("screenshot on /frame-loading succeeds despite the never-committing /hang i
     expect(shotBlocked.code).toBe("screenshot_blocked_sensitive");
     expect(shotBlocked.raw).not.toContain("wrong-password-for-e2e");
 
-    // Hide the child password again -> the screenshot succeeds once more
-    // (the password inputs in every capturable frame are masked, not dropped).
+    // While the password is revealed, snapshots are blocked by the
+    // round-3 reveal gate too (no plaintext snapshot leak); use the existing
+    // toggle ref to hide it again, then the screenshot succeeds once more.
     const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
     ctx.opResponses.push(snap3.raw);
-    const hideRef = /button "Hide child password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
-      String(snap3.result?.snapshot ?? ""),
-    )?.[1];
-    expect(hideRef).toBeDefined();
+    expect(snap3.ok).toBe(false);
+    expect(snap3.code).toBe("snapshot_blocked_sensitive");
+    expect(snap3.raw).not.toContain("wrong-password-for-e2e");
     const hideChild = await callOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
-      ref: hideRef as string,
+      ref: childToggleRef as string,
     });
     ctx.opResponses.push(hideChild.raw);
     expect(hideChild.ok).toBe(true);
@@ -754,17 +754,17 @@ test("screenshot disclosure: failed-login inline error, reveal block, hide/navig
     // No password material in the error response.
     expect(shotBlocked.raw).not.toContain("wrong-password-for-e2e");
 
-    // (3) Hide password again -> screenshot SUCCEEDS.
+    // (3) While revealed, snapshots are refused by the reveal gate too;
+    // click the existing toggle ref again to hide, then screenshot SUCCEEDS.
     const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
     ctx.opResponses.push(snap3.raw);
-    const hideRef = /button "Hide password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
-      String(snap3.result?.snapshot ?? ""),
-    )?.[1];
-    expect(hideRef).toBeDefined();
+    expect(snap3.ok).toBe(false);
+    expect(snap3.code).toBe("snapshot_blocked_sensitive");
+    expect(snap3.raw).not.toContain("wrong-password-for-e2e");
     const hide = await callOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
-      ref: hideRef as string,
+      ref: toggleRef2 as string,
     });
     ctx.opResponses.push(hide.raw);
     expect(hide.ok).toBe(true);
@@ -806,6 +806,72 @@ test("screenshot disclosure: failed-login inline error, reveal block, hide/navig
     const shot3 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
     ctx.opResponses.push(shot3.raw);
     expect(shot3.ok).toBe(true);
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Round-3 finding E38: browser_snapshot must not leak an injected password
+// that page JS mirrored into visible text. Fixture: /mirror copies the
+// filled password into a <span> on every input event.
+//   1. fill_secret -> the span now renders the password;
+//   2. browser_snapshot is REFUSED with snapshot_blocked_sensitive and the
+//      response never contains the password (pre-fix it returned plaintext);
+//   3. browser_screenshot is blocked too (same reveal, screenshot channel);
+//   4. navigate away -> real document change clears the set -> snapshot ok.
+// ---------------------------------------------------------------------------
+
+test("snapshot disclosure: a page mirroring the filled password into visible text refuses the snapshot (round-3 E38)", async () => {
+  const { sessionId } = await openSession();
+  const sid = sessionId;
+
+  try {
+    const nav = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/mirror",
+    });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+
+    // Generic fill of the wrong-password secret (created in beforeAll).
+    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+      sessionId: sid,
+      secretKey: "poc-login-wrong",
+    });
+    ctx.opResponses.push(fill.raw);
+    expect(fill.ok).toBe(true);
+    expect(JSON.stringify(fill.result?.filled)).toContain("password");
+
+    // (2) The page JS mirrored the password into the visible span on input.
+    // The snapshot must be refused closed — and never contain the password.
+    const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap.raw);
+    expect(snap.ok).toBe(false);
+    expect(snap.code).toBe("snapshot_blocked_sensitive");
+    expect(snap.raw).not.toContain("wrong-password-for-e2e");
+
+    // (3) The screenshot channel is blocked by the same reveal.
+    const shot = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot.raw);
+    expect(shot.ok).toBe(false);
+    expect(shot.code).toBe("screenshot_blocked_sensitive");
+    expect(shot.raw).not.toContain("wrong-password-for-e2e");
+
+    // (4) Navigate away (real document change) -> protection clears.
+    const navAway = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: TARGET_URL,
+    });
+    ctx.opResponses.push(navAway.raw);
+    expect(navAway.ok).toBe(true);
+
+    const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap2.raw);
+    expect(snap2.ok).toBe(true);
   } finally {
     const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
     ctx.opResponses.push(close.raw);

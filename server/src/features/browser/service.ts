@@ -761,6 +761,7 @@ export type BrowserServiceErrorCode =
   | "snapshot_too_large"
   | "snapshot_timeout"
   | "snapshot_unredactable"
+  | "snapshot_blocked_sensitive"
   | "snapshot_not_settled"
   | "snapshot_capture_failed"
   | "screenshot_timeout"
@@ -769,6 +770,8 @@ export type BrowserServiceErrorCode =
   | "act_fill_disabled"
   | "act_fill_not_fillable"
   | "act_dialog_auto_dismissed"
+  | "act_native_shortcut"
+  | "act_native_control"
   | "fill_cross_origin_target"
   | "fill_target_unresolvable"
   | "upstream_unavailable"
@@ -813,6 +816,11 @@ const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
     message:
       "Snapshot refused: the page's editable content could not be safely cleared for capture.",
   },
+  snapshot_blocked_sensitive: {
+    code: "snapshot_blocked_sensitive",
+    message:
+      "Snapshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a snapshot.",
+  },
   snapshot_not_settled: {
     code: "snapshot_not_settled",
     message:
@@ -847,6 +855,16 @@ const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
     code: "act_dialog_auto_dismissed",
     message:
       "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
+  },
+  act_native_shortcut: {
+    code: "act_native_shortcut",
+    message:
+      "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
+  },
+  act_native_control: {
+    code: "act_native_control",
+    message:
+      "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
   },
   fill_cross_origin_target: {
     code: "fill_cross_origin_target",

@@ -38,11 +38,13 @@ import {
   editableContentOp,
 } from "./editable-content";
 import { EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
+import { isBrowserChromeShortcut, isNativePickerInputType } from "./native-ui";
 import {
   installClosedShadowRegistry,
   type RevealScanRequest,
   type RevealScanResult,
   revealScanOp,
+  textContainsInjectedPassword,
 } from "./reveal-scan";
 
 /**
@@ -409,7 +411,9 @@ interface Session {
    * RAM-only set of every password value injected into the CURRENT document
    * via fillSecret (ticket bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
    * Never logged, never in errors or responses. While non-empty, screenshot()
-   * runs a reveal scan (reveal-scan.ts) and blocks on any plain-text reveal.
+   * AND snapshot() run a reveal scan (reveal-scan.ts) and block on any
+   * plain-text reveal (round-3 E38 extended the scan to the snapshot
+   * channel).
    * Cleared on real document navigation, on teardown/close, and on SPA
    * route transitions whose prove-it-is-gone scan finds the secret nowhere
    * (ticket T8 — see reconcileInjectedPasswords).
@@ -711,8 +715,14 @@ async function reconcileInjectedPasswords(session: Session): Promise<void> {
   let found = false;
   try {
     // Advisory bound (PAGE_META_TIMEOUT_MS per frame, no taint): a wedged
-    // scan keeps the passwords rather than blocking the operation.
-    const results = await runRevealScan(page, passwords, true, PAGE_META_TIMEOUT_MS);
+    // scan keeps the passwords rather than blocking the operation. The gate
+    // config is the screenshot one — any error here is caught below and
+    // keeps the set (fail-closed), so the specific code never surfaces.
+    const results = await runRevealScan(page, passwords, {
+      ...SCREENSHOT_REVEAL_GATE,
+      includePasswordInputs: true,
+      timeoutMs: PAGE_META_TIMEOUT_MS,
+    });
     for (const result of results) {
       if (result?.found !== false) {
         found = true;
@@ -1745,6 +1755,18 @@ export function redactSnapshotValues(snapshot: string): string {
  * runs under the per-session lock with a backstop timeout that taints the
  * session.
  *
+ * Third defense (round-3 finding E38) — INJECTED-PASSWORD REVEAL SCAN: while
+ * the session's injected-password set is armed (a fill_secret password on
+ * the current document), the snapshot runs the same read-only reveal scan
+ * the screenshot channel uses (reveal-scan.ts) across all same-origin
+ * frames — before the capture cycles and again after each capture (TOCTOU) —
+ * plus a string-level backstop on the returned text. Any plain-text reveal
+ * (rendered text, a clear-typed control holding the password, a CSS attr()
+ * reveal, or a password that reached the aria capture through an accessible
+ * name) refuses the snapshot closed with snapshot_blocked_sensitive. The
+ * set is reconciled with the live document first, so a stale set from a
+ * previous document never false-blocks a fresh page.
+ *
  * Round-2 driver (see runSnapshot): the cycle above runs up to
  * SNAPSHOT_MAX_CYCLES times so transient frame churn and transient empty
  * captures ride through; on persistent reactive-editor re-dirtying the
@@ -1859,7 +1881,20 @@ async function runSnapshot(session: Session, sessionId: string): Promise<Snapsho
   // Follow a popup a previous action opened (ticket T12) before touching
   // the page, so every op works on the active page.
   await adoptPendingPopup(session);
+  // Reconcile the injected-password set with the live document first (real
+  // navigation, or a pushState route transition whose scan proves the secret
+  // is gone — ticket T8), exactly like the screenshot path: a stale set from
+  // a previous document must not false-block this one, and a set that
+  // survived must be enforced on THIS document.
+  await reconcileInjectedPasswords(session);
   const { page } = session;
+  // Pre-capture reveal scan (round-3 E38): while injected passwords are
+  // armed, refuse the snapshot closed when any same-origin frame already
+  // reveals one in plain text — before anything is captured.
+  const armedPasswords = [...session.injectedPasswords];
+  if (armedPasswords.length > 0) {
+    await assertNoRevealedPasswordInSnapshot(page, armedPasswords);
+  }
   let lastRefusal: UnredactableError | null = null;
   let sawEmptyCapture = false;
   for (let attempt = 1; attempt <= SNAPSHOT_MAX_CYCLES; attempt++) {
@@ -1984,6 +2019,15 @@ async function snapshotCycle(
     } else {
       await assertEditableContentHidden(page, sessionId);
     }
+    // Post-capture reveal scan (round-3 E38): a password revealed in plain
+    // text during the capture window refuses the snapshot closed, exactly
+    // like the screenshot TOCTOU scan. The set is stable here — every
+    // mutator (fill_secret, navigate, act, close) runs under the same
+    // session lock, and runSnapshot reconciled it before the cycles.
+    const cyclePasswords = [...session.injectedPasswords];
+    if (cyclePasswords.length > 0) {
+      await assertNoRevealedPasswordInSnapshot(page, cyclePasswords);
+    }
     // Enforce the per-result budget — a pathological page must not blow
     // past the ops frame cap on the Hub->exclave wire. Compared against
     // the UTF-8 BYTE length of the JSON-encoded payload: the wire codec
@@ -1996,7 +2040,21 @@ async function snapshotCycle(
     // Redact form-control values from the snapshot string. The parser
     // handles all adversarial value shapes (brackets, colons, quotes,
     // bracket-pairs).
-    return { text: redactSnapshotValues(raw), rawEmpty: raw.trim() === "" };
+    const redacted = redactSnapshotValues(raw);
+    // String-level backstop (round-3 E38): the DOM reveal scan walks
+    // rendered text and control values, but the aria capture can also carry
+    // a password in places the DOM walk does not see (e.g. an aria-label /
+    // accessible name). Refuse closed if any line of the RETURNED text
+    // still contains an injected password — the artifact itself is the
+    // final guarantee.
+    if (cyclePasswords.length > 0) {
+      for (const line of redacted.split("\n")) {
+        if (textContainsInjectedPassword(line, cyclePasswords)) {
+          throw new NavigatorError(SNAPSHOT_BLOCKED_MESSAGE, "snapshot_blocked_sensitive");
+        }
+      }
+    }
+    return { text: redacted, rawEmpty: raw.trim() === "" };
   } finally {
     // Phase 4 — restore, best-effort per frame, ONLY in the frames whose
     // phase-1 op succeeded. A restore failure cannot leak (the capture
@@ -2555,6 +2613,62 @@ function actTimeoutMessage(action: string, blockage: ActBlockage | null): string
 }
 
 /**
+ * Bound for the native-control pre-check's target resolution. A valid
+ * current ref resolves in milliseconds; the bound only caps how long a
+ * stale/unresolvable ref delays the fall-through to the click path (which
+ * keeps its own actionability wait and error mapping).
+ */
+const NATIVE_CONTROL_PRECHECK_TIMEOUT_MS = 5_000;
+
+/**
+ * Native-picker click gate (round-3 finding E23): resolve the aria-ref and
+ * refuse FAST with act_native_control when the target is an <input> whose
+ * type opens a browser-native dialog (date/time/datetime-local/month/week/
+ * color/file) — such a click wedges the input dispatch for the full action
+ * timeout and then flattens to navigator_error.
+ *
+ * Best-effort by design: any resolution or evaluation failure (stale ref,
+ * detached frame, timeout) falls through to the normal click path, which
+ * resolves the target itself and reports its own error — the gate never
+ * introduces a new failure mode for ordinary clicks. The read is a plain
+ * tagName/type property read — no page content crosses into the navigator.
+ */
+async function assertClickTargetNotNativeControl(page: Page, ref: string): Promise<void> {
+  let handle: ElementHandle | null = null;
+  try {
+    handle = await withTimeout(
+      page
+        .locator(`aria-ref=${ref}`)
+        .elementHandle({ timeout: NATIVE_CONTROL_PRECHECK_TIMEOUT_MS }),
+      NATIVE_CONTROL_PRECHECK_TIMEOUT_MS + 1_000,
+      "native control precheck timed out",
+      "act_timeout",
+    ).catch(() => null);
+    if (handle === null) return; // unresolvable here — the click path reports it
+    const info = await withTimeout(
+      handle.evaluate((el) => {
+        // In-page function: plain property access (the navigator compiles
+        // without the DOM lib — same pattern as the fill target gate).
+        const node = el as unknown as { tagName?: string; type?: string };
+        const tag = (node.tagName ?? "").toLowerCase();
+        return { tag, type: tag === "input" ? (node.type ?? "").toLowerCase() : "" };
+      }),
+      PAGE_META_TIMEOUT_MS,
+      "native control precheck timed out",
+      "act_timeout",
+    ).catch(() => null);
+    if (info !== null && info.tag === "input" && isNativePickerInputType(info.type)) {
+      throw new NavigatorError(
+        "click target is a native picker control (date/time/color/file input); native picker dialogs are unsupported",
+        "act_native_control",
+      );
+    }
+  } finally {
+    await handle?.dispose().catch(() => {});
+  }
+}
+
+/**
  * Best-effort classification of why a click timed out (round-2 D03/D09/
  * D10/D11/D19): re-resolve the ref and check whether the target is disabled
  * or whether another element intercepts pointer events at its center (a
@@ -2700,6 +2814,15 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         case "click": {
           const ref = input.ref;
           if (ref === undefined) throw new NavigatorError("click requires ref");
+          // Round-3 finding E23: clicking a native picker control (date /
+          // time / color / file input) opens a browser-native dialog that
+          // wedges the click dispatch for the full action timeout, then
+          // surfaces as an opaque navigator_error. Pre-check the resolved
+          // target and refuse FAST with a structured code. The pre-check is
+          // best-effort: a target it cannot resolve falls through to the
+          // click path, which reports its own error — ordinary clicks are
+          // unaffected apart from one extra bounded resolution round-trip.
+          await assertClickTargetNotNativeControl(session.page, ref);
           await run(
             "click",
             () => target(ref).click({ timeout: ACT_TIMEOUT_MS }),
@@ -2730,6 +2853,19 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           const key = input.key;
           if (ref === undefined || key === undefined) {
             throw new NavigatorError("press requires ref and key");
+          }
+          // Round-3 findings E02/E04: browser-chrome shortcuts (new/close
+          // tab or window, tab switching, zoom, address-bar/chrome focus)
+          // are intercepted by the browser before the page and wedge the
+          // input dispatch for the full 30 s action timeout. Refuse them
+          // FAST with a structured code instead — fail-closed for the
+          // page-confinement invariant (a refused shortcut can never open
+          // or close a tab/window or focus the address bar).
+          if (isBrowserChromeShortcut(key)) {
+            throw new NavigatorError(
+              "key targets native browser UI (tab/window management, tab switching, zoom or chrome focus); browser-chrome shortcuts are unsupported",
+              "act_native_shortcut",
+            );
           }
           await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
           break;
@@ -3654,6 +3790,17 @@ const SCREENSHOT_BLOCKED_MESSAGE =
   "screenshot withheld: a filled password is visible in plain text; hide it or navigate away before taking a screenshot";
 
 /**
+ * Structured error message for a blocked snapshot — actionable, no secrets.
+ * Mirrors SCREENSHOT_BLOCKED_MESSAGE: while injected passwords are armed,
+ * the snapshot runs the same reveal scan and refuses closed on any plain-text
+ * reveal (round-3 finding E38: the reveal scan previously guarded only the
+ * screenshot channel, so a page mirroring a filled password into visible
+ * text leaked it through browser_snapshot).
+ */
+const SNAPSHOT_BLOCKED_MESSAGE =
+  "snapshot withheld: a filled password is visible in plain text; hide it or navigate away before taking a snapshot";
+
+/**
  * Structured error message for a screenshot whose disclosure mask cannot be
  * verified — fixed text only, never page content, URLs or raw error details.
  */
@@ -3683,8 +3830,37 @@ function frameOrigin(url: string, mainOrigin: string): string | null {
 }
 
 /**
+ * Fail-closed error configuration for one reveal-scan gate. The screenshot
+ * and snapshot channels share the scan but refuse with their own structured
+ * code and message (round-3 E38: the snapshot channel previously ran no
+ * reveal scan at all).
+ */
+interface RevealScanGate {
+  /** Error thrown when the scan cannot run or finds a reveal (fail-closed). */
+  blockedMessage: string;
+  blockedCode: string;
+  /** Error thrown when one frame's scan evaluation exceeds timeoutMs. */
+  timeoutMessage: string;
+  timeoutCode: string;
+}
+
+const SCREENSHOT_REVEAL_GATE: RevealScanGate = {
+  blockedMessage: SCREENSHOT_BLOCKED_MESSAGE,
+  blockedCode: "screenshot_blocked_sensitive",
+  timeoutMessage: "screenshot reveal scan timed out",
+  timeoutCode: "screenshot_timeout",
+};
+
+const SNAPSHOT_REVEAL_GATE: RevealScanGate = {
+  blockedMessage: SNAPSHOT_BLOCKED_MESSAGE,
+  blockedCode: "snapshot_blocked_sensitive",
+  timeoutMessage: "snapshot reveal scan timed out",
+  timeoutCode: "snapshot_timeout",
+};
+
+/**
  * Run the in-page reveal scan in every SAME-ORIGIN frame of the page, each
- * call bounded by `timeoutMs`. Read-only: the scan never mutates the DOM.
+ * call bounded by `options.timeoutMs`. Read-only: the scan never mutates the DOM.
  *
  * Cross-origin frames NEVER receive the password values (Antigravity review
  * fix): a third-party iframe's page JS could hook String.prototype.includes
@@ -3697,38 +3873,38 @@ function frameOrigin(url: string, mainOrigin: string): string | null {
  *
  * `includePasswordInputs` (ticket T8) also checks password-input VALUES —
  * used by the route-change reconciliation, which must prove a secret is
- * gone from every control before dropping it. The screenshot gate leaves it
- * off: a masked password input is not a reveal.
+ * gone from every control before dropping it. The screenshot and snapshot
+ * gates leave it off: a masked password input is not a reveal.
  *
  * Unlike the capture itself, a scan timeout does NOT taint the session — the
  * scan is advisory protection layered on top of the capture's own bounded
- * timeout; a wedged scan fails the screenshot closed instead.
+ * timeout; a wedged scan fails the operation closed instead.
  *
  * Fail-closed (Antigravity review fix): if page.frames() returns an empty
- * list (detached/crashed page), throw so the caller blocks the screenshot
+ * list (detached/crashed page), throw so the caller blocks the operation
  * rather than silently passing with zero results.
  */
 async function runRevealScan(
   page: Page,
   passwords: string[],
-  includePasswordInputs = false,
-  timeoutMs: number = SCREENSHOT_TIMEOUT_MS,
+  options: RevealScanGate & { includePasswordInputs?: boolean; timeoutMs?: number },
 ): Promise<RevealScanResult[]> {
   const frames = page.frames();
   if (frames.length === 0) {
-    throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+    throw new NavigatorError(options.blockedMessage, options.blockedCode);
   }
   // Main frame origin — the reference for same-origin comparison.
   let mainOrigin: string;
   try {
     mainOrigin = new URL(page.url()).origin;
   } catch {
-    throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+    throw new NavigatorError(options.blockedMessage, options.blockedCode);
   }
   const request: RevealScanRequest = {
     passwords,
-    ...(includePasswordInputs ? { includePasswordInputs: true } : {}),
+    ...(options.includePasswordInputs === true ? { includePasswordInputs: true } : {}),
   };
+  const timeoutMs = options.timeoutMs ?? SCREENSHOT_TIMEOUT_MS;
   const results: RevealScanResult[] = [];
   for (const frame of frames) {
     // Cross-origin frames never receive the password values.
@@ -3737,8 +3913,8 @@ async function runRevealScan(
     const result = await withTimeout(
       frame.evaluate(revealScanOp, request),
       timeoutMs,
-      "screenshot reveal scan timed out",
-      "screenshot_timeout",
+      options.timeoutMessage,
+      options.timeoutCode,
     );
     results.push(result);
   }
@@ -3758,16 +3934,43 @@ async function runRevealScan(
  * silently passing.
  */
 async function assertNoRevealedPassword(page: Page, passwords: string[]): Promise<void> {
+  await assertRevealScanClean(page, passwords, SCREENSHOT_REVEAL_GATE);
+}
+
+/**
+ * Fail-closed reveal gate for the SNAPSHOT channel (round-3 finding E38):
+ * throw snapshot_blocked_sensitive when any same-origin frame reveals an
+ * injected password in plain text (rendered text, a clear-typed control, or
+ * a CSS attr() reveal — the same coverage the screenshot gate has), or when
+ * the scan cannot run. Before this gate existed, a page that copied a filled
+ * password into a visible <span> leaked it through browser_snapshot while
+ * browser_screenshot was already blocked — the exact asymmetry this closes.
+ */
+async function assertNoRevealedPasswordInSnapshot(page: Page, passwords: string[]): Promise<void> {
+  await assertRevealScanClean(page, passwords, SNAPSHOT_REVEAL_GATE);
+}
+
+/**
+ * Shared fail-closed reveal gate body (see the two wrappers above). A scan
+ * failure of any kind — evaluation error, detached frame, timeout, empty
+ * frame list, malformed result — refuses the operation closed with the
+ * gate's structured code; the password values never appear in the error.
+ */
+async function assertRevealScanClean(
+  page: Page,
+  passwords: string[],
+  gate: RevealScanGate,
+): Promise<void> {
   let results: RevealScanResult[];
   try {
-    results = await runRevealScan(page, passwords);
+    results = await runRevealScan(page, passwords, gate);
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
-    throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+    throw new NavigatorError(gate.blockedMessage, gate.blockedCode);
   }
   for (const result of results) {
     if (result?.found !== false) {
-      throw new NavigatorError(SCREENSHOT_BLOCKED_MESSAGE, "screenshot_blocked_sensitive");
+      throw new NavigatorError(gate.blockedMessage, gate.blockedCode);
     }
   }
 }

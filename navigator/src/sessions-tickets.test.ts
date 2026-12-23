@@ -22,6 +22,16 @@
  *   the action into an explicit error; a closed active page reverts.
  * - T19: non-HTML/bodiless documents snapshot via ":root" and capture
  *   failures are sanitized.
+ * - Round-3 E02/E04/E23: browser-chrome shortcuts (press) and native picker
+ *   controls (click) are refused FAST with structured codes before any
+ *   input dispatch; ordinary keys/clicks and unresolvable-ref fall-through
+ *   are unchanged.
+ * - Round-3 E38: while injected passwords are armed, the snapshot runs the
+ *   reveal scan (pre/post capture) plus a string-level backstop and refuses
+ *   closed with snapshot_blocked_sensitive on any plain-text reveal —
+ *   including a password that reached the capture through an accessible
+ *   name; no false positives for a password only inside its own password
+ *   input, for unarmed sessions, or for a stale set after a real navigation.
  *
  * The fake browser runs the REAL in-page functions (marker stamp/check,
  * reveal scan, challenge scan, target checks) inside per-frame node:vm
@@ -1415,6 +1425,302 @@ describe("T19: non-HTML document snapshots", () => {
     try {
       await snapshot(SESSION);
       expect(harness.state.captureSelectors).toContain("body");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-3 findings (0.7.16 fix round): native browser-UI refusals (E02/E04/
+// E23) and the snapshot reveal scan (E38).
+// ---------------------------------------------------------------------------
+
+describe("round-3 E02/E04: browser-chrome shortcuts are refused fast", () => {
+  const pressKey = async (key: string) =>
+    act(SESSION, { action: "press", ref: "e1", key }).catch((e: unknown) => e);
+
+  const makeSession = async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "target", matches: [], ref: "e1" }],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    return harness;
+  };
+
+  test("the observed wedge keys are refused with act_native_shortcut and nothing is dispatched", async () => {
+    const harness = await makeSession();
+    try {
+      for (const key of [
+        "Control+t",
+        "Control+w",
+        "Control+n",
+        "Control+plus",
+        "Control+minus",
+        "Control+0",
+      ]) {
+        const err = await pressKey(key);
+        expect(err).toBeInstanceOf(NavigatorError);
+        expect((err as NavigatorError).code).toBe("act_native_shortcut");
+        // Sanitized: no key material beyond the fixed message, no page content.
+        expect((err as Error).message).not.toContain("example.com");
+      }
+      // Nothing was ever dispatched to the page.
+      expect(harness.state.actions).toEqual([]);
+      expect(sessionCount()).toBe(1); // refused fast, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("tab-switching and chrome-focus combos are refused too (confinement invariant)", async () => {
+    const harness = await makeSession();
+    try {
+      for (const key of ["Control+Tab", "Control+1", "Control+l", "Alt+F4", "F6"]) {
+        const err = await pressKey(key);
+        expect((err as NavigatorError).code).toBe("act_native_shortcut");
+      }
+      expect(harness.state.actions).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("ordinary page keys and the observed fast no-op shortcuts still dispatch", async () => {
+    const harness = await makeSession();
+    try {
+      const enter = await act(SESSION, { action: "press", ref: "e1", key: "Enter" });
+      expect(enter.urlChanged).toBe(false);
+      // E01: Control+p/s/f were observed as page-confined fast no-ops — they
+      // stay allowed (the denylist covers only chrome-reserved combos).
+      await act(SESSION, { action: "press", ref: "e1", key: "Control+p" });
+      expect(harness.state.actions).toEqual(["press", "press"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+describe("round-3 E23: native picker control clicks are refused fast", () => {
+  const makeSession = async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [
+            { id: "date", matches: [], tag: "input", type: "date", ref: "e9" },
+            { id: "color", matches: [], tag: "input", type: "color", ref: "e8" },
+            { id: "file", matches: [], tag: "input", type: "file", ref: "e7" },
+            { id: "txt", matches: [], tag: "input", type: "text", ref: "e1" },
+          ],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    return harness;
+  };
+
+  test("date/color/file inputs are refused with act_native_control before any click dispatch", async () => {
+    const harness = await makeSession();
+    try {
+      for (const ref of ["e9", "e8", "e7"]) {
+        const err = await act(SESSION, { action: "click", ref }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(NavigatorError);
+        expect((err as NavigatorError).code).toBe("act_native_control");
+      }
+      expect(harness.state.actions).toEqual([]);
+      expect(sessionCount()).toBe(1); // refused fast, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("ordinary clicks still dispatch (text input), and an unresolvable ref falls through to the click path", async () => {
+    const harness = await makeSession();
+    try {
+      const ok = await act(SESSION, { action: "click", ref: "e1" });
+      expect(ok.urlChanged).toBe(false);
+      expect(harness.state.actions).toEqual(["click"]);
+      // The pre-check is best-effort: a ref it cannot resolve falls through
+      // to the normal click path instead of introducing a new failure mode.
+      harness.state.actions.length = 0;
+      await act(SESSION, { action: "click", ref: "e999" });
+      expect(harness.state.actions).toEqual(["click"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+describe("round-3 E38: snapshot reveal scan for injected passwords", () => {
+  const fillPassword = async () => {
+    const fill = await fillSecret(SESSION, {
+      password: PASSWORD,
+      ref: "e1",
+      field: "password",
+      expectedHost: "example.com",
+    });
+    expect(fill.status).toBe("filled");
+  };
+
+  test("a page mirroring the filled password into visible text refuses the snapshot closed", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      snapshotText: `- textbox "Password" [ref=e1]: ${PASSWORD}\n- text: "${PASSWORD}"`,
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [
+            domEl("input", [], { type: "password", value: PASSWORD }),
+            domEl("span", [domText(PASSWORD)]),
+          ],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      const err = await snapshot(SESSION).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("snapshot_blocked_sensitive");
+      // No secret material in the error.
+      expect((err as Error).message).not.toContain(PASSWORD);
+      expect(sessionCount()).toBe(1); // refused, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("string backstop: a password that reached the capture through an accessible name refuses the snapshot", async () => {
+    // The DOM walk is clean (no rendered text carries the password), but the
+    // aria capture carries it inside an accessible name — the DOM scan cannot
+    // see attribute-borne names, so the string-level backstop must catch it.
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      snapshotText: `- generic "password hint: ${PASSWORD}" [ref=e2]`,
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [domEl("input", [], { type: "password", value: PASSWORD })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      const err = await snapshot(SESSION).catch((e: unknown) => e);
+      expect((err as NavigatorError).code).toBe("snapshot_blocked_sensitive");
+      expect((err as Error).message).not.toContain(PASSWORD);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("no false positive: the password only inside its own password input still snapshots (value redacted)", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      snapshotText: `- textbox "Password" [ref=e1]: ${PASSWORD}`,
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [domEl("input", [], { type: "password", value: PASSWORD })],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      const result = await snapshot(SESSION);
+      expect(result.snapshot).toContain("[REDACTED]");
+      expect(result.snapshot).not.toContain(PASSWORD);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("fail-closed: a scan that cannot run refuses the snapshot with snapshot_blocked_sensitive", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      snapshotText: '- textbox "Password" [ref=e1]: [REDACTED]',
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+          evaluateThrows: true, // every frame evaluate fails — the scan cannot run
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      const err = await snapshot(SESSION).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("snapshot_blocked_sensitive");
+      expect((err as Error).message).not.toContain(PASSWORD);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a real navigation clears the set — a stale password never false-blocks the new document", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/login",
+      snapshotText: `- text: "leaked ${PASSWORD}"`,
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      await fillPassword();
+      harness.simulateNavigation();
+      await navigate(SESSION, "https://example.com/other");
+      // Plant the old password as visible text on the NEW document — a stale
+      // armed set would block this snapshot; a cleared one must not.
+      (harness.mainPage.spec.frames[0] as TicketFrameSpec).dom = [
+        domEl("div", [domText(`leaked ${PASSWORD}`)]),
+      ];
+      const result = await snapshot(SESSION);
+      expect(result.snapshot).toContain("leaked");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an unarmed session snapshots normally even when the page text resembles a password", async () => {
+    const harness = makeHarness({
+      url: "https://example.com/",
+      snapshotText: `- text: "${PASSWORD}"`,
+      frames: [{ url: "https://example.com/", dom: [domEl("div", [domText(PASSWORD)])] }],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      // No fill_secret ever ran — the scan is disarmed and pays nothing.
+      const result = await snapshot(SESSION);
+      expect(result.snapshot).toContain(PASSWORD);
     } finally {
       await closeSession(SESSION);
     }

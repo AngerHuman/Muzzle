@@ -95,12 +95,15 @@ type BrowserErrorCode =
   | "screenshot_blocked_sensitive"
   | "screenshot_unmaskable"
   | "snapshot_unredactable"
+  | "snapshot_blocked_sensitive"
   | "snapshot_not_settled"
   | "snapshot_capture_failed"
   | "act_timeout"
   | "act_fill_disabled"
   | "act_fill_not_fillable"
   | "act_dialog_auto_dismissed"
+  | "act_native_shortcut"
+  | "act_native_control"
   | "fill_cross_origin_target"
   | "fill_target_unresolvable"
   | "upstream_unavailable"
@@ -140,6 +143,8 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
     "Screenshot refused: a page frame could not be verified for password masking.",
   snapshot_unredactable:
     "Snapshot refused: the page's editable content could not be safely cleared for capture.",
+  snapshot_blocked_sensitive:
+    "Snapshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a snapshot.",
   snapshot_not_settled:
     "Snapshot is empty because the page did not settle into renderable content; retry shortly.",
   snapshot_capture_failed: "Snapshot capture failed on the page.",
@@ -149,6 +154,10 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   act_fill_not_fillable: "Fill target is not a fillable element.",
   act_dialog_auto_dismissed:
     "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
+  act_native_shortcut:
+    "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
+  act_native_control:
+    "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
   fill_cross_origin_target: "Fill target is in a cross-origin frame.",
   fill_target_unresolvable: "Fill target could not be resolved on the page.",
   upstream_unavailable: "External secret source is unavailable.",

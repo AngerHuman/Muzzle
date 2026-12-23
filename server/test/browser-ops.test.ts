@@ -1323,6 +1323,49 @@ describe("navigator error-code mapping", () => {
     }
   });
 
+  test("round-3: a navigator snapshot_blocked_sensitive answer keeps its structured code through the Hub", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failSnapshotCode = "snapshot_blocked_sensitive";
+    try {
+      const res = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("snapshot_blocked_sensitive");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failSnapshotCode = null;
+    }
+  });
+
+  test("round-3: navigator act_native_shortcut / act_native_control answers keep their structured codes through the Hub", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    try {
+      stack.navigator.failActCode = "act_native_shortcut";
+      const shortcut = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        action: "press",
+        ref: "e1",
+        key: "Control+t",
+      });
+      expect(shortcut.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(shortcut.code).toBe("act_native_shortcut");
+      expect(JSON.stringify(shortcut)).not.toContain(SECRET_PASSWORD);
+
+      stack.navigator.failActCode = "act_native_control";
+      const control = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        action: "click",
+        ref: "e1",
+      });
+      expect(control.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(control.code).toBe("act_native_control");
+      expect(JSON.stringify(control)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failActCode = null;
+    }
+  });
+
   test("asBrowserServiceError maps structured codes and defaults to navigator_error", () => {
     const notAllowed = asBrowserServiceError(
       new NavigatorError("navigation blocked by egress policy", 500, "not_allowed"),
@@ -1339,6 +1382,7 @@ describe("navigator error-code mapping", () => {
       "snapshot_too_large",
       "snapshot_timeout",
       "snapshot_unredactable",
+      "snapshot_blocked_sensitive",
       "snapshot_not_settled",
       "snapshot_capture_failed",
       "screenshot_timeout",
@@ -1347,6 +1391,8 @@ describe("navigator error-code mapping", () => {
       "act_fill_disabled",
       "act_fill_not_fillable",
       "act_dialog_auto_dismissed",
+      "act_native_shortcut",
+      "act_native_control",
       "fill_cross_origin_target",
       "fill_target_unresolvable",
     ];
