@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.16](https://github.com/AngerHuman/Muzzle/compare/v0.7.15...v0.7.16) (2026-12-23)
+
+
+### Bug Fixes
+
+* close Navigator round-2 findings and typing/popup regressions ([29ca7d8](https://github.com/AngerHuman/Muzzle/commit/29ca7d890ae98f135a71b3441d30f00a17792a91))
+* Navigator round-2 findings + typing/popup regressions ([f6e03c1](https://github.com/AngerHuman/Muzzle/commit/f6e03c18987ed3232bd065a7a77bcf40f634f108))
+
 ## [0.7.15](https://github.com/AngerHuman/Muzzle/compare/v0.7.14...v0.7.15) (2026-12-23)
 
 
