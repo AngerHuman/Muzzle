@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.10](https://github.com/AngerHuman/Muzzle/compare/v0.7.9...v0.7.10) (2026-12-23)
+
+
+### Bug Fixes
+
+* add browser_act click_at coordinate fallback for challenge widgets ([c956b5d](https://github.com/AngerHuman/Muzzle/commit/c956b5dc56e04ac0f81e16a4e7da7d907721d6f6))
+* add browser_act click_at coordinate fallback for challenge widgets ([063d906](https://github.com/AngerHuman/Muzzle/commit/063d906ea9e4af1315deffb7a6b0c5fa7448e4c1))
+
 ## [0.7.9](https://github.com/AngerHuman/Muzzle/compare/v0.7.8...v0.7.9) (2026-12-23)
 
 
