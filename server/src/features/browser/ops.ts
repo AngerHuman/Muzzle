@@ -85,6 +85,7 @@ type BrowserErrorCode =
   | "screenshot_too_large"
   | "artifact_too_large"
   | "screenshot_blocked_sensitive"
+  | "screenshot_unmaskable"
   | "snapshot_unredactable"
   | "upstream_unavailable"
   | "upstream_auth"
@@ -107,6 +108,8 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   artifact_too_large: "Screenshot exceeds the 2 MiB media artifact limit.",
   screenshot_blocked_sensitive:
     "Screenshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a screenshot.",
+  screenshot_unmaskable:
+    "Screenshot refused: a page frame could not be verified for password masking.",
   snapshot_unredactable:
     "Snapshot refused: the page's editable content could not be safely cleared for capture.",
   upstream_unavailable: "External secret source is unavailable.",
@@ -738,6 +741,13 @@ function buildMethods(
           // refusal, not a generic failure.
           service.recordScreenshotBlocked(gate.session);
           return sendErr(ctx.conn, ctx.opId, "screenshot_blocked_sensitive");
+        }
+        if (error instanceof NavigatorError && error.code === "screenshot_unmaskable") {
+          // The navigator could not verify the page's frames for password
+          // masking (e.g. a wedged challenge iframe with committed content)
+          // and refused the capture — pass the structured code through so
+          // the agent sees the refusal, not a generic failure.
+          return sendErr(ctx.conn, ctx.opId, "screenshot_unmaskable");
         }
         return failOp(ctx, gate.session, error);
       }

@@ -1880,6 +1880,20 @@ const SCREENSHOT_BLOCKED_MESSAGE =
   "screenshot withheld: a filled password is visible in plain text; hide it or navigate away before taking a screenshot";
 
 /**
+ * Structured error message for a screenshot whose disclosure mask cannot be
+ * verified — fixed text only, never page content, URLs or raw error details.
+ */
+const SCREENSHOT_UNMASKABLE_MESSAGE =
+  "screenshot withheld: a page frame could not be verified for password masking";
+
+/**
+ * Bounded probe of one frame's evaluability for mask-locator resolution.
+ * Healthy frames answer in milliseconds; a wedged frame hangs until the
+ * bound fires. Deliberately short next to SCREENSHOT_TIMEOUT_MS.
+ */
+const MASK_PROBE_TIMEOUT_MS = 2_000;
+
+/**
  * Compute the origin (protocol + host + port) of a URL for same-origin
  * comparison. Returns null for unparseable URLs. `about:blank` and
  * `about:srcdoc` frames inherit their parent's origin, so they are treated
@@ -1971,6 +1985,88 @@ async function assertNoRevealedPassword(page: Page, passwords: string[]): Promis
 }
 
 /**
+ * Bounded probe of whether a frame can currently evaluate JS — the property
+ * Playwright's screenshot mask resolution needs to resolve a frame's mask
+ * locators (their bounding boxes are read by evaluating in the frame).
+ * Healthy frames answer in milliseconds; a wedged frame (the Cloudflare
+ * Turnstile widget iframe on a challenge interstitial) fails fast with a
+ * destroyed execution context or hangs on a never-committing navigation
+ * until the bound fires. Either way the probe answers "not evaluable".
+ * The probe NEVER taints the session — a slow probe is not a wedged op.
+ */
+async function probeFrameEvaluable(frame: Frame): Promise<boolean> {
+  try {
+    await withTimeout(
+      frame.evaluate(() => true),
+      MASK_PROBE_TIMEOUT_MS,
+      "frame mask probe timed out",
+      "frame_mask_probe_timeout",
+      // no onTimeout: probing must never taint the session
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build the screenshot disclosure mask across the page's frames, classifying
+ * each frame like the snapshot path does (ticket
+ * bafyreia45kletk72gpwbyjxoycalfkh5p7tcdjq47rntjkta5otf3cfxkm).
+ *
+ * Root cause fixed here: the mask used to be built across EVERY frame in
+ * page.frames() unconditionally, and page.screenshot() resolves each mask
+ * locator by evaluating in its frame — on a challenge page the wedged
+ * Turnstile iframe (no committed document, destroyed execution context)
+ * made that resolution throw a raw Playwright error, which escaped
+ * screenshot()/screenshotArtifact() as a non-NavigatorError and surfaced at
+ * the control API as a generic "internal error".
+ *
+ * Classification of an unevaluable frame (probe failed), in order:
+ * - no longer attached (absent from a fresh page.frames()): skipped — a
+ *   detached frame renders nothing into the capture;
+ * - frame.url() === "" (never committed a document — Playwright sets a
+ *   frame's URL only on navigation commit and never resets it): skipped —
+ *   the frame holds at most the initial empty document, which cannot
+ *   contain a password input, and the capture cannot show its content;
+ * - otherwise (a document HAS committed): FAIL CLOSED with
+ *   screenshot_unmaskable — the frame may render password content into the
+ *   capture and no probe can prove it unmasked.
+ *
+ * Evaluable frames always contribute both mask locators: masking is never
+ * dropped for a frame that can render password content (Antigravity review
+ * fix: page.locator() only pierces the main frame, so password inputs
+ * inside iframes — fill_secret supports frame-qualified fNeN refs — would
+ * otherwise render unmasked). Frames with no matching inputs contribute
+ * locators that simply match nothing — Playwright handles empty masks.
+ */
+async function buildScreenshotMask(page: Page): Promise<Locator[]> {
+  const frames = page.frames();
+  if (frames.length === 0) {
+    // Detached/crashed page — the capture cannot be verified or masked.
+    throw new NavigatorError(SCREENSHOT_UNMASKABLE_MESSAGE, "screenshot_unmaskable");
+  }
+  const evaluable = await Promise.all(frames.map((frame) => probeFrameEvaluable(frame)));
+  const mask: Locator[] = [];
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i] as Frame;
+    if (evaluable[i] === true) {
+      mask.push(
+        frame.locator('input[type="password"]'),
+        frame.locator('input[autocomplete*="password" i]'),
+      );
+      continue;
+    }
+    // Unevaluable: classify (see the doc above). The URL is read AFTER the
+    // probe, so a frame that committed during the probe window is caught.
+    if (!isFrameAttached(page, frame)) continue;
+    if (frameUrl(frame) === "") continue;
+    throw new NavigatorError(SCREENSHOT_UNMASKABLE_MESSAGE, "screenshot_unmaskable");
+  }
+  return mask;
+}
+
+/**
  * Run one screenshot body under the full disclosure protection, shared by
  * both result modes: pre-capture reveal scan, the cross-frame password mask,
  * the bounded capture with its taint backstop, and the post-capture TOCTOU
@@ -1978,6 +2074,15 @@ async function assertNoRevealedPassword(page: Page, passwords: string[]): Promis
  * scan argument. A reveal — or a scan that cannot run — fails closed with
  * screenshot_blocked_sensitive (ticket
  * bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
+ *
+ * Wrap (ticket
+ * bafyreia45kletk72gpwbyjxoycalfkh5p7tcdjq47rntjkta5otf3cfxkm): any non-
+ * NavigatorError that escapes the mask build or the capture (e.g. a frame's
+ * execution context destroyed between the probe and the mask resolution) is
+ * mapped to a sanitized structured NavigatorError — raw Playwright errors can
+ * echo page content, URLs or input values and must never reach logs, the
+ * control API or an unhandled internal error. The capture ran without a
+ * verifiable mask, so it fails closed with screenshot_unmaskable.
  */
 async function withScreenshotProtection<T>(
   session: Session,
@@ -1987,60 +2092,56 @@ async function withScreenshotProtection<T>(
   if (session.closed) throw new UnknownSessionError();
   const { page } = session;
 
-  // Drop injected passwords if the main-frame document changed since they
-  // were injected (a real navigation — not hash-only).
-  await clearInjectedPasswordsOnDocumentChange(session, page);
+  try {
+    // Drop injected passwords if the main-frame document changed since they
+    // were injected (a real navigation — not hash-only).
+    await clearInjectedPasswordsOnDocumentChange(session, page);
 
-  // Snapshot the password set for this capture. While non-empty, the
-  // pre/post reveal scans run; the values never leave this process except
-  // as the in-page scan argument.
-  const passwords = [...session.injectedPasswords];
-  const scanNeeded = passwords.length > 0;
+    // Snapshot the password set for this capture. While non-empty, the
+    // pre/post reveal scans run; the values never leave this process except
+    // as the in-page scan argument.
+    const passwords = [...session.injectedPasswords];
+    const scanNeeded = passwords.length > 0;
 
-  // Pre-capture reveal scan — fail closed on any reveal or scan failure.
-  if (scanNeeded) {
-    await assertNoRevealedPassword(page, passwords);
+    // Pre-capture reveal scan — fail closed on any reveal or scan failure.
+    if (scanNeeded) {
+      await assertNoRevealedPassword(page, passwords);
+    }
+
+    // Native Playwright timeout plus a backstop that taints the session
+    // when a capture is wedged past both. Every capture masks password
+    // inputs with a solid black box — across every frame that can render
+    // them (see buildScreenshotMask).
+    const mask = await buildScreenshotMask(page);
+    const capture = (quality: number): Promise<Buffer> =>
+      withTimeout(
+        page.screenshot({
+          type: "jpeg",
+          quality,
+          timeout: SCREENSHOT_TIMEOUT_MS,
+          mask,
+          maskColor: "#000000",
+        }),
+        SCREENSHOT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+        "screenshot timed out",
+        "screenshot_timeout",
+        () => taintSession(sessionId, "screenshot timeout"),
+      );
+
+    const result = await body(capture);
+
+    // Post-capture TOCTOU scan: a reveal that appeared during the capture
+    // window discards the result and fails closed.
+    if (scanNeeded) {
+      await assertNoRevealedPassword(page, passwords);
+    }
+
+    return result;
+  } catch (err) {
+    if (err instanceof NavigatorError || err instanceof UnknownSessionError) throw err;
+    // Sanitized fail-closed wrap — never propagate a raw error (see doc).
+    throw new NavigatorError(SCREENSHOT_UNMASKABLE_MESSAGE, "screenshot_unmaskable");
   }
-
-  // Native Playwright timeout plus a backstop that taints the session
-  // when a capture is wedged past both. Every capture masks password
-  // inputs with a solid black box.
-  //
-  // Mask locators are built across ALL frames (Antigravity review fix):
-  // page.locator() only pierces the main frame, so password inputs inside
-  // iframes (fill_secret supports frame-qualified fNeN refs) would
-  // otherwise render unmasked. Frames with no matching inputs contribute
-  // locators that simply match nothing — Playwright handles empty masks.
-  const mask = page
-    .frames()
-    .flatMap((frame) => [
-      frame.locator('input[type="password"]'),
-      frame.locator('input[autocomplete*="password" i]'),
-    ]);
-  const capture = (quality: number): Promise<Buffer> =>
-    withTimeout(
-      page.screenshot({
-        type: "jpeg",
-        quality,
-        timeout: SCREENSHOT_TIMEOUT_MS,
-        mask,
-        maskColor: "#000000",
-      }),
-      SCREENSHOT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
-      "screenshot timed out",
-      "screenshot_timeout",
-      () => taintSession(sessionId, "screenshot timeout"),
-    );
-
-  const result = await body(capture);
-
-  // Post-capture TOCTOU scan: a reveal that appeared during the capture
-  // window discards the result and fails closed.
-  if (scanNeeded) {
-    await assertNoRevealedPassword(page, passwords);
-  }
-
-  return result;
 }
 
 /**
@@ -2113,7 +2214,10 @@ export async function screenshotArtifact(sessionId: string): Promise<ScreenshotA
       if (err instanceof ArtifactStoreError) {
         throw new NavigatorError(err.message, err.code);
       }
-      throw err;
+      // Defensive: never let a raw internal error escape the screenshot op
+      // (it could embed memory internals); the control API must only ever
+      // see sanitized NavigatorErrors from here.
+      throw new NavigatorError("artifact store failure");
     }
     return { artifact: descriptor };
   });

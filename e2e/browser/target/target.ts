@@ -19,16 +19,21 @@
  *  - GET  /frame-loading
  *                    page shaped like the Cloudflare Turnstile interstitial
  *                    (ticket bafyreiftxtlm7en3psbbpumibienw2qmerytrhcya4izaid7pm4s3pid64):
- *                    a main-frame editable secret, a loaded child iframe
- *                    carrying its own editable secret, and a LOADING iframe
+ *                    a main-frame editable secret, a main-frame password
+ *                    input, a loaded child iframe carrying its own editable
+ *                    secret and password input, and a LOADING iframe
  *                    (added after the load event, pointing at /hang) that
  *                    never commits a document — the snapshot must succeed
- *                    without leaking any editable text
+ *                    without leaking any editable text, and the screenshot
+ *                    must succeed despite the wedged frame (ticket
+ *                    bafyreia45kletk72gpwbyjxoycalfkh5p7tcdjq47rntjkta5otf3cfxkm)
  *  - GET  /frame-child
  *                    child frame page for /frame-loading (static marker, an
- *                    editable secret, and an interactive checkbox whose
+ *                    editable secret, an interactive checkbox whose
  *                    frame-qualified fNeN ref proves the browser_act click
- *                    path inside iframes)
+ *                    path inside iframes, and a password input with a
+ *                    Show-password toggle proving the screenshot disclosure
+ *                    protection still covers capturable child frames)
  *  - GET  /hang     accepts the request and never responds (keeps an iframe
  *                    navigation pending forever)
  *  - GET  /inline    JS-driven login form: submit shows an inline error
@@ -211,25 +216,41 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
         // Child frame page for /frame-loading: a static marker (proves the
         // frame was captured, not skipped), an editable secret (proves the
         // in-frame clear ran — a skipped capturable frame would leak it),
-        // and an interactive checkbox (proves interactive controls inside
+        // an interactive checkbox (proves interactive controls inside
         // iframes get frame-qualified fNeN refs — the browser_act click
-        // path for challenge widgets like the Turnstile checkbox).
+        // path for challenge widgets like the Turnstile checkbox), and a
+        // password input with a Show-password toggle (proves the screenshot
+        // disclosure mask + reveal scan still cover capturable child frames
+        // on the challenge-shaped page).
         res.setHeader("content-type", "text/html");
         res.end(
           `<html><body><p>child static marker</p>` +
             `<div contenteditable="true">CHILD-EDITABLE-SECRET-TEXT</div>` +
             `<label><input type="checkbox" /> Verify you are human</label>` +
+            `<input id="child-pass" type="password" aria-label="Child password" autocomplete="new-password" />` +
+            `<button id="child-toggle" type="button">Show child password</button>` +
+            `<script>` +
+            `document.getElementById("child-toggle").addEventListener("click", function () {` +
+            `  var p = document.getElementById("child-pass");` +
+            `  var showing = p.type === "text";` +
+            `  p.type = showing ? "password" : "text";` +
+            `  this.textContent = showing ? "Show child password" : "Hide child password";` +
+            `});` +
+            `</script>` +
             `</body></html>`,
         );
       } else if (req.method === "GET" && req.url === "/frame-loading") {
         // Turnstile-interstitial shape: the loading iframe is added AFTER
         // the load event (like the Cloudflare challenge script adds the
         // widget iframe), so navigation's load wait is not blocked while
-        // the frame still never commits a document.
+        // the frame still never commits a document. The main frame carries
+        // its own password input (a screenshot mask target in the main
+        // frame) next to the loaded child iframe.
         res.setHeader("content-type", "text/html");
         res.end(
           `<html><body><h1>Frame loading</h1>` +
             `<div contenteditable="true">MAIN-EDITABLE-SECRET-TEXT</div>` +
+            `<input id="main-pass" type="password" aria-label="Main password" autocomplete="current-password" />` +
             `<iframe src="/frame-child"></iframe>` +
             `<script>` +
             `window.addEventListener("load", function () {` +
