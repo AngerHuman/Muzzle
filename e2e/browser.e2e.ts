@@ -390,6 +390,56 @@ test("snapshot of a contenteditable page succeeds without leaking editable text"
   expect(back.ok).toBe(true);
 });
 
+test("snapshot of a page with a loading iframe succeeds without leaking editable text", async () => {
+  // /frame-loading is shaped like the Cloudflare Turnstile interstitial
+  // (ticket bafyreiftxtlm7en3psbbpumibienw2qmerytrhcya4izaid7pm4s3pid64):
+  // a main-frame editable secret, a loaded child iframe with its own
+  // editable secret, and a LOADING iframe (added after the load event,
+  // pointing at /hang) whose navigation never commits a document — the
+  // frame state that made the old fail-fast per-frame loop refuse the
+  // whole snapshot with snapshot_unredactable. The snapshot must SUCCEED,
+  // no editable text may appear, and the loaded child frame must still be
+  // captured (its static marker present) — a skipped capturable frame
+  // would leak its editable secret.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/frame-loading",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  // Let the post-load script append the /hang iframe and start its
+  // (never-committing) navigation.
+  await new Promise((r) => setTimeout(r, 3000));
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(true);
+  const text = String(snap.result?.snapshot ?? "");
+  // No editable text in any response, from any frame.
+  expect(snap.raw).not.toContain("MAIN-EDITABLE-SECRET-TEXT");
+  expect(snap.raw).not.toContain("CHILD-EDITABLE-SECRET-TEXT");
+  expect(text).not.toContain("MAIN-EDITABLE-SECRET-TEXT");
+  expect(text).not.toContain("CHILD-EDITABLE-SECRET-TEXT");
+  // The page structure and the loaded child frame are captured.
+  expect(text).toContain("Frame loading");
+  expect(text).toContain("child static marker");
+  expect(/\[ref=(?:f\d+)?e\d+\]/.test(text)).toBe(true);
+  // Interactive controls inside the iframe carry frame-qualified fNeN refs
+  // (verified against the pinned build: the checkbox renders as
+  // `- checkbox "Verify you are human" [ref=fNeN]`) — this is the ref shape
+  // browser_act resolves to click challenge-widget controls. The real-site
+  // interactive Turnstile acceptance remains an explicit limitation: this
+  // egress environment is served Cloudflare's non-interactive JS challenge,
+  // and committed-but-unevaluable frames intentionally fail closed.
+  expect(/- checkbox[^\n]*\[ref=f\d+e\d+\]/.test(text)).toBe(true);
+  // Restore the login page for the following tests.
+  const back = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(back.raw);
+  expect(back.ok).toBe(true);
+});
+
 // ---------------------------------------------------------------------------
 // Screenshot disclosure protection (ticket
 // bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba)

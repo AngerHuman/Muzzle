@@ -40,10 +40,18 @@
  *   agent snapshot) is closed because the capture runs while the regions are
  *   empty, and the post-capture scan refuses the snapshot if editable content
  *   reappeared in the window;
- * - fail-closed is preserved: a clear or scan that cannot run (evaluation
- *   error, detached frame, timeout) refuses the snapshot with
- *   snapshot_unredactable, exactly like the old guard; a restore failure only
- *   logs (no leak is possible — the content was already captured empty).
+ * - fail-closed is preserved: a clear or scan that cannot run on an
+ *   ATTACHED frame whose content can appear in the capture (evaluation
+ *   error on a capturable frame, timeout) refuses the snapshot with
+ *   snapshot_unredactable, exactly like the old guard. Frames that are
+ *   provably unable to contribute content to the capture — detached frames,
+ *   and frames that never committed a document (frame.url() === "", the
+ *   wedged Cloudflare Turnstile widget iframe case, ticket
+ *   bafyreiftxtlm7en3psbbpumibienw2qmerytrhcya4izaid7pm4s3pid64) — are
+ *   skipped by the caller's per-frame classification (see
+ *   runEditableContentOp in sessions.ts) instead of refusing the whole
+ *   snapshot; a restore failure only logs (no leak is possible — the
+ *   content was already captured empty).
  *
  * Form controls (input/textarea/select) are NOT touched here — their values
  * stay covered by the string-level redactor, which never mutates the DOM.
