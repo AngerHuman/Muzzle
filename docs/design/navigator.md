@@ -658,7 +658,19 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   (evaluation error, detached frame, timeout). Every capture also passes a
   Playwright mask over password inputs (`input[type=password]`,
   `input[autocomplete*=password]`) with `maskColor #000000`, so password
-  fields render as solid black boxes. The Hub maps the structured code
+  fields render as solid black boxes. The mask locators are built per frame
+  with the same classification as the snapshot path (ticket
+  `bafyreia45kletk72gpwbyjxoycalfkh5p7tcdjq47rntjkta5otf3cfxkm`): every
+  EVALUABLE frame contributes its locators (masking is never dropped for a
+  frame that can render password content); a frame that never committed a
+  document (`frame.url() === ""`, e.g. the wedged Cloudflare Turnstile
+  widget iframe on a challenge interstitial) or is detached cannot
+  contribute rendered content to the capture and is skipped; a COMMITTED
+  frame that cannot be evaluated fails the screenshot closed with the
+  sanitized structured code `screenshot_unmaskable` (also used when a raw
+  Playwright error escapes the capture itself — such errors are never
+  propagated, so the control API never answers a generic internal error).
+  The Hub maps the structured code
   through to the agent and emits a `session.screenshot_blocked` lifecycle
   event (session id only — never page content or secrets). Known boundaries:
   visibility is best-effort (inline styles / hidden attribute; stylesheet-driven

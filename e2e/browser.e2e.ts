@@ -453,6 +453,122 @@ test("snapshot of a page with a loading iframe succeeds without leaking editable
   expect(back.ok).toBe(true);
 });
 
+test("screenshot on /frame-loading succeeds despite the never-committing /hang iframe (disclosure masking intact)", async () => {
+  // Turnstile-interstitial shape, screenshot leg (ticket
+  // bafyreia45kletk72gpwbyjxoycalfkh5p7tcdjq47rntjkta5otf3cfxkm): the
+  // /hang iframe sits in page.frames() with no committed document while its
+  // execution context is destroyed. Pre-fix, the disclosure mask locators
+  // were built across EVERY frame, so page.screenshot's mask resolution
+  // threw a raw Playwright error inside the wedged frame and the control API
+  // answered 500 with a generic "internal error". The screenshot must now
+  // SUCCEED (the wedged frame cannot contribute rendered content), while
+  // masking and the reveal scans stay intact for every capturable frame.
+  const { sessionId: sid } = await openSession();
+  try {
+    const nav = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/frame-loading",
+    });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+    // Let the post-load script append the /hang iframe and start its
+    // (never-committing) navigation.
+    await sleep(3000);
+
+    const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap.raw);
+    expect(snap.ok).toBe(true);
+    const snapText = String(snap.result?.snapshot ?? "");
+    const mainPassRef = /textbox "Main password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapText)?.[1];
+    expect(mainPassRef).toBeDefined();
+
+    // Fill the wrong-password secret into the MAIN frame password input.
+    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+      sessionId: sid,
+      secretKey: "poc-login-wrong",
+      ref: mainPassRef as string,
+      field: "password",
+    });
+    ctx.opResponses.push(fill.raw);
+    expect(fill.ok).toBe(true);
+    expect(JSON.stringify(fill.result?.filled)).toContain("password");
+
+    // Core regression: this answered 500 navigator_error pre-fix.
+    const shot = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot.raw);
+    expect(shot.ok).toBe(true);
+    expect(shot.result?.mimeType).toBe("image/jpeg");
+    // The main driver advertises NO browser_direct_media_v1 capability, so
+    // the Hub answers the legacy inline base64.
+    expect(typeof shot.result?.imageBase64).toBe("string");
+    // No secret material anywhere in the response.
+    expect(shot.raw).not.toContain("wrong-password-for-e2e");
+
+    // The capturable CHILD frame is still protected: fill its password
+    // input via the frame-qualified ref, reveal it with the in-frame
+    // toggle, and the reveal scan must block the screenshot.
+    const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap2.raw);
+    const snapText2 = String(snap2.result?.snapshot ?? "");
+    const childPassRef = /textbox "Child password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      snapText2,
+    )?.[1];
+    const childToggleRef = /button "Show child password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      snapText2,
+    )?.[1];
+    expect(childPassRef).toBeDefined();
+    expect(childToggleRef).toBeDefined();
+    const fillChild = await callOp(ctx.conn, "browser.fill_secret", {
+      sessionId: sid,
+      secretKey: "poc-login-wrong",
+      ref: childPassRef as string,
+      field: "password",
+    });
+    ctx.opResponses.push(fillChild.raw);
+    expect(fillChild.ok).toBe(true);
+    const showChild = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: childToggleRef as string,
+    });
+    ctx.opResponses.push(showChild.raw);
+    expect(showChild.ok).toBe(true);
+    await sleep(500);
+
+    const shotBlocked = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shotBlocked.raw);
+    expect(shotBlocked.ok).toBe(false);
+    expect(shotBlocked.code).toBe("screenshot_blocked_sensitive");
+    expect(shotBlocked.raw).not.toContain("wrong-password-for-e2e");
+
+    // Hide the child password again -> the screenshot succeeds once more
+    // (the password inputs in every capturable frame are masked, not dropped).
+    const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap3.raw);
+    const hideRef = /button "Hide child password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snap3.result?.snapshot ?? ""),
+    )?.[1];
+    expect(hideRef).toBeDefined();
+    const hideChild = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: hideRef as string,
+    });
+    ctx.opResponses.push(hideChild.raw);
+    expect(hideChild.ok).toBe(true);
+    await sleep(500);
+    const shot2 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot2.raw);
+    expect(shot2.ok).toBe(true);
+    expect(shot2.raw).not.toContain("wrong-password-for-e2e");
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Screenshot disclosure protection (ticket
 // bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba)

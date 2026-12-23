@@ -2161,15 +2161,23 @@ describe("screenshot disclosure protection", () => {
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
       await screenshot(SESSION);
-      // Only the main frame (same-origin) received the passwords.
-      const evaluatedUrls = state.evaluatedFrames.map((f) => f.url);
-      expect(evaluatedUrls).toContain("https://example.com/");
-      expect(evaluatedUrls).not.toContain("https://evil.example/iframe");
-      expect(evaluatedUrls).not.toContain("https://ads.tracker.com/pixel");
-      // Verify the argument passed to the main frame contains the passwords,
-      // and no cross-origin frame was evaluated at all.
-      for (const call of state.evaluatedFrames) {
+      // Only the main frame (same-origin) received the password VALUES in the
+      // reveal-scan argument. The mask probe evaluates every frame with NO
+      // argument (a bare () => true — no data crosses into cross-origin
+      // frames), so probe calls on cross-origin frames are fine as long as
+      // they carry no passwords.
+      const scanCalls = state.evaluatedFrames.filter(
+        (c) => (c.arg as { passwords?: string[] } | undefined)?.passwords !== undefined,
+      );
+      expect(scanCalls.length).toBeGreaterThan(0);
+      for (const call of scanCalls) {
         expect(call.url).toBe("https://example.com/");
+        expect((call.arg as { passwords: string[] }).passwords).toContain(PASSWORD);
+      }
+      for (const call of state.evaluatedFrames) {
+        if (call.url !== "https://example.com/") {
+          expect((call.arg as { passwords?: string[] } | undefined)?.passwords).toBeUndefined();
+        }
       }
     } finally {
       await closeSession(SESSION);
@@ -2255,6 +2263,344 @@ describe("screenshot disclosure protection", () => {
       await expect(screenshot(SESSION)).rejects.toMatchObject({
         code: "screenshot_blocked_sensitive",
       });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Screenshot mask frame classification (challenge-page wedged frames, ticket
+// bafyreia45kletk72gpwbyjxoycalfkh5p7tcdjq47rntjkta5otf3cfxkm)
+//
+// The fake page.screenshot below simulates Playwright's mask resolution: it
+// resolves EVERY mask locator by evaluating in the locator's frame, so a
+// wedged frame in the mask throws a raw Playwright-style error — exactly the
+// real-site failure (POST /sessions/<id>/screenshot -> 500 generic internal
+// error on the Turnstile interstitial).
+// ---------------------------------------------------------------------------
+
+describe("screenshot mask frame classification (wedged challenge frames)", () => {
+  const SESSION = "bs_open-test-1";
+  const WEDGED_ERROR =
+    "evaluate: Execution context was destroyed, most likely because of a navigation.";
+
+  interface MaskFrameSpec {
+    /** frame.url() — "" models a frame that never committed a document. */
+    url: string | (() => string);
+    /** Op behavior, like Playwright's frame.evaluate(fn, arg). */
+    evaluate: (fn: (arg?: unknown) => unknown, arg?: unknown) => Promise<unknown>;
+    /** Attachment check (default: always attached). */
+    attached?: () => boolean;
+    /** When true, evaluate never settles (a hanging frame). */
+    hanging?: boolean;
+  }
+
+  interface MaskCapture {
+    /** Recorded page.screenshot options, one entry per capture call. */
+    options: Array<Record<string, unknown>>;
+    /** When set, the capture throws this raw error (mid-capture failure). */
+    throwOnCapture?: Error;
+  }
+
+  interface MaskBrowserOut {
+    browser: Browser;
+    capture: MaskCapture;
+    /** Recorded frame.locator calls (which frames contributed mask locators). */
+    locatorCalls: Array<{ url: string; selector: string }>;
+  }
+
+  function makeMaskBrowser(frames: MaskFrameSpec[]): MaskBrowserOut {
+    const capture: MaskCapture = { options: [] };
+    const locatorCalls: Array<{ url: string; selector: string }> = [];
+    const built = frames.map((spec) => {
+      const frameUrl = () => (typeof spec.url === "function" ? spec.url() : spec.url);
+      const frame = {
+        url: frameUrl,
+        evaluate: spec.hanging
+          ? (_fn: unknown, _arg?: unknown) => new Promise<unknown>(() => {})
+          : spec.evaluate,
+        locator: (selector: string) => {
+          locatorCalls.push({ url: frameUrl(), selector });
+          // The mask locator stub carries its frame so the fake capture can
+          // simulate Playwright's per-frame mask resolution.
+          return { selector, __frame: frame };
+        },
+      };
+      return { spec, frame };
+    });
+    const page = {
+      frames: () =>
+        built
+          .filter(({ spec }) => (spec.attached ? spec.attached() : true))
+          .map(({ frame }) => frame),
+      locator: (selector: string) =>
+        selector.startsWith("aria-ref=")
+          ? {
+              evaluate: async () => ({ tag: "input", type: "password" }),
+              fill: async () => {},
+            }
+          : { ariaSnapshot: async () => '- heading "Fake"' },
+      evaluate: async (_fn: unknown, arg?: unknown) => {
+        // Document-marker stamp/check (used when a password was injected).
+        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
+          markerValue = (arg as { value: string }).value;
+          return true;
+        }
+        return typeof arg === "string" ? markerValue : undefined;
+      },
+      screenshot: async (options: Record<string, unknown>) => {
+        capture.options.push(options);
+        // Simulate Playwright mask resolution: every mask locator is
+        // resolved by evaluating in its frame — a wedged frame in the mask
+        // throws here, exactly like the real page.screenshot does.
+        for (const loc of (options.mask ?? []) as Array<{
+          __frame: {
+            evaluate: (fn: (arg?: unknown) => unknown, arg?: unknown) => Promise<unknown>;
+          };
+        }>) {
+          await loc.__frame.evaluate(() => true);
+        }
+        if (capture.throwOnCapture !== undefined) throw capture.throwOnCapture;
+        return Buffer.alloc(100, 0xab);
+      },
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+    } as unknown as Page;
+    let markerValue: string | null = null;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    const browser = {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+    return { browser, capture, locatorCalls };
+  }
+
+  /** A healthy, evaluable frame. Records reveal-scan calls (arg.passwords). */
+  function healthyFrame(scans: string[], url = "https://example.com/"): MaskFrameSpec {
+    return {
+      url,
+      evaluate: async (_fn, arg) => {
+        const request = arg as { passwords?: string[] } | undefined;
+        if (request !== undefined && "passwords" in request) {
+          scans.push("scan");
+          return { found: false };
+        }
+        return true; // mask probe
+      },
+    };
+  }
+
+  /** The wedged Turnstile-widget shape: never committed, every evaluate fails. */
+  function wedgedFrame(): MaskFrameSpec {
+    return {
+      url: "",
+      evaluate: async () => {
+        throw new Error(WEDGED_ERROR);
+      },
+    };
+  }
+
+  test("a wedged never-committed frame is skipped from the mask and the screenshot succeeds (Turnstile case)", async () => {
+    const scans: string[] = [];
+    const { browser, capture, locatorCalls } = makeMaskBrowser([
+      healthyFrame(scans),
+      wedgedFrame(),
+    ]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      expect(capture.options.length).toBeGreaterThan(0);
+      for (const opts of capture.options) {
+        // Only the healthy frame contributed mask locators (2 selectors).
+        expect((opts.mask as unknown[]).length).toBe(2);
+        expect(opts.maskColor).toBe("#000000");
+      }
+      // The wedged frame's locators were never built.
+      expect(locatorCalls.some((c) => c.url === "")).toBe(false);
+      expect(locatorCalls.length).toBe(2);
+      expect(sessionCount()).toBe(1); // succeeded, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("every capturable frame keeps both mask locators (masking is not weakened)", async () => {
+    const scans: string[] = [];
+    const { browser, capture, locatorCalls } = makeMaskBrowser([
+      healthyFrame(scans),
+      healthyFrame(scans, "https://example.com/child"),
+      healthyFrame(scans, "https://other.example/widget"), // cross-origin frame is masked too
+    ]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      for (const opts of capture.options) {
+        // 3 frames x 2 selectors = 6 mask locators.
+        expect((opts.mask as unknown[]).length).toBe(6);
+      }
+      const childSelectors = locatorCalls
+        .filter((c) => c.url === "https://example.com/child")
+        .map((c) => c.selector);
+      expect(childSelectors).toEqual([
+        'input[type="password"]',
+        'input[autocomplete*="password" i]',
+      ]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a committed-but-unevaluable frame fails closed with a sanitized screenshot_unmaskable error", async () => {
+    const stuck: MaskFrameSpec = {
+      url: "https://example.com/widget",
+      evaluate: async () => {
+        throw new Error(WEDGED_ERROR);
+      },
+    };
+    const { browser, capture } = makeMaskBrowser([healthyFrame([]), stuck]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const err = await screenshot(SESSION).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("screenshot_unmaskable");
+      // Sanitized: the raw Playwright error text must not leak.
+      expect((err as Error).message).not.toContain("Execution context");
+      expect((err as Error).message).not.toContain("example.com");
+      // The capture never ran (fail closed BEFORE capturing).
+      expect(capture.options.length).toBe(0);
+      expect(sessionCount()).toBe(1); // refused, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a raw capture error (frame context destroyed mid-capture) is wrapped, never a generic internal error", async () => {
+    const { browser, capture } = makeMaskBrowser([healthyFrame([])]);
+    capture.throwOnCapture = new Error(
+      'page.screenshot: Execution context was destroyed; page content: "secret page text"',
+    );
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const err = await screenshot(SESSION).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("screenshot_unmaskable");
+      expect((err as Error).message).not.toContain("secret page text");
+      expect((err as Error).message).not.toContain("Execution context");
+      expect(capture.options.length).toBe(1); // the capture was attempted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a frame that detached before the mask build is skipped and the screenshot succeeds", async () => {
+    let listings = 0;
+    const detached: MaskFrameSpec = {
+      url: "",
+      attached: () => {
+        listings += 1;
+        return listings === 1; // present in the first listing, gone on re-check
+      },
+      evaluate: async () => {
+        throw new Error("frame detached");
+      },
+    };
+    const { browser, capture } = makeMaskBrowser([healthyFrame([]), detached]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      expect(capture.options.length).toBeGreaterThan(0);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an empty page.frames() list fails closed with screenshot_unmaskable (no fill, so no scan gate)", async () => {
+    const { browser } = makeMaskBrowser([]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const err = await screenshot(SESSION).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("screenshot_unmaskable");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a hanging never-committed frame is skipped after the bounded probe (no hang, no taint)", async () => {
+    const hanging: MaskFrameSpec = { url: "", hanging: true, evaluate: async () => true };
+    const { browser, capture, locatorCalls } = makeMaskBrowser([healthyFrame([]), hanging]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const started = Date.now();
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      // Bounded: the probe gives up long before the 60s capture timeout.
+      expect(Date.now() - started).toBeLessThan(30_000);
+      expect(capture.options.length).toBeGreaterThan(0);
+      expect(locatorCalls.some((c) => c.url === "")).toBe(false);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("artifact path: screenshotArtifact succeeds on the wedged-frame page and stores the capture (ordering preserved)", async () => {
+    const scans: string[] = [];
+    const { browser, capture } = makeMaskBrowser([healthyFrame(scans), wedgedFrame()]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const { artifact } = await screenshotArtifact(SESSION);
+      expect(artifact.mimeType).toBe("image/jpeg");
+      expect(artifact.byteLength).toBe(100);
+      expect(capture.options.length).toBe(1);
+      expect(artifactStore.artifactCount(SESSION)).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("with an injected password, pre/post reveal scans still run on capturable frames while the wedged frame is skipped", async () => {
+    const scans: string[] = [];
+    const { browser, capture, locatorCalls } = makeMaskBrowser([
+      healthyFrame(scans),
+      wedgedFrame(),
+    ]);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: "hunter2-wedged-frame",
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.filled).toEqual(["password"]);
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
+      // Pre-capture + post-capture TOCTOU scan ran on the healthy frame only.
+      expect(scans).toEqual(["scan", "scan"]);
+      // The wedged frame never got a mask locator and never got the scan.
+      expect(locatorCalls.some((c) => c.url === "")).toBe(false);
+      expect(capture.options.length).toBeGreaterThan(0);
+      const firstMask = capture.options[0]?.mask as unknown[] | undefined;
+      expect(firstMask?.length).toBe(2);
     } finally {
       await closeSession(SESSION);
     }

@@ -1045,6 +1045,44 @@ describe("browser.screenshot", () => {
       stack.navigator.failScreenshotCode = null;
     }
   });
+
+  test("a navigator screenshot_unmaskable answer maps to the structured op error (inline path)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failScreenshotCode = "screenshot_unmaskable";
+    try {
+      const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("screenshot_unmaskable");
+      // No secret material, no navigator-internal message in the error frame.
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+      expect(JSON.stringify(res)).not.toContain("internal error");
+      // The session survives the refusal (the op failed, the session did not).
+      const after = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
+      expect(after.type).toBe(MESSAGE_TYPE.RESULT);
+    } finally {
+      stack.navigator.failScreenshotCode = null;
+    }
+  });
+
+  test("screenshot_unmaskable maps through on the descriptor path too", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      {
+        helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+      },
+    );
+    const opened = await openSession(stack);
+    stack.navigator.failScreenshotCode = "screenshot_unmaskable";
+    try {
+      const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("screenshot_unmaskable");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failScreenshotCode = null;
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
