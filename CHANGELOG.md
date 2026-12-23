@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.4](https://github.com/AngerHuman/Muzzle/compare/v0.7.3...v0.7.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* remove browser allowlist and env duplication ([46a9d51](https://github.com/AngerHuman/Muzzle/commit/46a9d5163be7743004687139300d9c655241722d))
+* remove browser allowlist and env duplication ([5303026](https://github.com/AngerHuman/Muzzle/commit/53030264146d4078d85f2b29ab150f3425b3dbcc))
+
 ## [0.7.3](https://github.com/AngerHuman/Muzzle/compare/v0.7.2...v0.7.3) (2026-12-22)
 
 
