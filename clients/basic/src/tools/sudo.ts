@@ -46,6 +46,7 @@ import {
   Max,
   MaxLength,
   Min,
+  STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
 import { type Api, ApiTransportError } from "../api";
@@ -128,7 +129,7 @@ class SudoExecInputDto extends Validator implements SudoExecInput {
   timeoutMs?: number;
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: "arguments must be an object",
   };
 }

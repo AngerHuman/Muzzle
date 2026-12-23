@@ -23,6 +23,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
 import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
@@ -176,6 +177,8 @@ class SudoGrantPayloadDto extends Validator {
   @Min(0)
   @IsInt()
   exp: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /**

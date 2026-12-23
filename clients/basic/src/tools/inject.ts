@@ -5,6 +5,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
 import { Tool } from ".";
@@ -51,7 +52,7 @@ class InjectInputDto extends Validator implements InjectInput {
   cwd?: string;
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: "arguments must be an object",
   };
 }

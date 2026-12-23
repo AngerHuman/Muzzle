@@ -13,6 +13,7 @@ import {
   SOURCE_NAME_RE,
 } from "@muzzle/protocol";
 import {
+  type CompileOptions,
   Default,
   IsBoolean,
   IsEnum,
@@ -22,6 +23,7 @@ import {
   Matches,
   Max,
   Min,
+  STRICT_VALIDATE_OPTIONS,
   Type,
   ValidateNested,
   Validator,
@@ -100,6 +102,20 @@ class SourceCreateBaseDto extends Validator {
   @Type(() => DefaultModesDto)
   @Default(() => ({ ...DEFAULT_SOURCE_MODES }))
   defaultModes: DefaultModesDto;
+
+  // `kind`, `baseUrl` and `config` are validated separately by parseKind /
+  // parseBaseUrlFor / parseConfigFor (driver-schema-aware); declared here so
+  // the strict unknownKeys policy does not reject them as unknown keys.
+  @IsOptional()
+  kind?: unknown;
+
+  @IsOptional()
+  baseUrl?: unknown;
+
+  @IsOptional()
+  config?: unknown;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 function parseBaseUrl(value: unknown): string | null {

@@ -323,14 +323,24 @@ describe("execd UDS server", () => {
     expect(executor.state.execCalls).toHaveLength(0);
   });
 
-  test("the grant DTO rebuilds the envelope and strips unknown keys", async () => {
+  test("the grant DTO rejects unknown keys (SSOT P0 F02)", async () => {
     if (!linux) return;
     const { socketPath, executor } = await start();
     const socket = await open(socketPath);
-    // Nested DTO validation strips unknown keys; the stub proves what the executor received.
-    const envelope = { payloadB64: "", sigB64: "", extra: "stripped" };
+    // Strict DTO validation rejects unknown keys; the executor never sees the call.
+    const envelope = { payloadB64: "", sigB64: "", extra: "rejected" };
     const { frame } = await request(socket, { id: 300, op: "exec", params: { grant: envelope } });
-    expect(frame).toMatchObject({ id: 300, ok: true, result: EXEC_RESULT });
+    expect(frame).toMatchObject({ id: 300, ok: false, code: "bad_request" });
+    expect(executor.state.execCalls).toHaveLength(0);
+  });
+
+  test("the grant DTO rebuilds the envelope from declared fields only", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+    const envelope = { payloadB64: "", sigB64: "" };
+    const { frame } = await request(socket, { id: 301, op: "exec", params: { grant: envelope } });
+    expect(frame).toMatchObject({ id: 301, ok: true, result: EXEC_RESULT });
     expect(executor.state.execCalls).toHaveLength(1);
     expect(executor.state.execCalls[0]?.envelope).toEqual({ payloadB64: "", sigB64: "" });
   });

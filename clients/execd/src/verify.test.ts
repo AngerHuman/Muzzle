@@ -381,15 +381,30 @@ describe("verifyGrant", () => {
       cwd: "/",
       iat: NOW_SEC - 1,
       exp: NOW_SEC + 59, // TTL 60 = the host ceiling
-    }) as SudoGrantPayload & { extraUnknownKey: string };
-    claim.extraUnknownKey = "ignored";
+    });
     const outcome = verifyGrant(input(keys, sign(claim, keys.privateKey), { callerUid: 1 }));
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("expected a verified grant");
-    // A newer Hub may add fields: the signature covers payloadB64 byte-for-byte,
-    // so the outcome carries the signed claim verbatim, undeclared fields included.
     expect(outcome.payload).toEqual(claim);
-    expect((outcome.payload as unknown as Record<string, unknown>).extraUnknownKey).toBe("ignored");
+  });
+
+  test("rejects a grant payload with unknown keys (SSOT P0 F02)", () => {
+    const keys = makeKeys();
+    const claim = payload({
+      kid: keys.kid,
+      callerUid: 1,
+      runAsUid: 0,
+      runAsGid: 0,
+      timeoutMs: 1_000,
+      maxOutputBytes: 1024,
+      argv: [],
+      cwd: "/",
+      iat: NOW_SEC - 1,
+      exp: NOW_SEC + 59,
+    }) as SudoGrantPayload & { extraUnknownKey: string };
+    claim.extraUnknownKey = "must-be-rejected";
+    const outcome = verifyGrant(input(keys, sign(claim, keys.privateKey), { callerUid: 1 }));
+    expect(outcome.ok).toBe(false);
   });
 
   test("finds the pinned key by kid across a rotation window (the second key verifies)", () => {

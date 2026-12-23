@@ -9,4 +9,4 @@ export type {
   ValidationOptions,
   ValidationResult,
 } from "./types";
-export { Validator, type ValidatorClass } from "./validator";
+export { STRICT_VALIDATE_OPTIONS, Validator, type ValidatorClass } from "./validator";

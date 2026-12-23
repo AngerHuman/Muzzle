@@ -33,6 +33,7 @@ import {
   IsString,
   Matches,
   MaxBytes,
+  STRICT_VALIDATE_OPTIONS,
   Trim,
   Type,
   ValidateNested,
@@ -129,12 +130,14 @@ class SecretUriDto {
 class UrisFieldDto extends Validator {
   @IsArrayOf(() => SecretUriDto, urisArray)
   uris: SecretUriDto[];
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /**
- * `modes` keeps the default "strip" policy for unknown keys (the wire shape
- * predates the vocabulary and stays tolerant), unlike sources' `defaultModes`,
- * which rejects them.
+ * `modes` rejects unknown keys (SSOT P0 F02): a typo like `injects` instead of
+ * `inject` must fail loudly rather than silently dropping a policy restriction.
+ * Strictness is inherited from the parent envelope's `unknownKeys: "reject"`.
  */
 class SecretModesDto {
   @IsBoolean(MODES_MESSAGE)
@@ -156,7 +159,7 @@ class TextSecretDataDto extends Validator {
   value: string;
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: DATA_OBJECT_MESSAGE,
   };
 }
@@ -179,7 +182,7 @@ class LoginSecretDataDto extends Validator {
   uris?: SecretUriDto[];
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: DATA_OBJECT_MESSAGE,
   };
 }
@@ -210,7 +213,7 @@ class CardSecretDataDto extends Validator {
   code?: string;
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: DATA_OBJECT_MESSAGE,
   };
 }
@@ -220,6 +223,8 @@ class SecretValueDto extends Validator {
   @IsNotEmpty(SECRET_VALUE_REQUIRED)
   @IsString(SECRET_VALUE_REQUIRED)
   value: string;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class SecretCreateEnvelopeDto extends Validator {
@@ -250,6 +255,17 @@ class SecretCreateEnvelopeDto extends Validator {
   @IsNullable()
   @IsOptional()
   note?: string | null;
+
+  // `data` and `value` are validated separately by validateSecretData /
+  // validateSecretValue (type-specific DTOs); declared here so the strict
+  // unknownKeys policy does not reject them as unknown keys.
+  @IsOptional()
+  data?: Record<string, unknown>;
+
+  @IsOptional()
+  value?: unknown;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** The secret key shape: trimmed, then `KEY_RE`. Null means "invalid". */
@@ -258,6 +274,8 @@ class SecretKeyDto extends Validator {
   @Trim()
   @IsString()
   key: string;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /**
@@ -280,19 +298,26 @@ function readUris(value: unknown): { uri: string; match: UriMatch }[] {
 
 /** Validates a `data` payload against its secret type; throws 422 on any violation. */
 export function validateSecretData(type: SecretType, raw: unknown): SecretData {
+  // Strip a redundant `type` key from the data payload: the authoritative type
+  // is the first argument, and the strict data DTOs reject unknown keys.
+  let dataRaw = raw;
+  if (isRecord(raw) && "type" in raw) {
+    const { type: _redundant, ...rest } = raw;
+    dataRaw = rest;
+  }
   let data: SecretData;
   switch (type) {
     case "text":
     case "note":
-      data = { type, ...parseDto(TextSecretDataDto, raw) };
+      data = { type, ...parseDto(TextSecretDataDto, dataRaw) };
       break;
     case "login": {
-      const { uris, ...rest } = parseDto(LoginSecretDataDto, raw);
+      const { uris, ...rest } = parseDto(LoginSecretDataDto, dataRaw);
       data = { type, ...rest, ...(uris !== undefined && uris.length > 0 ? { uris } : {}) };
       break;
     }
     case "card":
-      data = { type, ...parseDto(CardSecretDataDto, raw) };
+      data = { type, ...parseDto(CardSecretDataDto, dataRaw) };
       break;
     case "custom":
       // A custom secret is a pointer at a provider item whose type is not in
@@ -358,7 +383,7 @@ export function validateSecretCreate(body: Record<string, unknown>): ValidatedSe
     // Legacy shorthand: a flat value is the single `value` field — only
     // text/note have one; login/card answer with their missing required field.
     const value = validateSecretValue(body.value);
-    data = validateSecretData(dto.type, { type: dto.type, value });
+    data = validateSecretData(dto.type, { value });
   }
 
   return {

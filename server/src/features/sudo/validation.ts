@@ -33,6 +33,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  STRICT_VALIDATE_OPTIONS,
   Transform,
   Trim,
   type ValidationIssue,
@@ -210,6 +211,8 @@ class SudoRequestParamsDto extends Validator {
   @IsString(REQUEST_ID_MESSAGE)
   @IsOptional()
   requestId?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** The `sudo.status` op params: one request id, scoped to the calling exclave. */
@@ -218,6 +221,8 @@ class SudoStatusParamsDto extends Validator {
   @IsNotEmpty(REQUEST_ID_MESSAGE)
   @IsString(REQUEST_ID_MESSAGE)
   requestId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** The `sudo.report` op params: the audit half of the request lifecycle. */
@@ -260,6 +265,8 @@ class SudoReportParamsDto extends Validator {
   @IsString(OUTPUT_SHA_MESSAGE)
   @IsNullable()
   outputSha256: string | null;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** The `PATCH /api/exclaves/:id/sudo` body: every field optional, `policy` gated to `always`. */
@@ -271,6 +278,8 @@ class SudoPolicyPatchDto extends Validator {
   @IsEnum(SUDO_POLICIES, POLICY_MESSAGE)
   @IsOptional()
   policy?: SudoPolicy;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** The `POST .../sudo/revoke` body: `killInFlight` optional, default true. */
@@ -280,6 +289,8 @@ class SudoRevokeBodyDto extends Validator {
   @IsBoolean(KILL_MESSAGE)
   @Default(true)
   killInFlight: boolean;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 const TARGET_MESSAGE = `target must be one of: ${BUILD_TARGETS.join(", ")}.`;
@@ -293,6 +304,8 @@ class SudoExecdDownloadTokenParamsDto extends Validator {
   @IsString(TARGET_MESSAGE)
   @IsOptional()
   target?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 // --- public API ---------------------------------------------------------------------

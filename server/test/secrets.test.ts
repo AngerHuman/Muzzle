@@ -253,6 +253,131 @@ describe("secrets API", () => {
     expect(response.headers.get("allow")).toBe("GET, POST");
   });
 
+  describe("SSOT P0 F02: unknown keys are rejected, not silently stripped", () => {
+    test("a typo in allowedDomains (allowed_domains) is rejected, not stripped", async () => {
+      const key = `f02_domains_${crypto.randomUUID().slice(0, 8)}`;
+      const response = await ctx.api("/api/secrets", {
+        method: "POST",
+        body: JSON.stringify({
+          key,
+          value: "secret-value",
+          allowed_domains: ["example.com"], // snake_case typo
+        }),
+      });
+      expect(response.status).toBe(422);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain("allowed_domains");
+    });
+
+    test("a typo in modes (e.g. injects) is rejected, not stripped", async () => {
+      const key = `f02_modes_${crypto.randomUUID().slice(0, 8)}`;
+      const response = await ctx.api("/api/secrets", {
+        method: "POST",
+        body: JSON.stringify({
+          key,
+          value: "secret-value",
+          modes: { plain: false, injects: true, rest: true }, // "injects" typo
+        }),
+      });
+      expect(response.status).toBe(422);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain("injects");
+    });
+
+    test("an unknown top-level key on secret create is rejected", async () => {
+      const key = `f02_top_${crypto.randomUUID().slice(0, 8)}`;
+      const response = await ctx.api("/api/secrets", {
+        method: "POST",
+        body: JSON.stringify({
+          key,
+          value: "secret-value",
+          unknownField: "should-be-rejected",
+        }),
+      });
+      expect(response.status).toBe(422);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain("unknownField");
+    });
+
+    test("an unknown key in login data is rejected", async () => {
+      const key = `f02_data_${crypto.randomUUID().slice(0, 8)}`;
+      const response = await ctx.api("/api/secrets", {
+        method: "POST",
+        body: JSON.stringify({
+          key,
+          type: "login",
+          data: {
+            username: "alice",
+            password: "secret-pw",
+            pasword: "typo-field", // "pasword" typo
+          },
+        }),
+      });
+      expect(response.status).toBe(422);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain("pasword");
+    });
+
+    test("an unknown key in uris entries is rejected", async () => {
+      const key = `f02_uris_${crypto.randomUUID().slice(0, 8)}`;
+      const response = await ctx.api("/api/secrets", {
+        method: "POST",
+        body: JSON.stringify({
+          key,
+          type: "login",
+          data: {
+            username: "alice",
+            password: "secret-pw",
+            uris: [{ uri: "https://example.com", match: "exact", extra: "rejected" }],
+          },
+        }),
+      });
+      expect(response.status).toBe(422);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain("extra");
+    });
+
+    test("an unknown key on secret PATCH is rejected", async () => {
+      const key = `f02_patch_${crypto.randomUUID().slice(0, 8)}`;
+      const created = await createSecret({ key, value: "v" });
+      expect(created.response.status).toBe(201);
+      if (!created.record) return;
+
+      const response = await ctx.api(`/api/secrets/${created.record.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          allowedDomain: ["example.com"], // singular typo
+        }),
+      });
+      expect(response.status).toBe(422);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain("allowedDomain");
+
+      await ctx.api(`/api/secrets/${created.record.id}`, { method: "DELETE" });
+    });
+
+    test("a valid payload with all declared fields is accepted", async () => {
+      const key = `f02_valid_${crypto.randomUUID().slice(0, 8)}`;
+      const created = await createSecret({
+        key,
+        type: "login",
+        data: {
+          username: "alice",
+          password: "secret-pw",
+          uris: [{ uri: "https://example.com", match: "exact" }],
+        },
+        modes: { plain: false, inject: true, rest: false },
+        allowedDomains: ["example.com"],
+        allowedBins: ["curl"],
+        note: "a note",
+      });
+      expect(created.response.status).toBe(201);
+      if (created.record) {
+        await ctx.api(`/api/secrets/${created.record.id}`, { method: "DELETE" });
+      }
+    });
+  });
+
   test("a policy patch on an external secret keeps provenance and pending/missing", async () => {
     const created = await ctx.api("/api/sources", {
       method: "POST",

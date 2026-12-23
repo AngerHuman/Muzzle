@@ -254,4 +254,40 @@ describe("compile", () => {
     if (result.ok)
       expect(result.value).toEqual({ modes: { plain: false, inject: true }, tags: [] });
   });
+
+  test("SSOT P0 F02: @IsArrayOf with DTO items inherits parent unknownKeys", () => {
+    class ItemDto {
+      @IsString()
+      uri: string;
+    }
+    class Envelope {
+      @IsArrayOf(() => ItemDto)
+      items: ItemDto[];
+    }
+
+    // Default (strip): unknown keys in items are dropped.
+    const stripped = compile(Envelope)({ items: [{ uri: "https://x", extra: 1 }] });
+    expect(stripped.ok).toBe(true);
+    if (stripped.ok) expect(stripped.value.items).toEqual([{ uri: "https://x" }]);
+
+    // Parent reject: unknown keys in items are rejected (inherited).
+    const rejected = compile(Envelope, { unknownKeys: "reject" })({
+      items: [{ uri: "https://x", extra: 1 }],
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.issues[0]?.code).toBe("unknownKey");
+      expect(rejected.issues[0]?.path).toBe("items[0].extra");
+    }
+
+    // Explicit per-field override: strip even when parent rejects.
+    class OverrideEnvelope {
+      @IsArrayOf(() => ItemDto, { unknownKeys: "strip" })
+      items: ItemDto[];
+    }
+    const overridden = compile(OverrideEnvelope, { unknownKeys: "reject" })({
+      items: [{ uri: "https://x", extra: 1 }],
+    });
+    expect(overridden.ok).toBe(true);
+  });
 });

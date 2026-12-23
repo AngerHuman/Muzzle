@@ -248,6 +248,34 @@ describe("FillSecretDto", () => {
     const tooLong = FillSecretDto.validate({ expectedHost: "a".repeat(256) });
     expect(tooLong.ok).toBe(false);
   });
+
+  test("SSOT P0 F02: rejects unknown keys (e.g. fiel typo instead of field)", () => {
+    const r = FillSecretDto.validate({ ...base, ref: "e3", fiel: "password", password: "x" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.issues[0]?.code).toBe("unknownKey");
+      expect(r.issues[0]?.message).toContain("fiel");
+    }
+  });
+
+  test("SSOT P0 F02: rejects unknown keys on OpenSessionDto", () => {
+    const r = OpenSessionDto.validate({
+      sessionId: "s1",
+      exclaveId: "e1",
+      token: "a".repeat(64),
+      grantExpiresAt: 0,
+      hubBootId: "00000000-0000-0000-0000-000000000000",
+      extra: "rejected",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+  });
+
+  test("SSOT P0 F02: rejects unknown keys on ActDto", () => {
+    const r = ActDto.validate({ action: "click", ref: "e1", extra: "rejected" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+  });
 });
 
 describe("SessionPathDto", () => {
