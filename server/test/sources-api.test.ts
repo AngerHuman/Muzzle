@@ -122,6 +122,47 @@ describe("sources API default modes", () => {
     expect(unknownKey.status).toBe(422);
   });
 
+  test("SSOT P0 F02: unknown top-level keys on source create are rejected", async () => {
+    const response = await ctx.api("/api/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        ...VAULT,
+        name: "f02-unknown-top",
+        default_modes: { plain: true }, // snake_case typo
+      }),
+    });
+    expect(response.status).toBe(422);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain("default_modes");
+  });
+
+  test("SSOT P0 F02: unknown top-level keys on source PATCH are rejected", async () => {
+    const created = await createSource("f02-patch-unknown");
+    const response = await ctx.api(`/api/sources/${created.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        max_concurrent: 5, // snake_case typo
+      }),
+    });
+    expect(response.status).toBe(422);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain("max_concurrent");
+  });
+
+  test("SSOT P0 F02: unknown keys in refresh are rejected", async () => {
+    const response = await ctx.api("/api/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        ...VAULT,
+        name: "f02-refresh-unknown",
+        refresh: { mode: "op", ttlMs: 60000, extra: "rejected" },
+      }),
+    });
+    expect(response.status).toBe(422);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain("extra");
+  });
+
   test("a patch updates default modes partially and never touches secrets", async () => {
     const created = await createSource("modes-patch");
 

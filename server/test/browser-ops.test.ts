@@ -602,6 +602,40 @@ describe("browser.fill_secret", () => {
     expect(res.code).toBe("bad_request");
   });
 
+  test("SSOT P0 F02: a fiel typo instead of field is rejected, not silently stripped", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // A "fiel" typo must be rejected as an unknown key. If it were silently
+    // stripped, the fill would fall back to generic (both username+password)
+    // instead of the intended targeted single-field fill, violating field
+    // minimization.
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+      ref: "e7",
+      fiel: "username", // typo: should be "field"
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("bad_request");
+  });
+
+  test("SSOT P0 F02: an unknown key in browser.navigate params is rejected", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      ulr: "https://evil.test/", // typo: should be "url"
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("bad_request");
+  });
+
   test("fill_secret uses the live page URL, not the cached host", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");

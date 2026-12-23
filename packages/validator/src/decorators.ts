@@ -503,6 +503,9 @@ export interface ArrayOfOptions extends ValidationOptions {
   /** Reject string items containing a NUL byte (after the type/length checks). */
   itemNoNul?: boolean;
   itemNoNulMessage?: MessageText;
+  /** Unknown-key policy for DTO items (default: inherit the parent's). */
+  unknownKeys?: "strip" | "reject";
+  unknownKeyMessage?: string | ((key: string) => string);
 }
 
 export type ArrayItemType = "string" | "number" | "boolean" | (() => Constructor);
@@ -524,7 +527,11 @@ export function IsArrayOf(
   const itemMessage: MessageText = options.itemMessage ?? message;
   const runnerFor = childRunnerCache(
     () => (item as () => Constructor)(),
-    (state) => ({ unknownKeys: "strip", abortEarly: state.options.abortEarly }),
+    (state) => ({
+      unknownKeys: options.unknownKeys ?? state.options.unknownKeys ?? "strip",
+      unknownKeyMessage: options.unknownKeyMessage,
+      abortEarly: state.options.abortEarly,
+    }),
   );
   return callback((value, state) => {
     if (state.stop) return value;

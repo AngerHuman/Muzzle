@@ -18,6 +18,7 @@ import {
   IsOptional,
   IsString,
   MinLength,
+  STRICT_VALIDATE_OPTIONS,
   Type,
   ValidateNested,
   Validator,
@@ -112,6 +113,8 @@ class PrepareParamsDto extends Validator {
   @IsString({ message: CWD_SHAPE_MESSAGE })
   @IsOptional()
   cwd?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 const GRANT_ENVELOPE_MESSAGE = "`grant` must be an envelope object.";
@@ -120,7 +123,7 @@ const GRANT_CARRY_MESSAGE = "`grant` must carry payloadB64 and sigB64.";
 /**
  * The grant envelope as a nested DTO; both fields carry the exact pre-refactor
  * refusal message. Nested validation rebuilds the envelope from the two
- * declared fields and strips unknown keys.
+ * declared fields and rejects unknown keys (SSOT P0 F02).
  */
 class GrantEnvelopeDto extends Validator {
   @IsString({ message: GRANT_CARRY_MESSAGE })
@@ -128,18 +131,32 @@ class GrantEnvelopeDto extends Validator {
 
   @IsString({ message: GRANT_CARRY_MESSAGE })
   sigB64: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class ExecParamsDto extends Validator {
   @ValidateNested({ message: GRANT_ENVELOPE_MESSAGE })
   @Type(() => GrantEnvelopeDto)
   grant: SudoGrantEnvelope;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class CancelParamsDto extends Validator {
   @MinLength(1, { message: JTI_SHAPE_MESSAGE })
   @IsString({ message: JTI_SHAPE_MESSAGE })
   jti: string;
+
+  // The client sends the cancellation reason alongside the jti
+  // (`ExecdClient.cancel(jti, reason)`); it is advisory/ignored by the server
+  // but part of the wire contract, so accept a string (and still reject every
+  // other unknown key).
+  @IsString({ message: "`reason` must be a string." })
+  @IsOptional()
+  reason?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 function parseOpParams<T>(Dto: ValidatorClass<T>, params: Record<string, unknown>): T {

@@ -21,6 +21,7 @@ import {
   Max,
   MaxLength,
   Min,
+  STRICT_VALIDATE_OPTIONS,
   Transform,
   Validator,
 } from "@muzzle/validator";
@@ -225,6 +226,8 @@ class SecretParamsDto extends Validator {
   @Matches(FIELD_RE)
   @IsOptional()
   field?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 const isUnpadded = (value: unknown): boolean => typeof value === "string" && value.trim() === value;
@@ -276,6 +279,8 @@ class InjectParamsDto extends Validator {
   @IsArrayOf("string", { maxSize: MAX_ARGS })
   @IsOptional()
   args?: string[];
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 async function opSecretsList(

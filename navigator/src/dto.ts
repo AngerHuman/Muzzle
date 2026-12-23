@@ -9,6 +9,7 @@ import {
   Max,
   MaxLength,
   Min,
+  STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
 
@@ -80,12 +81,16 @@ export class OpenSessionDto extends Validator {
   @IsInt()
   @IsOptional()
   maxResultBytes?: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 export class NavigateDto extends Validator {
   @Matches(NAVIGATE_URL_RE)
   @IsString()
   url: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 export class ActDto extends Validator {
@@ -115,6 +120,8 @@ export class ActDto extends Validator {
   @IsString()
   @IsOptional()
   key?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 export class FillSecretDto extends Validator {
@@ -151,6 +158,8 @@ export class FillSecretDto extends Validator {
   @Matches(/^[a-z0-9.-]+$/, "expectedHost must be a lowercase hostname")
   @IsString()
   expectedHost: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** Path-segment DTO for /sessions/:id/* routes (structured input, not a body). */
@@ -158,19 +167,29 @@ export class SessionPathDto extends Validator {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /**
  * Body-less POST routes still run their (empty object) body through a DTO, so
  * a non-object body is rejected with 422 like any other malformed input.
  */
-export class SnapshotDto extends Validator {}
+export class SnapshotDto extends Validator {
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
 
-export class ScreenshotDto extends Validator {}
+export class ScreenshotDto extends Validator {
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
 
-export class CloseDto extends Validator {}
+export class CloseDto extends Validator {
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
 
-export class KillDto extends Validator {}
+export class KillDto extends Validator {
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
 
 /**
  * Hub startup stale-session revoke. The Hub calls this with the boot id
@@ -181,4 +200,6 @@ export class RevokeStaleDto extends Validator {
   @Matches(HUB_BOOT_ID_RE)
   @IsString()
   hubBootId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

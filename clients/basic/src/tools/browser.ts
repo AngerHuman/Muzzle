@@ -34,6 +34,7 @@ import {
   IsString,
   Matches,
   MaxLength,
+  STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
 import type { BrowserAction, BrowserScreenshotResult } from "../api";
@@ -60,7 +61,7 @@ class SessionIdDto extends Validator {
   sessionId: string;
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: ROOT_MESSAGE,
   };
 }
@@ -76,7 +77,7 @@ class NavigateDto extends Validator {
   url: string;
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: ROOT_MESSAGE,
   };
 }
@@ -110,7 +111,7 @@ class ActDto extends Validator {
   key?: string;
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: ROOT_MESSAGE,
   };
 }
@@ -135,7 +136,7 @@ class FillSecretDto extends Validator {
   field?: "username" | "password";
 
   static override readonly validateOptions: CompileOptions = {
-    abortEarly: true,
+    ...STRICT_VALIDATE_OPTIONS,
     rootMessage: ROOT_MESSAGE,
   };
 }

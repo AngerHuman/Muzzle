@@ -26,6 +26,7 @@ import {
   IsString,
   Matches,
   MaxLength,
+  STRICT_VALIDATE_OPTIONS,
   Transform,
   Validator,
 } from "@muzzle/validator";
@@ -121,6 +122,8 @@ class SessionParamsDto extends Validator {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class NavigateParamsDto extends Validator {
@@ -132,6 +135,8 @@ class NavigateParamsDto extends Validator {
   @MaxLength(2048)
   @IsString()
   url: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class ActParamsDto extends Validator {
@@ -159,6 +164,8 @@ class ActParamsDto extends Validator {
   @IsString()
   @IsOptional()
   key?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class FillSecretParamsDto extends Validator {
@@ -179,6 +186,8 @@ class FillSecretParamsDto extends Validator {
   @IsString()
   @IsOptional()
   field?: "username" | "password";
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** action/companion requirements are domain logic on top of the DTO shapes. */

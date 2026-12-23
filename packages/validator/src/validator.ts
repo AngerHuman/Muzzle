@@ -2,6 +2,16 @@ import { planFor, runPlan } from "./compiler";
 import type { CompileOptions, ValidationResult } from "./types";
 
 /**
+ * Strict validate options for policy-bearing DTOs: unknown keys are rejected,
+ * not silently stripped. A typo like `fiel` instead of `field` must fail
+ * loudly rather than silently changing security policy (SSOT P0 F02).
+ */
+export const STRICT_VALIDATE_OPTIONS: CompileOptions = {
+  abortEarly: true,
+  unknownKeys: "reject",
+};
+
+/**
  * Static-inheritance base class for DTOs. A DTO `extends Validator` and
  * inherits fully-typed `Foo.validate(input)` / `Foo.validatePartial(input)`
  * statics — no `static readonly validate = compileDto(Foo)` boilerplate.
