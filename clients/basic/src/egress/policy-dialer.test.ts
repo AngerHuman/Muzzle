@@ -42,6 +42,35 @@ describe("checkHostPort", () => {
       expect((err as PolicyError).code).toBe("bad_port");
     }
   });
+
+  test("SSOT F03: denies a port in allowedPorts but outside EGRESS_ALLOWED_PORTS", () => {
+    // Defense-in-depth: even when the grant's allowedPorts lists port 80,
+    // the dialer refuses it because 80 is not in the shared EGRESS_ALLOWED_PORTS.
+    const opts: PolicyDialerOptions = { allowedPorts: [80] };
+    try {
+      checkHostPort(opts, 80);
+      throw new Error("expected bad_port");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PolicyError);
+      expect((err as PolicyError).code).toBe("bad_port");
+    }
+  });
+
+  test("SSOT F03: denies [443, 80] grant dialing port 80", () => {
+    const opts: PolicyDialerOptions = { allowedPorts: [443, 80] };
+    expect(() => checkHostPort(opts, 443)).not.toThrow();
+    try {
+      checkHostPort(opts, 80);
+      throw new Error("expected bad_port");
+    } catch (err) {
+      expect((err as PolicyError).code).toBe("bad_port");
+    }
+  });
+
+  test("test-only allowNonEgressPorts knob skips the EGRESS_ALLOWED_PORTS check", () => {
+    const opts: PolicyDialerOptions = { allowedPorts: [8080], allowNonEgressPorts: true };
+    expect(() => checkHostPort(opts, 8080)).not.toThrow();
+  });
 });
 
 describe("dialTarget policy gate (no dial happens on denial)", () => {
@@ -106,6 +135,7 @@ describe("dialTarget dialing (test-only private knob)", () => {
     const opts: PolicyDialerOptions = {
       allowedPorts: [port],
       allowPrivateTargets: true, // test-only knob, explicit
+      allowNonEgressPorts: true, // test-only: ephemeral loopback port
       resolveAll: async () => ["127.0.0.1"],
       dialTimeoutMs: 2_000,
     };
@@ -117,6 +147,7 @@ describe("dialTarget dialing (test-only private knob)", () => {
   test("without the test-only knob the same target is denied", async () => {
     const opts: PolicyDialerOptions = {
       allowedPorts: [port],
+      allowNonEgressPorts: true, // test-only: ephemeral loopback port
       resolveAll: async () => ["127.0.0.1"],
       dialTimeoutMs: 2_000,
     };
@@ -127,6 +158,7 @@ describe("dialTarget dialing (test-only private knob)", () => {
     const opts: PolicyDialerOptions = {
       allowedPorts: [1],
       allowPrivateTargets: true,
+      allowNonEgressPorts: true, // test-only: port 1 is not in EGRESS_ALLOWED_PORTS
       resolveAll: async () => ["127.0.0.1"],
       dialTimeoutMs: 300,
     };
@@ -159,6 +191,7 @@ describe("dialTarget address fallback (R3)", () => {
     const opts: PolicyDialerOptions = {
       allowedPorts: [port],
       allowPrivateTargets: true, // test-only knob, explicit
+      allowNonEgressPorts: true, // test-only: ephemeral loopback port
       resolveAll: async () => ["127.0.0.2", "127.0.0.1"],
       dialTimeoutMs: 1_000,
     };
@@ -171,6 +204,7 @@ describe("dialTarget address fallback (R3)", () => {
     const opts: PolicyDialerOptions = {
       allowedPorts: [port],
       allowPrivateTargets: true,
+      allowNonEgressPorts: true, // test-only: ephemeral loopback port
       resolveAll: async () => ["127.0.0.2", "127.0.0.3"],
       dialTimeoutMs: 1_000,
     };

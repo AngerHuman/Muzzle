@@ -398,6 +398,7 @@ function makeManager(overrides: {
     grant: overrides.grant ?? ctx.grant,
     poolSize: overrides.poolSize ?? 2,
     allowPrivateTargets: overrides.allowPrivateTargets ?? true, // test-only: target is loopback
+    allowNonEgressPorts: true, // test-only: target is an ephemeral loopback port
     resolveAll: async () => ["127.0.0.1"],
     dialTimeoutMs: 2_000,
     ...(overrides.onStop !== undefined ? { onStop: overrides.onStop } : {}),
@@ -623,6 +624,7 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
       grant: { ...ctx.grant, sessionId },
       poolSize: 1,
       allowPrivateTargets: false,
+      allowNonEgressPorts: true, // test-only: target is an ephemeral loopback port
       resolveAll: async () => ["127.0.0.1"],
       dialTimeoutMs: 2_000,
     });

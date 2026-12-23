@@ -23,7 +23,7 @@
  */
 import dns from "node:dns";
 import net from "node:net";
-import { isPublicIp } from "@muzzle/protocol/egress-policy";
+import { EGRESS_ALLOWED_PORTS, isPublicIp } from "@muzzle/protocol/egress-policy";
 
 export type PolicyErrorCode = "bad_port" | "resolve_failed" | "dns_denied" | "dial_failed";
 
@@ -42,6 +42,13 @@ export interface PolicyDialerOptions {
   allowedPorts: number[];
   /** Test-only: skip the public-IP rule entirely. Default false. */
   allowPrivateTargets?: boolean;
+  /**
+   * Test-only: skip the EGRESS_ALLOWED_PORTS subset check on dialed ports.
+   * Default false — production always enforces the HTTPS-only invariant
+   * (SSOT F03). Unit tests that dial ephemeral loopback ports set this
+   * explicitly, the same pattern as allowPrivateTargets.
+   */
+  allowNonEgressPorts?: boolean;
   /** Per-dial connect timeout ms (bounds a blackholed address). */
   dialTimeoutMs?: number;
   /**
@@ -58,10 +65,21 @@ async function defaultResolveAll(host: string): Promise<string[]> {
 
 /**
  * Check-only policy gate (port). Throws PolicyError on denial.
+ *
+ * Two checks, in order:
+ * 1. The port must be in the configured allowedPorts (the grant's list).
+ * 2. Defense-in-depth (SSOT F03): the port must also be a member of the
+ *    shared EGRESS_ALLOWED_PORTS. A grant carrying [80] must not widen the
+ *    dialer past the HTTPS-only protocol invariant even when every boundary
+ *    DTO was bypassed. The test-only allowNonEgressPorts knob skips this
+ *    second check for ephemeral-port unit tests.
  */
 export function checkHostPort(opts: PolicyDialerOptions, port: number): void {
   if (!opts.allowedPorts.includes(port)) {
     throw new PolicyError("bad_port", `port ${port} is not allowed`);
+  }
+  if (opts.allowNonEgressPorts !== true && !EGRESS_ALLOWED_PORTS.includes(port)) {
+    throw new PolicyError("bad_port", `port ${port} is not in EGRESS_ALLOWED_PORTS`);
   }
 }
 

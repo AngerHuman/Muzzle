@@ -145,6 +145,11 @@ export interface EgressManagerOptions {
   dialTimeoutMs?: number;
   /** Test-only: skip the public-IP rule. Default false. */
   allowPrivateTargets?: boolean;
+  /**
+   * Test-only: skip the EGRESS_ALLOWED_PORTS subset check in the policy
+   * dialer. Default false. Passed through to PolicyDialerOptions.
+   */
+  allowNonEgressPorts?: boolean;
   /** Injected resolver returning ALL A/AAAA answers (tests). */
   resolveAll?: (host: string) => Promise<string[]>;
   /** Structured log sink; event names + ids only, never tokens. */
@@ -253,6 +258,9 @@ export class EgressManager {
       allowedPorts: opts.grant.allowedPorts,
       ...(opts.allowPrivateTargets !== undefined
         ? { allowPrivateTargets: opts.allowPrivateTargets }
+        : {}),
+      ...(opts.allowNonEgressPorts !== undefined
+        ? { allowNonEgressPorts: opts.allowNonEgressPorts }
         : {}),
       dialTimeoutMs: this.dialTimeoutMs,
       ...(opts.resolveAll !== undefined ? { resolveAll: opts.resolveAll } : {}),

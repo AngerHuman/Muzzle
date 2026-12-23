@@ -274,6 +274,25 @@ export function isPublicIp(ip: string): boolean {
 /** Destination ports the browser egress allows. HTTPS only. */
 export const EGRESS_ALLOWED_PORTS: readonly number[] = [443];
 
+/**
+ * Check whether a value is a valid egress allowed-ports list: a non-empty
+ * array of integers where every element is a member of EGRESS_ALLOWED_PORTS.
+ *
+ * This is the SINGLE shared predicate every grant boundary uses — the client
+ * grant DTO, the e2e grant-file DTO and the policy dialer's defense-in-depth
+ * check all call this so the HTTPS-only invariant cannot drift between
+ * layers. An empty list is invalid: the grant must allow at least the HTTPS
+ * port, and a grant that allows nothing is a malformed issuer response, not
+ * a deny-all (the Hub always issues [...EGRESS_ALLOWED_PORTS]).
+ */
+export function isEgressAllowedPorts(value: unknown): value is number[] {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  return value.every(
+    (port) =>
+      typeof port === "number" && Number.isInteger(port) && EGRESS_ALLOWED_PORTS.includes(port),
+  );
+}
+
 /** Upgrade token of the phase-1 READY handshake (HTTP Upgrade header value). */
 export const EGRESS_UPGRADE_TOKEN = "muzzle-egress-connect";
 
