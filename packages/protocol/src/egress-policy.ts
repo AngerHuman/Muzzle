@@ -459,11 +459,32 @@ export const MEDIA_ARTIFACT_ID_RE = /^[0-9a-f]{32}$/;
 /** sha256 digest shape (lowercase hex, 32 bytes). */
 export const MEDIA_SHA256_RE = /^[0-9a-f]{64}$/;
 
-/** MIME types the navigator may store as a media artifact (Phase 0: JPEG). */
-export const MEDIA_ARTIFACT_MIME_TYPES = ["image/jpeg", "image/webp", "image/png"] as const;
+/**
+ * MIME types the navigator may store as a media artifact (Phase 0: still
+ * images; Phase 1 adds the opt-in Playwright `recordVideo` .webm capture).
+ */
+export const MEDIA_ARTIFACT_MIME_TYPES = [
+  "image/jpeg",
+  "image/webp",
+  "image/png",
+  "video/webm",
+] as const;
 
-/** Hard per-artifact size cap (Phase 0 screenshot budget: 2 MiB binary). */
+/** Hard per-artifact size cap for still images (Phase 0 screenshot budget: 2 MiB binary). */
 export const MEDIA_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Hard per-artifact size cap for recorded video (Phase 1 `.webm`). Bounded
+ * SEPARATELY from the 2 MiB image cap but still within the ~25 MiB
+ * per-session quota, so one recording can never crowd out the store or the
+ * navigator's mem_limit on its own.
+ */
+export const MEDIA_MAX_VIDEO_ARTIFACT_BYTES = 20 * 1024 * 1024;
+
+/** Per-MIME hard per-artifact byte cap the ArtifactStore enforces (refuse, never truncate). */
+export function mediaMaxArtifactBytes(mimeType: string): number {
+  return mimeType === "video/webm" ? MEDIA_MAX_VIDEO_ARTIFACT_BYTES : MEDIA_MAX_ARTIFACT_BYTES;
+}
 
 /** Hard per-session artifact store quota (~25 MiB of RAM/tmpfs). */
 export const MEDIA_SESSION_QUOTA_BYTES = 25 * 1024 * 1024;
@@ -483,6 +504,7 @@ export const MEDIA_ERROR_CODES = [
   "grant_expired",
   "not_found",
   "media_stream_cap",
+  "range_not_satisfiable",
 ] as const;
 export type MediaErrorCode = (typeof MEDIA_ERROR_CODES)[number];
 
@@ -495,7 +517,118 @@ export const MEDIA_ERROR_STATUS: Record<MediaErrorCode, number> = {
   grant_expired: 410,
   not_found: 404,
   media_stream_cap: 429,
+  range_not_satisfiable: 416,
 };
+
+// ---------------------------------------------------------------------------
+// HTTP Range (RFC 9110 §14) for the media artifact routes — Phase 1
+//
+// Both artifact surfaces (the :9444 ingress `GET /media/artifacts/:id` and
+// the :9300 control-API `GET /sessions/:id/artifacts/:id`) accept an
+// optional single-range `Range` header and answer 206 with `Content-Range`,
+// `Accept-Ranges: bytes` and an exact `Content-Length`. Multi-range requests
+// and unsatisfiable ranges answer 416 with `Content-Range: bytes */total`;
+// syntactically invalid Range headers answer 400 (bad_request). The header
+// SHAPE is DTO-validated at each HTTP surface (@muzzle/validator); the
+// classification below is the shared domain logic over the validated string.
+// ---------------------------------------------------------------------------
+
+/**
+ * Charset-level shape of a Range header the media routes accept at the DTO
+ * layer: unit `bytes=` plus a spec of digits, dashes and commas. Finer
+ * classification (single vs multi, satisfiable vs not) is domain logic in
+ * resolveMediaRange below — the DTO only guarantees a well-typed string.
+ */
+export const MEDIA_RANGE_HEADER_RE = /^bytes=[0-9,-]+$/;
+
+/** Inclusive byte range [start, end] into an artifact of `total` bytes. */
+export interface MediaByteRange {
+  start: number;
+  end: number;
+}
+
+export type MediaRangeResolution =
+  | { kind: "none" }
+  | { kind: "range"; start: number; end: number }
+  | { kind: "syntax" }
+  | { kind: "multi" }
+  | { kind: "unsatisfiable" };
+
+/**
+ * Classify a (DTO-validated) Range header against a representation of
+ * `totalBytes` bytes (>= 1 — artifacts are never empty). Supports exactly the
+ * three single-range forms of RFC 9110: `bytes=start-end`, `bytes=start-` and
+ * `bytes=-suffix`. Ranges are BOUNDED by the artifact size: `end` clamps to
+ * total-1 and a suffix >= total yields the whole artifact. `bytes=0-` on an
+ * empty representation or a zero suffix is unsatisfiable (416); a
+ * last-byte-pos < first-byte-pos spec is invalid syntax (400); a comma
+ * (multi-range) is rejected as 416 per the Phase 1 contract (single range
+ * only — never a multipart/byteranges answer).
+ *
+ * This is wire semantics (packages/protocol is dependency-free), not DTO
+ * shape validation — the AGENTS.md documented exception for low-level wire
+ * framing; every HTTP surface still DTO-validates the header string first.
+ */
+export function resolveMediaRange(
+  header: string | null | undefined,
+  totalBytes: number,
+): MediaRangeResolution {
+  if (header === null || header === undefined || header === "") return { kind: "none" };
+  if (!MEDIA_RANGE_HEADER_RE.test(header)) return { kind: "syntax" };
+  const spec = header.slice("bytes=".length);
+  if (spec.includes(",")) return { kind: "multi" };
+  const dash = spec.indexOf("-");
+  if (dash === -1) return { kind: "syntax" };
+  const startText = spec.slice(0, dash);
+  const endText = spec.slice(dash + 1);
+  if (startText === "" && endText === "") return { kind: "syntax" };
+  // A total that is not a safe positive integer is a caller bug, not a range
+  // property — answer syntax (400), never let it flow into arithmetic.
+  if (!Number.isSafeInteger(totalBytes) || totalBytes < 1) return { kind: "syntax" };
+  if (startText === "") {
+    // Suffix form: bytes=-N
+    if (!/^[0-9]+$/.test(endText)) return { kind: "syntax" };
+    const suffix = Number(endText);
+    if (!Number.isSafeInteger(suffix)) return { kind: "syntax" };
+    if (suffix === 0) return { kind: "unsatisfiable" };
+    const start = suffix >= totalBytes ? 0 : totalBytes - suffix;
+    return { kind: "range", start, end: totalBytes - 1 };
+  }
+  if (!/^[0-9]+$/.test(startText)) return { kind: "syntax" };
+  const start = Number(startText);
+  if (!Number.isSafeInteger(start)) return { kind: "syntax" };
+  if (endText !== "") {
+    if (!/^[0-9]+$/.test(endText)) return { kind: "syntax" };
+    const end = Number(endText);
+    if (!Number.isSafeInteger(end)) return { kind: "syntax" };
+    if (end < start) return { kind: "syntax" };
+    if (start >= totalBytes) return { kind: "unsatisfiable" };
+    return { kind: "range", start, end: Math.min(end, totalBytes - 1) };
+  }
+  if (start >= totalBytes) return { kind: "unsatisfiable" };
+  return { kind: "range", start, end: totalBytes - 1 };
+}
+
+/** `Content-Range` value for a satisfied single range: `bytes start-end/total`. */
+export function mediaContentRange(start: number, end: number, total: number): string {
+  return `bytes ${start}-${end}/${total}`;
+}
+
+/** `Content-Range` value for a 416 answer (unsatisfiable: star slash total). */
+export function mediaUnsatisfiableContentRange(total: number): string {
+  return `bytes */${total}`;
+}
+
+/** The Range header value for one client-side range request (single range). */
+export function formatMediaRangeHeader(range: {
+  start?: number;
+  end?: number;
+  suffix?: number;
+}): string {
+  if (range.suffix !== undefined) return `bytes=-${range.suffix}`;
+  if (range.start === undefined) return "bytes=0-";
+  return range.end === undefined ? `bytes=${range.start}-` : `bytes=${range.start}-${range.end}`;
+}
 
 /**
  * A media artifact descriptor: metadata ONLY — never the bytes or their

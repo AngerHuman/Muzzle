@@ -56,6 +56,8 @@ services:
       # Allow a second concurrent session per exclave: the screenshot
       # disclosure test opens a dedicated session alongside the main one.
       MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE: "2"
+      # Phase 1: allow the recordVideo sessions the suite opens.
+      MUZZLE_BROWSER_MAX_RECORDING_SESSIONS: "2"
       # Test-only: the login target presents a cert from the e2e CA, which
       # Firefox does not trust; production targets must present valid TLS.
       # The image sets NODE_ENV=production, so the shared insecure-knob gate
@@ -83,6 +85,9 @@ services:
       NAVIGATOR_TLS_KEY: "/state/certs/navigator.key"
       NAVIGATOR_TLS_CERT: "/state/certs/navigator.crt"
       NAVIGATOR_EGRESS_INGRESS_PORT: "9444"
+      # Phase 1 (binary streaming): keep the post-close media-retention window
+      # short enough for the suite to observe its expiry (410 + wipe).
+      NAVIGATOR_MEDIA_RETENTION_MS: "20000"
     volumes:
       - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/navigator.key:/state/certs/navigator.key:ro
       - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/navigator.crt:/state/certs/navigator.crt:ro

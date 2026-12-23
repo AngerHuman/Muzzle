@@ -71,12 +71,14 @@ import {
   EGRESS_UPGRADE_TOKEN,
   type EgressGrant,
   formatConnectAuthority,
+  formatMediaRangeHeader,
   MEDIA_ARTIFACT_ID_RE,
-  MEDIA_MAX_ARTIFACT_BYTES,
   MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
   mediaArtifactPath,
+  mediaMaxArtifactBytes,
   parseConnectAuthority,
+  resolveMediaRange,
 } from "@muzzle/protocol/egress-policy";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import { spkiPinOfCertificate } from "@muzzle/protocol/x509";
@@ -87,8 +89,10 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  Matches,
   Max,
   Min,
+  STRICT_VALIDATE_OPTIONS,
   Trim,
   Validator,
 } from "@muzzle/validator";
@@ -142,7 +146,10 @@ export class FetchArtifactError extends Error {
 }
 
 export interface FetchArtifactOptions {
-  /** Hard cap on the downloaded bytes. Default MEDIA_MAX_ARTIFACT_BYTES (2 MiB). */
+  /**
+   * Hard cap on the downloaded bytes. Default: the per-MIME artifact cap
+   * (2 MiB images, 20 MiB video/webm — mediaMaxArtifactBytes).
+   */
   maxBytes?: number;
   /** Whole-request deadline ms. Default ARTIFACT_FETCH_TIMEOUT_MS. */
   timeoutMs?: number;
@@ -151,26 +158,65 @@ export interface FetchArtifactOptions {
 }
 
 /**
- * Download one media artifact from the navigator ingress (:9444) with the
- * session grant — the SAME per-stream TLS + SPKI pin + grant headers as the
- * READY pool (defaultDialIngress), then a header-only
- * `GET /media/artifacts/:id`. Validates the status (200), Content-Length and
- * Content-Type against the descriptor, enforces maxBytes while streaming the
- * body, and verifies the sha256 of the received bytes. Returns the raw bytes.
- *
- * Failures are structured FetchArtifactErrors (code + HTTP status) and never
- * leak the grant token or the bytes. Exported standalone so the e2e driver
- * and tests can fetch without a running pool.
+ * One client-side Range request (RFC 9110 single range, Phase 1):
+ * `{start, end?}` → `bytes=start-end`/`bytes=start-`, or `{suffix}` →
+ * `bytes=-suffix`. Validated by ArtifactRangeSpecDto; the satisfiability
+ * against the descriptor's byteLength is resolved with the shared
+ * resolveMediaRange before dialing.
  */
-export async function fetchArtifactBytes(
-  grant: EgressGrant,
-  artifact: MediaArtifactDescriptor,
-  opts: FetchArtifactOptions = {},
-): Promise<Buffer> {
-  const maxBytes = opts.maxBytes ?? MEDIA_MAX_ARTIFACT_BYTES;
-  // Fail closed BEFORE dialing: the artifactId rides into the request path
-  // and the sha256 is a comparison value — both must be well-formed, else a
-  // malformed/hostile descriptor is never dialed (review fix).
+export interface ArtifactRangeSpec {
+  start?: number;
+  end?: number;
+  suffix?: number;
+}
+
+/** DTO for the structured range spec (AGENTS.md: Validator, not handwritten checks). */
+class ArtifactRangeSpecDto extends Validator {
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  start?: number;
+
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  end?: number;
+
+  @Min(1)
+  @IsInt()
+  @IsOptional()
+  suffix?: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/** Content-Range response header shape (wire input — DTO-validated before parsing). */
+const CONTENT_RANGE_RE = /^bytes (\d+)-(\d+)\/(\d+)$/;
+
+class ContentRangeHeaderDto extends Validator {
+  @Matches(CONTENT_RANGE_RE)
+  @IsString()
+  value: string;
+}
+
+/** The result of one range fetch: the slice plus the range it covers. */
+export interface FetchArtifactRangeResult {
+  data: Buffer;
+  /** Inclusive start of the returned slice within the artifact. */
+  start: number;
+  /** Inclusive end of the returned slice within the artifact. */
+  end: number;
+  /** Total artifact length (the Content-Range total). */
+  total: number;
+}
+
+/**
+ * Validate the descriptor shape before any dial (shared by the whole-artifact
+ * and range fetches): artifactId/sha256 shapes, byteLength integer in range,
+ * per-MIME cap. Throws a structured FetchArtifactError; never dials on a
+ * malformed/hostile descriptor.
+ */
+function validateArtifactDescriptor(artifact: MediaArtifactDescriptor, maxBytes: number): void {
   if (!MEDIA_ARTIFACT_ID_RE.test(artifact.artifactId)) {
     throw new FetchArtifactError(
       "bad_descriptor",
@@ -181,7 +227,6 @@ export async function fetchArtifactBytes(
   if (!MEDIA_SHA256_RE.test(artifact.sha256)) {
     throw new FetchArtifactError("bad_descriptor", 0, "artifact descriptor has a malformed sha256");
   }
-  // Fail closed BEFORE dialing: a descriptor over the cap is refused locally.
   if (!Number.isInteger(artifact.byteLength) || artifact.byteLength < 1) {
     throw new FetchArtifactError("bad_descriptor", 0, "artifact descriptor has a bad byteLength");
   }
@@ -192,6 +237,71 @@ export async function fetchArtifactBytes(
       `artifact declares ${artifact.byteLength} bytes, over the ${maxBytes}-byte cap`,
     );
   }
+}
+
+/**
+ * Resolve a range spec against the artifact length: DTO-validates the spec,
+ * then the shared resolveMediaRange classifies/clamps it. Returns the
+ * inclusive [start, end] to expect, or throws (unsatisfiable → 416 locally,
+ * never dialed; malformed → bad_descriptor).
+ */
+function resolveRangeSpec(
+  spec: ArtifactRangeSpec,
+  totalBytes: number,
+): { start: number; end: number } {
+  const parsed = ArtifactRangeSpecDto.validate(spec);
+  if (!parsed.ok) {
+    throw new FetchArtifactError("bad_descriptor", 0, "malformed range spec");
+  }
+  const { start, end, suffix } = parsed.value;
+  // Cross-field shape rules (domain logic on the DTO-validated fields):
+  // suffix is exclusive with start/end; end requires start; at least one
+  // field must be present.
+  if (suffix !== undefined && (start !== undefined || end !== undefined)) {
+    throw new FetchArtifactError("bad_descriptor", 0, "range spec mixes suffix with start/end");
+  }
+  if (start === undefined && (end !== undefined || suffix === undefined)) {
+    throw new FetchArtifactError("bad_descriptor", 0, "range spec needs start or suffix");
+  }
+  if (end !== undefined && start === undefined) {
+    throw new FetchArtifactError("bad_descriptor", 0, "range end requires start");
+  }
+  const resolution = resolveMediaRange(formatMediaRangeHeader(parsed.value), totalBytes);
+  if (resolution.kind !== "range") {
+    throw new FetchArtifactError(
+      resolution.kind === "unsatisfiable" ? "range_not_satisfiable" : "bad_descriptor",
+      resolution.kind === "unsatisfiable" ? 416 : 0,
+      `range spec is ${resolution.kind} for a ${totalBytes}-byte artifact`,
+    );
+  }
+  return { start: resolution.start, end: resolution.end };
+}
+
+/**
+ * Core artifact download over one fresh pinned-TLS media connection:
+ * header-only `GET /media/artifacts/:id` (+ optional single Range header),
+ * with the same grant headers as the READY pool. Without a range spec the
+ * answer must be 200 with the whole artifact (sha256-verified). With a range
+ * spec the answer must be 206 whose Content-Range/Content-Length exactly
+ * match the locally resolved range — a partial range CANNOT verify the
+ * whole-artifact sha256, so the sha is only checked when the range covers the
+ * whole artifact (or when the server ignored the Range and answered 200,
+ * in which case the whole body is verified and sliced locally).
+ */
+async function fetchArtifactRequest(
+  grant: EgressGrant,
+  artifact: MediaArtifactDescriptor,
+  opts: FetchArtifactOptions,
+  rangeSpec?: ArtifactRangeSpec,
+): Promise<FetchArtifactRangeResult> {
+  const maxBytes = opts.maxBytes ?? mediaMaxArtifactBytes(artifact.mimeType);
+  // Fail closed BEFORE dialing: the artifactId rides into the request path
+  // and the sha256 is a comparison value — both must be well-formed, else a
+  // malformed/hostile descriptor is never dialed (review fix).
+  validateArtifactDescriptor(artifact, maxBytes);
+  // Resolve (and locally bound-check) the range before dialing.
+  const expected =
+    rangeSpec === undefined ? null : resolveRangeSpec(rangeSpec, artifact.byteLength);
   if (Date.now() >= grant.grantExpiresAt) {
     throw new FetchArtifactError("grant_expired", 410);
   }
@@ -199,7 +309,7 @@ export async function fetchArtifactBytes(
   // The media GET is Connection: close — the dialed socket is single-use.
   const sock = await dial(grant);
   try {
-    return await new Promise<Buffer>((resolve, reject) => {
+    return await new Promise<FetchArtifactRangeResult>((resolve, reject) => {
       let settled = false;
       const fail = (err: FetchArtifactError): void => {
         if (settled) return;
@@ -207,6 +317,7 @@ export async function fetchArtifactBytes(
         clearTimeout(timer);
         reject(err);
       };
+      const rangeHeader = rangeSpec === undefined ? undefined : formatMediaRangeHeader(rangeSpec);
       // Bun note (same as phase 1): createConnection is honored only with NO
       // agent option; the unique fake host keeps the global agent key unique
       // and the real ingress authority rides in the explicit Host header.
@@ -222,6 +333,7 @@ export async function fetchArtifactBytes(
           [EGRESS_HEADER_EXCLAVE_ID]: grant.exclaveId,
           [EGRESS_HEADER_HUB_BOOT_ID]: grant.hubBootId,
           [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(grant.grantExpiresAt),
+          ...(rangeHeader !== undefined ? { Range: rangeHeader } : {}),
           Connection: "close",
         },
         createConnection: () => sock,
@@ -232,14 +344,107 @@ export async function fetchArtifactBytes(
       timer.unref?.();
       req.on("response", (res) => {
         const status = res.statusCode ?? 0;
-        if (status !== 200) {
-          const codeHeader = res.headers[EGRESS_HEADER_ERROR];
-          const code = typeof codeHeader === "string" ? codeHeader : `http_${status}`;
-          res.resume();
-          fail(new FetchArtifactError(code, status));
+        const codeHeader = res.headers[EGRESS_HEADER_ERROR];
+        const errorCode = typeof codeHeader === "string" ? codeHeader : `http_${status}`;
+        if (status === 206) {
+          // Partial content: only valid in answer to a range request.
+          if (expected === null) {
+            res.resume();
+            fail(new FetchArtifactError("bad_response", status));
+            return;
+          }
+          const contentRange = res.headers["content-range"];
+          const parsedRange =
+            typeof contentRange === "string"
+              ? ContentRangeHeaderDto.validate({ value: contentRange })
+              : null;
+          if (parsedRange === null || !parsedRange.ok) {
+            res.resume();
+            fail(new FetchArtifactError("bad_content_range", status));
+            return;
+          }
+          const m = CONTENT_RANGE_RE.exec(parsedRange.value.value);
+          const rStart = m !== null ? Number(m[1]) : -1;
+          const rEnd = m !== null ? Number(m[2]) : -1;
+          const rTotal = m !== null ? Number(m[3]) : -1;
+          if (
+            rTotal !== artifact.byteLength ||
+            rStart !== expected.start ||
+            rEnd !== expected.end
+          ) {
+            res.resume();
+            fail(new FetchArtifactError("bad_content_range", status));
+            return;
+          }
+          const contentLength = res.headers["content-length"];
+          const sliceLen = expected.end - expected.start + 1;
+          if (contentLength !== String(sliceLen)) {
+            res.resume();
+            fail(new FetchArtifactError("bad_content_length", status));
+            return;
+          }
+          const contentType = res.headers["content-type"];
+          if (contentType !== artifact.mimeType) {
+            res.resume();
+            fail(new FetchArtifactError("bad_mime", status));
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on("data", (chunk: Buffer) => {
+            if (settled) return;
+            total += chunk.length;
+            if (total > sliceLen) {
+              fail(
+                new FetchArtifactError(
+                  "oversize",
+                  status,
+                  `range body exceeded the ${sliceLen}-byte range length`,
+                ),
+              );
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const body = Buffer.concat(chunks);
+            if (body.length !== sliceLen) {
+              reject(new FetchArtifactError("bad_length", status));
+              return;
+            }
+            // A partial range cannot verify the whole-artifact sha256 — the
+            // sha is checked only when the range covers the entire artifact.
+            if (expected.start === 0 && expected.end === artifact.byteLength - 1) {
+              const sha256 = createHash("sha256").update(body).digest("hex");
+              if (sha256 !== artifact.sha256) {
+                reject(new FetchArtifactError("sha_mismatch", status));
+                return;
+              }
+            }
+            resolve({
+              data: body,
+              start: expected.start,
+              end: expected.end,
+              total: artifact.byteLength,
+            });
+          });
+          res.on("error", () => {
+            fail(new FetchArtifactError("transport", status));
+          });
           return;
         }
-        // Validate the framing against the descriptor before reading the body.
+        if (status !== 200) {
+          res.resume();
+          fail(new FetchArtifactError(errorCode, status));
+          return;
+        }
+        // 200: whole artifact (either no range was sent, or the server ignored
+        // the Range header — in both cases the full body is sha256-verified and
+        // a requested range is sliced locally).
         const contentLength = res.headers["content-length"];
         if (contentLength !== String(artifact.byteLength)) {
           res.resume();
@@ -282,7 +487,21 @@ export async function fetchArtifactBytes(
             reject(new FetchArtifactError("sha_mismatch", status));
             return;
           }
-          resolve(body);
+          if (expected !== null) {
+            resolve({
+              data: body.subarray(expected.start, expected.end + 1),
+              start: expected.start,
+              end: expected.end,
+              total: artifact.byteLength,
+            });
+            return;
+          }
+          resolve({
+            data: body,
+            start: 0,
+            end: artifact.byteLength - 1,
+            total: artifact.byteLength,
+          });
         });
         res.on("error", () => {
           fail(new FetchArtifactError("transport", status));
@@ -304,6 +523,46 @@ export async function fetchArtifactBytes(
     // server also answers Connection: close).
     sock.destroy();
   }
+}
+
+/**
+ * Download one media artifact from the navigator ingress (:9444) with the
+ * session grant — the SAME per-stream TLS + SPKI pin + grant headers as the
+ * READY pool (defaultDialIngress), then a header-only
+ * `GET /media/artifacts/:id`. Validates the status (200), Content-Length and
+ * Content-Type against the descriptor, enforces maxBytes while streaming the
+ * body, and verifies the sha256 of the received bytes. Returns the raw bytes.
+ *
+ * Failures are structured FetchArtifactErrors (code + HTTP status) and never
+ * leak the grant token or the bytes. Exported standalone so the e2e driver
+ * and tests can fetch without a running pool.
+ */
+export async function fetchArtifactBytes(
+  grant: EgressGrant,
+  artifact: MediaArtifactDescriptor,
+  opts: FetchArtifactOptions = {},
+): Promise<Buffer> {
+  const result = await fetchArtifactRequest(grant, artifact, opts);
+  return result.data;
+}
+
+/**
+ * Download ONE single range of a media artifact (Phase 1, RFC 9110): sends
+ * `Range: bytes=...` on the same header-only grant-authenticated media GET and
+ * expects a 206 whose Content-Range/Content-Length exactly match the resolved
+ * range. A 200 answer (server ignored the Range) is sha256-verified as the whole
+ * artifact and sliced locally. A partial range cannot verify the
+ * whole-artifact sha256 — it is only checked when the range covers the whole
+ * artifact. Bounds are validated locally against the descriptor BEFORE dialing
+ * (unsatisfiable → range_not_satisfiable without any dial).
+ */
+export async function fetchArtifactRangeBytes(
+  grant: EgressGrant,
+  artifact: MediaArtifactDescriptor,
+  range: ArtifactRangeSpec,
+  opts: FetchArtifactOptions = {},
+): Promise<FetchArtifactRangeResult> {
+  return fetchArtifactRequest(grant, artifact, opts, range);
 }
 /** Phase-2 request-head cap: a CONNECT line + Host header are tiny. */
 export const PHASE2_MAX_HEADER_SIZE = 8192;
@@ -586,23 +845,56 @@ export class EgressManager {
         dialIngress: this.dialIngress,
       });
     } catch (err) {
-      if (err instanceof PinMismatchError) {
-        // Wrong server identity — fatal, never retry (matches openConnection).
-        this.stop("pin_mismatch");
-        throw err;
-      }
-      if (
-        err instanceof FetchArtifactError &&
-        (err.code === "auth" ||
-          err.code === "revoked" ||
-          err.code === "grant_expired" ||
-          err.code === "boot_id_mismatch")
-      ) {
-        // The session verdict is fatal for the whole tunnel — same semantics
-        // as a phase-1 rejection.
-        this.stop(`media_${err.code}`);
-      }
+      this.noteFetchFailure(err);
       throw err;
+    }
+  }
+
+  /**
+   * Download ONE single range of a media artifact (Phase 1, RFC 9110) over a
+   * fresh per-stream TLS connection with the session grant — the same
+   * dial/SPKI pin semantics as fetchArtifact. Expects a 206 whose
+   * Content-Range/Content-Length match the resolved range (a 200 answer is
+   * sha256-verified whole and sliced locally). A partial range cannot verify
+   * the whole-artifact sha256; bounds are validated locally before dialing.
+   * Fatal session verdicts stop the pool, exactly like fetchArtifact.
+   */
+  async fetchArtifactRange(
+    artifact: MediaArtifactDescriptor,
+    range: ArtifactRangeSpec,
+    opts: { maxBytes?: number; timeoutMs?: number } = {},
+  ): Promise<FetchArtifactRangeResult> {
+    if (this.stopped) {
+      throw new FetchArtifactError("stopped", 0, "egress manager is stopped");
+    }
+    try {
+      return await fetchArtifactRangeBytes(this.grant, artifact, range, {
+        ...opts,
+        dialIngress: this.dialIngress,
+      });
+    } catch (err) {
+      this.noteFetchFailure(err);
+      throw err;
+    }
+  }
+
+  /** Shared fatal-verdict handling for artifact fetches (whole or range). */
+  private noteFetchFailure(err: unknown): void {
+    if (err instanceof PinMismatchError) {
+      // Wrong server identity — fatal, never retry (matches openConnection).
+      this.stop("pin_mismatch");
+      return;
+    }
+    if (
+      err instanceof FetchArtifactError &&
+      (err.code === "auth" ||
+        err.code === "revoked" ||
+        err.code === "grant_expired" ||
+        err.code === "boot_id_mismatch")
+    ) {
+      // The session verdict is fatal for the whole tunnel — same semantics
+      // as a phase-1 rejection.
+      this.stop(`media_${err.code}`);
     }
   }
 

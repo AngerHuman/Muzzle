@@ -28,6 +28,7 @@
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import {
   type CompileOptions,
+  IsBoolean,
   IsDefined,
   IsIn,
   IsOptional,
@@ -162,25 +163,48 @@ function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Er
 
 // --- the seven tools ------------------------------------------------------------
 
+/** `browser_open` input: optional recordVideo opt-in (Phase 1). */
+class BrowserOpenInputDto extends Validator {
+  @IsBoolean()
+  @IsOptional()
+  recordVideo?: boolean;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
 /**
  * `browser_open` — launch a Hub/Navigator browser session bound to this
  * exclave and Hub tunnel session. Returns the `sessionId` every other
  * browser tool needs. Close the session with `browser_close` when done.
+ * Optional `recordVideo: true` (Phase 1) records the session as a .webm
+ * artifact finalized at close (bounded quota; discarded if a secret was
+ * filled in the session).
  */
 export class BrowserOpenTool extends Tool {
   name = "browser_open";
   description =
     "Open a browser session on the Hub's navigator (isolated container; browser traffic egresses through THIS exclave over per-stream TLS to the navigator ingress — never through the Hub). " +
     "Returns {sessionId} used by all other browser_* tools. " +
+    "Optional recordVideo:true records the session to a .webm artifact returned by browser_close. " +
     "Close the session with browser_close when done — sessions hold cookies in RAM until closed.";
   inputSchema = {
     type: "object",
-    properties: {},
+    properties: {
+      recordVideo: {
+        type: "boolean",
+        description:
+          "Opt-in (default off): record the session as a .webm video artifact (bounded 20 MiB cap within the 25 MiB session quota); the descriptor is returned by browser_close and the bytes are fetched over the direct media path. Suppressed entirely if a secret is filled in the session.",
+      },
+    },
   };
 
-  async execute(_input: unknown) {
-    // No arguments; the Hub binds the session to this exclave + tunnel.
-    return await this.api.browserOpen();
+  async execute(input: unknown) {
+    // Default behavior unchanged: no arguments → no recording.
+    const validated = BrowserOpenInputDto.validate(input ?? {});
+    if (!validated.ok) throw firstIssue(validated);
+    return await this.api.browserOpen(
+      validated.value.recordVideo === true ? { recordVideo: true } : {},
+    );
   }
 }
 
@@ -436,6 +460,9 @@ export class BrowserCloseTool extends Tool {
   async execute(input: unknown) {
     const validated = SessionIdDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
+    // The close answer may carry a recording descriptor (metadata only,
+    // Phase 1 recordVideo) — passed through; the bytes stay on the direct
+    // media path.
     return await this.api.browserClose(validated.value.sessionId);
   }
 }

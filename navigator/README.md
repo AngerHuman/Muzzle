@@ -121,15 +121,23 @@ receives the two fill fields, and TOTP/MFA material is refused Hub-side as
 | `CAMOUCAT_ENTRY`                     | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path                                                                                                                                                                                                           |
 | `NAVIGATOR_BROWSER_EXECUTABLE_PATH`  | no       | browser executable override — the uid-split wrapper (exported by docker-entrypoint.sh); unset → launcher default                                                                                                                                                                                                      |
 | `NAVIGATOR_BROWSER_HOME`             | no       | browser child HOME (exported by the entrypoint as `/home/browser`); the child env is otherwise scrubbed to an allowlist                                                                                                                                                                                               |
-| `CAMOUCAT_FPGEN_DATA`                | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                                                                                                                                                                                                                                   |
-| `CAMOUCAT_VIRTUAL_DISPLAY_SIZE`      | no       | X screen for the per-session Xvfb (e.g. `1920x1080x24`); default is the camoucore Firefox-engine `1x1x24` — the rendered window follows the fingerprint identity, not the X screen                                                                                                                                    |
-| `NODE_ENV`                           | no       | set to `production` in the image                                                                                                                                                                                                                                                                                      |
+| `NAVIGATOR_VIDEO_DIR`                | no       | base dir for per-session Playwright recordVideo dirs; must be absolute and `..`-free. Default: the OS temp dir — in the container that is the compose `/tmp` tmpfs overlay (bounded, lost on restart; the rootfs is read-only)                                                                                        |
+| `NAVIGATOR_MEDIA_RETENTION_MS`       | no       | bounded post-close window (ms, clamped 1000..3600000, default 300000) during which a closed session's recording stays fetchable on the media paths; at its end the ingress session is fully revoked (artifacts wiped + 410 tombstone)                                                                                 |
+                                                                                                                                                                                               |
+| `CAMOUCAT_FPGEN_DATA` | no* | fpgen model dir; *required in practice — see pre-provisioning below |
+| `CAMOUCAT_VIRTUAL_DISPLAY_SIZE` | no | X screen for the per-session Xvfb (e.g. `1920x1080x24`); default is the camoucore Firefox-engine `1x1x24` — the rendered window follows the fingerprint identity, not the X screen |
+| `NODE_ENV` | no | set to `production` in the image |
 
-## Browser cache and fpgen model — pre-provisioning (no internet route)
+## Browser cache, fpgen model and ffmpeg — build-time/runtime provisioning
 
-The navigator has **no internet route** at runtime, so neither the browser nor the
-fpgen model can be downloaded on first launch. Both must be staged into the
-container beforehand:
+The navigator has **no internet route** at runtime. The browser cache and the
+fpgen model must be staged via read-only bind mounts (below), while the pinned
+Playwright **ffmpeg** build (needed only for opt-in `recordVideo`, ~5 MB,
+`ffmpeg-1011` for playwright-core 1.62.0) is baked into the image at build
+time by `navigator/Dockerfile` (`playwright-core cli.js install ffmpeg` into
+`/home/bun/.cache/ms-playwright`). `openSession` pre-checks the binary
+(`ffmpegAvailable()`) and fails a recording open with
+`record_video_unavailable` if it is missing — no host staging needed for video.
 
 1. **Browser cache** (~2.5 GB, pinned build `v159.0-beta.48`): bind-mount the host
    cache read-only at the default location:

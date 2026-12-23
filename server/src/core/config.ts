@@ -188,6 +188,14 @@ export interface ServerConfig {
    * @muzzle/protocol/insecure-knobs.
    */
   browserIgnoreHTTPSErrors: boolean;
+  /**
+   * Cap on concurrent browser sessions with `recordVideo` enabled (Phase 1
+   * .webm recordings; each recording is bounded by the navigator's 20 MiB
+   * per-artifact video cap inside the 25 MiB per-session RAM quota, plus a
+   * bounded tmpfs write during the session). Default 1; 0 disables recording
+   * entirely (browser.open with recordVideo fails closed).
+   */
+  browserMaxRecordingSessions: number;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -731,5 +739,8 @@ export function loadConfig(
       overrides.browserMaxSessionsPerExclave ??
       positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 1),
     browserIgnoreHTTPSErrors,
+    browserMaxRecordingSessions:
+      overrides.browserMaxRecordingSessions ??
+      nonNegativeInt(env.MUZZLE_BROWSER_MAX_RECORDING_SESSIONS, 1),
   };
 }

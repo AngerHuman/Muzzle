@@ -2,7 +2,10 @@ import type { ServerConfig } from "../config";
 import { currentContext } from "../context";
 import { HttpError } from "../errors";
 
-const EXPOSED_HEADERS = "Content-Disposition, X-Request-Id";
+// Accept-Ranges/Content-Range added for the Phase 1 browser artifact relay
+// (the Web UI reads them on 206/416 answers); Content-Length/Content-Type are
+// CORS-safelisted already.
+const EXPOSED_HEADERS = "Content-Disposition, X-Request-Id, Accept-Ranges, Content-Range";
 
 export function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   const headers = new Headers(extraHeaders);
@@ -36,7 +39,9 @@ export function preflight(config: ServerConfig, origin: string | null): Response
   const headers = new Headers({
     "cache-control": "no-store",
     "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "access-control-allow-headers": "Authorization, Content-Type, x-request-id",
+    // Range is required so the Web UI can send Range requests to the artifact
+    // relay (Phase 1 binary streaming) from a cross-origin UI origin.
+    "access-control-allow-headers": "Authorization, Content-Type, Range, x-request-id",
     "access-control-max-age": "600",
   });
 

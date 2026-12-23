@@ -1,7 +1,26 @@
 import { randomBytes } from "node:crypto";
-import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
+import fs from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import {
+  MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION,
+  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
+import {
+  CoerceNumber,
+  IsBlankAsAbsent,
+  IsInt,
+  IsOptional,
+  IsString,
+  isAbsolutePath,
+  Max,
+  Min,
+  Trim,
+  Validator,
+} from "@muzzle/validator";
 import type { Browser, BrowserContext, Frame, Locator, Page } from "playwright-core";
-import { ArtifactStore, ArtifactStoreError } from "./artifact-store";
+import { ArtifactStore, ArtifactStoreError, type StoredArtifact } from "./artifact-store";
 import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 import type { ActAction, SecretField } from "./dto";
@@ -34,6 +53,114 @@ import { type RevealScanRequest, type RevealScanResult, revealScanOp } from "./r
  */
 
 export const CAMOUCAT_ENTRY = process.env.CAMOUCAT_ENTRY ?? "camoucat";
+
+// ---------------------------------------------------------------------------
+// Phase 1 video recording env (ticket
+// bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq). AGENTS.md:
+// env values are parsed through @muzzle/validator DTOs, never handwritten
+// Number()/regex checks.
+// ---------------------------------------------------------------------------
+
+/** Bounded media-retention window after a closed recording (env ms, clamped). */
+class MediaRetentionMsEnvDto extends Validator {
+  @Max(3_600_000)
+  @Min(1_000)
+  @IsInt()
+  @CoerceNumber()
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: number;
+}
+
+/** Optional base dir for per-session recordVideo dirs (must be absolute, ..-free). */
+class VideoDirEnvDto extends Validator {
+  @IsString()
+  @IsOptional()
+  value?: string;
+}
+
+/**
+ * How long a closed session's recording stays fetchable over the media paths
+ * after close (default 5 min, clamped 1 s..1 h). The window is also bounded
+ * by the grant expiry; at its end the ingress session is fully revoked
+ * (artifacts wiped + tombstone) — see EgressIngress.suspendForMediaRetention.
+ */
+function closedMediaRetentionMs(): number {
+  const parsed = MediaRetentionMsEnvDto.validate({
+    value: process.env.NAVIGATOR_MEDIA_RETENTION_MS,
+  });
+  return parsed.ok && parsed.value.value !== undefined ? parsed.value.value : 5 * 60_000;
+}
+
+/**
+ * Base directory for the per-session Playwright recordVideo dirs. Default:
+ * the OS temp dir — in the navigator container that is the compose /tmp
+ * tmpfs overlay (bounded, lost on restart, never the read-only rootfs).
+ * NAVIGATOR_VIDEO_DIR overrides it (absolute, ..-free paths only).
+ */
+function videoDirBase(): string {
+  const parsed = VideoDirEnvDto.validate({ value: process.env.NAVIGATOR_VIDEO_DIR });
+  if (parsed.ok && parsed.value.value !== undefined && isAbsolutePath(parsed.value.value)) {
+    return parsed.value.value;
+  }
+  return tmpdir();
+}
+
+/**
+ * Bounded resolution of a recorded video (Playwright recordVideo `size`):
+ * caps the encoded bitrate, so the tmpfs file cannot grow unbounded during a
+ * session. The hard byte cap is enforced again at close (the file only
+ * finalizes on context close).
+ */
+const RECORD_VIDEO_SIZE = { width: 640, height: 360 } as const;
+
+/**
+ * Whether Playwright's pinned ffmpeg build is present in the browser
+ * registry dir (PLAYWRIGHT_BROWSERS_PATH, else <home>/.cache/ms-playwright;
+ * the executable lives in an ffmpeg-<rev>/ subdir). recordVideo renders the
+ * .webm through this binary, and a missing binary throws INSIDE a page-attach
+ * handler — an uncaught exception that would kill the whole supervisor and
+ * every live session. The navigator image bakes ffmpeg in (see Dockerfile);
+ * this pre-check turns a missing binary into a clean, coded open failure.
+ */
+export function ffmpegAvailable(): boolean {
+  const envPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const base =
+    envPath === undefined || envPath === "" || envPath === "0"
+      ? join(homedir(), ".cache", "ms-playwright")
+      : isAbsolute(envPath)
+        ? envPath
+        : resolve(process.env.INIT_CWD ?? process.cwd(), envPath);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(base);
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith("ffmpeg-")) continue;
+    let binaries: string[];
+    try {
+      binaries = fs.readdirSync(join(base, entry));
+    } catch {
+      continue;
+    }
+    for (const binary of binaries) {
+      if (!binary.startsWith("ffmpeg")) continue;
+      try {
+        fs.accessSync(join(base, entry, binary), fs.constants.X_OK);
+        return true;
+      } catch {
+        // not executable — try the next candidate
+      }
+    }
+  }
+  return false;
+}
+
+/** Max closed-recording registry entries (bounded retention memory). */
+const MAX_CLOSED_RECORDINGS = 8;
 
 // ---------------------------------------------------------------------------
 // Bounded timeouts and size limits for every browser operation.
@@ -268,9 +395,50 @@ interface Session {
    */
   documentMarkerKey: string | null;
   documentMarker: string | null;
+  /**
+   * Opt-in Playwright recordVideo capture (Phase 1, default OFF —
+   * browser_open without recordVideo behaves exactly as before).
+   */
+  recordVideo: boolean;
+  /**
+   * Per-session tmpfs dir Playwright writes the .webm into (null when not
+   * recording). Wiped in every close/teardown path once the bytes are read.
+   */
+  videoDir: string | null;
+  /**
+   * Fail-closed recording suppression: set when a password was injected while
+   * recording. Playwright cannot pause or mask a live recording retroactively,
+   * so the whole recording is DISCARDED at close instead of risking a filled
+   * secret on video (ticket secret-leak risk note). Never logged with values.
+   */
+  recordingSuppressed: boolean;
 }
 
 const sessions = new Map<string, Session>();
+
+/**
+ * Closed-session recordings (Phase 1): after a recording session closes, the
+ * finalized .webm is held in the ArtifactStore under a short bounded
+ * media-retention window so the agent / Hub relay can fetch it; the entry
+ * also lets the :9300 control API serve the artifact (Hub-only relay). Wiped
+ * at the window end, on revoke, and on navigator teardown (killAll).
+ */
+interface ClosedRecording {
+  exclaveId: string;
+  hubBootId: string;
+  artifact: MediaArtifactDescriptor;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const closedRecordings = new Map<string, ClosedRecording>();
+
+/**
+ * Active control-API artifact download streams (GET
+ * /sessions/:id/artifacts/:id), tracked per session with the same cap as
+ * the ingress media streams so revoke/close destroy them synchronously.
+ */
+const controlMediaStreams = new Map<string, Set<ReadableStreamDefaultController<Uint8Array>>>();
 
 /**
  * The egress ingress is wired in by main.ts before the control API starts
@@ -447,26 +615,270 @@ async function clearInjectedPasswordsOnDocumentChange(session: Session, page: Pa
 }
 
 /**
- * Teardown shared by closeSession and taintSession. Order matters: the
- * ingress revoke comes FIRST — it kills the READY pool and every active
- * stream the loopback proxy may be waiting on, so the proxy stop and the
- * browser close cannot deadlock on an active CONNECT tunnel. Every await is
- * bounded so a wedged component cannot hang shutdown.
+ * Capture the finalized recording of a closed session into the ArtifactStore
+ * (Phase 1 video). Playwright finalizes the .webm only on context close, so
+ * this runs after `context.close()` inside teardownSession. Bounded: the raw
+ * file is size-checked against the video cap before reading into RAM, and the
+ * raw tmpfs file is wiped in EVERY path (finally). Returns the descriptor,
+ * or null when there is nothing to retain (no video, suppressed after a
+ * secret fill, over cap, store refusal) — the caller then revokes fully.
  */
-async function teardownSession(session: Session, sessionId: string, reason: string): Promise<void> {
+function captureRecording(session: Session, sessionId: string): MediaArtifactDescriptor | null {
+  const dir = session.videoDir;
+  if (dir === null) return null;
+  try {
+    // Fail-closed suppression: a session that injected a password while
+    // recording never yields a video — a live recording cannot be paused or
+    // masked retroactively. The values themselves are never logged.
+    if (session.recordingSuppressed || session.injectedPasswords.size > 0) {
+      logLine({ event: "session.recording_suppressed", sessionId });
+      return null;
+    }
+    const files = fs.readdirSync(dir).filter((name) => name.endsWith(".webm"));
+    if (files.length !== 1) return null;
+    const file = join(dir, files[0] as string);
+    // Symlink-following / stat-then-read TOCTOU fix: open the file ONCE with
+    // O_NOFOLLOW (a symlink fails the open with ELOOP -> discarded), then
+    // fstat the OPEN descriptor — the size bounds and the read both apply to
+    // the same inode, so the file cannot be swapped or grown between check
+    // and read. The read is bounded to st.size + 1 bytes: anything larger
+    // means the file grew past the cap mid-read and is discarded.
+    const WEBM_MAGIC = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]); // EBML header
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    let data: Buffer = Buffer.alloc(0);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return null;
+      if (st.size < 1 || st.size > MEDIA_MAX_VIDEO_ARTIFACT_BYTES) {
+        logLine({ event: "session.recording_discarded", sessionId, reason: "size" });
+        return null;
+      }
+      const buffer = Buffer.alloc(st.size + 1);
+      let total = 0;
+      while (total <= st.size) {
+        const n = fs.readSync(fd, buffer, total, buffer.length - total, total);
+        if (n === 0) break;
+        total += n;
+      }
+      if (total !== st.size) return null; // shrank or grew mid-read — discard
+      data = buffer.subarray(0, total);
+      // A video/webm artifact must start with the EBML magic bytes.
+      if (data.length < WEBM_MAGIC.length || !data.subarray(0, 4).equals(WEBM_MAGIC)) {
+        logLine({ event: "session.recording_discarded", sessionId, reason: "not_webm" });
+        return null;
+      }
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // already closed
+      }
+    }
+    const store = artifactStore;
+    if (store === null) return null;
+    return store.put({
+      sessionId,
+      exclaveId: session.exclaveId,
+      hubBootId: session.hubBootId,
+      mimeType: "video/webm",
+      data,
+    });
+  } catch {
+    // Store refusal (quota/cap) or IO failure — discard, fail closed.
+    return null;
+  } finally {
+    // The raw recording file never outlives the capture: wiped in every path.
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best-effort; the tmpfs is wiped on container teardown regardless
+    }
+  }
+}
+
+/**
+ * Register a closed-session recording for the bounded media-retention
+ * window: the control-API artifact route can serve it (Hub-only relay) and the
+ * ingress keeps the session media-only until the window ends (bounded by the
+ * grant expiry), when the ingress fully revokes (wipe + tombstone) and the
+ * registry entry is dropped.
+ */
+function registerClosedRecording(
+  session: Session,
+  sessionId: string,
+  artifact: MediaArtifactDescriptor,
+  retentionMs: number,
+): void {
+  // The window is bounded by the retention TTL, the artifact TTL and the grant
+  // expiry — all three wipe the recording.
+  const expiresAt = Math.min(artifact.expiresAt, session.grantExpiresAt, Date.now() + retentionMs);
+  // Bounded registry: evict the oldest entries past the cap. Eviction is a
+  // full wipe of the evicted recording — cancel its :9300 streams, delete the
+  // stored artifact and revoke its (media-only) ingress session, so no
+  // orphan artifact, stream or retention window survives eviction.
+  while (closedRecordings.size >= MAX_CLOSED_RECORDINGS) {
+    const oldest = closedRecordings.keys().next();
+    if (oldest.done === true) break;
+    const id = oldest.value;
+    const entry = closedRecordings.get(id);
+    if (entry !== undefined) {
+      clearTimeout(entry.timer);
+      closedRecordings.delete(id);
+      cancelControlMediaStreams(id);
+      artifactStore?.delete(id, entry.artifact.artifactId);
+      egressIngress?.revokeSession(id, "media_retention_evicted");
+    }
+  }
+  const timer = setTimeout(
+    () => {
+      closedRecordings.delete(sessionId);
+      cancelControlMediaStreams(sessionId);
+      artifactStore?.delete(sessionId, artifact.artifactId);
+      egressIngress?.revokeSession(sessionId, "media_retention_expired");
+    },
+    Math.max(1, expiresAt - Date.now()),
+  );
+  timer.unref?.();
+  closedRecordings.set(sessionId, {
+    exclaveId: session.exclaveId,
+    hubBootId: session.hubBootId,
+    artifact,
+    expiresAt,
+    timer,
+  });
+  // Metadata only — never bytes.
+  logLine({
+    event: "session.recording_stored",
+    sessionId,
+    artifactId: artifact.artifactId,
+    mimeType: artifact.mimeType,
+    byteLength: artifact.byteLength,
+    expiresAt,
+  });
+}
+
+/** Look up one artifact for the :9300 control API (active session or closed recording). */
+export function lookupControlArtifact(
+  sessionId: string,
+  artifactId: string,
+): StoredArtifact | null {
+  const store = artifactStore;
+  if (store === null) return null;
+  const session = sessions.get(sessionId);
+  if (session !== undefined) {
+    return store.get(sessionId, artifactId, session.exclaveId, session.hubBootId);
+  }
+  const closed = closedRecordings.get(sessionId);
+  if (closed === undefined || closed.artifact.artifactId !== artifactId) return null;
+  if (closed.expiresAt <= Date.now()) return null;
+  return store.get(sessionId, artifactId, closed.exclaveId, closed.hubBootId);
+}
+
+/**
+ * Open one bounded control-API artifact download stream over `body` (the
+ * full artifact or a Range slice — computed by the caller). Returns null when
+ * the session's active control-media streams are at the cap (same cap as the
+ * ingress media streams). The stream releases its slot when it closes or the
+ * client disconnects; teardown cancels outstanding streams explicitly.
+ */
+export function openControlArtifactStream(
+  sessionId: string,
+  body: Buffer,
+): { stream: ReadableStream<Uint8Array> } | null {
+  let set = controlMediaStreams.get(sessionId);
+  if (set === undefined) {
+    set = new Set();
+    controlMediaStreams.set(sessionId, set);
+  }
+  if (set.size >= MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION) return null;
+  const CHUNK_BYTES = 64 * 1024;
+  let offset = 0;
+  let done = false;
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const release = (): void => {
+    if (done) return;
+    done = true;
+    const current = controlMediaStreams.get(sessionId);
+    if (current !== undefined && controller !== null) {
+      current.delete(controller);
+      if (current.size === 0) controlMediaStreams.delete(sessionId);
+    }
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+      set.add(c);
+    },
+    pull(c) {
+      if (offset >= body.length) {
+        c.close();
+        release();
+        return;
+      }
+      const end = Math.min(offset + CHUNK_BYTES, body.length);
+      c.enqueue(body.subarray(offset, end));
+      offset = end;
+    },
+    cancel() {
+      release();
+    },
+  });
+  return { stream };
+}
+
+/** Cancel every outstanding control-API artifact stream of a session (teardown). */
+function cancelControlMediaStreams(sessionId: string): void {
+  const set = controlMediaStreams.get(sessionId);
+  if (set === undefined) return;
+  for (const controller of set) {
+    try {
+      controller.error(new Error("session closed"));
+    } catch {
+      // already settled
+    }
+  }
+  controlMediaStreams.delete(sessionId);
+}
+
+/**
+ * Teardown shared by closeSession and taintSession. Order matters: the
+ * ingress comes FIRST — it kills the READY pool and every active stream the
+ * loopback proxy may be waiting on, so the proxy stop and the browser close
+ * cannot deadlock on an active CONNECT tunnel. Every await is bounded so a
+ * wedged component cannot hang shutdown.
+ *
+ * Phase 1 video: a recording session (immediateRevoke=false) does NOT wipe the
+ * store up front; instead the ingress moves to a bounded media-only
+ * retention window (suspendForMediaRetention) and the finalized .webm is
+ * captured after context close (Playwright finalizes video only on close) and
+ * stored as a `video/webm` artifact. If no recording materializes, the
+ * session is revoked fully right away — no retention window. Returns the
+ * recording descriptor (null when none) so the close answer can carry it.
+ */
+async function teardownSession(
+  session: Session,
+  sessionId: string,
+  reason: string,
+  immediateRevoke: boolean,
+): Promise<MediaArtifactDescriptor | null> {
   if (session.grantExpiryTimer !== null) {
     clearTimeout(session.grantExpiryTimer);
     session.grantExpiryTimer = null;
   }
-  // Wipe the injected-password set on teardown — the values must not outlive
-  // the session in memory any longer than necessary.
-  session.injectedPasswords.clear();
-  session.documentMarkerKey = null;
-  session.documentMarker = null;
-  // Wipe the session's media artifacts (close / teardown / grant revoke) —
-  // no artifact bytes outlive the session.
-  artifactStore?.wipeSession(sessionId);
-  egressIngress?.revokeSession(sessionId, reason);
+  cancelControlMediaStreams(sessionId);
+  const retainMedia = session.recordVideo && !immediateRevoke;
+  const retentionMs = closedMediaRetentionMs();
+  if (retainMedia) {
+    // Old artifacts (screenshots) die at close; the ingress keeps a bounded
+    // media-only window so the finalized recording can be fetched afterwards.
+    artifactStore?.wipeSession(sessionId);
+    egressIngress?.suspendForMediaRetention(sessionId, retentionMs);
+  } else {
+    // Wipe the session's media artifacts (close / teardown / grant revoke) —
+    // no artifact bytes outlive the session.
+    artifactStore?.wipeSession(sessionId);
+    egressIngress?.revokeSession(sessionId, reason);
+  }
   await withTimeout(
     session.proxy.stop(),
     PROXY_STOP_TIMEOUT_MS,
@@ -479,12 +891,40 @@ async function teardownSession(session: Session, sessionId: string, reason: stri
     "context close timed out",
     "context_close_timeout",
   ).catch(() => {});
+  let recording: MediaArtifactDescriptor | null = null;
+  if (retainMedia) {
+    recording = captureRecording(session, sessionId);
+    if (recording === null) {
+      // Nothing to retain — revoke fully now (wipe + tombstone).
+      egressIngress?.revokeSession(sessionId, reason);
+    } else {
+      registerClosedRecording(session, sessionId, recording, retentionMs);
+    }
+  }
+  // Wipe the injected-password set on teardown — the values must not outlive
+  // the session in memory any longer than necessary.
+  session.injectedPasswords.clear();
+  session.documentMarkerKey = null;
+  session.documentMarker = null;
   await withTimeout(
     session.browser.close(),
     BROWSER_CLOSE_TIMEOUT_MS,
     "browser close timed out",
     "browser_close_timeout",
   ).catch(() => {});
+  // Raw recording files must never outlive the session on ANY teardown path:
+  // when the recording is not retained (immediate revoke / taint / no video),
+  // wipe the per-session video dir unconditionally — captureRecording's own
+  // wipe only runs on the retainMedia path.
+  if (!retainMedia && session.videoDir !== null) {
+    try {
+      fs.rmSync(session.videoDir, { recursive: true, force: true });
+    } catch {
+      // best-effort; the tmpfs is wiped on container teardown regardless
+    }
+    session.videoDir = null;
+  }
+  return recording;
 }
 
 /**
@@ -500,7 +940,8 @@ function taintSession(sessionId: string, reason: string): void {
   session.closed = true;
   sessions.delete(sessionId);
   logLine({ event: "session.tainted", sessionId, reason });
-  void teardownSession(session, sessionId, reason).catch(() => {});
+  // A tainted session is destroyed outright — no media-retention window.
+  void teardownSession(session, sessionId, reason, true).catch(() => {});
 }
 
 const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1: setTimeout overflow limit
@@ -519,7 +960,8 @@ function scheduleGrantExpiry(session: Session, sessionId: string): void {
     if (remaining <= 0) {
       session.grantExpiryTimer = null;
       logLine({ event: "session.grant_expired", sessionId });
-      void closeSession(sessionId).catch(() => {});
+      // Grant expiry is the hard lifetime bound — revoke fully, no retention.
+      void closeSession(sessionId, { immediateRevoke: true }).catch(() => {});
       return;
     }
     session.grantExpiryTimer = setTimeout(
@@ -550,6 +992,12 @@ export interface OpenSessionInput {
    * Absent (local development): the absolute caps apply.
    */
   maxResultBytes?: number;
+  /**
+   * Per-session opt-in Playwright `recordVideo` (.webm) capture (Phase 1).
+   * Absent/false keeps the existing behavior unchanged: no recording, no
+   * video dir, close wipes everything immediately as before.
+   */
+  recordVideo?: boolean;
 }
 
 export async function openSession(input: OpenSessionInput): Promise<void> {
@@ -565,6 +1013,17 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
   // anything with the ingress or launching a browser.
   if (input.grantExpiresAt <= Date.now()) {
     throw new NavigatorError("session grant expired", "grant_expired");
+  }
+
+  // Phase 1 recordVideo: fail FAST on a missing pinned ffmpeg binary, before
+  // registering with the ingress or spending up to 120s launching a browser.
+  // (Playwright would otherwise throw an uncaught exception in a page-attach
+  // handler and kill the whole supervisor.)
+  if (input.recordVideo === true && !ffmpegAvailable()) {
+    throw new NavigatorError(
+      "video recording unavailable: the pinned ffmpeg binary is missing",
+      "record_video_unavailable",
+    );
   }
 
   const ingress = egressIngress;
@@ -725,12 +1184,42 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       throw new NavigatorError("session grant expired", "grant_expired");
     }
 
+    // Phase 1 opt-in recording: a per-session video dir on the tmpfs
+    // (compose /tmp overlay — bounded, never the read-only rootfs), passed
+    // to Playwright's recordVideo with a bounded resolution so the .webm
+    // bitrate stays bounded for the whole session. Default OFF: without
+    // recordVideo no dir is created and newContext is called exactly as
+    // before.
+    const recordVideo = input.recordVideo === true;
+    let videoDir: string | null = null;
+    const dropVideoDir = (): void => {
+      if (videoDir === null) return;
+      try {
+        fs.rmSync(videoDir, { recursive: true, force: true });
+      } catch {
+        // best-effort; tmpfs is wiped on teardown regardless
+      }
+      videoDir = null;
+    };
     try {
+      if (recordVideo) {
+        // (The ffmpeg pre-check already ran at the top of openSession; this
+        // is the second line of defense in case the binary vanished between
+        // the check and here — fail the open, never crash the supervisor.)
+        if (!ffmpegAvailable()) {
+          throw new NavigatorError(
+            "video recording unavailable: the pinned ffmpeg binary is missing",
+            "record_video_unavailable",
+          );
+        }
+        videoDir = fs.mkdtempSync(join(videoDirBase(), "muzzle-video-"));
+      }
       // Context/page creation is bounded: a wedged newContext/newPage must
       // not hang openSession (and with it the control API request) forever.
       const context = await withTimeout(
         browser.newContext({
           ignoreHTTPSErrors: input.ignoreHTTPSErrors === true,
+          ...(videoDir !== null ? { recordVideo: { dir: videoDir, size: RECORD_VIDEO_SIZE } } : {}),
         }),
         CONTEXT_CREATE_TIMEOUT_MS,
         "browser context creation timed out",
@@ -747,12 +1236,14 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         tearDownEgress();
         await context.close().catch(() => {});
         await browser.close().catch(() => {});
+        dropVideoDir();
         throw new NavigatorError("session cancelled during open");
       }
       if (input.grantExpiresAt <= Date.now()) {
         tearDownEgress();
         await context.close().catch(() => {});
         await browser.close().catch(() => {});
+        dropVideoDir();
         throw new NavigatorError("session grant expired", "grant_expired");
       }
       // grantExpiresAt bounds the session lifetime (no renewal). At expiry
@@ -773,6 +1264,9 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         injectedPasswords: new Set<string>(),
         documentMarkerKey: null,
         documentMarker: null,
+        recordVideo,
+        videoDir,
+        recordingSuppressed: false,
       };
       sessions.set(input.sessionId, session);
       scheduleGrantExpiry(session, input.sessionId);
@@ -785,6 +1279,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       // browser). close() is idempotent; the explicit closes at the
       // cancellation/expiry checkpoints above are absorbed here.
       await browser.close().catch(() => {});
+      dropVideoDir();
       if (err instanceof NavigatorError) throw err;
       throw new NavigatorError("session setup failed");
     }
@@ -1705,6 +2200,9 @@ async function executeFillSecret(
     // navigation can be detected.
     if (field === "password") {
       session.injectedPasswords.add(value);
+      // Phase 1: a live recording cannot be paused/masked retroactively, so a
+      // session that injected a password while recording never yields a video.
+      if (session.recordVideo) session.recordingSuppressed = true;
       await stampDocumentMarker(session, page);
     }
     await fillLocator(locator, value, field);
@@ -1736,6 +2234,8 @@ async function executeFillSecret(
         // Track the injected password for screenshot disclosure protection
         // (RAM-only, never logged) and stamp the document marker.
         session.injectedPasswords.add(password);
+        // Phase 1: suppress the recording of a session that filled a secret.
+        if (session.recordVideo) session.recordingSuppressed = true;
         await stampDocumentMarker(session, page);
         await fillLocator(target, password, "password");
         filled.push("password");
@@ -2223,7 +2723,19 @@ export async function screenshotArtifact(sessionId: string): Promise<ScreenshotA
   });
 }
 
-export async function closeSession(sessionId: string): Promise<void> {
+export interface CloseSessionResult {
+  /**
+   * The finalized recording descriptor when the closed session had
+   * recordVideo enabled and a video materialized (Phase 1), else null.
+   * Metadata only — the bytes are fetched over the media paths.
+   */
+  recording: MediaArtifactDescriptor | null;
+}
+
+export async function closeSession(
+  sessionId: string,
+  opts: { immediateRevoke?: boolean } = {},
+): Promise<CloseSessionResult> {
   const session = sessions.get(sessionId);
   if (session === undefined) {
     // A close that arrives while the open is still in flight (the Hub
@@ -2235,7 +2747,7 @@ export async function closeSession(sessionId: string): Promise<void> {
     if (inFlight !== undefined) {
       inFlight.cancelled = true;
       logLine({ event: "session.open_cancelled", sessionId });
-      return;
+      return { recording: null };
     }
     throw new UnknownSessionError();
   }
@@ -2253,11 +2765,23 @@ export async function closeSession(sessionId: string): Promise<void> {
     "close lock wait timed out",
     "close_lock_timeout",
   ).catch(() => {});
-  // Teardown order: ingress revoke first (kills the READY pool and active
+  // Teardown order: ingress first (kills the READY pool and active
   // streams the proxy may be waiting on), then bounded proxy/context/browser
-  // closes — an active CONNECT tunnel cannot deadlock shutdown.
-  await teardownSession(session, sessionId, "session closed");
-  logLine({ event: "session.close", sessionId });
+  // closes — an active CONNECT tunnel cannot deadlock shutdown. A recording
+  // session keeps a bounded media-retention window (immediateRevoke=false);
+  // every other path revokes fully.
+  const recording = await teardownSession(
+    session,
+    sessionId,
+    "session closed",
+    opts.immediateRevoke === true,
+  );
+  logLine({
+    event: "session.close",
+    sessionId,
+    ...(recording !== null ? { recording: recording.artifactId } : {}),
+  });
+  return { recording };
 }
 
 export async function killAll(): Promise<void> {
@@ -2267,9 +2791,21 @@ export async function killAll(): Promise<void> {
   for (const inFlight of inFlightOpens.values()) {
     inFlight.cancelled = true;
   }
-  // Close all registered sessions.
+  // Close all registered sessions with an immediate full revoke (navigator
+  // teardown keeps no media-retention window).
   for (const sessionId of [...sessions.keys()]) {
-    await closeSession(sessionId).catch(() => {});
+    await closeSession(sessionId, { immediateRevoke: true }).catch(() => {});
+  }
+  // Drop the closed-recording registry and fully revoke its ingress sessions
+  // (wipe + tombstone) — no retention survives killAll.
+  for (const [sessionId, entry] of [...closedRecordings]) {
+    clearTimeout(entry.timer);
+    artifactStore?.delete(sessionId, entry.artifact.artifactId);
+    egressIngress?.revokeSession(sessionId, "kill_all");
+  }
+  closedRecordings.clear();
+  for (const sessionId of [...controlMediaStreams.keys()]) {
+    cancelControlMediaStreams(sessionId);
   }
   // Belt-and-braces: wipe any artifact that outlived its session (navigator
   // teardown wipes the whole store).
@@ -2296,8 +2832,24 @@ export async function revokeStaleHubSessions(hubBootId: string): Promise<number>
   let closed = 0;
   for (const [sessionId, session] of [...sessions]) {
     if (session.hubBootId !== hubBootId) {
-      await closeSession(sessionId).catch(() => {});
+      // Stale-boot grants are invalid — revoke fully, no retention window.
+      await closeSession(sessionId, { immediateRevoke: true }).catch(() => {});
       closed += 1;
+    }
+  }
+  // Stale-boot CLOSED RECORDINGS must not survive either: clear their TTL
+  // timers, cancel their :9300 artifact streams, delete the stored artifact
+  // and revoke the media-only ingress session. The ingress-side revoke of
+  // stale-boot sessions is EgressIngress.revokeStaleSessions (control API);
+  // here we additionally destroy the retention entries the ingress does not
+  // know about.
+  for (const [sessionId, entry] of [...closedRecordings]) {
+    if (entry.hubBootId !== hubBootId) {
+      clearTimeout(entry.timer);
+      closedRecordings.delete(sessionId);
+      cancelControlMediaStreams(sessionId);
+      artifactStore?.delete(sessionId, entry.artifact.artifactId);
+      egressIngress?.revokeSession(sessionId, "stale_hub_boot");
     }
   }
   return closed;

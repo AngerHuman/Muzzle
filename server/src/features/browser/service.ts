@@ -56,6 +56,21 @@ export interface BrowserSession {
    * grant_expired); the navigator closes its side at the same instant.
    */
   grantExpiresAt: number;
+  /** Phase 1: the session opted into recordVideo (.webm capture). */
+  recordVideo: boolean;
+}
+
+/**
+ * A closed session's recording kept fetchable through the admin relay for a
+ * short bounded window (the navigator holds the same window on its media
+ * paths). Metadata only — never bytes.
+ */
+export interface ClosedRecording {
+  sessionId: string;
+  exclaveId: string;
+  hubSessionId: string;
+  artifact: MediaArtifactDescriptor;
+  expiresAt: number;
 }
 
 export interface BrowserServiceDeps {
@@ -91,7 +106,15 @@ export class BrowserService {
    */
   private inFlightOpens = new Map<
     string,
-    { exclaveId: string; hubSessionId: string; cancelled: boolean }
+    { exclaveId: string; hubSessionId: string; cancelled: boolean; recordVideo: boolean }
+  >();
+  /**
+   * Closed-session recordings (Phase 1), bounded (cap + per-entry TTL timer)
+   * so the admin artifact relay can policy-check them after the session closed.
+   */
+  private readonly closedRecordings = new Map<
+    string,
+    ClosedRecording & { timer: NodeJS.Timeout }
   >();
   private idleTimer: NodeJS.Timeout | null = null;
   private healthTimer: NodeJS.Timeout | null = null;
@@ -195,6 +218,12 @@ export class BrowserService {
     for (const id of [...this.sessions.keys()]) {
       await this.close(id, "service shutdown");
     }
+    // Closed-recording relay entries carry TTL timers — clear them all so no
+    // timer outlives the service.
+    for (const entry of this.closedRecordings.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.closedRecordings.clear();
   }
 
   listSessions(): BrowserSession[] {
@@ -223,14 +252,29 @@ export class BrowserService {
    * the per-session loopback CONNECT proxy and the ingress registration) and
    * issues the egress grant the exclave needs to dial the navigator ingress.
    * The grant travels ONLY inside the internal browser.open result.
+   *
+   * Phase 1: `opts.recordVideo` opts the session into a Playwright recordVideo
+   * (.webm) capture, bounded by the recording-session cap
+   * (MUZZLE_BROWSER_MAX_RECORDING_SESSIONS; 0 disables recording entirely).
    */
   async open(
     exclaveId: string,
     hubSessionId: string,
+    opts: { recordVideo?: boolean } = {},
   ): Promise<{ session: BrowserSession; grant: EgressGrant }> {
     const ready = this.ready();
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
     const c = this.deps.config;
+    const recordVideo = opts.recordVideo === true;
+    // Recording cap, enforced in the same synchronous block as the session
+    // caps: 0 disables recording outright; beyond the cap the open fails
+    // closed instead of silently opening an unrecorded session.
+    if (recordVideo && c.browserMaxRecordingSessions <= 0) {
+      throw new BrowserServiceError(
+        "record_video_disabled",
+        "Video recording is disabled (MUZZLE_BROWSER_MAX_RECORDING_SESSIONS=0).",
+      );
+    }
 
     // Cap check + reservation increment in one synchronous block (before
     // any await). Concurrent opens cannot all pass the check — each one
@@ -252,12 +296,22 @@ export class BrowserService {
         `Per-exclave browser session limit reached (${c.browserMaxSessionsPerExclave}).`,
       );
     }
+    if (recordVideo) {
+      const recordingActive = active.filter((s) => s.recordVideo).length;
+      const recordingOpening = [...this.inFlightOpens.values()].filter((f) => f.recordVideo).length;
+      if (recordingActive + recordingOpening >= c.browserMaxRecordingSessions) {
+        throw new BrowserServiceError(
+          "rate_limited",
+          `Recording session limit reached (${c.browserMaxRecordingSessions}).`,
+        );
+      }
+    }
     this.openingCount++;
     this.openingByExclave.set(exclaveId, exclaveOpening + 1);
 
     const sessionId = `bs_${crypto.randomUUID()}`;
     // Track this in-flight open so teardownHubSession/stop can cancel it.
-    const inFlight = { exclaveId, hubSessionId, cancelled: false };
+    const inFlight = { exclaveId, hubSessionId, cancelled: false, recordVideo };
     this.inFlightOpens.set(sessionId, inFlight);
 
     let reserved = true;
@@ -301,6 +355,7 @@ export class BrowserService {
         lastActivity: Date.now(),
         status: "active",
         grantExpiresAt,
+        recordVideo,
       };
       const grant: EgressGrant = {
         sessionId,
@@ -338,6 +393,8 @@ export class BrowserService {
             ),
             // Test-only knob for self-signed test targets; default false.
             ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
+            // Phase 1: per-session opt-in recordVideo (.webm) capture.
+            ...(recordVideo ? { recordVideo: true } : {}),
           },
           c.browserOpenReadyTimeoutMs,
         );
@@ -390,13 +447,24 @@ export class BrowserService {
    * it, the ingress registration — the navigator revokes the session's READY
    * pool and active streams. Best-effort on the navigator call — the local
    * teardown always happens.
+   *
+   * Phase 1: when the closed session recorded video, the navigator's close
+   * answer carries the recording descriptor (metadata only); it is returned
+   * to the caller and registered in the bounded closed-recordings map so the
+   * admin artifact relay can policy-check it after close. Returns false when
+   * the session is unknown.
    */
-  async close(sessionId: string, reason: string): Promise<boolean> {
+  async close(
+    sessionId: string,
+    reason: string,
+  ): Promise<false | { recording: MediaArtifactDescriptor | null }> {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
     this.sessions.delete(sessionId);
+    let recording: MediaArtifactDescriptor | null = null;
     try {
-      await this.deps.navigator.closeSession(sessionId);
+      const result = await this.deps.navigator.closeSession(sessionId);
+      recording = result.recording ?? null;
     } catch (error) {
       this.log({
         ts: new Date().toISOString(),
@@ -405,8 +473,97 @@ export class BrowserService {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    this.emit("session.close", session, { reason });
-    return true;
+    if (recording !== null) {
+      this.registerClosedRecording(session, recording);
+    }
+    this.emit("session.close", session, {
+      reason,
+      ...(recording !== null
+        ? {
+            recording: {
+              artifactId: recording.artifactId,
+              mimeType: recording.mimeType,
+              byteLength: recording.byteLength,
+              expiresAt: recording.expiresAt,
+            },
+          }
+        : {}),
+    });
+    return { recording };
+  }
+
+  /** Max closed-recording entries kept for the admin relay (bounded). */
+  private static readonly MAX_CLOSED_RECORDINGS = 8;
+
+  /** Register a closed-session recording for the bounded post-close relay window. */
+  private registerClosedRecording(
+    session: BrowserSession,
+    artifact: MediaArtifactDescriptor,
+  ): void {
+    while (this.closedRecordings.size >= BrowserService.MAX_CLOSED_RECORDINGS) {
+      const oldest = this.closedRecordings.keys().next();
+      if (oldest.done === true) break;
+      const entry = this.closedRecordings.get(oldest.value);
+      if (entry !== undefined) {
+        clearTimeout(entry.timer);
+        this.closedRecordings.delete(oldest.value);
+      }
+    }
+    const expiresAt = artifact.expiresAt;
+    const timer = setTimeout(
+      () => {
+        this.closedRecordings.delete(session.sessionId);
+      },
+      Math.max(1, expiresAt - Date.now()),
+    );
+    timer.unref?.();
+    this.closedRecordings.set(session.sessionId, {
+      sessionId: session.sessionId,
+      exclaveId: session.exclaveId,
+      hubSessionId: session.hubSessionId,
+      artifact,
+      expiresAt,
+      timer,
+    });
+  }
+
+  /**
+   * Ownership check for the admin artifact relay: the artifactId must belong
+   * to a known browser session — an ACTIVE session (any artifact it stored)
+   * or a CLOSED session whose recording descriptor matches the artifactId.
+   * Returns the session context, or null (the relay answers 404 — existence
+   * does not leak).
+   */
+  lookupArtifactAccess(
+    sessionId: string,
+    artifactId: string,
+  ): { exclaveId: string; hubSessionId: string } | null {
+    const session = this.sessions.get(sessionId);
+    if (session !== undefined) {
+      // Only an ACTIVE session may be relayed — a closing/terminated entry in
+      // the map must not authorize artifact fetches.
+      if (session.status !== "active") return null;
+      return { exclaveId: session.exclaveId, hubSessionId: session.hubSessionId };
+    }
+    const closed = this.closedRecordings.get(sessionId);
+    if (closed === undefined || closed.artifact.artifactId !== artifactId) return null;
+    if (closed.expiresAt <= Date.now()) return null;
+    return { exclaveId: closed.exclaveId, hubSessionId: closed.hubSessionId };
+  }
+
+  /** Metadata-only relay access record (never bytes/content) for the audit trail. */
+  recordArtifactRelay(
+    sessionId: string,
+    artifactId: string,
+    detail: { status: number; range?: string; byteLength?: number },
+  ): void {
+    this.log({
+      ts: new Date().toISOString(),
+      event: "session.artifact_relay",
+      sessionId,
+      artifactId,
+      ...detail,
+    });
   }
 
   /**
@@ -590,6 +747,8 @@ export type BrowserServiceErrorCode =
   | "browser_disabled"
   | "session_not_found"
   | "session_terminated"
+  | "record_video_disabled"
+  | "record_video_unavailable"
   | "not_allowed"
   | "not_found"
   | "secret_unsupported"
@@ -627,6 +786,14 @@ export function asBrowserServiceError(error: unknown): BrowserServiceError {
       return new BrowserServiceError(
         "not_allowed",
         "Target is not allowed by the browser egress policy.",
+      );
+    }
+    // The navigator pre-checks its pinned ffmpeg binary before opening a
+    // recording context — a missing binary must fail the open, not crash.
+    if (error.code === "record_video_unavailable") {
+      return new BrowserServiceError(
+        "record_video_unavailable",
+        "Video recording is unavailable on the navigator (ffmpeg binary missing).",
       );
     }
     return new BrowserServiceError("navigator_error", "Navigator request failed.");

@@ -13,9 +13,19 @@ import {
   EGRESS_READY_PATH,
   EGRESS_UPGRADE_TOKEN,
   EgressOpenError,
+  formatMediaRangeHeader,
   isEgressAllowedPorts,
   isPublicIp,
+  MEDIA_ARTIFACT_MIME_TYPES,
+  MEDIA_ERROR_STATUS,
+  MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
+  MEDIA_RANGE_HEADER_RE,
+  mediaContentRange,
+  mediaMaxArtifactBytes,
+  mediaUnsatisfiableContentRange,
   parseConnectAuthority,
+  resolveMediaRange,
 } from "./egress-policy";
 
 describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
@@ -387,6 +397,117 @@ describe("parseConnectAuthority", () => {
     expect(parseConnectAuthority("[::ffff:8.8.8.8]:8443")).toEqual({
       host: "::ffff:8.8.8.8",
       port: 8443,
+    });
+  });
+});
+
+describe("media artifacts: MIME types, per-MIME caps, error statuses", () => {
+  test("video/webm is an accepted artifact MIME with its own bounded cap", () => {
+    expect(MEDIA_ARTIFACT_MIME_TYPES).toContain("video/webm");
+    expect(mediaMaxArtifactBytes("video/webm")).toBe(MEDIA_MAX_VIDEO_ARTIFACT_BYTES);
+    expect(mediaMaxArtifactBytes("image/jpeg")).toBe(MEDIA_MAX_ARTIFACT_BYTES);
+    expect(mediaMaxArtifactBytes("image/png")).toBe(MEDIA_MAX_ARTIFACT_BYTES);
+    // The video cap stays within the per-session quota.
+    expect(MEDIA_MAX_VIDEO_ARTIFACT_BYTES).toBeLessThanOrEqual(25 * 1024 * 1024);
+    expect(MEDIA_MAX_VIDEO_ARTIFACT_BYTES).toBeGreaterThan(MEDIA_MAX_ARTIFACT_BYTES);
+  });
+
+  test("the media error table answers 416 for unsatisfiable ranges", () => {
+    expect(MEDIA_ERROR_STATUS.range_not_satisfiable).toBe(416);
+  });
+});
+
+describe("resolveMediaRange (RFC 9110 single ranges, Phase 1)", () => {
+  test("no header resolves to none (a plain 200 answer)", () => {
+    expect(resolveMediaRange(undefined, 100)).toEqual({ kind: "none" });
+    expect(resolveMediaRange(null, 100)).toEqual({ kind: "none" });
+    expect(resolveMediaRange("", 100)).toEqual({ kind: "none" });
+  });
+
+  test("bytes=start-end resolves inclusively and clamps end to total-1", () => {
+    expect(resolveMediaRange("bytes=0-9", 100)).toEqual({ kind: "range", start: 0, end: 9 });
+    expect(resolveMediaRange("bytes=10-999", 100)).toEqual({ kind: "range", start: 10, end: 99 });
+    expect(resolveMediaRange("bytes=99-99", 100)).toEqual({ kind: "range", start: 99, end: 99 });
+  });
+
+  test("bytes=start- resolves to the tail of the artifact", () => {
+    expect(resolveMediaRange("bytes=42-", 100)).toEqual({ kind: "range", start: 42, end: 99 });
+    expect(resolveMediaRange("bytes=0-", 100)).toEqual({ kind: "range", start: 0, end: 99 });
+  });
+
+  test("bytes=-suffix resolves from the end; a suffix >= total yields the whole artifact", () => {
+    expect(resolveMediaRange("bytes=-10", 100)).toEqual({ kind: "range", start: 90, end: 99 });
+    expect(resolveMediaRange("bytes=-1", 100)).toEqual({ kind: "range", start: 99, end: 99 });
+    expect(resolveMediaRange("bytes=-1000", 100)).toEqual({ kind: "range", start: 0, end: 99 });
+  });
+
+  test("unsatisfiable ranges resolve as unsatisfiable (416)", () => {
+    expect(resolveMediaRange("bytes=100-", 100).kind).toBe("unsatisfiable");
+    expect(resolveMediaRange("bytes=100-200", 100).kind).toBe("unsatisfiable");
+    expect(resolveMediaRange("bytes=-0", 100).kind).toBe("unsatisfiable");
+  });
+
+  test("non-safe-integer totals and bounds resolve as syntax (no precision loss)", () => {
+    // A total that is not a safe positive integer is a caller bug -> syntax.
+    expect(resolveMediaRange("bytes=0-", 0).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes=0-", -5).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes=0-", Number.MAX_SAFE_INTEGER + 1).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes=0-", 1.5).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes=0-", Number.NaN).kind).toBe("syntax");
+    // Digit strings beyond the safe-integer range must not lose precision.
+    const huge = String(Number.MAX_SAFE_INTEGER + 1);
+    expect(resolveMediaRange(`bytes=${huge}-`, 100).kind).toBe("syntax");
+    expect(resolveMediaRange(`bytes=0-${huge}`, 100).kind).toBe("syntax");
+    expect(resolveMediaRange(`bytes=-${huge}`, 100).kind).toBe("syntax");
+    // Safe-integer bounds still resolve normally.
+    expect(
+      resolveMediaRange(`bytes=${Number.MAX_SAFE_INTEGER}-`, Number.MAX_SAFE_INTEGER).kind,
+    ).toBe("unsatisfiable");
+    expect(resolveMediaRange("bytes=0-99", 100)).toEqual({ kind: "range", start: 0, end: 99 });
+  });
+
+  test("invalid syntax resolves as syntax (400)", () => {
+    expect(resolveMediaRange("bytes=", 100).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes=-", 100).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes=5-2", 100).kind).toBe("syntax"); // last < first
+    expect(resolveMediaRange("bytes=abc-def", 100).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes=1-2-3", 100).kind).toBe("syntax");
+    expect(resolveMediaRange("items=0-1", 100).kind).toBe("syntax");
+    expect(resolveMediaRange("bytes= 0-1", 100).kind).toBe("syntax");
+  });
+
+  test("multi-range requests resolve as multi (416, never multipart)", () => {
+    expect(resolveMediaRange("bytes=0-1,3-4", 100).kind).toBe("multi");
+    expect(resolveMediaRange("bytes=0-1,", 100).kind).toBe("multi");
+  });
+
+  test("the header charset regex accepts only bytes specs", () => {
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1")).toBe(true);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=-5")).toBe(true);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1,3-4")).toBe(true); // classified as multi below
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1")).toBe(true);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=abc")).toBe(false);
+    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1 ")).toBe(false);
+    expect(MEDIA_RANGE_HEADER_RE.test("items=0-1")).toBe(false);
+  });
+
+  test("Content-Range formatters and the client Range header builder", () => {
+    expect(mediaContentRange(0, 9, 100)).toBe("bytes 0-9/100");
+    expect(mediaUnsatisfiableContentRange(100)).toBe("bytes */100");
+    expect(formatMediaRangeHeader({ start: 5, end: 9 })).toBe("bytes=5-9");
+    expect(formatMediaRangeHeader({ start: 5 })).toBe("bytes=5-");
+    expect(formatMediaRangeHeader({ suffix: 10 })).toBe("bytes=-10");
+    expect(formatMediaRangeHeader({})).toBe("bytes=0-");
+    // Round-trip: a built header resolves to the requested range.
+    expect(resolveMediaRange(formatMediaRangeHeader({ start: 5, end: 9 }), 100)).toEqual({
+      kind: "range",
+      start: 5,
+      end: 9,
+    });
+    expect(resolveMediaRange(formatMediaRangeHeader({ suffix: 10 }), 100)).toEqual({
+      kind: "range",
+      start: 90,
+      end: 99,
     });
   });
 });

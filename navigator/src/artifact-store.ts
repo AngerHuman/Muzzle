@@ -3,6 +3,7 @@ import {
   MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_ARTIFACT_TTL_MS,
   MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_SESSION_QUOTA_BYTES,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
@@ -47,7 +48,11 @@ export interface ArtifactStoreOptions {
   sessionQuotaBytes?: number;
   /** Per-artifact time-to-live ms. Default MEDIA_ARTIFACT_TTL_MS (5 min). */
   artifactTtlMs?: number;
-  /** Hard per-artifact byte cap. Default MEDIA_MAX_ARTIFACT_BYTES (2 MiB). */
+  /**
+   * Hard per-artifact byte cap for non-video MIME types. Default
+   * MEDIA_MAX_ARTIFACT_BYTES (2 MiB). `video/webm` uses the separate bounded
+   * video cap (MEDIA_MAX_VIDEO_ARTIFACT_BYTES, 20 MiB) — see put().
+   */
   maxArtifactBytes?: number;
   /** Clock seam for tests. */
   now?: () => number;
@@ -140,10 +145,14 @@ export class ArtifactStore {
     }
     const { sessionId, exclaveId, hubBootId, mimeType } = parsed.value;
     const byteLength = input.data.length;
-    if (byteLength < 1 || byteLength > this.maxArtifactBytes) {
+    // Per-MIME hard cap (Phase 1): still images keep the 2 MiB screenshot
+    // cap; a recorded video gets its own bounded cap (20 MiB) inside the
+    // per-session quota — never unbounded.
+    const cap = mimeType === "video/webm" ? MEDIA_MAX_VIDEO_ARTIFACT_BYTES : this.maxArtifactBytes;
+    if (byteLength < 1 || byteLength > cap) {
       throw new ArtifactStoreError(
         "artifact_too_large",
-        `artifact of ${byteLength} bytes exceeds the ${this.maxArtifactBytes}-byte cap`,
+        `artifact of ${byteLength} bytes exceeds the ${cap}-byte cap`,
       );
     }
     const used = this.usageBytes.get(sessionId) ?? 0;
@@ -234,13 +243,17 @@ export class ArtifactStore {
   /**
    * Wipe every artifact of one session synchronously (session close, teardown,
    * grant revoke, navigator teardown). Returns the number of artifacts wiped.
+   * `exceptArtifactId` keeps one artifact (the closed-session recording under
+   * its bounded media-retention window) — everything else of the session dies.
    */
-  wipeSession(sessionId: string): number {
+  wipeSession(sessionId: string, exceptArtifactId?: string): number {
     const sessionArtifacts = this.bySession.get(sessionId);
     if (sessionArtifacts === undefined) return 0;
-    const count = sessionArtifacts.size;
+    let count = 0;
     for (const artifactId of [...sessionArtifacts.keys()]) {
+      if (artifactId === exceptArtifactId) continue;
       this.evict(sessionId, artifactId, "session_wiped");
+      count += 1;
     }
     return count;
   }

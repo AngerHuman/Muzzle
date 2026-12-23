@@ -21,7 +21,8 @@
 import {
   MEDIA_ARTIFACT_ID_RE,
   MEDIA_ARTIFACT_MIME_TYPES,
-  MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
+  MEDIA_RANGE_HEADER_RE,
   MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
@@ -61,6 +62,12 @@ export interface NavigatorSessionOpen {
    * the navigator enforces for snapshot/screenshot results.
    */
   maxResultBytes?: number;
+  /**
+   * Phase 1 opt-in: record the session with Playwright recordVideo (.webm).
+   * The navigator finalizes the video on context close and returns its
+   * descriptor in the close answer.
+   */
+  recordVideo?: boolean;
 }
 
 export interface NavigatorNavigateResult {
@@ -137,7 +144,9 @@ class MediaArtifactDescriptorDto extends Validator {
   @IsString()
   mimeType: string;
 
-  @Max(MEDIA_MAX_ARTIFACT_BYTES)
+  // Per-artifact caps are per-MIME (2 MiB images, 20 MiB video/webm); the DTO
+  // bounds by the largest per-artifact cap, the navigator store enforces per MIME.
+  @Max(MEDIA_MAX_VIDEO_ARTIFACT_BYTES)
   @Min(1)
   @IsInt()
   byteLength: number;
@@ -156,6 +165,37 @@ class MediaArtifactDescriptorDto extends Validator {
 export interface NavigatorScreenshotArtifact {
   ok: true;
   artifact: MediaArtifactDescriptor;
+}
+
+/** Session id path-segment shape (mirrors the navigator's SessionPathDto). */
+const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+class SessionIdPathDto extends Validator {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+class ArtifactIdPathDto extends Validator {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The Range header the Hub relays to the navigator control API — charset
+ * shape only (the navigator classifies single/multi/satisfiable).
+ */
+class RelayRangeHeaderDto extends Validator {
+  @Matches(MEDIA_RANGE_HEADER_RE, "Range must be a bytes range")
+  @IsString()
+  range: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 export interface NavigatorHealth {
@@ -342,8 +382,158 @@ export class NavigatorClient {
     return { ok: true, artifact: parsed.value as MediaArtifactDescriptor };
   }
 
-  closeSession(sessionId: string): Promise<{ ok: boolean }> {
-    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/close`, {});
+  /**
+   * Close a session. Phase 1: the answer may carry a recording descriptor
+   * (metadata only) when the session had recordVideo enabled — DTO-validated
+   * here; a malformed descriptor fails closed.
+   */
+  async closeSession(
+    sessionId: string,
+  ): Promise<{ ok: boolean; recording?: MediaArtifactDescriptor }> {
+    const raw = await this.call<unknown>(
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/close`,
+      {},
+    );
+    const record = isRecord(raw) ? raw : {};
+    if (record.recording === undefined) {
+      return { ok: true };
+    }
+    const parsed = MediaArtifactDescriptorDto.validate(record.recording);
+    if (!parsed.ok) {
+      throw new NavigatorError(
+        "navigator answered a malformed recording descriptor",
+        502,
+        "malformed_response",
+      );
+    }
+    return { ok: true, recording: parsed.value as MediaArtifactDescriptor };
+  }
+
+  /**
+   * Phase 1 Web-UI relay primitive: stream one artifact download from the
+   * navigator control API (`GET /sessions/:id/artifacts/:id`, Bearer
+   * control-token auth, Hub-only) WITHOUT buffering the body — the raw
+   * fetch Response is returned and the caller relays status/headers/body.
+   * Optional single `Range` header (RFC 9110) is forwarded; the navigator
+   * answers 200/206/416. Path segments are DTO-validated before they are ever
+   * interpolated into the URL. Bounded by timeoutMs (AbortController).
+   */
+  async fetchArtifactStream(
+    sessionId: string,
+    artifactId: string,
+    opts: { range?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<Response> {
+    const parsedSession = SessionIdPathDto.validate({ sessionId });
+    const parsedArtifact = ArtifactIdPathDto.validate({ artifactId });
+    if (!parsedSession.ok || !parsedArtifact.ok) {
+      throw new NavigatorError("malformed artifact path", 0, "bad_request");
+    }
+    if (opts.range !== undefined) {
+      const parsedRange = RelayRangeHeaderDto.validate({ range: opts.range });
+      if (!parsedRange.ok) {
+        throw new NavigatorError("malformed Range header", 0, "bad_request");
+      }
+    }
+    if (!this.allowInsecure) {
+      if (!this.baseUrl.startsWith("https://")) {
+        throw new NavigatorError(
+          "navigator control channel must use https:// (allowInsecure is for local development only)",
+          0,
+          "insecure_transport",
+        );
+      }
+      if (this.tlsOptions === undefined) {
+        throw new NavigatorError(
+          "navigator control channel requires a pinned CA cert (caCertPath)",
+          0,
+          "insecure_transport",
+        );
+      }
+    }
+    const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
+    const controller = new AbortController();
+    let timedOut = false;
+    // The whole-relay deadline stays ARMED until the response BODY stream
+    // finishes or is cancelled — fetch resolves at headers, so clearing the
+    // timer there would leave a stalled body unbounded. The timer abort is
+    // the single deadline for headers + body.
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    timer.unref?.();
+    // Forward a downstream (Web UI client) disconnect to the upstream fetch.
+    const downstream = opts.signal;
+    const onDownstreamAbort = (): void => {
+      controller.abort();
+    };
+    if (downstream !== undefined) {
+      if (downstream.aborted) controller.abort();
+      else downstream.addEventListener("abort", onDownstreamAbort, { once: true });
+    }
+    const releaseDeadline = (): void => {
+      clearTimeout(timer);
+      if (downstream !== undefined) downstream.removeEventListener("abort", onDownstreamAbort);
+    };
+    let upstream: Response;
+    try {
+      upstream = await fetch(
+        `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}`,
+        {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${this.token}`,
+            ...(opts.range !== undefined ? { range: opts.range } : {}),
+          },
+          signal: controller.signal,
+          ...(this.tlsOptions !== undefined ? { tls: this.tlsOptions } : {}),
+        } as RequestInit,
+      );
+    } catch (error) {
+      releaseDeadline();
+      if (
+        timedOut ||
+        (error instanceof Error && error.name === "AbortError" && !downstream?.aborted)
+      ) {
+        throw new NavigatorError(`navigator request timed out after ${timeoutMs}ms`, 0, "timeout");
+      }
+      if (downstream?.aborted) {
+        throw new NavigatorError("downstream client aborted the relay", 0, "aborted");
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      throw new NavigatorError(`navigator unreachable: ${message}`, 0, "unreachable");
+    }
+    // Wrap the body so the deadline is released exactly when the stream
+    // settles: close (all bytes delivered), error, or downstream cancel.
+    // Cancelling the wrapped stream cancels the upstream reader too.
+    const body = upstream.body;
+    if (body === null) {
+      releaseDeadline();
+      return upstream;
+    }
+    const reader = body.getReader();
+    const wrapped = new ReadableStream<Uint8Array>({
+      async pull(ctrl) {
+        try {
+          const { done, value } = await reader.read();
+          if (done === true) {
+            releaseDeadline();
+            ctrl.close();
+            return;
+          }
+          ctrl.enqueue(value);
+        } catch (error) {
+          releaseDeadline();
+          ctrl.error(error);
+        }
+      },
+      cancel(reason) {
+        releaseDeadline();
+        return reader.cancel(reason).catch(() => {});
+      },
+    });
+    return new Response(wrapped, { status: upstream.status, headers: upstream.headers });
   }
 
   /**

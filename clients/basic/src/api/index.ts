@@ -1,3 +1,4 @@
+import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import type { SecretSummaryList } from "@muzzle/protocol/secrets";
 import type {
   SudoReportParams,
@@ -77,6 +78,15 @@ export interface BrowserChallengeState {
   kind: "cloudflare" | "anubis" | "generic" | null;
 }
 
+/**
+ * `browser.open` params (Phase 1): `recordVideo` opts the session into a
+ * Playwright `recordVideo` (.webm) capture. Absent keeps the existing
+ * no-recording behavior unchanged.
+ */
+export interface BrowserOpenParams {
+  recordVideo?: boolean;
+}
+
 export interface BrowserOpenResult {
   sessionId: string;
 }
@@ -125,6 +135,13 @@ export interface BrowserScreenshotResult {
 
 export interface BrowserCloseResult {
   ok: boolean;
+  /**
+   * Phase 1: when the closed session had recordVideo enabled and a recording
+   * materialized, its metadata-only descriptor (never bytes — fetch them over
+   * the direct :9444 media path within the bounded post-close retention
+   * window). Absent otherwise.
+   */
+  recording?: MediaArtifactDescriptor;
 }
 
 /**
@@ -203,7 +220,7 @@ export abstract class Api {
   // `browser_disabled`.
 
   /** `browser.open`: launch a session bound to this exclave + Hub tunnel. */
-  abstract browserOpen(): Promise<BrowserOpenResult>;
+  abstract browserOpen(params?: BrowserOpenParams): Promise<BrowserOpenResult>;
 
   /** `browser.navigate`: HTTPS URL shape validated Hub-side; port 443 + SSRF enforced by the exclave dialer. */
   abstract browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult>;

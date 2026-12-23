@@ -85,3 +85,86 @@ describe("NavigatorClient transport policy", () => {
     }
   });
 });
+
+describe("NavigatorClient.fetchArtifactStream relay deadline (Phase 1 review fix)", () => {
+  const ARTIFACT_ID = "a".repeat(32);
+
+  async function waitFor(flag: () => boolean, ms = 2_000): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (!flag()) {
+      if (Date.now() > deadline) throw new Error("waitFor timed out");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  test("a stalled body keeps the deadline armed: the read aborts at the timeout, upstream body cancelled", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      fake.artifactStall = true;
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      // fetch resolves at HEADERS — the old code cleared the timer here and
+      // the body could then stall forever. The timer must stay armed.
+      const res = await client.fetchArtifactStream("bs_stall-1", ARTIFACT_ID, { timeoutMs: 300 });
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      if (reader === undefined) throw new Error("expected a body stream");
+      const started = Date.now();
+      await expect(reader.read()).rejects.toThrow();
+      expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+      // The abort propagated upstream: the fake's body stream saw cancel.
+      await waitFor(() => fake.artifactStreamCancelled);
+      expect(fake.artifactStreamCancelled).toBe(true);
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("a downstream abort signal is forwarded upstream and fails the body read", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      fake.artifactStall = true;
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      const downstream = new AbortController();
+      const res = await client.fetchArtifactStream("bs_stall-2", ARTIFACT_ID, {
+        timeoutMs: 30_000,
+        signal: downstream.signal,
+      });
+      const reader = res.body?.getReader();
+      if (reader === undefined) throw new Error("expected a body stream");
+      downstream.abort();
+      await expect(reader.read()).rejects.toThrow();
+      await waitFor(() => fake.artifactStreamCancelled);
+      expect(fake.artifactStreamCancelled).toBe(true);
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("a fully streamed body releases the deadline and later calls still work", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const descriptor = fake.putArtifact("bs_full-1", "video/webm", Buffer.from("0123456789"));
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      const res = await client.fetchArtifactStream("bs_full-1", descriptor.artifactId, {
+        timeoutMs: 1_000,
+      });
+      expect(await res.text()).toBe("0123456789");
+      // The deadline was released on completion — a second call works.
+      const res2 = await client.fetchArtifactStream("bs_full-1", descriptor.artifactId, {
+        timeoutMs: 1_000,
+      });
+      expect(res2.status).toBe(200);
+      expect(await res2.text()).toBe("0123456789");
+      // Range passthrough still framed at the client level.
+      const res3 = await client.fetchArtifactStream("bs_full-1", descriptor.artifactId, {
+        range: "bytes=2-5",
+        timeoutMs: 1_000,
+      });
+      expect(res3.status).toBe(206);
+      expect(res3.headers.get("content-range")).toBe("bytes 2-5/10");
+      expect(await res3.text()).toBe("2345");
+    } finally {
+      await fake.stop();
+    }
+  });
+});
