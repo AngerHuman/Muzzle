@@ -22,7 +22,7 @@
  *   connection in the pool; an error status with X-Muzzle-Error rejects it.
  * - Phase 2: a standard node:http server attached to the SAME TLSSocket
  *   parses the navigator's CONNECT <authority>; the policy dialer
- *   re-checks allowlist/port, resolves ALL A/AAAA answers, denies any
+ *   re-checks the port, resolves ALL A/AAAA answers, denies any
  *   non-public answer, dials only the validated IPs under ONE shared
  *   deadline, answers 200 Connection Established (or an error status with
  *   X-Muzzle-Error) and pipes raw bytes with native TCP backpressure and
@@ -247,7 +247,6 @@ export class EgressManager {
     this.poolSize = opts.poolSize ?? DEFAULT_POOL_SIZE;
     this.dialTimeoutMs = opts.dialTimeoutMs ?? DIAL_TIMEOUT_MS;
     this.dialerOpts = {
-      allowlist: opts.grant.allowlist,
       allowedPorts: opts.grant.allowedPorts,
       ...(opts.allowPrivateTargets !== undefined
         ? { allowPrivateTargets: opts.allowPrivateTargets }
@@ -698,8 +697,8 @@ export class EgressManager {
   ): Promise<void> {
     let target: net.Socket;
     try {
-      // Check-only gate first so a denied host never reaches DNS.
-      checkHostPort(this.dialerOpts, host, port);
+      // Check-only gate first so a denied port never reaches DNS.
+      checkHostPort(this.dialerOpts, port);
       target = await dialTarget(this.dialerOpts, host, port);
     } catch (err) {
       const policyCode = err instanceof PolicyError ? err.code : "dial_failed";
@@ -711,8 +710,7 @@ export class EgressManager {
         code: policyCode,
       });
       const wireCode =
-        err instanceof PolicyError &&
-        (policyCode === "not_allowed" || policyCode === "bad_port" || policyCode === "dns_denied")
+        err instanceof PolicyError && (policyCode === "bad_port" || policyCode === "dns_denied")
           ? "policy_denied"
           : "dial_failed";
       this.rejectConnect(sock, wireCode);

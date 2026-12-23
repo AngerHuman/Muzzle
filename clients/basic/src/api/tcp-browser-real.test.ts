@@ -484,7 +484,6 @@ afterAll(async () => {
 interface ApiOptions {
   ingressPort?: number;
   grantExpiresAt?: number;
-  allowlist?: string[];
   allowedPorts?: number[];
 }
 
@@ -508,7 +507,6 @@ function makeApi(
     ingressHost: "127.0.0.1",
     ingressPort: opts.ingressPort ?? ctx.ingress.port,
     ingressSpkiPins: pins,
-    allowlist: opts.allowlist ?? ["example.com"],
     allowedPorts: opts.allowedPorts ?? [443],
   };
   ctx.ingress.registerSession(sessionId, {
@@ -590,11 +588,12 @@ describe.skipIf(!hasOpenssl)(
     });
 
     test("data plane: a CONNECT through the TcpApi-created manager echoes end-to-end", async () => {
-      // IP-literal allowlist host: the TcpApi-created manager gets no
-      // resolver injection, so the dial must not depend on DNS.
+      // IP-literal target: the TcpApi-created manager gets no resolver
+      // injection, so the dial must not depend on DNS. The loopback literal
+      // passes only because makeApi sets the test-only allowPrivateTargets
+      // knob (production denies non-public IPs).
       const sessionId = "bs_real-echo";
       const { api, session } = makeApi(sessionId, [ctx.pin], {
-        allowlist: ["127.0.0.1"],
         allowedPorts: [ctx.echoPort],
       });
       const pending = api.browserOpen();

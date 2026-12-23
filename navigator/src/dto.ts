@@ -1,6 +1,4 @@
 import {
-  Custom,
-  IsArrayOf,
   IsBoolean,
   IsDefined,
   IsIn,
@@ -42,28 +40,6 @@ export type ActAction = (typeof ACT_ACTIONS)[number];
 export const SECRET_FIELDS = ["username", "password"] as const;
 export type SecretField = (typeof SECRET_FIELDS)[number];
 
-/** Allowlist entries: trimmed, non-empty, capped hostnames. */
-const ALLOWLIST_SCOPE = {
-  message: "allowlist must be an array of non-empty hostnames.",
-  maxSize: 64,
-  maxSizeMessage: "allowlist must contain at most 64 entries.",
-  itemTrim: true,
-  itemNonEmpty: true,
-  itemMaxLength: 253,
-  itemMaxLengthMessage: "allowlist entries must be at most 253 characters.",
-};
-
-/** Every allowed port must be an integer in 1..65535 (domain rule on the DTO). */
-function portsInRange(value: unknown): boolean | string {
-  if (!Array.isArray(value)) return true; // the array shape check owns this
-  for (const port of value) {
-    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
-      return "allowedPorts items must be integers in 1..65535";
-    }
-  }
-  return true;
-}
-
 export class OpenSessionDto extends Validator {
   @Matches(SESSION_ID_RE)
   @IsString()
@@ -84,17 +60,6 @@ export class OpenSessionDto extends Validator {
   @Matches(HUB_BOOT_ID_RE)
   @IsString()
   hubBootId: string;
-
-  @IsArrayOf("string", ALLOWLIST_SCOPE)
-  allowlist: string[];
-
-  @Custom(portsInRange)
-  @IsArrayOf("number", {
-    message: "allowedPorts must be an array of port numbers.",
-    maxSize: 16,
-    maxSizeMessage: "allowedPorts must contain at most 16 entries.",
-  })
-  allowedPorts: number[];
 
   @IsBoolean()
   @IsOptional()
@@ -169,10 +134,11 @@ export class FillSecretDto extends Validator {
   field?: SecretField;
 
   /**
-   * The host the Hub validated at fill time. REQUIRED: the navigator
-   * re-checks the live page URL against this host immediately before filling
-   * (TOCTOU protection). A fill request without expectedHost is rejected —
-   * the Hub must always provide it.
+   * The host the Hub validated at fill time (HTTPS live page; the
+   * secret's own `allowed_domains` policy is checked Hub-side). REQUIRED: the
+   * navigator re-checks the live page URL against this host immediately
+   * before filling (TOCTOU protection). A fill request without expectedHost
+   * is rejected — the Hub must always provide it.
    * Decorator order is TC39 bottom-up: @IsString (bottom) runs first, then
    * @Matches, then @MaxLength — a non-string never reaches the regex.
    */

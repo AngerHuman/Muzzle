@@ -5,10 +5,13 @@
  * HTTPS ONLY (plain-HTTP and echo servers are deliberately not provided —
  * the suite proves the HTTPS/443 path). The site has:
  *  - GET  /          login form (autocomplete attributes let the navigator
- *                    fill it generically) plus subresources on a disallowed host
+ *                    fill it generically) plus subresources on another host
+ *                    (no host allowlist exists; those CONNECTs are attempted
+ *                    and fail at the exclave dialer's DNS check)
  *  - POST /login     form login; sets an HttpOnly session cookie on success
  *  - GET  /private   protected page, requires the session cookie
- *  - GET  /redirect  302 to a disallowed host (proves redirect blocking)
+ *  - GET  /redirect  302 to another host (proves redirects are followed and
+ *                    fail at the exclave dialer, not at an allowlist)
  *  - GET  /echo-peer plain-text peer address (proves which IP the target sees)
  *  - GET  /editable  page with non-empty contenteditable content (proves the
  *                    navigator refuses unredactable snapshots, fail-closed)
@@ -26,7 +29,7 @@ import type net from "node:net";
 
 export const TEST_USER = "alice";
 export const DEFAULT_TARGET_PASSWORD = "s3cret]poc[pass";
-export const DISALLOWED_HOST = "disallowed.example";
+export const UNRESOLVABLE_HOST = "disallowed.example";
 
 export interface TargetOptions {
   host?: string; // bind address (default 0.0.0.0)
@@ -66,8 +69,8 @@ export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
 <input id="pass" name="pass" type="password" autocomplete="current-password" />
 <button id="submit" type="submit">Log in</button>
 </form>
-<img src="https://${DISALLOWED_HOST}/pixel.png" />
-<script src="https://${DISALLOWED_HOST}/x.js"></script>
+<img src="https://${UNRESOLVABLE_HOST}/pixel.png" />
+<script src="https://${UNRESOLVABLE_HOST}/x.js"></script>
 </body></html>`;
 
   const httpsServer = https.createServer(
@@ -108,7 +111,7 @@ export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
             "<p>cookie-present: true</p></body></html>",
         );
       } else if (req.method === "GET" && req.url === "/redirect") {
-        res.writeHead(302, { location: `https://${DISALLOWED_HOST}/` });
+        res.writeHead(302, { location: `https://${UNRESOLVABLE_HOST}/` });
         res.end();
       } else if (req.method === "GET" && req.url === "/echo-peer") {
         res.setHeader("content-type", "text/plain");

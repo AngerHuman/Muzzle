@@ -1,8 +1,8 @@
 /**
  * Unit tests for the exclave egress policy dialer
- * (clients/basic/src/egress/policy-dialer.ts): allowlist/port gate, the
- * STRICT all-address public-IP rule (DNS rebinding / SSRF), validated-IP
- * dialing and the explicit test-only private-target knob.
+ * (clients/basic/src/egress/policy-dialer.ts): the port gate, the STRICT
+ * all-address public-IP rule (DNS rebinding / SSRF), validated-IP dialing
+ * and the explicit test-only private-target knob.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import net from "node:net";
@@ -15,7 +15,6 @@ import {
 } from "./policy-dialer";
 
 const BASE: PolicyDialerOptions = {
-  allowlist: ["example.com", "*.example.org"],
   allowedPorts: [443],
 };
 
@@ -32,31 +31,16 @@ async function expectDeny(promise: Promise<unknown>, code: PolicyErrorCode): Pro
 }
 
 describe("checkHostPort", () => {
-  test("allows listed hosts on listed ports", () => {
-    expect(() => checkHostPort(BASE, "example.com", 443)).not.toThrow();
-    expect(() => checkHostPort(BASE, "a.example.org", 443)).not.toThrow();
-    expect(() => checkHostPort(BASE, "EXAMPLE.com", 443)).not.toThrow();
-  });
-
-  test("denies unlisted hosts with not_allowed", () => {
-    expect(() => checkHostPort(BASE, "evil.example.net", 443)).toThrow(PolicyError);
-    try {
-      checkHostPort(BASE, "evil.example.net", 443);
-    } catch (err) {
-      expect((err as PolicyError).code).toBe("not_allowed");
-    }
+  test("allows a listed port", () => {
+    expect(() => checkHostPort(BASE, 443)).not.toThrow();
   });
 
   test("denies unlisted ports with bad_port", () => {
     try {
-      checkHostPort(BASE, "example.com", 8443);
+      checkHostPort(BASE, 8443);
     } catch (err) {
       expect((err as PolicyError).code).toBe("bad_port");
     }
-  });
-
-  test("an empty allowlist denies everything", () => {
-    expect(() => checkHostPort({ ...BASE, allowlist: [] }, "example.com", 443)).toThrow();
   });
 });
 
@@ -65,9 +49,7 @@ describe("dialTarget policy gate (no dial happens on denial)", () => {
 
   test("denies a non-public IP literal with dns_denied", async () => {
     for (const ip of ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.0.1", "::1", "fe80::1"]) {
-      // The IP must be allowlisted to reach the public-IP check (an
-      // unlisted literal is denied earlier with not_allowed).
-      await expectDeny(dialTarget({ ...BASE, allowlist: [ip], resolveAll }, ip, 443), "dns_denied");
+      await expectDeny(dialTarget({ ...BASE, resolveAll }, ip, 443), "dns_denied");
     }
   });
 
@@ -98,19 +80,6 @@ describe("dialTarget policy gate (no dial happens on denial)", () => {
       "resolve_failed",
     );
   });
-
-  test("denies hosts outside the allowlist before any resolution", async () => {
-    let resolved = false;
-    const spy = async (): Promise<string[]> => {
-      resolved = true;
-      return ["93.184.216.34"];
-    };
-    await expectDeny(
-      dialTarget({ ...BASE, resolveAll: spy }, "evil.example.net", 443),
-      "not_allowed",
-    );
-    expect(resolved).toBe(false);
-  });
 });
 
 describe("dialTarget dialing (test-only private knob)", () => {
@@ -135,7 +104,6 @@ describe("dialTarget dialing (test-only private knob)", () => {
     // injected resolver knows it. A dial by hostname would fail — success
     // proves the dial went to the validated IP.
     const opts: PolicyDialerOptions = {
-      allowlist: ["login.poc.test"],
       allowedPorts: [port],
       allowPrivateTargets: true, // test-only knob, explicit
       resolveAll: async () => ["127.0.0.1"],
@@ -148,7 +116,6 @@ describe("dialTarget dialing (test-only private knob)", () => {
 
   test("without the test-only knob the same target is denied", async () => {
     const opts: PolicyDialerOptions = {
-      allowlist: ["login.poc.test"],
       allowedPorts: [port],
       resolveAll: async () => ["127.0.0.1"],
       dialTimeoutMs: 2_000,
@@ -158,7 +125,6 @@ describe("dialTarget dialing (test-only private knob)", () => {
 
   test("a blackholed address fails with dial_failed within the timeout", async () => {
     const opts: PolicyDialerOptions = {
-      allowlist: ["example.com"],
       allowedPorts: [1],
       allowPrivateTargets: true,
       resolveAll: async () => ["127.0.0.1"],
@@ -191,7 +157,6 @@ describe("dialTarget address fallback (R3)", () => {
     // second answer is the live echo server. The dial must succeed via the
     // fallback instead of failing on answers[0].
     const opts: PolicyDialerOptions = {
-      allowlist: ["example.com"],
       allowedPorts: [port],
       allowPrivateTargets: true, // test-only knob, explicit
       resolveAll: async () => ["127.0.0.2", "127.0.0.1"],
@@ -204,7 +169,6 @@ describe("dialTarget address fallback (R3)", () => {
 
   test("all validated addresses unreachable answers dial_failed", async () => {
     const opts: PolicyDialerOptions = {
-      allowlist: ["example.com"],
       allowedPorts: [port],
       allowPrivateTargets: true,
       resolveAll: async () => ["127.0.0.2", "127.0.0.3"],

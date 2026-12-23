@@ -175,7 +175,7 @@ export abstract class Api {
   /** `browser.open`: launch a session bound to this exclave + Hub tunnel. */
   abstract browserOpen(): Promise<BrowserOpenResult>;
 
-  /** `browser.navigate`: HTTPS + allowlist enforced Hub-side before the call. */
+  /** `browser.navigate`: HTTPS URL shape validated Hub-side; port 443 + SSRF enforced by the exclave dialer. */
   abstract browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult>;
 
   /** `browser.snapshot`: aria snapshot with `eN` refs, password values masked. */

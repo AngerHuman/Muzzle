@@ -380,25 +380,24 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const updateOps = createExclaveUpdateOpsHandler(db, config);
 
   // POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
-  // Disabled by default: the handler then advertises no browser.* capability
-  // and answers browser_disabled. Enabled but missing its mandatory pieces
-  // (navigator URL/token, egress ingress endpoint + SPKI pin) fails startup
-  // loudly instead of failing at op time; an empty allowlist stays
-  // fail-closed (deny all) with a warning.
+  // A configured MUZZLE_NAVIGATOR_URL is itself the enable signal — there is
+  // no separate master switch. Absent URL: the handler advertises no
+  // browser.* capability and answers browser_disabled (fail-closed). Present
+  // URL but missing its mandatory pieces (token, egress ingress endpoint +
+  // SPKI pins) fails startup loudly instead of failing at op time.
   let browserService: BrowserService | null = null;
-  if (config.browserEnabled) {
+  if (config.navigatorUrl) {
     const navigatorUrl = config.navigatorUrl;
     const navigatorToken = config.navigatorToken;
     const missing: string[] = [];
-    if (!navigatorUrl) missing.push("MUZZLE_NAVIGATOR_URL");
     if (!navigatorToken) missing.push("MUZZLE_NAVIGATOR_TOKEN");
     if (!config.browserEgressIngressHost) missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_HOST");
     if (config.browserEgressIngressSpkiPins.length === 0) {
       missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS");
     }
-    if (missing.length > 0 || !navigatorUrl || !navigatorToken) {
+    if (missing.length > 0 || !navigatorToken) {
       throw new Error(
-        `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/navigator.md)`,
+        `MUZZLE_NAVIGATOR_URL is configured but ${missing.join(", ")} is missing (see docs/design/navigator.md)`,
       );
     }
     // Fail startup loudly on malformed pins — a bad pin would otherwise
@@ -406,15 +405,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     for (const pin of config.browserEgressIngressSpkiPins) {
       if (!/^sha256\/[A-Za-z0-9+/]+={0,2}$/.test(pin)) {
         throw new Error(
-          `MUZZLE_BROWSER_ENABLED=1 requires well-formed SPKI pins (sha256/<base64>), got: ${pin}`,
+          `MUZZLE_NAVIGATOR_URL requires well-formed SPKI pins (sha256/<base64>), got: ${pin}`,
         );
       }
-    }
-    if (config.browserAllowlist.length === 0) {
-      console.warn(
-        "[muzzle-server] MUZZLE_BROWSER_ENABLED=1 with an empty MUZZLE_BROWSER_ALLOWLIST: " +
-          "browser egress denies every host until the allowlist is set.",
-      );
     }
     // Fail-closed control-channel transport: with insecure mode off, the
     // bearer token (revoke-stale, health, fill_secret) must never travel over
@@ -423,13 +416,13 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     if (!config.browserAllowInsecureNavigator) {
       if (!navigatorUrl.startsWith("https://")) {
         throw new Error(
-          "MUZZLE_BROWSER_ENABLED=1 requires an https:// MUZZLE_NAVIGATOR_URL " +
+          "MUZZLE_NAVIGATOR_URL must be https:// " +
             "(MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 is for local development only)",
         );
       }
       if (!config.navigatorCaCert) {
         throw new Error(
-          "MUZZLE_BROWSER_ENABLED=1 requires MUZZLE_NAVIGATOR_CA_CERT (pinned CA for the " +
+          "MUZZLE_NAVIGATOR_URL requires MUZZLE_NAVIGATOR_CA_CERT (pinned CA for the " +
             "navigator control channel) unless MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1",
         );
       }

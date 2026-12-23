@@ -8,42 +8,25 @@
  * policy dialer -> target:443. This module carries only the pure,
  * dependency-free pieces both sides must agree on:
  *
- * - `hostAllowed`: domain allowlist matching (exact, "*.example.com", or
- *   explicit "*" allow-all);
  * - `isPublicIp`: strict non-public/special address denial (DNS rebinding /
  *   SSRF protection) — the exclave dialer requires EVERY resolved A/AAA
  *   answer to be public, not just the first;
  * - the wire constants and the grant shape the Hub issues and the exclave
  *   consumes (delivered only inside the internal `browser.open` result).
  *
- * Ported from the retired packages/egress mux wire (hostAllowed) and
- * clients/egress-connector (isPublicIp); the byte-level IPv6 parsing is kept
- * verbatim because its range coverage is the security property.
+ * There is deliberately NO domain allowlist here: which sites the agent
+ * visits is not the egress transport's concern. The surviving invariants each
+ * have a single owner — port 443 and the SSRF/public-IP check in the exclave
+ * policy dialer, the secret's `allowed_domains` in the Hub fill_secret policy,
+ * audit/navigation logging Hub-side.
+ *
+ * Ported from the retired clients/egress-connector (isPublicIp); the
+ * byte-level IPv6 parsing is kept verbatim because its range coverage is the
+ * security property.
  */
 
 /** Strict IPv4 octet: no leading zeros, signs, spaces or other Number() coercions. */
 const IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
-
-/** Allowlist matching: exact host or "*.example.com" (subdomains only). */
-export function hostAllowed(allowlist: string[], host: string): boolean {
-  const h = host.toLowerCase();
-  return allowlist.some((entry) => {
-    const e = entry.toLowerCase().trim();
-    // Degenerate entries never match anything — an empty or
-    // whitespace-only entry must not become an allow-all, and "*." has no
-    // domain suffix to match against.
-    if (e === "") return false;
-    // Explicit allow-all entry: "*" matches any non-empty host. The operator
-    // opts into this in the allowlist; an absent/empty list still denies all.
-    if (e === "*") return h !== "";
-    if (e.startsWith("*.")) {
-      const suffix = e.slice(1); // ".example.com"
-      if (suffix === ".") return false; // "*." — empty suffix
-      return h.endsWith(suffix) && h.length > suffix.length;
-    }
-    return h === e;
-  });
-}
 
 // ---------------------------------------------------------------------------
 // DNS rebinding / SSRF protection: deny non-public target IPs by default
@@ -452,7 +435,6 @@ export interface EgressGrant {
    * of this list (chain validation is off — the pin list IS the identity).
    */
   ingressSpkiPins: string[];
-  /** Domain allowlist enforced on both the navigator proxy and the dialer. */
-  allowlist: string[];
+  /** Destination ports the exclave policy dialer allows (HTTPS: [443]). */
   allowedPorts: number[];
 }

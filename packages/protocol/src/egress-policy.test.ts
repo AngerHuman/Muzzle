@@ -13,57 +13,9 @@ import {
   EGRESS_READY_PATH,
   EGRESS_UPGRADE_TOKEN,
   EgressOpenError,
-  hostAllowed,
   isPublicIp,
   parseConnectAuthority,
 } from "./egress-policy";
-
-describe("hostAllowed", () => {
-  const list = ["Example.com", "*.example.org"];
-
-  test("matches exact hosts case-insensitively", () => {
-    expect(hostAllowed(list, "example.com")).toBe(true);
-    expect(hostAllowed(list, "EXAMPLE.COM")).toBe(true);
-    expect(hostAllowed(list, "www.example.com")).toBe(false);
-  });
-
-  test("wildcard matches subdomains only, not the bare domain", () => {
-    expect(hostAllowed(list, "a.example.org")).toBe(true);
-    expect(hostAllowed(list, "a.b.example.org")).toBe(true);
-    expect(hostAllowed(list, "example.org")).toBe(false);
-    expect(hostAllowed(list, "notexample.org")).toBe(false);
-  });
-
-  test("denies unlisted hosts", () => {
-    expect(hostAllowed(list, "evil.example.net")).toBe(false);
-    expect(hostAllowed([], "example.com")).toBe(false);
-  });
-
-  test("explicit * entry allows any non-empty host", () => {
-    expect(hostAllowed(["*"], "example.com")).toBe(true);
-    expect(hostAllowed(["*"], "a.b.example.org")).toBe(true);
-    expect(hostAllowed(["*"], "192.0.2.10")).toBe(true);
-    expect(hostAllowed(["*"], "")).toBe(false);
-    expect(hostAllowed(["example.com", "*"], "anything.test")).toBe(true);
-  });
-
-  test("degenerate allowlist entries never match anything", () => {
-    // "*." has an empty suffix — it must not match hosts ending in a dot.
-    expect(hostAllowed(["*."], "example.com")).toBe(false);
-    expect(hostAllowed(["*."], "a.example.com")).toBe(false);
-    expect(hostAllowed(["*."], "example.com.")).toBe(false);
-    expect(hostAllowed(["*."], ".")).toBe(false);
-    // Empty and whitespace-only entries must not become an allow-all.
-    expect(hostAllowed([""], "example.com")).toBe(false);
-    expect(hostAllowed([""], "")).toBe(false);
-    expect(hostAllowed(["   "], "example.com")).toBe(false);
-    expect(hostAllowed(["   "], "   ")).toBe(false);
-    expect(hostAllowed(["\t\r\n"], "example.com")).toBe(false);
-    // A degenerate entry must not poison the valid entries around it.
-    expect(hostAllowed(["*.", "", "example.com"], "example.com")).toBe(true);
-    expect(hostAllowed(["  *.example.org  "], "a.example.org")).toBe(true);
-  });
-});
 
 describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
   test("accepts public IPv4 addresses", () => {
