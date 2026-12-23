@@ -98,12 +98,16 @@ type BrowserErrorCode =
   | "upstream_timeout"
   | "upstream_rate_limited";
 
-const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
+// Agent-facing error texts. None of these may contain substrings that MCP
+// client heuristics treat as dead-transport markers (e.g. "session not found",
+// "session terminated", "connection closed", "broken pipe") — a tool error
+// must never be misread as a transport failure and trigger a client restart.
+// server/test/browser-error-messages.test.ts scans every message here.
+export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   ...COMPOSE_ERROR_MESSAGES,
   browser_disabled: "Browser is disabled.",
-  session_not_found: "Browser session not found.",
-  session_terminated:
-    "Browser session was terminated (navigator lost); close it and open a new one.",
+  session_not_found: "Browser session is no longer open.",
+  session_terminated: "Browser lost connection to this session; close it and open a new one.",
   record_video_disabled: "Video recording is disabled on this Hub.",
   record_video_unavailable:
     "Video recording is unavailable on the navigator (ffmpeg binary missing).",

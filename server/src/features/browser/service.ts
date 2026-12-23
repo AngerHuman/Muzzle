@@ -777,7 +777,9 @@ export function asBrowserServiceError(error: unknown): BrowserServiceError {
   if (error instanceof BrowserServiceError) return error;
   if (error instanceof NavigatorError) {
     if (error.code === "unknown_session") {
-      return new BrowserServiceError("session_not_found", "Browser session not found.");
+      // Keep in sync with CODE_MESSAGES.session_not_found in ops.ts: the text
+      // must not contain dead-transport marker substrings (see ops.ts).
+      return new BrowserServiceError("session_not_found", "Browser session is no longer open.");
     }
     // Structured code mapping — the navigator answers not_allowed for an
     // egress-policy-blocked navigation (Firefox NS_ERROR_PROXY_FORBIDDEN), so

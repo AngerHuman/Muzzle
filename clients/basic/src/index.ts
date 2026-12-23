@@ -59,8 +59,9 @@ function log(msg: string) {
 // Last-resort crash diagnostics for the stdio server. Reported symptom
 // (Hermes v0.7.2, session bs_55d025af-c262-4aff-b55b-31bae3eb997e):
 // browser_close on a challenge page killed the whole muzzle-mcp process.
-// The Hub/op error path itself is contained (every failure becomes a
-// -32000 answer); the plausible kill vector is a fire-and-forget async in
+// The Hub/op error path itself is contained (every tool failure becomes an
+// isError tools/call result, never a process kill); the plausible kill vector
+// is a fire-and-forget async in
 // the local egress teardown that browser_close triggers (EgressManager
 // refill/serveConnect) rejecting into the void — with no process-level
 // handler, one unhandled rejection terminates the process.

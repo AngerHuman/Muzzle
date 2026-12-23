@@ -743,7 +743,17 @@ describe("error-path robustness (the stdio process must never die on a tool fail
     }
   }
 
-  test("a tool throwing a plain string still answers -32000 with that message", async () => {
+  /** The text block of a tools/call result, with the isError flag asserted. */
+  function toolErrorText(response: McpResponse | undefined): string {
+    const result = resultOf(response);
+    expect(result.isError).toBe(true);
+    const content = result.content as { type: string; text: string }[];
+    expect(content).toHaveLength(1);
+    expect(content[0]?.type).toBe("text");
+    return content[0]?.text ?? "";
+  }
+
+  test("a tool throwing a plain string answers an isError result with that message", async () => {
     const handler = makeHandlerWith([new ThrowingTool("string failure")]);
     await handler.handle({ id: 0, method: "server/discover", params: {} });
     const response = await handler.handle({
@@ -751,7 +761,23 @@ describe("error-path robustness (the stdio process must never die on a tool fail
       method: "tools/call",
       params: { name: "thrower", arguments: {} },
     });
-    expect(errorOf(response)).toEqual({ code: -32000, message: "string failure" });
+    expect(response?.id).toBe(1);
+    expect(toolErrorText(response)).toBe("string failure");
+    // Modern answers carry resultType like every other successful result.
+    expect(resultOf(response).resultType).toBe("complete");
+  });
+
+  test("a legacy tool failure answers an isError result without resultType", async () => {
+    const handler = makeHandlerWith([new ThrowingTool("string failure")]);
+    await handler.handle({ id: 0, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+    const response = await handler.handle({
+      id: 1,
+      method: "tools/call",
+      params: { name: "thrower", arguments: {} },
+    });
+    expect(toolErrorText(response)).toBe("string failure");
+    expect(resultOf(response)).not.toHaveProperty("resultType");
   });
 
   test("a tool throwing a null-prototype object still answers exactly once", async () => {
@@ -765,15 +791,13 @@ describe("error-path robustness (the stdio process must never die on a tool fail
       method: "tools/call",
       params: { name: "thrower", arguments: {} },
     });
-    const error = errorOf(response);
-    expect(error.code).toBe(-32000);
-    expect(typeof error.message).toBe("string");
+    expect(typeof toolErrorText(response)).toBe("string");
     expect(response?.id).toBe(7);
   });
 
-  test("a tool whose result cannot be serialized still answers -32000", async () => {
+  test("a tool whose result cannot be serialized answers an isError result", async () => {
     // JSON.stringify throws on a circular result — inside runToolCall's try,
-    // so it must surface as an error answer, not an unhandled rejection.
+    // so it must surface as a tool-error result, not an unhandled rejection.
     class CircularTool extends Tool {
       readonly name = "circular";
       readonly description = "circular tool";
@@ -796,6 +820,36 @@ describe("error-path robustness (the stdio process must never die on a tool fail
       method: "tools/call",
       params: { name: "circular", arguments: {} },
     });
-    expect(errorOf(response).code).toBe(-32000);
+    expect(resultOf(response).isError).toBe(true);
+    expect(typeof toolErrorText(response)).toBe("string");
+  });
+
+  test("a tool that throws after its request was cancelled sends no response", async () => {
+    class AbortThrowingTool extends Tool {
+      readonly name = "abort-thrower";
+      readonly description = "abort-throwing tool";
+      readonly inputSchema = { type: "object", properties: {} };
+
+      constructor() {
+        super({} as Api);
+      }
+
+      execute(_input: unknown, signal?: AbortSignal): Promise<unknown> {
+        return new Promise<unknown>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      }
+    }
+    const handler = makeHandlerWith([new AbortThrowingTool()]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+
+    const call = handler.handle({
+      id: 1,
+      method: "tools/call",
+      params: { name: "abort-thrower", arguments: {} },
+    });
+    await handler.handle({ method: "notifications/cancelled", params: { requestId: 1 } });
+    // A cancelled request sends no result — not even a tool-error one.
+    expect(await call).toBeUndefined();
   });
 });
