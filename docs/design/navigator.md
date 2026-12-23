@@ -211,7 +211,8 @@ pieces (token, CA cert, egress ingress host + SPKI pins) fails Hub startup
 loudly. With the URL configured, Hub startup refuses an insecure or unpinned
 control channel (non-`https://` `MUZZLE_NAVIGATOR_URL`, or a missing/unreadable
 `MUZZLE_NAVIGATOR_CA_CERT`) unless `MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1`
-is explicitly set. There is no domain allowlist and no per-secret opt-in list
+is explicitly set (and that opt-in is itself production-gated — see the gate
+below). There is no domain allowlist and no per-secret opt-in list
 anywhere (Hub, navigator proxy, exclave dialer) — which sites the agent visits
 is the agent's decision. The surviving egress invariants each have a single
 owner: port 443 + the SSRF/public-IP check in the exclave policy dialer (the
@@ -226,10 +227,43 @@ target, 1..8, default 4 — the max is aligned with the navigator's per-session
 READY cap of 8), `MUZZLE_EGRESS_READY_TIMEOUT_MS` (first-READY deadline,
 default 30 s), `MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS` (**test-only**, default
 off — skips the public-IP rule; the e2e agent sets it because
-`login.poc.test` resolves to a private compose address).
+`login.poc.test` resolves to a private compose address; production-gated, see
+below).
 
 Navigator-side env and the operator runbook (including the SPKI pin rotation
 runbook): [navigator/README.md](../navigator/README.md).
+
+### Production gate for the test-only/insecure knobs
+
+Four env knobs relax a security invariant and exist only for local development
+and the test harnesses. The shared gate (`@muzzle/protocol/insecure-knobs`,
+one policy definition consumed by the Hub, the navigator and the exclave
+client) refuses them at startup under `NODE_ENV=production` unless the
+explicit dev/test harness allowance `MUZZLE_ALLOW_INSECURE_KNOBS=1` is also
+set:
+
+| knob                                      | component      | relaxes                                                    |
+| ----------------------------------------- | -------------- | ---------------------------------------------------------- |
+| `NAVIGATOR_ALLOW_INSECURE_HTTP`           | navigator      | plaintext HTTP control channel (no TLS key/cert)           |
+| `MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR` | Hub            | `http://` navigator URL without a pinned CA                |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`      | Hub            | `ignoreHTTPSErrors` browser contexts (self-signed targets) |
+| `MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS`     | exclave client | dialing private/special IPs (SSRF rule)                    |
+
+Mode matrix (fail-closed):
+
+| runtime mode                               | knob=1, no allowance                                                               | knob=1 + `MUZZLE_ALLOW_INSECURE_KNOBS=1` |
+| ------------------------------------------ | ---------------------------------------------------------------------------------- | ---------------------------------------- |
+| local dev (`NODE_ENV` unset/`development`) | allowed                                                                            | allowed                                  |
+| unit tests (`NODE_ENV=test`)               | allowed                                                                            | allowed                                  |
+| production (`NODE_ENV=production`)         | **refused at startup** (clear config error naming the knob and the allowance flag) | allowed — explicit harness only          |
+
+Both service Dockerfiles set `ENV NODE_ENV=production`, so compose-deployed
+Hub/navigator run under the gate; the browser e2e overlay
+(`e2e/browser/compose.override.yml`) sets `MUZZLE_ALLOW_INSECURE_KNOBS=1` as
+its explicit harness allowance. Local development (`bun src/index.ts` /
+`bun src/main.ts` directly, no `NODE_ENV`) keeps every knob usable exactly as
+before. Env parsing for the gate goes through `@muzzle/validator` DTOs at each
+call site; the gate itself is a pure function of already-parsed booleans.
 
 ## The grant and its lifecycle
 
@@ -391,7 +425,8 @@ path, no hook needed.
   Teredo/6to4/documentation…, IPv4+IPv6, byte-level parsing) — stricter than
   the retired connector, which accepted the first public answer. Dials only
   the validated IP, never the hostname. `MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS`
-  is a test-only opt-in (used by the e2e agent).
+  is a test-only opt-in (used by the e2e agent; production-gated — see the
+  gate above).
 - **Ingress DoS caps**: pre-TLS raw connections capped globally (64) with
   an explicit TLS handshake timeout (5 s); post-handshake pre-auth
   connections capped globally (64) with an explicit phase-1 header deadline
@@ -654,7 +689,8 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   fingerprint identity is stable within a session, redrawn across sessions.
 - `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS=1` is set in the e2e overlay because the
   test target presents an e2e-CA cert Firefox does not trust; production
-  targets must present valid TLS and leave it false.
+  targets must present valid TLS and leave it false (the knob is
+  production-gated — see the gate above).
 - Grant refresh is deliberately NOT built (MVP): TTL ~1h + active revoke on
   close/idle/teardown + boot-id invalidation on Hub restart. Longer interactive
   sessions need a renew flow if the TTL proves too short.

@@ -20,7 +20,13 @@
  *   MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS  TEST-ONLY knob ("1" in this suite
  *                                      because login.poc.test resolves to a
  *                                      private compose address; production
- *                                      never sets it)
+ *                                      never sets it). Production-gated: under
+ *                                      NODE_ENV=production the shared
+ *                                      insecure-knob gate refuses it unless
+ *                                      MUZZLE_ALLOW_INSECURE_KNOBS=1 (the
+ *                                      explicit harness allowance this
+ *                                      suite's compose overlay sets) is also
+ *                                      set.
  */
 import fs from "node:fs";
 import path from "node:path";

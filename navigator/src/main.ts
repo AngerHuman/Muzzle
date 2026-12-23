@@ -1,7 +1,6 @@
 import {
   CoerceNumber,
   IsBlankAsAbsent,
-  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -14,6 +13,7 @@ import {
 } from "@muzzle/validator";
 import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
+import { resolveNavigatorKnobEnv } from "./env-knobs";
 import {
   CAMOUCAT_ENTRY,
   configureBrowserLaunch,
@@ -34,7 +34,11 @@ import {
  *                            never reach the control channel.
  *   NAVIGATOR_TLS_KEY        TLS private key path (HTTPS control channel)
  *   NAVIGATOR_TLS_CERT       TLS certificate path (HTTPS control channel)
- *   NAVIGATOR_ALLOW_INSECURE_HTTP  dev-only opt-in for plaintext HTTP
+ *   NAVIGATOR_ALLOW_INSECURE_HTTP  dev-only opt-in for plaintext HTTP.
+ *                                  REFUSED under NODE_ENV=production unless
+ *                                  the explicit harness allowance
+ *                                  MUZZLE_ALLOW_INSECURE_KNOBS=1 is set
+ *                                  (policy: @muzzle/protocol/insecure-knobs)
  *   NAVIGATOR_EGRESS_INGRESS_HOST  egress ingress bind host (default 0.0.0.0)
  *   NAVIGATOR_EGRESS_INGRESS_PORT  egress ingress port (default 9444)
  *   NAVIGATOR_EGRESS_TLS_KEY/CERT  ingress TLS identity (fallback: the
@@ -46,7 +50,9 @@ import {
  *                                     entrypoint to the browser uid's home)
  *
  * Fail-closed: the navigator REFUSES to start without both TLS key and
- * cert unless NAVIGATOR_ALLOW_INSECURE_HTTP=1 is explicitly set. Secret
+ * cert unless NAVIGATOR_ALLOW_INSECURE_HTTP=1 is explicitly set — and that
+ * opt-in is itself refused under NODE_ENV=production without the explicit
+ * harness allowance (env-knobs.ts). Secret
  * values (fill_secret) cross this channel — plaintext is never the default.
  *
  * The egress ingress (:9444) is the dedicated TLS listener the exclave host
@@ -84,13 +90,6 @@ class OptionalPathEnvDto extends Validator {
   value?: string;
 }
 
-class AllowInsecureEnvDto extends Validator {
-  @IsIn(["0", "1"])
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
 /**
  * Control API bind address. A non-empty host string; Bun.serve fails
  * closed at startup when the address cannot be bound (startOrExit exits).
@@ -114,11 +113,6 @@ function envOptionalPath(raw: string | undefined): string | undefined {
   if (!result.ok) return undefined;
   const v = result.value.value;
   return typeof v === "string" && v.trim() !== "" ? v : undefined;
-}
-
-function envAllowInsecure(raw: string | undefined): boolean {
-  const result = AllowInsecureEnvDto.validate({ value: raw });
-  return result.ok && result.value.value === "1";
 }
 
 /** Control bind host; loopback default so an unconfigured bind stays local. */
@@ -156,7 +150,16 @@ const controlHost = envControlHost(process.env.NAVIGATOR_CONTROL_HOST);
 // together (enforced by startControlApi).
 const tlsKeyPath = envOptionalPath(process.env.NAVIGATOR_TLS_KEY);
 const tlsCertPath = envOptionalPath(process.env.NAVIGATOR_TLS_CERT);
-const allowInsecure = envAllowInsecure(process.env.NAVIGATOR_ALLOW_INSECURE_HTTP);
+
+// Insecure-knob resolution + the shared production gate (env-knobs.ts):
+// NAVIGATOR_ALLOW_INSECURE_HTTP=1 under NODE_ENV=production is refused at
+// startup unless the explicit dev/test harness allowance is set.
+const knobEnv = resolveNavigatorKnobEnv();
+const allowInsecure = knobEnv.allowInsecureHttp;
+if (knobEnv.refusals.length > 0) {
+  logLine({ event: "navigator.start.failed", error: knobEnv.refusals.join("; ") });
+  process.exit(1);
+}
 
 // Fail-closed: refuse to start on plaintext unless explicitly opted in.
 // Secret values cross this channel — a missing TLS config must never

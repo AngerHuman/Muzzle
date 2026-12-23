@@ -36,7 +36,9 @@ services:
       #      compute each with
       #      openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER |
       #      openssl dgst -sha256 -binary | openssl base64)
-      # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod)
+      # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod;
+      # refused at startup under NODE_ENV=production unless the explicit harness
+      # allowance MUZZLE_ALLOW_INSECURE_KNOBS=1 is set — see docs/design/navigator.md)
     volumes:
       - ./data:/app/data
       # - ./secrets.json:/app/secrets.json:ro
@@ -107,7 +109,10 @@ services:
       # navigator.key and navigator.crt (PEM), plus ca.crt for the Hub.
       NAVIGATOR_TLS_KEY: "/run/navigator-tls/navigator.key"
       NAVIGATOR_TLS_CERT: "/run/navigator-tls/navigator.crt"
-      # Dev-only escape hatch — NEVER set in production:
+      # Dev-only escape hatch — NEVER set in production. The image sets
+      # NODE_ENV=production, so the shared insecure-knob gate REFUSES this at
+      # startup unless the explicit harness allowance
+      # MUZZLE_ALLOW_INSECURE_KNOBS=1 is also set (e2e/test overlays only):
       # NAVIGATOR_ALLOW_INSECURE_HTTP: "${MUZZLE_NAVIGATOR_ALLOW_INSECURE_HTTP:-0}"
       # fpgen fingerprint model, pre-provisioned on the host (the navigator has
       # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.

@@ -195,11 +195,11 @@ describe("DTO validation", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Body size limits (enforced while streaming)
+// Body size limits (enforced while streaming; shared 1 MB cap with the Hub)
 // ---------------------------------------------------------------------------
 
 describe("body size limits", () => {
-  test("Content-Length over 1 MiB returns 413 payload_too_large", async () => {
+  test("Content-Length over the 1 MB cap returns 413 payload_too_large", async () => {
     const bigBody = JSON.stringify({ data: "a".repeat(1024 * 1024 + 1) });
     const res = await fetch(`${baseUrl}/sessions`, {
       method: "POST",
@@ -211,11 +211,11 @@ describe("body size limits", () => {
     expect(body.error).toBe("payload_too_large");
   });
 
-  test("chunked body over 1 MiB (no Content-Length) returns 413 while streaming", async () => {
+  test("chunked body over the 1 MB cap (no Content-Length) returns 413 while streaming", async () => {
     // Send a chunked body that exceeds the limit. The server must enforce
     // the cap WHILE reading chunks, not after buffering the whole body.
     const chunkSize = 256 * 1024; // 256 KB per chunk
-    const totalChunks = 6; // 1.5 MiB total — over the 1 MiB limit
+    const totalChunks = 6; // 1.5 MiB total — over the 1 MB cap
 
     const stream = new ReadableStream({
       start(controller) {
@@ -238,10 +238,12 @@ describe("body size limits", () => {
     expect(body.error).toBe("payload_too_large");
   });
 
-  test("body exactly at the limit is accepted (not 413)", async () => {
-    // A body just under 1 MiB that is valid JSON but DTO-invalid → 422, not 413.
-    // This proves the limit check doesn't false-positive at the boundary.
-    const padding = "a".repeat(1024 * 1024 - 600);
+  test("body just under the 1 MB cap is accepted (not 413)", async () => {
+    // A body a few bytes under the shared 1,000,000-byte cap that is valid
+    // JSON but DTO-invalid → 422, not 413. This proves the limit check
+    // doesn't false-positive at the boundary. (JSON overhead around the
+    // padding field is ~192 bytes.)
+    const padding = "a".repeat(999_800);
     const res = await fetch(`${baseUrl}/sessions`, {
       method: "POST",
       headers: { ...auth(), "content-type": "application/json" },
@@ -255,6 +257,27 @@ describe("body size limits", () => {
     });
     // DTO-invalid (sessionId too long) → 422, NOT 413.
     expect(res.status).toBe(422);
+  });
+
+  test("an empty body reads as {} and fails DTO validation (422, not 413/400)", async () => {
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+    });
+    expect(res.status).toBe(422);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("bad_request");
+  });
+
+  test("auth runs before the body read: an unauthenticated oversized body is 401, not 413", async () => {
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ data: "a".repeat(1024 * 1024 + 1) }),
+    });
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unauthorized");
   });
 });
 
