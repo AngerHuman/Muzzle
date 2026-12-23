@@ -1473,3 +1473,164 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     await expect(pending).rejects.toThrow("malformed result");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Browser op result DTO guards: malformed shapes fail closed with the existing
+// wording, version-skew shapes (absent optional fields, unknown extra fields
+// from a NEWER Hub, null title) are tolerated.
+// ---------------------------------------------------------------------------
+
+describe("browser op result DTO guards (malformed vs version-skew)", () => {
+  function apiWithOps(ops: string[]) {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [...session.advertisedCapabilities, ...ops];
+    const api = new TcpApi(CONFIG, session);
+    return { session, api };
+  }
+
+  function answerResult(session: FakeExclaveSession, result: Record<string, unknown>): void {
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+  }
+
+  test("browserNavigate rejects malformed challenge shapes with the challenge wording", async () => {
+    const { session, api } = apiWithOps(["browser.navigate"]);
+    const bad = [
+      { url: "https://x.test/", title: "T", challenge: "not-an-object" },
+      { url: "https://x.test/", title: "T", challenge: { kind: "cloudflare" } },
+      { url: "https://x.test/", title: "T", challenge: { detected: "yes", kind: null } },
+      { url: "https://x.test/", title: "T", challenge: { detected: true } },
+    ];
+    for (const result of bad) {
+      const pending = api.browserNavigate("sess-1", "https://x.test/");
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow("malformed challenge state");
+    }
+  });
+
+  test("browserNavigate rejects a non-string url/title with the op wording", async () => {
+    const { session, api } = apiWithOps(["browser.navigate"]);
+    for (const result of [
+      { url: 42, title: "T" },
+      { url: "https://x.test/", title: null },
+      { title: "T" },
+    ]) {
+      const pending = api.browserNavigate("sess-1", "https://x.test/");
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow("muzzle: browser.navigate returned a malformed result");
+    }
+  });
+
+  test("browserNavigate tolerates unknown extra fields from a newer Hub", async () => {
+    const { session, api } = apiWithOps(["browser.navigate"]);
+    const pending = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, {
+      url: "https://x.test/",
+      title: "T",
+      challenge: { detected: false, kind: null, futureField: 1 },
+      futureTopLevel: "ignored",
+    });
+    await expect(pending).resolves.toEqual({
+      url: "https://x.test/",
+      title: "T",
+      challenge: { detected: false, kind: null },
+    });
+  });
+
+  test("browserSnapshot rejects a malformed snapshot and tolerates skew", async () => {
+    const { session, api } = apiWithOps(["browser.snapshot"]);
+    const bad = api.browserSnapshot("sess-1");
+    answerResult(session, { snapshot: 42 });
+    await expect(bad).rejects.toThrow("muzzle: browser.snapshot returned a malformed result");
+
+    const ok = api.browserSnapshot("sess-1");
+    answerResult(session, { snapshot: "- heading", futureField: true });
+    await expect(ok).resolves.toEqual({ snapshot: "- heading" });
+  });
+
+  test("browserAct accepts a null title and rejects a non-boolean ok", async () => {
+    const { session, api } = apiWithOps(["browser.act"]);
+    const withNullTitle = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: true, title: null, urlChanged: false });
+    await expect(withNullTitle).resolves.toEqual({ ok: true, title: null, urlChanged: false });
+
+    for (const result of [{ ok: "yes" }, { ok: true, url: 42 }, { ok: true, title: 42 }]) {
+      const pending = api.browserAct("sess-1", { action: "click", ref: "e1" });
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow("muzzle: browser.act returned a malformed result");
+    }
+  });
+
+  test("browserFillSecret rejects a non-array filled and a malformed challenge", async () => {
+    const { session, api } = apiWithOps(["browser.fill_secret"]);
+    const badFilled = api.browserFillSecret("sess-1", "poc-login");
+    answerResult(session, { filled: "username" });
+    await expect(badFilled).rejects.toThrow(
+      "muzzle: browser.fill_secret returned a malformed result",
+    );
+
+    const badItem = api.browserFillSecret("sess-1", "poc-login");
+    answerResult(session, { filled: ["username", 42] });
+    await expect(badItem).rejects.toThrow(
+      "muzzle: browser.fill_secret returned a malformed result",
+    );
+
+    const badChallenge = api.browserFillSecret("sess-1", "poc-login");
+    answerResult(session, { filled: [], challenge: { detected: true, kind: "bogus" } });
+    await expect(badChallenge).rejects.toThrow("malformed challenge state");
+  });
+
+  test("browserClose validates ok and the recording descriptor with their own wording", async () => {
+    const { session, api } = apiWithOps(["browser.close"]);
+    const descriptor = {
+      artifactId: "f".repeat(32),
+      mimeType: "video/webm",
+      byteLength: 1024,
+      sha256: "b".repeat(64),
+      expiresAt: 1_800_000_000_000,
+    };
+
+    // Valid recording descriptor passes through (metadata only).
+    const ok = api.browserClose("sess-1");
+    answerResult(session, { ok: true, recording: descriptor });
+    await expect(ok).resolves.toEqual({ ok: true, recording: descriptor });
+
+    // No recording (older Hub / no recordVideo) stays {ok} only.
+    const plain = api.browserClose("sess-1");
+    answerResult(session, { ok: true });
+    await expect(plain).resolves.toEqual({ ok: true });
+
+    // Bad ok -> the op wording.
+    const badOk = api.browserClose("sess-1");
+    answerResult(session, { ok: "yes" });
+    await expect(badOk).rejects.toThrow("muzzle: browser.close returned a malformed result");
+
+    // Malformed recording shapes -> the recording wording.
+    for (const result of [
+      { ok: true, recording: "not-an-object" },
+      { ok: true, recording: { ...descriptor, sha256: "not-hex" } },
+      { ok: true, recording: { ...descriptor, mimeType: "video/mp4" } },
+      { ok: true, recording: { ...descriptor, extraKey: 1 } },
+    ]) {
+      const pending = api.browserClose("sess-1");
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow(
+        "muzzle: browser.close returned a malformed recording descriptor",
+      );
+    }
+  });
+
+  test("browserScreenshot rejects a malformed inline answer with the op wording", async () => {
+    const { session, api } = apiWithOps(["browser.screenshot"]);
+    for (const result of [
+      { imageBase64: 42, mimeType: "image/jpeg" },
+      { mimeType: "image/jpeg" },
+    ]) {
+      const pending = api.browserScreenshot("sess-1");
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow(
+        "muzzle: browser.screenshot returned a malformed result",
+      );
+    }
+  });
+});

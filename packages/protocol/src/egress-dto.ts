@@ -1,0 +1,68 @@
+/**
+ * DTOs for the egress/media wire shapes shared by the Hub, the navigator
+ * client and the exclave client.
+ *
+ * This module is deliberately SEPARATE from ./egress-policy: that module stays
+ * pure and dependency-free (low-level wire constants both sides must agree
+ * on), while the DTOs here are structured-input validation and therefore go
+ * through @muzzle/validator (AGENTS.md) — the same split @muzzle/wire uses.
+ *
+ * Every consumer that today duplicate-declares one of these shapes imports
+ * the DTO from here instead, so the wire contract cannot drift between the
+ * Hub, the navigator client and the exclave client.
+ */
+import {
+  IsIn,
+  IsInt,
+  IsString,
+  Matches,
+  Max,
+  Min,
+  STRICT_VALIDATE_OPTIONS,
+  Validator,
+} from "@muzzle/validator";
+import {
+  MEDIA_ARTIFACT_ID_RE,
+  MEDIA_ARTIFACT_MIME_TYPES,
+  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
+  MEDIA_SHA256_RE,
+  type MediaArtifactDescriptor,
+} from "./egress-policy";
+
+/**
+ * The media artifact descriptor (metadata ONLY — never bytes or base64) the
+ * navigator stores and returns, the Hub passes through in op results and
+ * audit rows, and the exclave client validates before dialing the direct
+ * :9444 media path.
+ *
+ * STRICT options: unknown keys are rejected, not stripped — a descriptor
+ * carrying fields this version does not know is a malformed answer, never a
+ * silently-partial one. The per-MIME byte cap (2 MiB images, 20 MiB
+ * video/webm) is NOT fully expressed here: the DTO bounds byteLength by the
+ * largest per-artifact cap and each consumer enforces its own per-MIME cap as
+ * domain logic on top (the navigator store, the exclave fetch).
+ */
+export class MediaArtifactDescriptorDto extends Validator implements MediaArtifactDescriptor {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+
+  @IsIn([...MEDIA_ARTIFACT_MIME_TYPES])
+  @IsString()
+  mimeType: string;
+
+  @Max(MEDIA_MAX_VIDEO_ARTIFACT_BYTES)
+  @Min(1)
+  @IsInt()
+  byteLength: number;
+
+  @Matches(MEDIA_SHA256_RE)
+  @IsString()
+  sha256: string;
+
+  @Min(0)
+  @IsInt()
+  expiresAt: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}

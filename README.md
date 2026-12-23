@@ -1,8 +1,9 @@
 # Muzzle
 
 Self-hosted secrets gateway for AI agents. The agent gets a **compiled MCP binary**
-with no `.env` next to it; the server enforces per-secret modes (`plain`, `inject`,
-`rest`) and one active mTLS session per exclave.
+with no `.env` next to it; the server enforces the per-secret modes `plain` and
+`inject` (`rest` is reserved for the planned M3 gateway proxy — not implemented,
+not enforced yet) and one active mTLS session per exclave.
 
 - Live wire protocol (v2): [`docs/design/muzzle-tunnel.md`](docs/design/muzzle-tunnel.md) (`@muzzle/wire` codec + `@muzzle/tunnel` kernel)
 - Versioning and releases: [`docs/versioning.md`](docs/versioning.md) (`version.txt` is the single product version)

@@ -277,7 +277,11 @@ export const SECRET_MODE_OPTIONS: { key: keyof SecretModes; label: string; descr
   [
     { key: "plain", label: "Plain", description: "Value is returned to the agent" },
     { key: "inject", label: "Inject", description: "Passed to a subprocess environment" },
-    { key: "rest", label: "REST", description: "Request is executed by the gateway" },
+    {
+      key: "rest",
+      label: "REST",
+      description: "Reserved for the planned gateway proxy (M3) — not enforced yet",
+    },
   ];
 
 export const SECRET_TYPE_LABELS: Record<SecretType, string> = {

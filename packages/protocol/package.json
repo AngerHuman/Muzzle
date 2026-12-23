@@ -13,6 +13,7 @@
     "./execd": "./src/execd.ts",
     "./daemon-unit": "./src/daemon-unit.ts",
     "./egress-policy": "./src/egress-policy.ts",
+    "./egress-dto": "./src/egress-dto.ts",
     "./host-state": "./src/host-state.ts",
     "./http-body": "./src/http-body.ts",
     "./insecure-knobs": "./src/insecure-knobs.ts",
@@ -20,5 +21,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@muzzle/validator": "workspace:*"
   }
 }

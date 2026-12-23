@@ -6,7 +6,9 @@ export abstract class Tool {
 
   abstract inputSchema: object;
 
-  // TODO: add a validation based on inputSchema
+  // Input validation is NOT derived from inputSchema: each tool validates its
+  // input with its own @muzzle/validator DTO (AGENTS.md) inside execute();
+  // the inputSchema above is only the MCP-advertised shape.
   abstract execute(input: unknown, signal?: AbortSignal): Promise<unknown>;
 
   constructor(protected readonly api: Api) {}

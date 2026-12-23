@@ -674,13 +674,19 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   `fill_secret` on the current document (never logged, never in errors or
   responses; cleared on real main-frame document navigation — not hash-only —
   and on teardown). While that set is non-empty, `screenshot` runs a
-  read-only reveal scan across all frames and open shadow roots before AND
-  after the capture (TOCTOU): any input/textarea holding an injected password
+  read-only reveal scan across all SAME-ORIGIN frames and open shadow roots
+  before AND after the capture (TOCTOU). Cross-origin frames are SKIPPED and
+  never receive the password values — a deliberate security decision: a
+  third-party iframe's page JS could hook the evaluate argument and steal the
+  passwords, and due to SOP a cross-origin frame cannot read the injected
+  password from another frame's DOM anyway (the password can only appear in
+  the injection frame or same-origin frames). Any input/textarea holding an
+  injected password
   while its type is not `password` (Show-password toggle, page-swapped
   element), or any visible text node containing an injected password
   (length >= 4), fails the screenshot closed with
-  `screenshot_blocked_sensitive` — as does a scan that cannot run
-  (evaluation error, detached frame, timeout). Every capture also passes a
+  `screenshot_blocked_sensitive` — as does a scan that cannot run in a
+  same-origin frame (evaluation error, detached frame, timeout). Every capture also passes a
   Playwright mask over password inputs (`input[type=password]`,
   `input[autocomplete*=password]`) with `maskColor #000000`, so password
   fields render as solid black boxes. The mask locators are built per frame
@@ -936,7 +942,13 @@ video cap, `MEDIA_MAX_VIDEO_ARTIFACT_BYTES`, inside the 25 MiB session quota),
 **deletes the raw tmpfs file in every path**, and stores the bytes in RAM as
 a `video/webm` artifact; the close answer carries the metadata-only descriptor
 (`browser.close` → `{ok, recording?}` for `browser_direct_media_v1` clients;
-metadata-only audit). If no video materializes (close failed, over cap,
+metadata-only audit). MCP clients never download the recording bytes: no MCP
+tool fetches artifacts, the agent's egress tunnel is stopped at `browser_close`,
+and the descriptor carries metadata only — retrieval is operator/admin-only via
+the Hub's authenticated Web-UI artifact relay
+(`GET /api/browser/sessions/:sessionId/artifacts/:artifactId`, streaming from
+the navigator control API) during the bounded post-close retention window
+below. If no video materializes (close failed, over cap,
 suppressed), the session is fully revoked immediately — no window. At the
 window end (or any revoke/killAll/navigator restart) the ingress fully
 revokes: artifacts wiped + 410 tombstone. So: raw files never outlive close;
