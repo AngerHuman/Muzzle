@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.9](https://github.com/AngerHuman/Muzzle/compare/v0.7.8...v0.7.9) (2026-12-23)
+
+
+### Bug Fixes
+
+* add artifact Range, Web UI relay and opt-in video recording (streaming Phase 1) ([96652c9](https://github.com/AngerHuman/Muzzle/commit/96652c940d5e8c00800123c546848de950719e9b))
+* artifact Range, Web UI relay and opt-in video recording (streaming Phase 1) ([772e0cd](https://github.com/AngerHuman/Muzzle/commit/772e0cd951f591a242c203fe21ebf6ccca192541))
+
 ## [0.7.8](https://github.com/AngerHuman/Muzzle/compare/v0.7.7...v0.7.8) (2026-12-23)
 
 
