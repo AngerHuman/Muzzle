@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.11](https://github.com/AngerHuman/Muzzle/compare/v0.7.10...v0.7.11) (2026-12-23)
+
+
+### Bug Fixes
+
+* disable COOP in Camoucat so Turnstile checkbox clicks register ([31226cb](https://github.com/AngerHuman/Muzzle/commit/31226cb6b1afbb2c5c086b414208454dc3cc5ecb))
+* disable COOP in Camoucat so Turnstile checkbox clicks register ([eff709c](https://github.com/AngerHuman/Muzzle/commit/eff709cd45e11ba6c0af2d07bd5e70ec26377ff1))
+
 ## [0.7.10](https://github.com/AngerHuman/Muzzle/compare/v0.7.9...v0.7.10) (2026-12-23)
 
 
