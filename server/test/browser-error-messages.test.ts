@@ -55,6 +55,14 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
       ["unknown_session", new NavigatorError("boom", 404, "unknown_session")],
       ["not_allowed", new NavigatorError("boom", 500, "not_allowed")],
       ["record_video_unavailable", new NavigatorError("boom", 500, "record_video_unavailable")],
+      ["act_timeout", new NavigatorError("boom", 500, "act_timeout")],
+      ["act_fill_disabled", new NavigatorError("boom", 500, "act_fill_disabled")],
+      ["act_fill_not_fillable", new NavigatorError("boom", 500, "act_fill_not_fillable")],
+      ["act_dialog_auto_dismissed", new NavigatorError("boom", 500, "act_dialog_auto_dismissed")],
+      ["fill_cross_origin_target", new NavigatorError("boom", 500, "fill_cross_origin_target")],
+      ["fill_target_unresolvable", new NavigatorError("boom", 500, "fill_target_unresolvable")],
+      ["snapshot_not_settled", new NavigatorError("boom", 500, "snapshot_not_settled")],
+      ["snapshot_capture_failed", new NavigatorError("boom", 500, "snapshot_capture_failed")],
       ["other", new NavigatorError("boom", 500, "some_code")],
     ];
     for (const [label, error] of cases) {

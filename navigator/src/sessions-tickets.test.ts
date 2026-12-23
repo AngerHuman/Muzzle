@@ -1204,6 +1204,49 @@ describe("T9: act fill target gate", () => {
 // ---------------------------------------------------------------------------
 
 describe("T12: popups and JS dialogs", () => {
+  test("R2: a popup whose page event arrives AFTER the click promise settles is still adopted", async () => {
+    // Production ordering (regression R2): the context "page" event for a
+    // target=_blank popup can be delivered after the click promise resolves.
+    // The old code cleared actInProgress in act's finally immediately after
+    // the action, so the listener closed the late popup as spontaneous and
+    // the act result stranded a silent success on the old page. The
+    // settlement grace keeps the classification window open.
+    let harness: Harness;
+    harness = makeHarness({
+      url: "https://example.com/windows",
+      frames: [
+        { url: "https://example.com/windows", fields: [{ id: "link", matches: [], ref: "e1" }] },
+      ],
+      onAction: (action) => {
+        if (action === "click") {
+          // Fire the page event ~50 ms AFTER the click promise settles.
+          setTimeout(() => {
+            harness.openPopup({
+              url: "https://example.com/windows/new",
+              title: "New Window",
+              frames: [{ url: "https://example.com/windows/new" }],
+              snapshotText: '- heading "New Window"',
+            });
+          }, 50);
+        }
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, { action: "click", ref: "e1" });
+      // The act result reports the POPUP's URL — the late event was queued
+      // during the grace and adopted, not closed as spontaneous.
+      expect(result.url).toBe("https://example.com/windows/new");
+      expect(result.urlChanged).toBe(true);
+      // Subsequent ops work on the popup.
+      const snap = await snapshot(SESSION);
+      expect(snap.snapshot).toContain("New Window");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
   test("a popup opened during a click is followed and reported", async () => {
     let harness: Harness;
     harness = makeHarness({

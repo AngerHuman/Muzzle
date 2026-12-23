@@ -268,6 +268,21 @@ if [ "$(id -u)" = "0" ]; then
   mkdir -p /tmp/.X11-unix 2>/dev/null && chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 fi
 
+# PID 1 reaping (round-2 finding): bun as PID 1 does not reap orphaned
+# Firefox grandchildren reparented to it, so defunct (Z) processes
+# accumulated across sessions until the cgroup pids_limit was exhausted and
+# session opens began failing with 500. Wrap the supervisor in tini (installed
+# in the image) when available: tini reaps adopted orphans and forwards
+# signals to the child. compose also sets init: true (docker-init as PID 1) —
+# either layer alone reaps; together they cover compose and plain
+# docker run deployments. Missing tini is an availability risk, not a
+# security one, so it warns instead of failing closed.
+if command -v tini >/dev/null 2>&1; then
+  set -- tini -- "$@"
+else
+  echo "WARNING: tini not found; orphaned browser processes may accumulate as zombies" >&2
+fi
+
 # Drop root: run the navigator supervisor as the non-root `bun` user (UID
 # 1000, shipped in the base image — same as the typical host user, so
 # bind-mounted host directories stay readable).

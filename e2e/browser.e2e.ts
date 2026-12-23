@@ -1779,3 +1779,67 @@ test("a secret policy update via Hub REST force-terminates live browser sessions
   removeGrant(sessionId);
   await waitForTunnelDown(sessionId, 60_000);
 });
+
+// ---------------------------------------------------------------------------
+// Round-2 ticket 1: zombie Firefox child processes exhaust pids_limit
+// ---------------------------------------------------------------------------
+
+/**
+ * Probe script run INSIDE the navigator container (bun is the supervisor
+ * runtime, so it is always present): count defunct (Z) processes by parsing
+ * /proc/<pid>/stat — the state is the field after the last ')' because comm
+ * may contain spaces — and read the cgroup pids controller.
+ */
+const ZOMBIE_PROBE = `(async () => {
+  const fs = await import("node:fs");
+  let zombies = 0;
+  let total = 0;
+  for (const entry of fs.readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    total += 1;
+    try {
+      const stat = fs.readFileSync("/proc/" + entry + "/stat", "utf8");
+      const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+      if (state === "Z") zombies += 1;
+    } catch {}
+  }
+  let current = -1;
+  let max = -1;
+  try {
+    current = Number(fs.readFileSync("/sys/fs/cgroup/pids.current", "utf8").trim());
+  } catch {}
+  try {
+    max = Number(fs.readFileSync("/sys/fs/cgroup/pids.max", "utf8").trim());
+  } catch {}
+  console.log(JSON.stringify({ zombies, total, current, max }));
+})()`;
+
+test("stress: repeated open/close leaves no zombie processes and bounded pids (round-2 ticket 1)", async () => {
+  // Cycle count is env-tunable so the orchestrator can run a deeper stress
+  // (the production finding needed ~80 sessions to exhaust pids_limit 512).
+  const cycles = Number(process.env.MUZZLE_ZOMBIE_CYCLES ?? 5);
+  for (let i = 0; i < cycles; i++) {
+    const { sessionId } = await openSession();
+    const close = await callOp(ctx.conn, "browser.close", { sessionId });
+    ctx.opResponses.push(close.raw);
+    expect(close.ok).toBe(true);
+    removeGrant(sessionId);
+  }
+  // Let stragglers exit, then inspect the navigator container. PID 1
+  // (docker-init via compose init: true, plus the entrypoint's tini wrap)
+  // reaps adopted orphans, so no defunct processes may accumulate across
+  // sessions — the production finding was 408 zombies at pids.current 431/512.
+  await sleep(2_000);
+  const out = composeExec("navigator", "bun", "-e", ZOMBIE_PROBE);
+  const probe = JSON.parse(out.trim().split("\n").pop() ?? "{}") as {
+    zombies: number;
+    total: number;
+    current: number;
+    max: number;
+  };
+  expect(probe.zombies).toBe(0);
+  if (probe.max > 0) {
+    expect(probe.current).toBeGreaterThan(0);
+    expect(probe.current).toBeLessThan(probe.max * 0.5);
+  }
+});

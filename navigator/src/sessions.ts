@@ -1744,6 +1744,14 @@ export function redactSnapshotValues(snapshot: string): string {
  * of refusing the whole snapshot; see runEditableContentOp. Every operation
  * runs under the per-session lock with a backstop timeout that taints the
  * session.
+ *
+ * Round-2 driver (see runSnapshot): the cycle above runs up to
+ * SNAPSHOT_MAX_CYCLES times so transient frame churn and transient empty
+ * captures ride through; on persistent reactive-editor re-dirtying the
+ * hidden fallback tier (hide/verifyHidden/restoreHidden in
+ * editable-content.ts) runs once; a persistently empty capture on a
+ * non-blank page fails with snapshot_not_settled instead of a silent
+ * {snapshot:""} success.
  */
 export interface SnapshotResult {
   snapshot: string;
@@ -1784,78 +1792,222 @@ async function snapshotRootSelector(page: Page): Promise<string> {
   }
 }
 
+/**
+ * Internal refusal with a machine-readable reason, so the snapshot driver can
+ * distinguish transient frame churn (retry the cycle) from reactive-editor
+ * re-dirtying (retry, then the hidden fallback tier). Serializes exactly like
+ * the plain snapshot_unredactable NavigatorError it extends.
+ */
+class UnredactableError extends NavigatorError {
+  constructor(
+    readonly reason: "frame_unverifiable" | "content_redirtied",
+    message: string,
+  ) {
+    super(message, "snapshot_unredactable");
+    this.name = "UnredactableError";
+  }
+}
+
+/** Max clear->capture->scan cycles one snapshot() call attempts. */
+const SNAPSHOT_MAX_CYCLES = 3;
+/** Base delay between snapshot cycles; grows linearly per attempt. */
+const SNAPSHOT_CYCLE_RETRY_DELAY_MS = 250;
+/**
+ * Overall bound for one snapshot() call including all cycle retries — the
+ * per-phase bounds alone could stack past the control API's idle timeout.
+ * Breaching it taints the session exactly like a wedged single phase.
+ */
+const SNAPSHOT_OVERALL_TIMEOUT_MS = 60_000;
+
+/** The result of one capture cycle. */
+interface SnapshotCycleResult {
+  text: string;
+  /** The raw capture was empty — a transient document/render state. */
+  rawEmpty: boolean;
+}
+
 export async function snapshot(sessionId: string): Promise<SnapshotResult> {
   const session = getSession(sessionId);
-  return withSessionLock(session, async () => {
-    if (session.closed) throw new UnknownSessionError();
-    // Follow a popup a previous action opened (ticket T12) before touching
-    // the page, so every op works on the active page.
-    await adoptPendingPopup(session);
-    const { page } = session;
-    // Random per-op key: the stashed childNodes live in the page under this
-    // key between the clear and the restore.
-    const stashKey = `__muzzle_editable_${randomBytes(8).toString("hex")}`;
-    // Frames whose Phase-1 clear SUCCEEDED — the only frames holding a
-    // stash under stashKey, hence the only frames the restore may touch.
-    const clearedFrames = new Set<Frame>();
-    let text: string;
+  return withSessionLock(session, () =>
+    withTimeout(
+      runSnapshot(session, sessionId),
+      SNAPSHOT_OVERALL_TIMEOUT_MS,
+      "snapshot timed out",
+      "snapshot_timeout",
+      () => taintSession(sessionId, "snapshot timeout"),
+    ),
+  );
+}
+
+/**
+ * The snapshot driver (round-2 findings C18/C26/C27, D06/D12, C02/C17/C24/
+ * D19): runs the clear->capture->scan cycle up to SNAPSHOT_MAX_CYCLES times
+ * so transient frame churn (detaching/reloading third-party iframes) and
+ * transient empty captures (mid-render documents) ride through instead of
+ * surfacing as a permanent refusal or a misleading empty success. Every
+ * cycle is independently fail-closed verified — a retry never weakens the
+ * redaction guarantee. When the cycles exhaust on reactive-editor
+ * re-dirtying (editable content re-appeared during the capture window), the
+ * hidden fallback tier runs once: it never mutates editable content, it
+ * removes the regions from the capture via display:none (see
+ * editable-content.ts). A page that keeps capturing an empty snapshot and is
+ * not verifiably blank fails with a structured snapshot_not_settled error
+ * instead of a misleading {snapshot:""} success.
+ */
+async function runSnapshot(session: Session, sessionId: string): Promise<SnapshotResult> {
+  if (session.closed) throw new UnknownSessionError();
+  // Follow a popup a previous action opened (ticket T12) before touching
+  // the page, so every op works on the active page.
+  await adoptPendingPopup(session);
+  const { page } = session;
+  let lastRefusal: UnredactableError | null = null;
+  let sawEmptyCapture = false;
+  for (let attempt = 1; attempt <= SNAPSHOT_MAX_CYCLES; attempt++) {
+    if (attempt > 1) await delay(SNAPSHOT_CYCLE_RETRY_DELAY_MS * (attempt - 1));
+    let cycle: SnapshotCycleResult;
     try {
-      // Phase 1 — clear every frame's editable regions. Any failure refuses
-      // the snapshot (fail-closed), exactly like the old contenteditable
-      // guard did.
-      await clearEditableContent(page, sessionId, stashKey, clearedFrames);
-      // Phase 2 — capture. mode "ai" emits [ref=eN] markers for interactable
-      // elements (frame-qualified fNeN inside iframes). Bounded snapshot
-      // timeout — a wedged page must not hang the control API forever.
-      // The capture root is "body" for HTML documents and ":root" for
-      // non-HTML/bodiless documents (raw SVG/XML), where a "body" locator
-      // matches nothing and the capture would fail opaquely (ticket T19).
-      const rootSelector = await snapshotRootSelector(page);
-      let raw: string;
-      try {
-        raw = await withTimeout(
-          page.locator(rootSelector).ariaSnapshot({ mode: "ai" }),
-          SNAPSHOT_TIMEOUT_MS,
-          "snapshot timed out",
-          "snapshot_timeout",
-          () => taintSession(sessionId, "snapshot timeout"),
-        );
-      } catch (err) {
-        if (err instanceof NavigatorError) throw err;
-        // Raw Playwright errors can echo page content — sanitize (ticket T19:
-        // non-HTML documents must fail with a coded error, not an opaque one).
-        throw new NavigatorError("snapshot capture failed", "snapshot_capture_failed");
+      cycle = await snapshotCycle(session, sessionId, "clear");
+    } catch (err) {
+      if (err instanceof UnredactableError) {
+        lastRefusal = err;
+        sawEmptyCapture = false;
+        logLine({ event: "snapshot.cycle_refused", sessionId, reason: err.reason, attempt });
+        continue;
       }
-      // Phase 3 — verify: editable content that appeared during the capture
-      // window (page JS refilling a region, a new iframe) must not slip
-      // through. Frames are re-listed, so an iframe added mid-capture is
-      // scanned too.
-      await assertNoEditableContent(page, sessionId);
-      // Enforce the per-result budget — a pathological page must not blow
-      // past the ops frame cap on the Hub->exclave wire. Compared against
-      // the UTF-8 BYTE length of the JSON-encoded payload: the wire codec
-      // measures UTF-8 bytes, and non-ASCII text is many bytes per UTF-16
-      // code unit (ticket T2 — a `.length` check let CJK/Cyrillic/emoji
-      // snapshots exceed the wire cap and hard-close the tunnel).
-      if (utf8ByteLength(JSON.stringify(raw)) > snapshotByteLimit(session.maxResultBytes)) {
-        throw new NavigatorError("snapshot too large", "snapshot_too_large");
-      }
-      // Redact form-control values from the snapshot string. The parser
-      // handles all adversarial value shapes (brackets, colons, quotes,
-      // bracket-pairs).
-      text = redactSnapshotValues(raw);
-    } finally {
-      // Phase 4 — restore the stashed nodes, best-effort per frame, ONLY in
-      // the frames whose clear succeeded. A restore failure cannot leak (the
-      // capture already ran on empty regions); it can only leave a region
-      // empty, which is logged without page details.
-      await restoreEditableContent(page, sessionId, stashKey, clearedFrames);
+      throw err;
+    }
+    if (cycle.rawEmpty) {
+      // Transient empty capture (mid-render document, frame replacement) —
+      // retry; a settled page captures content on a later attempt.
+      sawEmptyCapture = true;
+      lastRefusal = null;
+      logLine({ event: "snapshot.empty_capture", sessionId, attempt });
+      continue;
     }
     // Challenge state is scanned AFTER the restore so the cleared window
     // stays as short as possible.
     const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
-    return { snapshot: text, challenge };
-  });
+    return { snapshot: cycle.text, challenge };
+  }
+  if (lastRefusal !== null && lastRefusal.reason === "content_redirtied") {
+    // Reactive-editor fallback tier (CKEditor and similar): the clear tier
+    // cannot win against an editor that re-renders its content within a
+    // microtask, so hide the regions from the capture instead. Still
+    // fail-closed: verifyHidden refuses when the page un-hides content.
+    logLine({ event: "snapshot.hidden_fallback", sessionId });
+    const cycle = await snapshotCycle(session, sessionId, "hide");
+    if (!cycle.rawEmpty) {
+      const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
+      return { snapshot: cycle.text, challenge };
+    }
+    // The fallback also captured empty — fall through to the empty handling.
+    lastRefusal = null;
+    sawEmptyCapture = true;
+  }
+  if (lastRefusal !== null) throw lastRefusal;
+  // Every capture came back empty. A verifiably blank page (about:blank and
+  // friends) legitimately snapshots to "" — anything else is a page that
+  // never settled into renderable content, which must not look like a
+  // successful blank snapshot.
+  if (sawEmptyCapture && isVerifiablyBlankPage(page)) {
+    const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
+    return { snapshot: "", challenge };
+  }
+  throw new NavigatorError(
+    "snapshot empty: the page did not settle into renderable content; retry shortly",
+    "snapshot_not_settled",
+  );
+}
+
+/** about:blank / about:srcdoc are the known genuinely-blank documents. */
+function isVerifiablyBlankPage(page: Page): boolean {
+  try {
+    const url = page.url();
+    return url === "about:blank" || url === "about:srcdoc";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One capture cycle: the phase-1 op (clear or hide) across every frame, the
+ * bounded aria capture, the phase-3 verification op (scan or verifyHidden),
+ * the size budget and the string redaction — with the matching restore in a
+ * finally, exactly like the original single-cycle snapshot.
+ */
+async function snapshotCycle(
+  session: Session,
+  sessionId: string,
+  tier: "clear" | "hide",
+): Promise<SnapshotCycleResult> {
+  const { page } = session;
+  // Random per-op key: the stash lives in the page under this key between
+  // the phase-1 op and the restore.
+  const stashKey = `__muzzle_editable_${randomBytes(8).toString("hex")}`;
+  // Frames whose phase-1 op SUCCEEDED — the only frames holding a stash
+  // under stashKey, hence the only frames the restore may touch.
+  const stashedFrames = new Set<Frame>();
+  try {
+    if (tier === "clear") {
+      await clearEditableContent(page, sessionId, stashKey, stashedFrames);
+    } else {
+      await hideEditableContent(page, sessionId, stashKey, stashedFrames);
+    }
+    // Phase 2 — capture. mode "ai" emits [ref=eN] markers for interactable
+    // elements (frame-qualified fNeN inside iframes). Bounded snapshot
+    // timeout — a wedged page must not hang the control API forever.
+    // The capture root is "body" for HTML documents and ":root" for
+    // non-HTML/bodiless documents (raw SVG/XML), where a "body" locator
+    // matches nothing and the capture would fail opaquely (ticket T19).
+    const rootSelector = await snapshotRootSelector(page);
+    let raw: string;
+    try {
+      raw = await withTimeout(
+        page.locator(rootSelector).ariaSnapshot({ mode: "ai" }),
+        SNAPSHOT_TIMEOUT_MS,
+        "snapshot timed out",
+        "snapshot_timeout",
+        () => taintSession(sessionId, "snapshot timeout"),
+      );
+    } catch (err) {
+      if (err instanceof NavigatorError) throw err;
+      // Raw Playwright errors can echo page content — sanitize (ticket T19:
+      // non-HTML documents must fail with a coded error, not an opaque one).
+      throw new NavigatorError("snapshot capture failed", "snapshot_capture_failed");
+    }
+    // Phase 3 — verify: editable content that appeared during the capture
+    // window (page JS refilling a region, a new iframe) must not slip
+    // through. Frames are re-listed, so an iframe added mid-capture is
+    // scanned too.
+    if (tier === "clear") {
+      await assertNoEditableContent(page, sessionId);
+    } else {
+      await assertEditableContentHidden(page, sessionId);
+    }
+    // Enforce the per-result budget — a pathological page must not blow
+    // past the ops frame cap on the Hub->exclave wire. Compared against
+    // the UTF-8 BYTE length of the JSON-encoded payload: the wire codec
+    // measures UTF-8 bytes, and non-ASCII text is many bytes per UTF-16
+    // code unit (ticket T2 — a `.length` check let CJK/Cyrillic/emoji
+    // snapshots exceed the wire cap and hard-close the tunnel).
+    if (utf8ByteLength(JSON.stringify(raw)) > snapshotByteLimit(session.maxResultBytes)) {
+      throw new NavigatorError("snapshot too large", "snapshot_too_large");
+    }
+    // Redact form-control values from the snapshot string. The parser
+    // handles all adversarial value shapes (brackets, colons, quotes,
+    // bracket-pairs).
+    return { text: redactSnapshotValues(raw), rawEmpty: raw.trim() === "" };
+  } finally {
+    // Phase 4 — restore, best-effort per frame, ONLY in the frames whose
+    // phase-1 op succeeded. A restore failure cannot leak (the capture
+    // already ran on cleared/hidden regions); it can only leave a region
+    // empty or hidden, which is logged without page details.
+    if (tier === "clear") {
+      await restoreEditableContent(page, sessionId, stashKey, stashedFrames);
+    } else {
+      await restoreHiddenEditableContent(page, sessionId, stashKey, stashedFrames);
+    }
+  }
 }
 
 /**
@@ -1947,10 +2099,16 @@ async function runEditableContentOp(
   return results;
 }
 
+/**
+ * Bounded retries for one frame's op — rides through transient navigation
+ * gaps. Round-2 finding (D06/D12): third-party iframes (One Tap, rotating
+ * banners, ads) detach/reload while the op runs, so the delays GROW — a
+ * churning frame gets a longer window to settle before its failure is
+ * classified. Fast-failing frames pay only milliseconds per attempt.
+ */
+const FRAME_OP_RETRY_DELAYS_MS = [150, 300, 600] as const;
 /** Bounded retries for one frame's op — rides through transient navigation gaps. */
-const FRAME_OP_MAX_ATTEMPTS = 3;
-/** Delay between per-frame op retries. */
-const FRAME_OP_RETRY_DELAY_MS = 150;
+const FRAME_OP_MAX_ATTEMPTS = FRAME_OP_RETRY_DELAYS_MS.length + 1;
 /**
  * Native bound for the capturability probe. Healthy frames answer in
  * milliseconds; a wedged frame hangs until the bound fires. Deliberately
@@ -2066,7 +2224,10 @@ async function runFrameEditableContentOp(
       // A bounded timeout taints the session and keeps its structured code —
       // never retried, never reclassified.
       if (err instanceof NavigatorError) throw err;
-      if (attempt < FRAME_OP_MAX_ATTEMPTS) await delay(FRAME_OP_RETRY_DELAY_MS);
+      if (attempt < FRAME_OP_MAX_ATTEMPTS) {
+        const retryDelayMs = FRAME_OP_RETRY_DELAYS_MS[attempt - 1] ?? 600;
+        await delay(retryDelayMs);
+      }
     }
   }
   // Persistent non-timeout evaluation failure — classify. The thrown errors
@@ -2121,9 +2282,39 @@ async function clearEditableContent(
     );
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
-    throw new NavigatorError(
+    throw new UnredactableError(
+      "frame_unverifiable",
       "snapshot withheld: cannot verify page content",
-      "snapshot_unredactable",
+    );
+  }
+}
+
+/**
+ * Phase 1 of the hidden fallback tier (reactive editors): hide every
+ * non-empty editable region from the capture via display:none instead of
+ * emptying it — the editor's content is never mutated, so its
+ * re-render-on-mutation cannot fight the capture. Same per-frame
+ * classification as the clear tier (fail-closed on any attached frame whose
+ * content can appear in the capture but could not be hidden).
+ */
+async function hideEditableContent(
+  page: Page,
+  sessionId: string,
+  stashKey: string,
+  hiddenFrames: Set<Frame>,
+): Promise<void> {
+  try {
+    await runEditableContentOp(
+      page,
+      sessionId,
+      { op: "hide", stashKey },
+      { succeeded: hiddenFrames },
+    );
+  } catch (err) {
+    if (err instanceof NavigatorError) throw err;
+    throw new UnredactableError(
+      "frame_unverifiable",
+      "snapshot withheld: cannot verify page content",
     );
   }
 }
@@ -2149,16 +2340,49 @@ async function assertNoEditableContent(page: Page, sessionId: string): Promise<v
     );
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
-    throw new NavigatorError(
+    throw new UnredactableError(
+      "frame_unverifiable",
       "snapshot withheld: cannot verify page content",
-      "snapshot_unredactable",
     );
   }
   for (const result of results) {
     if (result.found === true) {
-      throw new NavigatorError(
+      throw new UnredactableError(
+        "content_redirtied",
         "snapshot withheld: editable content appeared during capture",
-        "snapshot_unredactable",
+      );
+    }
+  }
+}
+
+/**
+ * Phase 3 of the hidden fallback tier: refuse the snapshot unless every
+ * non-empty editable region is STILL hidden (computed display:none on the
+ * region or an ancestor) after the capture — a page that reverted the hiding
+ * or added visible editable content during the window fails closed, exactly
+ * like the clear tier's post-capture scan.
+ */
+async function assertEditableContentHidden(page: Page, sessionId: string): Promise<void> {
+  let results: EditableContentResult[];
+  try {
+    results = await runEditableContentOp(
+      page,
+      sessionId,
+      { op: "verifyHidden" },
+      { failClosedOnDetach: true },
+    );
+  } catch (err) {
+    if (err instanceof NavigatorError) throw err;
+    throw new UnredactableError(
+      "frame_unverifiable",
+      "snapshot withheld: cannot verify page content",
+    );
+  }
+  for (const result of results) {
+    if (result.found === true) {
+      throw new UnredactableError(
+        "content_redirtied",
+        "snapshot withheld: editable content was visible during capture",
       );
     }
   }
@@ -2185,6 +2409,34 @@ async function restoreEditableContent(
     if (!isFrameAttached(page, frame)) continue; // stash died with the frame
     try {
       const request: EditableContentRequest = { op: "restore", stashKey };
+      await withTimeout(
+        frame.evaluate(editableContentOp, request),
+        SNAPSHOT_TIMEOUT_MS,
+        "snapshot timed out",
+        "snapshot_timeout",
+      );
+    } catch {
+      logLine({ event: "snapshot.editable_restore_failed", sessionId });
+    }
+  }
+}
+
+/**
+ * Phase 4 of the hidden fallback tier: put the previous inline display back
+ * — ONLY in the frames whose hide succeeded. Best-effort per frame, same
+ * reasoning as restoreEditableContent; the in-page guard never clobbers a
+ * page change made during the capture window.
+ */
+async function restoreHiddenEditableContent(
+  page: Page,
+  sessionId: string,
+  stashKey: string,
+  frames: Set<Frame>,
+): Promise<void> {
+  for (const frame of frames) {
+    if (!isFrameAttached(page, frame)) continue; // stash died with the frame
+    try {
+      const request: EditableContentRequest = { op: "restoreHidden", stashKey };
       await withTimeout(
         frame.evaluate(editableContentOp, request),
         SNAPSHOT_TIMEOUT_MS,
@@ -2266,6 +2518,95 @@ export interface ActResult {
 }
 
 /**
+ * What a best-effort post-timeout probe found blocking an action — fixed
+ * enum only, never page content.
+ */
+type ActBlockage = "disabled" | "overlay";
+
+/**
+ * Whether an error is a Playwright-native timeout. Detected by name/message
+ * pattern only — the raw error is never propagated (it can echo page
+ * content or input values).
+ */
+function isPlaywrightTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === "TimeoutError") return true;
+  return /Timeout \d+ms exceeded/.test(err.message);
+}
+
+/**
+ * The structured message for a native action timeout (code act_timeout).
+ * Fixed text only. For click the outcome is genuinely uncertain — the click
+ * may already have been dispatched and only a post-dispatch wait timed out
+ * (round-2 C20: the OSM route rendered while the click "failed") — so the
+ * message tells the agent to observe before retrying.
+ */
+function actTimeoutMessage(action: string, blockage: ActBlockage | null): string {
+  if (blockage === "disabled") {
+    return `action ${action} timed out: the target is disabled`;
+  }
+  if (blockage === "overlay") {
+    return `action ${action} timed out: another element may be intercepting the click (for example a consent overlay); take a snapshot to check for dialogs`;
+  }
+  if (action === "click") {
+    return "action click timed out; the click may already have been dispatched — take a snapshot before retrying";
+  }
+  return `action ${action} timed out`;
+}
+
+/**
+ * Best-effort classification of why a click timed out (round-2 D03/D09/
+ * D10/D11/D19): re-resolve the ref and check whether the target is disabled
+ * or whether another element intercepts pointer events at its center (a
+ * consent overlay). Bounded, never taints the session, and returns only the
+ * fixed enum — no page content crosses into the navigator process. Any
+ * failure returns null (the caller falls back to the generic uncertain
+ * message).
+ */
+async function classifyClickBlockage(page: Page, ref: string): Promise<ActBlockage | null> {
+  try {
+    const handle = await withTimeout(
+      page.locator(`aria-ref=${ref}`).elementHandle({ timeout: PAGE_META_TIMEOUT_MS }),
+      PAGE_META_TIMEOUT_MS + 1_000,
+      "blockage probe timed out",
+      "act_timeout",
+    ).catch(() => null);
+    if (handle === null) return null;
+    try {
+      const result = await withTimeout(
+        handle.evaluate((el) => {
+          const node = el as unknown as {
+            disabled?: boolean;
+            getBoundingClientRect?: () => { x: number; y: number; width: number; height: number };
+            contains?: (other: unknown) => boolean;
+            ownerDocument?: { elementFromPoint?: (x: number, y: number) => unknown } | null;
+          };
+          if (node.disabled === true) return "disabled";
+          const rect = node.getBoundingClientRect?.();
+          const doc = node.ownerDocument;
+          if (rect === undefined || doc == null || typeof doc.elementFromPoint !== "function") {
+            return null;
+          }
+          if (rect.width <= 0 || rect.height <= 0) return null;
+          const hit = doc.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+          if (hit == null || hit === el) return null;
+          if (typeof node.contains === "function" && node.contains(hit)) return null;
+          return "overlay";
+        }),
+        PAGE_META_TIMEOUT_MS,
+        "blockage probe timed out",
+        "act_timeout",
+      ).catch(() => null);
+      return result === "disabled" || result === "overlay" ? result : null;
+    } finally {
+      await handle.dispose().catch(() => {});
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Whitelisted actions only — no evaluate, no arbitrary selectors, no file://,
  * no navigation. Ref actions (click/fill/type/press) target aria-ref locators
  * from a previous snapshot, so the agent never touches raw CDP/Playwright
@@ -2285,11 +2626,27 @@ export interface ActResult {
  *   success; file inputs are always refused.
  * - T21: type is chunked under a soft deadline (TYPE_SOFT_DEADLINE_MS) so
  *   humanized long typing fails with a structured non-tainting error instead
- *   of riding past the backstop and destroying the session.
+ *   of riding past the backstop and destroying the session. Regression R1:
+ *   there is no per-chunk wedge taint — production humanize needs ~8 s per
+ *   64-char chunk, and the old 8 s chunk bound tainted the session on normal
+ *   typing; only a genuinely wedged chunk is caught by the outer backstop.
  * - T12: a popup opened during the action is followed (the session adopts
  *   it and the result reports its URL/title); a JS dialog during the action
  *   is auto-dismissed and turns the action into an explicit error instead of
- *   silent success.
+ *   silent success. Regression R2: popup-capable actions keep the
+ *   classification window open across the settlement boundary (a bounded
+ *   grace for page events that arrive after the action promise resolves),
+ *   so a late target=_blank popup is adopted instead of closed as
+ *   spontaneous.
+ *
+ * Round-2 findings layered on top:
+ * - D03: fill also refuses disabled/readonly targets (act_fill_disabled)
+ *   after a bounded enabled-wait, instead of reporting false success.
+ * - C20/D03/D09-D11/D19: a Playwright-native action timeout maps to the
+ *   structured act_timeout code with an uncertain-outcome message (the
+ *   click may already have been dispatched) plus a best-effort blockage
+ *   classification (disabled target / intercepting overlay), instead of the
+ *   generic codeless "action X failed".
  *
  * Serialized under the per-session lock; each action carries a native
  * Playwright timeout plus a backstop that taints the session when wedged.
@@ -2302,15 +2659,34 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
     if (session.closed) throw new UnknownSessionError();
     const urlBefore = session.page.url();
     const target = (ref: string): Locator => session.page.locator(`aria-ref=${ref}`);
-    const run = (action: string, fn: () => Promise<void>): Promise<void> =>
+    /**
+     * Round-2 finding (C20, D03/D09/D10/D11/D19): a Playwright-native action
+     * timeout (actionability wait, or a post-dispatch navigation wait) used
+     * to surface as the generic codeless "action X failed", so a click that
+     * HAD been dispatched (OSM directions) looked identical to one blocked by
+     * an overlay. A native timeout now maps to the structured act_timeout
+     * code with an explicit uncertain-outcome message, plus a best-effort
+     * blockage classification (disabled target / intercepting overlay) when
+     * one is provided. The raw Playwright error is never propagated — it can
+     * echo input values or page content.
+     */
+    const run = (
+      action: string,
+      fn: () => Promise<void>,
+      classify?: () => Promise<ActBlockage | null>,
+    ): Promise<void> =>
       withTimeout(
         fn(),
         ACT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
         `action ${action} timed out`,
         "act_timeout",
         () => taintSession(sessionId, "act timeout"),
-      ).catch((err) => {
+      ).catch(async (err) => {
         if (err instanceof NavigatorError) throw err;
+        if (isPlaywrightTimeoutError(err)) {
+          const blockage = classify ? await classify().catch(() => null) : null;
+          throw new NavigatorError(actTimeoutMessage(action, blockage), "act_timeout");
+        }
         // Playwright action errors can echo input values or page content.
         throw new NavigatorError(`action ${action} failed`);
       });
@@ -2324,7 +2700,11 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         case "click": {
           const ref = input.ref;
           if (ref === undefined) throw new NavigatorError("click requires ref");
-          await run("click", () => target(ref).click({ timeout: ACT_TIMEOUT_MS }));
+          await run(
+            "click",
+            () => target(ref).click({ timeout: ACT_TIMEOUT_MS }),
+            () => classifyClickBlockage(session.page, ref),
+          );
           break;
         }
         case "fill": {
@@ -2342,11 +2722,7 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           if (ref === undefined || text === undefined) {
             throw new NavigatorError("type requires ref and text");
           }
-          await run("type", () =>
-            typeTextBounded(target(ref), text, DEFAULT_TYPE_BUDGET, () =>
-              taintSession(sessionId, "act timeout"),
-            ),
-          );
+          await run("type", () => typeTextBounded(target(ref), text, activeTypeBudget));
           break;
         }
         case "press": {
@@ -2392,6 +2768,17 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           await run("click_at", () => session.page.mouse.click(x, y));
           break;
         }
+      }
+      // Round-2 regression R2: keep the popup classification window open
+      // across the action-settlement boundary. In production the context
+      // "page" event for a target=_blank popup can arrive AFTER the action
+      // promise resolves; with actInProgress still true here, the listener
+      // queues it for adoption instead of closing it as spontaneous. Only
+      // popup-capable input actions grace (fill/type target form fields and
+      // cannot open pages); the wait early-exits as soon as a popup is
+      // queued and is bounded by POPUP_SETTLE_GRACE_MS otherwise.
+      if (input.action === "click" || input.action === "click_at" || input.action === "press") {
+        await waitForLatePopup(session);
       }
     } finally {
       session.actInProgress = false;
@@ -2450,38 +2837,82 @@ const NON_FILLABLE_INPUT_TYPES = new Set([
   "submit",
 ]);
 
+/** The shape fillActTarget reads from the target element. */
+interface FillTargetInfo {
+  tag: string;
+  type: string;
+  editable: boolean;
+  disabled: boolean;
+  readOnly: boolean;
+}
+
 /**
- * Fill gate for browser_act fill (ticket T9): resolve the aria-ref to an
- * ElementHandle and verify the element is actually fillable (input with a
- * fillable type, textarea, or contenteditable) BEFORE filling. Non-fillable
- * targets — buttons, headings, paragraphs, file inputs — are refused with a
- * sanitized error instead of silently reporting success while nothing
- * changed. The handle is bound to the current document, so a navigation
- * detaches it instead of re-resolving in a new document.
+ * How long fill waits for a disabled/readonly target to become fillable
+ * (round-2 D03: loading forms enable their fields asynchronously) before
+ * refusing with a structured error. Exported for the unit tests.
+ */
+export const FILL_ENABLED_WAIT_MS = 5_000;
+/** Poll interval while waiting for a target to become enabled. */
+const FILL_ENABLED_POLL_MS = 100;
+/**
+ * Test seam: the enabled-wait is real time, so unit tests shrink it through
+ * this override (reset by re-setting FILL_ENABLED_WAIT_MS).
+ */
+let fillEnabledWaitMs = FILL_ENABLED_WAIT_MS;
+export function setFillEnabledWaitMsForTests(ms: number): void {
+  fillEnabledWaitMs = ms;
+}
+
+/**
+ * Fill gate for browser_act fill (ticket T9, extended by round-2 D03):
+ * resolve the aria-ref to an ElementHandle and verify the element is actually
+ * fillable (input with a fillable type, textarea, or contenteditable) BEFORE
+ * filling. Non-fillable targets — buttons, headings, paragraphs, file
+ * inputs — are refused with a sanitized error instead of silently reporting
+ * success while nothing changed. The handle is bound to the current
+ * document, so a navigation detaches it instead of re-resolving in a new
+ * document.
+ *
+ * Round-2 extension (D03, reCAPTCHA demo): the production fill path silently
+ * no-ops on DISABLED/READONLY inputs and reported {ok:true}. The gate now
+ * reads disabled/readOnly up front, waits a bounded window for loading forms
+ * that enable their fields asynchronously, and then refuses with the
+ * structured act_fill_disabled error — a fill never reports success on a
+ * field that cannot accept text.
  */
 async function fillActTarget(locator: Locator, text: string): Promise<void> {
   const handle = await locator.elementHandle({ timeout: ACT_TIMEOUT_MS }).catch(() => null);
   if (handle === null) throw new NavigatorError("action fill failed");
   try {
-    let info: { tag: string; type: string; editable: boolean } | null = null;
-    try {
-      info = await handle.evaluate((el) => {
-        const node = el as unknown as {
-          tagName?: string;
-          type?: string;
-          isContentEditable?: boolean;
-        };
-        const tag = (node.tagName ?? "").toLowerCase();
-        return {
-          tag,
-          type: tag === "input" ? (node.type ?? "").toLowerCase() : "",
-          editable: node.isContentEditable === true,
-        };
-      });
-    } catch {
-      throw new NavigatorError("action fill failed");
-    }
-    if (info === null) throw new NavigatorError("action fill failed");
+    const readInfo = async (): Promise<FillTargetInfo> => {
+      try {
+        const info = (await handle.evaluate((el) => {
+          const node = el as unknown as {
+            tagName?: string;
+            type?: string;
+            isContentEditable?: boolean;
+            disabled?: boolean;
+            readOnly?: boolean;
+          };
+          const tag = (node.tagName ?? "").toLowerCase();
+          return {
+            tag,
+            type: tag === "input" ? (node.type ?? "").toLowerCase() : "",
+            editable: node.isContentEditable === true,
+            disabled: node.disabled === true,
+            readOnly: node.readOnly === true,
+          };
+        })) as FillTargetInfo | null;
+        if (info === null || typeof info !== "object") {
+          throw new NavigatorError("action fill failed");
+        }
+        return info;
+      } catch (err) {
+        if (err instanceof NavigatorError) throw err;
+        throw new NavigatorError("action fill failed");
+      }
+    };
+    let info = await readInfo();
     const fillable =
       info.tag === "textarea" ||
       info.editable ||
@@ -2489,10 +2920,23 @@ async function fillActTarget(locator: Locator, text: string): Promise<void> {
     if (!fillable) {
       throw new NavigatorError("fill target is not a fillable element", "act_fill_not_fillable");
     }
+    // Disabled/readonly gate: wait a bounded window for the target to become
+    // fillable (loading forms), then refuse — never fill blind.
+    const enabledDeadline = Date.now() + fillEnabledWaitMs;
+    while (info.disabled || info.readOnly) {
+      if (Date.now() >= enabledDeadline) {
+        throw new NavigatorError("fill target is disabled or read-only", "act_fill_disabled");
+      }
+      await delay(FILL_ENABLED_POLL_MS);
+      info = await readInfo();
+    }
     try {
       await handle.fill(text, { timeout: ACT_TIMEOUT_MS });
-    } catch {
+    } catch (err) {
       // Playwright fill errors can echo the value — rethrow without it.
+      if (isPlaywrightTimeoutError(err)) {
+        throw new NavigatorError("action fill timed out", "act_timeout");
+      }
       throw new NavigatorError("action fill failed");
     }
   } finally {
@@ -2504,59 +2948,66 @@ async function fillActTarget(locator: Locator, text: string): Promise<void> {
 const TYPE_CHUNK_CHARS = 64;
 
 /**
- * Soft deadline for humanized typing (ticket T21). Driver-side humanize adds
- * a per-keystroke delay OUTSIDE Playwright's native timeout accounting, so a
- * long type rode past ACT_TIMEOUT_MS into the 35 s taint backstop and
- * destroyed the whole session (~1,000 chars was enough). Typing now stops
- * BETWEEN chunks at this deadline with a structured, non-tainting error;
- * only a genuinely wedged chunk (no progress at all) trips the taint
- * backstop via onWedge.
+ * Soft deadline for humanized typing (ticket T21, regression R1). Driver-side
+ * humanize adds a per-keystroke delay OUTSIDE Playwright's native timeout
+ * accounting — production Camoucat humanize runs at roughly 125 ms/char, so
+ * ONE 64-char chunk takes ~8 s. Typing stops BETWEEN chunks at this deadline
+ * with a structured, NON-TAINTING act_timeout error; the session and page
+ * state survive with the partial text intact.
+ *
+ * R1 (0.7.15 regression): the previous per-chunk 8 s wedge bound misfired on
+ * NORMAL slow humanized chunks (a first 64-char chunk takes ~8 s in
+ * production) and tainted the session at ~8 s — even a 100-char type
+ * destroyed the session. The chunk-level wedge taint is removed: a normal
+ * slow chunk is awaited to completion, and only a genuinely wedged chunk
+ * (never settles) is caught by the outer act backstop (35 s), exactly like
+ * any other wedged action. Worst case for normal typing is
+ * softDeadlineMs + one chunk (~25 s + ~8 s ≈ 33 s), under the backstop.
  */
 export const TYPE_SOFT_DEADLINE_MS = 25_000;
-
-/**
- * Per-chunk WEDGE bound for humanized typing (ticket T21 review fix). A
- * normal humanized chunk (~64 chars at ~35 ms/keystroke ≈ 2.2 s) must be
- * able to finish even when it starts with little soft-deadline remaining —
- * the wedge bound is therefore INDEPENDENT of the remaining budget (an
- * earlier version bounded each chunk by `remaining + 1 s`, so a normal chunk
- * started at ~360 ms remaining tripped onWedge and destroyed the session).
- * Worst case total is softDeadlineMs + wedgeTimeoutMs = 33 s, still under
- * the 35 s outer act backstop.
- */
-export const TYPE_CHUNK_WEDGE_TIMEOUT_MS = 8_000;
 
 /** Typing budget knobs (exported for the unit tests). */
 export interface TypeBudget {
   chunkChars: number;
   softDeadlineMs: number;
-  /** Per-chunk wedge bound, independent of the remaining soft deadline. */
-  wedgeTimeoutMs: number;
 }
 
 /** The production typing budget. */
 export const DEFAULT_TYPE_BUDGET: TypeBudget = {
   chunkChars: TYPE_CHUNK_CHARS,
   softDeadlineMs: TYPE_SOFT_DEADLINE_MS,
-  wedgeTimeoutMs: TYPE_CHUNK_WEDGE_TIMEOUT_MS,
 };
 
 /**
- * Type text in bounded chunks under a soft deadline (ticket T21).
+ * Test seam: act() types under this budget; unit tests shrink the soft
+ * deadline through it (reset by re-setting DEFAULT_TYPE_BUDGET).
+ */
+let activeTypeBudget: TypeBudget = DEFAULT_TYPE_BUDGET;
+export function setTypeBudgetForTests(budget: TypeBudget): void {
+  activeTypeBudget = budget;
+}
+
+/**
+ * Type text in bounded chunks under a soft deadline (ticket T21, regression
+ * R1 fix).
  *
  * - Reaching the soft deadline BETWEEN chunks throws a structured
- *   NavigatorError (code act_timeout) WITHOUT calling onWedge — no typing is
- *   in flight at that point, so nothing can mutate the page late and the
- *   session survives with the partial text intact.
- * - Each chunk races a WEDGE bound (budget.wedgeTimeoutMs) that is
- *   independent of the remaining soft deadline, so a normal slow chunk
- *   always finishes; only a genuinely wedged chunk (no progress for the
- *   whole bound) calls onWedge — the caller taints the session because the
- *   wedged call may still complete late, exactly like the act backstop.
- * - The native `timeout` option passed to pressSequentially is best-effort
- *   only: humanized delays sit outside Playwright's timeout accounting, so
- *   it may be ignored entirely — the navigator-side bounds above are the
- *   real guarantee.
+ *   NavigatorError (code act_timeout) that does NOT taint the session — no
+ *   typing is in flight at that point, so nothing can mutate the page late
+ *   and the session survives with the partial text intact.
+ * - Each chunk is awaited to completion with the remaining budget passed as
+ *   the native `timeout` option. That option is best-effort only: humanized
+ *   delays sit outside Playwright's timeout accounting, so it may be ignored
+ *   entirely — a normal slow humanized chunk (~8 s for 64 chars in
+ *   production) therefore always finishes instead of being cut, and the
+ *   between-chunks deadline check produces the clean non-tainting error.
+ *   If the native timeout IS honored, the resulting Playwright TimeoutError
+ *   maps to the same structured non-tainting act_timeout in act().
+ * - There is deliberately NO navigator-side per-chunk bound: a chunk that
+ *   never settles at all is a genuinely wedged operation and is caught by
+ *   the outer act backstop (ACT_TIMEOUT_MS + backstop margin), which taints
+ *   the session exactly like a wedged click — fail-closed for true wedges,
+ *   never for normal slow humanized typing.
  *
  * The locator is only asked to pressSequentially per chunk; successive calls
  * keep appending to the focused element, so the typed result is identical to
@@ -2566,7 +3017,6 @@ export async function typeTextBounded(
   locator: Pick<Locator, "pressSequentially">,
   text: string,
   budget: TypeBudget,
-  onWedge: () => void,
 ): Promise<void> {
   const started = Date.now();
   for (let offset = 0; offset < text.length; offset += budget.chunkChars) {
@@ -2578,13 +3028,7 @@ export async function typeTextBounded(
       );
     }
     const chunk = text.slice(offset, offset + budget.chunkChars);
-    await withTimeout(
-      locator.pressSequentially(chunk, { timeout: Math.max(1, remaining) }),
-      budget.wedgeTimeoutMs,
-      "typing timed out",
-      "act_timeout",
-      onWedge,
-    );
+    await locator.pressSequentially(chunk, { timeout: Math.max(1, remaining) });
   }
 }
 
@@ -2657,6 +3101,36 @@ async function adoptPendingPopup(session: Session): Promise<boolean> {
     // best-effort cap — a wedged pages() read must not block the op
   }
   return true;
+}
+
+/**
+ * Max wait for a context "page" event that arrives AFTER the action promise
+ * settles (round-2 regression R2). In production Firefox/Camoucat the event
+ * for a target=_blank popup can be delivered after the click promise
+ * resolves; act() cleared actInProgress in its finally immediately after the
+ * action, so the listener classified the late popup as spontaneous and closed
+ * it — a stranded silent success. The grace keeps the classification window
+ * open across that settlement boundary.
+ */
+const POPUP_SETTLE_GRACE_MS = 500;
+/** Poll interval while waiting for a late popup event. */
+const POPUP_SETTLE_POLL_MS = 25;
+
+/**
+ * Bounded grace for a late context "page" event (round-2 regression R2).
+ * Runs while actInProgress is still true, so a page event arriving after the
+ * action promise settled is still queued for adoption instead of being
+ * closed as spontaneous. Early-exits as soon as a popup is queued (popup
+ * actions pay ~one poll interval); actions that open no popup pay the full
+ * grace. Residual: an event arriving after the grace window is still
+ * classified as spontaneous and closed — documented boundary.
+ */
+async function waitForLatePopup(session: Session): Promise<void> {
+  if (session.popupQueue.length > 0) return;
+  const deadline = Date.now() + POPUP_SETTLE_GRACE_MS;
+  while (session.popupQueue.length === 0 && Date.now() < deadline) {
+    await delay(POPUP_SETTLE_POLL_MS);
+  }
 }
 
 export interface FillSecretInput {
