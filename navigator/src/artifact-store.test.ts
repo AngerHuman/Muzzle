@@ -201,3 +201,50 @@ describe("ArtifactStore logging", () => {
     expect(rendered).not.toContain("s3cret-page-content-must-not-be-logged");
   });
 });
+
+describe("ArtifactStore Phase 1: video/webm per-MIME caps and wiped-except", () => {
+  test("video/webm uses the bounded video cap, images keep the 2 MiB-style cap", () => {
+    const store = makeStore({ maxArtifactBytes: 16 });
+    // An image over the (small test) image cap is refused.
+    expect(() => put(store, Buffer.alloc(17, 1), { mimeType: "image/jpeg" })).toThrow(
+      ArtifactStoreError,
+    );
+    // A video uses the separate video cap (MEDIA_MAX_VIDEO_ARTIFACT_BYTES),
+    // not the image cap — the test store's maxArtifactBytes only bounds images.
+    const video = Buffer.alloc(17, 2);
+    const descriptor = put(store, video, { mimeType: "video/webm" });
+    expect(descriptor.mimeType).toBe("video/webm");
+    expect(store.get(SESSION, descriptor.artifactId, EXCLAVE, BOOT)?.data.equals(video)).toBe(true);
+  });
+
+  test("a video over the 20 MiB video cap is refused, never truncated", () => {
+    const store = makeStore({ sessionQuotaBytes: 64 * 1024 * 1024 });
+    const tooBig = Buffer.alloc(20 * 1024 * 1024 + 1, 3);
+    expect(() => put(store, tooBig, { mimeType: "video/webm" })).toThrow(ArtifactStoreError);
+    try {
+      put(store, tooBig, { mimeType: "video/webm" });
+    } catch (err) {
+      expect((err as ArtifactStoreError).code).toBe("artifact_too_large");
+    }
+    expect(store.artifactCount(SESSION)).toBe(0);
+  });
+
+  test("the per-session quota is shared across images and video", () => {
+    const store = makeStore({ sessionQuotaBytes: 100, maxArtifactBytes: 1000 });
+    put(store, Buffer.alloc(60, 1), { mimeType: "video/webm" });
+    expect(() => put(store, Buffer.alloc(41, 2), { mimeType: "image/jpeg" })).toThrow(
+      ArtifactStoreError,
+    );
+    expect(store.usageOf(SESSION)).toBe(60);
+  });
+
+  test("wipeSession keeps the excepted artifact (closed-recording retention)", () => {
+    const store = makeStore();
+    const old = put(store, Buffer.from("old-screenshot"));
+    const recording = put(store, Buffer.from("webm-bytes"), { mimeType: "video/webm" });
+    expect(store.wipeSession(SESSION, recording.artifactId)).toBe(1);
+    expect(store.get(SESSION, old.artifactId, EXCLAVE, BOOT)).toBeNull();
+    expect(store.get(SESSION, recording.artifactId, EXCLAVE, BOOT)).not.toBeNull();
+    expect(store.usageOf(SESSION)).toBe(recording.byteLength);
+  });
+});

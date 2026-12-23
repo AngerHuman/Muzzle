@@ -46,7 +46,7 @@ import {
   type EgressGrant,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
-import { fetchArtifactBytes } from "../clients/basic/src/egress/manager";
+import { fetchArtifactBytes, fetchArtifactRangeBytes } from "../clients/basic/src/egress/manager";
 import {
   certsDir,
   compose,
@@ -56,6 +56,7 @@ import {
   HUB,
   HUB_PORT,
   hubToNavigatorHealthStatus,
+  INGRESS_PUBLISHED_PORT,
   ingressSpkiPins,
   navigatorProxyPort,
   prepFpgenModel,
@@ -774,8 +775,12 @@ test("media: browser_screenshot via the direct :9444 artifact path (browser_dire
     expect(artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(artifact.expiresAt).toBeGreaterThan(Date.now());
 
-    // Fetch the raw bytes over the direct :9444 path (host-published 19444).
-    const hostGrant: EgressGrant = { ...grant, ingressHost: "127.0.0.1", ingressPort: 19444 };
+    // Fetch the raw bytes over the direct :9444 path (host-published ingress port).
+    const hostGrant: EgressGrant = {
+      ...grant,
+      ingressHost: "127.0.0.1",
+      ingressPort: INGRESS_PUBLISHED_PORT,
+    };
     const bytes = await fetchArtifactBytes(hostGrant, artifact);
     expect(bytes.length).toBe(artifact.byteLength);
     expect(bytes[0]).toBe(0xff);
@@ -794,6 +799,232 @@ test("media: browser_screenshot via the direct :9444 artifact path (browser_dire
     });
   } finally {
     conn2.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Binary streaming Phase 1 (ticket
+// bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq): HTTP Range
+// (RFC 9110) on the direct :9444 artifact path, opt-in recordVideo .webm
+// finalized at close, and the Hub's operator-authenticated Web-UI relay
+// GET /api/browser/sessions/:id/artifacts/:artifactId.
+// ---------------------------------------------------------------------------
+
+/** Raw grant-authenticated media request over the host-published ingress. */
+async function rawMediaGet(
+  hostGrant: EgressGrant,
+  artifactId: string,
+  range?: string,
+): Promise<Response> {
+  return fetch(`https://127.0.0.1:${INGRESS_PUBLISHED_PORT}/media/artifacts/${artifactId}`, {
+    headers: {
+      authorization: `Bearer ${hostGrant.token}`,
+      "x-muzzle-session-id": hostGrant.sessionId,
+      "x-muzzle-exclave-id": hostGrant.exclaveId,
+      "x-muzzle-hub-boot-id": hostGrant.hubBootId,
+      "x-muzzle-grant-expires-at": String(hostGrant.grantExpiresAt),
+      ...(range !== undefined ? { range } : {}),
+      connection: "close",
+    },
+    // Test-only: the ingress presents the e2e-CA cert, which this host does
+    // not trust — the SPKI pin check in the real client covers identity.
+    tls: { rejectUnauthorized: false },
+  } as RequestInit);
+}
+
+test("media phase 1: Range 206/416/400 on the direct :9444 artifact path", async () => {
+  const creds = await mintExclave("browser-e2e-driver-range");
+  const { conn } = await connectExclave(creds, {
+    capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+  });
+  try {
+    const open = await callOp(conn, "browser.open", {});
+    ctx.opResponses.push(open.raw);
+    expect(open.ok).toBe(true);
+    const sid = open.result?.sessionId as string;
+    const grant = open.result?.grant as unknown as EgressGrant;
+    writeGrant(sid, grant);
+    await waitForTunnelReady(sid, 90_000);
+
+    const nav = await callOp(conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+
+    const shot = await callOp(conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot.raw);
+    expect(shot.ok).toBe(true);
+    const artifact = shot.result?.artifact as MediaArtifactDescriptor;
+    const hostGrant: EgressGrant = {
+      ...grant,
+      ingressHost: "127.0.0.1",
+      ingressPort: INGRESS_PUBLISHED_PORT,
+    };
+
+    // Whole-artifact 200 still works and advertises Accept-Ranges.
+    const full = await fetchArtifactBytes(hostGrant, artifact);
+    expect(full.length).toBe(artifact.byteLength);
+    const head200 = await rawMediaGet(hostGrant, artifact.artifactId);
+    expect(head200.status).toBe(200);
+    expect(head200.headers.get("accept-ranges")).toBe("bytes");
+    expect(head200.headers.get("content-length")).toBe(String(artifact.byteLength));
+
+    // 206 single ranges via the exclave client range fetcher.
+    const mid = await fetchArtifactRangeBytes(hostGrant, artifact, { start: 10, end: 99 });
+    expect(mid).toMatchObject({ start: 10, end: 99, total: artifact.byteLength });
+    expect(mid.data.equals(full.subarray(10, 100))).toBe(true);
+    const tail = await fetchArtifactRangeBytes(hostGrant, artifact, {
+      start: artifact.byteLength - 8,
+    });
+    expect(tail.data.equals(full.subarray(full.length - 8))).toBe(true);
+    const suffix = await fetchArtifactRangeBytes(hostGrant, artifact, { suffix: 16 });
+    expect(suffix.data.equals(full.subarray(full.length - 16))).toBe(true);
+    // A whole-artifact range verifies the sha256 (it covers the whole body).
+    const whole = await fetchArtifactRangeBytes(hostGrant, artifact, { start: 0 });
+    expect(whole.data.equals(full)).toBe(true);
+
+    // Raw wire checks: 206 framing, 416 multi/unsatisfiable, 400 syntax.
+    const r206 = await rawMediaGet(hostGrant, artifact.artifactId, "bytes=4-9");
+    expect(r206.status).toBe(206);
+    expect(r206.headers.get("content-range")).toBe(`bytes 4-9/${artifact.byteLength}`);
+    expect(r206.headers.get("content-length")).toBe("6");
+    expect(r206.headers.get("accept-ranges")).toBe("bytes");
+    expect(Buffer.from(await r206.arrayBuffer()).equals(full.subarray(4, 10))).toBe(true);
+
+    const r416multi = await rawMediaGet(hostGrant, artifact.artifactId, "bytes=0-1,3-4");
+    expect(r416multi.status).toBe(416);
+    expect(r416multi.headers.get("content-range")).toBe(`bytes */${artifact.byteLength}`);
+
+    const r416unsat = await rawMediaGet(
+      hostGrant,
+      artifact.artifactId,
+      `bytes=${artifact.byteLength}-`,
+    );
+    expect(r416unsat.status).toBe(416);
+    expect(r416unsat.headers.get("content-range")).toBe(`bytes */${artifact.byteLength}`);
+
+    const r400 = await rawMediaGet(hostGrant, artifact.artifactId, "bytes=zz");
+    expect(r400.status).toBe(400);
+
+    // The client-side fetcher maps an unsatisfiable spec to 416 without dialing.
+    await expect(
+      fetchArtifactRangeBytes(hostGrant, artifact, { start: artifact.byteLength }),
+    ).rejects.toMatchObject({ code: "range_not_satisfiable", httpStatus: 416 });
+
+    // After close the session is revoked: ranges answer 410 like whole fetches.
+    const close = await callOp(conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    expect(close.ok).toBe(true);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+    await expect(
+      fetchArtifactRangeBytes(hostGrant, artifact, { start: 0, end: 1 }),
+    ).rejects.toMatchObject({ code: "revoked" });
+    const rAfter = await rawMediaGet(hostGrant, artifact.artifactId, "bytes=0-1");
+    expect(rAfter.status).toBe(410);
+  } finally {
+    conn.close();
+  }
+});
+
+test("media phase 1: recordVideo .webm finalized at close, fetched via :9444 and the Hub relay", async () => {
+  const creds = await mintExclave("browser-e2e-driver-video");
+  const { conn } = await connectExclave(creds, {
+    capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+  });
+  try {
+    const open = await callOp(conn, "browser.open", { recordVideo: true });
+    ctx.opResponses.push(open.raw);
+    expect(open.ok).toBe(true);
+    const sid = open.result?.sessionId as string;
+    const grant = open.result?.grant as unknown as EgressGrant;
+    writeGrant(sid, grant);
+    await waitForTunnelReady(sid, 90_000);
+
+    const nav = await callOp(conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+    // Let the page record a little, and prove screenshots still work alongside.
+    await sleep(3_000);
+    const shot = await callOp(conn, "browser.screenshot", { sessionId: sid });
+    ctx.opResponses.push(shot.raw);
+    expect(shot.ok).toBe(true);
+    expect(shot.result?.artifact).toBeDefined();
+
+    // Close finalizes the video: the close answer carries the descriptor.
+    const close = await callOp(conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    expect(close.ok).toBe(true);
+    const recording = close.result?.recording as MediaArtifactDescriptor | undefined;
+    expect(recording).toBeDefined();
+    expect(recording?.mimeType).toBe("video/webm");
+    expect(recording?.byteLength).toBeGreaterThan(4);
+    expect(recording?.byteLength).toBeLessThanOrEqual(20 * 1024 * 1024);
+    expect(recording?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    // Metadata only — the op frame carries no bytes.
+    expect(JSON.stringify(close.result).length).toBeLessThan(4096);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+    const rec = recording as MediaArtifactDescriptor;
+
+    const hostGrant: EgressGrant = {
+      ...grant,
+      ingressHost: "127.0.0.1",
+      ingressPort: INGRESS_PUBLISHED_PORT,
+    };
+
+    // Whole recording over the direct :9444 path inside the retention window
+    // (sha256 verified by the fetcher since the range covers everything).
+    const video = await fetchArtifactRangeBytes(hostGrant, rec, { start: 0 });
+    expect(video.data.length).toBe(rec.byteLength);
+    expect(video.data[0]).toBe(0x1a);
+    expect(video.data[1]).toBe(0x45);
+    expect(video.data[2]).toBe(0xdf);
+    expect(video.data[3]).toBe(0xa3); // EBML/webm magic
+    const head = await fetchArtifactRangeBytes(hostGrant, rec, { start: 0, end: 3 });
+    expect(head.data.equals(video.data.subarray(0, 4))).toBe(true);
+    expect(head).toMatchObject({ start: 0, end: 3, total: rec.byteLength });
+
+    // Hub Web-UI relay (admin auth): full 200, 206 range, 416 unsatisfiable,
+    // and the same answers for the screenshot artifact of a live session.
+    const relayBase = `/api/browser/sessions/${sid}/artifacts`;
+    const relayFull = await hubApi(`${relayBase}/${rec.artifactId}`);
+    expect(relayFull.status).toBe(200);
+    expect(relayFull.headers.get("accept-ranges")).toBe("bytes");
+    expect(Buffer.from(await relayFull.arrayBuffer()).equals(video.data)).toBe(true);
+
+    const relayRange = await hubApi(`${relayBase}/${rec.artifactId}`, {
+      headers: { range: "bytes=0-3" },
+    });
+    expect(relayRange.status).toBe(206);
+    expect(relayRange.headers.get("content-range")).toBe(`bytes 0-3/${rec.byteLength}`);
+    expect(Buffer.from(await relayRange.arrayBuffer()).equals(video.data.subarray(0, 4))).toBe(
+      true,
+    );
+
+    const relay416 = await hubApi(`${relayBase}/${rec.artifactId}`, {
+      headers: { range: `bytes=${rec.byteLength}-` },
+    });
+    expect(relay416.status).toBe(416);
+    expect(relay416.headers.get("content-range")).toBe(`bytes */${rec.byteLength}`);
+
+    // No open route: unauthenticated → 401; foreign artifactId → 404.
+    const noAuth = await fetch(`${HUB}${relayBase}/${rec.artifactId}`);
+    expect(noAuth.status).toBe(401);
+    const foreign = await hubApi(`${relayBase}/${"0".repeat(32)}`);
+    expect(foreign.status).toBe(404);
+
+    // The bounded post-close retention ends in a full revoke: the direct path
+    // answers 410 (the overlay sets NAVIGATOR_MEDIA_RETENTION_MS=20000).
+    await waitFor(
+      async () => {
+        const res = await rawMediaGet(hostGrant, rec.artifactId);
+        return res.status === 410;
+      },
+      45_000,
+      "direct media path answers 410 after the retention window",
+    );
+  } finally {
+    conn.close();
   }
 });
 

@@ -44,6 +44,10 @@ export const targetCertDir = path.join(stateDir, "target-certs");
 export const HUB_PORT = Number(process.env.MUZZLE_HTTP_PORT ?? 18081);
 export const HUB_TCP_PORT = Number(process.env.MUZZLE_TCP_PORT ?? 18443);
 export const HUB = `http://127.0.0.1:${HUB_PORT}`;
+/** Host-published port of the navigator egress ingress (:9444 in-container). */
+export const INGRESS_PUBLISHED_PORT = Number(
+  process.env.MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT ?? 19444,
+);
 export const WEB_PASSWORD = process.env.MUZZLE_WEB_PASSWORD ?? "browser-e2e-web-password";
 export const NAVIGATOR_TOKEN = process.env.MUZZLE_NAVIGATOR_TOKEN ?? "browser-e2e-navigator-token";
 export const TARGET_PASSWORD = "s3cret]poc[pass";
@@ -85,7 +89,7 @@ function composeEnv(): NodeJS.ProcessEnv {
     BROWSER_E2E_INGRESS_SPKI_PINS: ingressSpkiPins().join(","),
     CAMOUCAT_FPGEN_DIR: fpgenDir,
     // Keep the e2e published ingress port away from a dev deployment's 9444.
-    MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT: "19444",
+    MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT: String(INGRESS_PUBLISHED_PORT),
   };
 }
 

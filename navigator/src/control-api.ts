@@ -1,11 +1,18 @@
 import { timingSafeEqual } from "node:crypto";
+import {
+  mediaContentRange,
+  mediaUnsatisfiableContentRange,
+  resolveMediaRange,
+} from "@muzzle/protocol/egress-policy";
 import { readBoundedJsonBody } from "@muzzle/protocol/http-body";
 import type { ValidatorClass } from "@muzzle/validator";
 import {
   ActDto,
+  ArtifactIdDto,
   CloseDto,
   FillSecretDto,
   KillDto,
+  MediaRangeHeaderDto,
   NavigateDto,
   OpenSessionDto,
   RevokeStaleDto,
@@ -20,8 +27,10 @@ import {
   getCurrentUrl,
   killAll,
   logLine,
+  lookupControlArtifact,
   NavigatorError,
   navigate,
+  openControlArtifactStream,
   openSession,
   screenshot,
   screenshotArtifact,
@@ -53,11 +62,14 @@ type SessionRouteName =
   | "screenshotArtifact"
   | "closeSession"
   | "getUrl";
-type RouteName = GlobalRouteName | SessionRouteName;
+/** GET /sessions/:sessionId/artifacts/:artifactId — Hub-only artifact relay. */
+type ArtifactRouteName = "artifact";
+type RouteName = GlobalRouteName | SessionRouteName | ArtifactRouteName;
 
 type MatchedRoute =
   | { name: GlobalRouteName; sessionId: null }
-  | { name: SessionRouteName; sessionId: string };
+  | { name: SessionRouteName; sessionId: string }
+  | { name: ArtifactRouteName; sessionId: string; artifactId: string };
 
 const ROUTE_METHODS: Record<RouteName, string> = {
   health: "GET",
@@ -72,6 +84,7 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   getUrl: "POST",
   killAll: "POST",
   revokeStale: "POST",
+  artifact: "GET",
 };
 
 const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
@@ -91,13 +104,25 @@ function matchRoute(pathname: string): MatchedRoute | null {
   if (pathname === "/admin/kill") return { name: "killAll", sessionId: null };
   if (pathname === "/admin/revoke-stale") return { name: "revokeStale", sessionId: null };
   const match = /^\/sessions\/([^/]+)\/([a-z-]+)$/.exec(pathname);
-  if (match === null) return null;
-  const rawId = match[1];
-  const rawAction = match[2];
-  if (rawId === undefined || rawAction === undefined) return null;
-  const name = SESSION_ACTION_ROUTES[rawAction];
-  if (name === undefined) return null;
-  return { name, sessionId: rawId };
+  if (match !== null) {
+    const rawId = match[1];
+    const rawAction = match[2];
+    if (rawId === undefined || rawAction === undefined) return null;
+    const name = SESSION_ACTION_ROUTES[rawAction];
+    if (name === undefined) return null;
+    return { name, sessionId: rawId };
+  }
+  // Phase 1 Web-UI relay: GET /sessions/:sessionId/artifacts/:artifactId
+  // (control-token auth, Hub-only — the Web UI reaches artifacts only
+  // through the Hub proxying this route).
+  const artifactMatch = /^\/sessions\/([^/]+)\/artifacts\/([^/]+)$/.exec(pathname);
+  if (artifactMatch !== null) {
+    const sessionId = artifactMatch[1];
+    const artifactId = artifactMatch[2];
+    if (sessionId === undefined || artifactId === undefined) return null;
+    return { name: "artifact", sessionId, artifactId };
+  }
+  return null;
 }
 
 function json(status: number, body: Record<string, unknown>): Response {
@@ -263,8 +288,87 @@ async function handle(
       case "closeSession": {
         const body = await readValidatedBody(req, CloseDto);
         if (!body.ok) return body.response;
-        await closeSession(route.sessionId);
-        return json(200, { ok: true });
+        // Phase 1: the close answer carries the finalized recording
+        // descriptor (metadata only) when the session recorded video.
+        const result = await closeSession(route.sessionId);
+        return json(200, {
+          ok: true,
+          ...(result.recording !== null ? { recording: result.recording } : {}),
+        });
+      }
+      case "artifact": {
+        // Phase 1: Hub-only artifact download with Range (RFC 9110) support.
+        // Control-token auth ran in handle(); the path ids are DTO-validated
+        // (a malformed id can never name anything — 404). The artifact must
+        // be bound to the session (active session or closed recording); the
+        // ArtifactStore re-checks the (sessionId, exclaveId, hubBootId)
+        // binding on every get. Active streams are bounded per session and
+        // destroyed on close/revoke. Logs carry ids/sizes only — never bytes.
+        const parsedArtifactId = ArtifactIdDto.validate({ artifactId: route.artifactId });
+        if (!parsedArtifactId.ok) {
+          return json(404, { error: "not_found" });
+        }
+        const artifact = lookupControlArtifact(route.sessionId, parsedArtifactId.value.artifactId);
+        if (artifact === null) {
+          return json(404, { error: "not_found" });
+        }
+        const rangeParsed = MediaRangeHeaderDto.validate({
+          range: req.headers.get("range") ?? undefined,
+        });
+        if (!rangeParsed.ok) {
+          return json(400, { error: "bad_request" });
+        }
+        const resolution = resolveMediaRange(rangeParsed.value.range, artifact.byteLength);
+        if (resolution.kind === "syntax") {
+          return json(400, { error: "bad_request" });
+        }
+        if (resolution.kind === "multi" || resolution.kind === "unsatisfiable") {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              "content-range": mediaUnsatisfiableContentRange(artifact.byteLength),
+              "accept-ranges": "bytes",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        const body =
+          resolution.kind === "range"
+            ? artifact.data.subarray(resolution.start, resolution.end + 1)
+            : artifact.data;
+        const opened = openControlArtifactStream(route.sessionId, body);
+        if (opened === null) {
+          return json(429, { error: "media_stream_cap" });
+        }
+        const headers = new Headers({
+          "content-type": artifact.mimeType,
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+          "accept-ranges": "bytes",
+        });
+        if (resolution.kind === "range") {
+          headers.set(
+            "content-range",
+            mediaContentRange(resolution.start, resolution.end, artifact.byteLength),
+          );
+          headers.set("content-length", String(resolution.end - resolution.start + 1));
+        } else {
+          headers.set("content-length", String(artifact.byteLength));
+        }
+        logLine({
+          event: "control.media.open",
+          sessionId: route.sessionId,
+          artifactId: parsedArtifactId.value.artifactId,
+          byteLength: artifact.byteLength,
+          ...(resolution.kind === "range"
+            ? { range: `${resolution.start}-${resolution.end}` }
+            : {}),
+        });
+        return new Response(opened.stream, {
+          status: resolution.kind === "range" ? 206 : 200,
+          headers,
+        });
       }
       case "killAll": {
         const body = await readValidatedBody(req, KillDto);

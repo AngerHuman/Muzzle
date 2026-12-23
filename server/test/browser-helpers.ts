@@ -4,6 +4,13 @@
  * exercised by the navigator/clients unit tests and the compose e2e suite
  * (e2e/browser.e2e.ts); the Hub-side tests only need the control plane.
  */
+import { createHash, randomBytes } from "node:crypto";
+import {
+  type MediaArtifactDescriptor,
+  mediaContentRange,
+  mediaUnsatisfiableContentRange,
+  resolveMediaRange,
+} from "@muzzle/protocol/egress-policy";
 
 /**
  * Fake navigator control API: same routes and auth as the real navigator
@@ -18,6 +25,30 @@ export interface FakeNavigator {
   openBodies: Array<Record<string, unknown>>;
   closeCalls: string[];
   failHealth: boolean;
+  /**
+   * Phase 1: when set, the close route answers {ok:true, recording:<descriptor>}
+   * (a closed-session recording the Hub relays and the ops pass through).
+   */
+  closeRecording: MediaArtifactDescriptor | null;
+  /**
+   * Phase 1: store one artifact served by the fake's
+   * GET /sessions/:id/artifacts/:artifactId route (Range-aware).
+   */
+  putArtifact(sessionId: string, mimeType: string, data: Buffer): MediaArtifactDescriptor;
+  /**
+   * Phase 1 review tests: when set, the artifact route answers this status
+   * with a distinctive JSON body (asserts the Hub never relays raw upstream
+   * error bodies).
+   */
+  artifactStatusOverride: number | null;
+  /**
+   * Phase 1 review tests: when true, the artifact route answers 200 with
+   * framing headers but a body stream that never produces a chunk (asserts
+   * the relay deadline stays armed until the body settles). When the
+   * upstream body is cancelled, artifactStreamCancelled flips to true.
+   */
+  artifactStall: boolean;
+  artifactStreamCancelled: boolean;
   /**
    * When set, POST /sessions waits on this promise before answering (the
    * session is already registered in the fake). Tests use it to hold an
@@ -77,6 +108,10 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const fillBodies: Array<Record<string, unknown>> = [];
   const openBodies: Array<Record<string, unknown>> = [];
   const closeCalls: string[] = [];
+  const artifactIndex = new Map<
+    string,
+    { sessionId: string; mimeType: string; data: Buffer; descriptor: MediaArtifactDescriptor }
+  >();
   const state = {
     failHealth: false,
     openGate: null as Promise<void> | null,
@@ -84,6 +119,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     failScreenshotCode: null as string | null,
     malformedArtifact: false,
     failClose: false,
+    closeRecording: null as MediaArtifactDescriptor | null,
     challengeState: null as { detected: boolean; kind: string | null } | null,
     actResult: null as { url?: string; title?: string | null; urlChanged?: boolean } | null,
     fillOutcome: null as {
@@ -91,6 +127,9 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
       challenge?: { detected: boolean; kind: string | null };
     } | null,
     fillFilled: null as string[] | null,
+    artifactStatusOverride: null as number | null,
+    artifactStall: false,
+    artifactStreamCancelled: false,
   };
   const sessions = new Set<string>();
   const sessionUrls = new Map<string, string>();
@@ -116,6 +155,81 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
       if (url.pathname === "/health") {
         if (state.failHealth) return Response.json({ error: "down" }, { status: 500 });
         return Response.json({ ok: true, sessions: sessions.size, version: "fake-0.1" });
+      }
+      // Phase 1: GET /sessions/:id/artifacts/:artifactId — Range-aware artifact
+      // route (the Hub relay proxies this). The artifact binding is by
+      // (sessionId, artifactId); closed sessions stay servable so the
+      // post-close recording window can be exercised.
+      const artifactMatch = /^\/sessions\/([^/]+)\/artifacts\/([^/]+)$/.exec(url.pathname);
+      if (artifactMatch !== null && req.method === "GET") {
+        // Review-test seams: raw status override / stalled body.
+        if (state.artifactStatusOverride !== null) {
+          return Response.json(
+            { error: "upstream_error", detail: "LEAK-MARKER-7f3a" },
+            { status: state.artifactStatusOverride },
+          );
+        }
+        if (state.artifactStall) {
+          state.artifactStreamCancelled = false;
+          const stream = new ReadableStream<Uint8Array>({
+            start() {
+              // never enqueue — the body stalls after the headers
+            },
+            cancel() {
+              state.artifactStreamCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              "content-type": "video/webm",
+              "content-length": "1048576",
+              "accept-ranges": "bytes",
+            },
+          });
+        }
+        const [, artifactSessionId, artifactId] = artifactMatch;
+        const entry = artifactId === undefined ? undefined : artifactIndex.get(artifactId);
+        if (
+          artifactSessionId === undefined ||
+          entry === undefined ||
+          entry.sessionId !== artifactSessionId
+        ) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        const resolution = resolveMediaRange(req.headers.get("range"), entry.data.length);
+        if (resolution.kind === "syntax") {
+          return Response.json({ error: "bad_request" }, { status: 400 });
+        }
+        if (resolution.kind !== "none" && resolution.kind !== "range") {
+          // multi / unsatisfiable — 416 with an unsatisfiable Content-Range
+          return new Response(null, {
+            status: 416,
+            headers: {
+              "content-range": mediaUnsatisfiableContentRange(entry.data.length),
+              "accept-ranges": "bytes",
+            },
+          });
+        }
+        const headers = new Headers({
+          "content-type": entry.mimeType,
+          "accept-ranges": "bytes",
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+        });
+        if (resolution.kind === "range") {
+          headers.set(
+            "content-range",
+            mediaContentRange(resolution.start, resolution.end, entry.data.length),
+          );
+          headers.set("content-length", String(resolution.end - resolution.start + 1));
+          return new Response(entry.data.subarray(resolution.start, resolution.end + 1), {
+            status: 206,
+            headers,
+          });
+        }
+        headers.set("content-length", String(entry.data.length));
+        return new Response(entry.data, { status: 200, headers });
       }
       if (url.pathname === "/admin/revoke-stale" && req.method === "POST") {
         // Hub-startup stale-session revoke — record and answer success.
@@ -252,7 +366,10 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
             closeCalls.push(sessionId);
             sessions.delete(sessionId);
             sessionUrls.delete(sessionId);
-            return Response.json({ ok: true });
+            return Response.json({
+              ok: true,
+              ...(state.closeRecording !== null ? { recording: state.closeRecording } : {}),
+            });
         }
       }
       return Response.json({ error: "not_found" }, { status: 404 });
@@ -272,6 +389,23 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failHealth(v: boolean) {
       state.failHealth = v;
+    },
+    get closeRecording() {
+      return state.closeRecording;
+    },
+    set closeRecording(v: MediaArtifactDescriptor | null) {
+      state.closeRecording = v;
+    },
+    putArtifact(sessionId: string, mimeType: string, data: Buffer): MediaArtifactDescriptor {
+      const descriptor: MediaArtifactDescriptor = {
+        artifactId: randomBytes(16).toString("hex"),
+        mimeType,
+        byteLength: data.length,
+        sha256: createHash("sha256").update(data).digest("hex"),
+        expiresAt: Date.now() + 300_000,
+      };
+      artifactIndex.set(descriptor.artifactId, { sessionId, mimeType, data, descriptor });
+      return descriptor;
     },
     get openGate() {
       return state.openGate;
@@ -329,6 +463,21 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set fillFilled(v: string[] | null) {
       state.fillFilled = v;
+    },
+    get artifactStatusOverride() {
+      return state.artifactStatusOverride;
+    },
+    set artifactStatusOverride(v: number | null) {
+      state.artifactStatusOverride = v;
+    },
+    get artifactStall() {
+      return state.artifactStall;
+    },
+    set artifactStall(v: boolean) {
+      state.artifactStall = v;
+    },
+    get artifactStreamCancelled() {
+      return state.artifactStreamCancelled;
     },
     stop: async () => {
       await server.stop(true);

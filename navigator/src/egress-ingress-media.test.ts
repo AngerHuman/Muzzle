@@ -525,7 +525,8 @@ describe("media path: activeMediaStreams cap and revoke", () => {
 async function sendMediaTo(
   targetPort: number,
   request: string,
-): Promise<{ res: MediaResponse; sock: tls.TLSSocket }> {
+  readBody = false,
+): Promise<{ res: MediaResponse; sock: tls.TLSSocket; body: Buffer }> {
   const sock = await dial(targetPort);
   const reader = new SockReader(sock);
   sock.write(request);
@@ -538,7 +539,12 @@ async function sendMediaTo(
     const idx = line.indexOf(":");
     if (idx !== -1) headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
   }
-  return { res: { status, headers, head }, sock };
+  let body: Buffer = Buffer.alloc(0);
+  if (readBody) {
+    const length = Number(headers["content-length"] ?? "0");
+    if (length > 0) body = await reader.readBytes(length);
+  }
+  return { res: { status, headers, head }, sock, body };
 }
 
 /** Build a raw phase-1 READY POST for a session id on a dedicated ingress. */
@@ -802,5 +808,257 @@ describe("media path: destroy-fallback timer hygiene", () => {
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1: HTTP Range (RFC 9110) on the media route — single ranges only.
+// ---------------------------------------------------------------------------
+
+describe("media path: Range (RFC 9110) single-range support", () => {
+  test("200 without Range advertises Accept-Ranges: bytes", async () => {
+    const payload = Buffer.from("0123456789abcdef");
+    const artifactId = storeArtifact(payload);
+    const { res, sock, body } = await sendMedia(mediaRequest({ artifactId }), true);
+    expect(res.status).toBe(200);
+    expect(res.headers["accept-ranges"]).toBe("bytes");
+    expect(res.headers["content-length"]).toBe(String(payload.length));
+    expect(body.equals(payload)).toBe(true);
+    sock.destroy();
+  });
+
+  test("206 for bytes=start-end with exact Content-Range/Content-Length and the slice", async () => {
+    const payload = Buffer.from("0123456789abcdef"); // 16 bytes
+    const artifactId = storeArtifact(payload);
+    const { res, sock, body } = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=4-9" } }),
+      true,
+    );
+    expect(res.status).toBe(206);
+    expect(res.headers["content-range"]).toBe("bytes 4-9/16");
+    expect(res.headers["content-length"]).toBe("6");
+    expect(res.headers["accept-ranges"]).toBe("bytes");
+    expect(res.headers["content-type"]).toBe("image/jpeg");
+    expect(body.equals(payload.subarray(4, 10))).toBe(true);
+    sock.destroy();
+  });
+
+  test("206 for bytes=start- (tail) and bytes=-suffix (from the end)", async () => {
+    const payload = Buffer.from("0123456789abcdef");
+    const artifactId = storeArtifact(payload);
+    const tail = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=12-" } }),
+      true,
+    );
+    expect(tail.res.status).toBe(206);
+    expect(tail.res.headers["content-range"]).toBe("bytes 12-15/16");
+    expect(tail.body.equals(payload.subarray(12))).toBe(true);
+    tail.sock.destroy();
+
+    const suffix = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=-4" } }),
+      true,
+    );
+    expect(suffix.res.status).toBe(206);
+    expect(suffix.res.headers["content-range"]).toBe("bytes 12-15/16");
+    expect(suffix.body.equals(payload.subarray(12))).toBe(true);
+    suffix.sock.destroy();
+  });
+
+  test("206 clamps end past the artifact size; a suffix >= total yields the whole artifact", async () => {
+    const payload = Buffer.from("0123456789abcdef");
+    const artifactId = storeArtifact(payload);
+    const clamped = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=10-9999" } }),
+      true,
+    );
+    expect(clamped.res.status).toBe(206);
+    expect(clamped.res.headers["content-range"]).toBe("bytes 10-15/16");
+    expect(clamped.body.equals(payload.subarray(10))).toBe(true);
+    clamped.sock.destroy();
+
+    const whole = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=-9999" } }),
+      true,
+    );
+    expect(whole.res.status).toBe(206);
+    expect(whole.res.headers["content-range"]).toBe("bytes 0-15/16");
+    expect(whole.body.equals(payload)).toBe(true);
+    whole.sock.destroy();
+  });
+
+  test("416 with Content-Range bytes-STAR/total for unsatisfiable and multi-range", async () => {
+    const payload = Buffer.from("0123456789abcdef");
+    const artifactId = storeArtifact(payload);
+    const unsat = await sendMedia(mediaRequest({ artifactId, headers: { Range: "bytes=16-" } }));
+    expect(unsat.res.status).toBe(416);
+    expect(unsat.res.headers["content-range"]).toBe("bytes */16");
+    expect(unsat.res.headers["accept-ranges"]).toBe("bytes");
+    expect(unsat.res.headers[EGRESS_HEADER_ERROR]).toBe("range_not_satisfiable");
+    unsat.sock.destroy();
+
+    const multi = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=0-1,3-4" } }),
+    );
+    expect(multi.res.status).toBe(416);
+    expect(multi.res.headers["content-range"]).toBe("bytes */16");
+    expect(multi.res.headers[EGRESS_HEADER_ERROR]).toBe("range_not_satisfiable");
+    multi.sock.destroy();
+
+    const zeroSuffix = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=-0" } }),
+    );
+    expect(zeroSuffix.res.status).toBe(416);
+    zeroSuffix.sock.destroy();
+  });
+
+  test("400 bad_request for invalid Range syntax", async () => {
+    const artifactId = storeArtifact(Buffer.from("0123456789abcdef"));
+    // (Trailing OWS is stripped by the HTTP parser before the app sees the
+    // value, so "bytes=0-1 " legitimately parses as a valid range.)
+    for (const range of ["bytes=abc", "bytes=5-2", "bytes=-", "items=0-1", "bytes=1-2-3"]) {
+      const { res, sock } = await sendMedia(
+        mediaRequest({ artifactId, headers: { Range: range } }),
+      );
+      expect(res.status).toBe(400);
+      expect(res.headers[EGRESS_HEADER_ERROR]).toBe("bad_request");
+      sock.destroy();
+    }
+  });
+
+  test("a Range request for an unknown artifact still answers 404", async () => {
+    const { res, sock } = await sendMedia(
+      mediaRequest({ artifactId: "f".repeat(32), headers: { Range: "bytes=0-1" } }),
+    );
+    expect(res.status).toBe(404);
+    expect(res.headers[EGRESS_HEADER_ERROR]).toBe("not_found");
+    sock.destroy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1: media-only retention after close (closed recordings) — the READY
+// pool and CONNECT die immediately, media GETs stay authorized for a bounded
+// window, then the session is fully revoked (wipe + tombstone).
+// ---------------------------------------------------------------------------
+
+describe("media path: media-only retention window after close", () => {
+  test("suspended session: media GET works, READY answers 410, openStream refuses; window end revokes", async () => {
+    const localStore = new ArtifactStore({ log: () => {} });
+    const local = makeIngress({ artifacts: localStore });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-ret" }));
+    const artifactId = localStore.put({
+      sessionId: "bs_media-ret",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "video/webm",
+      data: Buffer.from("webm-bytes"),
+    }).artifactId;
+
+    expect(local.suspendForMediaRetention("bs_media-ret", 400)).toBe(true);
+
+    // Media GET still authorized inside the window (with a Range, too).
+    const media = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-ret", headers: { Range: "bytes=0-3" } }),
+      true,
+    );
+    expect(media.res.status).toBe(206);
+    expect(media.res.headers["content-range"]).toBe("bytes 0-3/10");
+    expect(media.body.toString()).toBe("webm");
+    media.sock.destroy();
+
+    // Phase-1 READY on a media-only session answers 410 revoked.
+    const readySock = await dial(localPort);
+    const readyReader = new SockReader(readySock);
+    readySock.write(readyRequest("bs_media-ret"));
+    const readyHead = (await readyReader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(readyHead.startsWith("HTTP/1.1 410")).toBe(true);
+    expect(readyHead).toContain(`${EGRESS_HEADER_ERROR}: revoked`);
+    readySock.destroy();
+
+    // openStream refuses a media-only session.
+    await expect(local.openStream("bs_media-ret", "example.com", 443)).rejects.toMatchObject({
+      code: "revoked",
+    });
+
+    // After the window the session is fully revoked: media answers 410 and the
+    // artifact is wiped from RAM.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const after = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-ret" }),
+    );
+    expect(after.res.status).toBe(410);
+    expect(after.res.headers[EGRESS_HEADER_ERROR]).toBe("revoked");
+    after.sock.destroy();
+    expect(localStore.artifactCount("bs_media-ret")).toBe(0);
+    await local.stop();
+    localStore.wipeAll();
+  });
+
+  test("revokeSession during the retention window wipes immediately", async () => {
+    const localStore = new ArtifactStore({ log: () => {} });
+    const local = makeIngress({ artifacts: localStore });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-ret2" }));
+    localStore.put({
+      sessionId: "bs_media-ret2",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "video/webm",
+      data: Buffer.from("webm"),
+    });
+    local.suspendForMediaRetention("bs_media-ret2", 60_000);
+    expect(local.revokeSession("bs_media-ret2", "explicit revoke")).toBe(true);
+    expect(localStore.artifactCount("bs_media-ret2")).toBe(0);
+    const after = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId: "0".repeat(32), sessionId: "bs_media-ret2" }),
+    );
+    expect(after.res.status).toBe(410);
+    after.sock.destroy();
+    await local.stop();
+    localStore.wipeAll();
+  });
+
+  test("suspendForMediaRetention re-entry never leaks the previous timer (short window extended)", async () => {
+    const localStore = new ArtifactStore({ log: () => {} });
+    const local = makeIngress({ artifacts: localStore });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-reentry" }));
+    const artifactId = localStore.put({
+      sessionId: "bs_media-reentry",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "video/webm",
+      data: Buffer.from("webm"),
+    }).artifactId;
+    // Arm a SHORT window, then immediately re-suspend with a LONG one: the
+    // stale short timer must be cleared, so the session stays media-only past
+    // the short deadline (with the leak, the stale timer would revoke it).
+    expect(local.suspendForMediaRetention("bs_media-reentry", 1_200)).toBe(true);
+    expect(local.suspendForMediaRetention("bs_media-reentry", 60_000)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 1_800));
+    const during = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-reentry" }),
+      true,
+    );
+    expect(during.res.status).toBe(200); // still inside the extended window
+    expect(during.body.toString()).toBe("webm");
+    during.sock.destroy();
+    // Re-suspend on a revoked session is refused.
+    expect(local.revokeSession("bs_media-reentry", "test cleanup")).toBe(true);
+    expect(local.suspendForMediaRetention("bs_media-reentry", 60_000)).toBe(false);
+    const after = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-reentry" }),
+    );
+    expect(after.res.status).toBe(410);
+    after.sock.destroy();
+    await local.stop();
+    localStore.wipeAll();
   });
 });

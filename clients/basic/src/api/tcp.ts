@@ -4,6 +4,7 @@ import {
   MEDIA_ARTIFACT_ID_RE,
   MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
@@ -48,6 +49,7 @@ import {
   type BrowserCloseResult,
   type BrowserFillSecretResult,
   type BrowserNavigateResult,
+  type BrowserOpenParams,
   type BrowserOpenResult,
   type BrowserScreenshotResult,
   type BrowserSnapshotResult,
@@ -105,6 +107,15 @@ export interface EgressManagerLike {
    * test doubles — a descriptor answer without it fails closed.
    */
   fetchArtifact?(artifact: MediaArtifactDescriptor, opts?: { maxBytes?: number }): Promise<Buffer>;
+  /**
+   * Download ONE single Range of a media artifact (Phase 1, RFC 9110) over
+   * the direct :9444 path. Present on the real EgressManager.
+   */
+  fetchArtifactRange?(
+    artifact: MediaArtifactDescriptor,
+    range: { start?: number; end?: number; suffix?: number },
+    opts?: { maxBytes?: number; timeoutMs?: number },
+  ): Promise<{ data: Buffer; start: number; end: number; total: number }>;
 }
 
 /** Deadline for one artifact chunk: generous, because it moves 48 KiB over the tunnel. */
@@ -255,14 +266,15 @@ export class TcpApi extends Api implements UpdateTransport {
 
   // --- browser (navigator) ops ---------------------------------------------------
 
-  async browserOpen(): Promise<BrowserOpenResult> {
+  async browserOpen(params: BrowserOpenParams = {}): Promise<BrowserOpenResult> {
     // Browser launch can take many seconds on the navigator side; the open
-    // wait is aligned above the Hub's open timeout.
-    const result = await this.request(
-      "browser.open",
-      {},
-      { timeoutMs: BROWSER_OPEN_OP_TIMEOUT_MS },
-    );
+    // wait is aligned above the Hub's open timeout. `recordVideo` (Phase 1)
+    // is the only optional param; absent keeps browser_open({}) unchanged.
+    const opParams: Record<string, unknown> = {};
+    if (params.recordVideo === true) opParams.recordVideo = true;
+    const result = await this.request("browser.open", opParams, {
+      timeoutMs: BROWSER_OPEN_OP_TIMEOUT_MS,
+    });
     const { sessionId, grant } = readBrowserOpenResult(result);
 
     // The grant arrives ONLY inside this internal op result — never in MCP
@@ -965,7 +977,9 @@ class MediaArtifactDescriptorDto extends Validator {
   @IsString()
   mimeType: string;
 
-  @Max(MEDIA_MAX_ARTIFACT_BYTES)
+  // The per-artifact cap is per-MIME (2 MiB images, 20 MiB video/webm); the
+  // DTO bounds by the largest per-artifact cap, the store enforces per MIME.
+  @Max(MEDIA_MAX_VIDEO_ARTIFACT_BYTES)
   @Min(1)
   @IsInt()
   byteLength: number;
@@ -1016,7 +1030,19 @@ function readBrowserCloseResult(result: Record<string, unknown>): BrowserCloseRe
   if (typeof result.ok !== "boolean") {
     throw new Error("muzzle: browser.close returned a malformed result");
   }
-  return { ok: result.ok };
+  // Phase 1: an optional recording descriptor (metadata only) rides the
+  // close answer when the session had recordVideo enabled.
+  if (result.recording === undefined) {
+    return { ok: result.ok };
+  }
+  if (!isRecord(result.recording)) {
+    throw new Error("muzzle: browser.close returned a malformed recording descriptor");
+  }
+  const parsed = MediaArtifactDescriptorDto.validate(result.recording);
+  if (!parsed.ok) {
+    throw new Error("muzzle: browser.close returned a malformed recording descriptor");
+  }
+  return { ok: result.ok, recording: parsed.value as MediaArtifactDescriptor };
 }
 
 function isSecretSummary(value: unknown): value is SecretSummary {

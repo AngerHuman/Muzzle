@@ -1,3 +1,4 @@
+import { MEDIA_ARTIFACT_ID_RE, MEDIA_RANGE_HEADER_RE } from "@muzzle/protocol/egress-policy";
 import {
   IsBoolean,
   IsDefined,
@@ -81,6 +82,17 @@ export class OpenSessionDto extends Validator {
   @IsInt()
   @IsOptional()
   maxResultBytes?: number;
+
+  /**
+   * Per-session opt-in Playwright `recordVideo` (.webm) capture (Phase 1,
+   * ticket bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq).
+   * Absent/false keeps the existing no-recording behavior. The recording is
+   * finalized on context close and served as a `video/webm` artifact under a
+   * short bounded media-retention window after close.
+   */
+  @IsBoolean()
+  @IsOptional()
+  recordVideo?: boolean;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -167,6 +179,34 @@ export class SessionPathDto extends Validator {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * Artifact id path segment of the control-API artifact route
+ * (GET /sessions/:sessionId/artifacts/:artifactId) — the same 128-bit hex
+ * shape the ingress media path validates.
+ */
+export class ArtifactIdDto extends Validator {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The optional Range header of a control-API artifact download
+ * (RFC 9110, Phase 1). Charset-level shape only — the classification
+ * (single/multi/satisfiable) is the shared resolveMediaRange() domain logic.
+ */
+export class MediaRangeHeaderDto extends Validator {
+  @MaxLength(128)
+  @Matches(MEDIA_RANGE_HEADER_RE, "Range must be a bytes range")
+  @IsString()
+  @IsOptional()
+  range?: string;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

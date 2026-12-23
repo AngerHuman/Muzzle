@@ -5,6 +5,7 @@ export {
   type BrowserMethod,
   createBrowserOpsHandler,
 } from "./ops";
+export { type BrowserRouteDeps, registerBrowserRoutes } from "./routes";
 export {
   BrowserService,
   type BrowserServiceDeps,

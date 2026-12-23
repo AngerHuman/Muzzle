@@ -43,9 +43,21 @@ import {
   MEDIA_ARTIFACT_ID_RE,
   MEDIA_ARTIFACTS_PATH_PREFIX,
   MEDIA_ERROR_STATUS,
+  MEDIA_RANGE_HEADER_RE,
   type MediaErrorCode,
+  mediaContentRange,
+  mediaUnsatisfiableContentRange,
+  resolveMediaRange,
 } from "@muzzle/protocol/egress-policy";
-import { CoerceNumber, IsInt, IsString, Matches, Min, Validator } from "@muzzle/validator";
+import {
+  CoerceNumber,
+  IsInt,
+  IsOptional,
+  IsString,
+  Matches,
+  Min,
+  Validator,
+} from "@muzzle/validator";
 import type { StoredArtifact } from "./artifact-store";
 
 /** Max time a raw pre-TLS connection has to complete the TLS handshake. */
@@ -89,6 +101,8 @@ const TERMINAL_DESTROY_FALLBACK_MS = 500;
  * whose peer never closed (a wedged client must not hold a media slot).
  */
 const MEDIA_STREAM_DESTROY_FALLBACK_MS = 10_000;
+/** setTimeout clamps delays above 2^31-1 ms; re-arm loops never schedule past this. */
+const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1
 
 /**
  * The artifact lookup slice the ingress serves media downloads from (the
@@ -201,6 +215,19 @@ class MediaArtifactIdDto extends Validator {
   artifactId: string;
 }
 
+/**
+ * The optional Range header of a media download, DTO-validated at the wire
+ * boundary (AGENTS.md). Only the charset-level shape is checked here — the
+ * single/multi/satisfiable classification is the shared domain logic
+ * resolveMediaRange() in @muzzle/protocol/egress-policy.
+ */
+class MediaRangeHeaderDto extends Validator {
+  @Matches(MEDIA_RANGE_HEADER_RE, "Range must be a bytes range")
+  @IsString()
+  @IsOptional()
+  range?: string;
+}
+
 /** Parse + DTO-validate the phase-1 grant headers. Null on any invalid shape. */
 function parseReadyHeaders(headers: http.IncomingHttpHeaders): ReadyHeaders | null {
   const rawAuth = headers.authorization;
@@ -247,6 +274,17 @@ interface SessionState {
   pendingStreams: Set<tls.TLSSocket>;
   waiters: (() => void)[];
   grantExpiryTimer: ReturnType<typeof setTimeout> | null;
+  /**
+   * Media-only retention after a session close that produced a recording
+   * (Phase 1 video): the READY pool and every stream are dead, but media
+   * downloads (GET /media/artifacts/:id) stay authorized until
+   * mediaOnlyUntil (bounded by the grant expiry), when the session is fully
+   * revoked (wipe + tombstone). READY/CONNECT on a media-only session answer
+   * 410 revoked.
+   */
+  mediaOnly: boolean;
+  mediaOnlyUntil: number;
+  mediaRetentionTimer: ReturnType<typeof setTimeout> | null;
 }
 
 /** Per-connection bookkeeping shared between the raw handler and phase 1. */
@@ -272,6 +310,7 @@ const STATUS_TEXT: Record<number, string> = {
   404: "Not Found",
   409: "Conflict",
   410: "Gone",
+  416: "Range Not Satisfiable",
   429: "Too Many Requests",
 };
 
@@ -438,6 +477,9 @@ export class EgressIngress {
       pendingStreams: new Set(),
       waiters: [],
       grantExpiryTimer: null,
+      mediaOnly: false,
+      mediaOnlyUntil: 0,
+      mediaRetentionTimer: null,
     };
     // grantExpiresAt is the session lifetime bound (no renewal). At expiry
     // the whole ingress session (pool + pending + active streams) is revoked;
@@ -457,7 +499,6 @@ export class EgressIngress {
    * ahead and re-checks the remaining time when the timer fires.
    */
   private scheduleGrantExpiry(session: SessionState, sessionId: string): void {
-    const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1
     const arm = (): void => {
       const remaining = session.cfg.grantExpiresAt - Date.now();
       if (remaining <= 0) {
@@ -491,6 +532,11 @@ export class EgressIngress {
       clearTimeout(session.grantExpiryTimer);
       session.grantExpiryTimer = null;
     }
+    if (session.mediaRetentionTimer !== null) {
+      clearTimeout(session.mediaRetentionTimer);
+      session.mediaRetentionTimer = null;
+    }
+    session.mediaOnly = false;
     for (const conn of [...session.readyPool]) {
       this.removeFromPool(session, conn);
       conn.sock.destroy();
@@ -523,6 +569,66 @@ export class EgressIngress {
     this.sessions.delete(sessionId);
     this.revokedTombstones.set(sessionId, Date.now());
     this.sweepTombstones();
+    return true;
+  }
+
+  /**
+   * Media-only retention after a session close that produced a recording
+   * (Phase 1 video): destroy the READY pool, pending/active streams and any
+   * in-flight media downloads IMMEDIATELY (same kill set as revokeSession),
+   * but keep the session registered so `GET /media/artifacts/:id` stays
+   * grant-authenticated for a short bounded window (bounded by the grant
+   * expiry) while the agent fetches the finalized recording. At the window
+   * end the session is fully revoked (artifacts wiped + tombstone). READY /
+   * CONNECT on a media-only session answer 410 revoked. Returns false when
+   * the session is unknown or already revoked.
+   */
+  suspendForMediaRetention(sessionId: string, retentionMs: number): boolean {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined || session.revoked) return false;
+    // Re-entry safe: never leak the previously armed retention timer — clear
+    // it before (re)arming below, and keep a single media-only window.
+    if (session.mediaRetentionTimer !== null) {
+      clearTimeout(session.mediaRetentionTimer);
+      session.mediaRetentionTimer = null;
+    }
+    session.mediaOnly = true;
+    session.mediaOnlyUntil = Math.min(Date.now() + retentionMs, session.cfg.grantExpiresAt);
+    this.log({ event: "egress.session.media_retention", sessionId });
+    for (const conn of [...session.readyPool]) {
+      this.removeFromPool(session, conn);
+      conn.sock.destroy();
+    }
+    for (const sock of [...session.pendingStreams]) {
+      sock.destroy();
+    }
+    session.pendingStreams.clear();
+    for (const sock of [...session.activeStreams]) {
+      sock.destroy();
+    }
+    session.activeStreams.clear();
+    for (const sock of [...session.activeMediaStreams]) {
+      sock.destroy();
+    }
+    session.activeMediaStreams.clear();
+    this.notifyWaiters(session);
+    const arm = (): void => {
+      const remaining = session.mediaOnlyUntil - Date.now();
+      if (remaining <= 0) {
+        session.mediaRetentionTimer = null;
+        this.revokeSession(sessionId, "media_retention_expired");
+        return;
+      }
+      session.mediaRetentionTimer = setTimeout(
+        () => {
+          session.mediaRetentionTimer = null;
+          arm();
+        },
+        Math.min(remaining, MAX_TIMER_MS),
+      );
+      session.mediaRetentionTimer.unref?.();
+    };
+    arm();
     return true;
   }
 
@@ -624,7 +730,7 @@ export class EgressIngress {
     signal?: AbortSignal,
   ): Promise<tls.TLSSocket> {
     const session = this.sessions.get(sessionId);
-    if (session === undefined || session.revoked) {
+    if (session === undefined || session.revoked || session.mediaOnly) {
       throw new EgressOpenError("revoked", EGRESS_READY_ERROR_STATUS.revoked);
     }
     if (session.cfg.grantExpiresAt <= Date.now()) {
@@ -859,6 +965,12 @@ export class EgressIngress {
       return;
     }
     const found = authed.session;
+    // A media-retention (closed recording) session authorizes artifact
+    // downloads only — its READY pool is dead, so phase 1 answers 410.
+    if (found.mediaOnly) {
+      this.terminalReject(sock, book, "revoked");
+      return;
+    }
     if (found.readyPool.length >= this.maxReadyPerSession) {
       this.terminalReject(sock, book, "pool_full");
       return;
@@ -1027,9 +1139,39 @@ export class EgressIngress {
       this.terminalReject(sock, book, "not_found");
       return;
     }
+    // A media-retention (closed recording) session whose window has lapsed is
+    // dead — the retention timer revokes it; this is the in-path re-check.
+    if (session.mediaOnly && Date.now() >= session.mediaOnlyUntil) {
+      this.terminalReject(sock, book, "revoked");
+      return;
+    }
     if (session.activeMediaStreams.size >= this.maxActiveMediaStreamsPerSession) {
       this.log({ event: "egress.ingress.media_cap", sessionId: headers.sessionId });
       this.terminalReject(sock, book, "media_stream_cap");
+      return;
+    }
+    // Range (RFC 9110, Phase 1): the header SHAPE is DTO-validated here; the
+    // shared resolver classifies single/multi/satisfiable. Invalid syntax ->
+    // 400 bad_request; multi-range or unsatisfiable -> 416 with
+    // Content-Range: bytes */total (single ranges only, never multipart).
+    const rangeParsed = MediaRangeHeaderDto.validate({ range: req.headers.range });
+    if (!rangeParsed.ok) {
+      this.log({ event: "egress.ingress.media_bad_range" });
+      this.terminalReject(sock, book, "bad_request");
+      return;
+    }
+    const resolution = resolveMediaRange(rangeParsed.value.range, artifact.byteLength);
+    if (resolution.kind === "syntax") {
+      this.log({ event: "egress.ingress.media_bad_range" });
+      this.terminalReject(sock, book, "bad_request");
+      return;
+    }
+    if (resolution.kind === "multi" || resolution.kind === "unsatisfiable") {
+      this.log({ event: "egress.ingress.media_range_rejected", kind: resolution.kind });
+      this.terminalReject(sock, book, "range_not_satisfiable", {
+        "Content-Range": mediaUnsatisfiableContentRange(artifact.byteLength),
+        "Accept-Ranges": "bytes",
+      });
       return;
     }
     // Authenticated: leave pre-auth (release the pre-auth slot + phase-1
@@ -1068,20 +1210,41 @@ export class EgressIngress {
       sessionId: headers.sessionId,
       artifactId,
       byteLength: artifact.byteLength,
+      ...(resolution.kind === "range" ? { range: `${resolution.start}-${resolution.end}` } : {}),
     });
     // Raw bytes with the exact framing: Content-Length, Content-Type,
-    // nosniff, no caching. Connection: close — the socket is single-use.
-    res.writeHead(200, {
+    // nosniff, no caching, Accept-Ranges: bytes. A single Range answers 206
+    // with Content-Range and the exact slice length; no Range answers 200
+    // with the whole artifact. Connection: close — the socket is single-use.
+    const baseHeaders = {
       "Content-Type": artifact.mimeType,
-      "Content-Length": String(artifact.byteLength),
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "no-store",
+      "Accept-Ranges": "bytes",
       Connection: "close",
-    });
-    res.end(artifact.data, () => {
-      release();
-      sock.destroy();
-    });
+    } as const;
+    if (resolution.kind === "range") {
+      const { start, end } = resolution;
+      const slice = artifact.data.subarray(start, end + 1); // view, no copy
+      res.writeHead(206, {
+        ...baseHeaders,
+        "Content-Range": mediaContentRange(start, end, artifact.byteLength),
+        "Content-Length": String(end - start + 1),
+      });
+      res.end(slice, () => {
+        release();
+        sock.destroy();
+      });
+    } else {
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Length": String(artifact.byteLength),
+      });
+      res.end(artifact.data, () => {
+        release();
+        sock.destroy();
+      });
+    }
     // Arm the fallback only when the socket is still alive; release() clears it.
     if (!sock.destroyed) {
       fallback = setTimeout(() => {
@@ -1099,7 +1262,12 @@ export class EgressIngress {
    * (end callback destroy plus a bounded fallback — never a bare end with
    * allowHalfOpen, which would leave the write side open forever).
    */
-  private terminalReject(sock: tls.TLSSocket, book: ConnBook, code: RejectCode): void {
+  private terminalReject(
+    sock: tls.TLSSocket,
+    book: ConnBook,
+    code: RejectCode,
+    extraHeaders?: Record<string, string>,
+  ): void {
     const status = rejectStatus(code);
     this.log({ event: "egress.ingress.rejected", code, status });
     if (book.phase1Timer !== null) {
@@ -1107,9 +1275,13 @@ export class EgressIngress {
       book.phase1Timer = null;
     }
     book.phase = "pre-auth"; // stays pre-auth until close; counted once
+    const extra = Object.entries(extraHeaders ?? {})
+      .map(([name, value]) => `${name}: ${value}\r\n`)
+      .join("");
     const body =
       `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n` +
       `${EGRESS_HEADER_ERROR}: ${code}\r\n` +
+      extra +
       "Connection: close\r\nContent-Length: 0\r\n\r\n";
     let destroyed = false;
     const destroy = (): void => {

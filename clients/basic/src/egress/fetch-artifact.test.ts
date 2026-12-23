@@ -20,9 +20,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import type { EgressGrant, MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
-import { EGRESS_HEADER_ERROR, mediaArtifactPath } from "@muzzle/protocol/egress-policy";
+import {
+  EGRESS_HEADER_ERROR,
+  mediaArtifactPath,
+  resolveMediaRange,
+} from "@muzzle/protocol/egress-policy";
 import { spkiPinOfCertificate } from "@muzzle/protocol/x509";
-import { EgressManager, FetchArtifactError, fetchArtifactBytes } from "./manager";
+import {
+  EgressManager,
+  FetchArtifactError,
+  fetchArtifactBytes,
+  fetchArtifactRangeBytes,
+} from "./manager";
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -44,12 +53,20 @@ type MediaAnswer =
       contentLengthOverride?: string;
       mimeOverride?: string;
       extraBody?: Buffer;
+      /** Answer 200 with the whole body even when a Range was sent. */
+      ignoreRange?: boolean;
     }
   | { kind: "error"; status: number; code: string };
 
 let answer: MediaAnswer = { kind: "ok", body: Buffer.alloc(0) };
 /** Every parsed media request head (headers only — never the token value). */
-const requests: Array<{ method: string; path: string; sessionId: string; hasAuth: boolean }> = [];
+const requests: Array<{
+  method: string;
+  path: string;
+  sessionId: string;
+  hasAuth: boolean;
+  range?: string;
+}> = [];
 
 beforeAll(async () => {
   if (!hasOpenssl) throw new Error("openssl is required for the fetch tests");
@@ -105,6 +122,7 @@ beforeAll(async () => {
         path,
         sessionId: headers["x-muzzle-session-id"] ?? "",
         hasAuth: (headers.authorization ?? "").startsWith("Bearer "),
+        range: headers["range"],
       });
       if (answer.kind === "error") {
         const statusText: Record<number, string> = {
@@ -123,11 +141,46 @@ beforeAll(async () => {
         return;
       }
       const body = Buffer.concat([answer.body, answer.extraBody ?? Buffer.alloc(0)]);
+      const rangeHeader = headers["range"];
+      if (rangeHeader !== undefined && answer.ignoreRange !== true) {
+        // Range-aware fake: classify like the real navigator (protocol helper).
+        const resolution = resolveMediaRange(rangeHeader, body.length);
+        if (resolution.kind === "syntax") {
+          sock.end(
+            "HTTP/1.1 400 Bad Request\r\n" +
+              `${EGRESS_HEADER_ERROR}: bad_request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+            () => sock.destroy(),
+          );
+          return;
+        }
+        if (resolution.kind !== "range") {
+          // multi / unsatisfiable → 416 with Content-Range: bytes STAR/total
+          sock.end(
+            "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+              `${EGRESS_HEADER_ERROR}: range_not_satisfiable\r\n` +
+              `Content-Range: bytes */${body.length}\r\n` +
+              "Accept-Ranges: bytes\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            () => sock.destroy(),
+          );
+          return;
+        }
+        const slice = body.subarray(resolution.start, resolution.end + 1);
+        sock.write(
+          "HTTP/1.1 206 Partial Content\r\n" +
+            `Content-Type: ${answer.mimeOverride ?? "image/jpeg"}\r\n` +
+            `Content-Range: bytes ${resolution.start}-${resolution.end}/${body.length}\r\n` +
+            `Content-Length: ${slice.length}\r\n` +
+            "Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n" +
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        );
+        sock.end(slice, () => sock.destroy());
+        return;
+      }
       sock.write(
         "HTTP/1.1 200 OK\r\n" +
           `Content-Type: ${answer.mimeOverride ?? "image/jpeg"}\r\n` +
           `Content-Length: ${answer.contentLengthOverride ?? String(answer.body.length)}\r\n` +
-          "X-Content-Type-Options: nosniff\r\n" +
+          "Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n" +
           "Cache-Control: no-store\r\n" +
           "Connection: close\r\n\r\n",
       );
@@ -412,5 +465,173 @@ describe("EgressManager.fetchArtifact", () => {
     } finally {
       manager.stop("test");
     }
+  });
+});
+
+describe("fetchArtifactRangeBytes (Phase 1, RFC 9110 single ranges)", () => {
+  test("206 bytes=start-end returns the exact slice plus range metadata", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body };
+    const grant = makeGrant();
+    const descriptor = makeDescriptor(body);
+    const result = await fetchArtifactRangeBytes(grant, descriptor, { start: 4, end: 9 });
+    expect(result.start).toBe(4);
+    expect(result.end).toBe(9);
+    expect(result.total).toBe(16);
+    expect(result.data.equals(body.subarray(4, 10))).toBe(true);
+    const req = requests[requests.length - 1];
+    expect(req?.range).toBe("bytes=4-9");
+  });
+
+  test("206 for bytes=start- and bytes=-suffix (suffix clamps to the whole artifact)", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body };
+    const grant = makeGrant();
+    const descriptor = makeDescriptor(body);
+    const tail = await fetchArtifactRangeBytes(grant, descriptor, { start: 12 });
+    expect(tail.data.equals(body.subarray(12))).toBe(true);
+    expect(tail).toMatchObject({ start: 12, end: 15, total: 16 });
+    const suffix = await fetchArtifactRangeBytes(grant, descriptor, { suffix: 4 });
+    expect(suffix.data.equals(body.subarray(12))).toBe(true);
+    const whole = await fetchArtifactRangeBytes(grant, descriptor, { suffix: 9999 });
+    expect(whole).toMatchObject({ start: 0, end: 15, total: 16 });
+    expect(whole.data.equals(body)).toBe(true);
+  });
+
+  test("a whole-artifact range over 206 verifies the sha256; a wrong sha fails closed", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body };
+    const grant = makeGrant();
+    const ok = await fetchArtifactRangeBytes(grant, makeDescriptor(body), { start: 0 });
+    expect(ok.data.equals(body)).toBe(true);
+    answer = { kind: "ok", body };
+    const bad = await fetchArtifactRangeBytes(
+      grant,
+      makeDescriptor(body, { sha256: "0".repeat(64) }),
+      { start: 0 },
+    ).catch((e: unknown) => e);
+    expect(bad).toBeInstanceOf(FetchArtifactError);
+    expect((bad as FetchArtifactError).code).toBe("sha_mismatch");
+  });
+
+  test("a partial range cannot verify the whole-artifact sha — descriptor + framing are validated instead", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body };
+    const grant = makeGrant();
+    // Wrong sha in the descriptor: a PARTIAL range does not check it (the
+    // bytes are not the whole artifact), but Content-Range/length/mime are.
+    const result = await fetchArtifactRangeBytes(
+      grant,
+      makeDescriptor(body, { sha256: "0".repeat(64) }),
+      { start: 0, end: 3 },
+    );
+    expect(result.data.equals(body.subarray(0, 4))).toBe(true);
+    expect(result.total).toBe(16);
+  });
+
+  test("a 200 answer to a Range request is sha-verified whole and sliced locally", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body, ignoreRange: true };
+    const grant = makeGrant();
+    const descriptor = makeDescriptor(body);
+    const result = await fetchArtifactRangeBytes(grant, descriptor, { start: 4, end: 9 });
+    expect(result.data.equals(body.subarray(4, 10))).toBe(true);
+    expect(result).toMatchObject({ start: 4, end: 9, total: 16 });
+  });
+
+  test("416 unsatisfiable/multi answers map to range_not_satisfiable", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body };
+    const grant = makeGrant();
+    const descriptor = makeDescriptor(body);
+    const unsat = await fetchArtifactRangeBytes(grant, descriptor, { start: 16 }).catch(
+      (e: unknown) => e,
+    );
+    expect(unsat).toBeInstanceOf(FetchArtifactError);
+    expect((unsat as FetchArtifactError).code).toBe("range_not_satisfiable");
+    expect((unsat as FetchArtifactError).httpStatus).toBe(416);
+    // (Multi-range is rejected 416 server-side; the spec DTO can never build
+    // a comma header, so it is covered by the navigator-side tests.)
+  });
+
+  test("an unsatisfiable spec fails locally BEFORE dialing (no socket)", async () => {
+    answer = { kind: "ok", body: Buffer.from("0123456789") };
+    const before = requests.length;
+    const err = await fetchArtifactRangeBytes(
+      makeGrant(),
+      makeDescriptor(Buffer.from("0123456789")),
+      {
+        start: 10,
+      },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchArtifactError);
+    expect((err as FetchArtifactError).code).toBe("range_not_satisfiable");
+    expect((err as FetchArtifactError).httpStatus).toBe(416);
+    expect(requests.length).toBe(before);
+  });
+
+  test("malformed range specs fail closed as bad_descriptor without dialing", async () => {
+    answer = { kind: "ok", body: Buffer.from("0123456789") };
+    const descriptor = makeDescriptor(Buffer.from("0123456789"));
+    for (const spec of [{ start: 5, end: 2 }, { suffix: 1, start: 0 }, {}, { start: -1 }]) {
+      const before = requests.length;
+      const err = await fetchArtifactRangeBytes(makeGrant(), descriptor, spec).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(FetchArtifactError);
+      expect((err as FetchArtifactError).code).toBe("bad_descriptor");
+      expect(requests.length).toBe(before);
+    }
+  });
+
+  test("video/webm descriptors use the 20 MiB per-MIME cap by default (images stay 2 MiB)", async () => {
+    const video = Buffer.alloc(1024, 3);
+    answer = { kind: "ok", body: video, mimeOverride: "video/webm" };
+    const videoDescriptor = makeDescriptor(video, { mimeType: "video/webm" });
+    const bytes = await fetchArtifactBytes(makeGrant(), videoDescriptor);
+    expect(bytes.equals(video)).toBe(true);
+    // An image descriptor over 2 MiB is refused by default.
+    answer = { kind: "ok", body: Buffer.from("x") };
+    const bigImage = makeDescriptor(Buffer.from("x"), { byteLength: 3 * 1024 * 1024 });
+    const err = await fetchArtifactBytes(makeGrant(), bigImage).catch((e: unknown) => e);
+    expect((err as FetchArtifactError).code).toBe("oversize");
+  });
+});
+
+describe("EgressManager.fetchArtifactRange", () => {
+  test("fetches a range through the manager's own pinned dial", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body };
+    const manager = new EgressManager({ grant: makeGrant(), poolSize: 1 });
+    try {
+      const result = await manager.fetchArtifactRange(makeDescriptor(body), { suffix: 4 });
+      expect(result.data.equals(body.subarray(12))).toBe(true);
+      expect(result).toMatchObject({ start: 12, end: 15, total: 16 });
+    } finally {
+      manager.stop();
+    }
+  });
+
+  test("a fatal 410 on a range fetch stops the manager", async () => {
+    answer = { kind: "error", status: 410, code: "revoked" };
+    const manager = new EgressManager({ grant: makeGrant(), poolSize: 1 });
+    const err = await manager
+      .fetchArtifactRange(makeDescriptor(Buffer.from("0123456789")), { start: 0, end: 1 })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchArtifactError);
+    expect((err as FetchArtifactError).code).toBe("revoked");
+    expect(manager.isStopped).toBe(true);
+  });
+
+  test("a stopped manager refuses range fetches without dialing", async () => {
+    answer = { kind: "ok", body: Buffer.from("0123456789") };
+    const manager = new EgressManager({ grant: makeGrant(), poolSize: 1 });
+    manager.stop();
+    const before = requests.length;
+    const err = await manager
+      .fetchArtifactRange(makeDescriptor(Buffer.from("0123456789")), { start: 0 })
+      .catch((e: unknown) => e);
+    expect((err as FetchArtifactError).code).toBe("stopped");
+    expect(requests.length).toBe(before);
   });
 });

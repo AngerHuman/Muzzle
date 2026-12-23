@@ -25,6 +25,7 @@ import {
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
 import {
+  IsBoolean,
   IsIn,
   IsOptional,
   IsString,
@@ -76,6 +77,8 @@ type BrowserErrorCode =
   | "browser_disabled"
   | "session_not_found"
   | "session_terminated"
+  | "record_video_disabled"
+  | "record_video_unavailable"
   | "not_allowed"
   | "not_found"
   | "secret_unsupported"
@@ -98,6 +101,9 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   session_not_found: "Browser session not found.",
   session_terminated:
     "Browser session was terminated (navigator lost); close it and open a new one.",
+  record_video_disabled: "Video recording is disabled on this Hub.",
+  record_video_unavailable:
+    "Video recording is unavailable on the navigator (ffmpeg binary missing).",
   not_allowed: "Target is not allowed by the browser egress policy.",
   not_found: "Secret not found.",
   secret_unsupported: "Secret cannot be used for browser fill.",
@@ -131,6 +137,18 @@ class SessionParamsDto extends Validator {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * `browser.open` params (Phase 1): optional recordVideo opt-in. Absent keeps
+ * the existing browser_open({}) behavior unchanged (no recording).
+ */
+class OpenParamsDto extends Validator {
+  @IsBoolean()
+  @IsOptional()
+  recordVideo?: boolean;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -321,6 +339,24 @@ class ScreenshotArtifactObservation {
   }
 }
 
+/**
+ * Phase 1: a closed recording session's browser.close carries the finalized
+ * recording descriptor. Audit records the METADATA only — never bytes.
+ */
+class RecordingArtifactObservation {
+  constructor(readonly artifact: MediaArtifactDescriptor) {}
+
+  metadata(): Record<string, unknown> {
+    return {
+      artifactId: this.artifact.artifactId,
+      mimeType: this.artifact.mimeType,
+      byteLength: this.artifact.byteLength,
+      sha256: this.artifact.sha256,
+      expiresAt: this.artifact.expiresAt,
+    };
+  }
+}
+
 class BrowserAuditPolicy implements OpAuditPolicy {
   constructor(private readonly service: BrowserService | null) {}
 
@@ -343,6 +379,27 @@ class BrowserAuditPolicy implements OpAuditPolicy {
         {
           opId: ctx.opId,
           params: { ...params, artifact: observation.metadata() },
+          status: ctx.outcome.status,
+          errorCode: ctx.outcome.errorCode,
+          durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
+        },
+      ];
+    }
+    // Phase 1: browser.close with a recording — the audit row records the
+    // descriptor metadata only (never bytes/base64).
+    if (
+      ctx.method === "browser.close" &&
+      ctx.outcome.audit instanceof RecordingArtifactObservation
+    ) {
+      const observation = ctx.outcome.audit;
+      const params =
+        isRecord(ctx.params) && typeof ctx.params.sessionId === "string"
+          ? { sessionId: ctx.params.sessionId }
+          : {};
+      return [
+        {
+          opId: ctx.opId,
+          params: { ...params, recording: observation.metadata() },
           status: ctx.outcome.status,
           errorCode: ctx.outcome.errorCode,
           durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
@@ -477,10 +534,15 @@ function buildMethods(
       if (!ctx.conn.sessionId) {
         return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "no_hub_session" });
       }
+      // Phase 1: optional recordVideo opt-in (DTO-validated; absent = the
+      // existing no-recording behavior).
+      const openParams = OpenParamsDto.validate(ctx.params);
+      if (!openParams.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       try {
         const { session, grant } = await service.open(
           ctx.conn.identity.exclaveId,
           ctx.conn.sessionId,
+          { recordVideo: openParams.value.recordVideo === true },
         );
         // The grant rides ONLY inside this internal op result, consumed by
         // the exclave client's TcpApi (which starts the egress tunnel and
@@ -765,7 +827,18 @@ function buildMethods(
         ctx.conn.sessionId ?? "",
       );
       if (!session) return sendErr(ctx.conn, ctx.opId, "session_not_found");
-      await service.close(params.value.sessionId, "closed by agent");
+      // Phase 1: a recording session's close answer carries the finalized
+      // recording descriptor (metadata only — never bytes). It rides the op
+      // result ONLY to clients that advertised browser_direct_media_v1.
+      const directMedia =
+        ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
+      const outcome = await service.close(params.value.sessionId, "closed by agent");
+      const recording = outcome !== false ? outcome.recording : null;
+      if (recording !== null && directMedia) {
+        const ok = sendOk(ctx.conn, ctx.opId, { ok: true, recording });
+        ok.audit = new RecordingArtifactObservation(recording);
+        return ok;
+      }
       return sendOk(ctx.conn, ctx.opId, { ok: true });
     },
   };

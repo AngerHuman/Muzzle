@@ -20,7 +20,12 @@ import {
   PairingCodes,
   registerAuthRoutes,
 } from "./features/auth";
-import { BrowserService, createBrowserOpsHandler, NavigatorClient } from "./features/browser";
+import {
+  BrowserService,
+  createBrowserOpsHandler,
+  NavigatorClient,
+  registerBrowserRoutes,
+} from "./features/browser";
 import {
   BuildQueue,
   createExclaveUpdateOpsHandler,
@@ -530,6 +535,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerSessionRoutes(router, { db, auth });
+  // Phase 1 Web-UI artifact relay (browser feature): operator-authenticated
+  // Range-aware proxy of the navigator control-API artifact route. Registered
+  // unconditionally; the handler fail-closes to 404 when the feature is off.
+  registerBrowserRoutes(router, { auth, service: browserService });
   registerLogRoutes(router, { db, auth });
   registerStatsRoutes(router, {
     db,

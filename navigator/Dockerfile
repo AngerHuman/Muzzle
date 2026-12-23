@@ -74,6 +74,16 @@ COPY web/package.json ./web/
 # Filtered install: camoucat + playwright-core land ONLY in this image.
 RUN bun install --frozen-lockfile --production --filter @muzzle/navigator
 
+# Phase 1 (binary streaming) recordVideo: Playwright renders the .webm through
+# its pinned ffmpeg build, resolved at RUNTIME from the browser registry dir
+# ($HOME/.cache/ms-playwright/ffmpeg-1011/ffmpeg-linux for playwright-core
+# 1.62.0). The navigator has no internet route at runtime, so the ~5 MB
+# binary is baked into the image at build time. sessions.ts pre-checks its
+# presence before opening a recording context, so a missing binary fails
+# that open with a coded error instead of crashing the supervisor.
+RUN HOME=/home/bun bun navigator/node_modules/playwright-core/cli.js install ffmpeg \
+    && chmod -R a+rX /home/bun/.cache/ms-playwright
+
 # Runtime sources: the navigator and its workspace dependencies
 # (@muzzle/validator and @muzzle/protocol, exports point at ./src).
 # /app stays ROOT-owned: with the compose read_only rootfs neither the

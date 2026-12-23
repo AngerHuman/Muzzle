@@ -86,18 +86,22 @@ navigator/                       @muzzle/navigator workspace package (root
                                 REJECT, verified), then setpriv drop + exec
   src/{main,control-api,sessions,dto}.ts
   src/artifact-store.ts         session-scoped RAM store for media artifacts
-                                (hard per-session quota, TTL, wipe on
+                                (hard per-session quota, per-MIME caps — 2 MiB
+                                images / 20 MiB video — TTL, wipe on
                                 close/teardown/revoke, id bound to
                                 session+exclave+boot+expiry; metadata-only
                                 logs — never bytes)
   src/egress-ingress.ts         TLS ingress :9444 (raw accept + TLS wrap),
                                 phase-1 HTTP upgrade auth, per-session READY
                                 pools, CONNECT negotiation, stale retry,
-                                revoke, grant-expiry timers, plus the Phase 0
+                                revoke, grant-expiry timers, plus the
                                 header-only media route
-                                `GET /media/artifacts/:id` (bounded
-                                activeMediaStreams, revoke/expiry destroy
-                                in-flight downloads and wipe the store)
+                                `GET /media/artifacts/:id` with RFC 9110
+                                single-Range support (Phase 1: 206/416/400,
+                                bounded activeMediaStreams, revoke/expiry
+                                destroy in-flight downloads and wipe the
+                                store, media-only retention window for
+                                closed recordings)
   src/connect-proxy.ts          per-session loopback CONNECT proxy (Basic auth,
                                 no port/host checks — dialer-owned policy,
                                 backpressure + half-close)
@@ -639,10 +643,10 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   last resort). The Hub never relays media bytes. Tools opt into native
   content by returning `{ $mcpContent: [...] }` from `execute()`; all other
   tools keep their JSON text results unchanged.
-  **Phase 1 is deferred** (per the ticket): HTTP `Range`/206 partial-content
-  requests on the media route and the `:9300` Web-UI relay of artifacts are
-  NOT implemented in Phase 0 — the media route answers whole-artifact 200s
-  only, and the Web UI gets no artifact access.
+  **Phase 1 (implemented)**: HTTP `Range`/206 partial-content on the media
+  route (see "Binary streaming Phase 1" below), the `:9300` control-API artifact
+  route plus the Hub's operator-authenticated Web-UI relay, and the opt-in
+  `recordVideo` `.webm` capture with its bounded post-close retention.
   **Disclosure protection** (ticket
   `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`): the
   navigator keeps a RAM-only set of every password value injected via
@@ -787,6 +791,146 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   `{filled: []}`. The agent completes challenges itself in the same session
   (Turnstile checkbox via its frame-qualified `fNeN` ref; the launch runs
   `humanize: true`) — human takeover remains out of scope.
+
+## Binary streaming Phase 1 (ticket `bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq`)
+
+Phase 0 built the whole-artifact channel (`GET /media/artifacts/:id` on :9444,
+descriptor in the op result, `EgressManager.fetchArtifact`). Phase 1 adds
+Range requests, a Hub-only Web-UI relay, and opt-in video recording:
+
+### Range (RFC 9110) on both artifact surfaces
+
+- `GET /media/artifacts/:id` on :9444 (exclave, grant-authenticated) and
+  `GET /sessions/:id/artifacts/:id` on :9300 (Hub, control-token) both accept an
+  optional single-range `Range` header: `bytes=start-end`, `bytes=start-`,
+  `bytes=-suffix` (bounded by the artifact length — `end` clamps to
+  total-1, a suffix >= total yields the whole artifact). A range answer is
+  `206` with `Content-Range: bytes start-end/total`, `Accept-Ranges: bytes`
+  and an exact `Content-Length`; no `Range` answers `200` with
+  `Accept-Ranges: bytes`. Multi-range and unsatisfiable ranges answer
+  `416` with `Content-Range: bytes */total` (+ `X-Muzzle-Error:
+  range_not_satisfiable` on :9444); invalid syntax answers `400 bad_request`.
+  The header shape is DTO-validated at each surface (`@muzzle/validator`,
+  `@MaxLength(128)` on the Range header DTOs); the classification is the
+  shared `resolveMediaRange()` in `packages/protocol/src/egress-policy.ts`,
+  which rejects non-safe-integer totals and bounds as syntax (no precision
+  loss on huge digit strings). All prior semantics are unchanged:
+  header-only GET, no body/Transfer-Encoding, non-GET rejected, same
+  grant/TLS/SPKI/tombstone/active-stream-cap (`activeMediaStreams`, 4 per
+  session) and bounded-timer/wipe behavior; revoke/expiry destroy in-flight
+  range sockets synchronously.
+- Client: `EgressManager.fetchArtifactRange(artifact, {start,end?|suffix})`
+  (and standalone `fetchArtifactRangeBytes`) dials a fresh pinned-TLS media
+  connection, sends the `Range` header and validates the `206` framing
+  (`Content-Range` total/start/end must match the locally resolved range,
+  `Content-Length` exact, MIME match). A partial range CANNOT verify the
+  whole-artifact sha256 — the sha is checked only when the range covers the
+  whole artifact, or when the server answered `200` (whole body verified, then
+  sliced locally). Bounds are validated against the descriptor BEFORE dialing
+  (unsatisfiable → `range_not_satisfiable` without a socket); fatal session
+  verdicts (auth/revoked/grant_expired/boot_id_mismatch) stop the pool exactly
+  like `fetchArtifact`.
+
+### Web-UI relay (Hub-only) — endpoint shape
+
+The operator browser can reach neither :9444 nor :9300, so the Hub proxies:
+
+```
+Web UI --GET /api/browser/sessions/:sessionId/artifacts/:artifactId--> Hub (:8081, requireAdmin)
+        --GET /sessions/:sessionId/artifacts/:artifactId--> navigator :9300 (Bearer control token, navigator_net)
+```
+
+- `server/src/features/browser/routes.ts` registers
+  `GET /api/browser/sessions/:sessionId/artifacts/:artifactId` with the existing
+  admin convention (`requireAdmin`; 401 unauthenticated; no open route). Path
+  segments and the `Range` header are DTO-validated (malformed → 404/400).
+- Ownership/policy: `(sessionId, artifactId)` must belong to a known browser
+  session — an active session, or a closed session whose recording descriptor
+  matches the artifactId (bounded closed-recording registry on the Hub, see
+  below). A miss answers 404 (no existence leak). Feature disabled → 404.
+- The Hub NEVER buffers the artifact: `NavigatorClient.fetchArtifactStream`
+  returns the raw fetch `Response` and the route streams `upstream.body`
+  through with the navigator's framing headers (Content-Range,
+  Accept-Ranges, Content-Length, Content-Type, nosniff, no-store). Only the
+  navigator's `200`/`206`/`416` answers pass through; an upstream `404` maps to
+  `404`, and EVERY other upstream status (401/403/429/5xx...) cancels the
+  upstream body and maps to `502` so raw navigator error bodies never leak.
+  The whole-relay deadline (120 s) stays armed until the body stream settles —
+  headers, stalled body and all — and a downstream Web-UI disconnect
+  (`req.signal`) is forwarded to the upstream fetch. Audit is metadata only
+  (`session.artifact_relay`: sessionId, artifactId, status, range, length —
+  never bytes; the API access log line carries path+status only). `Range` is
+  in the CORS preflight allow-headers so a cross-origin Web UI can send Range
+  requests to this route.
+- The navigator side of the relay is the control-API artifact route above:
+  control-token auth, DTO-validated path, the ArtifactStore's
+  (sessionId, exclaveId, hubBootId) binding re-checked on every get, active
+  streams bounded per session (same cap as the ingress) and destroyed on
+  close/revoke/teardown. Muzzle UI screens are paused by the user — this is
+  the secured backend contract a future UI or API client calls.
+
+### Opt-in recordVideo (.webm) and the close-time conflict
+
+`browser_open({recordVideo: true})` (default OFF — `browser_open({})` is
+unchanged) opts the session into a Playwright `recordVideo` capture:
+`browser.newContext({ recordVideo: { dir, size: 640x360 } })` with a
+per-session dir under the tmpfs (`NAVIGATOR_VIDEO_DIR`, default the OS temp
+dir = the compose `/tmp` tmpfs overlay; the rootfs is read-only). The 640x360
+cap bounds the encoded bitrate for the whole session; the hard byte bound is
+enforced again at close. Hub-side cap: `MUZZLE_BROWSER_MAX_RECORDING_SESSIONS`
+(default 1; 0 → `record_video_disabled`; exceeded → `rate_limited`).
+
+ffmpeg dependency: Playwright renders the `.webm` through its pinned ffmpeg
+build (`ffmpeg-<rev>/ffmpeg-*` under the browser registry dir —
+`PLAYWRIGHT_BROWSERS_PATH`, else `~/.cache/ms-playwright`). The navigator image
+bakes it at build time (`navigator/Dockerfile`, ~5 MB; the container has no
+runtime internet route). `openSession` pre-checks the binary
+(`ffmpegAvailable()`) and fails the open with `record_video_unavailable` when
+it is missing — without the pre-check a missing binary throws inside a
+Playwright page-attach handler, an uncaught exception that kills the whole
+supervisor and every live session (observed in browser e2e before the image
+bake; fixed by the image layer + the coded pre-check).
+
+**The conflict and its resolution (documented deviation for review):**
+Playwright finalizes the `.webm` only on `context.close()`, while the Phase 0
+security rule wipes artifacts on close. Resolution: on `browser.close` of a
+recording session the navigator (a) wipes all older artifacts, (b) suspends
+the ingress session to a bounded MEDIA-ONLY window
+(`EgressIngress.suspendForMediaRetention`, `NAVIGATOR_MEDIA_RETENTION_MS`
+default 5 min, also bounded by the grant expiry): READY/CONNECT answer
+410 revoked immediately, media GETs stay grant-authenticated; (c) after
+`context.close()` reads the finalized file (size-checked against the 20 MiB
+video cap, `MEDIA_MAX_VIDEO_ARTIFACT_BYTES`, inside the 25 MiB session quota),
+**deletes the raw tmpfs file in every path**, and stores the bytes in RAM as
+a `video/webm` artifact; the close answer carries the metadata-only descriptor
+(`browser.close` → `{ok, recording?}` for `browser_direct_media_v1` clients;
+metadata-only audit). If no video materializes (close failed, over cap,
+suppressed), the session is fully revoked immediately — no window. At the
+window end (or any revoke/killAll/navigator restart) the ingress fully
+revokes: artifacts wiped + 410 tombstone. So: raw files never outlive close;
+only the RAM artifact copy has a short bounded post-close retention, wiped on
+TTL/revoke/restart — never forever, never in Hub logs/audit (metadata only).
+
+- Secret safety on video: Playwright cannot pause/mask a live recording
+  retroactively, so a session that injected a password (`fill_secret`) while
+  recording is marked suppressed and the whole recording is DISCARDED at
+  close (fail-closed; values never reach logs/responses either way).
+- MIME/quota: `video/webm` joins `MEDIA_ARTIFACT_MIME_TYPES`; per-artifact caps
+  are per-MIME (images 2 MiB, video 20 MiB) inside the shared 25 MiB
+  per-session RAM quota; teardown wipe covers close/expiry/revoke/killAll/
+  failed capture (no orphan files: the per-session video dir is removed in
+  every path — including the immediate-revoke paths, which wipe it
+  unconditionally; in-flight media streams are destroyed on revoke).
+- Capture hardening (review fix): the finalized file is opened once with
+  `O_RDONLY|O_NOFOLLOW` (symlinks rejected), `fstat`-checked on the open
+  descriptor (`isFile`, 1..20 MiB), read into a `size+1`-bounded buffer
+  (growth/shrink mid-read discards), closed in `finally`, and must start with
+  the EBML magic bytes (`1A 45 DF A3`) before it is stored as `video/webm`.
+- Closed-recording registry hardening (review fix): TTL expiry, cap eviction
+  (8 entries) and stale-boot revoke (`revokeStaleHubSessions`) each clear the
+  entry's timer, cancel its :9300 streams, delete the stored artifact and
+  revoke its media-only ingress session — no orphan artifact, stream or
+  retention window survives any of them.
 
 ## Follow-ups (explicitly NOT in this change)
 
