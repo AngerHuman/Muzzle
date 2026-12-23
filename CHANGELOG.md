@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.12](https://github.com/AngerHuman/Muzzle/compare/v0.7.11...v0.7.12) (2026-12-23)
+
+
+### Bug Fixes
+
+* close high-priority audit findings (DTOs, REST docs, browser errors) ([0448235](https://github.com/AngerHuman/Muzzle/commit/044823579137fe1cb07cae4b02b5f1a6046a3beb))
+* close high-priority audit findings for descriptors, tool validation, REST docs and browser errors ([f533214](https://github.com/AngerHuman/Muzzle/commit/f533214f0d67208d75ac3b7cd5bf9152af23dab5))
+
 ## [0.7.11](https://github.com/AngerHuman/Muzzle/compare/v0.7.10...v0.7.11) (2026-12-23)
 
 
