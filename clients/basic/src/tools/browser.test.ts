@@ -222,10 +222,10 @@ describe("browser_snapshot", () => {
   test("surfaces session_not_found and session_terminated", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserSnapshotTool(api);
-    api.browserError = new Error("muzzle: session_not_found: Browser session not found.");
+    api.browserError = new Error("muzzle: session_not_found: Browser session is no longer open.");
     await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("session_not_found");
     api.browserError = new Error(
-      "muzzle: session_terminated: Browser session was terminated (navigator lost); close it and open a new one.",
+      "muzzle: session_terminated: Browser lost connection to this session; close it and open a new one.",
     );
     await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("session_terminated");
   });
@@ -554,7 +554,7 @@ describe("browser_close", () => {
 
   test("surfaces session_not_found", async () => {
     const api = new MockBrowserApi();
-    api.browserError = new Error("muzzle: session_not_found: Browser session not found.");
+    api.browserError = new Error("muzzle: session_not_found: Browser session is no longer open.");
     const tool = new BrowserCloseTool(api);
     await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("session_not_found");
   });
@@ -779,7 +779,7 @@ describe("MCP tools/call", () => {
     expect(content[0]?.text).not.toContain("hunter2");
   });
 
-  test("a DTO rejection answers a JSON-RPC error and never calls the Api", async () => {
+  test("a DTO rejection answers an isError tool result and never calls the Api", async () => {
     const api = new MockBrowserApi();
     const handler = makeMcpHandler(api);
     await handler.handle({ id: 1, method: "initialize", params: {} });
@@ -793,13 +793,14 @@ describe("MCP tools/call", () => {
         arguments: { sessionId: "sess-1", url: "http://insecure.example.com/" },
       },
     });
-    const error = errorOf(call);
-    expect(error.code).toBe(-32000);
-    expect(error.message).toContain("https");
+    const result = resultOf(call);
+    expect(result.isError).toBe(true);
+    const content = result.content as { type: string; text: string }[];
+    expect(content[0]?.text).toContain("https");
     expect(api.calls).toEqual([]);
   });
 
-  test("a Hub error surfaces as a JSON-RPC error with the Hub's code", async () => {
+  test("a Hub error surfaces as an isError tool result with the Hub's code", async () => {
     const api = new MockBrowserApi();
     api.browserError = new Error("muzzle: browser_disabled: Browser is disabled.");
     const handler = makeMcpHandler(api);
@@ -811,9 +812,10 @@ describe("MCP tools/call", () => {
       method: "tools/call",
       params: { name: "browser_open", arguments: {} },
     });
-    const error = errorOf(call);
-    expect(error.code).toBe(-32000);
-    expect(error.message).toContain("browser_disabled");
+    const result = resultOf(call);
+    expect(result.isError).toBe(true);
+    const content = result.content as { type: string; text: string }[];
+    expect(content[0]?.text).toContain("browser_disabled");
   });
 
   test("an unknown browser tool name is rejected", async () => {

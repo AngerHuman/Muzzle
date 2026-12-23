@@ -234,6 +234,11 @@ export class McpProcess {
           isRecord(item) && item.type === "text" && typeof item.text === "string",
       );
       if (!block) throw new Error(`tools/call ${name} returned no text block`);
+      // A tool execution failure answers a standard tools/call result with
+      // isError: true (not a JSON-RPC error). Surface it as a rejection so
+      // callers' error assertions keep working; the message text is the same
+      // the tool threw, exactly as the old -32000 envelope carried.
+      if (result.isError === true) throw new Error(block.text);
       return block.text;
     });
   }

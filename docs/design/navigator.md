@@ -644,7 +644,16 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   `secret_unsupported`, `secret_pending`, `not_found`,
   `human_required`, `upstream_unavailable/auth/timeout/rate_limited`,
   `rate_limited`, `navigator_error`, `bad_request`). No secret values or
-  provider payloads appear in any error.
+  provider payloads appear in any error. A tool execution failure answers a
+  standard MCP `tools/call` result — `{ content: [{ type: "text", text }],
+  isError: true }` (modern revisions also carry `resultType: "complete"`) —
+  never a JSON-RPC error; JSON-RPC errors stay reserved for protocol-level
+  failures (unknown tool, not initialized, duplicate id, queue overflow,
+  unknown method). The error texts avoid substrings that stdio MCP client
+  heuristics classify as a dead transport (e.g. "session not found",
+  "connection closed"), so a tool error never triggers a client-side MCP
+  subprocess restart. `server/test/browser-error-messages.test.ts` scans every
+  agent-facing browser error message against that marker list.
 - **Screenshots** return a native MCP `image` content block (not JSON text).
   Binary streaming Phase 0 (ticket
   `bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq`): the navigator
@@ -980,8 +989,6 @@ TTL/revoke/restart — never forever, never in Hub logs/audit (metadata only).
 
 - Capability-gated MCP `tools/list` (tools are statically listed; calls are
   fail-closed at the API layer).
-- MCP `isError: true` convention for expected tool errors (currently JSON-RPC
-  error responses).
 - Aggregated audit of `browser.act`/`browser.snapshot` (currently suppressed
   to avoid per-click spam).
 - Full `deadlineMs` cancellation propagation from client to Hub to navigator.

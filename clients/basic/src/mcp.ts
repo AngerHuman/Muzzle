@@ -224,7 +224,7 @@ export function createMcpHandler(deps: {
     );
   }
 
-  /** Runs one tool execution and shapes its answer: result, error, or none. */
+  /** Runs one tool execution and shapes its answer: result, tool-error result, or none. */
   async function runToolCall(params: {
     id: JsonRpcId | undefined;
     tool: Tool;
@@ -245,11 +245,18 @@ export function createMcpHandler(deps: {
       return { id, result: formatResult({ content }, modern) };
     } catch (error) {
       if (controller?.signal.aborted) return undefined;
-      // Every id-bearing request gets an answer: a thrown string must not
-      // escape as an unhandled rejection and leave the client waiting.
-      // messageOf never throws itself — the error-formatting path must not
-      // become a second crash (a null-prototype thrown value would).
-      return { id, error: { code: -32000, message: messageOf(error) } };
+      // A tool execution failure (the tool threw, or its result could not be
+      // serialized) is an application-level failure, not a protocol error:
+      // per the MCP spec it answers a standard tools/call result with
+      // isError: true, never a JSON-RPC error. JSON-RPC errors stay reserved
+      // for protocol-level failures (unknown tool, not initialized, duplicate
+      // id, queue overflow, unknown method). Every id-bearing request gets an
+      // answer: a thrown string must not escape as an unhandled rejection and
+      // leave the client waiting. messageOf never throws itself — the
+      // error-formatting path must not become a second crash (a null-prototype
+      // thrown value would).
+      const content: McpContentBlock[] = [{ type: "text", text: messageOf(error) }];
+      return { id, result: formatResult({ content, isError: true }, modern) };
     }
   }
 
