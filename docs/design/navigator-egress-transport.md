@@ -11,9 +11,11 @@ Fixed requirements (unchanged by the transport choice):
 - the Hub remains control plane and sole owner/resolver/injector of secrets
   (`fill_secret`/TOCTOU/field minimization stay Hub → navigator only;
   plaintext secrets never reach the exclave; the agent sees only `{sessionId}`);
-- allowlist/443 enforced on **both** sides; the exclave resolves all A/AAAA,
-  denies any non-public/special answer, and dials only the validated IP
-  (DNS rebinding/SSRF protection);
+- port 443 + the SSRF/public-IP rule enforced in the exclave policy dialer
+  (the single owner of the egress target invariants — there is no domain
+  allowlist anywhere; which sites the agent visits is the agent's decision);
+  the exclave resolves all A/AAAA, denies any non-public/special answer, and
+  dials only the validated IP (DNS rebinding/SSRF protection);
 - `browser.open` is fail-closed (tunnel READY before `{sessionId}`), with
   close/revoke, Hub/navigator restart, and orphan-cleanup semantics;
 - no new production runtime dependencies.
@@ -27,8 +29,9 @@ current design.
   `navigator → Hub per-session CONNECT proxy → Hub EgressGateway mux →
   clients/egress-connector → target` over per-session mTLS channels with a
   custom mux wire (`packages/egress`, egress-v3) and a lease-directory handoff.
-  It was discarded and deleted — no legacy data path remains; `hostAllowed`/
-  `isPublicIp` moved to `packages/protocol/src/egress-policy.ts`.
+  It was discarded and deleted — no legacy data path remains; `isPublicIp`
+  moved to `packages/protocol/src/egress-policy.ts` (its allowlist matcher
+  `hostAllowed` was removed later, together with the domain allowlist).
 - An early revision of the adopted design framed each per-stream TLS connection
   with custom NDJSON lines (`HELLO`/`READY`/`OPEN`/`OK`/`ERR` frames plus a
   handwritten `LineReader` and a control-to-raw transition). It was replaced
@@ -58,12 +61,14 @@ navigator entrypoint additionally rejects all outbound UDP.
 dials the navigator ingress outbound over TLS, one connection per browser
 stream, plus a small pool of pre-authenticated idle "READY" connections (wire
 detail below). The Hub issues a short-lived grant (session token + expiry +
-hub boot-id + ingress host/port/SPKI pins + allowlist) inside the internal
-`browser.open` op result; the exclave client's `TcpApi` consumes it, starts
-the `EgressManager`, waits for the first READY fail-closed, and returns only
-`{sessionId}` to the agent. The per-session CONNECT proxy lives **in** the
-navigator (loopback-only, per-session random Basic auth passed straight into
-the Camoucat launch options).
+hub boot-id + ingress host/port/SPKI pins + allowedPorts — the exclave policy
+dialer's port config, consumed only by the exclave client as its single-owner
+enforcement input; no host list) inside the internal `browser.open` op
+result; the exclave client's `TcpApi`
+consumes it, starts the `EgressManager`, waits for the first READY fail-closed,
+and returns only `{sessionId}` to the agent. The per-session CONNECT proxy
+lives **in** the navigator (loopback-only, per-session random Basic auth
+passed straight into the Camoucat launch options).
 
 ## Candidates considered (measured loopback upper bounds)
 

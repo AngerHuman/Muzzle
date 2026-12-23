@@ -36,15 +36,13 @@ services:
       # mock builds return the JSON credential block without compiling.
       MUZZLE_BUILD_MOCK: "1"
       # --- browser feature (fail-closed without this overlay) ---
-      MUZZLE_BROWSER_ENABLED: "1"
+      # A configured MUZZLE_NAVIGATOR_URL is itself the enable signal.
       # HTTPS control channel — the navigator serves TLS with the
       # e2e-CA-signed cert; the Hub pins the CA.
       MUZZLE_NAVIGATOR_URL: "https://navigator:9300"
       MUZZLE_NAVIGATOR_CA_CERT: "/state/certs/ca.crt"
       # No default: the e2e harness exports MUZZLE_NAVIGATOR_TOKEN.
       MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:?set MUZZLE_NAVIGATOR_TOKEN (the e2e harness exports it)}"
-      MUZZLE_BROWSER_ALLOWLIST: "login.poc.test"
-      MUZZLE_BROWSER_OPT_IN_SECRETS: "poc-login"
       # Egress grant endpoint: the host the EXCLAVE AGENT dials (compose DNS
       # name on egress_net), the ingress port, and the accepted SPKI pin
       # list of the navigator certificate (computed by gen-certs.sh; the e2e

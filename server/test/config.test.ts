@@ -570,53 +570,6 @@ describe("configuration", () => {
     ).toBe(10444);
   });
 
-  test("browser allowlist mirrors the navigator OpenSessionDto bounds (64 entries, 253 chars)", () => {
-    // Unset/blank -> empty (deny all).
-    expect(loadConfig({}, {}).browserAllowlist).toEqual([]);
-    expect(loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: "  " }).browserAllowlist).toEqual([]);
-
-    // Ordinary CSV: trimmed, blanks dropped.
-    expect(
-      loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: " example.com , *.example.org,," })
-        .browserAllowlist,
-    ).toEqual(["example.com", "*.example.org"]);
-
-    // Exactly 64 entries pass; 65 fail closed to [] with a loud warning.
-    const entries64 = Array.from({ length: 64 }, (_, i) => `host${i}.example.com`);
-    expect(
-      loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: entries64.join(",") }).browserAllowlist,
-    ).toEqual(entries64);
-    const warnings: string[] = [];
-    const originalWarn = console.warn;
-    console.warn = (message?: unknown) => warnings.push(String(message));
-    try {
-      const entries65 = [...entries64, "host64.example.com"];
-      expect(
-        loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: entries65.join(",") }).browserAllowlist,
-      ).toEqual([]);
-      // An entry over 253 chars also fails closed.
-      expect(
-        loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: `${"a".repeat(254)}.example.com` })
-          .browserAllowlist,
-      ).toEqual([]);
-      // 253 chars exactly is still accepted.
-      expect(
-        loadConfig({}, { MUZZLE_BROWSER_ALLOWLIST: "a".repeat(253) }).browserAllowlist,
-      ).toEqual(["a".repeat(253)]);
-    } finally {
-      console.warn = originalWarn;
-    }
-    expect(warnings.some((line) => line.includes("MUZZLE_BROWSER_ALLOWLIST"))).toBe(true);
-
-    // Explicit overrides beat the env (programmatic config is trusted).
-    expect(
-      loadConfig(
-        { browserAllowlist: ["override.example.com"] },
-        { MUZZLE_BROWSER_ALLOWLIST: "env.example.com" },
-      ).browserAllowlist,
-    ).toEqual(["override.example.com"]);
-  });
-
   test("browser session caps: one session per exclave by default, global cap fits mem_limit", () => {
     const defaults = loadConfig({}, {});
     expect(defaults.browserMaxSessions).toBe(2);

@@ -45,7 +45,6 @@ import {
   certsDir,
   compose,
   composeExec,
-  DISALLOWED_URL,
   EXCLAVE_TARGET_IP,
   fpgenDir,
   HUB,
@@ -120,7 +119,9 @@ async function openSession(): Promise<{ sessionId: string; grantToken: string }>
   // next pin in this stack — proves the plural model end-to-end).
   expect(JSON.stringify(grant?.ingressSpkiPins)).toBe(JSON.stringify(ingressSpkiPins()));
   expect(JSON.stringify(grant?.allowedPorts)).toBe("[443]");
-  expect(JSON.stringify(grant?.allowlist)).toBe('["login.poc.test"]');
+  // No domain allowlist rides in the grant anymore — which sites the agent
+  // visits is not the egress transport's concern.
+  expect(grant?.allowlist).toBeUndefined();
   const grantToken = String(grant?.token);
   // Hand the grant to the exclave agent container and wait for its READY
   // pool (the e2e equivalent of the client's fail-closed waitReady).
@@ -374,26 +375,59 @@ test("snapshot is refused fail-closed on pages with contenteditable content", as
 });
 
 // ---------------------------------------------------------------------------
-// Allowlist enforcement
+// Egress policy enforcement (no domain allowlist — port + SSRF only)
 // ---------------------------------------------------------------------------
 
-test("policy: direct navigation to a disallowed host refused (Hub-side)", async () => {
+test("policy: navigation to a non-443 port is refused by the exclave dialer (single owner)", async () => {
+  // The Hub no longer pre-checks ports: the navigate call reaches the
+  // navigator, the browser CONNECTs login.poc.test:8443 through the tunnel,
+  // and the exclave policy dialer — the single owner of port enforcement —
+  // denies it (bad_port → policy_denied 403), which surfaces back through
+  // the navigator as not_allowed. Proven via the exclave agent's
+  // connect_denied log, not via a Hub-side upfront refusal.
   const nav = await callOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
-    url: DISALLOWED_URL,
+    url: "https://login.poc.test:8443/",
   });
   ctx.opResponses.push(nav.raw);
   expect(nav.ok).toBe(false);
   expect(nav.code).toBe("not_allowed");
+  await waitFor(
+    async () => compose("logs", "--no-color", "exclave").includes('"port":8443'),
+    30_000,
+    "exclave agent connect_denied log for port 8443",
+  );
+  const logs = compose("logs", "--no-color", "exclave");
+  expect(logs).toContain('"event":"egress.manager.connect_denied"');
+  expect(logs).toContain('"code":"bad_port"');
 });
 
-test("policy: redirect to a disallowed host blocked at the proxy", async () => {
+test("policy: redirect to another host is followed and fails at the exclave dialer", async () => {
+  // No host allowlist is enforced anywhere: the browser FOLLOWS the 302 to
+  // disallowed.example, and the exclave policy dialer is what stops the
+  // egress — disallowed.example does not resolve, so the dial is denied
+  // (resolve_failed) and the navigation fails. The decision and its reason
+  // are visible in the exclave agent's connect_denied log.
   const nav = await callOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/redirect",
   });
   ctx.opResponses.push(nav.raw);
   expect(nav.ok).toBe(false);
+  await waitFor(
+    async () => compose("logs", "--no-color", "exclave").includes('"host":"disallowed.example"'),
+    30_000,
+    "exclave agent connect_denied log for disallowed.example",
+  );
+  const logs = compose("logs", "--no-color", "exclave");
+  expect(logs).toContain('"event":"egress.manager.connect_denied"');
+  // Restore the login page for the following tests.
+  const back = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(back.raw);
+  expect(back.ok).toBe(true);
 });
 
 // ---------------------------------------------------------------------------

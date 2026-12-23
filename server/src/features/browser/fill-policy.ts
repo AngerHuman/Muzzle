@@ -2,12 +2,13 @@
  * Browser feature: fill_secret policy and secret resolution.
  *
  * The secret is addressed by its key only. Every policy check runs FIRST and
- * fail-closed, before any provider is touched: (1) explicit opt-in
- * (`MUZZLE_BROWSER_OPT_IN_SECRETS`), (2) the session's current host inside the
- * egress allowlist, (3) the secret's own `allowed_domains` policy covering that
- * host, (4) login secret type, (5) no TOTP/MFA material. Session binding
- * (exclave + Hub tunnel session) is enforced by the ops layer before this
- * resolver is called.
+ * fail-closed, before any provider is touched: (1) the secret exists,
+ * (2) the secret's own `allowed_domains` policy (when configured) covers the
+ * session's live host, (3) login secret type, (4) no TOTP/MFA material.
+ * There is no separate opt-in key list and no egress domain allowlist — the
+ * fill policy relies on the secret itself and its existing attributes.
+ * Session binding (exclave + Hub tunnel session) and the HTTPS live-URL
+ * check are enforced by the ops layer before this resolver is called.
  *
  * Local-vault login secrets resolve from the local value store. Provider-bound
  * (external) secrets resolve username/password through the same
@@ -22,8 +23,6 @@
  * stay generic: no secret values and no raw provider payloads.
  */
 import type { Database } from "bun:sqlite";
-import { hostAllowed } from "@muzzle/protocol/egress-policy";
-import type { ServerConfig } from "../../core/config";
 import {
   type ProviderError,
   type ProviderRegistry,
@@ -65,7 +64,6 @@ type Fail = (code: BrowserServiceErrorCode, message: string) => FillResolution;
  */
 export async function resolveBrowserFill(
   db: Database,
-  config: ServerConfig,
   secretKey: string,
   sessionHost: string | null,
   providers: BrowserFillProviders = {},
@@ -76,22 +74,17 @@ export async function resolveBrowserFill(
     error: new BrowserServiceError(code, message),
   });
 
-  // Policy first — every check below is pure and local; no provider is
-  // touched until all of them have passed.
-  if (!config.browserOptInSecrets.includes(secretKey)) {
-    return fail("secret_not_opted_in", "Secret is not opted in for browser fill.");
-  }
-  if (sessionHost === null || !hostAllowed(config.browserAllowlist, sessionHost)) {
-    return fail("not_allowed", "Session host is not in the browser allowlist.");
-  }
-
   const row = getSecretRowByKey(db, secretKey);
   if (!row) return fail("secret_unsupported", "Secret not found.");
 
-  // The secret's own domain policy (when configured) must cover the host too.
-  // Corrupt policy JSON denies (fail-closed), it never becomes allow-all.
+  // The secret's own domain policy (when configured) must cover the live
+  // host. Corrupt policy JSON denies (fail-closed), it never becomes
+  // allow-all. An unconfigured policy means NO domain restriction.
   const allowedDomains = parseAllowedDomains(row.allowed_domains);
-  if (allowedDomains.configured && !hostAllowed(allowedDomains.domains, sessionHost)) {
+  if (
+    allowedDomains.configured &&
+    (sessionHost === null || !hostMatchesDomains(allowedDomains.domains, sessionHost))
+  ) {
     return fail("not_allowed", "Secret domain policy does not cover the session host.");
   }
 
@@ -305,14 +298,35 @@ function mapProviderError(code: ProviderError): BrowserServiceErrorCode {
 }
 
 /**
+ * Secret `allowed_domains` matching: exact host or "*.example.com"
+ * (subdomains only), case-insensitive, entries trimmed. There is deliberately
+ * NO allow-all entry — an unconfigured list already means "no domain
+ * restriction", and degenerate entries (empty, "*.") never match anything, so
+ * a legacy "*" entry denies rather than allowing everything.
+ */
+function hostMatchesDomains(domains: string[], host: string): boolean {
+  const h = host.toLowerCase();
+  return domains.some((entry) => {
+    const e = entry.toLowerCase().trim();
+    if (e === "") return false;
+    if (e.startsWith("*.")) {
+      const suffix = e.slice(1); // ".example.com"
+      if (suffix === ".") return false; // "*." — empty suffix
+      return h.endsWith(suffix) && h.length > suffix.length;
+    }
+    return h === e;
+  });
+}
+
+/**
  * The stored allowed_domains JSON list. Handwritten parse of an
  * operator-configured policy blob (domain logic, not a wire DTO shape).
  *
  * Fail-closed semantics: "unconfigured" (empty string, whitespace, "[]")
- * means NO domain restriction — the Hub allowlist is the only gate.
- * "Corrupt" (invalid JSON, non-array, or entries that are not non-empty
- * strings) means the policy blob is unreadable and must DENY, not silently
- * become "no restriction" (which would be allow-all).
+ * means NO domain restriction. "Corrupt" (invalid JSON, non-array, or
+ * entries that are not non-empty strings) means the policy blob is
+ * unreadable and must DENY, not silently become "no restriction" (which
+ * would be allow-all).
  */
 function parseAllowedDomains(raw: string): { configured: boolean; domains: string[] } {
   const trimmed = raw.trim();
@@ -322,7 +336,7 @@ function parseAllowedDomains(raw: string): { configured: boolean; domains: strin
     parsed = JSON.parse(trimmed);
   } catch {
     // Corrupt JSON: deny. Returning "configured with an impossible domain"
-    // makes every hostAllowed check fail.
+    // makes every hostMatchesDomains check fail.
     return { configured: true, domains: ["\0corrupt\0"] };
   }
   if (!Array.isArray(parsed)) return { configured: true, domains: ["\0corrupt\0"] };

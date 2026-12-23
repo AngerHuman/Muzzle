@@ -807,7 +807,6 @@ describe("TcpApi browser egress", () => {
     ingressHost: "navigator.example",
     ingressPort: 9444,
     ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
-    allowlist: ["example.com"],
     allowedPorts: [443],
   };
 
@@ -1176,16 +1175,10 @@ describe("TcpApi browser egress", () => {
       expect(manager.started).toBe(false);
     });
 
-    test("rejects an empty ingressHost and a non-array allowlist", async () => {
-      for (const grant of [
-        { ...GRANT, ingressHost: "" },
-        { ...GRANT, allowlist: "example.com" },
-        { ...GRANT, allowlist: ["example.com", 42] },
-      ]) {
-        const { pending, manager } = await openWithGrant(grant);
-        await expect(pending).rejects.toThrow("malformed result");
-        expect(manager.started).toBe(false);
-      }
+    test("rejects an empty ingressHost", async () => {
+      const { pending, manager } = await openWithGrant({ ...GRANT, ingressHost: "" });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
     });
   });
 });

@@ -152,8 +152,6 @@ describe("DTO validation", () => {
         token: "a".repeat(64),
         grantExpiresAt: 1_800_000_000_000,
         hubBootId: "123e4567-e89b-42d3-a456-426614174000",
-        allowlist: ["example.com"],
-        allowedPorts: [443],
       }),
     });
     expect(res.status).toBe(422);
@@ -253,8 +251,6 @@ describe("body size limits", () => {
         token: "a".repeat(64),
         grantExpiresAt: 1_800_000_000_000,
         hubBootId: "123e4567-e89b-42d3-a456-426614174000",
-        allowlist: ["example.com"],
-        allowedPorts: [443],
       }),
     });
     // DTO-invalid (sessionId too long) → 422, NOT 413.

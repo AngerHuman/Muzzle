@@ -57,19 +57,19 @@ handshake layer. Production MUST set both. The Hub pins the CA via
 `MUZZLE_NAVIGATOR_CA_CERT`. Providing only one of key/cert fails closed at
 startup.
 
-| method | path                        | body                                                                                                                   | response                                                                                                           |
-| ------ | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| GET    | `/health`                   | —                                                                                                                      | `200 {ok:true, sessions:<count>, version:"0.1.0"}`                                                                 |
-| POST   | `/sessions`                 | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, allowlist, allowedPorts, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                                                                                         |
-| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)                                                                       | `200 {ok:true, url, title}`                                                                                        |
-| POST   | `/sessions/:id/snapshot`    | empty object                                                                                                           | `200 {ok:true, snapshot}` (aria snapshot)                                                                          |
-| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                                                                                   | `200 {ok:true}`                                                                                                    |
-| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?, expectedHost}` — `expectedHost` is REQUIRED (TOCTOU re-check)      | `200 {ok:true, filled:[...]}`                                                                                      |
-| POST   | `/sessions/:id/screenshot`  | empty object                                                                                                           | `200 {ok:true, imageBase64, mimeType:"image/jpeg"}`                                                                |
-| POST   | `/sessions/:id/url`         | empty object                                                                                                           | `200 {ok:true, url}` (live page URL, TOCTOU)                                                                       |
-| POST   | `/sessions/:id/close`       | empty object                                                                                                           | `200 {ok:true}`                                                                                                    |
-| POST   | `/admin/kill`               | empty object                                                                                                           | `200 {ok:true}` (closes every session)                                                                             |
-| POST   | `/admin/revoke-stale`       | `RevokeStaleDto {hubBootId}` — Hub-startup stale-session revoke                                                        | `200 {ok:true, revoked:<count>}` (closes browser sessions + ingress registrations registered under older boot ids) |
+| method | path                        | body                                                                                                              | response                                                                                                           |
+| ------ | --------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| GET    | `/health`                   | —                                                                                                                 | `200 {ok:true, sessions:<count>, version:"0.1.0"}`                                                                 |
+| POST   | `/sessions`                 | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, ignoreHTTPSErrors?}`                     | `201 {ok:true, sessionId}`                                                                                         |
+| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)                                                                  | `200 {ok:true, url, title}`                                                                                        |
+| POST   | `/sessions/:id/snapshot`    | empty object                                                                                                      | `200 {ok:true, snapshot}` (aria snapshot)                                                                          |
+| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                                                                              | `200 {ok:true}`                                                                                                    |
+| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?, expectedHost}` — `expectedHost` is REQUIRED (TOCTOU re-check) | `200 {ok:true, filled:[...]}`                                                                                      |
+| POST   | `/sessions/:id/screenshot`  | empty object                                                                                                      | `200 {ok:true, imageBase64, mimeType:"image/jpeg"}`                                                                |
+| POST   | `/sessions/:id/url`         | empty object                                                                                                      | `200 {ok:true, url}` (live page URL, TOCTOU)                                                                       |
+| POST   | `/sessions/:id/close`       | empty object                                                                                                      | `200 {ok:true}`                                                                                                    |
+| POST   | `/admin/kill`               | empty object                                                                                                      | `200 {ok:true}` (closes every session)                                                                             |
+| POST   | `/admin/revoke-stale`       | `RevokeStaleDto {hubBootId}` — Hub-startup stale-session revoke                                                   | `200 {ok:true, revoked:<count>}` (closes browser sessions + ingress registrations registered under older boot ids) |
 
 Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
 path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
@@ -87,8 +87,13 @@ The snapshot is taken with Playwright's `ariaSnapshot({ mode: "ai" })`, which is
 the page (the default mode emits no refs at all — verified against
 playwright-core 1.62.0). Refs go stale after navigation or DOM changes; snapshot
 again before acting. The navigate DTO accepts https URLs with an optional
-path/query/fragment (no credentials, no whitespace); the Hub re-checks the host
-against the egress allowlist before the navigator ever sees the URL.
+path/query/fragment (no credentials, no whitespace); the Hub re-checks the URL
+is a well-formed `https://` URL (scheme/shape only — no port check) before the
+navigator ever sees it. Port 443 + public IPs are enforced SOLELY by the
+exclave policy dialer on every egress CONNECT. There is no host
+allowlist — which sites the agent visits is the agent's decision; redirects to
+other hosts are followed, and every egress CONNECT still passes the exclave
+dialer's port + SSRF/public-IP checks.
 
 `fill-secret` with `ref`+`field` fills that single input with the corresponding
 provided value; otherwise it fills the first visible match of a fixed
@@ -184,8 +189,11 @@ Parked sockets idle beyond 10 minutes are destroyed (the exclave refills with
 backoff); active streams are never idle-killed. A stale (NAT-killed) parked
 socket is retried on the next one, up to 2 attempts within the open timeout.
 The per-session loopback CONNECT proxy (`src/connect-proxy.ts`, random Basic
-credentials generated at openSession, 407 without them) maps open failures to
-browser-facing statuses: policy denial → 403, dial failure → 502,
+credentials generated at openSession, 407 without them) forwards every
+well-formed, authenticated CONNECT to the egress ingress with no port or host
+checks (the exclave policy dialer is the single owner of port-443 + SSRF
+enforcement) and maps open failures to browser-facing statuses: policy denial
+→ 403, dial failure → 502,
 active-stream cap → 503, no ready socket within the open timeout → 504. The
 full wire contract, the status tables and the canonical Bun runtime notes
 live in [docs/design/navigator-egress-transport.md](../docs/design/navigator-egress-transport.md).
@@ -278,8 +286,9 @@ the X screen if ever needed). The image therefore installs the Debian
   (fail-closed).
 - **One browser launch per session**: the proxy is a launch-level option, not a
   per-context one, so a session's egress path and identity are fixed for its
-  lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to ip-echo
-  services through the proxy and fail on the egress allowlist.
+  lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to
+  third-party ip-echo services through the session's egress path without the
+  agent asking for it.
 - **The egress token never appears in logs**: phase-1 rejections log event
   names and error codes only; the per-session token is compared timing-safe
   inside the TLS tunnel and is never written to stdout.
@@ -331,9 +340,12 @@ not the restarts.
 - **RAM-only contexts**; the temp Playwright profile dir is removed on
   `browser.close()` (verified). `close`/`kill`/`SIGTERM` all tear
   sessions down.
-- Firefox proxy-refusal (`NS_ERROR_PROXY_FORBIDDEN`, i.e. an egress-allowlist
-  denial) is mapped to the sanitized error `"navigation blocked by egress
-  policy"` with the structured code `not_allowed`, which the Hub maps onto
+- Firefox proxy-refusal (`NS_ERROR_PROXY_FORBIDDEN`, i.e. an egress-policy
+  denial surfaced through the per-session proxy — a dialer refusal: bad port
+  or non-public IP; the proxy itself performs no port or host checks) is mapped
+  to the sanitized error
+  `"navigation blocked by egress policy"` with the structured code
+  `not_allowed`, which the Hub maps onto
   its own `not_allowed` op error.
 - **Screenshot exposure limitation (accepted risk, tracked separately)**:
   snapshots redact form values, but a SCREENSHOT shows the page as rendered —

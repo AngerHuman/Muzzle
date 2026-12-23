@@ -8,11 +8,14 @@
  * - non-CONNECT method        → 405
  * - missing/wrong Proxy-Authorization   → 407 (timing-safe compare)
  * - malformed CONNECT authority         → 400
- * - policy denial (allowlist/port, checked navigator-side too) → 403
  * - egress open failures       → mapped by EgressOpenError.code to a valid
  *   browser-facing (status, reason) pair (403 policy_denied, 502 dial_failed,
  *   503 no_ready/active_stream_cap/unknown, 504 timeout) — fail-closed: no
- *   tunnel stream means the browser cannot reach anything
+ *   tunnel stream means the browser cannot reach anything. Port membership
+ *   (443) and the SSRF/public-IP rule are enforced SOLELY by the exclave
+ *   policy dialer at the far end of the tunnel (single owner); this proxy
+ *   forwards every well-formed, authenticated CONNECT to it — there is no
+ *   duplicate port or host check here.
  * - success                   → "HTTP/1.1 200 Connection Established" + pipe
  *
  * The proxy claims one tunnel stream per browser TCP stream via the injected
@@ -43,7 +46,6 @@ import {
   EGRESS_OPEN_STATUS_NO_READY,
   EGRESS_OPEN_STATUS_TIMEOUT,
   EgressOpenError,
-  hostAllowed,
   parseConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
 
@@ -52,10 +54,6 @@ export interface ConnectProxyOptions {
   username: string;
   /** Per-session Basic auth password (random, generated at openSession). */
   password: string;
-  /** Domain allowlist enforced before any CONNECT is sent. */
-  allowlist: string[];
-  /** Allowed destination ports (HTTPS: [443]). */
-  allowedPorts: number[];
   /**
    * Claim one tunnel stream to (host, port) from the session's READY pool.
    * Resolves with the raw duplex pipe or rejects (→ mapped status).
@@ -206,17 +204,6 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
         return;
       }
       const { host, port } = parsed;
-
-      if (!hostAllowed(opts.allowlist, host)) {
-        log({ event: "egress.proxy.denied", reason: "not_allowed", host });
-        fail(403, "Forbidden");
-        return;
-      }
-      if (!opts.allowedPorts.includes(port)) {
-        log({ event: "egress.proxy.denied", reason: "bad_port", host, port });
-        fail(403, "Forbidden");
-        return;
-      }
 
       void (async () => {
         // One settled race with an explicit timer. The timer is cleared

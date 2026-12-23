@@ -363,8 +363,6 @@ export interface OpenSessionInput {
   token: string;
   grantExpiresAt: number;
   hubBootId: string;
-  allowlist: string[];
-  allowedPorts: number[];
   ignoreHTTPSErrors?: boolean;
   /**
    * Per-result size budget in bytes (Hub-derived from the ops frame cap
@@ -445,8 +443,6 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       proxy = await serveConnectProxy({
         username: proxyUsername,
         password: proxyPassword,
-        allowlist: input.allowlist,
-        allowedPorts: input.allowedPorts,
         openStream: (host, port, signal) => ingress.openStream(input.sessionId, host, port, signal),
         openTimeoutMs: OPEN_TIMEOUT_MS,
         // Tag every proxy log line with the session id (never credentials).
@@ -462,8 +458,9 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         throw new NavigatorError("session cancelled during open");
       }
 
-      // geoip is explicitly false: auto-geoip would CONNECT to ip-echo services
-      // through the proxy and fail on the egress allowlist.
+      // geoip is explicitly false: auto-geoip would CONNECT to external
+      // ip-echo services through the session proxy — egress the browser
+      // session never needs (and the exclave dialer would have to police).
       // Bounded launch timeout — a wedged Camoucat launch must not hang the
       // control API forever. The child environment is scrubbed to an
       // allowlist (no control token, no TLS paths, no supervisor secrets)
@@ -1043,11 +1040,11 @@ export interface FillSecretInput {
   ref?: string;
   field?: SecretField;
   /**
-   * The host the Hub validated against the allowlist and the secret's
-   * allowed_domains at fill time. REQUIRED: the navigator re-checks
-   * the live page URL against this host immediately before filling (TOCTOU
-   * protection). The check is unconditional — a fill without expectedHost
-   * is rejected by the DTO before reaching this function.
+   * The live page host the Hub validated at fill time (HTTPS; the
+   * secret's own `allowed_domains` policy is checked Hub-side). REQUIRED:
+   * the navigator re-checks the live page URL against this host immediately
+   * before filling (TOCTOU protection). The check is unconditional — a fill
+   * without expectedHost is rejected by the DTO before reaching this function.
    */
   expectedHost: string;
 }
@@ -1179,9 +1176,8 @@ async function executeFillSecret(
 
 /**
  * TOCTOU host check: the live page URL must be HTTPS on port 443
- * and its hostname must equal the host the Hub validated against the
- * allowlist and the secret's allowed_domains. Fail closed on any mismatch,
- * non-HTTPS, wrong port, or unparseable URL.
+ * and its hostname must equal the host the Hub validated at fill time.
+ * Fail closed on any mismatch, non-HTTPS, wrong port, or unparseable URL.
  */
 function assertLiveHost(page: Page, expectedHost: string): void {
   let liveUrl: URL;

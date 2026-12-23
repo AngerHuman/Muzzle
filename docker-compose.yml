@@ -22,12 +22,11 @@ services:
       # the file: Docker would create a directory at that path.
       # VAULT_SEED_FILE_PATH: "/app/secrets.json"
       # --- Browser feature (disabled by default; see docs/design/navigator.md) ---
-      # When enabling the browser profile, also set:
-      #   MUZZLE_BROWSER_ENABLED: "1"
+      # A configured MUZZLE_NAVIGATOR_URL is itself the enable signal — there
+      # is no separate master switch. When enabling the browser profile, also set:
       #   MUZZLE_NAVIGATOR_URL: "https://navigator:9300"   (P1-20: HTTPS required)
       #   MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN}"
       #   MUZZLE_NAVIGATOR_CA_CERT: "/run/navigator-tls/ca.crt"
-      #   MUZZLE_BROWSER_ALLOWLIST: "example.com"
       #   MUZZLE_BROWSER_EGRESS_INGRESS_HOST: "navigator.example.com"
       #     (the host EXCLAVES dial for the navigator egress ingress :9444 —
       #      must be resolvable by the exclave, not by the Hub)

@@ -4,7 +4,6 @@ import { DEFAULT_EXCLAVE_TCP_PORT, MAX_PORT } from "@muzzle/protocol/vocabulary"
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
-  IsArrayOf,
   IsBlankAsAbsent,
   IsIn,
   IsInt,
@@ -110,9 +109,13 @@ export interface ServerConfig {
   /** `timeoutMs` applied when a sudo request does not carry one; clamped like `SUDO_REQUEST_LIMITS`. */
   sudoDefaultTimeoutMs: number;
   // --- POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm) ---
-  /** Browser feature master switch. Default false: every browser.* op fails closed. */
-  browserEnabled: boolean;
-  /** Base URL of the navigator control API (e.g. http://navigator:9300 or https://navigator:9300). */
+  /**
+   * Base URL of the navigator control API (e.g. http://navigator:9300 or
+   * https://navigator:9300). A configured URL IS the browser-runtime enable
+   * signal (there is no separate master switch): absent URL ⇒ every
+   * browser.* op fails closed; a present URL with missing mandatory pieces
+   * (token, egress ingress endpoint + SPKI pins) fails Hub startup loudly.
+   */
   navigatorUrl?: string;
   /** Shared secret authenticating the Hub -> navigator control channel. */
   navigatorToken?: string;
@@ -120,15 +123,6 @@ export interface ServerConfig {
   navigatorCaCert?: string;
   /** Dev-only opt-in to allow plaintext HTTP navigator URL without CA cert. Default false. */
   browserAllowInsecureNavigator: boolean;
-  /**
-   * Domain allowlist enforced on the navigator proxy, the exclave dialer AND checked Hub-side on navigate. Empty = deny all.
-   * Env entries are validated against the navigator OpenSessionDto bounds
-   * (at most 64 entries, each 1-253 chars after trimming); a list outside
-   * those bounds fails closed to empty with a loud warning.
-   */
-  browserAllowlist: string[];
-  /** Secret keys opted in for browser.fill_secret. Empty = no secret can be filled. */
-  browserOptInSecrets: string[];
   /**
    * Host the EXCLAVE dials for the navigator egress ingress (TLS :9444).
    * Delivered in the browser.open grant; must be resolvable by the exclave,
@@ -454,7 +448,7 @@ function trimmedEnv(raw: string | undefined): string | undefined {
 }
 
 /**
- * CSV env list (allowlist, opt-in keys). A CSV split is a documented
+ * CSV env list (ingress SPKI pins). A CSV split is a documented
  * domain exception (same class as the CORS origin list): it is not a
  * field-shape validation. Entries are trimmed; blanks dropped.
  */
@@ -478,48 +472,6 @@ function spkiPinsEnv(plural: string | undefined, singular: string | undefined): 
   // never as a one-entry list holding an empty string ([""], which app.ts
   // would then reject as a malformed pin at startup with a confusing message).
   return single === undefined || single === "" ? [] : [single];
-}
-
-/**
- * Browser allowlist bounds, mirrored from the navigator's OpenSessionDto
- * (navigator/src/dto.ts `ALLOWLIST_SCOPE`): the Hub delivers this list inside
- * the openSession grant, so a list the navigator would reject — more than 64
- * entries or an entry longer than 253 chars — must never leave the Hub (every
- * browser.open would fail navigator-side with a 422 otherwise).
- */
-const BROWSER_ALLOWLIST_SCOPE = {
-  message: "allowlist must be an array of non-empty hostnames.",
-  maxSize: 64,
-  maxSizeMessage: "allowlist must contain at most 64 entries.",
-  itemTrim: true,
-  itemNonEmpty: true,
-  itemMaxLength: 253,
-  itemMaxLengthMessage: "allowlist entries must be at most 253 characters.",
-} as const;
-
-class BrowserAllowlistDto extends Validator {
-  @IsArrayOf("string", BROWSER_ALLOWLIST_SCOPE)
-  allowlist: string[];
-}
-
-/**
- * `MUZZLE_BROWSER_ALLOWLIST`: CSV split (documented domain exception), then
- * validated against the navigator's allowlist bounds. A list outside those
- * bounds fails CLOSED — empty allowlist denies every host — with a loud
- * warning naming the variable, because silently truncating or dropping
- * entries would hide a misconfiguration the operator needs to fix.
- */
-function allowlistEnv(raw: string | undefined): string[] {
-  const parsed = csvEnv(raw);
-  if (parsed.length === 0) return [];
-  const result = BrowserAllowlistDto.validate({ allowlist: parsed });
-  if (result.ok) return result.value.allowlist;
-  console.warn(
-    `[config] MUZZLE_BROWSER_ALLOWLIST is outside the navigator allowlist bounds ` +
-      `(at most ${BROWSER_ALLOWLIST_SCOPE.maxSize} entries, each 1-${BROWSER_ALLOWLIST_SCOPE.itemMaxLength} chars after trimming): ` +
-      `${result.issues[0]?.message ?? "invalid list"}; denying all browser egress.`,
-  );
-  return [];
 }
 
 // --- documented domain exceptions (AGENTS.md): not DTO shapes ----------------
@@ -691,18 +643,16 @@ export function loadConfig(
     sudoDefaultTimeoutMs:
       overrides.sudoDefaultTimeoutMs ??
       clampedInt(env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS, 60_000, DEFAULT_TIMEOUT_ENV),
-    // POC navigator. Disabled by default; every knob fails closed (empty
-    // allowlist / opt-in list denies everything) so a half-configured enable
-    // cannot leak egress or secrets.
-    browserEnabled: overrides.browserEnabled ?? boolEnv(env.MUZZLE_BROWSER_ENABLED),
+    // POC navigator. A configured MUZZLE_NAVIGATOR_URL is itself the enable
+    // signal (no separate master switch); absent URL ⇒ browser disabled,
+    // fail-closed. A present URL with missing mandatory pieces fails Hub
+    // startup loudly in app.ts.
     navigatorUrl: overrides.navigatorUrl ?? trimmedEnv(env.MUZZLE_NAVIGATOR_URL),
     navigatorToken: overrides.navigatorToken ?? trimmedEnv(env.MUZZLE_NAVIGATOR_TOKEN),
     navigatorCaCert: overrides.navigatorCaCert ?? trimmedEnv(env.MUZZLE_NAVIGATOR_CA_CERT),
     browserAllowInsecureNavigator:
       overrides.browserAllowInsecureNavigator ??
       boolEnv(env.MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR),
-    browserAllowlist: overrides.browserAllowlist ?? allowlistEnv(env.MUZZLE_BROWSER_ALLOWLIST),
-    browserOptInSecrets: overrides.browserOptInSecrets ?? csvEnv(env.MUZZLE_BROWSER_OPT_IN_SECRETS),
     browserEgressIngressHost:
       overrides.browserEgressIngressHost ?? trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_HOST),
     browserEgressIngressPort:

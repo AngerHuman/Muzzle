@@ -3,8 +3,10 @@
  * (`docs/design/navigator.md`).
  *
  * Seven tools wrap the seven Hub ops one-to-one. The Hub owns the session
- * lifecycle, the egress policy (HTTPS/443 + allowlist) and the secret
- * resolution (local vault or external provider); the navigator only ever
+ * lifecycle, target URL shape (HTTPS scheme) and the secret
+ * resolution (local vault or external provider); the exclave policy dialer
+ * is the single owner of port 443 + SSRF/public-IP enforcement on every
+ * CONNECT; the navigator only ever
  * receives the fields a fill needs. The tools themselves ride the same mTLS
  * ops plane as the secrets tools — the only client->navigator traffic in the
  * whole client is the egress DATA path: after `browser.open` the EgressManager
@@ -182,22 +184,25 @@ export class BrowserOpenTool extends Tool {
 }
 
 /**
- * `browser_navigate` — navigate a session to an HTTPS URL. The Hub enforces
- * HTTPS/443 and the domain allowlist before the navigator sees the URL;
- * disallowed hosts answer `not_allowed`.
+ * `browser_navigate` — navigate a session to an HTTPS URL. The Hub validates
+ * the URL shape (https scheme, no credentials) before the navigator sees it.
+ * There is no host allowlist and no Hub-side port check — the exclave policy
+ * dialer is the single owner of port 443 + SSRF/public-IP enforcement on
+ * every egress CONNECT (redirects and subresources included); a refused
+ * CONNECT surfaces back as `not_allowed`.
  */
 export class BrowserNavigateTool extends Tool {
   name = "browser_navigate";
   description =
-    "Navigate a browser session to an https:// URL. The Hub enforces HTTPS/443 and the domain allowlist; " +
-    "disallowed hosts or ports are refused (not_allowed). Returns {url, title} of the final page.";
+    "Navigate a browser session to an https:// URL. Returns {url, title} of the final page. " +
+    "Egress targets are enforced by the exclave policy dialer (HTTPS port 443, public IPs only).";
   inputSchema = {
     type: "object",
     properties: {
       sessionId: { type: "string", description: "Session id from browser_open" },
       url: {
         type: "string",
-        description: "https:// URL to navigate to (must be allowlisted on the Hub)",
+        description: "https:// URL to navigate to",
       },
     },
     required: ["sessionId", "url"],

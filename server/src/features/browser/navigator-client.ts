@@ -9,10 +9,11 @@
  * cookies, no evaluate.
  *
  * openSession carries the session's egress registration (per-session token,
- * grant expiry, Hub boot id, allowlist) — the navigator uses it to
- * authenticate the exclave's phase-1 READY requests on the egress ingress
- * (:9444) and to policy-check the per-session loopback CONNECT proxy. The
- * token never appears in logs or responses.
+ * grant expiry, Hub boot id) — the navigator uses it to authenticate the
+ * exclave's phase-1 READY requests on the egress ingress (:9444). Port
+ * membership (443) and the SSRF/public-IP rule are enforced solely by the
+ * exclave policy dialer at the far end of each tunnel stream. The token never
+ * appears in logs or responses.
  *
  * Secret values cross this channel ONLY inside fillSecret (the fields a fill
  * needs, never the whole secret) and never come back.
@@ -37,8 +38,6 @@ export interface NavigatorSessionOpen {
   token: string;
   grantExpiresAt: number;
   hubBootId: string;
-  allowlist: string[];
-  allowedPorts: number[];
   ignoreHTTPSErrors?: boolean;
   /**
    * Per-result size budget in bytes (ops frame cap minus envelope headroom)
@@ -65,10 +64,11 @@ export interface NavigatorFillSecret {
   ref?: string;
   field?: "username" | "password";
   /**
-   * The host the Hub validated against the allowlist and the secret's
-   * allowed_domains at fill time. REQUIRED: the navigator re-checks
-   * the live page URL against this host immediately before filling (TOCTOU
-   * protection). The navigator DTO rejects requests without it.
+   * The live page host the Hub validated at fill time (HTTPS, and the
+   * secret's own `allowed_domains` policy in the Hub fill policy). REQUIRED:
+   * the navigator re-checks the live page URL against this host immediately
+   * before filling (TOCTOU protection). The navigator DTO rejects requests
+   * without it.
    */
   expectedHost: string;
 }

@@ -83,9 +83,6 @@ class GrantFileDto extends Validator {
   @IsArrayOf("string")
   ingressSpkiPins!: string[];
 
-  @IsArrayOf("string")
-  allowlist!: string[];
-
   @IsArrayOf("number")
   allowedPorts!: number[];
 }
