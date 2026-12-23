@@ -202,6 +202,28 @@ describe("client tools", () => {
     ).rejects.toThrow("muzzle: field must be 1–64 chars");
   });
 
+  test("get_plain_secret rejects a missing, non-string or malformed key before any round-trip", async () => {
+    const tool = new GetPlainSecretTool(api);
+    await expect(tool.execute({})).rejects.toThrow("key must be 1–128 chars");
+    await expect(tool.execute({ key: 42 })).rejects.toThrow("key must be 1–128 chars");
+    await expect(tool.execute({ key: "" })).rejects.toThrow("key must be 1–128 chars");
+    await expect(tool.execute({ key: "bad key!" })).rejects.toThrow("key must be 1–128 chars");
+    await expect(tool.execute({ key: "x".repeat(129) })).rejects.toThrow("key must be 1–128 chars");
+    // A non-object input fails at the root.
+    await expect(tool.execute("not-an-object")).rejects.toThrow("arguments must be an object");
+  });
+
+  test("get_plain_secret rejects unknown keys (strict DTO) before any round-trip", async () => {
+    const tool = new GetPlainSecretTool(api);
+    // A typo'd field name must fail loudly, not silently reveal the default.
+    await expect(tool.execute({ key: "my_token", fiel: "value" })).rejects.toThrow(
+      'Unknown key "fiel"',
+    );
+    await expect(tool.execute({ key: "my_token", extra: 1 })).rejects.toThrow(
+      'Unknown key "extra"',
+    );
+  });
+
   test("inject_secret sends the env map and leaves a non-sensitive field readable", async () => {
     const tool = new InjectSecretTool(api);
     const result = await tool.execute({

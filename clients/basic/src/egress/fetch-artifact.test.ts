@@ -375,6 +375,54 @@ describe("fetchArtifactBytes", () => {
     }
     expect(requests.length).toBe(before); // no dial happened for any of them
   });
+
+  test("a bad mimeType or expiresAt fails closed as bad_descriptor before dialing (no leaks)", async () => {
+    // The shared DTO now owns the whole descriptor shape: a mimeType outside
+    // MEDIA_ARTIFACT_MIME_TYPES or a negative/non-integer expiresAt is
+    // rejected before any dial, and the error never echoes the raw values.
+    answer = { kind: "ok", body: Buffer.from("x") };
+    const before = requests.length;
+    const good = makeDescriptor(Buffer.from("x"));
+    const badDescriptors: Array<Partial<MediaArtifactDescriptor>> = [
+      { mimeType: "text/html" },
+      { mimeType: "image/gif" },
+      { mimeType: 42 as unknown as string },
+      { expiresAt: -1 },
+      { expiresAt: 1.5 },
+      { expiresAt: Number.NaN },
+      { expiresAt: "1800000000000" as unknown as number },
+      { byteLength: 0 },
+      { byteLength: 1.5 },
+      { byteLength: 21 * 1024 * 1024 }, // over the DTO's largest per-artifact cap
+    ];
+    for (const bad of badDescriptors) {
+      const err = await fetchArtifactBytes(makeGrant(), { ...good, ...bad }).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(FetchArtifactError);
+      expect((err as FetchArtifactError).code).toBe("bad_descriptor");
+      expect((err as FetchArtifactError).httpStatus).toBe(0);
+      // No secret/hostile content in the message: only the rule code.
+      expect((err as Error).message).not.toContain(TOKEN);
+      expect((err as Error).message).not.toContain("text/html");
+      expect((err as Error).message).not.toContain("image/gif");
+    }
+    expect(requests.length).toBe(before); // no dial happened for any of them
+  });
+
+  test("an unknown extra key on the descriptor is rejected (strict DTO) before dialing", async () => {
+    answer = { kind: "ok", body: Buffer.from("x") };
+    const before = requests.length;
+    const good = makeDescriptor(Buffer.from("x"));
+    const err = await fetchArtifactBytes(makeGrant(), {
+      ...good,
+      injected: "hostile",
+    } as MediaArtifactDescriptor).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchArtifactError);
+    expect((err as FetchArtifactError).code).toBe("bad_descriptor");
+    expect((err as Error).message).not.toContain("hostile");
+    expect(requests.length).toBe(before);
+  });
 });
 
 describe("EgressManager.fetchArtifact", () => {

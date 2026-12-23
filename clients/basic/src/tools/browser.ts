@@ -235,14 +235,18 @@ class BrowserOpenInputDto extends Validator {
  * browser tool needs. Close the session with `browser_close` when done.
  * Optional `recordVideo: true` (Phase 1) records the session as a .webm
  * artifact finalized at close (bounded quota; discarded if a secret was
- * filled in the session).
+ * filled in the session). `browser_close` returns only its metadata-only
+ * descriptor — the video bytes are never downloaded over MCP and are not
+ * fetchable by the agent; retrieval is operator/admin-only via the Hub
+ * artifact relay during the bounded post-close retention window.
  */
 export class BrowserOpenTool extends Tool {
   name = "browser_open";
   description =
     "Open a browser session on the Hub's navigator (isolated container; browser traffic egresses through THIS exclave over per-stream TLS to the navigator ingress — never through the Hub). " +
     "Returns {sessionId} used by all other browser_* tools. " +
-    "Optional recordVideo:true records the session to a .webm artifact returned by browser_close. " +
+    "Optional recordVideo:true records the session to a .webm artifact; browser_close returns its metadata-only descriptor — " +
+    "the video bytes are NOT downloaded over MCP and not fetchable by the agent (operator/admin retrieval only, via the Hub artifact relay during the bounded post-close retention window). " +
     "Close the session with browser_close when done — sessions hold cookies in RAM until closed.";
   inputSchema = {
     type: "object",
@@ -250,7 +254,7 @@ export class BrowserOpenTool extends Tool {
       recordVideo: {
         type: "boolean",
         description:
-          "Opt-in (default off): record the session as a .webm video artifact (bounded 20 MiB cap within the 25 MiB session quota); the descriptor is returned by browser_close and the bytes are fetched over the direct media path. Suppressed entirely if a secret is filled in the session.",
+          "Opt-in (default off): record the session as a .webm video artifact (bounded 20 MiB cap within the 25 MiB session quota); browser_close returns a metadata-only descriptor — the bytes are not fetchable by the agent over MCP, retrieval is operator-only via the Hub artifact relay during the bounded post-close retention window. Suppressed entirely if a secret is filled in the session.",
       },
     },
   };
@@ -517,13 +521,20 @@ export class BrowserScreenshotTool extends Tool {
 
 /**
  * `browser_close` — destroy the browser context and its cookies. Also accepts
- * already-terminated sessions so local state can always be torn down.
+ * already-terminated sessions so local state can always be torn down. For a
+ * recordVideo session the answer carries a metadata-only recording descriptor
+ * (Phase 1); the video bytes are never downloaded over MCP — retrieval is
+ * operator/admin-only via the Hub artifact relay during the bounded
+ * post-close retention window.
  */
 export class BrowserCloseTool extends Tool {
   name = "browser_close";
   description =
     "Close a browser session and destroy its context (cookies are RAM-only and wiped). " +
-    "Always close sessions when done. Returns {ok: true}.";
+    "Always close sessions when done. Returns {ok: true}; for a recordVideo session it also returns " +
+    "a metadata-only recording descriptor — the video bytes are NOT downloaded over MCP and not " +
+    "fetchable by the agent (operator/admin retrieval only, via the Hub artifact relay during the " +
+    "bounded post-close retention window).";
   inputSchema = {
     type: "object",
     properties: {
@@ -536,8 +547,9 @@ export class BrowserCloseTool extends Tool {
     const validated = SessionIdDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     // The close answer may carry a recording descriptor (metadata only,
-    // Phase 1 recordVideo) — passed through; the bytes stay on the direct
-    // media path.
+    // Phase 1 recordVideo) — passed through to the caller. The video bytes
+    // are never fetched over MCP: retrieval is operator-only via the Hub
+    // artifact relay during the bounded post-close retention window.
     return await this.api.browserClose(validated.value.sessionId);
   }
 }

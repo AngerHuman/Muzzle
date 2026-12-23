@@ -1,11 +1,8 @@
+import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
 import {
   type EgressGrant,
   isEgressAllowedPorts,
-  MEDIA_ARTIFACT_ID_RE,
-  MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_MAX_ARTIFACT_BYTES,
-  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
-  MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
 import type {
@@ -22,14 +19,19 @@ import {
   ArrayMinSize,
   Custom,
   IsArrayOf,
+  IsBoolean,
   IsIn,
   IsInt,
   IsNotEmpty,
+  IsNullable,
+  IsOptional,
   IsString,
   Matches,
   Max,
   Min,
-  STRICT_VALIDATE_OPTIONS,
+  Type,
+  ValidateNested,
+  type ValidationIssue,
   Validator,
 } from "@muzzle/validator";
 import type { ErrorMessage } from "@muzzle/wire";
@@ -48,6 +50,7 @@ import {
   type BrowserChallengeState,
   type BrowserCloseResult,
   type BrowserFillSecretResult,
+  type BrowserFillStatus,
   type BrowserNavigateResult,
   type BrowserOpenParams,
   type BrowserOpenResult,
@@ -761,10 +764,14 @@ function readRetryAfterMs(details: unknown): number {
 
 // --- browser result guards ------------------------------------------------------
 //
-// The browser.open GRANT is structured input, so it is validated with a
-// @muzzle/validator DTO (AGENTS.md) — not handwritten typeof/regex checks.
-// The other wire-answer guards below stay hand-written (documented exception:
-// low-level wire framing).
+// The browser.open GRANT and every browser op RESULT are structured input, so
+// they are validated with @muzzle/validator DTOs (AGENTS.md) — not handwritten
+// typeof/Array.isArray checks. The result DTOs use the DEFAULT options
+// (unknown keys stripped, not rejected): a newer Hub may add fields an older
+// client does not know, and tolerating them is the version-skew contract.
+// Optional fields stay optional for the same reason. The media artifact
+// descriptor keeps its own STRICT DTO (shared, @muzzle/protocol/egress-dto) —
+// a malformed descriptor fails the call closed.
 
 /** Session/exclave id shape (mirrors the navigator's SESSION_ID_RE). */
 const GRANT_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -846,24 +853,55 @@ class EgressGrantDto extends Validator {
   allowedPorts: number[];
 }
 
+/**
+ * The outer `browser.open` result: the sessionId plus the nested egress
+ * grant. The grant rides only inside this internal result — never in MCP
+ * tool results, audit rows or logs.
+ */
+class BrowserOpenResultDto extends Validator {
+  @Matches(GRANT_ID_RE)
+  @IsString()
+  sessionId: string;
+
+  @ValidateNested()
+  @Type(() => EgressGrantDto)
+  grant: EgressGrant;
+}
+
+/**
+ * Map a failed result-DTO validation to the existing error wording: a bad
+ * nested challenge / recording / artifact descriptor keeps its specific
+ * message, everything else is the op's generic "malformed result".
+ */
+function malformedBrowserResult(op: string, issues: readonly ValidationIssue[]): Error {
+  const path = issues[0]?.path ?? "";
+  if (path === "challenge" || path.startsWith("challenge.")) {
+    return new Error("muzzle: browser op returned a malformed challenge state");
+  }
+  if (path === "recording" || path.startsWith("recording.")) {
+    return new Error(`muzzle: browser.${op} returned a malformed recording descriptor`);
+  }
+  if (path === "artifact" || path.startsWith("artifact.")) {
+    return new Error(`muzzle: browser.${op} returned a malformed artifact descriptor`);
+  }
+  return new Error(`muzzle: browser.${op} returned a malformed result`);
+}
+
 function readBrowserOpenResult(result: Record<string, unknown>): {
   sessionId: string;
   grant: EgressGrant;
 } {
   const malformed = new Error("muzzle: browser.open returned a malformed result");
-  if (typeof result.sessionId !== "string" || result.sessionId === "") throw malformed;
-  // The grant rides only inside this internal result — never in MCP tool
-  // results, audit rows or logs.
-  const parsed = EgressGrantDto.validate(result.grant);
+  const parsed = BrowserOpenResultDto.validate(result);
   if (!parsed.ok) throw malformed;
-  const grant = parsed.value;
+  const { sessionId, grant } = parsed.value;
   // The grant must bind the session the outer result names — a mismatched
   // grant is a malformed answer, never a session to dial.
-  if (grant.sessionId !== result.sessionId) throw malformed;
+  if (grant.sessionId !== sessionId) throw malformed;
   // Rebuild the grant field-by-field: nothing beyond the validated shape
   // rides into the EgressManager.
   return {
-    sessionId: result.sessionId,
+    sessionId,
     grant: {
       sessionId: grant.sessionId,
       exclaveId: grant.exclaveId,
@@ -878,123 +916,124 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
   };
 }
 
-function readChallengeState(value: unknown): BrowserChallengeState | undefined {
+/**
+ * Challenge/interstitial state nested in the navigate/snapshot/fill results.
+ * `kind` is REQUIRED but nullable: `detected: true, kind: null` means
+ * UNVERIFIABLE (the scan could not run) — fail-closed, never a false "clean";
+ * an absent kind is malformed. Unknown extra keys are tolerated (version
+ * skew): the default strip options apply.
+ */
+class BrowserChallengeStateDto extends Validator {
+  @IsBoolean()
+  detected: boolean;
+
+  @IsIn(["cloudflare", "anubis", "generic"])
+  @IsNullable()
+  kind: "cloudflare" | "anubis" | "generic" | null;
+}
+
+class BrowserNavigateResultDto extends Validator {
+  @IsString()
+  url: string;
+
+  @IsString()
+  title: string;
+
   // Optional for version skew: an older Hub does not send the field.
-  if (value === undefined) return undefined;
-  if (!isRecord(value) || typeof value.detected !== "boolean") {
-    throw new Error("muzzle: browser op returned a malformed challenge state");
-  }
-  const kind = value.kind;
-  if (kind !== null && kind !== "cloudflare" && kind !== "anubis" && kind !== "generic") {
-    throw new Error("muzzle: browser op returned a malformed challenge state");
-  }
-  return { detected: value.detected, kind };
+  @ValidateNested()
+  @Type(() => BrowserChallengeStateDto)
+  @IsOptional()
+  challenge?: BrowserChallengeState;
 }
 
 function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
-  if (typeof result.url !== "string" || typeof result.title !== "string") {
-    throw new Error("muzzle: browser.navigate returned a malformed result");
-  }
-  const challenge = readChallengeState(result.challenge);
+  const parsed = BrowserNavigateResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("navigate", parsed.issues);
+  const { url, title, challenge } = parsed.value;
   return {
-    url: result.url,
-    title: result.title,
+    url,
+    title,
     ...(challenge !== undefined ? { challenge } : {}),
   };
+}
+
+class BrowserSnapshotResultDto extends Validator {
+  @IsString()
+  snapshot: string;
+
+  // Optional for version skew: an older Hub does not send the field.
+  @ValidateNested()
+  @Type(() => BrowserChallengeStateDto)
+  @IsOptional()
+  challenge?: BrowserChallengeState;
 }
 
 function readBrowserSnapshotResult(result: Record<string, unknown>): BrowserSnapshotResult {
-  if (typeof result.snapshot !== "string") {
-    throw new Error("muzzle: browser.snapshot returned a malformed result");
-  }
-  const challenge = readChallengeState(result.challenge);
+  const parsed = BrowserSnapshotResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("snapshot", parsed.issues);
+  const { snapshot, challenge } = parsed.value;
   return {
-    snapshot: result.snapshot,
+    snapshot,
     ...(challenge !== undefined ? { challenge } : {}),
   };
 }
 
-function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
-  if (typeof result.ok !== "boolean") {
-    throw new Error("muzzle: browser.act returned a malformed result");
-  }
+class BrowserActResultDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
   // Post-action state is optional for version skew (older Hubs answer
   // {ok} only); when present it must be well-formed.
-  const out: BrowserActResult = { ok: result.ok };
-  if (result.url !== undefined) {
-    if (typeof result.url !== "string") {
-      throw new Error("muzzle: browser.act returned a malformed result");
-    }
-    out.url = result.url;
-  }
-  if (result.title !== undefined) {
-    if (typeof result.title !== "string" && result.title !== null) {
-      throw new Error("muzzle: browser.act returned a malformed result");
-    }
-    out.title = result.title;
-  }
-  if (result.urlChanged !== undefined) {
-    if (typeof result.urlChanged !== "boolean") {
-      throw new Error("muzzle: browser.act returned a malformed result");
-    }
-    out.urlChanged = result.urlChanged;
-  }
+  @IsString()
+  @IsOptional()
+  url?: string;
+
+  // string|null when present — a page can have no title.
+  @IsString()
+  @IsNullable()
+  @IsOptional()
+  title?: string | null;
+
+  @IsBoolean()
+  @IsOptional()
+  urlChanged?: boolean;
+}
+
+function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
+  const parsed = BrowserActResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("act", parsed.issues);
+  const { ok, url, title, urlChanged } = parsed.value;
+  const out: BrowserActResult = { ok };
+  if (url !== undefined) out.url = url;
+  if (title !== undefined) out.title = title;
+  if (urlChanged !== undefined) out.urlChanged = urlChanged;
   return out;
+}
+
+class BrowserFillSecretResultDto extends Validator {
+  @IsArrayOf("string")
+  filled: string[];
+
+  // Status/challenge are optional for version skew (older Hubs answer
+  // {filled} only); when present they must be well-formed.
+  @IsIn(["filled", "no_form", "challenge"])
+  @IsOptional()
+  status?: BrowserFillStatus;
+
+  @ValidateNested()
+  @Type(() => BrowserChallengeStateDto)
+  @IsOptional()
+  challenge?: BrowserChallengeState;
 }
 
 function readBrowserFillSecretResult(result: Record<string, unknown>): BrowserFillSecretResult {
-  const filled = result.filled;
-  if (!Array.isArray(filled) || !filled.every((f) => typeof f === "string")) {
-    throw new Error("muzzle: browser.fill_secret returned a malformed result");
-  }
+  const parsed = BrowserFillSecretResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("fill_secret", parsed.issues);
+  const { filled, status, challenge } = parsed.value;
   const out: BrowserFillSecretResult = { filled: [...new Set<string>(filled)] };
-  // Status/challenge are optional for version skew (older Hubs answer
-  // {filled} only); when present they must be well-formed.
-  if (result.status !== undefined) {
-    if (
-      result.status !== "filled" &&
-      result.status !== "no_form" &&
-      result.status !== "challenge"
-    ) {
-      throw new Error("muzzle: browser.fill_secret returned a malformed result");
-    }
-    out.status = result.status;
-  }
-  const challenge = readChallengeState(result.challenge);
+  if (status !== undefined) out.status = status;
   if (challenge !== undefined) out.challenge = challenge;
   return out;
-}
-
-/**
- * The media artifact descriptor inside a browser.screenshot op result —
- * DTO-validated (AGENTS.md): a malformed descriptor fails the call closed
- * instead of being dialed.
- */
-class MediaArtifactDescriptorDto extends Validator {
-  @Matches(MEDIA_ARTIFACT_ID_RE)
-  @IsString()
-  artifactId: string;
-
-  @IsIn([...MEDIA_ARTIFACT_MIME_TYPES])
-  @IsString()
-  mimeType: string;
-
-  // The per-artifact cap is per-MIME (2 MiB images, 20 MiB video/webm); the
-  // DTO bounds by the largest per-artifact cap, the store enforces per MIME.
-  @Max(MEDIA_MAX_VIDEO_ARTIFACT_BYTES)
-  @Min(1)
-  @IsInt()
-  byteLength: number;
-
-  @Matches(MEDIA_SHA256_RE)
-  @IsString()
-  sha256: string;
-
-  @Min(0)
-  @IsInt()
-  expiresAt: number;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 interface ParsedScreenshotResult {
@@ -1003,14 +1042,25 @@ interface ParsedScreenshotResult {
   artifact?: MediaArtifactDescriptor;
 }
 
+/** The legacy inline screenshot answer (Hubs without the direct-media capability). */
+class BrowserScreenshotInlineDto extends Validator {
+  @IsString()
+  imageBase64: string;
+
+  @IsString()
+  mimeType: string;
+}
+
 /**
- * The browser.screenshot answer is a union (wire-framing exception, like the
- * other answer guards in this file): the legacy inline `{imageBase64,
- * mimeType}` for Hubs/clients without the direct-media capability, or an
- * `{artifact: descriptor}` the client fetches over the direct :9444 path.
- * The descriptor itself is DTO-validated.
+ * The browser.screenshot answer is a two-shape union: the legacy inline
+ * `{imageBase64, mimeType}` for Hubs/clients without the direct-media
+ * capability, or an `{artifact: descriptor}` the client fetches over the
+ * direct :9444 path. Both arms are DTO-validated; only the union
+ * discrimination is handwritten. The descriptor keeps the shared STRICT DTO.
  */
 function readBrowserScreenshotResult(result: Record<string, unknown>): ParsedScreenshotResult {
+  // Union discrimination: a record `artifact` key selects the descriptor
+  // answer; anything else falls back to the legacy inline shape.
   if (isRecord(result.artifact)) {
     const parsed = MediaArtifactDescriptorDto.validate(result.artifact);
     if (!parsed.ok) {
@@ -1019,32 +1069,37 @@ function readBrowserScreenshotResult(result: Record<string, unknown>): ParsedScr
     return {
       imageBase64: "",
       mimeType: "",
-      artifact: parsed.value as MediaArtifactDescriptor,
+      artifact: parsed.value,
     };
   }
-  if (typeof result.imageBase64 !== "string" || typeof result.mimeType !== "string") {
+  const parsed = BrowserScreenshotInlineDto.validate(result);
+  if (!parsed.ok) {
     throw new Error("muzzle: browser.screenshot returned a malformed result");
   }
-  return { imageBase64: result.imageBase64, mimeType: result.mimeType };
+  return { imageBase64: parsed.value.imageBase64, mimeType: parsed.value.mimeType };
+}
+
+class BrowserCloseResultDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  /**
+   * Phase 1: an optional recording descriptor (metadata only) rides the
+   * close answer when the session had recordVideo enabled. The nested
+   * descriptor keeps its STRICT unknown-key policy (a malformed descriptor
+   * fails closed), unlike the tolerant outer result shape.
+   */
+  @ValidateNested({ unknownKeys: "reject" })
+  @Type(() => MediaArtifactDescriptorDto)
+  @IsOptional()
+  recording?: MediaArtifactDescriptor;
 }
 
 function readBrowserCloseResult(result: Record<string, unknown>): BrowserCloseResult {
-  if (typeof result.ok !== "boolean") {
-    throw new Error("muzzle: browser.close returned a malformed result");
-  }
-  // Phase 1: an optional recording descriptor (metadata only) rides the
-  // close answer when the session had recordVideo enabled.
-  if (result.recording === undefined) {
-    return { ok: result.ok };
-  }
-  if (!isRecord(result.recording)) {
-    throw new Error("muzzle: browser.close returned a malformed recording descriptor");
-  }
-  const parsed = MediaArtifactDescriptorDto.validate(result.recording);
-  if (!parsed.ok) {
-    throw new Error("muzzle: browser.close returned a malformed recording descriptor");
-  }
-  return { ok: result.ok, recording: parsed.value as MediaArtifactDescriptor };
+  const parsed = BrowserCloseResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("close", parsed.issues);
+  const { ok, recording } = parsed.value;
+  return { ok, ...(recording !== undefined ? { recording } : {}) };
 }
 
 function isSecretSummary(value: unknown): value is SecretSummary {

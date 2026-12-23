@@ -60,6 +60,7 @@ import { createHash, randomUUID, X509Certificate } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
+import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
 import {
   EGRESS_CONNECT_ERROR_STATUS,
   EGRESS_HEADER_ERROR,
@@ -72,8 +73,6 @@ import {
   type EgressGrant,
   formatConnectAuthority,
   formatMediaRangeHeader,
-  MEDIA_ARTIFACT_ID_RE,
-  MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
   mediaArtifactPath,
   mediaMaxArtifactBytes,
@@ -212,31 +211,23 @@ export interface FetchArtifactRangeResult {
 
 /**
  * Validate the descriptor shape before any dial (shared by the whole-artifact
- * and range fetches): artifactId/sha256 shapes, byteLength integer in range,
- * per-MIME cap. Throws a structured FetchArtifactError; never dials on a
- * malformed/hostile descriptor.
+ * and range fetches) with the shared STRICT DTO (AGENTS.md): artifactId/
+ * sha256/mimeType shapes, byteLength integer in range, expiresAt. Returns the
+ * DTO-parsed descriptor. Throws a structured FetchArtifactError; never dials
+ * on a malformed/hostile descriptor. The error message carries only the
+ * failing rule CODE — never the raw field values, so a hostile descriptor
+ * cannot echo its content into logs.
  */
-function validateArtifactDescriptor(artifact: MediaArtifactDescriptor, maxBytes: number): void {
-  if (!MEDIA_ARTIFACT_ID_RE.test(artifact.artifactId)) {
+function validateArtifactDescriptor(artifact: MediaArtifactDescriptor): MediaArtifactDescriptor {
+  const parsed = MediaArtifactDescriptorDto.validate(artifact);
+  if (!parsed.ok) {
     throw new FetchArtifactError(
       "bad_descriptor",
       0,
-      "artifact descriptor has a malformed artifactId",
+      `artifact descriptor is malformed (${parsed.issues[0]?.code ?? "shape"})`,
     );
   }
-  if (!MEDIA_SHA256_RE.test(artifact.sha256)) {
-    throw new FetchArtifactError("bad_descriptor", 0, "artifact descriptor has a malformed sha256");
-  }
-  if (!Number.isInteger(artifact.byteLength) || artifact.byteLength < 1) {
-    throw new FetchArtifactError("bad_descriptor", 0, "artifact descriptor has a bad byteLength");
-  }
-  if (artifact.byteLength > maxBytes) {
-    throw new FetchArtifactError(
-      "oversize",
-      0,
-      `artifact declares ${artifact.byteLength} bytes, over the ${maxBytes}-byte cap`,
-    );
-  }
+  return parsed.value;
 }
 
 /**
@@ -294,14 +285,24 @@ async function fetchArtifactRequest(
   opts: FetchArtifactOptions,
   rangeSpec?: ArtifactRangeSpec,
 ): Promise<FetchArtifactRangeResult> {
-  const maxBytes = opts.maxBytes ?? mediaMaxArtifactBytes(artifact.mimeType);
   // Fail closed BEFORE dialing: the artifactId rides into the request path
   // and the sha256 is a comparison value — both must be well-formed, else a
-  // malformed/hostile descriptor is never dialed (review fix).
-  validateArtifactDescriptor(artifact, maxBytes);
+  // malformed/hostile descriptor is never dialed (review fix). The shared
+  // DTO shape comes first; the per-MIME cap stays domain logic on top of it
+  // (the DTO bounds by the largest per-artifact cap, the fetch enforces the
+  // per-MIME cap).
+  const descriptor = validateArtifactDescriptor(artifact);
+  const maxBytes = opts.maxBytes ?? mediaMaxArtifactBytes(descriptor.mimeType);
+  if (descriptor.byteLength > maxBytes) {
+    throw new FetchArtifactError(
+      "oversize",
+      0,
+      `artifact declares ${descriptor.byteLength} bytes, over the ${maxBytes}-byte cap`,
+    );
+  }
   // Resolve (and locally bound-check) the range before dialing.
   const expected =
-    rangeSpec === undefined ? null : resolveRangeSpec(rangeSpec, artifact.byteLength);
+    rangeSpec === undefined ? null : resolveRangeSpec(rangeSpec, descriptor.byteLength);
   if (Date.now() >= grant.grantExpiresAt) {
     throw new FetchArtifactError("grant_expired", 410);
   }
@@ -323,7 +324,7 @@ async function fetchArtifactRequest(
       // and the real ingress authority rides in the explicit Host header.
       const req = http.request({
         method: "GET",
-        path: mediaArtifactPath(artifact.artifactId),
+        path: mediaArtifactPath(descriptor.artifactId),
         host: `media-${randomUUID()}`,
         port: 1,
         headers: {
@@ -368,7 +369,7 @@ async function fetchArtifactRequest(
           const rEnd = m !== null ? Number(m[2]) : -1;
           const rTotal = m !== null ? Number(m[3]) : -1;
           if (
-            rTotal !== artifact.byteLength ||
+            rTotal !== descriptor.byteLength ||
             rStart !== expected.start ||
             rEnd !== expected.end
           ) {
@@ -384,7 +385,7 @@ async function fetchArtifactRequest(
             return;
           }
           const contentType = res.headers["content-type"];
-          if (contentType !== artifact.mimeType) {
+          if (contentType !== descriptor.mimeType) {
             res.resume();
             fail(new FetchArtifactError("bad_mime", status));
             return;
@@ -418,9 +419,9 @@ async function fetchArtifactRequest(
             }
             // A partial range cannot verify the whole-artifact sha256 — the
             // sha is checked only when the range covers the entire artifact.
-            if (expected.start === 0 && expected.end === artifact.byteLength - 1) {
+            if (expected.start === 0 && expected.end === descriptor.byteLength - 1) {
               const sha256 = createHash("sha256").update(body).digest("hex");
-              if (sha256 !== artifact.sha256) {
+              if (sha256 !== descriptor.sha256) {
                 reject(new FetchArtifactError("sha_mismatch", status));
                 return;
               }
@@ -429,7 +430,7 @@ async function fetchArtifactRequest(
               data: body,
               start: expected.start,
               end: expected.end,
-              total: artifact.byteLength,
+              total: descriptor.byteLength,
             });
           });
           res.on("error", () => {
@@ -446,13 +447,13 @@ async function fetchArtifactRequest(
         // the Range header — in both cases the full body is sha256-verified and
         // a requested range is sliced locally).
         const contentLength = res.headers["content-length"];
-        if (contentLength !== String(artifact.byteLength)) {
+        if (contentLength !== String(descriptor.byteLength)) {
           res.resume();
           fail(new FetchArtifactError("bad_content_length", status));
           return;
         }
         const contentType = res.headers["content-type"];
-        if (contentType !== artifact.mimeType) {
+        if (contentType !== descriptor.mimeType) {
           res.resume();
           fail(new FetchArtifactError("bad_mime", status));
           return;
@@ -478,12 +479,12 @@ async function fetchArtifactRequest(
           settled = true;
           clearTimeout(timer);
           const body = Buffer.concat(chunks);
-          if (body.length !== artifact.byteLength) {
+          if (body.length !== descriptor.byteLength) {
             reject(new FetchArtifactError("bad_length", status));
             return;
           }
           const sha256 = createHash("sha256").update(body).digest("hex");
-          if (sha256 !== artifact.sha256) {
+          if (sha256 !== descriptor.sha256) {
             reject(new FetchArtifactError("sha_mismatch", status));
             return;
           }
@@ -492,15 +493,15 @@ async function fetchArtifactRequest(
               data: body.subarray(expected.start, expected.end + 1),
               start: expected.start,
               end: expected.end,
-              total: artifact.byteLength,
+              total: descriptor.byteLength,
             });
             return;
           }
           resolve({
             data: body,
             start: 0,
-            end: artifact.byteLength - 1,
-            total: artifact.byteLength,
+            end: descriptor.byteLength - 1,
+            total: descriptor.byteLength,
           });
         });
         res.on("error", () => {

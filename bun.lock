@@ -46,6 +46,9 @@
     },
     "packages/protocol": {
       "name": "@muzzle/protocol",
+      "dependencies": {
+        "@muzzle/validator": "workspace:*",
+      },
     },
     "packages/tunnel": {
       "name": "@muzzle/tunnel",

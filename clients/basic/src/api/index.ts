@@ -22,7 +22,7 @@ export type { LoginUri, SecretSummary, SecretSummaryList } from "@muzzle/protoco
 
 export { FIELD_MAX_LENGTH, FIELD_RE };
 
-const FIELD_MESSAGE = `muzzle: field must be 1–${FIELD_MAX_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
+export const FIELD_MESSAGE = `muzzle: field must be 1–${FIELD_MAX_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
 /** The secret field name shape (AGENTS.md: backed by a @muzzle/validator DTO). */
 class FieldNameDto extends Validator {
@@ -141,9 +141,11 @@ export interface BrowserCloseResult {
   ok: boolean;
   /**
    * Phase 1: when the closed session had recordVideo enabled and a recording
-   * materialized, its metadata-only descriptor (never bytes — fetch them over
-   * the direct :9444 media path within the bounded post-close retention
-   * window). Absent otherwise.
+   * materialized, its metadata-only descriptor (never bytes). The MCP agent
+   * does NOT fetch the recording bytes — no MCP tool retrieves artifacts and
+   * the egress tunnel stops at close; retrieval is operator/admin-only via
+   * the Hub artifact relay during the bounded post-close retention window.
+   * Absent otherwise.
    */
   recording?: MediaArtifactDescriptor;
 }

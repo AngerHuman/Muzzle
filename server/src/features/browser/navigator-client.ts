@@ -18,24 +18,14 @@
  * Secret values cross this channel ONLY inside fillSecret (the fields a fill
  * needs, never the whole secret) and never come back.
  */
+
+import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
 import {
   MEDIA_ARTIFACT_ID_RE,
-  MEDIA_ARTIFACT_MIME_TYPES,
-  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_RANGE_HEADER_RE,
-  MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
-import {
-  IsIn,
-  IsInt,
-  IsString,
-  Matches,
-  Max,
-  Min,
-  STRICT_VALIDATE_OPTIONS,
-  Validator,
-} from "@muzzle/validator";
+import { IsString, Matches, STRICT_VALIDATE_OPTIONS, Validator } from "@muzzle/validator";
 import { isRecord } from "../../core/validation";
 
 export class NavigatorError extends Error {
@@ -135,37 +125,10 @@ export interface NavigatorScreenshot {
 /**
  * The media artifact descriptor the navigator returns from
  * `POST /sessions/:id/screenshot-artifact` (Phase 0 binary streaming).
- * Metadata ONLY — never bytes/base64. DTO-validated at this boundary
- * (AGENTS.md): a malformed descriptor fails the op closed instead of
- * reaching the exclave.
+ * Metadata ONLY — never bytes/base64. Validated with the SHARED DTO
+ * (@muzzle/protocol/egress-dto, AGENTS.md): a malformed descriptor fails the
+ * op closed instead of reaching the exclave.
  */
-class MediaArtifactDescriptorDto extends Validator {
-  @Matches(MEDIA_ARTIFACT_ID_RE)
-  @IsString()
-  artifactId: string;
-
-  @IsIn([...MEDIA_ARTIFACT_MIME_TYPES])
-  @IsString()
-  mimeType: string;
-
-  // Per-artifact caps are per-MIME (2 MiB images, 20 MiB video/webm); the DTO
-  // bounds by the largest per-artifact cap, the navigator store enforces per MIME.
-  @Max(MEDIA_MAX_VIDEO_ARTIFACT_BYTES)
-  @Min(1)
-  @IsInt()
-  byteLength: number;
-
-  @Matches(MEDIA_SHA256_RE)
-  @IsString()
-  sha256: string;
-
-  @Min(0)
-  @IsInt()
-  expiresAt: number;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
 export interface NavigatorScreenshotArtifact {
   ok: true;
   artifact: MediaArtifactDescriptor;
@@ -383,7 +346,7 @@ export class NavigatorClient {
         "malformed_response",
       );
     }
-    return { ok: true, artifact: parsed.value as MediaArtifactDescriptor };
+    return { ok: true, artifact: parsed.value };
   }
 
   /**
@@ -411,7 +374,7 @@ export class NavigatorClient {
         "malformed_response",
       );
     }
-    return { ok: true, recording: parsed.value as MediaArtifactDescriptor };
+    return { ok: true, recording: parsed.value };
   }
 
   /**

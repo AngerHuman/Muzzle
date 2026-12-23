@@ -1,5 +1,41 @@
-import { assertValidField } from "../api";
+import { FIELD_RE, KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
+import {
+  type CompileOptions,
+  IsOptional,
+  IsString,
+  Matches,
+  STRICT_VALIDATE_OPTIONS,
+  Validator,
+} from "@muzzle/validator";
+import { FIELD_MESSAGE } from "../api";
 import { Tool } from ".";
+
+const KEY_MESSAGE = `muzzle: key must be 1–${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
+
+/**
+ * The `get_plain_secret` tool input (AGENTS.md: tool input validation goes
+ * through @muzzle/validator, not handwritten `"key" in input` / casts).
+ * STRICT options: unknown keys are rejected — a typo like `fiel` instead of
+ * `field` must fail loudly rather than silently changing which secret field
+ * is revealed. `field` stays optional (text/note secrets reveal their single
+ * `value` field without it); the Hub owns which fields a typed secret
+ * actually has.
+ */
+class GetPlainSecretInputDto extends Validator {
+  @Matches(KEY_RE, KEY_MESSAGE)
+  @IsString(KEY_MESSAGE)
+  key: string;
+
+  @Matches(FIELD_RE, FIELD_MESSAGE)
+  @IsString(FIELD_MESSAGE)
+  @IsOptional()
+  field?: string;
+
+  static override readonly validateOptions: CompileOptions = {
+    ...STRICT_VALIDATE_OPTIONS,
+    rootMessage: "arguments must be an object",
+  };
+}
 
 export class GetPlainSecretTool extends Tool {
   name = "get_plain_secret";
@@ -27,12 +63,12 @@ export class GetPlainSecretTool extends Tool {
     required: ["key"],
   };
 
-  async execute(input: object) {
-    if (!("key" in input)) throw new Error("Key is required");
-    const key = input.key as string;
-    const field =
-      "field" in input && input.field !== undefined ? (input.field as string) : undefined;
-    if (field !== undefined) assertValidField(field);
+  async execute(input: unknown) {
+    const validated = GetPlainSecretInputDto.validate(input);
+    if (!validated.ok) throw new Error(validated.issues[0]?.message ?? "Invalid input.");
+    const { key, field } = validated.value;
+    // The Api layer re-validates the field (assertValidField) as defense in
+    // depth; the Hub owns the final word on which fields a secret has.
     return await this.api.get(key, field);
   }
 }
