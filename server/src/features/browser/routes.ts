@@ -38,9 +38,9 @@
  *   (MEDIA_RELAY_TIMEOUT_MS) that also covers a stalled body, and a downstream
  *   client abort is forwarded upstream.
  *
- * The Muzzle UI screens that would consume this are not implemented yet —
- * this is the secured backend contract a future Phase 2 UI or API client
- * calls (see the header note above).
+ * No Web UI consumer is implemented yet — this is the secured backend
+ * contract for a future Phase 2 UI or API client (operator-authenticated
+ * admin relay; see the header note above).
  */
 import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";

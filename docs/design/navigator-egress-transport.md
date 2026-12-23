@@ -257,5 +257,5 @@ images). These notes are load-bearing for the wire implementation:
 ## References
 
 - Implementation: [navigator.md](navigator.md)
-- Navigator env and runbook: [navigator/README.md](../navigator/README.md)
-- Hub configuration: [server/README.md](../server/README.md) §4
+- Navigator env and runbook: [navigator/README.md](../../navigator/README.md)
+- Hub configuration: [server/README.md](../../server/README.md) §4

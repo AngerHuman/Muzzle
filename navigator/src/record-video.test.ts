@@ -315,7 +315,7 @@ describe("recordVideo opt-in and close-time capture", () => {
   });
 
   test("the retention window ends in a full revoke: 410 on media, 404 on control, store wiped", async () => {
-    process.env.NAVIGATOR_MEDIA_RETENTION_MS = "1000"; // the env DTO clamps to >= 1000 ms
+    process.env.NAVIGATOR_MEDIA_RETENTION_MS = "1000"; // valid range 1000..3600000; out-of-range falls back to default
     const controls: FakeControls = {
       contextOptions: undefined,
       // EBML magic + payload — a stored video must start with the magic bytes.

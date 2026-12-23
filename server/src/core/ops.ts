@@ -264,8 +264,8 @@ function sendComposeErr(
 }
 
 /**
- * Composes several feature ops handlers (vault + sudo) into one, so the hub
- * sees a single handler again:
+ * Composes several feature ops handlers (vault + sudo + update + browser, as
+ * wired in app.ts) into one, so the hub sees a single handler again:
  *
  * - `describe()` advertises the **union** of the handlers' capabilities;
  *   `limits` come from the first handler (the composed features agree on the

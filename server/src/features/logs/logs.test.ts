@@ -266,8 +266,10 @@ describe("capParams", () => {
   });
 
   test("caps by bytes, not UTF-16 units", () => {
-    const cyrillic = { blob: "日本語".repeat(1_400) };
-    const capped = capParams(cyrillic);
+    // Latin-script multibyte (U+1E9E: 3 UTF-8 bytes, 1 UTF-16 unit) — same
+    // byte/unit ratio the test needs, English-only per AGENTS.md.
+    const multibyte = { blob: "ẞ".repeat(1_400) };
+    const capped = capParams(multibyte);
     expect(capped?.truncated).toBe(true);
     expect(bytes(capped?.text ?? "")).toBeLessThanOrEqual(OPS_PARAMS_BYTES);
     expect(bytes(capped?.text ?? "")).toBeGreaterThan(OPS_PARAMS_BYTES / 2);

@@ -205,7 +205,7 @@ function getState() {
         capabilities: helloCapabilities,
         // Lazy posture: re-probed on every handshake, so a SIGHUP (grant-key
         // rotation, policy change) or a reconnect attests with fresh
-        // `pinnedGrantKids`/`policyHash` and the current update state. The
+        // `pinnedGrantKids` and the current update state. The
         // spread satisfies the `Record<string, unknown>` identity type without
         // touching the channel contract.
         posture: async () => ({

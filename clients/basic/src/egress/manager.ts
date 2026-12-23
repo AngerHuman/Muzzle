@@ -123,8 +123,9 @@ export const KEEPALIVE_MS = 30_000;
 export const PHASE1_REQUEST_TIMEOUT_MS = 10_000;
 /**
  * Deadline for one header-only media artifact download (GET
- * /media/artifacts/:id) — the payload is at most 2 MiB over the pinned TLS
- * stream, so this only bounds a wedged ingress.
+ * /media/artifacts/:id) — the payload is bounded by the per-MIME artifact cap
+ * (2 MiB images, 20 MiB video/webm) over the pinned TLS stream, so this only
+ * bounds a wedged ingress.
  */
 export const ARTIFACT_FETCH_TIMEOUT_MS = 30_000;
 
@@ -824,11 +825,12 @@ export class EgressManager {
   }
 
   /**
-   * Download one media artifact (Phase 0: a screenshot) from the navigator
-   * ingress over a fresh per-stream TLS connection with the session grant —
-   * the same dial/SPKI pin/ready semantics as the pool. Validates status,
-   * Content-Length, MIME and sha256 against the descriptor and enforces
-   * maxBytes (default 2 MiB). Returns the raw bytes; failures are structured
+   * Download one media artifact (a screenshot or a recordVideo .webm) from the
+   * navigator ingress over a fresh per-stream TLS connection with the session
+   * grant — the same dial/SPKI pin/ready semantics as the pool. Validates
+   * status, Content-Length, MIME and sha256 against the descriptor and
+   * enforces maxBytes (default: the per-MIME cap — 2 MiB images, 20 MiB
+   * video/webm). Returns the raw bytes; failures are structured
    * FetchArtifactErrors that never leak the token or the bytes. A fatal
    * session verdict on the wire (auth / revoked / grant_expired /
    * boot_id_mismatch) stops the pool, exactly like a phase-1 rejection.

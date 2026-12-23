@@ -430,11 +430,15 @@ export function parseConnectAuthority(authority: string): { host: string; port: 
 // Direct media artifacts over the egress ingress (:9444) — binary streaming
 // Phase 0 (ticket bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq)
 //
-// Media payloads (screenshots today, video/Range in later phases) never ride
-// the JSON control plane and are never relayed by the Hub: the exclave dials
-// the SAME per-stream TLS ingress with the SAME grant and downloads raw bytes
-// with a header-only `GET /media/artifacts/:id`. No binary frames exist in
-// packages/wire; the only control-plane change is the HELLO capability below.
+// Media payloads (screenshots and recordVideo .webm, whole or Range) never
+// ride the JSON control plane, and the agent/exclave direct media path never
+// routes through the Hub: the exclave dials the SAME per-stream TLS ingress
+// with the SAME grant and downloads raw bytes with a header-only
+// `GET /media/artifacts/:id`. (The separate operator-authenticated Hub admin
+// relay — `GET /api/browser/sessions/:sessionId/artifacts/:artifactId`,
+// Phase 1 — does stream artifact bytes to the Web UI; it is not the agent
+// path.) No binary frames exist in packages/wire; the only control-plane
+// change is the HELLO capability below.
 // ---------------------------------------------------------------------------
 
 /**
