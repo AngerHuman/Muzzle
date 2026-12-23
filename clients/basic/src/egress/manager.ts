@@ -73,12 +73,14 @@ import {
   formatConnectAuthority,
   parseConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
+import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import { spkiPinOfCertificate } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
   IsBlankAsAbsent,
   IsIn,
   IsInt,
+  IsOptional,
   IsString,
   Max,
   Min,
@@ -143,6 +145,11 @@ export interface EgressManagerOptions {
   dialTimeoutMs?: number;
   /** Test-only: skip the public-IP rule. Default false. */
   allowPrivateTargets?: boolean;
+  /**
+   * Test-only: skip the EGRESS_ALLOWED_PORTS subset check in the policy
+   * dialer. Default false. Passed through to PolicyDialerOptions.
+   */
+  allowNonEgressPorts?: boolean;
   /** Injected resolver returning ALL A/AAAA answers (tests). */
   resolveAll?: (host: string) => Promise<string[]>;
   /** Structured log sink; event names + ids only, never tokens. */
@@ -251,6 +258,9 @@ export class EgressManager {
       allowedPorts: opts.grant.allowedPorts,
       ...(opts.allowPrivateTargets !== undefined
         ? { allowPrivateTargets: opts.allowPrivateTargets }
+        : {}),
+      ...(opts.allowNonEgressPorts !== undefined
+        ? { allowNonEgressPorts: opts.allowNonEgressPorts }
         : {}),
       dialTimeoutMs: this.dialTimeoutMs,
       ...(opts.resolveAll !== undefined ? { resolveAll: opts.resolveAll } : {}),
@@ -884,10 +894,30 @@ class AllowPrivateEnvDto extends Validator {
   value?: string;
 }
 
+/** NODE_ENV value; only the exact string "production" is the production signal. */
+class NodeEnvDto extends Validator {
+  @IsString()
+  @IsOptional()
+  value?: string;
+}
+
+/** The explicit dev/test harness allowance flag (MUZZLE_ALLOW_INSECURE_KNOBS). */
+class HarnessAllowanceEnvDto extends Validator {
+  @IsIn(["0", "1"])
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: string;
+}
+
 export interface EgressEnvOptions {
   poolSize: number;
   readyTimeoutMs: number;
-  /** Test-only knob; false unless explicitly set to "1". */
+  /**
+   * Test-only knob; false unless explicitly set to "1". REFUSED at startup
+   * under NODE_ENV=production without the explicit harness allowance
+   * (MUZZLE_ALLOW_INSECURE_KNOBS=1) — see @muzzle/protocol/insecure-knobs.
+   */
   allowPrivateTargets: boolean;
 }
 
@@ -895,16 +925,34 @@ export interface EgressEnvOptions {
  * Egress knobs from the process env. MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS is
  * a TEST-ONLY escape hatch (the e2e harness sets it because its target
  * resolves to a private compose address); production never sets it and the
- * default denies every non-public answer.
+ * default denies every non-public answer. The shared production gate
+ * (@muzzle/protocol/insecure-knobs) REFUSES the knob at startup under
+ * NODE_ENV=production unless the explicit dev/test harness allowance
+ * (MUZZLE_ALLOW_INSECURE_KNOBS=1) is set — throwing here fails the client
+ * fast, before any pool dial.
  */
 export function egressOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): EgressEnvOptions {
   const pool = PoolSizeEnvDto.validate({ value: env.MUZZLE_EGRESS_POOL_SIZE });
   const ready = ReadyTimeoutEnvDto.validate({ value: env.MUZZLE_EGRESS_READY_TIMEOUT_MS });
   const priv = AllowPrivateEnvDto.validate({ value: env.MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS });
+  const allowPrivateTargets = priv.ok && priv.value.value === "1";
+  const nodeEnv = NodeEnvDto.validate({ value: env.NODE_ENV });
+  const allowance = HarnessAllowanceEnvDto.validate({
+    value: env[INSECURE_KNOB_ALLOWANCE_ENV],
+  });
+  const refusal = insecureKnobRefusal({
+    knob: "MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS",
+    enabled: allowPrivateTargets,
+    production: nodeEnv.ok && nodeEnv.value.value === "production",
+    allowance: allowance.ok && allowance.value.value === "1",
+  });
+  if (refusal !== null) {
+    throw new Error(refusal);
+  }
   return {
     poolSize: pool.ok && pool.value.value !== undefined ? pool.value.value : DEFAULT_POOL_SIZE,
     readyTimeoutMs:
       ready.ok && ready.value.value !== undefined ? ready.value.value : READY_TIMEOUT_MS,
-    allowPrivateTargets: priv.ok && priv.value.value === "1",
+    allowPrivateTargets,
   };
 }

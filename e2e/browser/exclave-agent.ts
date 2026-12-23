@@ -20,11 +20,18 @@
  *   MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS  TEST-ONLY knob ("1" in this suite
  *                                      because login.poc.test resolves to a
  *                                      private compose address; production
- *                                      never sets it)
+ *                                      never sets it). Production-gated: under
+ *                                      NODE_ENV=production the shared
+ *                                      insecure-knob gate refuses it unless
+ *                                      MUZZLE_ALLOW_INSECURE_KNOBS=1 (the
+ *                                      explicit harness allowance this
+ *                                      suite's compose overlay sets) is also
+ *                                      set.
  */
 import fs from "node:fs";
 import path from "node:path";
 import type { EgressGrant } from "@muzzle/protocol/egress-policy";
+import { isEgressAllowedPorts } from "@muzzle/protocol/egress-policy";
 import {
   ArrayMinSize,
   Custom,
@@ -83,6 +90,14 @@ class GrantFileDto extends Validator {
   @IsArrayOf("string")
   ingressSpkiPins!: string[];
 
+  // SSOT F03: allowedPorts must be a non-empty subset of the shared
+  // EGRESS_ALLOWED_PORTS (HTTPS: [443]) — same predicate the production
+  // client grant DTO uses, so the e2e agent cannot drift from it.
+  @Custom((value: unknown) =>
+    !Array.isArray(value) || isEgressAllowedPorts(value)
+      ? true
+      : "allowedPorts must be a non-empty subset of EGRESS_ALLOWED_PORTS (HTTPS: [443])",
+  )
   @IsArrayOf("number")
   allowedPorts!: number[];
 }

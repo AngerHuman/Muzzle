@@ -1150,8 +1150,17 @@ describe("TcpApi browser egress", () => {
       }
     });
 
-    test("rejects allowedPorts outside 1..65535 or non-integer", async () => {
-      for (const allowedPorts of [[0], [65_536], [443, 70_000], [44.3], "443"]) {
+    test("rejects allowedPorts outside EGRESS_ALLOWED_PORTS (SSOT F03)", async () => {
+      // Subset violations: ports not in the shared HTTPS-only list.
+      for (const allowedPorts of [[80], [443, 80], [8443], [0], [1], [65_536]]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, allowedPorts });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("rejects allowedPorts that are non-integer, non-number, empty or non-array", async () => {
+      for (const allowedPorts of [[44.3], ["443"], [], "443", 443, null]) {
         const { pending, manager } = await openWithGrant({ ...GRANT, allowedPorts });
         await expect(pending).rejects.toThrow("malformed result");
         expect(manager.started).toBe(false);

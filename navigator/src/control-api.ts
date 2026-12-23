@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { readBoundedJsonBody } from "@muzzle/protocol/http-body";
 import type { ValidatorClass } from "@muzzle/validator";
 import {
   ActDto,
@@ -36,10 +37,10 @@ import {
  * Every request (including /health) requires "authorization: Bearer <token>"
  * with token === NAVIGATOR_CONTROL_TOKEN. Bodies are validated with the DTOs in
  * ./dto; log lines carry method/path/status only — never bodies, query
- * strings or tokens.
+ * strings or tokens. Body reading (byte cap + JSON decode) is the shared
+ * @muzzle/protocol/http-body reader — one limit and one error contract with
+ * the Hub's API surface.
  */
-
-const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 
 type GlobalRouteName = "health" | "openSession" | "killAll" | "revokeStale";
 type SessionRouteName =
@@ -116,55 +117,18 @@ function authorize(req: Request, expectedToken: string): boolean {
 type BodyResult<T> = { ok: true; value: T } | { ok: false; response: Response };
 
 async function readValidatedBody<T>(req: Request, Dto: ValidatorClass<T>): Promise<BodyResult<T>> {
-  // Wire framing, not DTO shape (AGENTS.md documented exception): the size cap
-  // and JSON decoding happen here, before the DTO sees the value.
-  const contentLength = req.headers.get("content-length");
-  if (contentLength !== null && Number(contentLength) > MAX_BODY_BYTES) {
-    return { ok: false, response: json(413, { error: "payload_too_large" }) };
+  // The shared reader owns the byte cap and JSON decoding (one contract with
+  // the Hub); this wrapper only maps its error kinds to the control API's
+  // answers and runs the DTO. Auth already ran in handle() — an
+  // unauthenticated request never reaches the body read (401 first).
+  const body = await readBoundedJsonBody(req);
+  if (!body.ok) {
+    return body.error === "payload_too_large"
+      ? { ok: false, response: json(413, { error: "payload_too_large" }) }
+      : { ok: false, response: json(422, { error: "bad_request" }) };
   }
-  // Enforce the size limit WHILE reading the body stream, not
-  // after buffering the entire body. A chunked request with no Content-Length
-  // (or a lying one) must not be able to exhaust memory before the check fires.
-  let text: string;
-  if (req.body === null) {
-    text = "";
-  } else {
-    const reader = req.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value !== undefined) {
-          total += value.length;
-          if (total > MAX_BODY_BYTES) {
-            await reader.cancel().catch(() => {});
-            return { ok: false, response: json(413, { error: "payload_too_large" }) };
-          }
-          chunks.push(value);
-        }
-      }
-    } catch {
-      return { ok: false, response: json(422, { error: "bad_request" }) };
-    }
-    // Assemble the chunks into a single string for JSON parsing.
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.length;
-    }
-    text = new TextDecoder().decode(merged);
-  }
-  let raw: unknown = {};
-  if (text.trim() !== "") {
-    try {
-      raw = JSON.parse(text);
-    } catch {
-      return { ok: false, response: json(422, { error: "bad_request" }) };
-    }
-  }
+  // An empty body reads as {} — the DTO decides whether that is acceptable.
+  const raw: unknown = body.empty ? {} : body.value;
   const parsed = Dto.validate<T>(raw);
   return parsed.ok
     ? { ok: true, value: parsed.value }

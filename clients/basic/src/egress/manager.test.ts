@@ -398,6 +398,7 @@ function makeManager(overrides: {
     grant: overrides.grant ?? ctx.grant,
     poolSize: overrides.poolSize ?? 2,
     allowPrivateTargets: overrides.allowPrivateTargets ?? true, // test-only: target is loopback
+    allowNonEgressPorts: true, // test-only: target is an ephemeral loopback port
     resolveAll: async () => ["127.0.0.1"],
     dialTimeoutMs: 2_000,
     ...(overrides.onStop !== undefined ? { onStop: overrides.onStop } : {}),
@@ -623,6 +624,7 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
       grant: { ...ctx.grant, sessionId },
       poolSize: 1,
       allowPrivateTargets: false,
+      allowNonEgressPorts: true, // test-only: target is an ephemeral loopback port
       resolveAll: async () => ["127.0.0.1"],
       dialTimeoutMs: 2_000,
     });
@@ -899,6 +901,53 @@ describe("egressOptionsFromEnv", () => {
     expect(egressOptionsFromEnv({ MUZZLE_EGRESS_READY_TIMEOUT_MS: "10" }).readyTimeoutMs).toBe(
       READY_TIMEOUT_MS,
     );
+  });
+
+  test("production gate: NODE_ENV=production refuses ALLOW_PRIVATE_TARGETS=1 without the allowance", () => {
+    expect(() =>
+      egressOptionsFromEnv({
+        NODE_ENV: "production",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }),
+    ).toThrow(/MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS/);
+    expect(() =>
+      egressOptionsFromEnv({
+        NODE_ENV: "production",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }),
+    ).toThrow(/MUZZLE_ALLOW_INSECURE_KNOBS/);
+  });
+
+  test("production gate: the explicit harness allowance lifts the production refusal", () => {
+    const opts = egressOptionsFromEnv({
+      NODE_ENV: "production",
+      MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      MUZZLE_ALLOW_INSECURE_KNOBS: "1",
+    });
+    expect(opts.allowPrivateTargets).toBe(true);
+  });
+
+  test("production gate: dev/test modes never refuse the knob", () => {
+    expect(
+      egressOptionsFromEnv({ MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1" }).allowPrivateTargets,
+    ).toBe(true);
+    expect(
+      egressOptionsFromEnv({
+        NODE_ENV: "test",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }).allowPrivateTargets,
+    ).toBe(true);
+    expect(
+      egressOptionsFromEnv({
+        NODE_ENV: "development",
+        MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1",
+      }).allowPrivateTargets,
+    ).toBe(true);
+  });
+
+  test("production gate: production without the knob enabled starts clean", () => {
+    expect(() => egressOptionsFromEnv({ NODE_ENV: "production" })).not.toThrow();
+    expect(egressOptionsFromEnv({ NODE_ENV: "production" }).allowPrivateTargets).toBe(false);
   });
 });
 

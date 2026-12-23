@@ -29,6 +29,7 @@ import { MemorySocket, MemorySocketPair } from "./test-socket";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,
+  ByteSocket,
   DrainAck,
   Enroll,
   EnrollResult,
@@ -234,6 +235,7 @@ interface TestHub {
   evictedCalls: Array<{ id: ExclaveId; oldTunnel: Tunnel; newTunnel: Tunnel }>;
   conflictCalls: Array<{ id: ExclaveId; existingTunnel: Tunnel; challenger: Tunnel }>;
   closedCalls: Array<{ id: ExclaveId; tunnel: Tunnel; info: TunnelCloseInfo }>;
+  admissionFailedCalls: Array<{ id: ExclaveId; tunnel: Tunnel }>;
   conns: Conn[];
   accept(): Conn;
   readonly listenerCloseCalls: number;
@@ -262,6 +264,7 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
   const evictedCalls: TestHub["evictedCalls"] = [];
   const conflictCalls: TestHub["conflictCalls"] = [];
   const closedCalls: TestHub["closedCalls"] = [];
+  const admissionFailedCalls: TestHub["admissionFailedCalls"] = [];
   const conns: Conn[] = [];
   const listenerState = { closeCalls: 0 };
 
@@ -289,10 +292,10 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
       const impl = overrides.auth?.onHello;
       return impl !== undefined ? impl(id, hello, tunnel) : { ok: true, welcome: makeWelcome() };
     },
-    onAttest: async (id, attest) => {
+    onAttest: async (id, attest, tunnel) => {
       counters.onAttest++;
       const impl = overrides.auth?.onAttest;
-      return impl !== undefined ? impl(id, attest) : { ok: true, ready: makeReady() };
+      return impl !== undefined ? impl(id, attest, tunnel) : { ok: true, ready: makeReady() };
     },
   };
   if (overrides.auth?.onEnroll !== undefined) {
@@ -349,6 +352,10 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
       closedCalls.push({ id, tunnel, info });
       overrides.notify?.onClosed?.(id, tunnel, info);
     },
+    onAdmissionFailed: (id, tunnel, peer) => {
+      admissionFailedCalls.push({ id, tunnel });
+      overrides.notify?.onAdmissionFailed?.(id, tunnel, peer);
+    },
   };
 
   const server = createHubServer({
@@ -374,6 +381,7 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
     evictedCalls,
     conflictCalls,
     closedCalls,
+    admissionFailedCalls,
     conns,
     accept,
     get listenerCloseCalls() {
@@ -1272,9 +1280,11 @@ describe("createHubServer", () => {
     await sleep(20); // let the read loop reach admit()
 
     // The dead tunnel must not take the slot, and the host must not hear of
-    // an admission that never happened.
+    // an admission that never happened. F01: onAdmissionFailed fires from
+    // cleanup so the domain discards staged handshake state.
     expect(hub.admittedCalls).toHaveLength(0);
     expect(hub.closedCalls).toHaveLength(0);
+    expect(hub.admissionFailedCalls).toHaveLength(1);
     expect(hub.server.tunnels.size).toBe(0);
 
     await teardown(hub);
@@ -1465,6 +1475,349 @@ describe("createHubServer", () => {
 
     const info = await tunnel?.closed;
     expect(info?.code).toBe(1011);
+
+    await teardown(hub);
+  });
+
+  test("37. F01: a failed READY write never admits the tunnel and fires onAdmissionFailed", async () => {
+    // A socket wrapper that throws on the next write once armed. Arming
+    // inside onAttest makes the READY write fail deterministically while the
+    // tunnel is still open — exercising the `!tunnel.send(ready)` branch in
+    // admit(), not the `tunnel.state !== "open"` early return.
+    class ArmedFailSocket implements ByteSocket {
+      private armed = false;
+      constructor(private readonly inner: ByteSocket) {}
+      arm(): void {
+        this.armed = true;
+      }
+      write(chunk: Uint8Array): number | boolean {
+        if (this.armed) {
+          this.armed = false;
+          throw new Error("simulated socket failure on READY write");
+        }
+        return this.inner.write(chunk);
+      }
+      end(): void {
+        this.inner.end();
+      }
+      terminate(): void {
+        this.inner.terminate();
+      }
+    }
+
+    let captured: ((accepted: AcceptedSocket) => void) | null = null;
+    const listener: HubListener = {
+      listen(onAccepted) {
+        captured = onAccepted;
+        return Promise.resolve({ close: async () => {} });
+      },
+    };
+
+    const pair = new MemorySocketPair();
+    const failSocket = new ArmedFailSocket(pair.socketA);
+    const admitted: Tunnel[] = [];
+    const admissionFailed: Tunnel[] = [];
+    let client: Tunnel | undefined;
+    const received: WireMessage[] = [];
+
+    const auth: HubAuthPort = {
+      resolvePeer: async () => ({ ok: true, exclaveId: "exclave-1" }),
+      onHello: async () => ({ ok: true, welcome: makeWelcome() }),
+      onAttest: async () => {
+        // Arm the socket: the next hub write (the READY frame) will throw,
+        // so tunnel.send(ready) returns false while the tunnel is open.
+        failSocket.arm();
+        return { ok: true, ready: makeReady() };
+      },
+    };
+
+    const server = createHubServer({
+      listener,
+      auth,
+      ops: { onOp: () => {} },
+      notify: {
+        onAdmitted: (_id, tunnel) => {
+          admitted.push(tunnel);
+        },
+        onAdmissionFailed: (_id, tunnel) => {
+          admissionFailed.push(tunnel);
+        },
+      },
+    });
+    await server.listen();
+
+    const acceptCallback = captured as ((accepted: AcceptedSocket) => void) | null;
+    if (acceptCallback === null) throw new Error("listener did not capture the callback");
+    acceptCallback({
+      socket: failSocket,
+      peer: { fingerprint: "fp" },
+      attach(hooks) {
+        // Same wiring as the shared harness: the client tunnel is created
+        // here, inside attach(), with the peer socket.
+        const handle = createTunnel({ socket: pair.socketB });
+        client = handle.tunnel;
+        pair.connect(hooks, handle.hooks);
+        handle.tunnel.start();
+        void (async () => {
+          for await (const msg of handle.tunnel.listen()) {
+            received.push(msg);
+          }
+        })();
+      },
+    });
+
+    await waitFor("client attached", () => client !== undefined);
+    const c = client as Tunnel;
+    c.send(makeHello());
+    await waitFor("welcome arrives", () => received.some((m) => m.type === MESSAGE_TYPE.WELCOME));
+    c.send(makeAttest());
+
+    // The READY write throws inside the kernel's writer → send() returns
+    // false → admit() returns false without admitting → cleanup fires
+    // onAdmissionFailed so the domain discards staged handshake state.
+    await waitFor("onAdmissionFailed fires", () => admissionFailed.length === 1);
+
+    expect(admitted).toHaveLength(0);
+    expect(server.tunnels.size).toBe(0);
+    expect(server.getTunnel("exclave-1")).toBeUndefined();
+
+    c.close(1000, "test done", { hard: true });
+    await server.close();
+  });
+
+  test("37b. F01: a failed READY write on evict-old does NOT evict the incumbent", async () => {
+    // The evict-old branch must send READY before displacing the live tunnel:
+    // a dead challenger socket must not kill a healthy incumbent session.
+    class ArmedFailSocket implements ByteSocket {
+      private armed = false;
+      constructor(private readonly inner: ByteSocket) {}
+      arm(): void {
+        this.armed = true;
+      }
+      write(chunk: Uint8Array): number | boolean {
+        if (this.armed) {
+          this.armed = false;
+          throw new Error("simulated socket failure on READY write");
+        }
+        return this.inner.write(chunk);
+      }
+      end(): void {
+        this.inner.end();
+      }
+      terminate(): void {
+        this.inner.terminate();
+      }
+    }
+
+    let captured: ((accepted: AcceptedSocket) => void) | null = null;
+    const listener: HubListener = {
+      listen(onAccepted) {
+        captured = onAccepted;
+        return Promise.resolve({ close: async () => {} });
+      },
+    };
+
+    const admitted: Tunnel[] = [];
+    const evicted: Array<{ oldTunnel: Tunnel; newTunnel: Tunnel }> = [];
+    const admissionFailed: Tunnel[] = [];
+    let armNextAttest = false;
+    const failSockets: ArmedFailSocket[] = [];
+
+    const auth: HubAuthPort = {
+      resolvePeer: async () => ({ ok: true, exclaveId: "exclave-1" }),
+      onHello: async () => ({ ok: true, welcome: makeWelcome() }),
+      onAttest: async () => {
+        if (armNextAttest) {
+          armNextAttest = false;
+          failSockets[failSockets.length - 1]?.arm();
+        }
+        return { ok: true, ready: makeReady() };
+      },
+    };
+
+    const server = createHubServer({
+      listener,
+      auth,
+      ops: { onOp: () => {} },
+      notify: {
+        onAdmitted: (_id, tunnel) => {
+          admitted.push(tunnel);
+        },
+        onEvicted: (_id, oldTunnel, newTunnel) => {
+          evicted.push({ oldTunnel, newTunnel });
+        },
+        onAdmissionFailed: (_id, tunnel) => {
+          admissionFailed.push(tunnel);
+        },
+      },
+      slotPolicy: "evict-old",
+    });
+    await server.listen();
+
+    const acceptCallback = captured as ((accepted: AcceptedSocket) => void) | null;
+    if (acceptCallback === null) throw new Error("listener did not capture the callback");
+    const accept = acceptCallback;
+
+    function acceptClient(): {
+      client: Promise<Tunnel>;
+      received: WireMessage[];
+    } {
+      const pair = new MemorySocketPair();
+      const failSocket = new ArmedFailSocket(pair.socketA);
+      failSockets.push(failSocket);
+      const received: WireMessage[] = [];
+      let resolveClient!: (t: Tunnel) => void;
+      const client = new Promise<Tunnel>((resolve) => {
+        resolveClient = resolve;
+      });
+      accept({
+        socket: failSocket,
+        peer: { fingerprint: "fp" },
+        attach(hooks) {
+          const handle = createTunnel({ socket: pair.socketB });
+          pair.connect(hooks, handle.hooks);
+          handle.tunnel.start();
+          resolveClient(handle.tunnel);
+          void (async () => {
+            for await (const msg of handle.tunnel.listen()) {
+              received.push(msg);
+            }
+          })();
+        },
+      });
+      return { client, received };
+    }
+
+    // The incumbent connects and is admitted normally.
+    const incumbent = acceptClient();
+    const incumbentClient = await incumbent.client;
+    incumbentClient.send(makeHello());
+    await waitFor("incumbent welcome", () =>
+      incumbent.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    incumbentClient.send(makeAttest());
+    await waitFor("incumbent admitted", () => admitted.length === 1);
+    const incumbentTunnel = server.getTunnel("exclave-1");
+    expect(incumbentTunnel).toBeDefined();
+
+    // The challenger connects; its READY write is armed to fail.
+    armNextAttest = true;
+    const challenger = acceptClient();
+    const challengerClient = await challenger.client;
+    challengerClient.send(makeHello());
+    await waitFor("challenger welcome", () =>
+      challenger.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    challengerClient.send(makeAttest());
+
+    // The challenger's READY write fails: onAdmissionFailed fires for it.
+    await waitFor("challenger admission failed", () => admissionFailed.length === 1);
+
+    // The incumbent must NOT have been evicted: the READY write is the commit
+    // point, and it failed before old.close(4410) could run.
+    expect(evicted).toHaveLength(0);
+    expect(admitted).toHaveLength(1); // only the incumbent
+    expect(server.getTunnel("exclave-1")).toBe(incumbentTunnel);
+    expect(incumbentTunnel?.state).toBe("open");
+    expect(incumbentClient.state).toBe("open");
+
+    incumbentClient.close(1000, "test done", { hard: true });
+    challengerClient.close(1000, "test done", { hard: true });
+    await server.close();
+  });
+
+  test("38. F01: onAdmissionFailed fires for a handshake timeout (never admitted)", async () => {
+    const hub = createTestHub({ server: { handshakeTimeoutMs: 20 } });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    // The peer stays silent: the handshake deadline closes the tunnel.
+    const info = await client.closed;
+    expect(info.code).toBe(4408);
+
+    await waitFor("onAdmissionFailed fires", () => hub.admissionFailedCalls.length === 1);
+    expect(hub.admissionFailedCalls[0]?.id).toBe("exclave-1");
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.closedCalls).toHaveLength(0);
+    expect(hub.server.tunnels.size).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("39. F01: onAdmissionFailed fires for the ephemeral pre-HELLO op path", async () => {
+    const hub = createTestHub({
+      server: { ephemeralOps: ["sudo.execdDownloadToken"] },
+      ops: {
+        onEphemeralOp: (_id, tunnel, op) => {
+          tunnel.send({ type: MESSAGE_TYPE.RESULT, opId: op.opId, result: {}, durationMs: 1 });
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send({ ...makeOp(1), method: "sudo.execdDownloadToken" });
+    const info = await client.closed;
+    expect(info.code).toBe(1000);
+
+    // The ephemeral tunnel resolved an identity but never admitted: cleanup
+    // fires onAdmissionFailed so the domain discards staged state.
+    await waitFor("onAdmissionFailed fires", () => hub.admissionFailedCalls.length === 1);
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.closedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("40. F01: reject-new fires onConflict and onAdmissionFailed (both discard staged state)", async () => {
+    const hub = createTestHub({
+      server: { slotPolicy: "reject-new" },
+    });
+    await hub.server.listen();
+
+    const incumbent = hub.accept();
+    await handshakeToReady(incumbent);
+
+    const challenger = hub.accept();
+    const challengerClient = await clientOf(challenger);
+    challengerClient.send(makeHello());
+    await waitFor("the challenger's welcome arrives", () =>
+      challenger.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    challengerClient.send(makeAttest());
+
+    const info = await challengerClient.closed;
+    expect(info.code).toBe(4409);
+
+    // onConflict fires from admit() (the slot arbitration rejection).
+    expect(hub.conflictCalls).toHaveLength(1);
+    // onAdmissionFailed fires from cleanup() (the tunnel never admitted).
+    // Both notifications let the domain discard staged state idempotently.
+    await waitFor("onAdmissionFailed fires", () => hub.admissionFailedCalls.length === 1);
+    expect(hub.admittedCalls).toHaveLength(1); // only the incumbent
+    expect(hub.server.getTunnel("exclave-1")).toBeDefined();
+
+    await teardown(hub);
+  });
+
+  test("41. F01: a phase violation during handshake fires onAdmissionFailed", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    // ATTEST before HELLO is a phase violation: the tunnel closes 1002
+    // without ever being admitted.
+    client.send(makeAttest());
+    const info = await client.closed;
+    expect(info.code).toBe(1002);
+
+    await waitFor("onAdmissionFailed fires", () => hub.admissionFailedCalls.length === 1);
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.closedCalls).toHaveLength(0);
+    expect(hub.server.tunnels.size).toBe(0);
 
     await teardown(hub);
   });

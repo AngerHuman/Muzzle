@@ -58,7 +58,12 @@ services:
       MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE: "2"
       # Test-only: the login target presents a cert from the e2e CA, which
       # Firefox does not trust; production targets must present valid TLS.
+      # The image sets NODE_ENV=production, so the shared insecure-knob gate
+      # (@muzzle/protocol/insecure-knobs) refuses this knob at startup unless
+      # the explicit harness allowance below is set — this overlay IS that
+      # explicit dev/test harness.
       MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1"
+      MUZZLE_ALLOW_INSECURE_KNOBS: "1"
     volumes:
       # Isolate the test Hub's persistent state (muzzle.db, server certs,
       # artifacts) inside the e2e state dir. Compose merges volumes by
@@ -98,8 +103,11 @@ services:
       MUZZLE_EGRESS_POOL_SIZE: "2"
       # TEST-ONLY knob: login.poc.test resolves to a private compose address
       # (extra_hosts below). Production exclaves never set this — the default
-      # denies every non-public answer (DNS rebinding/SSRF protection).
+      # denies every non-public answer (DNS rebinding/SSRF protection). The
+      # shared insecure-knob gate refuses it under NODE_ENV=production unless
+      # the explicit harness allowance is set; this overlay is that harness.
       MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS: "1"
+      MUZZLE_ALLOW_INSECURE_KNOBS: "1"
     networks:
       egress_net:
         ipv4_address: "${MUZZLE_BROWSER_EXCLAVE_EGRESS_IP:-172.32.0.11}"
