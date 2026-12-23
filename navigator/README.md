@@ -241,15 +241,30 @@ capabilities and cannot read the key material or the supervisor env.
 
 **Browser launch mode — headed on a per-session virtual display**: sessions
 launch Camoucat with `headless: "virtual"` (the camoucore `Headless` type),
-not Firefox's native headless mode, and with `humanize: true` (camoucore
+not Firefox's native headless mode, with `humanize: true` (camoucore
 `HumanizeSetting`: myuri human-like mouse paths/clicks, typing and scroll on
-every input channel, applied driver-side by the launcher). The headed
-display is what makes the humanized mouse path real, and humanized input is
-what lets the agent click anti-bot challenge checkboxes (Cloudflare
+every input channel, applied driver-side by the launcher), and with
+`disable_coop: true` (camoucore `LaunchOptions.disable_coop`: sets the
+Firefox pref `browser.tabs.remote.useCrossOriginOpenerPolicy=false` so
+cross-origin/OOPIF iframes are not isolated into a separate process group
+and synthetic mouse clicks dispatched into them actually register). The
+headed display is what makes the humanized mouse path real, and humanized
+input is what lets the agent click anti-bot challenge checkboxes (Cloudflare
 Turnstile "Verify you are human") itself in the same session — verified
 against the pinned camoucore 0.8.3: aria-ref click/fill/type/press all work
 with humanize enabled, including frame-qualified `fNeN` refs inside
-cross-origin iframes. The launcher (camoucore `virtdisplay.js`)
+cross-origin iframes. `disable_coop: true` is what makes the coordinate
+fallback (`browser_act` `click_at`) work on the Turnstile widget itself:
+with the default COOP the widget runs in a cross-origin/OOPIF iframe and
+synthetic clicks into it never activate the checkbox (Camoucat issue #150;
+ticket bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74 —
+verified on rutracker.org: click_at at the checkbox center + navigate to
+login.php cleared the challenge and the real login form appeared).
+**Trade-off**: camoucore warns that disabling COOP can potentially be
+detected by sophisticated WAFs (a fingerprinting signal) — a deliberate,
+required trade-off for the interactive Turnstile checkbox click; the
+warning is suppressed by the already-set `i_know_what_im_doing: true`.
+The launcher (camoucore `virtdisplay.js`)
 starts one **Xvfb per session inside the supervisor process** (uid 1000 — it
 does NOT go through the uid-split wrapper), resolved via `which Xvfb` on the
 supervisor's PATH and spawned under `setpriv --pdeathsig TERM`, with the
@@ -400,12 +415,18 @@ not the restarts.
   reported as challenge state on navigate/snapshot/fill_secret, and the agent
   completes them itself in the same session via `browser_act` on the
   snapshot refs (the launch runs `humanize: true` — myuri human-like
-  mouse/keyboard/scroll — on the per-session virtual display).
+  mouse/keyboard/scroll — on the per-session virtual display, plus
+  `disable_coop: true` so clicks land in the cross-origin Turnstile
+  iframe — see "Browser launch mode" above for the WAF-detectability
+  trade-off).
 - Duplicate `sessionId` is rejected with a `500 navigator_error` ("duplicate
   session") — the Hub is expected to use unique ids.
 - The launcher's geoip leak warning is not suppressible; the WebRTC/canvas
   warnings are suppressed via `i_know_what_im_doing: true` (accepted trade-off:
   HTTP proxy ⇒ no UDP ⇒ WebRTC/HTTP3 look like a UDP-dropping firewall).
+  The same flag suppresses the `disable_coop` leak warning (accepted
+  trade-off: disabling COOP can potentially be detected by sophisticated
+  WAFs — required for the interactive Turnstile checkbox click, see above).
 - Session model (Hub side): one browser session per exclave by default
   (`MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE=1`, global cap 2 against the
   compose `mem_limit: 6g`). Hub policy or credential changes — secret /

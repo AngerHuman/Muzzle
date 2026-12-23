@@ -9,8 +9,10 @@
  * - grant TTLs beyond the setTimeout 2^31-1 ms limit schedule safely;
  * - revokeStaleHubSessions cancels in-flight opens of an older Hub boot id;
  * - the launch options passed to the Camoucat launcher (headless: "virtual"
- *   — the per-session Xvfb display — and humanize: true — myuri human-like
- *   input on every channel) and the sanitized launcher-failure path.
+ *   — the per-session Xvfb display —, humanize: true — myuri human-like
+ *   input on every channel —, and disable_coop: true — the cross-origin
+ *   iframe / Turnstile checkbox click workaround) and the sanitized
+ *   launcher-failure path.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -686,7 +688,7 @@ describe("revokeStaleHubSessions", () => {
 // ---------------------------------------------------------------------------
 
 describe("browser launch options", () => {
-  test('openSession launches with headless: "virtual" (per-session Xvfb) and humanize: true', async () => {
+  test('openSession launches with headless: "virtual" (per-session Xvfb), humanize: true and disable_coop: true (Turnstile OOPIF click workaround)', async () => {
     const controls: FakeBrowserControls = {
       browserClosed: false,
       contextClosed: false,
@@ -714,10 +716,21 @@ describe("browser launch options", () => {
       // paths/clicks, typing, scroll), driver-side. This is what lets the
       // agent click challenge checkboxes (Cloudflare Turnstile) itself.
       expect(options.humanize).toBe(true);
+      // disable_coop: true — Camoucat sets
+      // browser.tabs.remote.useCrossOriginOpenerPolicy=false so synthetic
+      // mouse clicks land in cross-origin/OOPIF iframes (the Turnstile
+      // checkbox on rutracker.org); ticket
+      // bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74,
+      // Camoucat issue #150. Accepted trade-off: detectable by
+      // sophisticated WAFs (camoucore warning, suppressed by
+      // i_know_what_im_doing below).
+      expect(options.disable_coop).toBe(true);
       // The rest of the launch contract is unchanged: per-session loopback
-      // proxy with random credentials, no geoip, WebRTC blocked.
+      // proxy with random credentials, no geoip, WebRTC blocked, the
+      // warning-suppression flag set.
       expect(options.geoip).toBe(false);
       expect(options.block_webrtc).toBe(true);
+      expect(options.i_know_what_im_doing).toBe(true);
       expect(options.proxy?.server).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
       expect(options.proxy?.username).toBeTruthy();
       expect(options.proxy?.password).toBeTruthy();
