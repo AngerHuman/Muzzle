@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.1](https://github.com/AngerHuman/Muzzle/compare/v0.8.0...v0.8.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* harden persistent browser profiles against round-4 findings ([cfaa126](https://github.com/AngerHuman/Muzzle/commit/cfaa126f80476c67ddaa3835e77a8018925b2076))
+* harden persistent browser profiles against round-4 findings ([061e306](https://github.com/AngerHuman/Muzzle/commit/061e30698e4aff23ef23fe9f9496be8bd7dac27e))
+
 ## [0.8.0](https://github.com/AngerHuman/Muzzle/compare/v0.7.17...v0.8.0) (2026-12-24)
 
 
