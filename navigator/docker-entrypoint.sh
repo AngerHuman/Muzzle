@@ -223,6 +223,19 @@ if [ "$(id -u)" = "0" ]; then
     exit 1
   fi
   real_dir=$(dirname "$real_bin")
+  # Phase 1 persistent profiles: stamp saved profiles with the browser
+  # version so a browser upgrade makes old profiles profile_unrestorable
+  # instead of silently restoring an incompatible profile. Sourced from the
+  # build's version.json ({"version":"159.0","build":"beta.48",...} becomes
+  # "159.0-beta.48"). When unreadable, the navigator skips the version check
+  # (local development) — availability risk, not a security one.
+  if [ -r "$real_dir/version.json" ]; then
+    v=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$real_dir/version.json" | head -n 1)
+    b=$(sed -n 's/.*"build":"\([^"]*\)".*/\1/p' "$real_dir/version.json" | head -n 1)
+    if [ -n "$v" ]; then
+      export NAVIGATOR_BROWSER_VERSION="$v${b:+-$b}"
+    fi
+  fi
   # NOTE: /home/bun is chmod 0711 in the IMAGE (Dockerfile) so the browser
   # uid (1001) can traverse it to exec the real binary and read sibling
   # files — the compose rootfs is read-only, so this cannot be fixed here.
@@ -266,6 +279,28 @@ if [ "$(id -u)" = "0" ]; then
   chown bun:bun /home/bun/.cache/camoucat/fontconfig 2>/dev/null || true
   chmod 1777 /tmp 2>/dev/null || true
   mkdir -p /tmp/.X11-unix 2>/dev/null && chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+fi
+
+# --- Persistent profile volume (Phase 1) -------------------------------------
+# Prepare the dedicated profile volume while still root: chown it to the
+# supervisor uid (bun, 1000). The supervisor's ProfileStore then enforces the
+# 0711 traverse-only mode itself as the directory owner (self-healing on
+# every start), so this block deliberately does NOT chmod: the entrypoint
+# root phase runs with cap_drop: ALL and no CAP_FOWNER, and chmod on a path
+# that is already bun-owned (a fresh named volume inherits the image
+# mountpoint's bun ownership) fails with EPERM — chmod must never be
+# attempted after a chown here. chown -R does not traverse symlinks (GNU
+# default -P), so a planted link inside the volume is never followed. Skipped
+# entirely when NAVIGATOR_PROFILES_DIR is unset (profile opens then fail
+# closed with profile_storage_disabled; ephemeral sessions are unaffected).
+# Best-effort on purpose: the supervisor re-validates ownership/mode at store
+# init and fails closed to profile_storage_disabled, so a volume permission
+# oddity must never take down ephemeral browser sessions.
+if [ "$(id -u)" = "0" ] && [ -n "${NAVIGATOR_PROFILES_DIR:-}" ]; then
+  if ! mkdir -p "$NAVIGATOR_PROFILES_DIR/.staging" \
+    || ! chown -R bun:bun "$NAVIGATOR_PROFILES_DIR"; then
+    echo "WARNING: profile volume prep failed for $NAVIGATOR_PROFILES_DIR; persistent profiles will be disabled (fail-closed)" >&2
+  fi
 fi
 
 # PID 1 reaping (round-2 finding): bun as PID 1 does not reap orphaned

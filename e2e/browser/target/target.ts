@@ -184,7 +184,13 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
           const params = new URLSearchParams(body);
           if (params.get("user") === TEST_USER && params.get("pass") === password) {
             const cookie = `session=${crypto.randomBytes(16).toString("hex")}`;
-            res.setHeader("set-cookie", `${cookie}; HttpOnly; Path=/`);
+            // Max-Age makes this a PERSISTENT cookie: a session cookie (no
+            // Max-Age/Expires) is discarded by Firefox on a clean
+            // launchPersistentContext close, so the Phase 1 profile test
+            // could never restore auth from a saved profile. Ephemeral
+            // sessions discard their whole profile dir on close, so existing
+            // tests are unaffected.
+            res.setHeader("set-cookie", `${cookie}; HttpOnly; Path=/; Max-Age=3600`);
             res.writeHead(302, { location: "/private" });
             res.end();
           } else {
@@ -346,7 +352,8 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
           }
           if (parsed.user === TEST_USER && parsed.pass === password) {
             const cookie = `session=${crypto.randomBytes(16).toString("hex")}`;
-            res.setHeader("set-cookie", `${cookie}; HttpOnly; Path=/`);
+            // Persistent cookie (Max-Age) — see the /login note above.
+            res.setHeader("set-cookie", `${cookie}; HttpOnly; Path=/; Max-Age=3600`);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true }));
           } else {

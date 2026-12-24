@@ -1,3 +1,8 @@
+import {
+  BROWSER_PROFILE_NAME_RE,
+  BROWSER_PROFILE_STATUSES,
+  type BrowserProfileStatus,
+} from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
 import {
   type EgressGrant,
@@ -54,6 +59,8 @@ import {
   type BrowserNavigateResult,
   type BrowserOpenParams,
   type BrowserOpenResult,
+  type BrowserProfileSummary,
+  type BrowserProfilesListResult,
   type BrowserScreenshotResult,
   type BrowserSnapshotResult,
   type InjectResult,
@@ -272,13 +279,15 @@ export class TcpApi extends Api implements UpdateTransport {
   async browserOpen(params: BrowserOpenParams = {}): Promise<BrowserOpenResult> {
     // Browser launch can take many seconds on the navigator side; the open
     // wait is aligned above the Hub's open timeout. `recordVideo` (Phase 1)
-    // is the only optional param; absent keeps browser_open({}) unchanged.
+    // and `profile` (persistent sessions, Phase 1) are the optional params;
+    // absent keeps browser_open({}) unchanged.
     const opParams: Record<string, unknown> = {};
     if (params.recordVideo === true) opParams.recordVideo = true;
+    if (params.profile !== undefined) opParams.profile = params.profile;
     const result = await this.request("browser.open", opParams, {
       timeoutMs: BROWSER_OPEN_OP_TIMEOUT_MS,
     });
-    const { sessionId, grant } = readBrowserOpenResult(result);
+    const { sessionId, grant, profile, profileStatus } = readBrowserOpenResult(result);
 
     // The grant arrives ONLY inside this internal op result — never in MCP
     // tool results, audit rows or logs. Start the egress tunnel and wait for
@@ -333,7 +342,13 @@ export class TcpApi extends Api implements UpdateTransport {
       void this.browserClose(sessionId).catch(() => {});
       throw new Error("muzzle: browser.open: egress tunnel did not become ready");
     }
-    return { sessionId };
+    // The MCP-facing result carries the sessionId plus the profile echo —
+    // never the grant.
+    return {
+      sessionId,
+      ...(profile !== undefined ? { profile } : {}),
+      ...(profileStatus !== undefined ? { profileStatus } : {}),
+    };
   }
 
   async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
@@ -439,6 +454,28 @@ export class TcpApi extends Api implements UpdateTransport {
         this.stopEgress(sessionId, "browser.close");
       }
     }
+  }
+
+  async browserProfilesList(): Promise<BrowserProfilesListResult> {
+    // A pure Hub-side registry read (no navigator round-trip); the standard
+    // browser-op deadline applies.
+    const result = await this.request(
+      "browser.profiles.list",
+      {},
+      {
+        timeoutMs: BROWSER_OP_TIMEOUT_MS,
+      },
+    );
+    return readBrowserProfilesListResult(result);
+  }
+
+  async browserProfileDelete(profile: string): Promise<{ ok: boolean }> {
+    const result = await this.request(
+      "browser.profile.delete",
+      { profile },
+      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
+    );
+    return readBrowserProfileDeleteResult(result);
   }
 
   /** Stop one session's egress tunnel (idempotent). */
@@ -798,8 +835,12 @@ function readRetryAfterMs(details: unknown): number {
 // descriptor keeps its own STRICT DTO (shared, @muzzle/protocol/egress-dto) —
 // a malformed descriptor fails the call closed.
 
-/** Session/exclave id shape (mirrors the navigator's SESSION_ID_RE). */
-const GRANT_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+/**
+ * Session/exclave id shape (mirrors the navigator's SESSION_ID_RE).
+ * Alnum-first: a leading dot would make "."/".." valid ids. Minted ids
+ * (bs_<uuid>, ex_<hex>) start alphanumeric.
+ */
+const GRANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Per-session egress token: 256 bits, hex-encoded (mirrors EGRESS_TOKEN_RE). */
 const GRANT_TOKEN_RE = /^[0-9a-f]{64}$/;
 /** Hub boot id: randomUUID() minted once per Hub process (mirrors HUB_BOOT_ID_RE). */
@@ -881,7 +922,9 @@ class EgressGrantDto extends Validator {
 /**
  * The outer `browser.open` result: the sessionId plus the nested egress
  * grant. The grant rides only inside this internal result — never in MCP
- * tool results, audit rows or logs.
+ * tool results, audit rows or logs. `profile`/`profileStatus` (persistent
+ * sessions, Phase 1) are optional for version skew: an older Hub answers
+ * {sessionId, grant} only.
  */
 class BrowserOpenResultDto extends Validator {
   @Matches(GRANT_ID_RE)
@@ -891,6 +934,15 @@ class BrowserOpenResultDto extends Validator {
   @ValidateNested()
   @Type(() => EgressGrantDto)
   grant: EgressGrant;
+
+  @Matches(BROWSER_PROFILE_NAME_RE)
+  @IsString()
+  @IsOptional()
+  profile?: string;
+
+  @IsIn(BROWSER_PROFILE_STATUSES)
+  @IsOptional()
+  profileStatus?: BrowserProfileStatus;
 }
 
 /**
@@ -915,11 +967,13 @@ function malformedBrowserResult(op: string, issues: readonly ValidationIssue[]):
 function readBrowserOpenResult(result: Record<string, unknown>): {
   sessionId: string;
   grant: EgressGrant;
+  profile?: string;
+  profileStatus?: BrowserProfileStatus;
 } {
   const malformed = new Error("muzzle: browser.open returned a malformed result");
   const parsed = BrowserOpenResultDto.validate(result);
   if (!parsed.ok) throw malformed;
-  const { sessionId, grant } = parsed.value;
+  const { sessionId, grant, profile, profileStatus } = parsed.value;
   // The grant must bind the session the outer result names — a mismatched
   // grant is a malformed answer, never a session to dial.
   if (grant.sessionId !== sessionId) throw malformed;
@@ -938,6 +992,8 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
       ingressSpkiPins: [...grant.ingressSpkiPins],
       allowedPorts: [...grant.allowedPorts],
     },
+    ...(profile !== undefined ? { profile } : {}),
+    ...(profileStatus !== undefined ? { profileStatus } : {}),
   };
 }
 
@@ -1118,13 +1174,80 @@ class BrowserCloseResultDto extends Validator {
   @Type(() => MediaArtifactDescriptorDto)
   @IsOptional()
   recording?: MediaArtifactDescriptor;
+
+  /**
+   * Phase 1 persistent profiles: true when the closed session was bound to
+   * a named profile and its state was saved. Optional for version skew.
+   */
+  @IsBoolean()
+  @IsOptional()
+  profileSaved?: boolean;
 }
 
 function readBrowserCloseResult(result: Record<string, unknown>): BrowserCloseResult {
   const parsed = BrowserCloseResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("close", parsed.issues);
-  const { ok, recording } = parsed.value;
-  return { ok, ...(recording !== undefined ? { recording } : {}) };
+  const { ok, recording, profileSaved } = parsed.value;
+  return {
+    ok,
+    ...(recording !== undefined ? { recording } : {}),
+    ...(profileSaved !== undefined ? { profileSaved } : {}),
+  };
+}
+
+/**
+ * One saved profile inside the `browser.profiles.list` answer. The name
+ * keeps the shared profile-name shape; the timestamps are epoch ms numbers.
+ * Tolerant default options: a newer Hub may add fields per summary.
+ */
+class BrowserProfileSummaryDto extends Validator {
+  @Matches(BROWSER_PROFILE_NAME_RE)
+  @IsString()
+  name: string;
+
+  @Min(0)
+  @IsInt()
+  lastUsedAt: number;
+
+  @Min(0)
+  @IsInt()
+  expiresAt: number;
+
+  @IsBoolean()
+  inUse: boolean;
+}
+
+/** The `browser.profiles.list` answer: `{ profiles: [...] }`. */
+class BrowserProfilesListResultDto extends Validator {
+  @IsArrayOf(() => BrowserProfileSummaryDto)
+  profiles: BrowserProfileSummary[];
+}
+
+function readBrowserProfilesListResult(result: Record<string, unknown>): BrowserProfilesListResult {
+  const parsed = BrowserProfilesListResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("profiles.list", parsed.issues);
+  // Rebuild each summary field-by-field: nothing beyond the validated shape
+  // rides into the MCP tool result.
+  return {
+    profiles: parsed.value.profiles.map((profile) => ({
+      name: profile.name,
+      lastUsedAt: profile.lastUsedAt,
+      expiresAt: profile.expiresAt,
+      inUse: profile.inUse,
+    })),
+  };
+}
+
+/** The `browser.profile.delete` answer: `{ ok: true }`. */
+class BrowserProfileDeleteResultDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+}
+
+function readBrowserProfileDeleteResult(result: Record<string, unknown>): { ok: boolean } {
+  const parsed = BrowserProfileDeleteResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("profile.delete", parsed.issues);
+  return { ok: parsed.value.ok };
 }
 
 function isSecretSummary(value: unknown): value is SecretSummary {

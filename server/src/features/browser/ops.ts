@@ -20,7 +20,12 @@
  * sessions bound to a Hub tunnel session when that tunnel ends.
  */
 import type { Database } from "bun:sqlite";
-import { BROWSER_REF_RE, BrowserActFieldsDto } from "@muzzle/protocol/browser-dto";
+import {
+  BROWSER_REF_RE,
+  BrowserActFieldsDto,
+  BrowserOpenProfileFieldsDto,
+  BrowserProfileNameFieldsDto,
+} from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
   type MediaArtifactDescriptor,
@@ -70,6 +75,8 @@ export const BROWSER_METHODS = [
   "browser.fill_secret",
   "browser.screenshot",
   "browser.close",
+  "browser.profiles.list",
+  "browser.profile.delete",
 ] as const;
 export type BrowserMethod = (typeof BROWSER_METHODS)[number];
 
@@ -109,7 +116,11 @@ type BrowserErrorCode =
   | "upstream_unavailable"
   | "upstream_auth"
   | "upstream_timeout"
-  | "upstream_rate_limited";
+  | "upstream_rate_limited"
+  | "profile_in_use"
+  | "profile_unrestorable"
+  | "profile_quota_exceeded"
+  | "profile_storage_disabled";
 
 // Agent-facing error texts. None of these may contain substrings that MCP
 // client heuristics treat as dead-transport markers (e.g. "session not found",
@@ -164,11 +175,19 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",
   upstream_rate_limited: "External secret source rate-limited the request.",
+  profile_in_use: "Profile is in use by an open browser session; close that session first.",
+  profile_unrestorable:
+    "Stored browser profile could not be restored; delete it with browser_profile_delete and open a new session.",
+  profile_quota_exceeded:
+    "Profile limit reached for this exclave; delete an unused profile with browser_profile_delete first.",
+  profile_storage_disabled: "Persistent browser profiles are disabled on this Hub.",
 };
 
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
 
-const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+// Alnum-first (mirrors the navigator's SESSION_ID_RE): a leading dot would
+// make "."/".." valid ids. Minted session ids (bs_<uuid>) start alphanumeric.
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
 // no C0 control characters or DEL (WHATWG URL parsing would silently strip
 // them, hiding malformed input instead of rejecting it). Keeps in sync with
@@ -185,14 +204,20 @@ class SessionParamsDto extends Validator {
 }
 
 /**
- * `browser.open` params (Phase 1): optional recordVideo opt-in. Absent keeps
- * the existing browser_open({}) behavior unchanged (no recording).
+ * `browser.open` params (Phase 1): optional recordVideo opt-in and optional
+ * persistent `profile` name. The profile field constraint is the SHARED
+ * contract (@muzzle/protocol/browser-dto BrowserOpenProfileFieldsDto) this
+ * class extends, so the Hub and the exclave client tool cannot drift. Absent
+ * fields keep the existing browser_open({}) behavior unchanged.
  */
-class OpenParamsDto extends Validator {
+class OpenParamsDto extends BrowserOpenProfileFieldsDto {
   @IsBoolean()
   @IsOptional()
   recordVideo?: boolean;
+}
 
+/** `browser.profiles.list` params: none (strict empty object). */
+class ProfilesListParamsDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
@@ -492,6 +517,8 @@ function buildDisabledMethods(service: BrowserService | null): Record<BrowserMet
     "browser.fill_secret": disabled,
     "browser.screenshot": disabled,
     "browser.close": disabled,
+    "browser.profiles.list": disabled,
+    "browser.profile.delete": disabled,
   };
 }
 
@@ -524,21 +551,36 @@ function buildMethods(
       if (!ctx.conn.sessionId) {
         return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "no_hub_session" });
       }
-      // Phase 1: optional recordVideo opt-in (DTO-validated; absent = the
-      // existing no-recording behavior).
+      // Phase 1: optional recordVideo opt-in and persistent profile name
+      // (DTO-validated; absent = the existing behavior).
       const openParams = OpenParamsDto.validate(ctx.params);
       if (!openParams.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       try {
-        const { session, grant } = await service.open(
+        const { session, grant, profileStatus } = await service.open(
           ctx.conn.identity.exclaveId,
           ctx.conn.sessionId,
-          { recordVideo: openParams.value.recordVideo === true },
+          {
+            recordVideo: openParams.value.recordVideo === true,
+            ...(openParams.value.profile !== undefined
+              ? { profile: openParams.value.profile }
+              : {}),
+          },
         );
         // The grant rides ONLY inside this internal op result, consumed by
         // the exclave client's TcpApi (which starts the egress tunnel and
         // waits for the first READY before answering). The MCP tool result
         // and the audit row carry only the sessionId — never the token.
-        return sendOk(ctx.conn, ctx.opId, { sessionId: session.sessionId, grant });
+        return sendOk(ctx.conn, ctx.opId, {
+          sessionId: session.sessionId,
+          grant,
+          // Phase 1: profile echo + the navigator's created/restored status.
+          ...(openParams.value.profile !== undefined
+            ? {
+                profile: openParams.value.profile,
+                ...(profileStatus !== undefined ? { profileStatus } : {}),
+              }
+            : {}),
+        });
       } catch (error) {
         return sendServiceError(ctx.conn, ctx.opId, error);
       }
@@ -825,14 +867,54 @@ function buildMethods(
       // result ONLY to clients that advertised browser_direct_media_v1.
       const directMedia =
         ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
-      const outcome = await service.close(params.value.sessionId, "closed by agent");
+      // Phase 1 persistent profile: the agent's EXPLICIT close is the one
+      // path that auto-saves a profile-bound session (saveProfile: true);
+      // every forced close path leaves the default false.
+      const outcome = await service.close(params.value.sessionId, "closed by agent", {
+        saveProfile: true,
+      });
       const recording = outcome !== false ? outcome.recording : null;
+      const profileSaved = outcome !== false && outcome.profileSaved;
       if (recording !== null && directMedia) {
-        const ok = sendOk(ctx.conn, ctx.opId, { ok: true, recording });
+        const ok = sendOk(ctx.conn, ctx.opId, {
+          ok: true,
+          recording,
+          ...(profileSaved ? { profileSaved: true } : {}),
+        });
         ok.audit = new ArtifactObservation(recording, "recording");
         return ok;
       }
-      return sendOk(ctx.conn, ctx.opId, { ok: true });
+      return sendOk(ctx.conn, ctx.opId, {
+        ok: true,
+        ...(profileSaved ? { profileSaved: true } : {}),
+      });
+    },
+
+    "browser.profiles.list": async (_db, ctx) => {
+      // Phase 1: list the CALLING exclave's saved profiles (scoped by the
+      // mTLS identity — one exclave never sees another's profiles).
+      const params = ProfilesListParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      try {
+        const profiles = service.listProfiles(ctx.conn.identity.exclaveId);
+        return sendOk(ctx.conn, ctx.opId, { profiles });
+      } catch (error) {
+        return sendServiceError(ctx.conn, ctx.opId, error);
+      }
+    },
+
+    "browser.profile.delete": async (_db, ctx) => {
+      // Phase 1: delete one of the calling exclave's saved profiles by name.
+      // The profile name constraint is the SHARED contract
+      // (BrowserProfileNameFieldsDto) the exclave tool validates against.
+      const params = BrowserProfileNameFieldsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      try {
+        service.deleteProfile(ctx.conn.identity.exclaveId, params.value.profile);
+        return sendOk(ctx.conn, ctx.opId, { ok: true });
+      } catch (error) {
+        return sendServiceError(ctx.conn, ctx.opId, error);
+      }
     },
   };
 }

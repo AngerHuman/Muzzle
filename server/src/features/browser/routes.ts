@@ -54,7 +54,9 @@ import type { BrowserService } from "./service";
 /** Whole-relay deadline (bounded): a 20 MiB artifact streams well inside this. */
 export const MEDIA_RELAY_TIMEOUT_MS = 120_000;
 
-const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+// Alnum-first (mirrors the navigator's SESSION_ID_RE): a leading dot would
+// make "."/".." valid path segments. Minted ids (bs_<uuid>) start alphanumeric.
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** Path params of the relay route (structured input — DTO, AGENTS.md). */
 class ArtifactPathDto extends Validator {

@@ -70,10 +70,25 @@ export interface ExclaveRouteDeps {
    * (revoke, hard delete, self-update/rollback — each mints or reinstates
    * different client credentials). The composition root force-terminates the
    * affected exclave's browser sessions (global scope for fleet updates).
+   * Phase 1: an exclave-scoped change also cascades to that exclave's
+   * persistent browser profiles (rows + navigator bytes revoked).
    * Awaited by the routes; the composition root never lets it throw into the
    * request path.
+   *
+   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
+   * it is declared inline (not imported) so the exclaves feature never
+   * imports the browser feature (architecture rule: no cross-feature import
+   * cycles) — the composition root's wiring is the type-checked contract.
    */
-  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
+  onBrowserPolicyChanged?: (
+    scope: {
+      exclaveId?: string;
+      secretKey?: string;
+      sourceId?: string;
+      revokeAllProfiles?: boolean;
+    },
+    reason: string,
+  ) => void | Promise<void>;
 }
 
 export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): void {

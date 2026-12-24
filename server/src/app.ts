@@ -21,6 +21,7 @@ import {
   registerAuthRoutes,
 } from "./features/auth";
 import {
+  type BrowserPolicyChangeScope,
   BrowserService,
   createBrowserOpsHandler,
   NavigatorClient,
@@ -34,6 +35,7 @@ import {
 import {
   bindingCountsBySource,
   registerExternalRoutes,
+  secretKeysForSource,
   syncAllSourcesPresence,
   syncSourcePresence,
   unbindAllForSource,
@@ -445,6 +447,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     }
     browserService = new BrowserService({
       config,
+      db,
       navigator: new NavigatorClient(navigatorUrl, navigatorToken, 60_000, {
         caCertPath: config.navigatorCaCert,
         allowInsecure: config.browserAllowInsecureNavigator,
@@ -454,13 +457,15 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
   // Forced termination of browser sessions on browser-relevant policy or
   // credential changes (secret/source/binding edits, exclave revoke/delete/
-  // credential rotation). No-op when the browser feature is disabled.
+  // credential rotation), plus the Phase 1 persistent-profile cascade (the
+  // scope's secretKey/sourceId/exclaveId fields revoke the profiles that
+  // used the affected material). No-op when the browser feature is disabled.
   // Failures are logged, never thrown into the request path — the policy
   // change itself already landed; terminateForPolicyChange always tears down
   // the Hub-side registry entry (fail-closed locally), and the navigator
   // close inside it is best-effort.
   const terminateBrowserSessions = async (
-    scope: { exclaveId?: string },
+    scope: BrowserPolicyChangeScope,
     reason: string,
   ): Promise<void> => {
     if (!browserService) return;
@@ -519,6 +524,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     registry: providers,
     bindingCounts: () => bindingCountsBySource(db),
     onForceUnbind: (sourceId) => unbindAllForSource(db, sourceId),
+    // Snapshot the bound secret keys for the force-delete profile cascade
+    // (the delete removes the secret_bindings rows before the cascade runs).
+    sourceSecretKeys: (sourceId) => secretKeysForSource(db, sourceId),
     // A probe that unlocks a source also reconciles its items immediately,
     // instead of waiting for the next periodic pass.
     onProbeOk: async (sourceId) => {

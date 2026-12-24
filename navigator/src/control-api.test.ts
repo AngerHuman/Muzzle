@@ -518,3 +518,116 @@ describe("revoke-stale", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Phase 1 persistent profiles: profile routes + profile-aware open/close
+// ---------------------------------------------------------------------------
+
+describe("persistent profile routes (Phase 1)", () => {
+  const openBody = {
+    sessionId: "bs_ctrl-profile-1",
+    exclaveId: "ex_ctrl-profile-1",
+    token: "a".repeat(64),
+    grantExpiresAt: Date.now() + 60_000,
+    hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+  };
+
+  test("DELETE /profiles/:id requires auth (401)", async () => {
+    const res = await fetch(`${baseUrl}/profiles/bp_abc`, { method: "DELETE" });
+    expect(res.status).toBe(401);
+  });
+
+  test("DELETE /profiles/:id is best-effort without a store (200, deleted:false)", async () => {
+    // No profile store is configured in this test file: the delete is a
+    // best-effort no-op, never an error (the Hub row is already gone).
+    const res = await fetch(`${baseUrl}/profiles/bp_abc`, {
+      method: "DELETE",
+      headers: auth(),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; deleted: boolean };
+    expect(body).toEqual({ ok: true, deleted: false });
+  });
+
+  test("DELETE /profiles/:id rejects a malformed id (422)", async () => {
+    const res = await fetch(`${baseUrl}/profiles/bad%20id`, {
+      method: "DELETE",
+      headers: auth(),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("POST /profiles/:id is method_not_allowed (405)", async () => {
+    const res = await fetch(`${baseUrl}/profiles/bp_abc`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(405);
+  });
+
+  test("POST /admin/gc-profiles answers the removal count for a valid keep list", async () => {
+    const res = await fetch(`${baseUrl}/admin/gc-profiles`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ keepProfileIds: ["bp_a", "bp_b"] }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; removed: number };
+    expect(body.ok).toBe(true);
+    expect(typeof body.removed).toBe("number");
+  });
+
+  test("POST /admin/gc-profiles rejects malformed keep lists (422)", async () => {
+    for (const body of [
+      { keepProfileIds: "not-an-array" },
+      { keepProfileIds: ["../escape"] },
+      { keepProfileIds: ["ok", 42] },
+      { keepProfileIds: [], extra: true },
+    ]) {
+      const res = await fetch(`${baseUrl}/admin/gc-profiles`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(422);
+    }
+  });
+
+  test("open with a profileId and no configured store fails closed with profile_storage_disabled", async () => {
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ ...openBody, profileId: "bp_abc" }),
+    });
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("profile_storage_disabled");
+  });
+
+  test("open with a malformed profileId is a 422 (strict DTO)", async () => {
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ ...openBody, profileId: "../escape" }),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("close validates the saveProfile body before the session lookup", async () => {
+    const bad = await fetch(`${baseUrl}/sessions/bs_nope/close`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ saveProfile: "yes" }),
+    });
+    expect(bad.status).toBe(422);
+    const unknown = await fetch(`${baseUrl}/sessions/bs_nope/close`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ saveProfile: false }),
+    });
+    expect(unknown.status).toBe(404);
+    const body = (await unknown.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+});

@@ -26,12 +26,27 @@ export interface ExternalRouteDeps {
   /**
    * Called after a browser-relevant credential change (unbinding an
    * external secret removes the value browser.fill_secret would resolve).
-   * Bindings are global, so the scope is global ({}); the composition root
-   * force-terminates affected browser sessions. Deliberately NOT wired to
-   * /api/sources/:id/sync: fill_secret re-resolves the live value at fill
-   * time and fails closed (secret_pending) while an import is stale.
+   * Bindings are global, so the session scope is global ({}); the
+   * composition root force-terminates affected browser sessions. Phase 1:
+   * the secret KEY also scopes the persistent-profile cascade. Deliberately
+   * NOT wired to /api/sources/:id/sync: fill_secret re-resolves the live
+   * value at fill time and fails closed (secret_pending) while an import is
+   * stale.
+   *
+   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
+   * it is declared inline (not imported) so the external feature never
+   * imports the browser feature (architecture rule: no cross-feature import
+   * cycles) — the composition root's wiring is the type-checked contract.
    */
-  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
+  onBrowserPolicyChanged?: (
+    scope: {
+      exclaveId?: string;
+      secretKey?: string;
+      sourceId?: string;
+      revokeAllProfiles?: boolean;
+    },
+    reason: string,
+  ) => void | Promise<void>;
 }
 
 export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps): void {
@@ -70,7 +85,10 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
       const secretId = decodeParam(ctx.params.id);
       const result = unbindSecret(deps.db, secretId);
       deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
-      await deps.onBrowserPolicyChanged?.({}, "external secret unbound");
+      await deps.onBrowserPolicyChanged?.(
+        { secretKey: result.secret.key },
+        "external secret unbound",
+      );
       return json({ secretId: result.secretId });
     },
   });
@@ -81,7 +99,10 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
       const secretId = decodeParam(ctx.params.secretId);
       const result = unbindSecret(deps.db, secretId);
       deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
-      await deps.onBrowserPolicyChanged?.({}, "external secret unbound");
+      await deps.onBrowserPolicyChanged?.(
+        { secretKey: result.secret.key },
+        "external secret unbound",
+      );
       return json({ secretId: result.secretId });
     },
   });

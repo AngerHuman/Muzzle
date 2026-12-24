@@ -105,6 +105,12 @@ class FakeApi extends Api {
   async browserClose(): Promise<never> {
     throw new Error("muzzle: not wired");
   }
+  async browserProfilesList(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserProfileDelete(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
 
   async sudoRequest(params: SudoRequestParams, idempotencyKey: string): Promise<SudoRequestResult> {
     this.requestCalls.push({ params, idempotencyKey });

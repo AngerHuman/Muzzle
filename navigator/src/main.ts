@@ -4,6 +4,7 @@ import { EgressIngress } from "./egress-ingress";
 import { envControlHost, envControlToken, envOptionalPath, envPort } from "./env";
 import { resolveNavigatorKnobEnv } from "./env-knobs";
 import { startPidsGauge } from "./pids-gauge";
+import { ProfileStore } from "./profile-store";
 import {
   CAMOUCAT_ENTRY,
   configureBrowserLaunch,
@@ -12,6 +13,7 @@ import {
   revokeStaleHubSessions,
   setArtifactStore,
   setEgressIngress,
+  setProfileStore,
 } from "./sessions";
 
 /**
@@ -39,6 +41,12 @@ import {
  *                                     uid-split wrapper; set by the entrypoint)
  *   NAVIGATOR_BROWSER_HOME             browser child HOME (set by the
  *                                     entrypoint to the browser uid's home)
+ *   NAVIGATOR_PROFILES_DIR             persistent profile volume root (Phase 1;
+ *                                     unset ⇒ profile opens fail closed with
+ *                                     profile_storage_disabled)
+ *   NAVIGATOR_BROWSER_VERSION          browser version stamped into saved
+ *                                     profiles' meta.json (set by the
+ *                                     entrypoint from the build's version.json)
  *
  * Fail-closed: the navigator REFUSES to start without both TLS key and
  * cert unless NAVIGATOR_ALLOW_INSECURE_HTTP=1 is explicitly set — and that
@@ -155,6 +163,35 @@ try {
 }
 setEgressIngress(ingress);
 setArtifactStore(artifactStore);
+
+// --- Persistent browser profiles (Phase 1) -----------------------------------
+// NAVIGATOR_PROFILES_DIR points at the dedicated persistent volume (compose:
+// the navigator-profiles named volume at /var/lib/navigator/profiles). When
+// unset, profile-bound opens fail closed with profile_storage_disabled —
+// ephemeral sessions are unaffected. NAVIGATOR_BROWSER_VERSION (exported by
+// docker-entrypoint.sh from the camoucat build's version.json) is the version
+// stamped into every saved profile's meta.json; a mismatch on restore makes
+// the profile profile_unrestorable. Empty skips the version check (local dev).
+// Staging leftovers from a hard crash are wiped at startup; the Hub's
+// startup gc-profiles call additionally removes orphaned saved profiles.
+const profilesDir = envOptionalPath(process.env.NAVIGATOR_PROFILES_DIR);
+const browserVersion = envOptionalPath(process.env.NAVIGATOR_BROWSER_VERSION) ?? "";
+if (profilesDir !== undefined) {
+  try {
+    const store = new ProfileStore({ rootDir: profilesDir, browserVersion, log: logLine });
+    store.wipeStaging();
+    setProfileStore(store);
+    logLine({ event: "navigator.profiles_enabled", rootDir: profilesDir });
+  } catch (err) {
+    // Fail closed: a profile volume that cannot be initialized disables
+    // profile opens (profile_storage_disabled) but never prevents the
+    // navigator from serving ephemeral sessions.
+    logLine({
+      event: "navigator.profiles_disabled",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
 
 function startOrExit(
   portNumber: number,

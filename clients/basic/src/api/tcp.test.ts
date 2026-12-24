@@ -867,6 +867,113 @@ describe("TcpApi browser egress", () => {
     expect(manager.stoppedWith).toBeNull();
   });
 
+  test("browserOpen sends the profile param and returns the profile echo", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    const pending = api.browserOpen({ profile: "work" });
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.open");
+    expect(op.params).toEqual({ profile: "work" });
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: {
+          sessionId: GRANT.sessionId,
+          grant: GRANT,
+          profile: "work",
+          profileStatus: "restored",
+        },
+      }),
+    );
+    // The profile echo rides the MCP-facing result; the grant still does not.
+    expect(await pending).toEqual({
+      sessionId: "bs_1",
+      profile: "work",
+      profileStatus: "restored",
+    });
+  });
+
+  test("browserOpen omits the profile param when absent and tolerates its absence in the answer", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    const pending = api.browserOpen({ recordVideo: true });
+    const op = session.lastOp();
+    expect(op.params).toEqual({ recordVideo: true });
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId: GRANT.sessionId, grant: GRANT },
+      }),
+    );
+    // Older Hub / unnamed open: no profile fields, result stays {sessionId}.
+    expect(await pending).toEqual({ sessionId: "bs_1" });
+  });
+
+  test("browserOpen rejects a malformed profile echo (fail closed)", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    for (const extra of [
+      { profile: ".hidden" },
+      { profile: 42 },
+      { profileStatus: "maybe" },
+      { profile: "work", profileStatus: 1 },
+    ]) {
+      const pending = api.browserOpen({ profile: "work" });
+      const op = session.lastOp();
+      session.emitAnswer(
+        OpResult.build({
+          opId: op.opId,
+          durationMs: 1,
+          result: { sessionId: GRANT.sessionId, grant: GRANT, ...extra },
+        }),
+      );
+      await expect(pending).rejects.toThrow("muzzle: browser.open returned a malformed result");
+    }
+  });
+
+  test("browserOpen tolerates unknown extra fields in the answer (newer Hub)", async () => {
+    const session = browserSession();
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+
+    const pending = api.browserOpen({ profile: "work" });
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: {
+          sessionId: GRANT.sessionId,
+          grant: GRANT,
+          profile: "work",
+          profileStatus: "created",
+          futureField: "ignored",
+        },
+      }),
+    );
+    expect(await pending).toEqual({
+      sessionId: "bs_1",
+      profile: "work",
+      profileStatus: "created",
+    });
+  });
+
   test("browserOpen fails closed when the tunnel never becomes ready", async () => {
     const session = browserSession();
     const manager = new FakeManager(false);
@@ -1685,5 +1792,122 @@ describe("browser op result DTO guards (malformed vs version-skew)", () => {
         "muzzle: browser.screenshot returned a malformed result",
       );
     }
+  });
+
+  test("browserClose passes profileSaved through and rejects a non-boolean one", async () => {
+    const { session, api } = apiWithOps(["browser.close"]);
+
+    const saved = api.browserClose("sess-1");
+    answerResult(session, { ok: true, profileSaved: true });
+    await expect(saved).resolves.toEqual({ ok: true, profileSaved: true });
+
+    // Older Hub / unnamed session: no profileSaved, result stays {ok}.
+    const plain = api.browserClose("sess-1");
+    answerResult(session, { ok: true });
+    await expect(plain).resolves.toEqual({ ok: true });
+
+    const bad = api.browserClose("sess-1");
+    answerResult(session, { ok: true, profileSaved: "yes" });
+    await expect(bad).rejects.toThrow("muzzle: browser.close returned a malformed result");
+  });
+
+  test("browserProfilesList sends an empty params object and rebuilds each summary", async () => {
+    const { session, api } = apiWithOps(["browser.profiles.list"]);
+    const pending = api.browserProfilesList();
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.profiles.list");
+    expect(op.params).toEqual({});
+    answerResult(session, {
+      profiles: [
+        {
+          name: "work",
+          lastUsedAt: 1_800_000_000_000,
+          expiresAt: 1_802_592_000_000,
+          inUse: false,
+          futureField: "stripped",
+        },
+        {
+          name: "personal",
+          lastUsedAt: 1_799_000_000_000,
+          expiresAt: 1_801_592_000_000,
+          inUse: true,
+        },
+      ],
+      futureTopLevel: "ignored",
+    });
+    // Field-by-field rebuild: the per-summary extra key is stripped, the
+    // top-level extra key is tolerated (version skew).
+    await expect(pending).resolves.toEqual({
+      profiles: [
+        {
+          name: "work",
+          lastUsedAt: 1_800_000_000_000,
+          expiresAt: 1_802_592_000_000,
+          inUse: false,
+        },
+        {
+          name: "personal",
+          lastUsedAt: 1_799_000_000_000,
+          expiresAt: 1_801_592_000_000,
+          inUse: true,
+        },
+      ],
+    });
+  });
+
+  test("browserProfilesList rejects malformed answers (fail closed)", async () => {
+    const { session, api } = apiWithOps(["browser.profiles.list"]);
+    for (const result of [
+      {},
+      { profiles: "not-an-array" },
+      { profiles: [{ name: "work" }] },
+      {
+        profiles: [{ name: ".hidden", lastUsedAt: 1, expiresAt: 2, inUse: false }],
+      },
+      {
+        profiles: [{ name: "work", lastUsedAt: "yesterday", expiresAt: 2, inUse: false }],
+      },
+      {
+        profiles: [{ name: "work", lastUsedAt: 1, expiresAt: 2, inUse: "no" }],
+      },
+      { profiles: [42] },
+    ]) {
+      const pending = api.browserProfilesList();
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow(
+        "muzzle: browser.profiles.list returned a malformed result",
+      );
+    }
+  });
+
+  test("browserProfileDelete sends the profile name and returns ok", async () => {
+    const { session, api } = apiWithOps(["browser.profile.delete"]);
+    const pending = api.browserProfileDelete("work");
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.profile.delete");
+    expect(op.params).toEqual({ profile: "work" });
+    answerResult(session, { ok: true, futureField: "ignored" });
+    await expect(pending).resolves.toEqual({ ok: true });
+  });
+
+  test("browserProfileDelete rejects a malformed answer and surfaces Hub errors", async () => {
+    const { session, api } = apiWithOps(["browser.profile.delete"]);
+
+    const bad = api.browserProfileDelete("work");
+    answerResult(session, { ok: "yes" });
+    await expect(bad).rejects.toThrow("muzzle: browser.profile.delete returned a malformed result");
+
+    // Hub error codes propagate verbatim (profile_in_use, not_found, ...).
+    const inUse = api.browserProfileDelete("work");
+    const op = session.lastOp();
+    session.emitAnswer(
+      ErrorMessage.build({
+        opId: op.opId,
+        code: "profile_in_use",
+        message: "Profile is bound to a live session; close it first.",
+        retryable: false,
+      }),
+    );
+    await expect(inUse).rejects.toThrow("muzzle: profile_in_use");
   });
 });

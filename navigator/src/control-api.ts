@@ -10,17 +10,22 @@ import type { ValidatorClass } from "@muzzle/validator";
 import {
   ActDto,
   ArtifactIdDto,
+  CloseSessionDto,
   EmptyBodyDto,
   FillSecretDto,
+  GcProfilesDto,
   NavigateDto,
   OpenSessionDto,
+  ProfilePathDto,
   RevokeStaleDto,
   SessionPathDto,
 } from "./dto";
 import {
   act,
   closeSession,
+  deleteSavedProfile,
   fillSecret,
+  gcSavedProfiles,
   getCurrentUrl,
   killAll,
   logLine,
@@ -49,7 +54,7 @@ import {
  * the Hub's API surface.
  */
 
-type GlobalRouteName = "health" | "openSession" | "killAll" | "revokeStale";
+type GlobalRouteName = "health" | "openSession" | "killAll" | "revokeStale" | "gcProfiles";
 type SessionRouteName =
   | "navigate"
   | "snapshot"
@@ -61,12 +66,15 @@ type SessionRouteName =
   | "getUrl";
 /** GET /sessions/:sessionId/artifacts/:artifactId — Hub-only artifact relay. */
 type ArtifactRouteName = "artifact";
-type RouteName = GlobalRouteName | SessionRouteName | ArtifactRouteName;
+/** DELETE /profiles/:profileId — Hub-driven saved-profile delete (Phase 1). */
+type ProfileRouteName = "deleteProfile";
+type RouteName = GlobalRouteName | SessionRouteName | ArtifactRouteName | ProfileRouteName;
 
 type MatchedRoute =
   | { name: GlobalRouteName; sessionId: null }
   | { name: SessionRouteName; sessionId: string }
-  | { name: ArtifactRouteName; sessionId: string; artifactId: string };
+  | { name: ArtifactRouteName; sessionId: string; artifactId: string }
+  | { name: ProfileRouteName; sessionId: null; profileId: string };
 
 const ROUTE_METHODS: Record<RouteName, string> = {
   health: "GET",
@@ -81,7 +89,9 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   getUrl: "POST",
   killAll: "POST",
   revokeStale: "POST",
+  gcProfiles: "POST",
   artifact: "GET",
+  deleteProfile: "DELETE",
 };
 
 const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
@@ -100,6 +110,16 @@ function matchRoute(pathname: string): MatchedRoute | null {
   if (pathname === "/sessions") return { name: "openSession", sessionId: null };
   if (pathname === "/admin/kill") return { name: "killAll", sessionId: null };
   if (pathname === "/admin/revoke-stale") return { name: "revokeStale", sessionId: null };
+  // Phase 1: Hub startup orphan GC for saved profiles.
+  if (pathname === "/admin/gc-profiles") return { name: "gcProfiles", sessionId: null };
+  // Phase 1: Hub-driven saved-profile delete (secret/exclave cascades,
+  // browser_profile_delete). DELETE /profiles/:profileId.
+  const profileMatch = /^\/profiles\/([^/]+)$/.exec(pathname);
+  if (profileMatch !== null) {
+    const profileId = profileMatch[1];
+    if (profileId === undefined) return null;
+    return { name: "deleteProfile", sessionId: null, profileId };
+  }
   const match = /^\/sessions\/([^/]+)\/([a-z-]+)$/.exec(pathname);
   if (match !== null) {
     const rawId = match[1];
@@ -211,8 +231,13 @@ async function handle(
       case "openSession": {
         const body = await readValidatedBody(req, OpenSessionDto);
         if (!body.ok) return body.response;
-        await openSession(body.value);
-        return json(201, { ok: true, sessionId: body.value.sessionId });
+        const result = await openSession(body.value);
+        return json(201, {
+          ok: true,
+          sessionId: body.value.sessionId,
+          // Phase 1: a profile-bound open answers its restore status.
+          ...(result.profileStatus !== undefined ? { profileStatus: result.profileStatus } : {}),
+        });
       }
       case "navigate": {
         const body = await readValidatedBody(req, NavigateDto);
@@ -284,14 +309,22 @@ async function handle(
         return json(200, { ok: true, url });
       }
       case "closeSession": {
-        const body = await readValidatedBody(req, EmptyBodyDto);
+        // Phase 1: the close body carries saveProfile — FAIL-CLOSED: absent
+        // reads as no save. The Hub always sends an explicit value (true
+        // only for the agent's explicit browser.close, which auto-saves a
+        // profile-bound session; false for every forced path).
+        const body = await readValidatedBody(req, CloseSessionDto);
         if (!body.ok) return body.response;
         // Phase 1: the close answer carries the finalized recording
-        // descriptor (metadata only) when the session recorded video.
-        const result = await closeSession(route.sessionId);
+        // descriptor (metadata only) when the session recorded video, and
+        // profileSaved when a profile-bound session was committed back.
+        const result = await closeSession(route.sessionId, {
+          ...(body.value.saveProfile !== undefined ? { saveProfile: body.value.saveProfile } : {}),
+        });
         return json(200, {
           ok: true,
           ...(result.recording !== null ? { recording: result.recording } : {}),
+          ...(result.profileSaved ? { profileSaved: true } : {}),
         });
       }
       case "artifact": {
@@ -381,6 +414,37 @@ async function handle(
         if (!body.ok) return body.response;
         const closed = await revokeStale(body.value.hubBootId);
         return json(200, { ok: true, revoked: closed });
+      }
+      case "gcProfiles": {
+        // Phase 1: Hub startup orphan GC — delete every saved profile not in
+        // the Hub's live list and wipe .staging leftovers. Live and
+        // in-flight sessions are always protected (gcSavedProfiles passes
+        // their ids through to the store).
+        const body = await readValidatedBody(req, GcProfilesDto);
+        if (!body.ok) return body.response;
+        const removed = gcSavedProfiles(body.value.keepProfileIds);
+        logLine({
+          event: "profiles.gc",
+          removed: removed.removedProfiles.length,
+        });
+        return json(200, { ok: true, removed: removed.removedProfiles.length });
+      }
+      case "deleteProfile": {
+        // Phase 1: Hub-driven saved-profile delete (secret/exclave cascade,
+        // browser_profile_delete). Best-effort by construction: the Hub
+        // has already deleted its registry row (fail-closed), so an absent
+        // profile is not an error here.
+        const parsedId = ProfilePathDto.validate({ profileId: route.profileId });
+        if (!parsedId.ok) {
+          return json(422, { error: "bad_request" });
+        }
+        const deleted = deleteSavedProfile(parsedId.value.profileId);
+        logLine({
+          event: "profiles.delete",
+          profileId: parsedId.value.profileId,
+          deleted,
+        });
+        return json(200, { ok: true, deleted });
       }
     }
   } catch (err) {

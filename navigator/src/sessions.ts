@@ -39,6 +39,7 @@ import {
 } from "./editable-content";
 import { EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
 import { isBrowserChromeShortcut, isNativePickerInputType } from "./native-ui";
+import { type PreparedProfile, ProfileStore, ProfileStoreError } from "./profile-store";
 import {
   installClosedShadowRegistry,
   type RevealScanRequest,
@@ -301,9 +302,49 @@ export interface CamoucatLaunchOptions {
   env?: Record<string, string>;
   /** Custom browser executable (the uid-split wrapper in compose). */
   executable_path?: string;
+  /**
+   * Phase 1 persistent profile (mirrors camoucore's persistent-context
+   * launch options): launch with a PERSISTENT context rooted at
+   * user_data_dir instead of a fresh ephemeral profile. The dir is the
+   * session's .staging/<sessionId> on the persistent profile volume; a
+   * normal close saves it back to the saved profile. Only set together.
+   */
+  persistent_context?: boolean;
+  user_data_dir?: string;
+  /**
+   * The fingerprint object persisted in the profile's meta.json and reused
+   * on every restore (fingerprint continuity across sessions). Opaque to
+   * the navigator — generated once at profile creation, passed through to
+   * the launcher.
+   */
+  fingerprint?: Record<string, unknown>;
+  /**
+   * recordVideo for a PERSISTENT context (Playwright takes it as a launch
+   * option there, not a newContext option). Only set when
+   * persistent_context is set; ephemeral sessions keep passing recordVideo
+   * to newContext exactly as before.
+   */
+  recordVideo?: { dir: string; size: { width: number; height: number } };
+  /**
+   * Passed through to the launcher (camoucore forwards unknown options to
+   * Playwright). For a PERSISTENT context this is the only way to set it —
+   * the context is created by the launch itself, so newContext options do
+   * not apply. Ephemeral sessions keep passing it to newContext.
+   */
+  ignoreHTTPSErrors?: boolean;
 }
 
-export type CamoucatLauncher = (options: CamoucatLaunchOptions) => Promise<Browser>;
+/**
+ * camoucore's Camoucat returns a Browser for a normal launch but the
+ * BrowserContext DIRECTLY for persistent_context: true (it calls
+ * playwright.launchPersistentContext and wraps THAT context's close to tear
+ * down the virtual display — sync_api.d.ts: `Camoucat(options & {
+ * persistent_context: true }): Promise<BrowserContext>`). Callers must handle
+ * both shapes; a persistent handle has no .contexts()/.newContext().
+ */
+export type CamoucatLauncher = (
+  options: CamoucatLaunchOptions,
+) => Promise<Browser | BrowserContext>;
 
 // ESM-only package: a bare specifier resolves when the navigator cwd contains
 // node_modules; an absolute path works too (ESM ignores NODE_PATH).
@@ -375,7 +416,13 @@ export function logLine(fields: Record<string, unknown>): void {
 }
 
 interface Session {
-  browser: Browser;
+  /**
+   * The launched Browser — NULL for persistent-profile sessions: camoucore
+   * returns the persistent BrowserContext directly (it owns the browser
+   * process; context.close() closes browser + virtual display), so there is
+   * no separate Browser handle to close.
+   */
+  browser: Browser | null;
   context: BrowserContext;
   page: Page;
   /** The per-session loopback CONNECT proxy (stopped at closeSession). */
@@ -471,6 +518,16 @@ interface Session {
    * secret on video (ticket secret-leak risk note). Never logged with values.
    */
   recordingSuppressed: boolean;
+  /**
+   * Phase 1 persistent profile: the Hub-minted profile id this session is
+   * bound to (null for ephemeral sessions). The staging dir holds the live
+   * user_data_dir; a normal close commits it back to the saved profile,
+   * every forced path discards it.
+   */
+  profileId: string | null;
+  profileStagingDir: string | null;
+  /** The fingerprint object passed at launch (persisted on commit). */
+  profileFingerprint: Record<string, unknown> | null;
 }
 
 const sessions = new Map<string, Session>();
@@ -523,6 +580,56 @@ export function setArtifactStore(store: ArtifactStore | null): void {
 }
 
 /**
+ * The persistent profile store (Phase 1), wired in by main.ts when
+ * NAVIGATOR_PROFILES_DIR is set. Null until wired — a profile-bound open
+ * fails closed with profile_storage_disabled without it.
+ */
+let profileStore: ProfileStore | null = null;
+
+export function setProfileStore(store: ProfileStore | null): void {
+  profileStore = store;
+}
+
+/**
+ * Phase 1: delete a saved profile (Hub-driven cascade / explicit delete).
+ * Best-effort — answers false when the store is not configured or the
+ * profile is absent. Never throws into the control API.
+ */
+export function deleteSavedProfile(profileId: string): boolean {
+  try {
+    return profileStore?.deleteProfile(profileId) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Phase 1: Hub startup orphan GC — delete every saved profile NOT in
+ * keepProfileIds and wipe .staging leftovers (crash remnants). Live and
+ * in-flight sessions are always protected: their staging dir is the running
+ * browser's user_data_dir and their profile must survive GC even when the
+ * Hub's keep-list does not name it (Hub restart ordering). Answers an empty
+ * removal list when the store is not configured.
+ */
+export function gcSavedProfiles(keepProfileIds: readonly string[]): { removedProfiles: string[] } {
+  try {
+    const store = profileStore;
+    if (store === null) return { removedProfiles: [] };
+    const activeSessionIds = [...sessions.keys(), ...inFlightOpens.keys()];
+    const activeProfileIds = new Set<string>();
+    for (const session of sessions.values()) {
+      if (session.profileId !== null) activeProfileIds.add(session.profileId);
+    }
+    for (const open of inFlightOpens.values()) {
+      if (open.profileId !== null) activeProfileIds.add(open.profileId);
+    }
+    return store.gc(keepProfileIds, activeSessionIds, [...activeProfileIds]);
+  } catch {
+    return { removedProfiles: [] };
+  }
+}
+
+/**
  * In-flight openSession calls tracked by sessionId with a per-open
  * cancellation token, the grant's Hub boot id and the open promise. killAll
  * and revokeStaleHubSessions mark each in-flight open as cancelled and
@@ -532,7 +639,13 @@ export function setArtifactStore(store: ArtifactStore | null): void {
 interface InFlightOpen {
   cancelled: boolean;
   hubBootId: string;
-  promise: Promise<void>;
+  promise: Promise<OpenSessionResult>;
+  /**
+   * The profile this open is bound to once prepare() succeeded (null before
+   * that / for ephemeral opens). gcSavedProfiles uses it so a Hub-driven GC
+   * cannot delete the saved profile out from under an in-flight open.
+   */
+  profileId: string | null;
 }
 const inFlightOpens = new Map<string, InFlightOpen>();
 
@@ -987,7 +1100,8 @@ async function teardownSession(
   sessionId: string,
   reason: string,
   immediateRevoke: boolean,
-): Promise<MediaArtifactDescriptor | null> {
+  saveProfile: boolean,
+): Promise<{ recording: MediaArtifactDescriptor | null; profileSaved: boolean }> {
   if (session.grantExpiryTimer !== null) {
     clearTimeout(session.grantExpiryTimer);
     session.grantExpiryTimer = null;
@@ -1012,12 +1126,72 @@ async function teardownSession(
     "proxy stop timed out",
     "proxy_stop_timeout",
   ).catch(() => {});
-  await withTimeout(
-    session.context.close(),
-    CONTEXT_CLOSE_TIMEOUT_MS,
-    "context close timed out",
-    "context_close_timeout",
-  ).catch(() => {});
+  // Phase 1 persistent profile: the profile is committed ONLY when the
+  // context closed cleanly. A close that threw or timed out means the
+  // browser may still be alive holding open FDs on the staging dir —
+  // committing then would race a live writer (database corruption and a
+  // symlink-planting TOCTOU against assertNoSymlinks/rename), so the staging
+  // dir is discarded instead (fail closed).
+  let contextClosedCleanly = false;
+  try {
+    await withTimeout(
+      session.context.close(),
+      CONTEXT_CLOSE_TIMEOUT_MS,
+      "context close timed out",
+      "context_close_timeout",
+    );
+    contextClosedCleanly = true;
+  } catch (err) {
+    logLine({
+      event: "session.context_close_failed",
+      sessionId,
+      reason: err instanceof Error ? err.message : String(err),
+    });
+  }
+  // Phase 1 persistent profile: a clean context close flushed the profile
+  // data to the staging dir. A NORMAL close (saveProfile) commits it back to
+  // the saved profile (symlink-checked, cache-stripped, atomic same-FS
+  // rename inside the store); every forced path (crash/taint/timeout/grant
+  // expiry/policy cascade/immediate revoke) discards the staging dir
+  // unconditionally — no half-lived browser state outlives the session.
+  let profileSaved = false;
+  if (session.profileId !== null && session.profileStagingDir !== null) {
+    const store = profileStore;
+    if (saveProfile && store !== null && contextClosedCleanly) {
+      try {
+        store.commit(session.profileId, sessionId, {
+          browserVersion: store.browserVersion,
+          fingerprint: session.profileFingerprint ?? {},
+        });
+        profileSaved = true;
+        logLine({ event: "session.profile_saved", sessionId, profileId: session.profileId });
+      } catch (err) {
+        // Fail closed: a profile that cannot be committed cleanly (symlink
+        // planted, IO failure) is never saved — wipe the staging dir so no
+        // session state lingers outside the saved-profile layout.
+        logLine({
+          event: "session.profile_save_failed",
+          sessionId,
+          profileId: session.profileId,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        store.discardStaging(sessionId);
+      }
+    } else {
+      if (saveProfile && !contextClosedCleanly) {
+        // A normal close whose context close failed: the staging tree may
+        // still be written by a live browser — never commit it.
+        logLine({
+          event: "session.profile_save_skipped",
+          sessionId,
+          profileId: session.profileId,
+          reason: "context_close_failed",
+        });
+      }
+      profileStore?.discardStaging(sessionId);
+    }
+    session.profileStagingDir = null;
+  }
   let recording: MediaArtifactDescriptor | null = null;
   if (retainMedia) {
     recording = captureRecording(session, sessionId);
@@ -1031,12 +1205,17 @@ async function teardownSession(
   // Wipe the injected-password set on teardown — the values must not outlive
   // the session in memory any longer than necessary.
   clearInjectedPasswordState(session);
-  await withTimeout(
-    session.browser.close(),
-    BROWSER_CLOSE_TIMEOUT_MS,
-    "browser close timed out",
-    "browser_close_timeout",
-  ).catch(() => {});
+  // Ephemeral sessions have a separate Browser handle to close. A persistent
+  // session's browser is null: its context close above already tore down the
+  // browser process and camoucore's attached virtual display.
+  if (session.browser !== null) {
+    await withTimeout(
+      session.browser.close(),
+      BROWSER_CLOSE_TIMEOUT_MS,
+      "browser close timed out",
+      "browser_close_timeout",
+    ).catch(() => {});
+  }
   // Raw recording files must never outlive the session on ANY teardown path:
   // when the recording is not retained (immediate revoke / taint / no video),
   // wipe the per-session video dir unconditionally — captureRecording's own
@@ -1049,7 +1228,7 @@ async function teardownSession(
     }
     session.videoDir = null;
   }
-  return recording;
+  return { recording, profileSaved };
 }
 
 /**
@@ -1065,8 +1244,9 @@ function taintSession(sessionId: string, reason: string): void {
   session.closed = true;
   sessions.delete(sessionId);
   logLine({ event: "session.tainted", sessionId, reason });
-  // A tainted session is destroyed outright — no media-retention window.
-  void teardownSession(session, sessionId, reason, true).catch(() => {});
+  // A tainted session is destroyed outright — no media-retention window, no
+  // profile save (a wedged session's staging dir is wiped, never committed).
+  void teardownSession(session, sessionId, reason, true, false).catch(() => {});
 }
 
 const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1: setTimeout overflow limit
@@ -1123,9 +1303,22 @@ export interface OpenSessionInput {
    * video dir, close wipes everything immediately as before.
    */
   recordVideo?: boolean;
+  /**
+   * Phase 1 persistent profile: the Hub-minted opaque profile id. When
+   * present, the saved profile is staged into .staging/<sessionId> and the
+   * browser launches with a PERSISTENT context there; a normal close saves
+   * it back. Absent keeps the existing ephemeral behavior. Fails closed
+   * with profile_storage_disabled when no profile volume is configured.
+   */
+  profileId?: string;
 }
 
-export async function openSession(input: OpenSessionInput): Promise<void> {
+export interface OpenSessionResult {
+  /** Phase 1: present when the session is bound to a persistent profile. */
+  profileStatus?: "created" | "restored";
+}
+
+export async function openSession(input: OpenSessionInput): Promise<OpenSessionResult> {
   // Guard the check-then-act race: two concurrent openSession calls for the
   // same sessionId must not both pass the `sessions.has` check and leak the
   // first browser. The in-flight map closes the window between the check and
@@ -1151,6 +1344,16 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     );
   }
 
+  // Phase 1 persistent profile: fail FAST when a profile was requested but
+  // no profile volume is configured (NAVIGATOR_PROFILES_DIR unset) — before
+  // registering with the ingress or spending up to 120s launching a browser.
+  if (input.profileId !== undefined && profileStore === null) {
+    throw new NavigatorError(
+      "profile storage is not configured on this navigator",
+      "profile_storage_disabled",
+    );
+  }
+
   const ingress = egressIngress;
   if (ingress === null) {
     throw new NavigatorError("egress ingress not configured", "ingress_not_configured");
@@ -1162,7 +1365,8 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
   const inFlight: InFlightOpen = {
     cancelled: false,
     hubBootId: input.hubBootId,
-    promise: Promise.resolve(),
+    promise: Promise.resolve({}),
+    profileId: null,
   };
   inFlightOpens.set(input.sessionId, inFlight);
 
@@ -1182,8 +1386,83 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     }
   };
 
-  const doOpen = async (): Promise<void> => {
-    let browser: Browser;
+  const doOpen = async (): Promise<OpenSessionResult> => {
+    // Phase 1 opt-in recording: a per-session video dir on the tmpfs
+    // (compose /tmp overlay — bounded, never the read-only rootfs), passed
+    // to Playwright's recordVideo with a bounded resolution so the .webm
+    // bitrate stays bounded for the whole session. Default OFF: without
+    // recordVideo no dir is created and newContext is called exactly as
+    // before. Created BEFORE the launch (a persistent context takes
+    // recordVideo as a LAUNCH option); every failure path drops it.
+    const recordVideo = input.recordVideo === true;
+    let videoDir: string | null = null;
+    const dropVideoDir = (): void => {
+      if (videoDir === null) return;
+      try {
+        fs.rmSync(videoDir, { recursive: true, force: true });
+      } catch {
+        // best-effort; tmpfs is wiped on teardown regardless
+      }
+      videoDir = null;
+    };
+    if (recordVideo) {
+      // (The ffmpeg pre-check already ran at the top of openSession; this
+      // is the second line of defense in case the binary vanished between
+      // the check and here — fail the open, never crash the supervisor.)
+      if (!ffmpegAvailable()) {
+        throw new NavigatorError(
+          "video recording unavailable: the pinned ffmpeg binary is missing",
+          "record_video_unavailable",
+        );
+      }
+      videoDir = fs.mkdtempSync(join(videoDirBase(), "muzzle-video-"));
+    }
+    // Phase 1 persistent profile staging state. Prepared below before the
+    // launch (the staging dir is the persistent context's user_data_dir);
+    // every failure path discards it, and ownership moves into the session
+    // record once the session registers.
+    let preparedProfile: PreparedProfile | null = null;
+    /** The prepare() status, captured before ownership moves to the session. */
+    let profileStatus: "created" | "restored" | null = null;
+    const dropStaging = (): void => {
+      if (preparedProfile === null) return;
+      profileStore?.discardStaging(input.sessionId);
+      preparedProfile = null;
+      inFlight.profileId = null;
+    };
+    /**
+     * The raw launch handle. camoucore returns a Browser for an ephemeral
+     * launch but the persistent BrowserContext DIRECTLY for
+     * persistent_context: true — both expose close() (the persistent
+     * context's close also tears down the browser process and the attached
+     * virtual display), so every failure path closes whatever was launched.
+     */
+    let launched: Browser | BrowserContext | null = null;
+    /** The Browser handle — set only for ephemeral launches (see Session). */
+    let browser: Browser | null = null;
+    /** The session's context — the launch handle itself when persistent. */
+    let context: BrowserContext | null = null;
+    /**
+     * Close whatever the launch produced, exactly once per object. A
+     * persistent session's context IS the launch handle (its close tears
+     * down the browser process and the attached Xvfb), so it must not be
+     * closed twice via two different references.
+     */
+    const closeBrowserObjects = async (): Promise<void> => {
+      if (context !== null) {
+        // Persistent: the context IS the launch handle — one close tears
+        // down browser + Xvfb. Ephemeral: context and browser are distinct
+        // objects and both are closed (as before).
+        await context.close().catch(() => {});
+      } else if (launched !== null && launched !== browser) {
+        // No context yet: close the raw handle (for an ephemeral launch
+        // launched === browser, closed in the next branch instead).
+        await launched.close().catch(() => {});
+      }
+      if (browser !== null) {
+        await browser.close().catch(() => {});
+      }
+    };
     try {
       // Register the session with the egress ingress first: the exclave can
       // only authenticate phase-1 READY requests for sessions the Hub
@@ -1267,6 +1546,35 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       // (a fingerprinting signal); it is a deliberate, required trade-off for
       // interactive Turnstile checkbox clicks. i_know_what_im_doing: true
       // (already set below) is what suppresses that leak warning.
+      // Phase 1 persistent profile: stage the saved profile (or a fresh
+      // dir) into .staging/<sessionId> BEFORE the launch — the staging dir
+      // becomes the persistent context's user_data_dir. A corrupt or
+      // version-mismatched saved profile fails the open closed with
+      // profile_unrestorable (the Hub surfaces it to the agent).
+      if (input.profileId !== undefined) {
+        const store = profileStore;
+        if (store === null) {
+          // Re-checked here (the top-of-openSession check ran before any
+          // await): fail closed, never launch an ephemeral browser for a
+          // profile-bound open.
+          throw new NavigatorError(
+            "profile storage is not configured on this navigator",
+            "profile_storage_disabled",
+          );
+        }
+        try {
+          preparedProfile = store.prepare(input.profileId, input.sessionId);
+          profileStatus = preparedProfile.status;
+          // Protect the profile from a Hub-driven GC while this open is
+          // in flight (gcSavedProfiles reads inFlightOpens).
+          inFlight.profileId = input.profileId;
+        } catch (err) {
+          if (err instanceof ProfileStoreError) {
+            throw new NavigatorError(err.message, err.code);
+          }
+          throw new NavigatorError("profile staging failed", "profile_io");
+        }
+      }
       const launch = browserLaunch.launcher ?? Camoucat;
       const launchPromise = launch({
         headless: "virtual",
@@ -1284,17 +1592,34 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         ...(browserLaunch.executablePath !== undefined
           ? { executable_path: browserLaunch.executablePath }
           : {}),
+        // Phase 1 persistent profile: launch a PERSISTENT context rooted at
+        // the staging dir with the profile's persisted fingerprint. The
+        // recordVideo and ignoreHTTPSErrors options ride the launch options
+        // here (Playwright takes them as launch options for persistent
+        // contexts — newContext is never called on this path).
+        ...(preparedProfile !== null
+          ? {
+              persistent_context: true,
+              user_data_dir: preparedProfile.stagingDir,
+              fingerprint: preparedProfile.fingerprint,
+              ignoreHTTPSErrors: input.ignoreHTTPSErrors === true,
+              ...(videoDir !== null
+                ? { recordVideo: { dir: videoDir, size: RECORD_VIDEO_SIZE } }
+                : {}),
+            }
+          : {}),
       });
       // A launch that completes AFTER the timeout fired must not leak a
-      // live browser — close it the moment it resolves.
+      // live browser — close it the moment it resolves. Both handle shapes
+      // (Browser / persistent BrowserContext) expose close().
       let launchTimedOut = false;
       void launchPromise.then(
-        (lateBrowser) => {
-          if (launchTimedOut) void lateBrowser.close().catch(() => {});
+        (lateHandle) => {
+          if (launchTimedOut) void lateHandle.close().catch(() => {});
         },
         () => {},
       );
-      browser = await withTimeout(
+      launched = await withTimeout(
         launchPromise,
         LAUNCH_TIMEOUT_MS,
         "browser launch timed out",
@@ -1305,6 +1630,8 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       );
     } catch (err) {
       tearDownEgress();
+      dropVideoDir();
+      dropStaging();
       // Launch errors can echo proxy and host details; never surface them raw.
       if (err instanceof NavigatorError) throw err;
       throw new NavigatorError("browser launch failed");
@@ -1315,60 +1642,59 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     // instead of registering.
     if (inFlight.cancelled) {
       tearDownEgress();
-      await browser.close().catch(() => {});
+      await launched.close().catch(() => {});
+      dropVideoDir();
+      dropStaging();
       throw new NavigatorError("session cancelled during open");
     }
     // Grant expiry is fail-closed at every checkpoint: an expired grant must
     // never register a live browser session, even if the launch outlived it.
     if (input.grantExpiresAt <= Date.now()) {
       tearDownEgress();
-      await browser.close().catch(() => {});
+      await launched.close().catch(() => {});
+      dropVideoDir();
+      dropStaging();
       throw new NavigatorError("session grant expired", "grant_expired");
     }
 
-    // Phase 1 opt-in recording: a per-session video dir on the tmpfs
-    // (compose /tmp overlay — bounded, never the read-only rootfs), passed
-    // to Playwright's recordVideo with a bounded resolution so the .webm
-    // bitrate stays bounded for the whole session. Default OFF: without
-    // recordVideo no dir is created and newContext is called exactly as
-    // before.
-    const recordVideo = input.recordVideo === true;
-    let videoDir: string | null = null;
-    const dropVideoDir = (): void => {
-      if (videoDir === null) return;
-      try {
-        fs.rmSync(videoDir, { recursive: true, force: true });
-      } catch {
-        // best-effort; tmpfs is wiped on teardown regardless
-      }
-      videoDir = null;
-    };
     try {
-      if (recordVideo) {
-        // (The ffmpeg pre-check already ran at the top of openSession; this
-        // is the second line of defense in case the binary vanished between
-        // the check and here — fail the open, never crash the supervisor.)
-        if (!ffmpegAvailable()) {
-          throw new NavigatorError(
-            "video recording unavailable: the pinned ffmpeg binary is missing",
-            "record_video_unavailable",
-          );
-        }
-        videoDir = fs.mkdtempSync(join(videoDirBase(), "muzzle-video-"));
-      }
       // Context/page creation is bounded: a wedged newContext/newPage must
       // not hang openSession (and with it the control API request) forever.
-      const context = await withTimeout(
-        browser.newContext({
-          ignoreHTTPSErrors: input.ignoreHTTPSErrors === true,
-          ...(videoDir !== null ? { recordVideo: { dir: videoDir, size: RECORD_VIDEO_SIZE } } : {}),
-        }),
-        CONTEXT_CREATE_TIMEOUT_MS,
-        "browser context creation timed out",
-        "context_create_timeout",
-      );
+      // A persistent-profile session SKIPS newContext entirely: camoucore
+      // returns the persistent BrowserContext DIRECTLY from the launch (it
+      // owns the browser process; its close() tears down browser + Xvfb).
+      // Fail closed when the handle has the wrong shape — never silently
+      // fall back to an ephemeral context for a profile-bound open.
+      if (preparedProfile !== null) {
+        // A Browser exposes newContext; a BrowserContext does not. The
+        // persistent launch must have returned the context itself.
+        if (typeof (launched as Browser).newContext === "function") {
+          throw new NavigatorError("persistent context unavailable", "profile_unrestorable");
+        }
+        context = launched as BrowserContext;
+      } else {
+        if (typeof (launched as Browser).newContext !== "function") {
+          // An ephemeral open must have received a Browser, not a context.
+          throw new NavigatorError("browser launch returned an unexpected handle");
+        }
+        browser = launched as Browser;
+        context = await withTimeout(
+          browser.newContext({
+            ignoreHTTPSErrors: input.ignoreHTTPSErrors === true,
+            ...(videoDir !== null
+              ? { recordVideo: { dir: videoDir, size: RECORD_VIDEO_SIZE } }
+              : {}),
+          }),
+          CONTEXT_CREATE_TIMEOUT_MS,
+          "browser context creation timed out",
+          "context_create_timeout",
+        );
+      }
+      // A persistent context opens with its initial page already present;
+      // ephemeral sessions create one exactly as before.
+      const existingPage = preparedProfile !== null ? context.pages()[0] : undefined;
       const page = await withTimeout(
-        context.newPage(),
+        existingPage !== undefined ? Promise.resolve(existingPage) : context.newPage(),
         CONTEXT_CREATE_TIMEOUT_MS,
         "page creation timed out",
         "page_create_timeout",
@@ -1376,16 +1702,16 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       // Second cancellation check after context/page creation.
       if (inFlight.cancelled) {
         tearDownEgress();
-        await context.close().catch(() => {});
-        await browser.close().catch(() => {});
+        await closeBrowserObjects();
         dropVideoDir();
+        dropStaging();
         throw new NavigatorError("session cancelled during open");
       }
       if (input.grantExpiresAt <= Date.now()) {
         tearDownEgress();
-        await context.close().catch(() => {});
-        await browser.close().catch(() => {});
+        await closeBrowserObjects();
         dropVideoDir();
+        dropStaging();
         throw new NavigatorError("session grant expired", "grant_expired");
       }
       // grantExpiresAt bounds the session lifetime (no renewal). At expiry
@@ -1414,8 +1740,14 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         recordVideo,
         videoDir,
         recordingSuppressed: false,
+        profileId: preparedProfile !== null ? (input.profileId as string) : null,
+        profileStagingDir: preparedProfile !== null ? preparedProfile.stagingDir : null,
+        profileFingerprint: preparedProfile !== null ? preparedProfile.fingerprint : null,
       };
       sessions.set(input.sessionId, session);
+      // Ownership of the staging dir moves into the session record HERE:
+      // any later failure must not wipe the live session's user_data_dir.
+      preparedProfile = null;
       // Closed-shadow-root registry for the reveal scan (ticket T1): runs
       // before any page script in every frame of the context. Best-effort —
       // a failure leaves closed roots as a documented boundary rather than
@@ -1449,21 +1781,27 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       ingressRegistered = false; // ownership moved into the session record
     } catch (err) {
       tearDownEgress();
-      // Every failure path closes the browser — including NavigatorError
-      // rethrows (a bounded await that timed out must not leak a live
-      // browser). close() is idempotent; the explicit closes at the
-      // cancellation/expiry checkpoints above are absorbed here.
-      await browser.close().catch(() => {});
+      // Every failure path closes what the launch produced — including
+      // NavigatorError rethrows (a bounded await that timed out must not
+      // leak a live browser). close() is idempotent; the explicit closes at
+      // the cancellation/expiry checkpoints above are absorbed here.
+      await closeBrowserObjects();
       dropVideoDir();
+      dropStaging();
       if (err instanceof NavigatorError) throw err;
       throw new NavigatorError("session setup failed");
     }
-    logLine({ event: "session.open", sessionId: input.sessionId });
+    logLine({
+      event: "session.open",
+      sessionId: input.sessionId,
+      ...(input.profileId !== undefined ? { profileId: input.profileId } : {}),
+    });
+    return profileStatus !== null ? { profileStatus } : {};
   };
 
   inFlight.promise = doOpen();
   try {
-    await inFlight.promise;
+    return await inFlight.promise;
   } finally {
     inFlightOpens.delete(input.sessionId);
   }
@@ -4224,11 +4562,16 @@ export interface CloseSessionResult {
    * Metadata only — the bytes are fetched over the media paths.
    */
   recording: MediaArtifactDescriptor | null;
+  /**
+   * Phase 1 persistent profile: true when a profile-bound session was
+   * committed back to its saved profile (normal close only).
+   */
+  profileSaved: boolean;
 }
 
 export async function closeSession(
   sessionId: string,
-  opts: { immediateRevoke?: boolean } = {},
+  opts: { immediateRevoke?: boolean; saveProfile?: boolean } = {},
 ): Promise<CloseSessionResult> {
   const session = sessions.get(sessionId);
   if (session === undefined) {
@@ -4241,7 +4584,7 @@ export async function closeSession(
     if (inFlight !== undefined) {
       inFlight.cancelled = true;
       logLine({ event: "session.open_cancelled", sessionId });
-      return { recording: null };
+      return { recording: null, profileSaved: false };
     }
     throw new UnknownSessionError();
   }
@@ -4263,19 +4606,26 @@ export async function closeSession(
   // streams the proxy may be waiting on), then bounded proxy/context/browser
   // closes — an active CONNECT tunnel cannot deadlock shutdown. A recording
   // session keeps a bounded media-retention window (immediateRevoke=false);
-  // every other path revokes fully.
-  const recording = await teardownSession(
+  // every other path revokes fully. Profile save is FAIL-CLOSED: only an
+  // explicit saveProfile:true on a non-immediate close commits a
+  // profile-bound session back to its saved profile; an absent flag (any
+  // caller that did not ask for a save) discards the staging dir.
+  const immediateRevoke = opts.immediateRevoke === true;
+  const saveProfile = !immediateRevoke && opts.saveProfile === true;
+  const { recording, profileSaved } = await teardownSession(
     session,
     sessionId,
     "session closed",
-    opts.immediateRevoke === true,
+    immediateRevoke,
+    saveProfile,
   );
   logLine({
     event: "session.close",
     sessionId,
     ...(recording !== null ? { recording: recording.artifactId } : {}),
+    ...(profileSaved ? { profileSaved: true } : {}),
   });
-  return { recording };
+  return { recording, profileSaved };
 }
 
 export async function killAll(): Promise<void> {

@@ -20,6 +20,8 @@
  * cookie values, never grant tokens); op-driven events additionally land in
  * the ops audit log through the audit policy in ops.ts.
  */
+
+import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
   EGRESS_ALLOWED_PORTS,
@@ -28,7 +30,25 @@ import {
 } from "@muzzle/protocol/egress-policy";
 import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
+// The source→secret-keys hop lives in the external feature (it owns the
+// secret_bindings table); the browser feature already reads external views
+// (fill-policy.ts), so the import is acyclic.
+import { secretKeysForSource } from "../external";
 import { NavigatorClient, NavigatorError } from "./navigator-client";
+import {
+  allProfileIds,
+  countProfilesByExclave,
+  deleteProfileRow as deleteProfileRowSql,
+  findProfileByName,
+  insertProfile,
+  linkProfileSecret,
+  listExpiredProfileIds,
+  listProfileIds,
+  listProfilesByExclave,
+  profileIdsByExclave,
+  profileIdsForSecretKey,
+  touchProfile,
+} from "./repository";
 
 /**
  * Headroom subtracted from the ops frame cap when deriving the per-result
@@ -58,6 +78,15 @@ export interface BrowserSession {
   grantExpiresAt: number;
   /** Phase 1: the session opted into recordVideo (.webm capture). */
   recordVideo: boolean;
+  /**
+   * Phase 1 persistent profile: the Hub-minted profile id this session is
+   * bound to (absent for ephemeral sessions). Held in activeProfileIds
+   * while the session is open; a normal agent close saves the profile back,
+   * every forced path discards the staging dir navigator-side.
+   */
+  profileId?: string;
+  /** Phase 1: the agent-facing profile name (echoed in op results/audit). */
+  profileName?: string;
 }
 
 /**
@@ -73,9 +102,40 @@ export interface ClosedRecording {
   expiresAt: number;
 }
 
+/**
+ * Phase 1: the scope of a browser-relevant policy/credential change.
+ * `exclaveId` scopes SESSION termination (absent = global, the pre-profile
+ * behavior); the remaining fields drive the persistent-profile cascade.
+ */
+export interface BrowserPolicyChangeScope {
+  exclaveId?: string;
+  /** Revoke every profile that has filled from this secret key. */
+  secretKey?: string;
+  /** Revoke every profile that has filled from a secret bound to this source. */
+  sourceId?: string;
+  /**
+   * Pre-snapshotted secret keys for the source cascade. Used when the
+   * secret_bindings rows are ALREADY gone at cascade time (a force-deleted
+   * source removes its bindings before the policy-change hook runs) — the
+   * route snapshots the keys before the delete and passes them here. When
+   * present it takes precedence over the sourceId lookup (which would
+   * return [] against the deleted bindings).
+   */
+  secretKeys?: string[];
+  /** Revoke every profile in the registry (used sparingly). */
+  revokeAllProfiles?: boolean;
+}
+
 export interface BrowserServiceDeps {
   config: ServerConfig;
   navigator: NavigatorClient;
+  /**
+   * Phase 1 persistent profiles: the Hub database (browser_profiles /
+   * browser_profile_secrets registry). Optional so existing embedders and
+   * tests that never use profiles keep working; any profile operation fails
+   * closed with profile_storage_disabled when absent.
+   */
+  db?: Database;
   /** Structured lifecycle log sink; defaults to console.log. */
   log?: (entry: Record<string, unknown>) => void;
   /** Called after a session opened/closed so the audit hook can emit rows. */
@@ -99,6 +159,13 @@ export class BrowserService {
    */
   private openingCount = 0;
   private openingByExclave = new Map<string, number>();
+  /**
+   * Phase 1 persistent profiles: ids of profiles currently bound to an open
+   * (or opening) session. Checked synchronously in open() — a second open
+   * naming the same profile fails closed with profile_in_use. Entries are
+   * added at profile resolution and removed on close/failure/cascade.
+   */
+  private readonly activeProfileIds = new Set<string>();
   /**
    * In-flight opens tracked by sessionId with their hubSessionId and a
    * cancellation flag. teardownHubSession/set stop can cancel an in-flight
@@ -204,6 +271,10 @@ export class BrowserService {
         error: err instanceof Error ? err.message : String(err),
       });
     });
+    // Phase 1: startup orphan GC for persistent profiles — sweep expired
+    // rows, then tell the navigator which profile ids are live so it purges
+    // orphaned saved profiles and .staging crash leftovers.
+    void this.runStartupProfileGc();
   }
 
   async stop(): Promise<void> {
@@ -260,8 +331,12 @@ export class BrowserService {
   async open(
     exclaveId: string,
     hubSessionId: string,
-    opts: { recordVideo?: boolean } = {},
-  ): Promise<{ session: BrowserSession; grant: EgressGrant }> {
+    opts: { recordVideo?: boolean; profile?: string } = {},
+  ): Promise<{
+    session: BrowserSession;
+    grant: EgressGrant;
+    profileStatus?: "created" | "restored";
+  }> {
     const ready = this.ready();
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
     const c = this.deps.config;
@@ -309,6 +384,17 @@ export class BrowserService {
     this.openingCount++;
     this.openingByExclave.set(exclaveId, exclaveOpening + 1);
 
+    // Phase 1 persistent profile: the profile lock is resolved INSIDE the
+    // try below (its first synchronous statement, still before any await),
+    // so a profile_in_use / profile_quota_exceeded / profile_storage_disabled
+    // throw releases the session-cap reservation via the catch's
+    // releaseReservation() instead of leaking a slot permanently. The lock
+    // itself is still taken in the same synchronous block as the cap
+    // reservation — two concurrent opens naming the same profile cannot both
+    // pass (resolveProfileForOpen throws before taking the lock on every
+    // error path, so the catch's profileLock cleanup is correct).
+    let profileLock: { id: string; name: string; createdHere: boolean } | null = null;
+
     const sessionId = `bs_${crypto.randomUUID()}`;
     // Track this in-flight open so teardownHubSession/stop can cancel it.
     const inFlight = { exclaveId, hubSessionId, cancelled: false, recordVideo };
@@ -339,8 +425,18 @@ export class BrowserService {
     // navigator cancels an in-flight open on close instead of answering
     // unknown_session.
     let navigatorOpenAttempted = false;
+    /** Phase 1: the navigator's own created/restored answer for the profile. */
+    let profileStatus: "created" | "restored" | undefined;
 
     try {
+      // Phase 1 persistent profile: resolve the name to a registry row and
+      // take the profile lock — the first synchronous statement of the try,
+      // still in the same run-to-first-await block as the cap reservation
+      // above, so concurrent opens naming the same profile cannot both pass.
+      // Any throw here is caught below and releases the cap reservation.
+      if (opts.profile !== undefined) {
+        profileLock = this.resolveProfileForOpen(exclaveId, opts.profile);
+      }
       // Per-session 256-bit egress token (CSPRNG hex). Never logged, never in
       // MCP responses or audit rows — it travels only inside this grant and
       // the navigator control channel.
@@ -356,6 +452,9 @@ export class BrowserService {
         status: "active",
         grantExpiresAt,
         recordVideo,
+        ...(profileLock !== null
+          ? { profileId: profileLock.id, profileName: profileLock.name }
+          : {}),
       };
       const grant: EgressGrant = {
         sessionId,
@@ -375,7 +474,7 @@ export class BrowserService {
       };
       try {
         navigatorOpenAttempted = true;
-        await this.deps.navigator.openSession(
+        const openResult = await this.deps.navigator.openSession(
           {
             sessionId,
             exclaveId,
@@ -398,9 +497,15 @@ export class BrowserService {
             ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
             // Phase 1: per-session opt-in recordVideo (.webm) capture.
             ...(recordVideo ? { recordVideo: true } : {}),
+            // Phase 1: persistent profile binding (opaque id only — the
+            // agent-facing name never leaves the Hub).
+            ...(profileLock !== null ? { profileId: profileLock.id } : {}),
           },
           c.browserOpenReadyTimeoutMs,
         );
+        // Phase 1: the navigator is authoritative on created vs restored
+        // (it alone knows whether saved profile bytes existed on disk).
+        profileStatus = openResult.profileStatus;
       } catch (error) {
         // Navigator refused or the Hub-side wait timed out: no local state
         // was registered yet. The navigator side may still complete a late
@@ -429,7 +534,7 @@ export class BrowserService {
       releaseReservation();
       this.sessions.set(sessionId, session);
       this.emit("session.open", session);
-      return { session, grant };
+      return { session, grant, ...(profileStatus !== undefined ? { profileStatus } : {}) };
     } catch (error) {
       // On ANY failure after the navigator open was attempted (timeout,
       // refusal, cancellation), best-effort close the navigator session so a
@@ -438,9 +543,17 @@ export class BrowserService {
       // a session that never registered answers unknown_session and is
       // absorbed here. Best-effort: the local rollback always happens.
       if (navigatorOpenAttempted) {
-        void this.deps.navigator.closeSession(sessionId).catch(() => {});
+        // Forced cleanup of a failed open: never save a profile.
+        void this.deps.navigator.closeSession(sessionId, { saveProfile: false }).catch(() => {});
       }
       releaseReservation();
+      // Phase 1: release the profile lock; a profile row created by THIS
+      // failed open holds no navigator bytes, so roll it back entirely so it
+      // cannot consume quota as an empty profile.
+      if (profileLock !== null) {
+        this.activeProfileIds.delete(profileLock.id);
+        if (profileLock.createdHere) this.deleteProfileRow(profileLock.id);
+      }
       throw error;
     }
   }
@@ -451,23 +564,38 @@ export class BrowserService {
    * pool and active streams. Best-effort on the navigator call — the local
    * teardown always happens.
    *
-   * Phase 1: when the closed session recorded video, the navigator's close
-   * answer carries the recording descriptor (metadata only); it is returned
-   * to the caller and registered in the bounded closed-recordings map so the
-   * admin artifact relay can policy-check it after close. Returns false when
-   * the session is unknown.
+   * Phase 1 persistent profile: `opts.saveProfile` (default FALSE — only the
+   * agent's explicit browser.close passes true) tells the navigator to commit
+   * a profile-bound session's staging dir back to its saved profile. Every
+   * forced path (idle/grant expiry, policy cascade, Hub-session teardown,
+   * shutdown) leaves it false, so the navigator wipes the staging dir
+   * instead. When the navigator answers profileSaved, the registry row's
+   * idle TTL refreshes from the save.
+   *
+   * Phase 1 recording: when the closed session recorded video, the
+   * navigator's close answer carries the recording descriptor (metadata
+   * only); it is returned to the caller and registered in the bounded
+   * closed-recordings map so the admin artifact relay can policy-check it
+   * after close. Returns false when the session is unknown.
    */
   async close(
     sessionId: string,
     reason: string,
-  ): Promise<false | { recording: MediaArtifactDescriptor | null }> {
+    opts: { saveProfile?: boolean } = {},
+  ): Promise<false | { recording: MediaArtifactDescriptor | null; profileSaved: boolean }> {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
     this.sessions.delete(sessionId);
+    const saveProfile = opts.saveProfile === true && session.profileId !== undefined;
     let recording: MediaArtifactDescriptor | null = null;
+    let profileSaved = false;
     try {
-      const result = await this.deps.navigator.closeSession(sessionId);
+      const result = await this.deps.navigator.closeSession(
+        sessionId,
+        saveProfile ? { saveProfile: true } : { saveProfile: false },
+      );
       recording = result.recording ?? null;
+      profileSaved = result.profileSaved === true;
     } catch (error) {
       this.log({
         ts: new Date().toISOString(),
@@ -475,12 +603,25 @@ export class BrowserService {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      // Phase 1: the profile lock is released ONLY after the navigator close
+      // (and its profile commit) has finished — releasing it before the await
+      // let a concurrent open of the same profile restore the saved tree
+      // mid-commit (review fix 9). The finally covers the failure path too.
+      if (session.profileId !== undefined) {
+        this.activeProfileIds.delete(session.profileId);
+      }
+    }
+    // Phase 1: a saved profile's idle TTL refreshes from the save.
+    if (profileSaved && session.profileId !== undefined) {
+      this.touchProfileRow(session.profileId);
     }
     if (recording !== null) {
       this.registerClosedRecording(session, recording);
     }
     this.emit("session.close", session, {
       reason,
+      ...(profileSaved ? { profileSaved: true } : {}),
       ...(recording !== null
         ? {
             recording: {
@@ -492,7 +633,7 @@ export class BrowserService {
           }
         : {}),
     });
-    return { recording };
+    return { recording, profileSaved };
   }
 
   /** Max closed-recording entries kept for the admin relay (bounded). */
@@ -576,8 +717,16 @@ export class BrowserService {
    * running under stale policy or credentials after the change landed.
    * Fail-closed: close() always tears down the local registry entry; the
    * navigator close is best-effort. Returns the number of sessions closed.
+   *
+   * Phase 1 persistent profiles: the extended scope also drives the PROFILE
+   * cascade, independent of the session scope — a secret edit/delete
+   * (secretKey), an external source edit/delete (sourceId), an exclave
+   * revoke/delete (exclaveId) or an explicit revokeAllProfiles revokes every
+   * profile that used the affected material: active sessions bound to those
+   * profiles are force-closed WITHOUT saving, the registry rows are deleted
+   * and the navigator-side bytes are deleted best-effort.
    */
-  async terminateForPolicyChange(scope: { exclaveId?: string }, reason: string): Promise<number> {
+  async terminateForPolicyChange(scope: BrowserPolicyChangeScope, reason: string): Promise<number> {
     const inScope = (exclaveId: string): boolean =>
       scope.exclaveId === undefined || exclaveId === scope.exclaveId;
     // Cancel in-flight opens in scope first — an open that is mid-await when
@@ -601,7 +750,262 @@ export class BrowserService {
         closed++;
       }
     }
+    // Phase 1 profile cascade (see the method doc above).
+    if (
+      scope.secretKey !== undefined ||
+      scope.sourceId !== undefined ||
+      scope.secretKeys !== undefined ||
+      scope.exclaveId !== undefined ||
+      scope.revokeAllProfiles === true
+    ) {
+      closed += await this.revokeProfilesForScope(scope, reason);
+    }
     return closed;
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 1 persistent profile registry (SQLite metadata + navigator bytes)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Resolves a profile NAME to a registry row and takes the profile lock,
+   * synchronously (called inside open()'s reservation block, before any
+   * await). Creates the row on first use; refreshes the idle TTL on reuse;
+   * treats an expired row as absent (deleted, then recreated). Throws
+   * profile_storage_disabled (no db), profile_in_use (lock held) or
+   * profile_quota_exceeded (per-exclave cap reached).
+   */
+  private resolveProfileForOpen(
+    exclaveId: string,
+    name: string,
+  ): { id: string; name: string; createdHere: boolean } {
+    const db = this.deps.db;
+    if (!db) {
+      throw new BrowserServiceError(
+        "profile_storage_disabled",
+        "Persistent browser profiles are not enabled on this Hub.",
+      );
+    }
+    const c = this.deps.config;
+    const now = Date.now();
+    const existing = findProfileByName(db, exclaveId, name);
+    if (existing !== null) {
+      if (this.activeProfileIds.has(existing.id)) {
+        throw new BrowserServiceError(
+          "profile_in_use",
+          "Profile is in use by an open browser session; close that session first.",
+        );
+      }
+      if (existing.expires_at > now) {
+        this.touchProfileRow(existing.id);
+        this.activeProfileIds.add(existing.id);
+        return { id: existing.id, name, createdHere: false };
+      }
+      // Expired row: delete it (row + navigator bytes best-effort) and fall
+      // through to create a fresh profile under the same name.
+      this.deleteProfileRow(existing.id);
+    }
+    const count = countProfilesByExclave(db, exclaveId);
+    if (count >= c.browserMaxProfilesPerExclave) {
+      throw new BrowserServiceError(
+        "profile_quota_exceeded",
+        `Profile limit reached for this exclave (${c.browserMaxProfilesPerExclave}); delete an unused profile first.`,
+      );
+    }
+    const id = `bp_${crypto.randomUUID()}`;
+    insertProfile(db, {
+      id,
+      exclave_id: exclaveId,
+      name,
+      created_at: now,
+      last_used_at: now,
+      expires_at: now + c.browserProfileTtlMs,
+    });
+    this.activeProfileIds.add(id);
+    return { id, name, createdHere: true };
+  }
+
+  /** Refreshes a profile row's idle TTL (open reuse / successful save). */
+  private touchProfileRow(profileId: string): void {
+    const db = this.deps.db;
+    if (!db) return;
+    touchProfile(db, profileId, Date.now(), this.deps.config.browserProfileTtlMs);
+  }
+
+  /**
+   * Deletes a profile registry row (secret-link rows cascade) and best-effort
+   * deletes the navigator-side bytes. Fail-closed order: the Hub row goes
+   * first; the startup gc-profiles sweep re-cleans any navigator orphan.
+   */
+  private deleteProfileRow(profileId: string): void {
+    const db = this.deps.db;
+    if (db) {
+      deleteProfileRowSql(db, profileId);
+    }
+    this.activeProfileIds.delete(profileId);
+    void this.deps.navigator.deleteProfile(profileId).catch((err: unknown) => {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "profile.navigator_delete_failed",
+        profileId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  /**
+   * The profile cascade of terminateForPolicyChange: collects the profile ids
+   * the scope names (secret key / source's secrets / exclave / all), force-
+   * closes any active session bound to them WITHOUT saving, and deletes the
+   * rows + navigator bytes. Returns the number of sessions it closed.
+   */
+  private async revokeProfilesForScope(
+    scope: BrowserPolicyChangeScope,
+    reason: string,
+  ): Promise<number> {
+    const db = this.deps.db;
+    if (!db) return 0;
+    const ids = new Set<string>();
+    if (scope.revokeAllProfiles === true) {
+      for (const id of allProfileIds(db)) ids.add(id);
+    }
+    if (scope.exclaveId !== undefined) {
+      for (const id of profileIdsByExclave(db, scope.exclaveId)) ids.add(id);
+    }
+    if (scope.secretKey !== undefined) {
+      for (const id of profileIdsForSecretKey(db, scope.secretKey)) ids.add(id);
+    }
+    // The source cascade's first hop: the secret KEYS bound to the source,
+    // then the profiles that filled from any of them (key names only — never
+    // values). A pre-snapshotted secretKeys list (force-deleted source: the
+    // bindings are already gone) takes precedence over the live lookup.
+    const sourceKeys =
+      scope.secretKeys ??
+      (scope.sourceId !== undefined ? secretKeysForSource(db, scope.sourceId) : undefined);
+    if (sourceKeys !== undefined) {
+      for (const key of sourceKeys) {
+        for (const id of profileIdsForSecretKey(db, key)) ids.add(id);
+      }
+    }
+    let closed = 0;
+    for (const profileId of ids) {
+      // Force-close active sessions bound to this profile WITHOUT saving —
+      // the credential material they hold is exactly what changed.
+      for (const session of [...this.sessions.values()]) {
+        if (session.profileId === profileId) {
+          if (await this.close(session.sessionId, reason, { saveProfile: false })) closed++;
+        }
+      }
+      this.deleteProfileRow(profileId);
+      this.log({
+        ts: new Date().toISOString(),
+        event: "profile.revoked",
+        profileId,
+        reason,
+      });
+    }
+    return closed;
+  }
+
+  /**
+   * Phase 1 ops support: lists the calling exclave's saved profiles with
+   * their idle-TTL deadlines and in-use flags. Empty when the registry is
+   * not configured.
+   */
+  listProfiles(exclaveId: string): Array<{
+    name: string;
+    lastUsedAt: number;
+    expiresAt: number;
+    inUse: boolean;
+  }> {
+    const db = this.deps.db;
+    if (!db) return [];
+    return listProfilesByExclave(db, exclaveId).map((row) => ({
+      name: row.name,
+      lastUsedAt: row.last_used_at,
+      expiresAt: row.expires_at,
+      inUse: this.activeProfileIds.has(row.id),
+    }));
+  }
+
+  /**
+   * Phase 1 ops support: deletes one of the calling exclave's profiles by
+   * name. Throws not_found (unknown name — existence does not leak across
+   * exclaves) or profile_in_use (bound to an open session).
+   */
+  deleteProfile(exclaveId: string, name: string): void {
+    const db = this.deps.db;
+    if (!db) {
+      throw new BrowserServiceError(
+        "profile_storage_disabled",
+        "Persistent browser profiles are not enabled on this Hub.",
+      );
+    }
+    const row = findProfileByName(db, exclaveId, name);
+    if (row === null) {
+      throw new BrowserServiceError("not_found", "Profile not found.");
+    }
+    if (this.activeProfileIds.has(row.id)) {
+      throw new BrowserServiceError(
+        "profile_in_use",
+        "Profile is in use by an open browser session; close that session first.",
+      );
+    }
+    this.deleteProfileRow(row.id);
+    this.log({
+      ts: new Date().toISOString(),
+      event: "profile.deleted",
+      profileId: row.id,
+      exclaveId,
+    });
+  }
+
+  /**
+   * Phase 1 startup orphan GC + TTL sweep: deletes expired profile rows that
+   * are not in use, then sends the live profile id list to the navigator's
+   * gc-profiles admin route so orphaned saved profiles and .staging
+   * leftovers (crash remnants, rows deleted while the navigator was down)
+   * are purged. Best-effort — a navigator restart wipes its own staging.
+   */
+  private async runStartupProfileGc(): Promise<void> {
+    const db = this.deps.db;
+    if (!db) return;
+    this.sweepExpiredProfiles(Date.now());
+    try {
+      const removed = await this.deps.navigator.gcProfiles(listProfileIds(db));
+      if (removed.removed > 0) {
+        this.log({
+          ts: new Date().toISOString(),
+          event: "profile.startup_gc",
+          removed: removed.removed,
+        });
+      }
+    } catch (err) {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "profile.startup_gc_failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
+   * Phase 1 TTL sweep: deletes profile rows past their idle expiry that are
+   * not currently in use (an in-use profile's open refreshes its expiry).
+   * Runs from the idle sweep timer and at startup.
+   */
+  private sweepExpiredProfiles(now: number): void {
+    const db = this.deps.db;
+    if (!db) return;
+    for (const profileId of listExpiredProfileIds(db, now)) {
+      if (this.activeProfileIds.has(profileId)) continue;
+      this.deleteProfileRow(profileId);
+      this.log({
+        ts: new Date().toISOString(),
+        event: "profile.expired",
+        profileId,
+      });
+    }
   }
 
   /** Destroys every session bound to one Hub tunnel session (close/evict/shutdown). */
@@ -654,8 +1058,9 @@ export class BrowserService {
     // Best-effort navigator close: when the navigator is still reachable
     // (e.g. a single op discovered the loss before the health timer), close
     // the context so cookies do not outlive the termination. When the
-    // navigator is already gone, this is a no-op.
-    void this.deps.navigator.closeSession(sessionId).catch(() => {});
+    // navigator is already gone, this is a no-op. Forced termination: never
+    // save a profile.
+    void this.deps.navigator.closeSession(sessionId, { saveProfile: false }).catch(() => {});
     this.emit("session.terminated", session, { reason });
     return true;
   }
@@ -686,6 +1091,8 @@ export class BrowserService {
         void this.close(session.sessionId, "idle timeout");
       }
     }
+    // Phase 1: persistent-profile idle TTL sweep (expired, not in use).
+    this.sweepExpiredProfiles(now);
   }
 
   // -------------------------------------------------------------------------
@@ -717,6 +1124,23 @@ export class BrowserService {
     this.touch(session);
     // The secret KEY is not a value; filled lists field names only.
     this.emit("session.fill_secret", session, { secretKey, filled });
+    // Phase 1 persistent profiles: remember which secret KEYS this profile
+    // has filled from (key names only, never values) so a later credential
+    // change (secret edit/delete, external unbind, source delete) can revoke
+    // exactly the profiles that used the affected material.
+    const db = this.deps.db;
+    if (db && session.profileId !== undefined && filled.length > 0) {
+      try {
+        linkProfileSecret(db, session.profileId, secretKey);
+      } catch (err) {
+        this.log({
+          ts: new Date().toISOString(),
+          event: "profile.secret_link_failed",
+          profileId: session.profileId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
   }
 
   /**
@@ -779,6 +1203,10 @@ export type BrowserServiceErrorCode =
   | "upstream_timeout"
   | "upstream_rate_limited"
   | "rate_limited"
+  | "profile_in_use"
+  | "profile_unrestorable"
+  | "profile_quota_exceeded"
+  | "profile_storage_disabled"
   | "server_error";
 
 export class BrowserServiceError extends Error {
@@ -873,6 +1301,18 @@ const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
   fill_target_unresolvable: {
     code: "fill_target_unresolvable",
     message: "Fill target could not be resolved on the page.",
+  },
+  // Phase 1 persistent profiles: the navigator's structured profile codes
+  // pass through with Hub-controlled text (a fixed whitelist — arbitrary
+  // navigator strings are never echoed). Keep in sync with CODE_MESSAGES.
+  profile_unrestorable: {
+    code: "profile_unrestorable",
+    message:
+      "Stored browser profile could not be restored; delete it with browser_profile_delete and open a new session.",
+  },
+  profile_storage_disabled: {
+    code: "profile_storage_disabled",
+    message: "Persistent browser profiles are disabled on this navigator.",
   },
 };
 

@@ -25,6 +25,8 @@ import {
   BrowserFillSecretTool,
   BrowserNavigateTool,
   BrowserOpenTool,
+  BrowserProfileDeleteTool,
+  BrowserProfilesListTool,
   BrowserScreenshotTool,
   BrowserSnapshotTool,
 } from "./tools/browser";
@@ -235,6 +237,8 @@ function getState() {
       new BrowserFillSecretTool(api),
       new BrowserScreenshotTool(api),
       new BrowserCloseTool(api),
+      new BrowserProfilesListTool(api),
+      new BrowserProfileDeleteTool(api),
     ];
     // Linux-only: every other platform has no executor socket, so the tool
     // is absent from `tools/list` entirely and the catalog stays static.

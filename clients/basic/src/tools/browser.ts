@@ -2,7 +2,7 @@
  * Browser tools — the MCP face of the action-only `browser.*` ops plane
  * (`docs/design/navigator.md`).
  *
- * Seven tools wrap the seven Hub ops one-to-one. The Hub owns the session
+ * Nine tools wrap the nine Hub ops one-to-one. The Hub owns the session
  * lifecycle, target URL shape (HTTPS scheme) and the secret
  * resolution (local vault or external provider); the exclave policy dialer
  * is the single owner of port 443 + SSRF/public-IP enforcement on every
@@ -26,9 +26,12 @@
  */
 
 import {
+  BROWSER_PROFILE_NAME_MESSAGE,
   BROWSER_REF_MESSAGE,
   BROWSER_REF_RE,
   BrowserActFieldsDto,
+  BrowserOpenProfileFieldsDto,
+  BrowserProfileNameFieldsDto,
 } from "@muzzle/protocol/browser-dto";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import {
@@ -42,7 +45,7 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
-import type { BrowserScreenshotResult } from "../api";
+import type { BrowserProfilesListResult, BrowserScreenshotResult } from "../api";
 import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
 
@@ -54,9 +57,9 @@ import { Tool } from ".";
 // same contract the Hub's browser.act op params and the navigator's
 // control-API act body validate against, so the three surfaces cannot drift.
 
-const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SESSION_ID_MESSAGE =
-  "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores";
+  "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores, starting with a letter or number";
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
 // no C0 control characters or DEL (WHATWG URL parsing would silently strip
 // them, hiding malformed input instead of rejecting it).
@@ -153,15 +156,19 @@ function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Er
   return new Error(result.issues?.[0]?.message ?? "Invalid input.");
 }
 
-// --- the seven tools ------------------------------------------------------------
+// --- the nine tools ----------------------------------------------------------
 
-/** `browser_open` input: optional recordVideo opt-in (Phase 1). */
-class BrowserOpenInputDto extends Validator {
+/**
+ * `browser_open` input: the SHARED optional `profile` field
+ * (@muzzle/protocol/browser-dto BrowserOpenProfileFieldsDto — the same name
+ * constraint the Hub's `browser.open` params enforce, so the two surfaces
+ * cannot drift) plus this surface's `recordVideo` opt-in (Phase 1). The
+ * STRICT unknown-key policy is inherited from the shared base class.
+ */
+class BrowserOpenInputDto extends BrowserOpenProfileFieldsDto {
   @IsBoolean()
   @IsOptional()
   recordVideo?: boolean;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /**
@@ -174,15 +181,22 @@ class BrowserOpenInputDto extends Validator {
  * descriptor — the video bytes are never downloaded over MCP and are not
  * fetchable by the agent; retrieval is operator/admin-only via the Hub
  * artifact relay during the bounded post-close retention window.
+ * Optional `profile` (persistent sessions, Phase 1) attaches the session to
+ * a named profile whose cookies/storage survive `browser_close` and are
+ * restored on the next open with the same name.
  */
 export class BrowserOpenTool extends Tool {
   name = "browser_open";
   description =
     "Open a browser session on the Hub's navigator (isolated container; browser traffic egresses through THIS exclave over per-stream TLS to the navigator ingress — never through the Hub). " +
-    "Returns {sessionId} used by all other browser_* tools. " +
+    "Returns {sessionId} used by all other browser_* tools (plus profile/profileStatus when a profile is given). " +
     "Optional recordVideo:true records the session to a .webm artifact; browser_close returns its metadata-only descriptor — " +
     "the video bytes are NOT downloaded over MCP and not fetchable by the agent (operator/admin retrieval only, via the Hub artifact relay during the bounded post-close retention window). " +
-    "Close the session with browser_close when done — sessions hold cookies in RAM until closed.";
+    "Optional profile: attaches the session to a named persistent browser profile (cookies/storage survive browser_close and are restored on the next open with the same profile name; " +
+    "the answer echoes profile and profileStatus created|restored). " +
+    "Recommended: use one profile per credential set/site identity; profiles are stored plaintext on the navigator host volume — " +
+    "the host disk and its backups must be encrypted, and operators should monitor the volume's disk usage (no per-profile size cap). " +
+    "Close the session with browser_close when done — unnamed sessions hold cookies in RAM only; a profile session's state persists in the named profile.";
   inputSchema = {
     type: "object",
     properties: {
@@ -191,16 +205,22 @@ export class BrowserOpenTool extends Tool {
         description:
           "Opt-in (default off): record the session as a .webm video artifact (bounded 20 MiB cap within the 25 MiB session quota); browser_close returns a metadata-only descriptor — the bytes are not fetchable by the agent over MCP, retrieval is operator-only via the Hub artifact relay during the bounded post-close retention window. Suppressed (the recording is discarded at close) when a password was filled into the session via browser_fill_secret; a username-only fill does not suppress it.",
       },
+      profile: {
+        type: "string",
+        description: `Optional persistent profile name (${BROWSER_PROFILE_NAME_MESSAGE}). Browsing data survives browser_close and is restored on the next open with the same name. Recommended: one profile per credential set/site identity; profiles are stored plaintext on the navigator host volume (host disk and backups must be encrypted; no per-profile size cap).`,
+      },
     },
   };
 
   async execute(input: unknown) {
-    // Default behavior unchanged: no arguments → no recording.
+    // Default behavior unchanged: no arguments → no recording, no profile.
     const validated = BrowserOpenInputDto.validate(input ?? {});
     if (!validated.ok) throw firstIssue(validated);
-    return await this.api.browserOpen(
-      validated.value.recordVideo === true ? { recordVideo: true } : {},
-    );
+    const { recordVideo, profile } = validated.value;
+    return await this.api.browserOpen({
+      ...(recordVideo === true ? { recordVideo: true } : {}),
+      ...(profile !== undefined ? { profile } : {}),
+    });
   }
 }
 
@@ -458,21 +478,25 @@ export class BrowserScreenshotTool extends Tool {
 }
 
 /**
- * `browser_close` — destroy the browser context and its cookies. Also accepts
+ * `browser_close` — destroy the browser context. Also accepts
  * already-terminated sessions so local state can always be torn down. For a
  * recordVideo session the answer carries a metadata-only recording descriptor
  * (Phase 1); the video bytes are never downloaded over MCP — retrieval is
  * operator/admin-only via the Hub artifact relay during the bounded
- * post-close retention window.
+ * post-close retention window. For a profile-bound session (persistent
+ * sessions, Phase 1) the answer carries `profileSaved: true` when the
+ * session's cookies/storage were saved into the named profile.
  */
 export class BrowserCloseTool extends Tool {
   name = "browser_close";
   description =
-    "Close a browser session and destroy its context (cookies are RAM-only and wiped). " +
-    "Always close sessions when done. Returns {ok: true}; for a recordVideo session it also returns " +
+    "Close a browser session and destroy its context. Always close sessions when done. Returns {ok: true}; for a recordVideo session it also returns " +
     "a metadata-only recording descriptor — the video bytes are NOT downloaded over MCP and not " +
     "fetchable by the agent (operator/admin retrieval only, via the Hub artifact relay during the " +
-    "bounded post-close retention window).";
+    "bounded post-close retention window). " +
+    "For a session opened with a profile, returns profileSaved: true when the session's cookies/storage " +
+    "were saved into that named profile (restored on the next browser_open with the same profile name); " +
+    "unnamed sessions keep cookies in RAM only, wiped at close.";
   inputSchema = {
     type: "object",
     properties: {
@@ -485,14 +509,94 @@ export class BrowserCloseTool extends Tool {
     const validated = SessionIdDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     // The close answer may carry a recording descriptor (metadata only,
-    // Phase 1 recordVideo) — passed through to the caller. The video bytes
-    // are never fetched over MCP: retrieval is operator-only via the Hub
-    // artifact relay during the bounded post-close retention window.
+    // Phase 1 recordVideo) and profileSaved (Phase 1 persistent profiles) —
+    // passed through to the caller. The video bytes are never fetched over
+    // MCP: retrieval is operator-only via the Hub artifact relay during the
+    // bounded post-close retention window.
     return await this.api.browserClose(validated.value.sessionId);
   }
 }
 
-/** All seven browser tools, in wire order. */
+/**
+ * `browser_profiles_list` input: no properties — any key is rejected by the
+ * STRICT options (the op takes `{}`).
+ */
+class BrowserProfilesListInputDto extends Validator {
+  static override readonly validateOptions: CompileOptions = {
+    ...STRICT_VALIDATE_OPTIONS,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+/**
+ * `browser_profiles_list` — list the calling exclave's saved persistent
+ * browser profiles (Phase 1). Scoped to this exclave by the Hub.
+ */
+export class BrowserProfilesListTool extends Tool {
+  name = "browser_profiles_list";
+  description =
+    "List this exclave's saved browser profiles (persistent sessions): each entry is " +
+    "{name, lastUsedAt, expiresAt, inUse} with lastUsedAt/expiresAt as epoch ms. " +
+    "inUse is true while a live session is bound to the profile (browser_profile_delete refuses it then). " +
+    "Profiles expire after 30 days idle and are limited to 10 per exclave. " +
+    "Use a profile name with browser_open's profile argument to restore that profile's cookies/storage.";
+  inputSchema = {
+    type: "object",
+    properties: {},
+  };
+
+  async execute(input: unknown) {
+    const validated = BrowserProfilesListInputDto.validate(input ?? {});
+    if (!validated.ok) throw firstIssue(validated);
+    const result: BrowserProfilesListResult = await this.api.browserProfilesList();
+    return result;
+  }
+}
+
+/**
+ * `browser_profile_delete` input: the SHARED required `profile` field
+ * (@muzzle/protocol/browser-dto BrowserProfileNameFieldsDto — the same name
+ * constraint the Hub's `browser.profile.delete` params enforce).
+ */
+class BrowserProfileDeleteInputDto extends BrowserProfileNameFieldsDto {
+  static override readonly validateOptions: CompileOptions = {
+    ...STRICT_VALIDATE_OPTIONS,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+/**
+ * `browser_profile_delete` — delete one saved persistent browser profile by
+ * name (Phase 1). Fails with `profile_in_use` while a live session is bound
+ * to it and `not_found` when the name is unknown.
+ */
+export class BrowserProfileDeleteTool extends Tool {
+  name = "browser_profile_delete";
+  description =
+    "Delete a saved browser profile by name (persistent sessions). " +
+    "Fails with profile_in_use while a session is using the profile — close that session with browser_close first; " +
+    "fails with not_found when the name is unknown (see browser_profiles_list). " +
+    "Profiles expire after 30 days idle and are limited to 10 per exclave, so deletion is usually only needed " +
+    "to free a slot or drop a credential set's stored cookies/storage for good.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      profile: {
+        type: "string",
+        description: `Name of the saved profile to delete (${BROWSER_PROFILE_NAME_MESSAGE})`,
+      },
+    },
+    required: ["profile"],
+  };
+
+  async execute(input: unknown) {
+    const validated = BrowserProfileDeleteInputDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    return await this.api.browserProfileDelete(validated.value.profile);
+  }
+}
+
+/** All nine browser tools, in wire order. */
 export const BROWSER_TOOLS = [
   BrowserOpenTool,
   BrowserNavigateTool,
@@ -501,4 +605,6 @@ export const BROWSER_TOOLS = [
   BrowserFillSecretTool,
   BrowserScreenshotTool,
   BrowserCloseTool,
+  BrowserProfilesListTool,
+  BrowserProfileDeleteTool,
 ] as const;

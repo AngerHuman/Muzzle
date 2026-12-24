@@ -7,14 +7,20 @@
  * and the cross-field companion rule.
  */
 import { describe, expect, test } from "bun:test";
+import { IsBoolean, IsOptional } from "@muzzle/validator";
 import {
   ACT_COMPANIONS_MESSAGE,
   actCompanionsOk,
   BROWSER_ACT_ACTIONS,
   BROWSER_ACT_ACTIONS_MESSAGE,
+  BROWSER_PROFILE_NAME_MESSAGE,
+  BROWSER_PROFILE_NAME_RE,
+  BROWSER_PROFILE_STATUSES,
   BROWSER_REF_MESSAGE,
   BROWSER_REF_RE,
   BrowserActFieldsDto,
+  BrowserOpenProfileFieldsDto,
+  BrowserProfileNameFieldsDto,
   CLICK_COORD_MESSAGE,
   MAX_CLICK_COORD,
 } from "./browser-dto";
@@ -168,5 +174,65 @@ describe("BrowserActFieldsDto", () => {
     expect(BrowserActFieldsDto.validate(null).ok).toBe(false);
     expect(BrowserActFieldsDto.validate("click").ok).toBe(false);
     expect(BrowserActFieldsDto.validate([1]).ok).toBe(false);
+  });
+});
+
+describe("browser profile contract (Phase 1 persistent sessions)", () => {
+  test("the profile name shape accepts plain handles and rejects path/option shapes", () => {
+    for (const name of ["work", "Work-1", "site.a", "a", "x".repeat(64), "9lives"]) {
+      expect(BROWSER_PROFILE_NAME_RE.test(name)).toBe(true);
+    }
+    for (const name of [
+      "",
+      ".hidden",
+      "-flag",
+      "_underline",
+      "has space",
+      "slash/inside",
+      "..",
+      "x".repeat(65),
+      "ünicode",
+    ]) {
+      expect(BROWSER_PROFILE_NAME_RE.test(name)).toBe(false);
+    }
+  });
+
+  test("BrowserOpenProfileFieldsDto: absent profile is fine, a bad one fails with the shared message", () => {
+    expect(BrowserOpenProfileFieldsDto.validate({}).ok).toBe(true);
+    expect(BrowserOpenProfileFieldsDto.validate({ profile: "work" }).ok).toBe(true);
+    const bad = BrowserOpenProfileFieldsDto.validate({ profile: "../etc" });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.issues[0]?.message).toBe(BROWSER_PROFILE_NAME_MESSAGE);
+    const wrongType = BrowserOpenProfileFieldsDto.validate({ profile: 42 });
+    expect(wrongType.ok).toBe(false);
+  });
+
+  test("BrowserOpenProfileFieldsDto rejects unknown keys (STRICT)", () => {
+    const r = BrowserOpenProfileFieldsDto.validate({ profile: "work", extra: 1 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+  });
+
+  test("BrowserProfileNameFieldsDto: profile is required", () => {
+    expect(BrowserProfileNameFieldsDto.validate({}).ok).toBe(false);
+    expect(BrowserProfileNameFieldsDto.validate({ profile: "work" }).ok).toBe(true);
+    const bad = BrowserProfileNameFieldsDto.validate({ profile: "" });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.issues[0]?.message).toBe(BROWSER_PROFILE_NAME_MESSAGE);
+  });
+
+  test("a subclass adds its own fields and inherits the profile constraint", () => {
+    class ExtendedDto extends BrowserOpenProfileFieldsDto {
+      @IsBoolean()
+      @IsOptional()
+      recordVideo?: boolean;
+    }
+    expect(ExtendedDto.validate({ profile: "work", recordVideo: true }).ok).toBe(true);
+    expect(ExtendedDto.validate({ profile: "bad name", recordVideo: true }).ok).toBe(false);
+    expect(ExtendedDto.validate({ recordVideo: true }).ok).toBe(true);
+  });
+
+  test("the profileStatus vocabulary is exactly created/restored", () => {
+    expect([...BROWSER_PROFILE_STATUSES]).toEqual(["created", "restored"]);
   });
 });

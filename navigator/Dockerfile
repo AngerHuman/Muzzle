@@ -119,6 +119,21 @@ RUN chmod -R a+rX /app \
 # it world-traversable (o+x) for the browser uid.
 RUN chmod 0711 /home/bun
 
+# Phase 1 persistent profiles: pre-create the profile volume mountpoint in
+# the image. Docker copies an image directory's ownership/mode into a fresh
+# named volume mounted over it, so a new `navigator-profiles` volume starts
+# bun-owned 0711 instead of root-owned 0755. The entrypoint chowns the volume
+# to bun at every start and the supervisor's ProfileStore enforces the 0711
+# mode itself as the owner (self-healing); this layer also covers runtimes
+# that skip the entrypoint prep. 0711 = traverse-only for group/other: the
+# browser uid (1001) can reach its own staging dir by exact path but can
+# neither list saved profiles nor sibling staging dirs. Profile dirs
+# themselves are created 0700 by the supervisor at runtime. The compose
+# rootfs is read-only, so this cannot be fixed up at container start.
+RUN mkdir -p /var/lib/navigator/profiles/.staging \
+    && chmod 0711 /var/lib/navigator /var/lib/navigator/profiles /var/lib/navigator/profiles/.staging \
+    && chown -R bun:bun /var/lib/navigator
+
 # NOTE on pre-provisioning (this navigator has no internet route at runtime):
 # the Camoucat browser cache (~2.5 GB, pinned build v159.0-beta.48) and the
 # fpgen model (~1.5 MB) are NOT downloaded here. Both must be pre-provisioned

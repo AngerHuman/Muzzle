@@ -1,0 +1,661 @@
+/**
+ * Unit tests for the navigator ProfileStore (navigator/src/profile-store.ts):
+ * prepare/commit round-trip, atomic profile replacement, corrupt/mismatched
+ * meta refusal, symlink-escape protection on both the saved tree and the
+ * staging tree, transient cache stripping, staging lifecycle, delete/gc/
+ * list semantics, and id-shape defense in depth.
+ *
+ * Each test gets a fresh mkdtemp rootDir (removed in afterEach); nothing
+ * touches a real persistent volume.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  PROFILE_SCHEMA_VERSION,
+  ProfileStore,
+  ProfileStoreError,
+  type ProfileStoreErrorCode,
+} from "./profile-store";
+
+const tempDirs: string[] = [];
+
+function makeRootDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-profiles-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop() as string;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * The fake fpgen fingerprint every test store draws for a new profile —
+ * tests must never load the real camoucore generator (hermetic, no model
+ * dir dependency). Shape mirrors a real fpgen draw (nested objects).
+ */
+const FAKE_FINGERPRINT = {
+  navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Fake/1.0" },
+  screen: { width: 1920, height: 1080, colorDepth: 24 },
+  os: "linux",
+};
+
+function makeStore(rootDir: string, browserVersion = "b1"): ProfileStore {
+  return new ProfileStore({
+    rootDir,
+    browserVersion,
+    generateFingerprint: () => FAKE_FINGERPRINT,
+  });
+}
+
+interface SavedMeta {
+  schemaVersion: number;
+  browserVersion: string;
+  fingerprint: Record<string, unknown>;
+}
+
+function readMeta(rootDir: string, profileId: string): SavedMeta {
+  return JSON.parse(
+    fs.readFileSync(path.join(rootDir, profileId, "meta.json"), "utf8"),
+  ) as SavedMeta;
+}
+
+/** Assert that fn throws a ProfileStoreError carrying the expected code. */
+function expectStoreError(fn: () => void, code: ProfileStoreErrorCode): ProfileStoreError {
+  try {
+    fn();
+  } catch (err) {
+    expect(err).toBeInstanceOf(ProfileStoreError);
+    const storeErr = err as ProfileStoreError;
+    expect(storeErr.code).toBe(code);
+    return storeErr;
+  }
+  throw new Error(`expected a ProfileStoreError with code ${code}, but nothing was thrown`);
+}
+
+/** Create + commit a saved profile whose user-data dir contains the given files. */
+function commitProfile(
+  store: ProfileStore,
+  rootDir: string,
+  profileId: string,
+  sessionId: string,
+  files: Record<string, string>,
+  browserVersion = "b1",
+  fingerprint: Record<string, unknown> = { seed: "s" },
+): void {
+  const prepared = store.prepare(profileId, sessionId);
+  for (const [name, content] of Object.entries(files)) {
+    const full = path.join(prepared.stagingDir, name);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+  }
+  store.commit(profileId, sessionId, { browserVersion, fingerprint });
+  expect(fs.existsSync(path.join(rootDir, profileId, "profile"))).toBe(true);
+}
+
+describe("ProfileStore constructor", () => {
+  test("rejects a non-absolute rootDir with a plain Error", () => {
+    expect(() => new ProfileStore({ rootDir: "relative/path", browserVersion: "b1" })).toThrow(
+      Error,
+    );
+    try {
+      new ProfileStore({ rootDir: "relative/path", browserVersion: "b1" });
+      throw new Error("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(ProfileStoreError);
+    }
+  });
+
+  test("creates rootDir and 0711 root/.staging dirs, and exposes browserVersion", () => {
+    const rootDir = path.join(makeRootDir(), "nested", "profiles");
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "ff-123",
+      generateFingerprint: () => FAKE_FINGERPRINT,
+    });
+    expect(store.browserVersion).toBe("ff-123");
+    expect(fs.statSync(rootDir).isDirectory()).toBe(true);
+    // Traverse-only for non-owners on BOTH the root and .staging.
+    expect(fs.statSync(rootDir).mode & 0o777).toBe(0o711);
+    const staging = path.join(rootDir, ".staging");
+    expect(fs.statSync(staging).isDirectory()).toBe(true);
+    expect(fs.statSync(staging).mode & 0o777).toBe(0o711);
+  });
+});
+
+describe("ProfileStore prepare", () => {
+  test("prepare on an empty store returns created, makes the staging dir and draws a full fingerprint", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    const prepared = store.prepare("prof-1", "sess-1");
+    expect(prepared.status).toBe("created");
+    expect(prepared.stagingDir).toBe(path.join(rootDir, ".staging", "sess-1"));
+    expect(fs.statSync(prepared.stagingDir).isDirectory()).toBe(true);
+    // The fingerprint is the full object the generator drew (camoucore
+    // merges it via fromFpgen — a partial { seed } object is not valid).
+    expect(prepared.fingerprint).toEqual(FAKE_FINGERPRINT);
+    // No saved profile dir was created by prepare alone.
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("a fingerprint generator failure fails closed with profile_io and cleans the staging dir", () => {
+    const rootDir = makeRootDir();
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "b1",
+      generateFingerprint: () => {
+        throw new Error("fpgen model dir not mounted");
+      },
+    });
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-1"), "profile_io");
+    expect(err.message).toBe("fingerprint generation failed");
+    // The half-prepared staging dir is removed — nothing lingers.
+    expect(fs.existsSync(path.join(rootDir, ".staging", "sess-1"))).toBe(false);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("prepare never reuses a stale staging dir from a crashed session", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    const first = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(first.stagingDir, "stale.txt"), "stale");
+    // Simulate a crash: no commit. Re-preparing the same session id must start clean.
+    const second = store.prepare("prof-1", "sess-1");
+    expect(second.status).toBe("created");
+    expect(fs.existsSync(path.join(second.stagingDir, "stale.txt"))).toBe(false);
+  });
+});
+
+describe("ProfileStore commit/prepare round-trip", () => {
+  test("commit saves profile + meta.json; a second prepare restores content and fingerprint", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const fingerprint = { seed: "abc123", ua: "test-agent" };
+    commitProfile(
+      store,
+      rootDir,
+      "prof-1",
+      "sess-1",
+      { "prefs.js": 'user_pref("x", 1);\n', "sub/data.txt": "payload" },
+      "b1",
+      fingerprint,
+    );
+
+    // Saved layout: <profileId>/profile/... plus meta.json, dir mode 0700.
+    const profileDir = path.join(rootDir, "prof-1");
+    expect(fs.statSync(profileDir).mode & 0o777).toBe(0o700);
+    expect(fs.readFileSync(path.join(profileDir, "profile", "prefs.js"), "utf8")).toBe(
+      'user_pref("x", 1);\n',
+    );
+    expect(fs.readFileSync(path.join(profileDir, "profile", "sub", "data.txt"), "utf8")).toBe(
+      "payload",
+    );
+    const meta = readMeta(rootDir, "prof-1");
+    expect(meta.schemaVersion).toBe(PROFILE_SCHEMA_VERSION);
+    expect(meta.schemaVersion).toBe(1);
+    expect(meta.browserVersion).toBe("b1");
+    expect(meta.fingerprint).toEqual(fingerprint);
+    // The staging dir was consumed by the commit rename.
+    expect(fs.existsSync(path.join(rootDir, ".staging", "sess-1"))).toBe(false);
+
+    // A second prepare restores the saved state into a fresh staging dir.
+    const restored = store.prepare("prof-1", "sess-2");
+    expect(restored.status).toBe("restored");
+    expect(restored.stagingDir).toBe(path.join(rootDir, ".staging", "sess-2"));
+    expect(restored.fingerprint).toEqual(fingerprint);
+    expect(fs.readFileSync(path.join(restored.stagingDir, "prefs.js"), "utf8")).toBe(
+      'user_pref("x", 1);\n',
+    );
+    expect(fs.readFileSync(path.join(restored.stagingDir, "sub", "data.txt"), "utf8")).toBe(
+      "payload",
+    );
+  });
+
+  test("commit replaces an existing saved profile with no .new-/.old- leftovers", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "old.txt": "old-content" }, "b1", {
+      seed: "one",
+    });
+
+    const second = store.prepare("prof-1", "sess-2");
+    expect(second.status).toBe("restored");
+    fs.rmSync(path.join(second.stagingDir, "old.txt"));
+    fs.writeFileSync(path.join(second.stagingDir, "new.txt"), "new-content");
+    store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "two" } });
+
+    const savedProfile = path.join(rootDir, "prof-1", "profile");
+    expect(fs.existsSync(path.join(savedProfile, "old.txt"))).toBe(false);
+    expect(fs.readFileSync(path.join(savedProfile, "new.txt"), "utf8")).toBe("new-content");
+    expect(readMeta(rootDir, "prof-1").fingerprint).toEqual({ seed: "two" });
+    const leftovers = fs
+      .readdirSync(path.join(rootDir, ".staging"))
+      .filter((n) => n.startsWith(".new-") || n.startsWith(".old-"));
+    expect(leftovers).toEqual([]);
+  });
+
+  test("commit without a staging dir fails with profile_io", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    const err = expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
+      "profile_io",
+    );
+    expect(err.message).toBe("staging dir missing");
+  });
+});
+
+describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
+  test("corrupt meta.json (invalid JSON) is refused", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    fs.writeFileSync(path.join(rootDir, "prof-1", "meta.json"), "not json{");
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+  });
+
+  test("schemaVersion mismatch is refused", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const metaPath = path.join(rootDir, "prof-1", "meta.json");
+    const meta = readMeta(rootDir, "prof-1");
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, schemaVersion: 2 }));
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+  });
+
+  test("meta.json with a wrong shape (fingerprint not an object) is refused", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const metaPath = path.join(rootDir, "prof-1", "meta.json");
+    const meta = readMeta(rootDir, "prof-1");
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: ["not", "an", "object"] }));
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+  });
+
+  test("browserVersion mismatch is refused; empty configured version skips the check", () => {
+    const rootDir = makeRootDir();
+    // Store configured for b2, profile committed with b1.
+    const store = makeStore(rootDir, "b2");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" }, "b1");
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(err.message).toBe("profile browser version mismatch");
+
+    // An empty configured browserVersion (local dev) skips the version check.
+    const devStore = makeStore(rootDir, "");
+    const restored = devStore.prepare("prof-1", "sess-3");
+    expect(restored.status).toBe("restored");
+  });
+
+  test("a symlinked meta.json is refused (O_NOFOLLOW)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const outside = path.join(makeRootDir(), "meta.json");
+    fs.writeFileSync(outside, fs.readFileSync(path.join(rootDir, "prof-1", "meta.json")));
+    fs.rmSync(path.join(rootDir, "prof-1", "meta.json"));
+    fs.symlinkSync(outside, path.join(rootDir, "prof-1", "meta.json"));
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+  });
+
+  test("a symlinked profile dir is refused", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    // Move the real profile away and replace it with a symlink.
+    const away = path.join(makeRootDir(), "away");
+    fs.renameSync(path.join(rootDir, "prof-1"), away);
+    fs.symlinkSync(away, path.join(rootDir, "prof-1"));
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+  });
+
+  test("a symlink anywhere inside the saved profile tree is refused", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "sub/deep.txt": "deep" });
+    fs.symlinkSync("/etc/passwd", path.join(rootDir, "prof-1", "profile", "sub", "evil.link"));
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(err.message).toBe("profile contains a symlink");
+  });
+});
+
+describe("ProfileStore commit symlink fail-closed", () => {
+  test("a symlink in the staging tree refuses the commit AND wipes the staging dir", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "real.txt"), "data");
+    fs.symlinkSync("/etc/passwd", path.join(prepared.stagingDir, "evil.link"));
+    const err = expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
+      "profile_unrestorable",
+    );
+    expect(err.message).toBe("staging contains a symlink");
+    // Fail closed: the tainted tree is gone and nothing was saved.
+    expect(fs.existsSync(prepared.stagingDir)).toBe(false);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("a nested symlink deep in the staging tree is also caught", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.mkdirSync(path.join(prepared.stagingDir, "a", "b"), { recursive: true });
+    fs.symlinkSync("/etc", path.join(prepared.stagingDir, "a", "b", "link"));
+    expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
+      "profile_unrestorable",
+    );
+    expect(fs.existsSync(prepared.stagingDir)).toBe(false);
+  });
+});
+
+describe("ProfileStore commit transient stripping", () => {
+  test("commit strips caches and locks from the saved profile", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    // cache2 as a directory (the real shape), the rest as files.
+    fs.mkdirSync(path.join(prepared.stagingDir, "cache2"));
+    fs.writeFileSync(path.join(prepared.stagingDir, "cache2", "entry"), "x");
+    for (const name of [
+      "startupCache",
+      "thumbnails",
+      "safebrowsing",
+      "shader-cache",
+      ".parentlock",
+      "parent.lock",
+      "lock",
+      ".lock",
+    ]) {
+      fs.writeFileSync(path.join(prepared.stagingDir, name), "transient");
+    }
+    fs.writeFileSync(path.join(prepared.stagingDir, "keep.txt"), "keep");
+    fs.mkdirSync(path.join(prepared.stagingDir, "keepdir"));
+    store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    const saved = fs.readdirSync(path.join(rootDir, "prof-1", "profile")).sort();
+    expect(saved).toEqual(["keep.txt", "keepdir"]);
+  });
+
+  test("a transient lock that is a SYMLINK (real Firefox .parentlock) is stripped, not refused", () => {
+    // Regression test for the isolated-e2e failure: Firefox creates
+    // .parentlock as a symlink on Linux, and the commit used to walk for
+    // symlinks BEFORE stripping transients — refusing every real Firefox
+    // profile ("staging contains a symlink") so profileSaved never became
+    // true. Transients are stripped first (rmSync never follows links), then
+    // the walk covers exactly what persists.
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// profile data");
+    // The real Firefox lock shape: a symlink named .parentlock.
+    fs.symlinkSync("/etc/hostname", path.join(prepared.stagingDir, ".parentlock"));
+    // A symlink inside a transient cache dir is stripped with the dir.
+    fs.mkdirSync(path.join(prepared.stagingDir, "cache2"));
+    fs.symlinkSync("/etc/hostname", path.join(prepared.stagingDir, "cache2", "escape"));
+
+    store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+
+    const saved = fs.readdirSync(path.join(rootDir, "prof-1", "profile")).sort();
+    expect(saved).toEqual(["prefs.js"]);
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "profile", "prefs.js"), "utf8")).toBe(
+      "// profile data",
+    );
+  });
+
+  test("a non-transient symlink is still refused, and the log names the entry", () => {
+    const rootDir = makeRootDir();
+    const logs: Record<string, unknown>[] = [];
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "b1",
+      log: (fields) => logs.push(fields),
+      generateFingerprint: () => FAKE_FINGERPRINT,
+    });
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "x");
+    fs.mkdirSync(path.join(prepared.stagingDir, "sub"));
+    fs.symlinkSync("/etc/hostname", path.join(prepared.stagingDir, "sub", "escape-link"));
+
+    expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
+      "profile_unrestorable",
+    );
+    // The tree was wiped and nothing was saved.
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    expect(fs.existsSync(prepared.stagingDir)).toBe(false);
+    const rejected = logs.find((f) => f.event === "profile.symlink_rejected");
+    expect(rejected).toBeDefined();
+    expect(rejected?.location).toBe("staging");
+    expect(rejected?.entry).toBe(path.join("sub", "escape-link"));
+  });
+});
+
+describe("ProfileStore staging lifecycle", () => {
+  test("discardStaging removes one staging dir and never throws when absent", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    const a = store.prepare("prof-1", "sess-1");
+    const b = store.prepare("prof-2", "sess-2");
+    store.discardStaging("sess-1");
+    expect(fs.existsSync(a.stagingDir)).toBe(false);
+    expect(fs.existsSync(b.stagingDir)).toBe(true);
+    // Idempotent / best-effort on an absent dir.
+    store.discardStaging("sess-1");
+    store.discardStaging("sess-never-existed");
+  });
+
+  test("wipeStaging empties .staging but keeps the dir itself", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    store.prepare("prof-1", "sess-1");
+    store.prepare("prof-2", "sess-2");
+    fs.mkdirSync(path.join(rootDir, ".staging", ".new-junk-deadbeef"));
+    store.wipeStaging();
+    const staging = path.join(rootDir, ".staging");
+    expect(fs.readdirSync(staging)).toEqual([]);
+    expect(fs.statSync(staging).isDirectory()).toBe(true);
+    // Still usable afterwards.
+    const prepared = store.prepare("prof-3", "sess-3");
+    expect(prepared.status).toBe("created");
+  });
+});
+
+describe("ProfileStore deleteProfile and id validation", () => {
+  test("deleteProfile removes a saved profile (true) and returns false when absent", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    expect(store.deleteProfile("prof-1")).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    expect(store.deleteProfile("prof-1")).toBe(false);
+    expect(store.deleteProfile("never-existed")).toBe(false);
+  });
+
+  test("deleteProfile unlinks a symlinked entry without touching the target", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const away = path.join(makeRootDir(), "away");
+    fs.renameSync(path.join(rootDir, "prof-1"), away);
+    fs.symlinkSync(away, path.join(rootDir, "prof-1"));
+    expect(store.deleteProfile("prof-1")).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    // The link target survives: rm never follows the symlink.
+    expect(fs.existsSync(path.join(away, "profile", "a.txt"))).toBe(true);
+  });
+
+  test("every id-taking method rejects an invalid id shape with profile_io", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const bad = "../x";
+    expectStoreError(() => store.prepare(bad, "sess-9"), "profile_io");
+    expectStoreError(() => store.prepare("prof-9", bad), "profile_io");
+    expectStoreError(
+      () => store.commit(bad, "sess-9", { browserVersion: "b1", fingerprint: {} }),
+      "profile_io",
+    );
+    expectStoreError(
+      () => store.commit("prof-9", bad, { browserVersion: "b1", fingerprint: {} }),
+      "profile_io",
+    );
+    expectStoreError(() => store.discardStaging(bad), "profile_io");
+    expectStoreError(() => store.deleteProfile(bad), "profile_io");
+    expectStoreError(() => store.gc([bad]), "profile_io");
+    // The store is unharmed by the refused calls.
+    expect(store.listProfileIds()).toEqual(["prof-1"]);
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "a.txt"))).toBe(true);
+  });
+
+  test("leading-dot ids (path traversal: ., .., .staging, .new-*) are rejected everywhere", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    // These matched the old /^[A-Za-z0-9._-]{1,64}$/ shape and would make
+    // path.join(root, id) escape the store root on rmSync.
+    for (const bad of [".", "..", ".staging", ".new-x", ".old-x", "..x"]) {
+      expectStoreError(() => store.prepare(bad, "sess-9"), "profile_io");
+      expectStoreError(() => store.prepare("prof-9", bad), "profile_io");
+      expectStoreError(() => store.discardStaging(bad), "profile_io");
+      expectStoreError(() => store.deleteProfile(bad), "profile_io");
+      expectStoreError(() => store.gc([bad]), "profile_io");
+      expectStoreError(
+        () => store.commit(bad, "sess-9", { browserVersion: "b1", fingerprint: {} }),
+        "profile_io",
+      );
+    }
+    // The whole store — including .staging itself — is unharmed.
+    expect(store.listProfileIds()).toEqual(["prof-1"]);
+    expect(fs.statSync(path.join(rootDir, ".staging")).isDirectory()).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "a.txt"))).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "meta.json"))).toBe(true);
+  });
+});
+
+describe("ProfileStore gc", () => {
+  test("gc keeps listed ids, removes unlisted and symlinked entries, wipes .staging", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    for (const id of ["keep-1", "keep-2", "drop-1"]) {
+      commitProfile(store, rootDir, id, `sess-${id}`, { "a.txt": id }, "b1", { seed: id });
+    }
+    // A symlinked root entry: not a valid profile, must be unlinked (target kept).
+    const outside = makeRootDir();
+    fs.writeFileSync(path.join(outside, "target.txt"), "target");
+    fs.symlinkSync(outside, path.join(rootDir, "link-1"));
+    // A plain file with a valid-looking name is not a profile: left alone.
+    fs.writeFileSync(path.join(rootDir, "note.txt"), "not a profile");
+    // A crash leftover in .staging.
+    store.prepare("prof-x", "sess-stale");
+
+    const result = store.gc(["keep-1", "keep-2"]);
+    expect(result.removedProfiles.sort()).toEqual(["drop-1", "link-1"]);
+    expect(store.listProfileIds()).toEqual(["keep-1", "keep-2"]);
+    expect(fs.existsSync(path.join(rootDir, "drop-1"))).toBe(false);
+    expect(fs.existsSync(path.join(rootDir, "link-1"))).toBe(false);
+    // The symlink target is untouched.
+    expect(fs.existsSync(path.join(outside, "target.txt"))).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "note.txt"))).toBe(true);
+    expect(fs.readdirSync(path.join(rootDir, ".staging"))).toEqual([]);
+    // Kept profiles still restore.
+    expect(store.prepare("keep-1", "sess-new").status).toBe("restored");
+  });
+
+  test("gc with an empty keep list removes every saved profile", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "a" });
+    const result = store.gc([]);
+    expect(result.removedProfiles.sort()).toEqual(["prof-1", "prof-2"]);
+    expect(store.listProfileIds()).toEqual([]);
+  });
+
+  test("gc never touches a live session's staging dir or its profile", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "b" });
+    // A live session of prof-1: its staging dir holds the running browser's
+    // user-data dir; prof-1's saved dir must survive even though the Hub
+    // keep-list (here: empty) does not name it.
+    const live = store.prepare("prof-1", "sess-live");
+    fs.writeFileSync(path.join(live.stagingDir, "live.txt"), "live");
+    // A crash leftover from a dead session: still collected.
+    store.prepare("prof-2", "sess-stale");
+
+    const result = store.gc([], ["sess-live"], ["prof-1"]);
+    expect(result.removedProfiles).toEqual(["prof-2"]);
+    // The live staging dir and its content survive.
+    expect(fs.existsSync(path.join(live.stagingDir, "live.txt"))).toBe(true);
+    // The stale staging dir was wiped.
+    expect(fs.existsSync(path.join(rootDir, ".staging", "sess-stale"))).toBe(false);
+    // The active profile survived despite the empty keep-list.
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "meta.json"))).toBe(true);
+    expect(store.listProfileIds()).toEqual(["prof-1"]);
+  });
+
+  test("wipeStaging skips the excepted session ids", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    store.prepare("prof-1", "sess-keep");
+    store.prepare("prof-1", "sess-drop");
+    store.wipeStaging(["sess-keep"]);
+    expect(fs.readdirSync(path.join(rootDir, ".staging")).sort()).toEqual(["sess-keep"]);
+  });
+});
+
+describe("ProfileStore listProfileIds", () => {
+  test("lists only real saved profile dirs", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    expect(store.listProfileIds()).toEqual([]);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "a" });
+    // An uncommitted staging dir is not a saved profile.
+    store.prepare("prof-3", "sess-3");
+    // A symlinked root entry is not listed.
+    fs.symlinkSync(path.join(rootDir, "prof-1"), path.join(rootDir, "prof-link"));
+    // A directory whose name does not match the id shape is not listed.
+    fs.mkdirSync(path.join(rootDir, "not a profile"));
+    expect(store.listProfileIds()).toEqual(["prof-1", "prof-2"]);
+  });
+});
+
+describe("ProfileStore logging", () => {
+  test("logs metadata only (events, ids, statuses) — never file contents", () => {
+    const rootDir = makeRootDir();
+    const logs: Record<string, unknown>[] = [];
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "b1",
+      log: (fields) => logs.push(fields),
+      generateFingerprint: () => FAKE_FINGERPRINT,
+    });
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "secret.txt"), "top-secret-content");
+    store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    store.prepare("prof-1", "sess-2");
+    store.deleteProfile("prof-1");
+    store.gc([]);
+    expect(logs.length).toBeGreaterThan(0);
+    for (const fields of logs) {
+      expect(typeof fields.event).toBe("string");
+      expect((fields.event as string).startsWith("profile.")).toBe(true);
+      // No log field may carry file contents.
+      expect(JSON.stringify(fields)).not.toContain("top-secret-content");
+    }
+    const events = logs.map((f) => f.event);
+    expect(events).toContain("profile.prepared");
+    expect(events).toContain("profile.committed");
+    expect(events).toContain("profile.deleted");
+  });
+});

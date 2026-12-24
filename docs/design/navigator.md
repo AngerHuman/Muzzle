@@ -641,6 +641,11 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 "Binary streaming Phase 1" below; recording retrieval is operator/admin-only
 via the Hub artifact relay — no MCP tool fetches artifact bytes.
 
+Persistent profiles (Phase 1 — see "Persistent browser profiles (Phase 1)"
+below) extend this surface: `browser_open` gains an optional `profile`
+name, `browser_close` answers `profileSaved`, and two tools are added —
+`browser_profiles_list` and `browser_profile_delete`.
+
 - **Listing is static, calls are fail-closed.** The tools always appear in
   `tools/list` (same pattern as the secrets tools). A Hub that did not
   advertise the `browser.*` capabilities rejects the call locally before any
@@ -824,7 +829,10 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   provider port, so source health (locked/disabled/missing) surfaces as the
   same `upstream_*` codes `secrets.get` answers.
 - One browser launch per session (the proxy is a launch-level option);
-  fingerprint identity is stable within a session, redrawn across sessions.
+  fingerprint identity is stable within a session, redrawn across sessions
+  (profile-bound sessions are the exception: the fingerprint persisted in
+  `meta.json` is reused on every restore — see "Persistent browser
+  profiles (Phase 1)").
 - `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS=1` is set in the e2e overlay because the
   test target presents an e2e-CA cert Firefox does not trust; production
   targets must present valid TLS and leave it false (the knob is
@@ -840,10 +848,14 @@ via the Hub artifact relay — no MCP tool fetches artifact bytes.
   client uses) and hands the grant to the agent container via the shared state
   dir; production delivers it over the ops wire into `TcpApi` (unit-tested).
 - Target-server-side sessions persist until site expiry/logout; logout is
-  best-effort and out of scope. BrowserContext state is RAM-only; temp profiles
-  are removed on close (verified).
+  best-effort and out of scope. BrowserContext state is RAM-only for
+  non-profile sessions; temp profiles are removed on close (verified).
+  Profile-bound sessions auto-save on a normal `browser_close` — see
+  "Persistent browser profiles (Phase 1)" below.
 - Anti-detect/anonymity guarantees, Chromium backend, multi-navigator scheduling,
-  MFA/CAPTCHA takeover, persistent storageState: explicitly out of scope.
+  MFA/CAPTCHA takeover, app-level encryption of the profile
+  volume: explicitly out of scope (Phase 1 profiles are plaintext on the
+  host volume — see "Persistent browser profiles (Phase 1)").
 - **Snapshot redaction is fail-closed**: single-line form-control values
   (the `: value` suffixes on value-carrying roles) are redacted, and the
   multiline rendering shapes the parser recognizes (YAML block-scalar headers
@@ -1031,6 +1043,170 @@ TTL/revoke/restart — never forever, never in Hub logs/audit (metadata only).
   revoke its media-only ingress session — no orphan artifact, stream or
   retention window survives any of them.
 
+## Persistent browser profiles (Phase 1)
+
+Phase 1 of persistent sessions — **engine only, no Web UI yet**. Named
+persistent browser profiles let an agent keep a site identity (cookies,
+storage) across browser sessions: the agent passes an optional `profile`
+name to `browser_open`, the Hub maps the name to an opaque `profileId`,
+and the navigator stores the full Firefox profile on a dedicated Docker
+volume. The operator runbook (volume setup, permissions, backup/
+encryption, disk monitoring, troubleshooting) lives in
+[navigator/README.md](../../navigator/README.md) ("Persistent browser
+profiles (Phase 1) — operator guide").
+
+### Concept and scoping
+
+- **One credential set / site identity per profile** is the recommended
+  usage — a recommendation, NOT hard-enforced: nothing stops an agent
+  from filling several secrets into one profile, but mixing identities in
+  one profile defeats the isolation the feature exists for.
+- Profiles are **scoped per exclave**: the Hub registry keys them by
+  `(exclave_id, name)` with `UNIQUE(exclave_id, name)`; max **10 per
+  exclave** (`MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE`, default 10) —
+  beyond the cap `browser_open` fails with `profile_quota_exceeded`.
+- **Idle TTL 30 days** (`MUZZLE_BROWSER_PROFILE_TTL_DAYS`, default 30):
+  `last_used_at` is refreshed on every open and `expires_at` derives from
+  it; expired profiles are swept by the Hub's startup garbage collection.
+- **NO per-profile size cap in Phase 1** — operators must monitor the
+  volume's disk usage (see the operator security notes below).
+
+### Navigator storage layout
+
+Root: env `NAVIGATOR_PROFILES_DIR` (compose: `/var/lib/navigator/profiles`,
+backed by the `navigator-profiles` named volume). When unset, every
+profile open **fails closed** with `profile_storage_disabled`.
+
+```
+<root>/                        mode 0711, uid 1000 (supervisor) — the
+                               entrypoint chowns the volume to uid 1000
+                               while still root; the supervisor enforces
+                               the 0711 mode itself as the owner at store
+                               init (self-healing on every start)
+  <profileId>/                 mode 0700, uid 1000 — DORMANT profile,
+                               INACCESSIBLE to the browser uid (1001)
+    profile/                   the Firefox user-data dir (cookies, storage)
+    meta.json                  {schemaVersion:1, browserVersion, fingerprint}
+  .staging/                    mode 0711, uid 1000 — traverse-only, so
+                               concurrent uid-1001 browsers cannot list
+                               sibling session dirs
+    <sessionId>/               the LIVE session's user_data_dir, staged on the
+                               SAME persistent volume (not tmpfs — avoids
+                               ENOSPC and makes the commit a same-filesystem
+                               atomic rename)
+    .old-<profileId>           the old profile swapped out during a commit,
+                               removed right after
+```
+
+- **Open**: copy `<profileId>/profile` → `.staging/<sessionId>`, validate
+  `meta.json` (`schemaVersion` + `browserVersion` must match, else
+  `profile_unrestorable`), then launch Camoucat with
+  `persistent_context` / `user_data_dir` / `fingerprint` — the fingerprint
+  is persisted in `meta.json` and **reused on every restore** (fingerprint
+  continuity across sessions). On profile CREATION the store draws a full
+  fpgen fingerprint object once via camoucore's own `generateFingerprint`
+  (resolved through the camoucat package path — no new dependency) and
+  persists that object; a partial placeholder is never passed to the
+  launcher.
+- **Normal `browser_close` (auto-save)**: after the context close
+  **completes cleanly** (a close that threw or timed out discards the
+  staging dir instead — the browser may still be writing it), strip the
+  transient caches (`cache2`, `startupCache`, `thumbnails`, `safebrowsing`,
+  `shader-cache`) and Firefox lockfiles (`.parentlock`, `parent.lock`,
+  `lock`, `.lock`) — several are **symlinks by design** (Firefox's
+  `.parentlock` on Linux), and `rmSync` never follows links, so stripping a
+  planted link is safe — then walk what remains with `lstat` and **REJECT
+  any symlink** (symlink-escape protection; the walk covers exactly the
+  tree that persists), write `meta.json`, `chmod 0700`, then atomically
+  rename (same filesystem) into `<profileId>/` — the old profile is swapped
+  out via
+  `.staging/.old-*` and removed. The close answer carries
+  `profileSaved: true`.
+- **No-save paths**: crash / taint / timeout / grant expiry / forced
+  policy termination / Hub-session teardown save NOTHING — the staging dir
+  is wiped unconditionally. Staging leftovers from a hard crash are wiped
+  at navigator startup and by the Hub's startup garbage collection
+  (`POST /admin/gc-profiles` with the live profileId list).
+- **`DELETE /profiles/:id`** (Hub-driven) removes a saved profile.
+- `meta.json`'s `browserVersion` comes from env `NAVIGATOR_BROWSER_VERSION`,
+  exported by `docker-entrypoint.sh` from the camoucat build's
+  `version.json` (e.g. `"159.0-beta.48"`). A version mismatch makes the
+  profile `profile_unrestorable` — the agent must delete it with
+  `browser_profile_delete` and open a fresh session (profile data is not
+  migrated across browser versions).
+
+### Hub side: registry, secret binding and revocation cascades
+
+SQLite tables:
+
+| table                     | columns                                                      | notes                                                                                                     |
+| ------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `browser_profiles`        | `id, exclave_id, name, created_at, last_used_at, expires_at` | `UNIQUE(exclave_id, name)`; the name → opaque `profileId` mapping                                         |
+| `browser_profile_secrets` | `profile_id, secret_key`                                     | **KEY NAMES ONLY, never values**; populated when `browser_fill_secret` fills into a profile-bound session |
+
+Because a profile holds credential-derived state, credential changes
+revoke it exactly like a live session:
+
+- Editing or deleting a secret **revokes every profile that used it**:
+  active sessions using the profile are force-closed **WITHOUT saving**,
+  the registry rows are deleted, and the navigator profile is deleted
+  best-effort.
+- Unbinding an external secret does the same; deleting or editing an
+  external source revokes the profiles using secrets from that source;
+  exclave revoke/delete revokes all of that exclave's profiles.
+- **Startup orphan GC**: at Hub startup (alongside `revoke-stale`) the Hub
+  sends its live profileId list to the navigator's
+  `POST /admin/gc-profiles` — the navigator sweeps staging leftovers and
+  profile dirs not on the list — and sweeps expired (TTL) profiles. The
+  sweep **never touches a live or in-flight session**: the navigator passes
+  its active session ids and profile ids through to the store, which skips
+  them when wiping `.staging` and when removing unlisted profile dirs (a
+  Hub restart must not delete the profile a running session is using).
+
+### MCP surface
+
+- `browser_open` gains an optional `profile` name; the result adds
+  `profile` + `profileStatus` (`"created"` | `"restored"`).
+- `browser_close` result adds `profileSaved` (true only on the normal
+  auto-save path).
+- New tools: `browser_profiles_list` → `[{name, lastUsedAt, expiresAt,
+  inUse}]` and `browser_profile_delete {name}` — fails with
+  `profile_in_use` while a session uses the profile.
+- Error codes: `profile_in_use`, `profile_unrestorable` (the message tells
+  the agent to delete the profile and create a new session),
+  `profile_quota_exceeded` (10 per exclave), `profile_storage_disabled`
+  (the navigator has no profile volume configured).
+- All new inputs (the `profile` name, list/delete args, the gc-profiles
+  body) are `@muzzle/validator` DTOs per AGENTS.md; unknown keys are
+  rejected.
+
+### Operator security notes (read before enabling)
+
+- **Profiles are stored PLAINTEXT on the navigator host volume** — no
+  app-level encryption in Phase 1. The host disk **AND its backups** must
+  be encrypted.
+- **NO per-profile size cap** — monitor the volume's disk usage; operators
+  may enforce a host-level filesystem quota.
+- Profile data contains **cookies/session tokens** — treat the volume as
+  sensitive as the secrets vault.
+- The browser uid (1001) **cannot read dormant profiles** (0700 uid-1000
+  dirs) and **cannot list `.staging` siblings** (0711 traverse-only).
+- Symlink walks **reject planted links on both restore and commit**
+  (`lstat` on every entry).
+
+### Compose and env summary
+
+- Named volume `navigator-profiles` mounted at
+  `/var/lib/navigator/profiles`; navigator env `NAVIGATOR_PROFILES_DIR`
+  and `NAVIGATOR_BROWSER_VERSION` (entrypoint-exported from the camoucat
+  build's `version.json`); Hub env
+  `MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE` /
+  `MUZZLE_BROWSER_PROFILE_TTL_DAYS`.
+- The entrypoint prepares the volume root (uid 1000, mode 0711) and
+  `.staging` (0711) **while still root, before dropping privileges**; the
+  uid split (supervisor 1000 / browser 1001), read-only rootfs, egress
+  lockdown and tini reaping are unchanged.
+
 ## Follow-ups (explicitly NOT in this change)
 
 - Capability-gated MCP `tools/list` (tools are statically listed; calls are
@@ -1041,7 +1217,9 @@ TTL/revoke/restart — never forever, never in Hub logs/audit (metadata only).
 - Grant renew/refresh flow for sessions longer than the grant TTL.
 - Full proxy/UDP/WebRTC/SOCKS5/MASQUE support.
 - MFA/CAPTCHA human takeover flow.
-- Persistent encrypted `storageState`.
+- App-level encryption of the persistent profile volume (Phase 1 stores
+  profiles plaintext — the host disk and its backups must be encrypted;
+  see "Persistent browser profiles (Phase 1)").
 - Popup/OAuth tab handling.
 - Re-run the finalist transport comparison over a real internet path (RTT/
   loss) before locking pool sizing — see the ADR.
