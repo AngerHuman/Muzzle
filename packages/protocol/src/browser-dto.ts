@@ -10,10 +10,12 @@
  * on), while the DTO here is structured-input validation and therefore goes
  * through @muzzle/validator (AGENTS.md) — the same split ./egress-dto uses.
  *
- * Every surface extends BrowserActFieldsDto (adding only its own transport
+ * Every surface extends BrowserActInputDto (adding only its own transport
  * fields, like sessionId) and inherits the field constraints, the companion
- * rule and the STRICT unknown-key policy. Surface-specific error wording that
- * tests depend on lives in the exported message constants below.
+ * rule, the single-or-batch mode rule and the STRICT unknown-key policy.
+ * BrowserActFieldsDto remains the single-action contract and the batch item
+ * shape. Surface-specific error wording that tests depend on lives in the
+ * exported message constants below.
  *
  * Companion semantics (one rule, all surfaces):
  * - click      : ref required, no x/y (text/key are ignored companions);
@@ -26,6 +28,8 @@
  * sessions.ts act() — runtime domain state, not wire shape.
  */
 import {
+  IsArrayOf,
+  IsBoolean,
   IsIn,
   IsInt,
   IsOptional,
@@ -36,11 +40,12 @@ import {
   Min,
   STRICT_VALIDATE_OPTIONS,
   ValidateBy,
+  ValidateIf,
   type ValidationArguments,
   Validator,
 } from "@muzzle/validator";
 
-import { ID_SEGMENT_RE } from "./wire-shapes";
+import { ID_SEGMENT_RE, NAVIGATE_URL_RE } from "./wire-shapes";
 
 // --- persistent browser profiles (Phase 1) -------------------------------------
 //
@@ -88,6 +93,58 @@ export class BrowserProfileNameFieldsDto extends Validator {
   @Matches(BROWSER_PROFILE_NAME_RE, BROWSER_PROFILE_NAME_MESSAGE)
   @IsString(BROWSER_PROFILE_NAME_MESSAGE)
   profile: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// --- browser_navigate shared fields (SpeedUp Phase 2) --------------------------
+
+/** The message every surface uses for a malformed navigate `url`. */
+export const BROWSER_NAVIGATE_URL_MESSAGE =
+  "url must be an https:// URL without credentials, IPv6 literals or control characters";
+
+/**
+ * The whitelisted `waitUntil` values for `browser_navigate`. `"load"` is the
+ * backward-compatible default (Playwright's own default; every reliability /
+ * error-page / Turnstile contract was verified against it). `"domcontentloaded"`
+ * is the opt-in faster mode for heavy pages — it resolves when the HTML is
+ * parsed, without waiting for images/fonts/trackers. `networkidle` is
+ * deliberately NOT whitelisted (Playwright docs discourage it: it flakes on
+ * polling/WebSocket apps).
+ */
+export const BROWSER_WAIT_UNTIL_VALUES = ["load", "domcontentloaded"] as const;
+export type BrowserWaitUntil = (typeof BROWSER_WAIT_UNTIL_VALUES)[number];
+export const BROWSER_WAIT_UNTIL_MESSAGE = 'waitUntil must be one of "load", "domcontentloaded"';
+
+/** The message every surface uses for a malformed `includeSnapshot`. */
+export const BROWSER_INCLUDE_SNAPSHOT_MESSAGE = "includeSnapshot must be a boolean";
+
+/**
+ * The shared `browser_navigate` fields: the target `url` plus the SpeedUp
+ * Phase 2 options — optional `waitUntil` (default "load", backward-compatible)
+ * and opt-in `includeSnapshot` (default false; when true the post-navigation
+ * snapshot rides in the result, bounded by the ops frame budget, and a
+ * snapshot failure never fails the navigation — the result carries a
+ * structured omission reason instead). Every surface (the exclave client's
+ * MCP tool input, the Hub's `browser.navigate` op params and the navigator's
+ * control-API navigate body) extends this class, adding only its own
+ * transport fields, so the three surfaces cannot drift. STRICT options:
+ * unknown keys are rejected, not stripped.
+ */
+export class BrowserNavigateFieldsDto extends Validator {
+  @Matches(NAVIGATE_URL_RE, BROWSER_NAVIGATE_URL_MESSAGE)
+  @MaxLength(2048, BROWSER_NAVIGATE_URL_MESSAGE)
+  @IsString(BROWSER_NAVIGATE_URL_MESSAGE)
+  url: string;
+
+  @IsIn(BROWSER_WAIT_UNTIL_VALUES, BROWSER_WAIT_UNTIL_MESSAGE)
+  @IsString(BROWSER_WAIT_UNTIL_MESSAGE)
+  @IsOptional()
+  waitUntil?: BrowserWaitUntil;
+
+  @IsBoolean(BROWSER_INCLUDE_SNAPSHOT_MESSAGE)
+  @IsOptional()
+  includeSnapshot?: boolean;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -179,40 +236,20 @@ export function actCompanionsOk(
 }
 
 /**
- * The shared browser_act field constraints. Surfaces extend this class and
- * add only their own transport fields (the client and the Hub add sessionId;
- * the navigator takes the session id from the URL path).
+ * The shared browser_act COMPANION field constraints (ref/text/key/x/y) —
+ * extracted as a base class so both the single-action contract
+ * (BrowserActFieldsDto) and the single-or-batched input contract
+ * (BrowserActInputDto) declare them exactly once.
  *
- * The companion rule lives on `action` as a @ValidateBy predicate over the
- * raw object. Decorator order is TC39 bottom-up: @IsString runs first, then
- * @IsIn, then the companion predicate — an unknown action fails on @IsIn
- * with the actions message before the companion rule sees it, and a known
- * action with missing/conflicting companions fails here with 422/bad_request
- * instead of a late runtime error.
- *
- * STRICT options: unknown keys are rejected, not stripped — a body carrying
- * fields this version does not know is malformed input, never a silently
- * partial one.
+ * REQUIRED/FORBIDDEN per action is NOT enforced here — that is the
+ * cross-field companion rule on `action` (actCompanions) in the classes
+ * below, so the field itself stays optional at the shape level.
  */
-export class BrowserActFieldsDto extends Validator {
-  @ValidateBy({
-    name: "actCompanions",
-    // The second parameter matters: ValidateBy's wrapper declares two params,
-    // so the engine builds the ValidationArguments (with the raw `object`).
-    validator: (_value: unknown, args?: ValidationArguments) => {
-      const raw = (args?.object ?? {}) as Record<string, unknown>;
-      return actCompanionsOk(raw.action, raw.ref, raw.text, raw.key, raw.x, raw.y);
-    },
-    defaultMessage: ACT_COMPANIONS_MESSAGE,
-  })
-  @IsIn(BROWSER_ACT_ACTIONS, BROWSER_ACT_ACTIONS_MESSAGE)
-  @IsString(BROWSER_ACT_ACTIONS_MESSAGE)
-  action: BrowserActAction;
-
+export class BrowserActCompanionFieldsDto extends Validator {
   /**
    * REQUIRED for click/fill/type/press and FORBIDDEN for click_at — enforced
-   * by the actCompanions predicate above, so the field itself stays optional
-   * at the shape level.
+   * by the actCompanions predicate, so the field itself stays optional at
+   * the shape level.
    */
   @Matches(BROWSER_REF_RE, BROWSER_REF_MESSAGE)
   @IsString(BROWSER_REF_MESSAGE)
@@ -251,6 +288,146 @@ export class BrowserActFieldsDto extends Validator {
   @IsInt(CLICK_COORD_MESSAGE)
   @IsOptional()
   y?: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The companion-rule predicate over the raw object, shared by the
+ * single-action contract and the single-or-batched input contract. Raw
+ * values are compared by presence only — type/shape errors are the
+ * field-level decorators' job.
+ */
+function actCompanionsPredicate(_value: unknown, args?: ValidationArguments): boolean {
+  const raw = (args?.object ?? {}) as Record<string, unknown>;
+  return actCompanionsOk(raw.action, raw.ref, raw.text, raw.key, raw.x, raw.y);
+}
+
+/**
+ * The shared SINGLE-action browser_act contract: a REQUIRED `action` plus
+ * the cross-field companion rule (which of ref/text/key/x/y must be present
+ * or absent for the action). This is also the item shape of a batched
+ * `actions[]` array — one whitelisted action with its companions per item.
+ *
+ * The companion rule lives on `action` as a @ValidateBy predicate over the
+ * raw object. Decorator order is TC39 bottom-up: @IsString runs first, then
+ * @IsIn, then the companion predicate — an unknown action fails on @IsIn
+ * with the actions message before the companion rule sees it, and a known
+ * action with missing/conflicting companions fails here with 422/bad_request
+ * instead of a late runtime error.
+ *
+ * STRICT options: unknown keys are rejected, not stripped — a body carrying
+ * fields this version does not know is malformed input, never a silently
+ * partial one.
+ */
+export class BrowserActFieldsDto extends BrowserActCompanionFieldsDto {
+  @ValidateBy({
+    name: "actCompanions",
+    // The second parameter matters: ValidateBy's wrapper declares two params,
+    // so the engine builds the ValidationArguments (with the raw `object`).
+    validator: actCompanionsPredicate,
+    defaultMessage: ACT_COMPANIONS_MESSAGE,
+  })
+  @IsIn(BROWSER_ACT_ACTIONS, BROWSER_ACT_ACTIONS_MESSAGE)
+  @IsString(BROWSER_ACT_ACTIONS_MESSAGE)
+  action: BrowserActAction;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// --- batched actions[] on browser_act (SpeedUp Phase 2) -------------------------
+
+/** Max actions in one batched `browser_act` call (bounded wire shape). */
+export const MAX_BATCH_ACTIONS = 16;
+export const ACT_BATCH_MAX_SIZE_MESSAGE = `actions must list at most ${MAX_BATCH_ACTIONS} actions`;
+export const ACT_BATCH_ITEM_MESSAGE = "actions items must be action objects";
+
+/**
+ * The single-or-batch mode rule message. Surface tests match on its
+ * substrings ("exactly one of", "actions") — keep them intact when editing.
+ */
+export const ACT_MODE_MESSAGE =
+  "browser_act takes exactly one of action (a single action with its companion fields) or actions (a non-empty array of action objects); actions cannot be combined with action, ref, text, key, x or y";
+
+/**
+ * The single-or-batch mode rule (domain logic on top of the DTO shapes,
+ * shared by every surface through BrowserActInputDto's @ValidateBy below).
+ * Exactly one of `action` / `actions` must be present; `actions` is mutually
+ * exclusive with every single-action field (action/ref/text/key/x/y) and
+ * must be a non-empty array (the item shapes themselves are @IsArrayOf's
+ * job). Raw values are compared by presence only.
+ */
+export function actModeOk(raw: Record<string, unknown>): boolean {
+  const hasAction = raw.action !== undefined;
+  const hasActions = raw.actions !== undefined;
+  if (hasAction === hasActions) return false; // exactly one of the two modes
+  if (hasActions) {
+    if (
+      raw.ref !== undefined ||
+      raw.text !== undefined ||
+      raw.key !== undefined ||
+      raw.x !== undefined ||
+      raw.y !== undefined
+    ) {
+      return false;
+    }
+    if (Array.isArray(raw.actions) && raw.actions.length === 0) return false;
+  }
+  return true;
+}
+
+/**
+ * The shared browser_act INPUT contract — either ONE single action
+ * (`action` + companions, the pre-SpeedUp shape, strictly backward-compatible)
+ * or a BATCH (`actions[]`, mutually exclusive with the single-action fields),
+ * plus the opt-in `includeSnapshot` (default false) that makes the post-op
+ * snapshot ride in the result. Every surface (the exclave client's MCP tool
+ * input, the Hub's `browser.act` op params and the navigator's control-API
+ * act body) extends this class, adding only its own transport fields.
+ *
+ * Decorator order notes (TC39 bottom-up):
+ * - `action` is optional at the shape level; @IsOptional sits closest to the
+ *   field so an absent action short-circuits before @IsString, and the
+ *   companion predicate (top) runs only when an action is present.
+ * - `actions` carries the whole-object mode rule at the BOTTOM of its
+ *   decorator stack, so the rule's callback runs FIRST and unconditionally
+ *   (no @IsOptional below it to stop the chain) — it reads the raw object via
+ *   ValidationArguments, not the field value. @ValidateIf then skips the
+ *   array shape check when `actions` is absent.
+ *
+ * STRICT options: unknown keys are rejected, not stripped; batch items
+ * inherit the strict unknown-key policy through @IsArrayOf.
+ */
+export class BrowserActInputDto extends BrowserActCompanionFieldsDto {
+  @ValidateBy({
+    name: "actCompanions",
+    validator: actCompanionsPredicate,
+    defaultMessage: ACT_COMPANIONS_MESSAGE,
+  })
+  @IsIn(BROWSER_ACT_ACTIONS, BROWSER_ACT_ACTIONS_MESSAGE)
+  @IsString(BROWSER_ACT_ACTIONS_MESSAGE)
+  @IsOptional()
+  action?: BrowserActAction;
+
+  @IsArrayOf(() => BrowserActFieldsDto, {
+    maxSize: MAX_BATCH_ACTIONS,
+    maxSizeMessage: ACT_BATCH_MAX_SIZE_MESSAGE,
+    nonObjectMessage: ACT_BATCH_ITEM_MESSAGE,
+  })
+  @ValidateIf((object) => object.actions !== undefined)
+  @ValidateBy({
+    name: "actMode",
+    // Runs first (bottom of the stack) and unconditionally: reads the raw
+    // object, not the field value, so an absent `actions` is still checked.
+    validator: (_value: unknown, args?: ValidationArguments) =>
+      actModeOk((args?.object ?? {}) as Record<string, unknown>),
+    defaultMessage: ACT_MODE_MESSAGE,
+  })
+  actions?: BrowserActFieldsDto[];
+
+  @IsBoolean(BROWSER_INCLUDE_SNAPSHOT_MESSAGE)
+  @IsOptional()
+  includeSnapshot?: boolean;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

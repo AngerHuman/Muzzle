@@ -245,7 +245,12 @@ async function handle(
       case "navigate": {
         const body = await readValidatedBody(req, NavigateDto);
         if (!body.ok) return body.response;
-        const result = await navigate(route.sessionId, body.value.url);
+        const result = await navigate(route.sessionId, body.value.url, {
+          ...(body.value.waitUntil !== undefined ? { waitUntil: body.value.waitUntil } : {}),
+          ...(body.value.includeSnapshot !== undefined
+            ? { includeSnapshot: body.value.includeSnapshot }
+            : {}),
+        });
         return json(200, {
           ok: true,
           url: result.url,
@@ -254,6 +259,13 @@ async function handle(
           // Round-5 finding 9: surface the HTTP status of the main-frame
           // response (a 4xx/5xx error page is a successful navigation).
           ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+          // SpeedUp Phase 2: opt-in includeSnapshot — the bounded post-op
+          // snapshot, or a structured omission reason (never a failure of
+          // the navigation itself).
+          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          ...(result.snapshotOmitted !== undefined
+            ? { snapshotOmitted: result.snapshotOmitted }
+            : {}),
         });
       }
       case "snapshot": {
@@ -269,12 +281,23 @@ async function handle(
       case "act": {
         const body = await readValidatedBody(req, ActDto);
         if (!body.ok) return body.response;
+        // SpeedUp Phase 2: the body carries either a single action (the
+        // pre-SpeedUp shape — failures throw and answer a coded 500, exactly
+        // as before) or a batched actions[] (fail-fast with per-action
+        // statuses in a well-formed ok:false result), plus the opt-in
+        // includeSnapshot.
         const result = await act(route.sessionId, body.value);
         return json(200, {
-          ok: true,
+          ok: result.ok,
           url: result.url,
           title: result.title,
           urlChanged: result.urlChanged,
+          ...(result.actions !== undefined ? { actions: result.actions } : {}),
+          ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
+          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          ...(result.snapshotOmitted !== undefined
+            ? { snapshotOmitted: result.snapshotOmitted }
+            : {}),
         });
       }
       case "fillSecret": {

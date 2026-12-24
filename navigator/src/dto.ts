@@ -1,4 +1,8 @@
-import { BROWSER_REF_RE, BrowserActFieldsDto } from "@muzzle/protocol/browser-dto";
+import {
+  BROWSER_REF_RE,
+  BrowserActInputDto,
+  BrowserNavigateFieldsDto,
+} from "@muzzle/protocol/browser-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
 import {
   ID_SEGMENT_RE,
@@ -128,26 +132,28 @@ export class OpenSessionDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-export class NavigateDto extends Validator {
-  @Matches(NAVIGATE_URL_RE)
-  @MaxLength(2048)
-  @IsString()
-  url: string;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
+/**
+ * The control-API navigate body: the SHARED browser_navigate contract
+ * (@muzzle/protocol/browser-dto BrowserNavigateFieldsDto — the https URL
+ * shape plus the SpeedUp Phase 2 options: optional waitUntil
+ * ("load" default / "domcontentloaded" opt-in) and opt-in includeSnapshot),
+ * so the navigator cannot drift from the Hub's op params and the exclave
+ * client's tool input. No local fields: the session id comes from the URL
+ * path.
+ */
+export class NavigateDto extends BrowserNavigateFieldsDto {}
 
 /**
  * The control-API act body: the SHARED browser_act contract
- * (@muzzle/protocol/browser-dto) — action whitelist, aria-ref shape,
- * click_at coordinate caps, text/key length caps and the cross-field
- * companion rule (click needs ref and no x/y; fill/type need ref+text; press
- * needs ref+key; click_at needs x+y and no ref/text/key), enforced here at
- * the DTO so a companion violation fails with 422 instead of a late runtime
- * error. The live-viewport bound stays a runtime domain check in
- * sessions.ts act(). No local fields: the session id comes from the URL path.
+ * (@muzzle/protocol/browser-dto BrowserActInputDto — action whitelist,
+ * aria-ref shape, click_at coordinate caps, text/key length caps, the
+ * cross-field companion rule, the single-or-batch mode rule for actions []
+ * and the opt-in includeSnapshot), enforced here at the DTO so a companion
+ * or mode violation fails with 422 instead of a late runtime error. The
+ * live-viewport bound stays a runtime domain check in sessions.ts act().
+ * No local fields: the session id comes from the URL path.
  */
-export class ActDto extends BrowserActFieldsDto {}
+export class ActDto extends BrowserActInputDto {}
 
 export class FillSecretDto extends Validator {
   @MaxLength(1024)

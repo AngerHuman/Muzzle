@@ -184,6 +184,48 @@ describe("DTO validation", () => {
     expect(res.status).toBe(422);
   });
 
+  test("SpeedUp Phase 2: act mode-rule violations return 422 (never reach the session)", async () => {
+    const badBodies = [
+      {}, // neither action nor actions
+      { action: "click", ref: "e1", actions: [{ action: "click", ref: "e2" }] }, // both modes
+      { actions: [{ action: "click", ref: "e1" }], ref: "e9" }, // batch + companion
+      { actions: [] }, // empty batch
+      { actions: [{ action: "fill", ref: "e1" }] }, // item missing text
+      { actions: [{ action: "evaluate", ref: "e1" }] }, // item off-whitelist
+      { actions: "nope" }, // not an array
+      { action: "click", ref: "e1", includeSnapshot: "yes" }, // non-boolean
+    ];
+    for (const body of badBodies) {
+      const res = await fetch(`${baseUrl}/sessions/s1/act`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
+  test("SpeedUp Phase 2: navigate option violations return 422 (never reach the session)", async () => {
+    const badBodies = [
+      { url: "https://example.com/", waitUntil: "networkidle" },
+      { url: "https://example.com/", waitUntil: "commit" },
+      { url: "https://example.com/", includeSnapshot: "yes" },
+      { url: "https://example.com/", bogus: 1 },
+    ];
+    for (const body of badBodies) {
+      const res = await fetch(`${baseUrl}/sessions/s1/navigate`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
   test("act with missing action companions returns 422 (DTO-level, not a late runtime error)", async () => {
     // The shared browser-act contract enforces the companion rule in the DTO:
     // fill/type without text and press without key used to pass the DTO and

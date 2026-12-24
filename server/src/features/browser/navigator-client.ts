@@ -19,7 +19,7 @@
  * needs, never the whole secret) and never come back.
  */
 
-import type { BrowserActAction } from "@muzzle/protocol/browser-dto";
+import { BROWSER_ACT_ACTIONS, type BrowserActAction } from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE, type MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
@@ -87,6 +87,16 @@ export interface NavigatorNavigateResult {
    * rendered); the status lets the agent distinguish it from a normal page.
    */
   httpStatus?: number;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): the bounded post-navigation
+   * snapshot, present only when requested and captured within budget.
+   */
+  snapshot?: string;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason
+   * when the requested snapshot was skipped (never a navigation failure).
+   */
+  snapshotOmitted?: string;
 }
 
 /**
@@ -103,6 +113,37 @@ export interface NavigatorActResult {
   url: string;
   title: string | null;
   urlChanged: boolean;
+  /**
+   * SpeedUp Phase 2 batch mode: per-action statuses of the executed items.
+   * Absent in single-action mode (which keeps the throw-on-failure contract).
+   */
+  actions?: NavigatorActActionStatus[];
+  /** SpeedUp Phase 2 batch mode: why the batch stopped early, when it did. */
+  stoppedReason?: "error" | "dialog" | "popup";
+  /** SpeedUp Phase 2 (includeSnapshot opt-in): the bounded post-op snapshot. */
+  snapshot?: string;
+  /** SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason. */
+  snapshotOmitted?: string;
+}
+
+/** One executed item of a batched browser_act call (SpeedUp Phase 2). */
+export interface NavigatorActActionStatus {
+  action: BrowserActAction;
+  ok: boolean;
+  code?: string;
+  message?: string;
+}
+
+/** One item of a batched browser_act actions[] array (SpeedUp Phase 2). */
+export interface NavigatorActItem {
+  action: BrowserActAction;
+  ref?: string;
+  text?: string;
+  key?: string;
+  /** Viewport pixel x coordinate (click_at only; the navigator bounds-checks it against the live viewport). */
+  x?: number;
+  /** Viewport pixel y coordinate (click_at only). */
+  y?: number;
 }
 
 export type NavigatorFillStatus = "filled" | "no_form" | "challenge";
@@ -114,7 +155,12 @@ export interface NavigatorFillSecretResult {
 }
 
 export interface NavigatorAct {
-  action: BrowserActAction;
+  /**
+   * The single action. Optional at the type level because a batched call
+   * carries `actions` instead — the shared DTO (BrowserActInputDto) enforces
+   * exactly-one-of on the wire.
+   */
+  action?: BrowserActAction;
   ref?: string;
   text?: string;
   key?: string;
@@ -122,6 +168,14 @@ export interface NavigatorAct {
   x?: number;
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
+  /**
+   * SpeedUp Phase 2: batched actions — mutually exclusive with the
+   * single-action fields; executed in order, fail-fast on the first
+   * error/dialog/popup.
+   */
+  actions?: NavigatorActItem[];
+  /** SpeedUp Phase 2: opt-in post-op snapshot in the result (default false). */
+  includeSnapshot?: boolean;
 }
 
 export interface NavigatorFillSecret {
@@ -250,6 +304,16 @@ class NavigatorNavigateAnswerDto extends Validator {
   @IsNumber()
   @IsOptional()
   httpStatus?: number;
+
+  // SpeedUp Phase 2 (includeSnapshot opt-in): optional for version skew — an
+  // older navigator never sends these; when present they must be well-formed.
+  @IsString()
+  @IsOptional()
+  snapshot?: string;
+
+  @IsString()
+  @IsOptional()
+  snapshotOmitted?: string;
 }
 
 class NavigatorSnapshotAnswerDto extends Validator {
@@ -268,6 +332,24 @@ class NavigatorUrlAnswerDto extends Validator {
   url: string;
 }
 
+/** One executed item of a batched act answer (SpeedUp Phase 2). */
+class NavigatorActActionStatusDto extends Validator {
+  @IsIn(BROWSER_ACT_ACTIONS)
+  @IsString()
+  action: BrowserActAction;
+
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  @IsOptional()
+  code?: string;
+
+  @IsString()
+  @IsOptional()
+  message?: string;
+}
+
 class NavigatorActAnswerDto extends Validator {
   @IsBoolean()
   ok: boolean;
@@ -281,6 +363,25 @@ class NavigatorActAnswerDto extends Validator {
 
   @IsBoolean()
   urlChanged: boolean;
+
+  // SpeedUp Phase 2 batch mode: optional for version skew (single-action
+  // answers never carry these); when present they must be well-formed.
+  @IsArrayOf(() => NavigatorActActionStatusDto)
+  @IsOptional()
+  actions?: NavigatorActActionStatus[];
+
+  @IsIn(["error", "dialog", "popup"])
+  @IsString()
+  @IsOptional()
+  stoppedReason?: "error" | "dialog" | "popup";
+
+  @IsString()
+  @IsOptional()
+  snapshot?: string;
+
+  @IsString()
+  @IsOptional()
+  snapshotOmitted?: string;
 }
 
 class NavigatorFillSecretAnswerDto extends Validator {
@@ -514,9 +615,14 @@ export class NavigatorClient {
   async navigate(
     sessionId: string,
     url: string,
+    options: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean } = {},
   ): Promise<{ ok: boolean } & NavigatorNavigateResult> {
     const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, {
       url,
+      ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+      ...(options.includeSnapshot !== undefined
+        ? { includeSnapshot: options.includeSnapshot }
+        : {}),
     });
     const record = isRecord(raw) ? raw : {};
     const parsed = NavigatorNavigateAnswerDto.validate(record);
@@ -534,6 +640,11 @@ export class NavigatorClient {
       title: parsed.value.title,
       challenge,
       ...(parsed.value.httpStatus !== undefined ? { httpStatus: parsed.value.httpStatus } : {}),
+      // SpeedUp Phase 2: opt-in includeSnapshot pass-through.
+      ...(parsed.value.snapshot !== undefined ? { snapshot: parsed.value.snapshot } : {}),
+      ...(parsed.value.snapshotOmitted !== undefined
+        ? { snapshotOmitted: parsed.value.snapshotOmitted }
+        : {}),
     };
   }
 

@@ -302,8 +302,8 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
 
     sudoEnabled: () => sudoEnabled,
 
-    send(message: ExclaveOutboundMessage): boolean {
-      return session.send(message);
+    send(message: ExclaveOutboundMessage, encoded?: Uint8Array): boolean {
+      return session.send(message, encoded);
     },
 
     onMessage(callback) {

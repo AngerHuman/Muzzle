@@ -66,8 +66,12 @@ class MockBrowserApi extends Api {
     };
   }
 
-  async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
-    this.record("browserNavigate", [sessionId, url]);
+  async browserNavigate(
+    sessionId: string,
+    url: string,
+    options?: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean },
+  ): Promise<BrowserNavigateResult> {
+    this.record("browserNavigate", [sessionId, url, options ?? {}]);
     return { url, title: "Login page" };
   }
 
@@ -235,7 +239,7 @@ describe("browser_navigate", () => {
     })) as BrowserNavigateResult;
     expect(result).toEqual({ url: "https://example.com/login", title: "Login page" });
     expect(api.calls).toEqual([
-      { method: "browserNavigate", args: ["sess-1", "https://example.com/login"] },
+      { method: "browserNavigate", args: ["sess-1", "https://example.com/login", {}] },
     ]);
   });
 
@@ -251,6 +255,39 @@ describe("browser_navigate", () => {
     await expect(
       tool.execute({ sessionId: "sess-1", url: "https://user:pass@example.com/" }),
     ).rejects.toThrow("url must be an https:// URL");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("SpeedUp Phase 2: passes waitUntil and includeSnapshot through", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/login",
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserNavigate",
+        args: [
+          "sess-1",
+          "https://example.com/login",
+          { waitUntil: "domcontentloaded", includeSnapshot: true },
+        ],
+      },
+    ]);
+  });
+
+  test("SpeedUp Phase 2: rejects an unknown waitUntil before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://example.com/", waitUntil: "networkidle" }),
+    ).rejects.toThrow("waitUntil must be one of");
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://example.com/", includeSnapshot: "yes" }),
+    ).rejects.toThrow("includeSnapshot must be a boolean");
     expect(api.calls).toEqual([]);
   });
 
@@ -478,6 +515,91 @@ describe("browser_act", () => {
     await tool.execute({ sessionId: "sess-1", action: "click_at", x: 100000, y: 100000 });
     expect(api.calls[0]?.args[1]).toMatchObject({ action: "click_at", x: 0, y: 0 });
     expect(api.calls[1]?.args[1]).toMatchObject({ action: "click_at", x: 100000, y: 100000 });
+  });
+
+  test("SpeedUp Phase 2: a batched actions[] passes through in one call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      actions: [
+        { action: "fill", ref: "e1", text: "alice" },
+        { action: "fill", ref: "e2", text: "secret" },
+        { action: "press", ref: "e2", key: "Enter" },
+        { action: "click", ref: "e3" },
+      ],
+      includeSnapshot: true,
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserAct",
+        args: [
+          "sess-1",
+          {
+            actions: [
+              { action: "fill", ref: "e1", text: "alice" },
+              { action: "fill", ref: "e2", text: "secret" },
+              { action: "press", ref: "e2", key: "Enter" },
+              { action: "click", ref: "e3" },
+            ],
+            includeSnapshot: true,
+          },
+        ],
+      },
+    ]);
+  });
+
+  test("SpeedUp Phase 2: actions[] is mutually exclusive with the single-action fields", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        action: "click",
+        ref: "e1",
+        actions: [{ action: "click", ref: "e2" }],
+      }),
+    ).rejects.toThrow("exactly one of");
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        ref: "e1",
+        actions: [{ action: "click", ref: "e2" }],
+      }),
+    ).rejects.toThrow("exactly one of");
+    await expect(tool.execute({ sessionId: "sess-1", actions: [] })).rejects.toThrow(
+      "exactly one of",
+    );
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("exactly one of");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("SpeedUp Phase 2: batch items keep the per-action companion rules", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    // Item missing its required companion fails with the shared message.
+    await expect(
+      tool.execute({ sessionId: "sess-1", actions: [{ action: "fill", ref: "e1" }] }),
+    ).rejects.toThrow("ref is required");
+    // Item with an unknown action fails on the whitelist.
+    await expect(
+      tool.execute({ sessionId: "sess-1", actions: [{ action: "evaluate", ref: "e1" }] }),
+    ).rejects.toThrow("action must be one of");
+    // Item with an unknown key fails closed (strict items).
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        actions: [{ action: "click", ref: "e1", bogus: 1 }],
+      }),
+    ).rejects.toThrow();
+    // Over the batch cap fails.
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        actions: Array.from({ length: 17 }, () => ({ action: "click", ref: "e1" })),
+      }),
+    ).rejects.toThrow("at most 16");
+    expect(api.calls).toEqual([]);
   });
 
   test("click_at rejects negative, float, string, over-cap and missing coordinates", async () => {
@@ -809,8 +931,9 @@ describe("tool metadata", () => {
       for (const word of banned) {
         expect(schemaStr).not.toContain(word.toLowerCase());
       }
-      // The only string enum is action (click/fill/type/press/click_at) and
-      // field (username/password) — no arbitrary command vocabulary.
+      // The only string enums are action (click/fill/type/press/click_at),
+      // field (username/password) and the navigation waitUntil condition
+      // (load/domcontentloaded) — no arbitrary command vocabulary.
       const schema = tool.inputSchema as {
         properties?: Record<string, { enum?: string[] }>;
       };
@@ -825,6 +948,8 @@ describe("tool metadata", () => {
               "click_at",
               "username",
               "password",
+              "load",
+              "domcontentloaded",
             ]).toContain(value);
           }
         }
@@ -915,9 +1040,11 @@ describe("MCP tools/list", () => {
     const actProps = act.inputSchema.properties as Record<string, { enum?: string[] }>;
     expect(actProps?.action?.enum).toEqual(["click", "fill", "type", "press", "click_at"]);
     // ref is required for click/fill/type/press but forbidden for click_at,
-    // so only sessionId+action stay in `required` (the companion rule runs in
-    // the DTO, mirroring the navigator's ActDto).
-    expect((act.inputSchema.required as string[]).sort()).toEqual(["action", "sessionId"]);
+    // and action itself is optional at the schema level because a batched
+    // call carries actions[] instead — so only sessionId stays in `required`
+    // (the companion and single-or-batch mode rules run in the DTO, mirroring
+    // the navigator's ActDto).
+    expect((act.inputSchema.required as string[]).sort()).toEqual(["sessionId"]);
     // click_at coordinates are integer viewport pixels.
     const actSchema = act.inputSchema as {
       properties?: Record<string, { type?: string }>;

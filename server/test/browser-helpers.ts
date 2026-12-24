@@ -24,6 +24,8 @@ export interface FakeNavigator {
   fillBodies: Array<Record<string, unknown>>;
   openBodies: Array<Record<string, unknown>>;
   actBodies: Array<Record<string, unknown>>;
+  /** Bodies the navigate route received (SpeedUp Phase 2 option pass-through). */
+  navigateBodies: Array<Record<string, unknown>>;
   closeCalls: string[];
   failHealth: boolean;
   /**
@@ -129,8 +131,10 @@ export interface FakeNavigator {
   /**
    * Extra fields the act route merges into its answer (post-action state).
    * Null (the default) answers the current URL, "Fake Title", urlChanged false.
+   * SpeedUp Phase 2 fields (ok/actions/stoppedReason/snapshot/snapshotOmitted)
+   * ride along for the batch pass-through tests.
    */
-  actResult: { url?: string; title?: string | null; urlChanged?: boolean } | null;
+  actResult: Record<string, unknown> | null;
   /**
    * Outcome the fill-secret route answers when nothing was filled.
    * Null (the default) answers status "no_form".
@@ -159,6 +163,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const fillBodies: Array<Record<string, unknown>> = [];
   const openBodies: Array<Record<string, unknown>> = [];
   const actBodies: Array<Record<string, unknown>> = [];
+  const navigateBodies: Array<Record<string, unknown>> = [];
   const closeCalls: string[] = [];
   const artifactIndex = new Map<
     string,
@@ -176,7 +181,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     failClose: false,
     closeRecording: null as MediaArtifactDescriptor | null,
     challengeState: null as { detected: boolean; kind: string | null } | null,
-    actResult: null as { url?: string; title?: string | null; urlChanged?: boolean } | null,
+    actResult: null as Record<string, unknown> | null,
     fillOutcome: null as {
       status: string;
       challenge?: { detected: boolean; kind: string | null };
@@ -349,6 +354,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         }
         switch (action) {
           case "navigate": {
+            navigateBodies.push(body as Record<string, unknown>);
             if (state.navigateAnswer !== null) return Response.json(state.navigateAnswer);
             if (state.failNavigateCode !== null) {
               return Response.json(
@@ -497,6 +503,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     fillBodies,
     openBodies,
     actBodies,
+    navigateBodies,
     closeCalls,
     closeBodies,
     deletedProfiles,
@@ -618,7 +625,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     get actResult() {
       return state.actResult;
     },
-    set actResult(v: { url?: string; title?: string | null; urlChanged?: boolean } | null) {
+    set actResult(v: Record<string, unknown> | null) {
       state.actResult = v;
     },
     get fillOutcome() {

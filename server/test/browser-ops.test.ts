@@ -618,6 +618,145 @@ describe("browser.act click_at (viewport coordinate click)", () => {
   });
 });
 
+describe("SpeedUp Phase 2: navigate options and batched act pass-through", () => {
+  test("browser.navigate passes waitUntil/includeSnapshot to the navigator and passes the snapshot through", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      snapshot: '- heading "Fake"',
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshot).toBe('- heading "Fake"');
+    expect(stack.navigator.navigateBodies).toEqual([
+      {
+        url: "https://login.test/",
+        waitUntil: "domcontentloaded",
+        includeSnapshot: true,
+      },
+    ]);
+  });
+
+  test("browser.navigate passes a structured snapshot omission through", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      snapshotOmitted: "snapshot_too_large",
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshotOmitted).toBe("snapshot_too_large");
+    expect(res.result.snapshot).toBeUndefined();
+  });
+
+  test("browser.navigate rejects invalid waitUntil/includeSnapshot with bad_request before any navigator call", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    for (const extra of [
+      { waitUntil: "networkidle" },
+      { waitUntil: "commit" },
+      { includeSnapshot: "yes" },
+    ]) {
+      const res = await callOp(stack.conn, "browser.navigate", {
+        sessionId: opened.sessionId,
+        url: "https://login.test/",
+        ...extra,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("bad_request");
+    }
+    expect(stack.navigator.navigateBodies).toEqual([]);
+  });
+
+  test("browser.act passes a batched actions[] to the navigator in one op", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      actions: [
+        { action: "fill", ref: "e1", text: "alice" },
+        { action: "press", ref: "e1", key: "Enter" },
+      ],
+      includeSnapshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(stack.navigator.actBodies).toEqual([
+      {
+        actions: [
+          { action: "fill", ref: "e1", text: "alice" },
+          { action: "press", ref: "e1", key: "Enter" },
+        ],
+        includeSnapshot: true,
+      },
+    ]);
+  });
+
+  test("browser.act passes a fail-fast batch answer through as a structured result", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.actResult = {
+      ok: false,
+      actions: [{ action: "click", ok: false, code: "act_native_control", message: "refused" }],
+      stoppedReason: "error",
+      snapshotOmitted: "snapshot_too_large",
+    };
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      actions: [{ action: "click", ref: "e1" }],
+    });
+    // A well-formed batch answer is a successful op result carrying the
+    // per-action statuses — not an op error (single-action failures still
+    // answer coded op errors through the throw path).
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.ok).toBe(false);
+    expect(res.result.actions).toEqual([
+      { action: "click", ok: false, code: "act_native_control", message: "refused" },
+    ]);
+    expect(res.result.stoppedReason).toBe("error");
+    expect(res.result.snapshotOmitted).toBe("snapshot_too_large");
+  });
+
+  test("browser.act rejects single-or-batch mode violations with bad_request before any navigator call", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const badParams: Record<string, unknown>[] = [
+      {}, // neither mode
+      { action: "click", ref: "e1", actions: [{ action: "click", ref: "e2" }] },
+      { actions: [{ action: "click", ref: "e1" }], ref: "e9" },
+      { actions: [] },
+      { actions: [{ action: "fill", ref: "e1" }] },
+      { actions: [{ action: "evaluate", ref: "e1" }] },
+      { action: "click", ref: "e1", includeSnapshot: "yes" },
+    ];
+    for (const params of badParams) {
+      const res = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        ...params,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("bad_request");
+    }
+    expect(stack.navigator.actBodies).toEqual([]);
+  });
+});
+
 describe("browser.fill_secret", () => {
   test("sends only username/password to the navigator and never returns values", async () => {
     const stack = await setupBrowserStack();

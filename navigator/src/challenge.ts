@@ -218,15 +218,18 @@ export async function detectChallenge(page: Page, timeoutMs: number): Promise<Ch
 
   let anyScanned = false;
   const matched = new Set<ChallengeKind>();
-  for (const frame of frames) {
-    let result: { kind: string | null };
-    try {
-      result = await withDeadline(frame.evaluate(detectChallengeInPage), timeoutMs);
-      anyScanned = true;
-    } catch {
-      continue; // detached/wedged frame — other frames may still answer
-    }
-    const kind = result.kind;
+  // SpeedUp Phase 1: the per-frame scans are independent and read-only, so
+  // they run CONCURRENTLY. The aggregation is order-independent (a set of
+  // matched kinds resolved by KIND_PRIORITY), and a frame that fails is
+  // skipped exactly as in the sequential loop — best-effort per frame,
+  // UNVERIFIABLE only when NO frame could be scanned.
+  const settled = await Promise.allSettled(
+    frames.map((frame) => withDeadline(frame.evaluate(detectChallengeInPage), timeoutMs)),
+  );
+  for (const entry of settled) {
+    if (entry.status === "rejected") continue; // detached/wedged frame — others may answer
+    anyScanned = true;
+    const kind = entry.value.kind;
     if (kind === "cloudflare" || kind === "anubis" || kind === "generic") {
       matched.add(kind);
     }

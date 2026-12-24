@@ -264,6 +264,24 @@ let profileFlushGraceMs = PROFILE_FLUSH_GRACE_MS;
 export function setProfileFlushGraceMsForTest(ms: number | null): void {
   profileFlushGraceMs = ms ?? PROFILE_FLUSH_GRACE_MS;
 }
+
+/**
+ * SpeedUp Phase 2: the REMAINING flush grace for a clean persistent-profile
+ * close. Firefox flushes profile storage on a ~5 s cadence measured from the
+ * last WRITE, so the time since the session's last profile-mutating activity
+ * (lastMutationAt — successful navigate/act/fill_secret) already counts
+ * toward the window: an agent that thought for 6 s (or took a snapshot)
+ * before closing needs 0 ms of additional sleep, while an immediate close
+ * after a write still gets the full grace. Exported for the unit tests that
+ * pin the math. Never negative; never above graceMs.
+ */
+export function remainingFlushGraceMs(
+  lastMutationAt: number,
+  now: number,
+  graceMs: number,
+): number {
+  return Math.max(0, Math.min(graceMs, graceMs - (now - lastMutationAt)));
+}
 /**
  * Backstop margin above a Playwright-native timeout. The native timeout
  * aborts the operation inside Playwright; the backstop only fires when the
@@ -398,6 +416,39 @@ export interface BrowserLaunchConfig {
 
 let browserLaunch: BrowserLaunchConfig = {};
 
+/**
+ * SpeedUp Phase 1: tuned myuri humanization settings (replaces the bare
+ * `humanize: true`, which ran myuri's defaults: mouse speedFactor 1 with
+ * 20-60 ms overshoot dwell, scroll speedFactor 1, typing at 80 wpm WITH
+ * intentional typos/backspaces and full-rate pauses — roughly 125 ms/char).
+ *
+ * The tuned values keep REAL myuri Bezier mouse paths, overshoot-and-correct
+ * and human-like keystroke cadence on every input channel (the anti-bot /
+ * Turnstile stealth contract: synthetic instant input scores as a bot), but
+ * roughly 2-2.5x faster and with NO intentional typos by default:
+ * - mouse speedFactor 2.2, overshoot only on moves longer than 900 px with a
+ *   10-25 ms dwell (was: every move over 500 px, 20-60 ms);
+ * - scroll speedFactor 2.0;
+ * - typing at 180 wpm, mistakeMultiplier 0 (no deliberate typos/backspaces),
+ *   pauses at 0.2 rate / 0.3 length (rare, short hesitations — a nonzero
+ *   cadence is what keeps the input human-looking).
+ *
+ * The object shape is camoucore's HumanizeSetting (`{ settings: ... }` —
+ * myuri's own settings keys; camoucore forwards them to myuri's
+ * resolveSettings, which throws on unknown keys, so the keys above are
+ * verified against the pinned myuri 5.1.1 MyuriSettings interface). Exported
+ * for the unit tests that pin the stealth-relevant presence of humanized
+ * input and the tuned values.
+ */
+export const HUMANIZE_SETTINGS: Record<string, unknown> = {
+  settings: {
+    mouse: { speedFactor: 2.2 },
+    overshoot: { threshold: 900, dwell: { minMs: 10, maxMs: 25 } },
+    scroll: { speedFactor: 2.0 },
+    typing: { wpm: 180, mistakeMultiplier: 0, pauses: { rate: 0.2, length: 0.3 } },
+  },
+};
+
 export function configureBrowserLaunch(cfg: BrowserLaunchConfig): void {
   browserLaunch = cfg;
 }
@@ -528,6 +579,26 @@ interface Session {
   popupQueue: Page[];
   /** True while an act action is in flight (popup classification, T12). */
   actInProgress: boolean;
+  /**
+   * SpeedUp Phase 1: non-blocking popup grace — epoch ms until which a
+   * context "page" event is still classified as action-opened (queued for
+   * adoption) rather than spontaneous (closed immediately). act() sets this
+   * for popup-capable actions (click/click_at/press) INSTEAD of blocking
+   * 500 ms in a poll loop: a late target=_blank popup that arrives within
+   * the window is queued by the context "page" listener and adopted by the
+   * NEXT op (adoptPendingPopup runs at the start of navigate/snapshot/act/
+   * fill_secret/screenshot). 0 means no grace window is open.
+   */
+  popupGraceUntil: number;
+  /**
+   * SpeedUp Phase 2: epoch ms of the last profile-mutating activity
+   * (successful navigate/act/fill_secret). teardownSession sleeps only the
+   * REMAINING profile flush grace — max(0, PROFILE_FLUSH_GRACE_MS minus the
+   * idle time since this timestamp) — because Firefox's ~5 s storage flush
+   * cadence runs from the last WRITE, and time the agent spent thinking or
+   * snapshotting already counts toward it. Initialized at open.
+   */
+  lastMutationAt: number;
   /** Monotonic count of JS dialogs seen (auto-dismissed) — ticket T12. */
   dialogCount: number;
   /**
@@ -1173,6 +1244,13 @@ async function teardownSession(
   // profileSaved:true. Forced/no-save/taint/expiry/crash paths never wait
   // (they never save), and a revoked profile skips the wait (finding 3: its
   // staging dir is discarded either way).
+  //
+  // SpeedUp Phase 2: the wait is IDLE-AWARE — only the REMAINING grace is
+  // slept (remainingFlushGraceMs): the cadence runs from the last write, so
+  // idle time since the last profile-mutating op already counts toward it.
+  // Note (Playwright issue #24021): page.close() is deliberately NOT called
+  // before context.close() on persistent contexts — it can disrupt the final
+  // profile write sequence; context.close() tears the pages down natively.
   const graceStore = profileStore;
   if (
     saveProfile &&
@@ -1182,13 +1260,20 @@ async function teardownSession(
     !graceStore.isProfileRevoked(session.profileId) &&
     profileFlushGraceMs > 0
   ) {
-    logLine({
-      event: "session.profile_flush_grace",
-      sessionId,
-      profileId: session.profileId,
-      graceMs: profileFlushGraceMs,
-    });
-    await delay(profileFlushGraceMs);
+    const remainingGraceMs = remainingFlushGraceMs(
+      session.lastMutationAt,
+      Date.now(),
+      profileFlushGraceMs,
+    );
+    if (remainingGraceMs > 0) {
+      logLine({
+        event: "session.profile_flush_grace",
+        sessionId,
+        profileId: session.profileId,
+        graceMs: remainingGraceMs,
+      });
+      await delay(remainingGraceMs);
+    }
   }
   // Phase 1 persistent profile: the profile is committed ONLY when the
   // context closed cleanly. A close that threw or timed out means the
@@ -1602,9 +1687,10 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       // pdeathsig kills Xvfb if this process dies — every close/taint/
       // expiry/cancel path below goes through browser.close().
       //
-      // humanize: true (camoucore HumanizeSetting): myuri human-like mouse
+      // humanize (camoucore HumanizeSetting): myuri human-like mouse
       // paths/clicks/typing/scroll on every input channel, applied
-      // driver-side by the launcher. Challenge pages (Cloudflare Turnstile
+      // driver-side by the launcher, with the tuned SpeedUp Phase 1 settings
+      // (HUMANIZE_SETTINGS above). Challenge pages (Cloudflare Turnstile
       // etc.) score synthetic instant input; humanized input is what lets
       // the agent click "Verify you are human" itself in the same session.
       // The headed virtual display above is what makes the humanized mouse
@@ -1658,7 +1744,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       const launch = browserLaunch.launcher ?? Camoucat;
       const launchPromise = launch({
         headless: "virtual",
-        humanize: true,
+        humanize: HUMANIZE_SETTINGS,
         proxy: {
           server: `http://127.0.0.1:${proxy.port}`,
           username: proxyUsername,
@@ -1827,6 +1913,8 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         injectedUrlScope: null,
         popupQueue: [],
         actInProgress: false,
+        popupGraceUntil: 0,
+        lastMutationAt: Date.now(),
         dialogCount: 0,
         recordVideo,
         videoDir,
@@ -1852,13 +1940,15 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         }
       }
       // Popup classification (ticket T12): a popup opened while an act
-      // action runs is queued for adoption (the session follows it);
-      // a popup opened spontaneously is closed immediately so tabs cannot
-      // accumulate unreachable in the context. The typeof guard exists for
-      // the fake-launcher test seam.
+      // action runs — or within the non-blocking post-action grace window
+      // (SpeedUp Phase 1, session.popupGraceUntil) — is queued for adoption
+      // (the session follows it on the next op); a popup opened spontaneously
+      // outside both windows is closed immediately so tabs cannot accumulate
+      // unreachable in the context. The typeof guard exists for the
+      // fake-launcher test seam.
       if (typeof context.on === "function") {
         context.on("page", (newPage: Page) => {
-          if (session.actInProgress) {
+          if (session.actInProgress || Date.now() < session.popupGraceUntil) {
             session.popupQueue.push(newPage);
             attachPageGuards(session, newPage);
           } else {
@@ -1918,9 +2008,43 @@ export interface NavigateResult {
    * a generic navigator_error.
    */
   httpStatus?: number;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): the post-navigation aria
+   * snapshot, present only when the caller passed includeSnapshot:true AND
+   * the capture succeeded within the per-result budget.
+   */
+  snapshot?: string;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): present when includeSnapshot
+   * was true but the capture was omitted — a structured reason code (the
+   * snapshot pipeline's own NavigatorError code, "snapshot_too_large" when
+   * the capture would blow the per-result budget, or "snapshot_failed").
+   * A snapshot problem NEVER fails the navigation itself.
+   */
+  snapshotOmitted?: string;
 }
 
-export async function navigate(sessionId: string, url: string): Promise<NavigateResult> {
+/** SpeedUp Phase 2: optional browser_navigate options. */
+export interface NavigateOptions {
+  /**
+   * Playwright goto waitUntil. Default "load" (backward-compatible — every
+   * reliability/error-page/Turnstile contract was verified against it);
+   * "domcontentloaded" is the opt-in faster mode for heavy pages.
+   * "networkidle" is deliberately not offered (flaky on polling apps).
+   */
+  waitUntil?: "load" | "domcontentloaded";
+  /**
+   * Opt-in post-navigation snapshot in the result (default false — large
+   * snapshots bloat agent context, so this stays opt-in and bounded).
+   */
+  includeSnapshot?: boolean;
+}
+
+export async function navigate(
+  sessionId: string,
+  url: string,
+  options: NavigateOptions = {},
+): Promise<NavigateResult> {
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
@@ -1957,7 +2081,12 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
       // only network errors/timeouts throw. A rendered error page is a
       // successful navigation, not a navigator failure.
       const response = await withTimeout(
-        page.goto(url, { timeout: NAVIGATE_TIMEOUT_MS }),
+        page.goto(url, {
+          timeout: NAVIGATE_TIMEOUT_MS,
+          // SpeedUp Phase 2: configurable waitUntil — default "load" keeps
+          // the backward-compatible behavior; "domcontentloaded" is opt-in.
+          waitUntil: options.waitUntil ?? "load",
+        }),
         NAVIGATE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
         "navigation timed out",
         "navigate_timeout",
@@ -2016,12 +2145,25 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     // passwords from the previous document (hash-only navigations keep the
     // same document and marker, so they do not clear).
     await reconcileInjectedPasswords(session);
-    return {
+    // SpeedUp Phase 2: a completed navigation is profile-mutating activity
+    // (cookies/storage may have been written) — it starts the flush-grace
+    // idle clock for the close path.
+    session.lastMutationAt = Date.now();
+    const result: NavigateResult = {
       url: effectiveUrl ?? page.url(),
       title,
       challenge,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
     };
+    if (options.includeSnapshot === true) {
+      const included = await captureIncludedSnapshot(session, sessionId, result);
+      if (included.snapshot !== undefined) {
+        result.snapshot = included.snapshot;
+      } else {
+        result.snapshotOmitted = included.omitted;
+      }
+    }
+    return result;
   });
 }
 
@@ -2364,6 +2506,58 @@ export async function snapshot(sessionId: string): Promise<SnapshotResult> {
 }
 
 /**
+ * Reserve (bytes) below the per-result budget when measuring an included
+ * snapshot, covering the wrapper delta between the result object measured
+ * here and the frame the Hub finally encodes: the control-API "ok" flag,
+ * the `,"snapshot":` key with its quotes, and the Hub's own re-wrap of the
+ * result. Deliberately generous — an omitted snapshot costs one extra
+ * browser_snapshot call, an overflowing frame hard-closes the tunnel.
+ */
+const INCLUDED_SNAPSHOT_RESERVE_BYTES = 64;
+
+/**
+ * SpeedUp Phase 2: capture the post-op snapshot for the includeSnapshot
+ * opt-in on navigate/act, bounded by the session's per-result budget.
+ *
+ * A snapshot failure or an oversized capture NEVER fails the host operation
+ * (the navigation/action already succeeded) — the caller gets a structured
+ * omission reason instead. Budget rule: the WHOLE result object (as the
+ * control API serializes it, snapshot field included, minus this reserve)
+ * must stay within session.maxResultBytes, the budget the Hub derived from
+ * the ops frame cap minus the wire envelope headroom — so a valid result
+ * can never blow the Hub->exclave frame cap. All redaction/reveal/editables
+ * gates run exactly as in a standalone browser_snapshot (runSnapshot).
+ *
+ * UnknownSessionError propagates (a dead session MUST fail the op); every
+ * other failure maps to its structured code.
+ */
+async function captureIncludedSnapshot(
+  session: Session,
+  sessionId: string,
+  resultWithoutSnapshot: unknown,
+): Promise<{ snapshot?: string; omitted?: string }> {
+  let text: string;
+  try {
+    const captured = await runSnapshot(session, sessionId);
+    text = captured.snapshot;
+  } catch (err) {
+    if (err instanceof UnknownSessionError) throw err;
+    const reason =
+      err instanceof NavigatorError && err.code !== undefined ? err.code : "snapshot_failed";
+    logLine({ event: "snapshot.included_omitted", sessionId, reason });
+    return { omitted: reason };
+  }
+  const restBytes = utf8ByteLength(JSON.stringify(resultWithoutSnapshot));
+  const snapshotBytes = utf8ByteLength(JSON.stringify(text));
+  const budget = session.maxResultBytes - restBytes - INCLUDED_SNAPSHOT_RESERVE_BYTES;
+  if (snapshotBytes > Math.max(0, budget)) {
+    logLine({ event: "snapshot.included_omitted", sessionId, reason: "snapshot_too_large" });
+    return { omitted: "snapshot_too_large" };
+  }
+  return { snapshot: text };
+}
+
+/**
  * The snapshot driver (round-2 findings C18/C26/C27, D06/D12, C02/C17/C24/
  * D19): runs the clear->capture->scan cycle up to SNAPSHOT_MAX_CYCLES times
  * so transient frame churn (detaching/reloading third-party iframes) and
@@ -2636,14 +2830,40 @@ async function runEditableContentOp(
   request: EditableContentRequest,
   options: EditableOpOptions = {},
 ): Promise<EditableContentResult[]> {
+  const frames = page.frames();
+  // SpeedUp Phase 1: the per-frame ops are INDEPENDENT (each evaluate runs
+  // in its own frame's execution context), so they run CONCURRENTLY instead
+  // of sequentially — on multi-iframe pages (ads, widgets, embeds) this
+  // removes the per-frame round-trip multiplication.
+  //
+  // allSettled (not fail-fast Promise.all) preserves the fail-closed
+  // invariant: every frame op SETTLES before any error propagates, so a
+  // refusing frame can never leave a still-running clear/hide unrestored —
+  // by the time the error reaches the caller's finally, every succeeded
+  // frame is already recorded in options.succeeded and gets restored.
+  // Error semantics stay deterministic: the first failure in FRAME ORDER
+  // wins (the same frame the sequential loop would have failed on).
+  const settled = await Promise.allSettled(
+    frames.map((frame) => runFrameEditableContentOp(page, sessionId, frame, request, options)),
+  );
   const results: EditableContentResult[] = [];
-  for (const frame of page.frames()) {
-    const result = await runFrameEditableContentOp(page, sessionId, frame, request, options);
-    if (result !== null) {
-      results.push(result);
-      options.succeeded?.add(frame);
+  let firstRejection: unknown;
+  let hasRejection = false;
+  for (let i = 0; i < settled.length; i++) {
+    const entry = settled[i];
+    if (entry === undefined) continue;
+    if (entry.status === "fulfilled") {
+      const result = entry.value;
+      if (result !== null) {
+        results.push(result);
+        options.succeeded?.add(frames[i] as Frame);
+      }
+    } else if (!hasRejection) {
+      hasRejection = true;
+      firstRejection = entry.reason;
     }
   }
+  if (hasRejection) throw firstRejection;
   return results;
 }
 
@@ -2910,24 +3130,36 @@ export async function restoreEditableContentPhase(
   frames: Set<Frame>,
 ): Promise<void> {
   const op = tier === "clear" ? "restore" : "restoreHidden";
-  for (const frame of frames) {
-    if (!isFrameAttached(page, frame)) continue; // stash died with the frame
-    try {
-      const request: EditableContentRequest = { op, stashKey };
-      await withTimeout(
-        frame.evaluate(editableContentOp, request),
-        SNAPSHOT_TIMEOUT_MS,
-        "snapshot timed out",
-        "snapshot_timeout",
-      );
-    } catch {
-      logLine({ event: "snapshot.editable_restore_failed", sessionId });
-    }
-  }
+  // SpeedUp Phase 1: the per-frame restores are independent and best-effort
+  // each (a failure is logged, never thrown), so they run CONCURRENTLY.
+  const attached = [...frames].filter((frame) => isFrameAttached(page, frame));
+  await Promise.allSettled(
+    attached.map((frame) =>
+      (async () => {
+        try {
+          const request: EditableContentRequest = { op, stashKey };
+          await withTimeout(
+            frame.evaluate(editableContentOp, request),
+            SNAPSHOT_TIMEOUT_MS,
+            "snapshot timed out",
+            "snapshot_timeout",
+          );
+        } catch {
+          logLine({ event: "snapshot.editable_restore_failed", sessionId });
+        }
+      })(),
+    ),
+  );
 }
 
 export interface ActInput {
-  action: ActAction;
+  /**
+   * The single action to perform. Optional at the type level because a
+   * batched call carries `actions` instead — the shared DTO
+   * (BrowserActInputDto) enforces exactly-one-of on every surface, and act()
+   * re-checks it at runtime (fail-closed) for direct callers.
+   */
+  action?: ActAction;
   ref?: string;
   text?: string;
   key?: string;
@@ -2935,6 +3167,20 @@ export interface ActInput {
   x?: number;
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
+  /**
+   * SpeedUp Phase 2: batched actions — multiple whitelisted actions executed
+   * in ONE MCP -> Hub -> Navigator round-trip, in order, fail-fast on the
+   * first error/dialog/popup. Mutually exclusive with the single-action
+   * fields (action/ref/text/key/x/y). Each item is a full single-action
+   * shape and keeps every per-action safety check.
+   */
+  actions?: ActInput[];
+  /**
+   * SpeedUp Phase 2: opt-in post-op snapshot in the result (default false —
+   * large snapshots bloat agent context, so this stays opt-in and bounded by
+   * the per-result budget; a snapshot failure never fails the action).
+   */
+  includeSnapshot?: boolean;
 }
 
 /**
@@ -2978,6 +3224,16 @@ async function viewportBounds(page: Page): Promise<{ width: number; height: numb
   }
 }
 
+/** Per-action status of one executed item of a batched browser_act call. */
+export interface ActActionStatus {
+  action: ActAction;
+  ok: boolean;
+  /** Present when ok is false — the structured error code (e.g. act_native_control). */
+  code?: string;
+  /** Present when ok is false — the sanitized error message. */
+  message?: string;
+}
+
 export interface ActResult {
   /** The live page URL after the action. */
   url: string;
@@ -2992,6 +3248,33 @@ export interface ActResult {
    * may still be in flight when this is read — take a snapshot to observe
    * it). */
   urlChanged: boolean;
+  /**
+   * Overall success. Always true in single-action mode (failures throw a
+   * NavigatorError, exactly as before); in batch mode false when the batch
+   * stopped before completing every item.
+   */
+  ok: boolean;
+  /**
+   * Batch mode only: per-action statuses of the EXECUTED items, in order.
+   * Items after a fail-fast stop are omitted (not executed).
+   */
+  actions?: ActActionStatus[];
+  /**
+   * Batch mode only: why the batch stopped before completing every item —
+   * "error" (an item failed), "dialog" (a JS dialog appeared) or "popup" (an
+   * item opened a popup, so the page context changed).
+   */
+  stoppedReason?: "error" | "dialog" | "popup";
+  /**
+   * includeSnapshot opt-in: the bounded post-op snapshot, present only when
+   * the capture succeeded within the per-result budget.
+   */
+  snapshot?: string;
+  /**
+   * includeSnapshot opt-in: structured omission reason when the capture was
+   * skipped (a snapshot problem never fails the action itself).
+   */
+  snapshotOmitted?: string;
 }
 
 /**
@@ -3032,7 +3315,7 @@ function actTimeoutMessage(action: string, blockage: ActBlockage | null): string
 }
 
 /**
- * Bound for the native-control pre-check's target resolution. A valid
+ * Bound for the merged click pre-check's target resolution. A valid
  * current ref resolves in milliseconds; the bound only caps how long a
  * stale/unresolvable ref delays the fall-through to the click path (which
  * keeps its own actionability wait and error mapping).
@@ -3040,19 +3323,49 @@ function actTimeoutMessage(action: string, blockage: ActBlockage | null): string
 const NATIVE_CONTROL_PRECHECK_TIMEOUT_MS = 5_000;
 
 /**
- * Native-picker click gate (round-3 finding E23): resolve the aria-ref and
- * refuse FAST with act_native_control when the target is an <input> whose
- * type opens a browser-native dialog (date/time/datetime-local/month/week/
- * color/file) — such a click wedges the input dispatch for the full action
- * timeout and then flattens to navigator_error.
- *
- * Best-effort by design: any resolution or evaluation failure (stale ref,
- * detached frame, timeout) falls through to the normal click path, which
- * resolves the target itself and reports its own error — the gate never
- * introduces a new failure mode for ordinary clicks. The read is a plain
- * tagName/type property read — no page content crosses into the navigator.
+ * The outcome of the merged click-target inspection (SpeedUp Phase 1).
  */
-async function assertClickTargetNotNativeControl(page: Page, ref: string): Promise<void> {
+type ClickTargetInspection =
+  | { kind: "native_control" }
+  | { kind: "synthetic_checkbox" }
+  | { kind: "normal" };
+
+/**
+ * The merged click pre-check (SpeedUp Phase 1): ONE elementHandle resolution
+ * + ONE in-page evaluation decide both checks that used to cost two full
+ * Playwright round-trips each before every click:
+ *
+ * - Native-picker click gate (round-3 finding E23): refuse FAST with
+ *   act_native_control when the target is an <input> whose type opens a
+ *   browser-native dialog (date/time/datetime-local/month/week/color/file) —
+ *   such a click wedges the input dispatch for the full action timeout and
+ *   then flattens to navigator_error. (The type check itself runs
+ *   navigator-side via isNativePickerInputType; the evaluate returns the raw
+ *   tag/type.)
+ * - Synthetic-checkbox fallback (round-5 finding 8, review-hardened): decide
+ *   whether a checkbox/radio click needs the synthetic-event fallback.
+ *   TodoMVC-style apps render the checkbox visually hidden (opacity:0 or
+ *   zero-size) under a styled label, so Playwright's actionability hit-target
+ *   check fails — the click wedges for the full action timeout and surfaces
+ *   as a misleading act_timeout. The fallback is deliberately narrow:
+ *   ONLY an enabled checkbox/radio input qualifies (disabled / aria-disabled
+ *   targets keep the normal click path and its established blockage/disabled
+ *   error, round-2 D03); ONLY a visually hidden target qualifies (normal
+ *   visible checkboxes — including Turnstile/bot-protected widgets that need
+ *   trusted humanized input — keep the trusted locator.click() path); an
+ *   unrelated element over the checkbox's interactive surface (modal or
+ *   consent overlay) blocks the fallback (the top element at the center of
+ *   the associated label / input rect must be the input, its associated
+ *   label, or a descendant of either).
+ *
+ * Best-effort by design, exactly like the two checks it replaces: any
+ * resolution or evaluation failure (stale ref, detached frame, timeout)
+ * returns { kind: "normal" } — the normal click path resolves the target
+ * itself and reports its own error, so the gate never introduces a new
+ * failure mode for ordinary clicks. The read is a plain property access — no
+ * page content crosses into the navigator.
+ */
+async function inspectClickTarget(page: Page, ref: string): Promise<ClickTargetInspection> {
   let handle: ElementHandle | null = null;
   try {
     handle = await withTimeout(
@@ -3060,70 +3373,14 @@ async function assertClickTargetNotNativeControl(page: Page, ref: string): Promi
         .locator(`aria-ref=${ref}`)
         .elementHandle({ timeout: NATIVE_CONTROL_PRECHECK_TIMEOUT_MS }),
       NATIVE_CONTROL_PRECHECK_TIMEOUT_MS + 1_000,
-      "native control precheck timed out",
+      "click precheck timed out",
       "act_timeout",
     ).catch(() => null);
-    if (handle === null) return; // unresolvable here — the click path reports it
+    if (handle === null) return { kind: "normal" }; // unresolvable — the click path reports it
     const info = await withTimeout(
       handle.evaluate((el) => {
         // In-page function: plain property access (the navigator compiles
         // without the DOM lib — same pattern as the fill target gate).
-        const node = el as unknown as { tagName?: string; type?: string };
-        const tag = (node.tagName ?? "").toLowerCase();
-        return { tag, type: tag === "input" ? (node.type ?? "").toLowerCase() : "" };
-      }),
-      PAGE_META_TIMEOUT_MS,
-      "native control precheck timed out",
-      "act_timeout",
-    ).catch(() => null);
-    if (info !== null && info.tag === "input" && isNativePickerInputType(info.type)) {
-      throw new NavigatorError(
-        "click target is a native picker control (date/time/color/file input); native picker dialogs are unsupported",
-        "act_native_control",
-      );
-    }
-  } finally {
-    await handle?.dispose().catch(() => {});
-  }
-}
-
-/**
- * Round-5 finding 8 (review-hardened): decide whether a checkbox/radio click
- * needs the synthetic-event fallback. TodoMVC-style apps render the checkbox
- * visually hidden (opacity:0 or zero-size) under a styled label, so
- * Playwright's actionability hit-target check fails — the click wedges for
- * the full action timeout and surfaces as a misleading act_timeout.
- *
- * The fallback is deliberately narrow; it preserves the safety invariants:
- * - ONLY an enabled checkbox/radio input qualifies: disabled / aria-disabled
- *   targets return false so the normal click path runs and reports the
- *   established blockage/disabled error (round-2 D03);
- * - ONLY a visually hidden target qualifies: normal visible checkboxes
- *   (including Turnstile/bot-protected widgets that need trusted humanized
- *   input) keep the trusted `locator.click()` path;
- * - an unrelated element over the checkbox's interactive surface (modal or
- *   consent overlay) blocks the fallback: the top element at the center of
- *   the associated label / input rect must be the input, its associated
- *   label, or a descendant of either — otherwise false is returned and the
- *   normal click path reports the overlay blockage.
- *
- * Best-effort by design: any resolution failure returns false (the normal
- * click path runs and reports its own error).
- */
-async function shouldSyntheticCheckboxClick(page: Page, ref: string): Promise<boolean> {
-  let handle: ElementHandle | null = null;
-  try {
-    handle = await withTimeout(
-      page
-        .locator(`aria-ref=${ref}`)
-        .elementHandle({ timeout: NATIVE_CONTROL_PRECHECK_TIMEOUT_MS }),
-      NATIVE_CONTROL_PRECHECK_TIMEOUT_MS + 1_000,
-      "checkbox precheck timed out",
-      "act_timeout",
-    ).catch(() => null);
-    if (handle === null) return false;
-    const plan = await withTimeout(
-      handle.evaluate((el) => {
         const node = el as unknown as {
           tagName?: string;
           type?: string;
@@ -3166,76 +3423,102 @@ async function shouldSyntheticCheckboxClick(page: Page, ref: string): Promise<bo
           };
         };
         const tag = (node.tagName ?? "").toLowerCase();
-        if (tag !== "input") return false;
-        const type = (node.type ?? "").toLowerCase();
-        if (type !== "checkbox" && type !== "radio") return false;
-        if (node.disabled === true || node.getAttribute?.("aria-disabled") === "true") return false;
-        const doc = node.ownerDocument ?? null;
-        const win = globalThis as unknown as {
-          getComputedStyle?: (target: unknown) => {
-            display?: string;
-            visibility?: string;
-            opacity?: string;
-          };
-        };
-        const style =
-          doc?.defaultView?.getComputedStyle?.(node) ??
-          (typeof win.getComputedStyle === "function" ? win.getComputedStyle(node) : null);
-        const rect = node.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
-        const rectW = Number(rect.width ?? 0);
-        const rectH = Number(rect.height ?? 0);
-        const hidden =
-          style?.opacity === "0" ||
-          style?.visibility === "hidden" ||
-          style?.display === "none" ||
-          rectW === 0 ||
-          rectH === 0;
-        if (!hidden) return false;
-        let label: unknown = node.closest?.("label") ?? null;
-        if (label === null && typeof node.id === "string" && node.id !== "" && doc?.querySelector) {
-          const escaped = node.id.replace(/["\\]/g, "\\$&");
-          label = doc.querySelector(`label[for="${escaped}"]`) ?? null;
-        }
-        if (label === null) {
-          const sibling = node.nextElementSibling ?? null;
-          if (sibling !== null && (sibling.tagName ?? "").toLowerCase() === "label") {
-            label = sibling;
+        const type = tag === "input" ? (node.type ?? "").toLowerCase() : "";
+        // The hidden-checkbox analysis runs only for checkbox/radio inputs;
+        // every other element answers syntheticCheckbox: false.
+        let syntheticCheckbox = false;
+        if (tag === "input" && (type === "checkbox" || type === "radio")) {
+          if (node.disabled !== true && node.getAttribute?.("aria-disabled") !== "true") {
+            const doc = node.ownerDocument ?? null;
+            const win = globalThis as unknown as {
+              getComputedStyle?: (target: unknown) => {
+                display?: string;
+                visibility?: string;
+                opacity?: string;
+              };
+            };
+            const style =
+              doc?.defaultView?.getComputedStyle?.(node) ??
+              (typeof win.getComputedStyle === "function" ? win.getComputedStyle(node) : null);
+            const rect = node.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
+            const rectW = Number(rect.width ?? 0);
+            const rectH = Number(rect.height ?? 0);
+            const hidden =
+              style?.opacity === "0" ||
+              style?.visibility === "hidden" ||
+              style?.display === "none" ||
+              rectW === 0 ||
+              rectH === 0;
+            if (hidden) {
+              let label: unknown = node.closest?.("label") ?? null;
+              if (
+                label === null &&
+                typeof node.id === "string" &&
+                node.id !== "" &&
+                doc?.querySelector
+              ) {
+                const escaped = node.id.replace(/["\\]/g, "\\$&");
+                label = doc.querySelector(`label[for="${escaped}"]`) ?? null;
+              }
+              if (label === null) {
+                const sibling = node.nextElementSibling ?? null;
+                if (sibling !== null && (sibling.tagName ?? "").toLowerCase() === "label") {
+                  label = sibling;
+                }
+              }
+              const labelNode = label as {
+                contains?: (other: unknown) => boolean;
+                getBoundingClientRect?: () => {
+                  left?: number;
+                  top?: number;
+                  x?: number;
+                  y?: number;
+                  width?: number;
+                  height?: number;
+                };
+              } | null;
+              const surface = labelNode ?? node;
+              const srect = surface.getBoundingClientRect?.() ?? {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+              };
+              const sw = Number(srect.width ?? 0);
+              const sh = Number(srect.height ?? 0);
+              if (sw > 0 && sh > 0) {
+                const left = Number(srect.left ?? srect.x ?? 0);
+                const top = Number(srect.top ?? srect.y ?? 0);
+                const hitDoc = doc as {
+                  elementFromPoint?: (x: number, y: number) => unknown;
+                } | null;
+                if (typeof hitDoc?.elementFromPoint === "function") {
+                  const hit = hitDoc.elementFromPoint(left + sw / 2, top + sh / 2);
+                  if (hit !== null && hit !== undefined) {
+                    const hitsInput = hit === node || node.contains?.(hit) === true;
+                    const hitsLabel =
+                      labelNode !== null &&
+                      (hit === labelNode || labelNode.contains?.(hit) === true);
+                    syntheticCheckbox = hitsInput || hitsLabel;
+                  }
+                }
+              }
+            }
           }
         }
-        const labelNode = label as {
-          contains?: (other: unknown) => boolean;
-          getBoundingClientRect?: () => {
-            left?: number;
-            top?: number;
-            x?: number;
-            y?: number;
-            width?: number;
-            height?: number;
-          };
-        } | null;
-        const surface = labelNode ?? node;
-        const srect = surface.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
-        const sw = Number(srect.width ?? 0);
-        const sh = Number(srect.height ?? 0);
-        if (sw <= 0 || sh <= 0) return false;
-        const left = Number(srect.left ?? srect.x ?? 0);
-        const top = Number(srect.top ?? srect.y ?? 0);
-        const hitDoc = doc as {
-          elementFromPoint?: (x: number, y: number) => unknown;
-        } | null;
-        if (typeof hitDoc?.elementFromPoint !== "function") return false;
-        const hit = hitDoc.elementFromPoint(left + sw / 2, top + sh / 2);
-        if (hit === null || hit === undefined) return false;
-        const hitsInput = hit === node || node.contains?.(hit) === true;
-        const hitsLabel =
-          labelNode !== null && (hit === labelNode || labelNode.contains?.(hit) === true);
-        return hitsInput || hitsLabel;
+        return { tag, type, syntheticCheckbox };
       }),
       PAGE_META_TIMEOUT_MS,
-      "checkbox precheck timed out",
+      "click precheck timed out",
       "act_timeout",
-    ).catch(() => false);
-    return plan === true;
+    ).catch(() => null);
+    if (info === null) return { kind: "normal" };
+    // Native-picker refusal first (the order the two separate checks ran in).
+    if (info.tag === "input" && isNativePickerInputType(info.type)) {
+      return { kind: "native_control" };
+    }
+    if (info.syntheticCheckbox === true) return { kind: "synthetic_checkbox" };
+    return { kind: "normal" };
   } finally {
     await handle?.dispose().catch(() => {});
   }
@@ -3321,10 +3604,11 @@ async function classifyClickBlockage(page: Page, ref: string): Promise<ActBlocka
  *   it and the result reports its URL/title); a JS dialog during the action
  *   is auto-dismissed and turns the action into an explicit error instead of
  *   silent success. Regression R2: popup-capable actions keep the
- *   classification window open across the settlement boundary (a bounded
- *   grace for page events that arrive after the action promise resolves),
- *   so a late target=_blank popup is adopted instead of closed as
- *   spontaneous.
+ *   classification window open across the settlement boundary — SpeedUp
+ *   Phase 1 made this NON-BLOCKING (session.popupGraceUntil timestamp
+ *   instead of a 500 ms poll): a late target=_blank popup arriving within
+ *   the window is queued by the context "page" listener and adopted by the
+ *   NEXT op instead of closed as spontaneous.
  *
  * Round-2 findings layered on top:
  * - D03: fill also refuses disabled/readonly targets (act_fill_disabled)
@@ -3335,6 +3619,17 @@ async function classifyClickBlockage(page: Page, ref: string): Promise<ActBlocka
  *   classification (disabled target / intercepting overlay), instead of the
  *   generic codeless "action X failed".
  *
+ * SpeedUp Phase 2 layered on top:
+ * - Batched actions[]: multiple whitelisted actions in ONE round-trip,
+ *   executed in order under one session lock, fail-fast on the first
+ *   error/dialog/popup, with per-action statuses plus the final page state
+ *   in the result. Every item keeps all per-action safety checks (they run
+ *   through the same executeActAction path). Single-action behavior is
+ *   unchanged and strictly backward-compatible (failures still throw).
+ * - includeSnapshot opt-in: the bounded post-op snapshot rides in the
+ *   result; a snapshot failure never fails the action (structured omission
+ *   reason instead).
+ *
  * Serialized under the per-session lock; each action carries a native
  * Playwright timeout plus a backstop that taints the session when wedged.
  * Returns the post-action page state so the agent gets feedback instead of
@@ -3344,6 +3639,26 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
   const session = getSession(sessionId);
   return withSessionLock(session, async () => {
     if (session.closed) throw new UnknownSessionError();
+    // Runtime fail-closed guards for the single-or-batch mode contract. The
+    // shared DTO (BrowserActInputDto) enforces the same rule on every wire
+    // surface; this is defense in depth for direct callers of act().
+    if (input.actions !== undefined) {
+      if (
+        input.action !== undefined ||
+        input.ref !== undefined ||
+        input.text !== undefined ||
+        input.key !== undefined ||
+        input.x !== undefined ||
+        input.y !== undefined
+      ) {
+        throw new NavigatorError("actions is mutually exclusive with the single-action fields");
+      }
+      if (input.actions.length === 0) {
+        throw new NavigatorError("actions must be a non-empty array");
+      }
+    } else if (input.action === undefined) {
+      throw new NavigatorError("act requires action or actions");
+    }
     const urlBefore = session.page.url();
     const target = (ref: string): Locator => session.page.locator(`aria-ref=${ref}`);
     /**
@@ -3377,176 +3692,319 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         // Playwright action errors can echo input values or page content.
         throw new NavigatorError(`action ${action} failed`);
       });
-    const dialogsBefore = session.dialogCount;
-    // Popups opened while the action runs are queued for adoption (ticket
-    // T12); popups opened outside an action are closed at once (see the
-    // context "page" listener in openSession).
-    session.actInProgress = true;
-    try {
-      switch (input.action) {
-        case "click": {
-          const ref = input.ref;
-          if (ref === undefined) throw new NavigatorError("click requires ref");
-          // Round-3 finding E23: clicking a native picker control (date /
-          // time / color / file input) opens a browser-native dialog that
-          // wedges the click dispatch for the full action timeout, then
-          // surfaces as an opaque navigator_error. Pre-check the resolved
-          // target and refuse FAST with a structured code. The pre-check is
-          // best-effort: a target it cannot resolve falls through to the
-          // click path, which reports its own error — ordinary clicks are
-          // unaffected apart from one extra bounded resolution round-trip.
-          await assertClickTargetNotNativeControl(session.page, ref);
-          // Round-5 finding 8 (review-hardened): a visually-hidden checkbox/
-          // radio under a styled label (TodoMVC pattern) fails Playwright's
-          // hit-target actionability check. ONLY an enabled, visually-hidden
-          // target whose interactive surface is not covered by another element
-          // takes the synthetic click fallback; visible/disabled/overlay-
-          // covered targets keep the normal trusted/humanized click path so
-          // D03 disabled reporting, overlay refusal and bot-protected checkbox
-          // compatibility are preserved.
-          if (await shouldSyntheticCheckboxClick(session.page, ref)) {
-            await run("click", () =>
-              target(ref).evaluate((el) => {
-                // Round-5 finding 8 follow-up: locator.dispatchEvent waits on
-                // Playwright's actionability loop and timed out on hidden
-                // checkboxes; locator.evaluate resolves the aria-ref and calls
-                // the element's click() directly (bounded by the run wrapper).
-                const node = el as unknown as { click?: () => void };
-                node.click?.();
-              }),
-            );
-            break;
-          }
-          await run(
-            "click",
-            () => target(ref).click({ timeout: ACT_TIMEOUT_MS }),
-            () => classifyClickBlockage(session.page, ref),
-          );
-          break;
+    /**
+     * Read the post-action page state (Phase 0 feedback). The URL read is
+     * synchronous; the title read is bounded and best-effort — a meta-read
+     * failure must not mask a successful action (the agent must not retry a
+     * click that already landed). Both reads are fail-safe: a session torn
+     * down mid-batch by a backstop taint falls back to the pre-action URL
+     * instead of surfacing a raw page error.
+     */
+    const postActionState = async (): Promise<{ url: string; title: string | null }> => {
+      let urlAfter = urlBefore;
+      try {
+        urlAfter = session.page.url();
+      } catch {
+        // Session torn down mid-op (backstop taint) — keep the pre-action URL.
+      }
+      let title: string | null = null;
+      try {
+        title = await withTimeout(
+          session.page.title(),
+          PAGE_META_TIMEOUT_MS,
+          "page title read timed out",
+          "act_timeout",
+        );
+      } catch {
+        title = null;
+      }
+      return { url: urlAfter, title };
+    };
+    const batch = input.actions;
+    if (batch === undefined) {
+      // ---- single-action mode: semantics unchanged (failures throw) ----
+      const action = input.action as ActAction;
+      const dialogsBefore = session.dialogCount;
+      // Popups opened while the action runs are queued for adoption (ticket
+      // T12); popups opened outside an action are closed at once (see the
+      // context "page" listener in openSession).
+      session.actInProgress = true;
+      try {
+        await executeActAction(session, input, target, run);
+      } finally {
+        // SpeedUp Phase 1 (round-2 regression R2, non-blocking): keep the
+        // popup classification window open across the action-settlement
+        // boundary via a TIMESTAMP instead of a blocking 500 ms poll. The
+        // context "page" listener queues a late target=_blank popup that
+        // arrives within the grace window; the NEXT op adopts it
+        // (adoptPendingPopup runs at its start). Non-popup clicks pay 0 ms.
+        if (isPopupCapableAction(action)) {
+          session.popupGraceUntil = Date.now() + POPUP_SETTLE_GRACE_MS;
         }
-        case "fill": {
-          const ref = input.ref;
-          const text = input.text;
-          if (ref === undefined || text === undefined) {
-            throw new NavigatorError("fill requires ref and text");
-          }
-          await run("fill", () => fillActTarget(target(ref), text));
-          break;
-        }
-        case "type": {
-          const ref = input.ref;
-          const text = input.text;
-          if (ref === undefined || text === undefined) {
-            throw new NavigatorError("type requires ref and text");
-          }
-          await run("type", () => typeTextBounded(target(ref), text, activeTypeBudget));
-          break;
-        }
-        case "press": {
-          const ref = input.ref;
-          const key = input.key;
-          if (ref === undefined || key === undefined) {
-            throw new NavigatorError("press requires ref and key");
-          }
-          // Round-3 findings E02/E04: browser-chrome shortcuts (new/close
-          // tab or window, tab switching, zoom, address-bar/chrome focus)
-          // are intercepted by the browser before the page and wedge the
-          // input dispatch for the full 30 s action timeout. Refuse them
-          // FAST with a structured code instead — fail-closed for the
-          // page-confinement invariant (a refused shortcut can never open
-          // or close a tab/window or focus the address bar).
-          if (isBrowserChromeShortcut(key)) {
-            throw new NavigatorError(
-              "key targets native browser UI (tab/window management, tab switching, zoom or chrome focus); browser-chrome shortcuts are unsupported",
-              "act_native_shortcut",
-            );
-          }
-          await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
-          break;
-        }
-        case "click_at": {
-          const { x, y } = input;
-          if (x === undefined || y === undefined) {
-            throw new NavigatorError("click_at requires x and y");
-          }
-          if (input.ref !== undefined || input.text !== undefined || input.key !== undefined) {
-            throw new NavigatorError("click_at takes no ref/text/key — coordinates only");
-          }
-          // Domain bounds check (the viewport is runtime state, not DTO shape —
-          // the DTO already caps x/y at MAX_CLICK_COORD): viewport pixel
-          // coordinates, top-left origin, integers inside [0,width)x[0,height).
-          // Fail closed when the bounds cannot be read or the point is outside
-          // them — a click must never land on an unintended target.
-          const bounds = await viewportBounds(session.page);
-          if (
-            bounds === null ||
-            !Number.isInteger(x) ||
-            !Number.isInteger(y) ||
-            x < 0 ||
-            y < 0 ||
-            x >= bounds.width ||
-            y >= bounds.height
-          ) {
-            throw new NavigatorError(
-              "click_at coordinates are outside the viewport",
-              "click_at_out_of_viewport",
-            );
-          }
-          // page.mouse.click takes viewport coordinates and has no per-call
-          // timeout option; the shared `run` wrapper bounds it with
-          // ACT_TIMEOUT_MS + the backstop taint like every other action.
-          await run("click_at", () => session.page.mouse.click(x, y));
-          break;
+        session.actInProgress = false;
+      }
+      // A JS dialog appeared during the action (auto-dismissed by the page
+      // guard) — report it explicitly instead of silently returning success
+      // while discarding the user-visible action (ticket T12).
+      if (session.dialogCount !== dialogsBefore) {
+        throw new NavigatorError(ACT_DIALOG_MESSAGE, "act_dialog_auto_dismissed");
+      }
+      // Follow a popup the action opened (ticket T12): the session adopts the
+      // new page so the agent can snapshot and interact with it, and the
+      // result below reports the popup's URL/title.
+      await adoptPendingPopup(session);
+      // SpeedUp Phase 2: a completed action is profile-mutating activity —
+      // it starts the flush-grace idle clock for the close path.
+      session.lastMutationAt = Date.now();
+      const { url: urlAfter, title } = await postActionState();
+      // A click/press may have triggered a page-initiated navigation —
+      // reconcile the injected-password set with the live document.
+      await reconcileInjectedPasswords(session);
+      const result: ActResult = {
+        ok: true,
+        url: urlAfter,
+        title,
+        urlChanged: urlAfter !== urlBefore,
+      };
+      if (input.includeSnapshot === true) {
+        const included = await captureIncludedSnapshot(session, sessionId, result);
+        if (included.snapshot !== undefined) {
+          result.snapshot = included.snapshot;
+        } else {
+          result.snapshotOmitted = included.omitted;
         }
       }
-      // Round-2 regression R2: keep the popup classification window open
-      // across the action-settlement boundary. In production the context
-      // "page" event for a target=_blank popup can arrive AFTER the action
-      // promise resolves; with actInProgress still true here, the listener
-      // queues it for adoption instead of closing it as spontaneous. Only
-      // popup-capable input actions grace (fill/type target form fields and
-      // cannot open pages); the wait early-exits as soon as a popup is
-      // queued and is bounded by POPUP_SETTLE_GRACE_MS otherwise.
-      if (input.action === "click" || input.action === "click_at" || input.action === "press") {
-        await waitForLatePopup(session);
+      return result;
+    }
+    // ---- batch mode (SpeedUp Phase 2): fail-fast, per-action statuses ----
+    const statuses: ActActionStatus[] = [];
+    let stoppedReason: "error" | "dialog" | "popup" | undefined;
+    for (const item of batch) {
+      const itemAction = item.action as ActAction;
+      const dialogsBefore = session.dialogCount;
+      session.actInProgress = true;
+      let failure: NavigatorError | null = null;
+      try {
+        await executeActAction(session, item, target, run);
+      } catch (err) {
+        // A dead session MUST fail the whole op; every other failure is
+        // recorded as this item's structured status and stops the batch.
+        if (err instanceof UnknownSessionError) throw err;
+        failure =
+          err instanceof NavigatorError ? err : new NavigatorError(`action ${itemAction} failed`);
+      } finally {
+        if (isPopupCapableAction(itemAction)) {
+          session.popupGraceUntil = Date.now() + POPUP_SETTLE_GRACE_MS;
+        }
+        session.actInProgress = false;
       }
-    } finally {
-      session.actInProgress = false;
+      if (failure !== null) {
+        statuses.push({
+          action: itemAction,
+          ok: false,
+          ...(failure.code !== undefined ? { code: failure.code } : {}),
+          message: failure.message,
+        });
+        stoppedReason = "error";
+        break;
+      }
+      if (session.dialogCount !== dialogsBefore) {
+        statuses.push({
+          action: itemAction,
+          ok: false,
+          code: "act_dialog_auto_dismissed",
+          message: ACT_DIALOG_MESSAGE,
+        });
+        stoppedReason = "dialog";
+        break;
+      }
+      statuses.push({ action: itemAction, ok: true });
+      session.lastMutationAt = Date.now();
+      // Fail-fast on popup: an item that opened a popup changed the page
+      // context — continuing the batch blind would act on the wrong page.
+      // Adopt the popup (the result reports its URL/title) and stop; the
+      // remaining items are not executed.
+      if (session.popupQueue.length > 0) {
+        await adoptPendingPopup(session);
+        stoppedReason = "popup";
+        break;
+      }
     }
-    // A JS dialog appeared during the action (auto-dismissed by the page
-    // guard) — report it explicitly instead of silently returning success
-    // while discarding the user-visible action (ticket T12).
-    if (session.dialogCount !== dialogsBefore) {
-      throw new NavigatorError(
-        "action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported",
-        "act_dialog_auto_dismissed",
-      );
-    }
-    // Follow a popup the action opened (ticket T12): the session adopts the
-    // new page so the agent can snapshot and interact with it, and the
-    // result below reports the popup's URL/title.
+    // Follow any popup the batch opened (ticket T12).
     await adoptPendingPopup(session);
-    // Post-action state (Phase 0 feedback). The URL read is synchronous; the
-    // title read is bounded and best-effort — a meta-read failure must not
-    // mask a successful action (the agent must not retry a click that
-    // already landed).
-    const urlAfter = session.page.url();
-    let title: string | null = null;
-    try {
-      title = await withTimeout(
-        session.page.title(),
-        PAGE_META_TIMEOUT_MS,
-        "page title read timed out",
-        "act_timeout",
-      );
-    } catch {
-      title = null;
-    }
-    // A click/press may have triggered a page-initiated navigation —
-    // reconcile the injected-password set with the live document.
+    const { url: urlAfter, title } = await postActionState();
     await reconcileInjectedPasswords(session);
-    return { url: urlAfter, title, urlChanged: urlAfter !== urlBefore };
+    const result: ActResult = {
+      ok: stoppedReason === undefined,
+      url: urlAfter,
+      title,
+      urlChanged: urlAfter !== urlBefore,
+      actions: statuses,
+      ...(stoppedReason !== undefined ? { stoppedReason } : {}),
+    };
+    if (input.includeSnapshot === true) {
+      const included = await captureIncludedSnapshot(session, sessionId, result);
+      if (included.snapshot !== undefined) {
+        result.snapshot = included.snapshot;
+      } else {
+        result.snapshotOmitted = included.omitted;
+      }
+    }
+    return result;
   });
+}
+
+/** The structured message for a JS dialog during an action (ticket T12). */
+const ACT_DIALOG_MESSAGE =
+  "action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported";
+
+/** Actions that can open a popup page (fill/type target form fields and cannot). */
+function isPopupCapableAction(action: ActAction): boolean {
+  return action === "click" || action === "click_at" || action === "press";
+}
+
+/**
+ * Execute ONE whitelisted action — the switch body shared by the
+ * single-action path and every item of a batched actions[] call, so every
+ * item keeps ALL per-action safety checks identically: the merged
+ * click-target inspection (native-control fast refusal + hidden-checkbox
+ * fallback), the fill gates (T9/D03), the browser-chrome shortcut refusal
+ * (E02/E04), the click_at live-viewport bounds, humanized input and the run
+ * wrapper's timeout mapping. Throws NavigatorError on refusal/failure;
+ * returns normally on success. The caller owns actInProgress, the popup
+ * grace and the dialog check.
+ */
+async function executeActAction(
+  session: Session,
+  input: ActInput,
+  target: (ref: string) => Locator,
+  run: (
+    action: string,
+    fn: () => Promise<void>,
+    classify?: () => Promise<ActBlockage | null>,
+  ) => Promise<void>,
+): Promise<void> {
+  switch (input.action) {
+    case "click": {
+      const ref = input.ref;
+      if (ref === undefined) throw new NavigatorError("click requires ref");
+      // SpeedUp Phase 1: the merged pre-check (ONE elementHandle + ONE
+      // evaluation) decides both the native-control fast refusal (round-3
+      // E23) and the hidden-checkbox synthetic fallback (round-5 finding 8).
+      // Best-effort: an unresolvable target falls through to the normal
+      // click path, which reports its own error.
+      const inspection = await inspectClickTarget(session.page, ref);
+      if (inspection.kind === "native_control") {
+        throw new NavigatorError(
+          "click target is a native picker control (date/time/color/file input); native picker dialogs are unsupported",
+          "act_native_control",
+        );
+      }
+      if (inspection.kind === "synthetic_checkbox") {
+        // Round-5 finding 8 (review-hardened): a visually-hidden checkbox/
+        // radio under a styled label (TodoMVC pattern) fails Playwright's
+        // hit-target actionability check. ONLY an enabled, visually-hidden
+        // target whose interactive surface is not covered by another element
+        // takes the synthetic click fallback; visible/disabled/overlay-
+        // covered targets keep the normal trusted/humanized click path so
+        // D03 disabled reporting, overlay refusal and bot-protected checkbox
+        // compatibility are preserved.
+        await run("click", () =>
+          target(ref).evaluate((el) => {
+            // Round-5 finding 8 follow-up: locator.dispatchEvent waits on
+            // Playwright's actionability loop and timed out on hidden
+            // checkboxes; locator.evaluate resolves the aria-ref and calls
+            // the element's click() directly (bounded by the run wrapper).
+            const node = el as unknown as { click?: () => void };
+            node.click?.();
+          }),
+        );
+        return;
+      }
+      await run(
+        "click",
+        () => target(ref).click({ timeout: ACT_TIMEOUT_MS }),
+        () => classifyClickBlockage(session.page, ref),
+      );
+      return;
+    }
+    case "fill": {
+      const ref = input.ref;
+      const text = input.text;
+      if (ref === undefined || text === undefined) {
+        throw new NavigatorError("fill requires ref and text");
+      }
+      await run("fill", () => fillActTarget(target(ref), text));
+      return;
+    }
+    case "type": {
+      const ref = input.ref;
+      const text = input.text;
+      if (ref === undefined || text === undefined) {
+        throw new NavigatorError("type requires ref and text");
+      }
+      await run("type", () => typeTextBounded(target(ref), text, activeTypeBudget));
+      return;
+    }
+    case "press": {
+      const ref = input.ref;
+      const key = input.key;
+      if (ref === undefined || key === undefined) {
+        throw new NavigatorError("press requires ref and key");
+      }
+      // Round-3 findings E02/E04: browser-chrome shortcuts (new/close
+      // tab or window, tab switching, zoom, address-bar/chrome focus)
+      // are intercepted by the browser before the page and wedge the
+      // input dispatch for the full 30 s action timeout. Refuse them
+      // FAST with a structured code instead — fail-closed for the
+      // page-confinement invariant (a refused shortcut can never open
+      // or close a tab/window or focus the address bar).
+      if (isBrowserChromeShortcut(key)) {
+        throw new NavigatorError(
+          "key targets native browser UI (tab/window management, tab switching, zoom or chrome focus); browser-chrome shortcuts are unsupported",
+          "act_native_shortcut",
+        );
+      }
+      await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
+      return;
+    }
+    case "click_at": {
+      const { x, y } = input;
+      if (x === undefined || y === undefined) {
+        throw new NavigatorError("click_at requires x and y");
+      }
+      if (input.ref !== undefined || input.text !== undefined || input.key !== undefined) {
+        throw new NavigatorError("click_at takes no ref/text/key — coordinates only");
+      }
+      // Domain bounds check (the viewport is runtime state, not DTO shape —
+      // the DTO already caps x/y at MAX_CLICK_COORD): viewport pixel
+      // coordinates, top-left origin, integers inside [0,width)x[0,height).
+      // Fail closed when the bounds cannot be read or the point is outside
+      // them — a click must never land on an unintended target.
+      const bounds = await viewportBounds(session.page);
+      if (
+        bounds === null ||
+        !Number.isInteger(x) ||
+        !Number.isInteger(y) ||
+        x < 0 ||
+        y < 0 ||
+        x >= bounds.width ||
+        y >= bounds.height
+      ) {
+        throw new NavigatorError(
+          "click_at coordinates are outside the viewport",
+          "click_at_out_of_viewport",
+        );
+      }
+      // page.mouse.click takes viewport coordinates and has no per-call
+      // timeout option; the shared `run` wrapper bounds it with
+      // ACT_TIMEOUT_MS + the backstop taint like every other action.
+      await run("click_at", () => session.page.mouse.click(x, y));
+      return;
+    }
+    default:
+      throw new NavigatorError("act requires a whitelisted action");
+  }
 }
 
 /**
@@ -3834,34 +4292,22 @@ async function adoptPendingPopup(session: Session): Promise<boolean> {
 }
 
 /**
- * Max wait for a context "page" event that arrives AFTER the action promise
- * settles (round-2 regression R2). In production Firefox/Camoucat the event
- * for a target=_blank popup can be delivered after the click promise
- * resolves; act() cleared actInProgress in its finally immediately after the
- * action, so the listener classified the late popup as spontaneous and closed
- * it — a stranded silent success. The grace keeps the classification window
- * open across that settlement boundary.
+ * Max age of a context "page" event that is still classified as
+ * action-opened AFTER the action promise settles (round-2 regression R2).
+ * In production Firefox/Camoucat the event for a target=_blank popup can be
+ * delivered after the click promise resolves; act() used to clear
+ * actInProgress in its finally immediately after the action and then BLOCK
+ * up to this long in a poll loop — the listener classified the late popup
+ * correctly, but every non-popup click paid the full wait.
+ *
+ * SpeedUp Phase 1: the wait is now NON-BLOCKING — act() stamps
+ * session.popupGraceUntil = now + this window and returns immediately; the
+ * context "page" listener queues any popup arriving within the window (the
+ * same classification the blocking poll provided), and the NEXT op adopts
+ * it via adoptPendingPopup. Residual boundary (unchanged): an event arriving
+ * after the grace window is still classified as spontaneous and closed.
  */
 const POPUP_SETTLE_GRACE_MS = 500;
-/** Poll interval while waiting for a late popup event. */
-const POPUP_SETTLE_POLL_MS = 25;
-
-/**
- * Bounded grace for a late context "page" event (round-2 regression R2).
- * Runs while actInProgress is still true, so a page event arriving after the
- * action promise settled is still queued for adoption instead of being
- * closed as spontaneous. Early-exits as soon as a popup is queued (popup
- * actions pay ~one poll interval); actions that open no popup pay the full
- * grace. Residual: an event arriving after the grace window is still
- * classified as spontaneous and closed — documented boundary.
- */
-async function waitForLatePopup(session: Session): Promise<void> {
-  if (session.popupQueue.length > 0) return;
-  const deadline = Date.now() + POPUP_SETTLE_GRACE_MS;
-  while (session.popupQueue.length === 0 && Date.now() < deadline) {
-    await delay(POPUP_SETTLE_POLL_MS);
-  }
-}
 
 export interface FillSecretInput {
   username?: string;
@@ -4019,6 +4465,8 @@ async function executeFillSecret(
       await stampDocumentMarker(session, page);
     }
     filled.push(field);
+    // SpeedUp Phase 2: a completed fill is profile-mutating activity.
+    session.lastMutationAt = Date.now();
     return { filled, status: "filled" };
   }
 
@@ -4086,6 +4534,8 @@ async function executeFillSecret(
   }
 
   if (filled.length > 0) {
+    // SpeedUp Phase 2: a completed fill is profile-mutating activity.
+    session.lastMutationAt = Date.now();
     return { filled, status: "filled" };
   }
   // Nothing was filled: distinguish "no form on this page" from "a
@@ -4499,18 +4949,31 @@ async function runRevealScan(
     ...(options.includePasswordInputs === true ? { includePasswordInputs: true } : {}),
   };
   const timeoutMs = options.timeoutMs ?? SCREENSHOT_TIMEOUT_MS;
-  const results: RevealScanResult[] = [];
-  for (const frame of frames) {
-    // Cross-origin frames never receive the password values.
+  // Cross-origin frames never receive the password values (filtered before
+  // any evaluate is dispatched).
+  const sameOriginFrames = frames.filter((frame) => {
     const origin = frameOrigin(frame.url(), mainOrigin);
-    if (origin === null || origin !== mainOrigin) continue;
-    const result = await withTimeout(
-      frame.evaluate(revealScanOp, request),
-      timeoutMs,
-      options.timeoutMessage,
-      options.timeoutCode,
-    );
-    results.push(result);
+    return origin !== null && origin === mainOrigin;
+  });
+  // SpeedUp Phase 1: the per-frame scans are independent and read-only, so
+  // they run CONCURRENTLY. allSettled keeps the fail-closed semantics: every
+  // scan settles, then the first failure in FRAME ORDER is thrown (the same
+  // frame the sequential loop would have failed on) — a scan failure of any
+  // kind still refuses the operation closed via the caller's gate.
+  const settled = await Promise.allSettled(
+    sameOriginFrames.map((frame) =>
+      withTimeout(
+        frame.evaluate(revealScanOp, request),
+        timeoutMs,
+        options.timeoutMessage,
+        options.timeoutCode,
+      ),
+    ),
+  );
+  const results: RevealScanResult[] = [];
+  for (const entry of settled) {
+    if (entry.status === "rejected") throw entry.reason;
+    results.push(entry.value);
   }
   return results;
 }

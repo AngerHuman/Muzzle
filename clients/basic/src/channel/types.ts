@@ -132,8 +132,13 @@ export interface ExclaveSession {
   limits(): ExclaveLimits;
   /** `Ready.sudoEnabled` of the live tunnel; false before READY and after a drop. */
   sudoEnabled(): boolean;
-  /** Sends one v2 outbound message on the live tunnel; false when there is none. */
-  send(message: ExclaveOutboundMessage): boolean;
+  /**
+   * Sends one v2 outbound message on the live tunnel; false when there is none.
+   * `encoded` (SpeedUp Phase 1): optional pre-encoded wire bytes for THIS
+   * message (from encodeWireMessage(message)), skipping the kernel's own
+   * encode so the same message is never encoded twice.
+   */
+  send(message: ExclaveOutboundMessage, encoded?: Uint8Array): boolean;
   /** Calls `callback` for every op answer (RESULT/ERROR) from the server. */
   onMessage(callback: (message: ExclaveOpAnswer) => void): void;
   /** Calls `callback` for every hub `Event`; returns the unsubscribe function. */
