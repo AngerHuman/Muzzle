@@ -3315,19 +3315,70 @@ function actTimeoutMessage(action: string, blockage: ActBlockage | null): string
 }
 
 /**
- * Bound for the merged click pre-check's target resolution. A valid
- * current ref resolves in milliseconds; the bound only caps how long a
- * stale/unresolvable ref delays the fall-through to the click path (which
- * keeps its own actionability wait and error mapping).
+ * Bound for resolving an act ref to an element handle (0.9.1 fail-fast). A
+ * valid current ref resolves in milliseconds; a stale/missing ref never
+ * resolves, and letting the action's own wait absorb that wedged the whole
+ * op for ACT_TIMEOUT_MS plus the backstop margin, past the exclave client's
+ * 35 s browser-op deadline, which destroyed the structured response
+ * ("muzzle: op browser.act timed out after 35000ms") instead of answering
+ * it. Target RESOLUTION is now bounded to a few seconds and an
+ * unresolvable ref fails fast with the structured act_target_unresolvable
+ * code. ACTIONABILITY waits for a RESOLVED target (overlay, disabled,
+ * not-visible, ...) keep the full ACT_TIMEOUT_MS; only resolution is
+ * bounded, never the actionability wait.
  */
-const NATIVE_CONTROL_PRECHECK_TIMEOUT_MS = 5_000;
+const ACT_TARGET_RESOLUTION_TIMEOUT_MS = 5_000;
+/** Effective resolution bound (test-seam override, see below). */
+let actTargetResolutionTimeoutMs = ACT_TARGET_RESOLUTION_TIMEOUT_MS;
+
+/**
+ * Test seam: override the act target resolution bound (null restores the
+ * production default). Unit tests shrink it instead of sleeping out the
+ * real 5 s; production behavior is unchanged.
+ */
+export function setActTargetResolutionTimeoutMsForTests(ms: number | null): void {
+  actTargetResolutionTimeoutMs = ms ?? ACT_TARGET_RESOLUTION_TIMEOUT_MS;
+}
+
+/**
+ * Resolve an act target locator to an element handle under the resolution
+ * bound (0.9.1 fail-fast, see ACT_TARGET_RESOLUTION_TIMEOUT_MS). Returns
+ * null on EVERY failure mode: stale/missing ref, detached frame, native
+ * timeout, wedged driver (backstop), so the caller maps all of them to the
+ * single structured act_target_unresolvable error. Best-effort read: no
+ * page content crosses into the navigator, and a resolution failure never
+ * taints the session (a stale ref is a fast structured refusal, exactly
+ * like the act_native_control refusal, not a wedged action).
+ */
+async function resolveBoundedHandle(locator: Locator): Promise<ElementHandle | null> {
+  return await withTimeout(
+    locator.elementHandle({ timeout: actTargetResolutionTimeoutMs }),
+    actTargetResolutionTimeoutMs + 1_000,
+    "act target resolution timed out",
+    "act_target_unresolvable",
+  ).catch(() => null);
+}
+
+/**
+ * The sanitized message for an unresolvable act ref (code
+ * act_target_unresolvable). Fixed text plus the whitelisted action name;
+ * never the ref or page content.
+ */
+function actTargetUnresolvableMessage(action: string): string {
+  return `action ${action} target could not be resolved on the page; the ref is stale or missing; take a fresh snapshot and retry`;
+}
 
 /**
  * The outcome of the merged click-target inspection (SpeedUp Phase 1).
+ * "unresolvable" (0.9.1): the bounded resolution found no element for the
+ * ref (a stale/missing ref or a detached frame), and the click fails fast
+ * with act_target_unresolvable instead of falling through to the full
+ * actionability wait.
  */
 type ClickTargetInspection =
   | { kind: "native_control" }
   | { kind: "synthetic_checkbox" }
+  | { kind: "unresolvable" }
   | { kind: "normal" };
 
 /**
@@ -3358,25 +3409,22 @@ type ClickTargetInspection =
  *   the associated label / input rect must be the input, its associated
  *   label, or a descendant of either).
  *
- * Best-effort by design, exactly like the two checks it replaces: any
- * resolution or evaluation failure (stale ref, detached frame, timeout)
- * returns { kind: "normal" } — the normal click path resolves the target
- * itself and reports its own error, so the gate never introduces a new
- * failure mode for ordinary clicks. The read is a plain property access — no
- * page content crosses into the navigator.
+ * Best-effort by design for the EVALUATION half, exactly like the two
+ * checks it replaces: an evaluation failure (detached frame mid-read,
+ * timeout) returns { kind: "normal" }; the normal click path resolves the
+ * target itself and reports its own error, so the gate never introduces a
+ * new failure mode for ordinary clicks. The RESOLUTION half is deliberately
+ * NOT best-effort since 0.9.1: an unresolvable ref returns
+ * { kind: "unresolvable" } and the click fails fast with the structured
+ * act_target_unresolvable code instead of wedging for the full action
+ * timeout past the host op deadline. The read is a plain property access;
+ * no page content crosses into the navigator.
  */
 async function inspectClickTarget(page: Page, ref: string): Promise<ClickTargetInspection> {
   let handle: ElementHandle | null = null;
   try {
-    handle = await withTimeout(
-      page
-        .locator(`aria-ref=${ref}`)
-        .elementHandle({ timeout: NATIVE_CONTROL_PRECHECK_TIMEOUT_MS }),
-      NATIVE_CONTROL_PRECHECK_TIMEOUT_MS + 1_000,
-      "click precheck timed out",
-      "act_timeout",
-    ).catch(() => null);
-    if (handle === null) return { kind: "normal" }; // unresolvable — the click path reports it
+    handle = await resolveBoundedHandle(page.locator(`aria-ref=${ref}`));
+    if (handle === null) return { kind: "unresolvable" };
     const info = await withTimeout(
       handle.evaluate((el) => {
         // In-page function: plain property access (the navigator compiles
@@ -3618,6 +3666,16 @@ async function classifyClickBlockage(page: Page, ref: string): Promise<ActBlocka
  *   click may already have been dispatched) plus a best-effort blockage
  *   classification (disabled target / intercepting overlay), instead of the
  *   generic codeless "action X failed".
+ *
+ * 0.9.1 fail-fast layered on top:
+ * - A stale/missing/unresolvable ref (single action and each batch item)
+ *   fails FAST with the structured act_target_unresolvable code: target
+ *   resolution is bounded to a few seconds (ACT_TARGET_RESOLUTION_TIMEOUT_MS)
+ *   instead of being absorbed by the action's full ACT_TIMEOUT_MS wait,
+ *   which wedged the whole op past the exclave client's 35 s browser-op
+ *   deadline and destroyed the structured response. Actionability waits for
+ *   a RESOLVED target (overlay/disabled/not-visible) are unchanged; only
+ *   resolution is bounded. The refusal never taints the session.
  *
  * SpeedUp Phase 2 layered on top:
  * - Batched actions[]: multiple whitelisted actions in ONE round-trip,
@@ -3891,9 +3949,13 @@ async function executeActAction(
       // SpeedUp Phase 1: the merged pre-check (ONE elementHandle + ONE
       // evaluation) decides both the native-control fast refusal (round-3
       // E23) and the hidden-checkbox synthetic fallback (round-5 finding 8).
-      // Best-effort: an unresolvable target falls through to the normal
-      // click path, which reports its own error.
+      // 0.9.1: an unresolvable ref (stale/missing/detached frame) fails FAST
+      // with the structured act_target_unresolvable code instead of falling
+      // through to the full actionability wait past the host op deadline.
       const inspection = await inspectClickTarget(session.page, ref);
+      if (inspection.kind === "unresolvable") {
+        throw new NavigatorError(actTargetUnresolvableMessage("click"), "act_target_unresolvable");
+      }
       if (inspection.kind === "native_control") {
         throw new NavigatorError(
           "click target is a native picker control (date/time/color/file input); native picker dialogs are unsupported",
@@ -3943,6 +4005,13 @@ async function executeActAction(
       if (ref === undefined || text === undefined) {
         throw new NavigatorError("type requires ref and text");
       }
+      // 0.9.1 fail-fast: bound the target RESOLUTION (the actionability wait
+      // inside typeTextBounded keeps its own budget for a resolved target).
+      const handle = await resolveBoundedHandle(target(ref));
+      if (handle === null) {
+        throw new NavigatorError(actTargetUnresolvableMessage("type"), "act_target_unresolvable");
+      }
+      await handle.dispose().catch(() => {});
       await run("type", () => typeTextBounded(target(ref), text, activeTypeBudget));
       return;
     }
@@ -3965,6 +4034,13 @@ async function executeActAction(
           "act_native_shortcut",
         );
       }
+      // 0.9.1 fail-fast: bound the target RESOLUTION (the press actionability
+      // wait keeps the full ACT_TIMEOUT_MS for a resolved target).
+      const handle = await resolveBoundedHandle(target(ref));
+      if (handle === null) {
+        throw new NavigatorError(actTargetUnresolvableMessage("press"), "act_target_unresolvable");
+      }
+      await handle.dispose().catch(() => {});
       await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
       return;
     }
@@ -4069,8 +4145,14 @@ export function setFillEnabledWaitMsForTests(ms: number): void {
  * field that cannot accept text.
  */
 async function fillActTarget(locator: Locator, text: string): Promise<void> {
-  const handle = await locator.elementHandle({ timeout: ACT_TIMEOUT_MS }).catch(() => null);
-  if (handle === null) throw new NavigatorError("action fill failed");
+  // 0.9.1 fail-fast: the resolution is bounded (ACT_TARGET_RESOLUTION_TIMEOUT_MS)
+  // and an unresolvable ref answers the structured act_target_unresolvable
+  // code instead of wedging for the full action timeout past the host op
+  // deadline. The handle stays bound to the CURRENT document (T5).
+  const handle = await resolveBoundedHandle(locator);
+  if (handle === null) {
+    throw new NavigatorError(actTargetUnresolvableMessage("fill"), "act_target_unresolvable");
+  }
   try {
     const readInfo = async (): Promise<FillTargetInfo> => {
       try {

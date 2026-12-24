@@ -24,8 +24,11 @@
  *   failures are sanitized.
  * - Round-3 E02/E04/E23: browser-chrome shortcuts (press) and native picker
  *   controls (click) are refused FAST with structured codes before any
- *   input dispatch; ordinary keys/clicks and unresolvable-ref fall-through
- *   are unchanged.
+ *   input dispatch; ordinary keys/clicks are unchanged.
+ * - 0.9.1: a stale/missing/unresolvable act ref fails FAST with the
+ *   structured act_target_unresolvable code (single and batch, trailing
+ *   batch items not executed) instead of wedging the op past the host op
+ *   deadline; frame-qualified refs and post-navigation refs still resolve.
  * - Round-3 E38: while injected passwords are armed, the snapshot runs the
  *   reveal scan (pre/post capture) plus a string-level backstop and refuses
  *   closed with snapshot_blocked_sensitive on any plain-text reveal —
@@ -57,6 +60,7 @@ import {
   openSession,
   screenshot,
   sessionCount,
+  setActTargetResolutionTimeoutMsForTests,
   setEgressIngress,
   snapshot,
 } from "./sessions";
@@ -179,6 +183,12 @@ interface TicketPageSpec {
   documentShape?: "html" | "svg" | "bodiless-html";
   /** Hook run after each locator action; may simulate popups/dialogs. */
   onAction?: (action: string, page: PageRuntime) => void;
+  /**
+   * 0.9.1 fail-fast tests: aria-ref elementHandle never settles (a wedged
+   * resolution that ignores the native timeout option); the navigator's
+   * resolution backstop must fire and map to act_target_unresolvable.
+   */
+  hangRefs?: boolean;
 }
 
 interface FrameRuntime {
@@ -479,10 +489,16 @@ function makeHarness(spec: TicketPageSpec): Harness {
           const ref = selector.slice("aria-ref=".length);
           const found = findRefField(ref);
           return {
-            elementHandle: async () =>
-              found !== null && found.field.visible !== false
+            elementHandle: async () => {
+              if (pageSpec.hangRefs === true) {
+                // Wedged resolution: never settles, whatever timeout option
+                // the caller passed (the navigator backstop must fire).
+                return await new Promise<null>(() => {});
+              }
+              return found !== null && found.field.visible !== false
                 ? getHandle(found.frameRt, found.field)
-                : null,
+                : null;
+            },
             isVisible: async () => found !== null && found.field.visible !== false,
             click: async () => {
               state.actions.push("click");
@@ -1566,17 +1582,21 @@ describe("round-3 E23: native picker control clicks are refused fast", () => {
     }
   });
 
-  test("ordinary clicks still dispatch (text input), and an unresolvable ref falls through to the click path", async () => {
+  test("ordinary clicks still dispatch (text input), and an unresolvable ref fails fast (0.9.1)", async () => {
     const harness = await makeSession();
     try {
       const ok = await act(SESSION, { action: "click", ref: "e1" });
       expect(ok.urlChanged).toBe(false);
       expect(harness.state.actions).toEqual(["click"]);
-      // The pre-check is best-effort: a ref it cannot resolve falls through
-      // to the normal click path instead of introducing a new failure mode.
+      // 0.9.1: a ref the bounded resolution cannot resolve fails fast with
+      // the structured code instead of falling through to the full
+      // actionability wait past the host op deadline.
       harness.state.actions.length = 0;
-      await act(SESSION, { action: "click", ref: "e999" });
-      expect(harness.state.actions).toEqual(["click"]);
+      const err = await act(SESSION, { action: "click", ref: "e999" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("act_target_unresolvable");
+      expect(harness.state.actions).toEqual([]);
+      expect(sessionCount()).toBe(1); // refused fast, not tainted
     } finally {
       await closeSession(SESSION);
     }
@@ -2049,6 +2069,158 @@ describe("SpeedUp Phase 1+2: navigate options, includeSnapshot, batched actions"
       // No structured batch fields on the single-action path.
       expect(harness.state.actions).toEqual([]);
     } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.1: stale/missing act ref fails fast (act_target_unresolvable)
+// ---------------------------------------------------------------------------
+
+describe("0.9.1: stale/missing act ref fails fast with act_target_unresolvable", () => {
+  const spec = (): TicketPageSpec => ({
+    url: "https://example.com/",
+    title: "Fake",
+    snapshotText: '- heading "Fake"\n- textbox "User" [ref=e1]\n- button "Go" [ref=e2]',
+    frames: [
+      {
+        url: "https://example.com/",
+        fields: [
+          { id: "txt", matches: [], tag: "input", type: "text", ref: "e1" },
+          { id: "btn", matches: [], tag: "button", ref: "e2" },
+        ],
+      },
+      {
+        url: "https://example.com/frame",
+        fields: [{ id: "fbtn", matches: [], tag: "button", ref: "f1e2" }],
+      },
+    ],
+  });
+
+  const makeSession = async (pageSpec: TicketPageSpec) => {
+    const harness = makeHarness(pageSpec);
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    return harness;
+  };
+
+  test("single stale-ref click throws the structured code without dispatching", async () => {
+    const harness = await makeSession(spec());
+    try {
+      const err = await act(SESSION, { action: "click", ref: "e999" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("act_target_unresolvable");
+      expect((err as NavigatorError).message).toContain("stale or missing");
+      // The click never dispatched and the refusal did not taint the session.
+      expect(harness.state.actions).toEqual([]);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("single stale-ref fill, type and press throw the structured code without dispatching", async () => {
+    const harness = await makeSession(spec());
+    try {
+      const fillErr = await act(SESSION, { action: "fill", ref: "e999", text: "x" }).catch(
+        (e: unknown) => e,
+      );
+      expect((fillErr as NavigatorError).code).toBe("act_target_unresolvable");
+      const typeErr = await act(SESSION, { action: "type", ref: "e999", text: "x" }).catch(
+        (e: unknown) => e,
+      );
+      expect((typeErr as NavigatorError).code).toBe("act_target_unresolvable");
+      const pressErr = await act(SESSION, { action: "press", ref: "e999", key: "Enter" }).catch(
+        (e: unknown) => e,
+      );
+      expect((pressErr as NavigatorError).code).toBe("act_target_unresolvable");
+      expect(harness.state.actions).toEqual([]);
+      expect(harness.state.fillLog).toEqual([]);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batch fails fast on a stale-ref item and trailing items do not execute", async () => {
+    const harness = await makeSession(spec());
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "fill", ref: "e1", text: "alice" },
+          { action: "click", ref: "e999" },
+          { action: "fill", ref: "e1", text: "MUST NOT EXECUTE" },
+        ],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stoppedReason).toBe("error");
+      expect(result.actions?.length).toBe(2);
+      expect(result.actions?.[0]).toEqual({ action: "fill", ok: true });
+      expect(result.actions?.[1]?.action).toBe("click");
+      expect(result.actions?.[1]?.ok).toBe(false);
+      expect(result.actions?.[1]?.code).toBe("act_target_unresolvable");
+      // Only the first fill ran; the stale click never dispatched and the
+      // trailing fill never executed.
+      expect(harness.state.fillLog).toEqual([{ fieldId: "txt", value: "alice" }]);
+      expect(harness.state.actions).toEqual([]);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("frame-qualified refs still resolve and dispatch", async () => {
+    const harness = await makeSession(spec());
+    try {
+      const result = await act(SESSION, { action: "click", ref: "f1e2" });
+      expect(result.ok).toBe(true);
+      expect(harness.state.actions).toEqual(["click"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("refs from a previous document are stale after navigation and fail fast", async () => {
+    const harness = await makeSession(spec());
+    try {
+      // Simulate a real navigation: the document is replaced, so the old
+      // snapshot's refs no longer resolve while the new document's do.
+      harness.simulateNavigation();
+      const main = harness.mainPage.spec.frames[0];
+      if (main !== undefined) {
+        main.fields = [{ id: "newbtn", matches: [], tag: "button", ref: "e50" }];
+      }
+      const err = await act(SESSION, { action: "click", ref: "e2" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("act_target_unresolvable");
+      expect(harness.state.actions).toEqual([]);
+      // The new document's ref resolves and dispatches normally.
+      const ok = await act(SESSION, { action: "click", ref: "e50" });
+      expect(ok.ok).toBe(true);
+      expect(harness.state.actions).toEqual(["click"]);
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a wedged ref resolution hits the bound and fails fast, not the 35 s host timeout", async () => {
+    const harness = await makeSession({ ...spec(), hangRefs: true });
+    setActTargetResolutionTimeoutMsForTests(50);
+    try {
+      const started = Date.now();
+      const err = await act(SESSION, { action: "click", ref: "e2" }).catch((e: unknown) => e);
+      const elapsed = Date.now() - started;
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("act_target_unresolvable");
+      // The shrunk bound (50 ms native + 1 s backstop) fired, nowhere near
+      // the 35 s host op timeout that 0.9.0 produced on a stale ref.
+      expect(elapsed).toBeLessThan(5_000);
+      expect(harness.state.actions).toEqual([]);
+      expect(sessionCount()).toBe(1); // fail-fast refusal, not a wedge taint
+    } finally {
+      setActTargetResolutionTimeoutMsForTests(null);
       await closeSession(SESSION);
     }
   });
