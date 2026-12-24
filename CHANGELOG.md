@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.0](https://github.com/AngerHuman/Muzzle/compare/v0.7.17...v0.8.0) (2026-12-24)
+
+
+### Features
+
+* add persistent browser sessions Phase 1 engine ([08da315](https://github.com/AngerHuman/Muzzle/commit/08da315c3ae3467296844007269a2ea8828ab35c))
+* persistent browser sessions Phase 1 (0.8.0) ([5ebf19f](https://github.com/AngerHuman/Muzzle/commit/5ebf19f4b3c293fd948d24590c6133bad92583e5))
+
 ## [0.7.17](https://github.com/AngerHuman/Muzzle/compare/v0.7.16...v0.7.17) (2026-12-23)
 
 
