@@ -248,6 +248,9 @@ async function handle(
           url: result.url,
           title: result.title,
           challenge: result.challenge,
+          // Round-5 finding 9: surface the HTTP status of the main-frame
+          // response (a 4xx/5xx error page is a successful navigation).
+          ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
         });
       }
       case "snapshot": {

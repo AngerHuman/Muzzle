@@ -1713,7 +1713,18 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       dropStaging();
       // Launch errors can echo proxy and host details; never surface them raw.
       if (err instanceof NavigatorError) throw err;
-      throw new NavigatorError("browser launch failed");
+      // Round-5 finding 3: a RESTORED-profile launch failure (e.g. a corrupt
+      // Firefox SQLite DB inside the saved profile) is a profile_unrestorable
+      // — the agent must be able to distinguish a corrupt saved profile from
+      // a transient/systemic navigator failure. A brand-new created profile
+      // failure is systemic and gets launch_failed (the Hub rolls the empty
+      // row back, so telling the agent to delete a saved profile would be
+      // wrong). profileStatus is captured from prepare() and is NOT cleared by
+      // dropStaging() above.
+      if (profileStatus === "restored") {
+        throw new NavigatorError("browser launch failed", "profile_unrestorable");
+      }
+      throw new NavigatorError("browser launch failed", "launch_failed");
     }
 
     // Check cancellation after the launch completes. If killAll (or a
@@ -1868,7 +1879,14 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       dropVideoDir();
       dropStaging();
       if (err instanceof NavigatorError) throw err;
-      throw new NavigatorError("session setup failed");
+      // Round-5 finding 3: same classification as the launch catch — a
+      // RESTORED profile's setup failure is profile_unrestorable, while a
+      // created/non-profile setup failure gets the stable setup_failed code.
+      // profileStatus survives dropStaging() above.
+      if (profileStatus === "restored") {
+        throw new NavigatorError("session setup failed", "profile_unrestorable");
+      }
+      throw new NavigatorError("session setup failed", "setup_failed");
     }
     logLine({
       event: "session.open",
@@ -1891,6 +1909,14 @@ export interface NavigateResult {
   title: string;
   /** Challenge/interstitial state of the final page (see challenge.ts). */
   challenge: ChallengeState;
+  /**
+   * Round-5 finding 9: the HTTP status of the main-frame response, when
+   * available. A 4xx/5xx error page is a SUCCESSFUL navigation (the page
+   * rendered) — the status is surfaced so the agent can distinguish an
+   * error page from a normal page, instead of the navigation flattening to
+   * a generic navigator_error.
+   */
+  httpStatus?: number;
 }
 
 export async function navigate(sessionId: string, url: string): Promise<NavigateResult> {
@@ -1900,17 +1926,29 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     // Follow a popup a previous action opened (ticket T12).
     await adoptPendingPopup(session);
     const { page } = session;
+    let httpStatus: number | undefined;
     try {
       // The backstop races the goto above its native timeout — a
       // navigation wedged past both taints the session so a late completion
       // cannot mutate a session the caller already saw fail.
-      await withTimeout(
+      // Round-5 finding 9: capture the response — page.goto resolves with
+      // the Response for ANY HTTP status (including 4xx/5xx error pages);
+      // only network errors/timeouts throw. A rendered error page is a
+      // successful navigation, not a navigator failure.
+      const response = await withTimeout(
         page.goto(url, { timeout: NAVIGATE_TIMEOUT_MS }),
         NAVIGATE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
         "navigation timed out",
         "navigate_timeout",
         () => taintSession(sessionId, "navigate timeout"),
       );
+      if (response !== null) {
+        try {
+          httpStatus = response.status();
+        } catch {
+          // Best-effort: a status read failure must not fail the navigation.
+        }
+      }
     } catch (err) {
       if (err instanceof NavigatorError) throw err;
       if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
@@ -1936,7 +1974,12 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     // passwords from the previous document (hash-only navigations keep the
     // same document and marker, so they do not clear).
     await reconcileInjectedPasswords(session);
-    return { url: page.url(), title, challenge };
+    return {
+      url: page.url(),
+      title,
+      challenge,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+    };
   });
 }
 
@@ -3086,6 +3129,160 @@ async function assertClickTargetNotNativeControl(page: Page, ref: string): Promi
 }
 
 /**
+ * Round-5 finding 8 (review-hardened): decide whether a checkbox/radio click
+ * needs the synthetic-event fallback. TodoMVC-style apps render the checkbox
+ * visually hidden (opacity:0 or zero-size) under a styled label, so
+ * Playwright's actionability hit-target check fails — the click wedges for
+ * the full action timeout and surfaces as a misleading act_timeout.
+ *
+ * The fallback is deliberately narrow; it preserves the safety invariants:
+ * - ONLY an enabled checkbox/radio input qualifies: disabled / aria-disabled
+ *   targets return false so the normal click path runs and reports the
+ *   established blockage/disabled error (round-2 D03);
+ * - ONLY a visually hidden target qualifies: normal visible checkboxes
+ *   (including Turnstile/bot-protected widgets that need trusted humanized
+ *   input) keep the trusted `locator.click()` path;
+ * - an unrelated element over the checkbox's interactive surface (modal or
+ *   consent overlay) blocks the fallback: the top element at the center of
+ *   the associated label / input rect must be the input, its associated
+ *   label, or a descendant of either — otherwise false is returned and the
+ *   normal click path reports the overlay blockage.
+ *
+ * Best-effort by design: any resolution failure returns false (the normal
+ * click path runs and reports its own error).
+ */
+async function shouldSyntheticCheckboxClick(page: Page, ref: string): Promise<boolean> {
+  let handle: ElementHandle | null = null;
+  try {
+    handle = await withTimeout(
+      page
+        .locator(`aria-ref=${ref}`)
+        .elementHandle({ timeout: NATIVE_CONTROL_PRECHECK_TIMEOUT_MS }),
+      NATIVE_CONTROL_PRECHECK_TIMEOUT_MS + 1_000,
+      "checkbox precheck timed out",
+      "act_timeout",
+    ).catch(() => null);
+    if (handle === null) return false;
+    const plan = await withTimeout(
+      handle.evaluate((el) => {
+        const node = el as unknown as {
+          tagName?: string;
+          type?: string;
+          id?: string;
+          disabled?: boolean;
+          style?: { display?: string; visibility?: string; opacity?: string };
+          getAttribute?: (name: string) => string | null;
+          closest?: (selector: string) => unknown;
+          nextElementSibling?: {
+            tagName?: string;
+            contains?: (other: unknown) => boolean;
+            getBoundingClientRect?: () => {
+              left?: number;
+              top?: number;
+              x?: number;
+              y?: number;
+              width?: number;
+              height?: number;
+            };
+          } | null;
+          contains?: (other: unknown) => boolean;
+          ownerDocument?: {
+            defaultView?: {
+              getComputedStyle?: (target: unknown) => {
+                display?: string;
+                visibility?: string;
+                opacity?: string;
+              };
+            } | null;
+            querySelector?: (selector: string) => unknown;
+            elementFromPoint?: (x: number, y: number) => unknown;
+          } | null;
+          getBoundingClientRect?: () => {
+            left?: number;
+            top?: number;
+            x?: number;
+            y?: number;
+            width?: number;
+            height?: number;
+          };
+        };
+        const tag = (node.tagName ?? "").toLowerCase();
+        if (tag !== "input") return false;
+        const type = (node.type ?? "").toLowerCase();
+        if (type !== "checkbox" && type !== "radio") return false;
+        if (node.disabled === true || node.getAttribute?.("aria-disabled") === "true") return false;
+        const doc = node.ownerDocument ?? null;
+        const win = globalThis as unknown as {
+          getComputedStyle?: (target: unknown) => {
+            display?: string;
+            visibility?: string;
+            opacity?: string;
+          };
+        };
+        const style =
+          doc?.defaultView?.getComputedStyle?.(node) ??
+          (typeof win.getComputedStyle === "function" ? win.getComputedStyle(node) : null);
+        const rect = node.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
+        const rectW = Number(rect.width ?? 0);
+        const rectH = Number(rect.height ?? 0);
+        const hidden =
+          style?.opacity === "0" ||
+          style?.visibility === "hidden" ||
+          style?.display === "none" ||
+          rectW === 0 ||
+          rectH === 0;
+        if (!hidden) return false;
+        let label: unknown = node.closest?.("label") ?? null;
+        if (label === null && typeof node.id === "string" && node.id !== "" && doc?.querySelector) {
+          const escaped = node.id.replace(/["\\]/g, "\\$&");
+          label = doc.querySelector(`label[for="${escaped}"]`) ?? null;
+        }
+        if (label === null) {
+          const sibling = node.nextElementSibling ?? null;
+          if (sibling !== null && (sibling.tagName ?? "").toLowerCase() === "label") {
+            label = sibling;
+          }
+        }
+        const labelNode = label as {
+          contains?: (other: unknown) => boolean;
+          getBoundingClientRect?: () => {
+            left?: number;
+            top?: number;
+            x?: number;
+            y?: number;
+            width?: number;
+            height?: number;
+          };
+        } | null;
+        const surface = labelNode ?? node;
+        const srect = surface.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
+        const sw = Number(srect.width ?? 0);
+        const sh = Number(srect.height ?? 0);
+        if (sw <= 0 || sh <= 0) return false;
+        const left = Number(srect.left ?? srect.x ?? 0);
+        const top = Number(srect.top ?? srect.y ?? 0);
+        const hitDoc = doc as {
+          elementFromPoint?: (x: number, y: number) => unknown;
+        } | null;
+        if (typeof hitDoc?.elementFromPoint !== "function") return false;
+        const hit = hitDoc.elementFromPoint(left + sw / 2, top + sh / 2);
+        if (hit === null || hit === undefined) return false;
+        const hitsInput = hit === node || node.contains?.(hit) === true;
+        const hitsLabel =
+          labelNode !== null && (hit === labelNode || labelNode.contains?.(hit) === true);
+        return hitsInput || hitsLabel;
+      }),
+      PAGE_META_TIMEOUT_MS,
+      "checkbox precheck timed out",
+      "act_timeout",
+    ).catch(() => false);
+    return plan === true;
+  } finally {
+    await handle?.dispose().catch(() => {});
+  }
+}
+
+/**
  * Best-effort classification of why a click timed out (round-2 D03/D09/
  * D10/D11/D19): re-resolve the ref and check whether the target is disabled
  * or whether another element intercepts pointer events at its center (a
@@ -3240,6 +3437,20 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           // click path, which reports its own error — ordinary clicks are
           // unaffected apart from one extra bounded resolution round-trip.
           await assertClickTargetNotNativeControl(session.page, ref);
+          // Round-5 finding 8 (review-hardened): a visually-hidden checkbox/
+          // radio under a styled label (TodoMVC pattern) fails Playwright's
+          // hit-target actionability check. ONLY an enabled, visually-hidden
+          // target whose interactive surface is not covered by another element
+          // takes the synthetic click fallback; visible/disabled/overlay-
+          // covered targets keep the normal trusted/humanized click path so
+          // D03 disabled reporting, overlay refusal and bot-protected checkbox
+          // compatibility are preserved.
+          if (await shouldSyntheticCheckboxClick(session.page, ref)) {
+            await run("click", () =>
+              target(ref).dispatchEvent("click", undefined, { timeout: ACT_TIMEOUT_MS }),
+            );
+            break;
+          }
           await run(
             "click",
             () => target(ref).click({ timeout: ACT_TIMEOUT_MS }),

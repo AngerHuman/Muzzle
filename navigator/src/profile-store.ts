@@ -3,9 +3,9 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import {
+  Custom,
   IsIn,
   IsInt,
-  IsObject,
   IsString,
   isAbsolutePath,
   Matches,
@@ -37,13 +37,15 @@ import {
  * state is defended):
  * - profileId/sessionId are re-validated against PROFILE_ID_RE on every public
  *   method (defense in depth — the control API DTO validates shapes earlier);
- * - a saved profile dir that is a symlink, or whose tree contains ANY symlink,
- *   is refused with "profile_unrestorable" — a planted link must never be
- *   followed by a later copy;
+ * - a saved profile dir that is a symlink, or whose tree contains ANY unsafe
+ *   entry (symlink, special file like FIFO/socket/device, or a hardlinked
+ *   regular file), is refused with "profile_unrestorable" — a planted entry
+ *   must never be followed or persisted by a later copy (round-5 finding 1);
  * - meta.json is opened ONCE with O_RDONLY|O_NOFOLLOW and read through the
  *   open descriptor after fstat (the captureRecording pattern in sessions.ts):
  *   the checked inode is the read inode, no stat-then-read TOCTOU;
- * - a staging tree containing a symlink at commit time is wiped, never saved;
+ * - a staging tree containing an unsafe entry (symlink, special file,
+ *   hardlink) at commit time is wiped, never saved (round-5 finding 1);
  * - the profile swap is rename-based on one filesystem (atomic), with
  *   best-effort rollback on mid-swap failure;
  * - logs carry metadata only (ids, events, statuses) — never file contents.
@@ -157,7 +159,20 @@ class ProfileMetaDto extends Validator {
   @IsString()
   browserVersion: string;
 
-  @IsObject()
+  /**
+   * Round-5 finding 5: the fingerprint must be a NON-EMPTY object — an empty
+   * {} fingerprint is a corrupt saved profile (camoucore's fromFpgen would
+   * misapply it), refused as profile_unrestorable instead of restored.
+   */
+  @Custom((value: unknown) => {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      return "fingerprint must be an object";
+    }
+    if (Object.keys(value).length === 0) {
+      return "fingerprint must not be empty";
+    }
+    return true;
+  })
   fingerprint: Record<string, unknown>;
 }
 
@@ -355,7 +370,12 @@ export class ProfileStore {
     if (profileStat.isSymbolicLink() || !profileStat.isDirectory()) {
       // A symlinked (or non-directory) profile dir is refused outright: the
       // saved tree must be a real directory, never a link a copy would follow.
-      this.log({ event: "profile.symlink_rejected", profileId, sessionId, location: "profileDir" });
+      this.log({
+        event: "profile.unsafe_entry_rejected",
+        profileId,
+        sessionId,
+        location: "profileDir",
+      });
       throw new ProfileStoreError("profile dir is not a real directory", "profile_unrestorable");
     }
 
@@ -379,16 +399,43 @@ export class ProfileStore {
       // meta.json without its user-data dir is a corrupt saved profile.
       throw new ProfileStoreError("profile data dir missing", "profile_unrestorable");
     }
-
-    // Symlink-escape protection: walk the saved tree with lstat; ANY symlink
-    // anywhere means a compromised browser uid planted a link that a later
-    // copy would follow — refuse to restore.
+    if (dataStat.isSymbolicLink() || !dataStat.isDirectory()) {
+      // A symlinked (or non-directory) user-data dir is refused outright.
+      this.log({
+        event: "profile.unsafe_entry_rejected",
+        profileId,
+        sessionId,
+        location: "userDataDir",
+      });
+      throw new ProfileStoreError(
+        "profile data dir is not a real directory",
+        "profile_unrestorable",
+      );
+    }
+    // Round-5 finding 5: an EMPTY profile/ user-data dir is a corrupt saved
+    // profile — a real Firefox profile always has content. Refuse to restore
+    // instead of silently launching a fresh browser under a saved identity.
+    let dataEntries: string[];
     try {
-      this.assertNoSymlinks(userDataDir, "profile contains a symlink");
+      dataEntries = fs.readdirSync(userDataDir);
+    } catch {
+      throw new ProfileStoreError("profile data dir unreadable", "profile_unrestorable");
+    }
+    if (dataEntries.length === 0) {
+      this.log({ event: "profile.empty_data_dir_rejected", profileId, sessionId });
+      throw new ProfileStoreError("profile data dir is empty", "profile_unrestorable");
+    }
+
+    // Tree-safety protection (round-5 finding 1): walk the saved tree with
+    // lstat; ANY symlink, special file (FIFO/socket/device) or hardlinked
+    // regular file anywhere means a compromised browser uid planted an entry
+    // a later copy would follow or persist — refuse to restore.
+    try {
+      this.assertTreeEntriesSafe(userDataDir, "profile contains an unsafe entry");
     } catch (err) {
       if (err instanceof ProfileStoreError) {
         this.log({
-          event: "profile.symlink_rejected",
+          event: "profile.unsafe_entry_rejected",
           profileId,
           sessionId,
           location: "profile",
@@ -466,10 +513,11 @@ export class ProfileStore {
       fs.rmSync(path.join(stagingDir, name), { recursive: true, force: true });
     }
 
-    // Symlink walk over what remains: a tainted staging tree is never saved —
-    // wipe it (fail closed) and refuse.
+    // Tree-safety walk over what remains (round-5 finding 1): a tainted
+    // staging tree (symlink, special file, hardlink) is never saved — wipe
+    // it (fail closed) and refuse.
     try {
-      this.assertNoSymlinks(stagingDir, "staging contains a symlink");
+      this.assertTreeEntriesSafe(stagingDir, "staging contains an unsafe entry");
     } catch (err) {
       if (err instanceof ProfileStoreError) {
         try {
@@ -478,7 +526,7 @@ export class ProfileStore {
           // best-effort; the tree is refused regardless
         }
         this.log({
-          event: "profile.symlink_rejected",
+          event: "profile.unsafe_entry_rejected",
           profileId,
           sessionId,
           location: "staging",
@@ -952,21 +1000,36 @@ export class ProfileStore {
   }
 
   /**
-   * Iterative lstat walk of a tree. Throws ProfileStoreError(message,
-   * "profile_unrestorable") on the FIRST symlink found — at any depth,
-   * including the root itself — carrying the symlink's path relative to the
-   * walked root in `entry` (metadata only, for the structured log event).
+   * Iterative lstat walk of a tree (round-5 finding 1). Throws
+   * ProfileStoreError(message, "profile_unrestorable") on the FIRST unsafe
+   * entry found — at any depth, including the root itself — carrying the
+   * entry's path relative to the walked root in `entry` (metadata only, for
+   * the structured log event). An entry is unsafe when it is:
+   *   - a symlink (a planted link must never be followed by a later copy);
+   *   - NOT a regular file or directory (FIFO, socket, device, … — a special
+   *     file can hang cpSync or fail raw fs with an unstructured error);
+   *   - a regular file with link count > 1 (a hardlink — hardlinks look like
+   *     regular files and are copied, silently persisting host content).
    * Raw fs errors (an entry vanishing mid-walk, an unreadable dir) propagate
    * to the caller, which maps them to its own error.
    * readdirSync(withFileTypes) supplies the names; the lstat per entry is the
    * authoritative type check (dirent types can be DT_UNKNOWN on some filesystems).
    */
-  private assertNoSymlinks(root: string, message: string): void {
+  private assertTreeEntriesSafe(root: string, message: string): void {
     const stack: string[] = [root];
     while (stack.length > 0) {
       const current = stack.pop() as string;
       const st = fs.lstatSync(current);
       if (st.isSymbolicLink()) {
+        throw new ProfileStoreError(message, "profile_unrestorable", path.relative(root, current));
+      }
+      if (!st.isDirectory() && !st.isFile()) {
+        // FIFO, socket, device, … — never a valid profile entry.
+        throw new ProfileStoreError(message, "profile_unrestorable", path.relative(root, current));
+      }
+      if (st.isFile() && st.nlink > 1) {
+        // A hardlinked regular file: the same inode is reachable from
+        // outside the profile tree, so copying it could persist host content.
         throw new ProfileStoreError(message, "profile_unrestorable", path.relative(root, current));
       }
       if (!st.isDirectory()) continue;

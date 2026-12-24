@@ -291,6 +291,45 @@ describe("persistent profile open (Phase 1)", () => {
     expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
   });
 
+  test("a launcher failure on a RESTORED profile is profile_unrestorable; on created/ephemeral is launch_failed", async () => {
+    // First create and save a real saved profile.
+    const good: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// saved");
+      },
+    };
+    captureLaunch(good);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+
+    // Restored profile + failing launcher => profile_unrestorable (corrupt DB).
+    configureBrowserLaunch({
+      launcher: async () => {
+        throw new Error("fake corrupt profile launch failure");
+      },
+    });
+    await expect(
+      openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID })),
+    ).rejects.toMatchObject({ code: "profile_unrestorable" });
+    expect(sessionCount()).toBe(0);
+    expect(fs.existsSync(stagingDir("bs_profile-test-2"))).toBe(false);
+
+    // Brand-new created profile + failing launcher => launch_failed, not
+    // profile_unrestorable (there is no saved profile to delete).
+    await expect(
+      openSession(openInput({ sessionId: "bs_profile-test-3", profileId: "bp_new-profile" })),
+    ).rejects.toMatchObject({ code: "launch_failed" });
+    expect(sessionCount()).toBe(0);
+
+    // Ephemeral launch failure => launch_failed.
+    await expect(openSession(openInput({ sessionId: "bs_profile-test-4" }))).rejects.toMatchObject({
+      code: "launch_failed",
+    });
+    expect(sessionCount()).toBe(0);
+  });
+
   test("a launcher that returns a context for an ephemeral open fails closed", async () => {
     const controls: FakeControls = { browserClosed: false, contextClosed: false };
     configureBrowserLaunch({

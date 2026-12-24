@@ -192,7 +192,12 @@ export class BrowserService {
    */
   private inFlightOpens = new Map<
     string,
-    { exclaveId: string; hubSessionId: string; cancelled: boolean; recordVideo: boolean }
+    {
+      exclaveId: string;
+      hubSessionId: string;
+      cancelled: boolean;
+      recordVideo: boolean;
+    }
   >();
   /**
    * Closed-session recordings (Phase 1), bounded (cap + per-entry TTL timer)
@@ -1082,7 +1087,15 @@ export class BrowserService {
   /**
    * Phase 1 ops support: deletes one of the calling exclave's profiles by
    * name. Throws not_found (unknown name — existence does not leak across
-   * exclaves) or profile_in_use (bound to an open session).
+   * exclaves) or profile_in_use (bound to a registered active session).
+   *
+   * Round-5 finding 4: a profile locked by an IN-FLIGHT open (the open has
+   * taken the profile lock but not yet registered a session) is CANCELLED —
+   * the in-flight open is marked cancelled (its next checkpoint throws
+   * session_terminated and its catch releases the reservation/lock cleanly),
+   * a best-effort navigator close cancels the launch promptly, and the
+   * profile row + bytes are deleted. A profile locked by a REGISTERED active
+   * session still answers profile_in_use.
    */
   deleteProfile(exclaveId: string, name: string): void {
     const db = this.deps.db;
@@ -1096,11 +1109,36 @@ export class BrowserService {
     if (row === null) {
       throw new BrowserServiceError("not_found", "Profile not found.");
     }
-    if (this.activeProfileIds.has(row.id)) {
-      throw new BrowserServiceError(
-        "profile_in_use",
-        "Profile is in use by an open browser session; close that session first.",
-      );
+    const ownerSessionId = this.activeProfileIds.get(row.id);
+    if (ownerSessionId !== undefined) {
+      // Round-5 finding 4: distinguish an in-flight open from a registered
+      // active session. The in-flight open holds the profile lock but has not
+      // yet registered in the sessions map.
+      const inFlight = this.inFlightOpens.get(ownerSessionId);
+      const registeredSession = this.sessions.get(ownerSessionId);
+      if (inFlight !== undefined && registeredSession === undefined) {
+        // In-flight open: cancel it and proceed with the delete.
+        inFlight.cancelled = true;
+        this.log({
+          ts: new Date().toISOString(),
+          event: "session.open_cancelled",
+          sessionId: ownerSessionId,
+          exclaveId: inFlight.exclaveId,
+          hubSessionId: inFlight.hubSessionId,
+          reason: "profile deleted during open",
+        });
+        // Best-effort navigator close to cancel the launch promptly (the
+        // navigator cancels an in-flight open on close).
+        void this.deps.navigator
+          .closeSession(ownerSessionId, { saveProfile: false })
+          .catch(() => {});
+      } else {
+        // Registered active session: the delete must fail.
+        throw new BrowserServiceError(
+          "profile_in_use",
+          "Profile is in use by an open browser session; close that session first.",
+        );
+      }
     }
     this.deleteProfileRow(row.id);
     this.log({
@@ -1279,7 +1317,62 @@ export class BrowserService {
     this.emit("session.navigate", session, { host });
   }
 
-  recordFillSecret(session: BrowserSession, secretKey: string, filled: string[]): void {
+  /**
+   * Whether a session is still the registered ACTIVE session (still in the
+   * sessions map with status "active"). Used by the fill_secret op after the
+   * navigator fill await (round-5 finding 2): a cascade that ran in the
+   * await window force-closed the session, and a late recordFillSecret must
+   * not insert a secret link for a revoked key or report false success.
+   */
+  isSessionActive(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    return session !== undefined && session.status === "active";
+  }
+
+  /** Whether a profile id has been revoked (round-5 finding 2). */
+  isProfileRevoked(profileId: string): boolean {
+    return this.revokedProfileIds.has(profileId);
+  }
+
+  /**
+   * Records a successful secret fill. Round-5 findings 2+7: FAIL-CLOSED —
+   * the caller MUST have re-checked isSessionActive/isProfileRevoked after
+   * the navigator fill await and before calling this. Returns a result
+   * instead of throwing so the ops layer can map it to a structured error:
+   * - { ok: true } — the fill was recorded (link inserted or no profile);
+   * - { ok: false, code: "session_terminated" } — the session was terminated
+   *   or the profile revoked in the fill-await window (finding 2): no link
+   *   is recorded, no success reported;
+   * - { ok: false, code: "profile_io" } — the secret-link insert failed
+   *   (finding 7): the profile is revoked/deleted so no untracked profile
+   *   can outlive secret revocation, and the fill is NOT reported as success.
+   */
+  recordFillSecret(
+    session: BrowserSession,
+    secretKey: string,
+    filled: string[],
+  ): { ok: true } | { ok: false; code: "session_terminated" | "profile_io" } {
+    // Round-5 finding 2: re-check that the session is still the registered
+    // active session and the profile is not revoked — a cascade that ran
+    // during the navigator fill await must not leave a stale link behind.
+    if (!this.isSessionActive(session.sessionId)) {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "profile.fill_refused_terminated",
+        sessionId: session.sessionId,
+        ...(session.profileId !== undefined ? { profileId: session.profileId } : {}),
+      });
+      return { ok: false, code: "session_terminated" };
+    }
+    if (session.profileId !== undefined && this.revokedProfileIds.has(session.profileId)) {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "profile.fill_refused_revoked",
+        sessionId: session.sessionId,
+        profileId: session.profileId,
+      });
+      return { ok: false, code: "session_terminated" };
+    }
     this.touch(session);
     // The secret KEY is not a value; filled lists field names only.
     this.emit("session.fill_secret", session, { secretKey, filled });
@@ -1292,14 +1385,27 @@ export class BrowserService {
       try {
         linkProfileSecret(db, session.profileId, secretKey);
       } catch (err) {
+        // Round-5 finding 7: a failed link insert must NOT be swallowed —
+        // the profile would be untracked and a later cascade would miss it.
+        // Fail closed: revoke/delete the profile (row + navigator bytes) so
+        // no untracked profile can outlive secret revocation, and report the
+        // failure instead of success.
         this.log({
           ts: new Date().toISOString(),
           event: "profile.secret_link_failed",
           profileId: session.profileId,
           error: err instanceof Error ? err.message : String(err),
         });
+        // Revoke the profile: mark revoked, delete the row, best-effort
+        // delete navigator bytes. The session is force-closed no-save.
+        this.deleteProfileRow(session.profileId);
+        void this.close(session.sessionId, "secret link failed", { saveProfile: false }).catch(
+          () => {},
+        );
+        return { ok: false, code: "profile_io" };
       }
     }
+    return { ok: true };
   }
 
   /**
@@ -1341,6 +1447,9 @@ export type BrowserServiceErrorCode =
   | "secret_pending"
   | "human_required"
   | "navigator_error"
+  | "navigator_unavailable"
+  | "navigator_launch_failed"
+  | "navigator_setup_failed"
   | "snapshot_too_large"
   | "snapshot_timeout"
   | "snapshot_unredactable"
@@ -1482,6 +1591,25 @@ const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
     code: "profile_io",
     message:
       "Persistent browser profile storage failed; retry the open, or delete the profile with browser_profile_delete if it keeps failing.",
+  },
+  // Round-5 finding 3: the navigator control channel is unreachable (connection
+  // refused / DNS failure / socket error) — a stable, actionable code instead
+  // of the generic navigator_error. The session-op failOp path still marks the
+  // session terminated on unreachable; this mapping covers opens and other
+  // non-session-scoped calls.
+  unreachable: {
+    code: "navigator_unavailable",
+    message: "Navigator is unavailable; retry shortly.",
+  },
+  // Round-5 finding 3: non-profile launch/setup failures get stable codes
+  // instead of flattening to the generic navigator_error.
+  launch_failed: {
+    code: "navigator_launch_failed",
+    message: "Browser launch failed on the navigator; retry the open.",
+  },
+  setup_failed: {
+    code: "navigator_setup_failed",
+    message: "Browser session setup failed on the navigator; retry the open.",
   },
 };
 

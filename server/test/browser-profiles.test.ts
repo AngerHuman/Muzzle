@@ -913,3 +913,166 @@ describe("source force-delete route cascade (Phase 1, review fix 8)", () => {
     expect(closeBody.saveProfile).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Round-5 findings 2+7: fill-vs-cascade race and secret-link failure
+// ---------------------------------------------------------------------------
+
+describe("BrowserService fill-secret fail-closed (round-5 findings 2+7)", () => {
+  test("recordFillSecret refuses when the session was terminated during the fill await (finding 2)", async () => {
+    const { service, db } = await setupService();
+    const { session } = await service.open("ex1", "hub1", { profile: "work" });
+    // Simulate a cascade that terminated the session during the navigator
+    // fill await: mark the session terminated (removes it from active).
+    service.markTerminated(session.sessionId, "cascade during fill");
+    // A late recordFillSecret must NOT insert a link or report success.
+    const result = service.recordFillSecret(session, "site-login", ["password"]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe("session_terminated");
+    expect(secretLinks(db).length).toBe(0);
+  });
+
+  test("recordFillSecret refuses when the profile was revoked during the fill await (finding 2)", async () => {
+    const { service, db } = await setupService();
+    const { session } = await service.open("ex1", "hub1", { profile: "work" });
+    const profileId = session.profileId as string;
+    // Simulate a cascade that revoked the profile during the fill await.
+    await service.terminateForPolicyChange({ revokeAllProfiles: true }, "cascade during fill");
+    // The session was force-closed by the cascade; a late recordFillSecret
+    // must not insert a link for the revoked key.
+    const result = service.recordFillSecret(session, "site-login", ["password"]);
+    expect(result.ok).toBe(false);
+    expect(secretLinks(db).length).toBe(0);
+    expect(profileRows(db).length).toBe(0);
+  });
+
+  test("recordFillSecret succeeds for an active session with a live profile (normal path)", async () => {
+    const { service, db } = await setupService();
+    const { session } = await service.open("ex1", "hub1", { profile: "work" });
+    const result = service.recordFillSecret(session, "site-login", ["username", "password"]);
+    expect(result.ok).toBe(true);
+    expect(secretLinks(db).length).toBe(1);
+    expect(secretLinks(db)[0]?.secret_key).toBe("site-login");
+    await service.close(session.sessionId, "t");
+  });
+
+  test("recordFillSecret on link-insert failure revokes the profile and reports failure (finding 7)", async () => {
+    const { service, navigator, db } = await setupService();
+    const { session } = await service.open("ex1", "hub1", { profile: "work" });
+    const profileId = session.profileId as string;
+    // Fault injection: drop the browser_profile_secrets table so the link
+    // insert fails.
+    db.run("DROP TABLE browser_profile_secrets");
+    const result = service.recordFillSecret(session, "site-login", ["password"]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe("profile_io");
+    // The profile was revoked: row gone, navigator bytes deleted best-effort.
+    expect(profileRows(db).length).toBe(0);
+    await waitFor(() => navigator.deletedProfiles.includes(profileId));
+    expect(navigator.deletedProfiles).toContain(profileId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-5 finding 4: explicit delete during an in-flight open
+// ---------------------------------------------------------------------------
+
+describe("BrowserService delete-during-open (round-5 finding 4)", () => {
+  test("delete during an in-flight open on a dormant existing profile cancels the open (finding 4)", async () => {
+    const { service, navigator, db } = await setupService();
+    // First create and close a profile so it exists as a dormant row.
+    const first = await service.open("ex1", "hub1", { profile: "work" });
+    await service.close(first.session.sessionId, "t");
+    const profileId = first.session.profileId as string;
+    expect(profileRows(db).length).toBe(1);
+
+    // Hold the navigator open in flight.
+    let releaseOpen: () => void = () => {};
+    navigator.openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+
+    // Start an open that will block on the navigator gate.
+    const openPromise = service.open("ex1", "hub1", { profile: "work" });
+    // Give the open a tick to reach the navigator await and take the lock.
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Delete the profile while the open is in flight — should cancel, not
+    // throw profile_in_use.
+    service.deleteProfile("ex1", "work");
+    expect(profileRows(db).length).toBe(0);
+
+    // Release the navigator gate — the open should fail with session_terminated.
+    releaseOpen();
+    await expect(openPromise).rejects.toMatchObject({ code: "session_terminated" });
+
+    // No orphan session, no resurrected row.
+    expect(service.listSessions().length).toBe(0);
+    expect(profileRows(db).length).toBe(0);
+    await waitFor(() => navigator.deletedProfiles.includes(profileId));
+  });
+
+  test("delete during an in-flight open on a brand-new profile cancels the open and removes the row (finding 4)", async () => {
+    const { service, navigator, db } = await setupService();
+    // Hold the navigator open in flight.
+    let releaseOpen: () => void = () => {};
+    navigator.openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+
+    const openPromise = service.open("ex1", "hub1", { profile: "brandnew" });
+    // Give the open a tick to reach the navigator await and take the lock.
+    await new Promise((r) => setTimeout(r, 50));
+    // The row was created by the open.
+    expect(profileRows(db).length).toBe(1);
+
+    // Delete while the open is in flight — cancels, not profile_in_use.
+    service.deleteProfile("ex1", "brandnew");
+    expect(profileRows(db).length).toBe(0);
+
+    // Release the navigator gate — the open fails with session_terminated.
+    releaseOpen();
+    await expect(openPromise).rejects.toMatchObject({ code: "session_terminated" });
+    expect(service.listSessions().length).toBe(0);
+    expect(profileRows(db).length).toBe(0);
+  });
+
+  test("delete while an active registered session holds the profile still answers profile_in_use (finding 4)", async () => {
+    const { service } = await setupService();
+    const { session } = await service.open("ex1", "hub1", { profile: "work" });
+    // The session is registered and active — delete must fail.
+    expect(() => service.deleteProfile("ex1", "work")).toThrow(BrowserServiceError);
+    try {
+      service.deleteProfile("ex1", "work");
+    } catch (err) {
+      expect((err as BrowserServiceError).code).toBe("profile_in_use");
+    }
+    await service.close(session.sessionId, "t");
+  });
+
+  test("after a cancelled open, subsequent opens and deletes work normally (finding 4)", async () => {
+    const { service, navigator, db } = await setupService();
+    // Hold the navigator open in flight, then cancel via delete.
+    let releaseOpen: () => void = () => {};
+    navigator.openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    const openPromise = service.open("ex1", "hub1", { profile: "work" });
+    await new Promise((r) => setTimeout(r, 50));
+    service.deleteProfile("ex1", "work");
+    releaseOpen();
+    await expect(openPromise).rejects.toMatchObject({ code: "session_terminated" });
+    // Clear the gate so subsequent opens proceed normally.
+    navigator.openGate = null;
+
+    // A fresh open of the same name works (new row, new id).
+    const reopen = await service.open("ex1", "hub1", { profile: "work" });
+    expect(reopen.session.profileId).toMatch(/^bp_/);
+    expect(profileRows(db).length).toBe(1);
+    await service.close(reopen.session.sessionId, "t");
+
+    // And delete works on the dormant profile.
+    service.deleteProfile("ex1", "work");
+    expect(profileRows(db).length).toBe(0);
+  });
+});
