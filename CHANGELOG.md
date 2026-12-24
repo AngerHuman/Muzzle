@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.2](https://github.com/AngerHuman/Muzzle/compare/v0.8.1...v0.8.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* address round-5 browser hardening findings ([a128152](https://github.com/AngerHuman/Muzzle/commit/a128152cc2247143029a88818419f1b7b1c214a0))
+* address round-5 browser hardening findings ([d99db9c](https://github.com/AngerHuman/Muzzle/commit/d99db9c118f53b3cca32274253115b702e9b6fa1))
+
 ## [0.8.1](https://github.com/AngerHuman/Muzzle/compare/v0.8.0...v0.8.1) (2026-12-24)
 
 
