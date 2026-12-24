@@ -1025,16 +1025,24 @@ class BrowserNavigateResultDto extends Validator {
   @Type(() => BrowserChallengeStateDto)
   @IsOptional()
   challenge?: BrowserChallengeState;
+
+  // Optional HTTP status of the main-frame response (404/500 pages, etc.).
+  @Max(599)
+  @Min(100)
+  @IsInt()
+  @IsOptional()
+  httpStatus?: number;
 }
 
 function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
   const parsed = BrowserNavigateResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("navigate", parsed.issues);
-  const { url, title, challenge } = parsed.value;
+  const { url, title, challenge, httpStatus } = parsed.value;
   return {
     url,
     title,
     ...(challenge !== undefined ? { challenge } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
   };
 }
 

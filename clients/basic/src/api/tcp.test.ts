@@ -1563,18 +1563,20 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     await expect(pending).rejects.toThrow("malformed result");
   });
 
-  test("browserNavigate passes the challenge state through", async () => {
+  test("browserNavigate passes the challenge state and httpStatus through", async () => {
     const { session, api } = apiWithBrowserOps();
     const pending = api.browserNavigate("sess-1", "https://login.test/");
     answerResult(session, {
       url: "https://login.test/",
       title: "Just a moment...",
       challenge: { detected: true, kind: "cloudflare" },
+      httpStatus: 404,
     });
     await expect(pending).resolves.toEqual({
       url: "https://login.test/",
       title: "Just a moment...",
       challenge: { detected: true, kind: "cloudflare" },
+      httpStatus: 404,
     });
   });
 
