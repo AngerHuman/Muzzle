@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.9.0](https://github.com/AngerHuman/Muzzle/compare/v0.8.5...v0.9.0) (2026-12-24)
+
+
+### Features
+
+* speed up browser iterations and add batched browser actions ([2abc35b](https://github.com/AngerHuman/Muzzle/commit/2abc35bfaf64290d3c87d1fb5006680ef9301142))
+* speed up browser iterations and add batched browser actions ([d2c67d7](https://github.com/AngerHuman/Muzzle/commit/d2c67d7cd63b70c68c75f726001d49cc27c26d2d))
+
 ## [0.8.5](https://github.com/AngerHuman/Muzzle/compare/v0.8.4...v0.8.5) (2026-12-24)
 
 
