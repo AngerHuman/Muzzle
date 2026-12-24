@@ -203,6 +203,25 @@ describe("browser.open profile param (Phase 1 persistent profiles)", () => {
     expect(res.code).toBe("profile_storage_disabled");
   });
 
+  test("a navigator profile_io answer maps to the structured op error (round-4 finding 7)", async () => {
+    const stack = await setupBrowserStack();
+    stack.navigator.failOpenCode = "profile_io";
+    const res = await callOp(stack.conn, "browser.open", { profile: "work" });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("profile_io");
+    expect(res.message).toContain("browser_profile_delete");
+    expect(res.message).not.toBe("Navigator request failed.");
+  });
+
+  test("a navigator open timeout maps to navigator_timeout, not generic navigator_error (round-4 finding 7)", async () => {
+    const stack = await setupBrowserStack();
+    stack.navigator.failOpenCode = "launch_timeout";
+    const res = await callOp(stack.conn, "browser.open", { profile: "work" });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("navigator_timeout");
+    expect(res.message).toBe("Navigator request timed out; retry.");
+  });
+
   test("a failed profile open rolls back the registry row (no quota leak)", async () => {
     const stack = await setupBrowserStack({ browserMaxProfilesPerExclave: 1 });
     stack.navigator.failOpenCode = "profile_unrestorable";
@@ -284,6 +303,9 @@ describe("browser.profiles.list / browser.profile.delete (Phase 1)", () => {
     const del = await callOp(stack.conn, "browser.profile.delete", { profile: "ghost" });
     expect(del.type).toBe(MESSAGE_TYPE.ERROR);
     expect(del.code).toBe("not_found");
+    // Round-4 finding 6: the agent-facing message is profile-appropriate,
+    // not the shared not_found text ("Secret not found.").
+    expect(del.message).toBe("Profile not found.");
   });
 
   test("profile.delete validates the name with the shared strict DTO", async () => {
@@ -666,6 +688,150 @@ describe("BrowserService profile registry (Phase 1)", () => {
     const again = await service.open("ex1", "hub1", { profile: "work" });
     expect(again.session.profileId).toBe(held.session.profileId);
     await service.close(again.session.sessionId, "t");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-4 findings 3/4/5/8 — service-level regression tests
+// ---------------------------------------------------------------------------
+
+describe("BrowserService profile revocation race (round-4 finding 3)", () => {
+  test("a cascade during an in-flight save close reports no profileSaved and deletes the row", async () => {
+    const { service, navigator, db } = await setupService();
+    // Simulate the navigator committing the profile on close.
+    navigator.closeProfileSaved = true;
+    const { session } = await service.open("ex1", "hub1", { profile: "work" });
+    service.recordFillSecret(session, "site-login", ["password"]);
+    const profileId = session.profileId as string;
+    // Hold the navigator close answer: the close is in flight (the session
+    // is already out of the registry) when the cascade lands.
+    let release!: () => void;
+    navigator.closeGate = new Promise<void>((r) => {
+      release = r;
+    });
+    const closing = service.close(session.sessionId, "closed by agent", { saveProfile: true });
+    await waitFor(() => navigator.closeCalls.length > 0);
+    // The secret cascade: the mid-close session is no longer in the sessions
+    // map, so it is NOT force-closed here — the synchronous revocation
+    // tombstone must cover its close continuation.
+    await service.terminateForPolicyChange({ secretKey: "site-login" }, "secret deleted");
+    expect(profileRows(db).map((r) => r.id)).not.toContain(profileId);
+    release();
+    navigator.closeGate = null;
+    const result = await closing;
+    // The navigator answered profileSaved:true (it committed), but the Hub
+    // must not report a save for a revoked profile.
+    expect(result).not.toBe(false);
+    if (result !== false) expect(result.profileSaved).toBe(false);
+    await waitFor(() => navigator.deletedProfiles.includes(profileId));
+    expect(navigator.deletedProfiles).toContain(profileId);
+    // The deleted row was not re-touched by the close continuation.
+    expect(profileRows(db).map((r) => r.id)).not.toContain(profileId);
+  });
+
+  test("a normal save close still reports profileSaved:true when nothing was revoked", async () => {
+    const { service, navigator } = await setupService();
+    navigator.closeProfileSaved = true;
+    const { session } = await service.open("ex1", "hub1", { profile: "work" });
+    const result = await service.close(session.sessionId, "closed by agent", {
+      saveProfile: true,
+    });
+    expect(result).not.toBe(false);
+    if (result !== false) expect(result.profileSaved).toBe(true);
+  });
+});
+
+describe("BrowserService markTerminated profile lock (round-4 finding 4)", () => {
+  test("markTerminated releases the profile lock so the saved profile reopens immediately", async () => {
+    const { service } = await setupService();
+    const first = await service.open("ex1", "hub1", { profile: "work" });
+    expect(service.listProfiles("ex1")[0]?.inUse).toBe(true);
+    expect(service.markTerminated(first.session.sessionId, "navigator unhealthy")).toBe(true);
+    // Idempotent.
+    expect(service.markTerminated(first.session.sessionId, "navigator unhealthy")).toBe(false);
+    // The lock is released: the profile no longer shows in use.
+    expect(service.listProfiles("ex1")[0]?.inUse).toBe(false);
+    // The saved profile reopens immediately (same row, same profile id).
+    const second = await service.open("ex1", "hub1", { profile: "work" });
+    expect(second.session.profileId).toBe(first.session.profileId);
+    await service.close(second.session.sessionId, "t");
+  });
+
+  test("a stale close of a dead session does not release the new owner's profile lock", async () => {
+    const { service } = await setupService();
+    const first = await service.open("ex1", "hub1", { profile: "work" });
+    service.markTerminated(first.session.sessionId, "navigator unhealthy");
+    const second = await service.open("ex1", "hub2", { profile: "work" });
+    expect(second.session.profileId).toBe(first.session.profileId);
+    // The dead session's later explicit close must not release the NEW
+    // session's lock on the same profile.
+    await service.close(first.session.sessionId, "late close of dead session");
+    await expect(service.open("ex1", "hub1", { profile: "work" })).rejects.toMatchObject({
+      code: "profile_in_use",
+    });
+    // After the real owner closes, the profile opens again.
+    await service.close(second.session.sessionId, "t");
+    const third = await service.open("ex1", "hub1", { profile: "work" });
+    expect(third.session.profileId).toBe(first.session.profileId);
+    await service.close(third.session.sessionId, "t");
+  });
+});
+
+describe("BrowserService duplicate profile open vs session cap (round-4 finding 5)", () => {
+  test("a duplicate open of an in-use profile answers profile_in_use even at the cap", async () => {
+    const { service } = await setupService({ browserMaxSessionsPerExclave: 1 });
+    const first = await service.open("ex1", "hub1", { profile: "work" });
+    // Duplicate open of the SAME profile: profile_in_use, not rate_limited.
+    await expect(service.open("ex1", "hub1", { profile: "work" })).rejects.toMatchObject({
+      code: "profile_in_use",
+    });
+    // A different profile under the reached cap still answers rate_limited.
+    await expect(service.open("ex1", "hub1", { profile: "other" })).rejects.toMatchObject({
+      code: "rate_limited",
+    });
+    // After close, the profile reopens.
+    await service.close(first.session.sessionId, "t");
+    const again = await service.open("ex1", "hub1", { profile: "work" });
+    expect(again.session.profileId).toBe(first.session.profileId);
+    await service.close(again.session.sessionId, "t");
+  });
+});
+
+describe("BrowserService profile idle TTL on open (round-4 finding 8)", () => {
+  test("a failed open of an existing profile leaves its TTL unchanged; a successful open refreshes it", async () => {
+    const { service, navigator, db } = await setupService({ browserProfileTtlMs: 60_000 });
+    const first = await service.open("ex1", "hub1", { profile: "work" });
+    const profileId = first.session.profileId as string;
+    await service.close(first.session.sessionId, "t");
+    // Age the row: old last_used_at, expires_at still in the future (so the
+    // row is reused, not treated as expired and replaced).
+    const now = Date.now();
+    const agedLastUsed = now - 100_000;
+    const agedExpiry = now + 30_000;
+    db.query("UPDATE browser_profiles SET last_used_at = ?, expires_at = ? WHERE id = ?").run(
+      agedLastUsed,
+      agedExpiry,
+      profileId,
+    );
+    const readRow = () =>
+      db
+        .query("SELECT last_used_at, expires_at FROM browser_profiles WHERE id = ?")
+        .get(profileId) as { last_used_at: number; expires_at: number };
+    // A failed open (navigator refuses the restore) must leave the row
+    // untouched — no TTL refresh before the open attempt.
+    navigator.failOpenCode = "profile_unrestorable";
+    await expect(service.open("ex1", "hub1", { profile: "work" })).rejects.toMatchObject({
+      code: "profile_unrestorable",
+    });
+    expect(readRow().last_used_at).toBe(agedLastUsed);
+    expect(readRow().expires_at).toBe(agedExpiry);
+    // A successful open refreshes the idle TTL.
+    navigator.failOpenCode = null;
+    const second = await service.open("ex1", "hub1", { profile: "work" });
+    expect(second.session.profileId).toBe(profileId);
+    expect(readRow().expires_at).toBeGreaterThan(agedExpiry);
+    expect(readRow().last_used_at).toBeGreaterThan(agedLastUsed);
+    await service.close(second.session.sessionId, "t");
   });
 });
 

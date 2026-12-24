@@ -213,6 +213,16 @@ const TRANSIENT_ENTRY_NAMES = [
   ".lock",
 ] as const;
 
+/**
+ * Commit temp-entry shape: `.new-<profileId>-<hex>` / `.old-<profileId>-<hex>`
+ * (commit() builds them with randomBytes(4).toString("hex") — 8 hex chars).
+ * Name matching here CLASSIFIES filesystem entries (domain logic), it is not
+ * input validation — the extracted profileId is additionally checked against
+ * PROFILE_ID_RE before any path is built from it (defense in depth, same as
+ * every public method).
+ */
+const COMMIT_TEMP_RE = /^\.(new|old)-([A-Za-z0-9][A-Za-z0-9._-]{0,63})-([0-9a-f]{8})$/;
+
 export class ProfileStore {
   /** The configured browser version, echoed back for callers writing meta.json. */
   readonly browserVersion: string;
@@ -223,6 +233,22 @@ export class ProfileStore {
   /** Fingerprint generator for new profiles (injectable test seam). Null
    *  means "load the camoucore default lazily on first use". */
   private readonly generateFingerprintOpt: (() => Record<string, unknown>) | null;
+  /**
+   * Round-4 finding 3: profile ids the Hub has REVOKED (secret/source/
+   * exclave cascade or explicit browser_profile_delete). The tombstone is
+   * recorded BEFORE the saved bytes are deleted (revokeProfile), so an
+   * in-flight close commit is refused in ANY interleaving: commit-then-
+   * delete lets the delete remove the committed bytes; delete-then-commit
+   * is refused here. prepare() and commit() both refuse a revoked id, so a
+   * late open cannot launch deleted bytes and a late close cannot
+   * resurrect them. Bounded: the Hub mints a fresh opaque id for every new
+   * profile (ids are never reused), so evicting the OLDEST tombstones
+   * cannot re-open a race for a live id — only recent in-flight opens and
+   * closes reference recent ids.
+   */
+  private readonly revokedProfileIds = new Set<string>();
+  /** Bound on the revocation tombstone set (see revokedProfileIds). */
+  private static readonly MAX_REVOKED_PROFILE_IDS = 1024;
 
   constructor(opts: {
     rootDir: string;
@@ -274,6 +300,16 @@ export class ProfileStore {
   prepare(profileId: string, sessionId: string): PreparedProfile {
     assertProfileId(profileId);
     assertSessionId(sessionId);
+    // Round-4 finding 3: a revoked profile id is never launched — an open
+    // that was in flight when the Hub revoked the profile (cascade/explicit
+    // delete) must not restore deleted bytes or fresh-create under a revoked
+    // id (a later commit would resurrect them). The Hub mints a fresh opaque
+    // id for every new profile, so refusing here never breaks the normal
+    // delete-then-new-profile flow.
+    if (this.revokedProfileIds.has(profileId)) {
+      this.log({ event: "profile.revoked_refused", profileId, sessionId, op: "prepare" });
+      throw new ProfileStoreError("profile was revoked", "profile_unrestorable");
+    }
     const stagingDir = path.join(this.stagingRoot, sessionId);
     // Stale staging dir from a crashed session must never be reused. rmSync
     // lstats the path: a symlinked entry is unlinked itself, never followed.
@@ -400,6 +436,14 @@ export class ProfileStore {
   ): void {
     assertProfileId(profileId);
     assertSessionId(sessionId);
+    // Round-4 finding 3 (defense in depth behind teardownSession's own
+    // check): a revoked profile is never committed — the staging dir is
+    // discarded by the caller and the close answers profileSaved:false, so
+    // deleted bytes are never resurrected in any interleaving.
+    if (this.revokedProfileIds.has(profileId)) {
+      this.log({ event: "profile.revoked_refused", profileId, sessionId, op: "commit" });
+      throw new ProfileStoreError("profile was revoked", "profile_unrestorable");
+    }
     const stagingDir = path.join(this.stagingRoot, sessionId);
     let stagingStat: fs.Stats | null;
     try {
@@ -531,6 +575,11 @@ export class ProfileStore {
    * whose name is in exceptSessionIds are SKIPPED — those are live (or
    * in-flight) sessions whose user-data dir must not be deleted out from
    * under them. Never throws on IO failure.
+   *
+   * Round-4 finding 2: commit temp entries (.new-* / .old-*) are recovered
+   * BEFORE anything is wiped — a crash between the commit renames leaves the
+   * ONLY saved bytes in those temp dirs, which a plain wipe would delete
+   * (silent data loss: the next prepare would fresh-create the profile).
    */
   wipeStaging(exceptSessionIds: readonly string[] = []): void {
     const skip = new Set(exceptSessionIds);
@@ -540,14 +589,152 @@ export class ProfileStore {
     } catch {
       return;
     }
+    // Crash recovery for interrupted commits runs first; it answers the
+    // entry names that must NOT be wiped (failed recoveries keep the only
+    // saved bytes rather than deleting them).
+    const keep = this.recoverInterruptedCommits(names);
     for (const name of names) {
-      if (skip.has(name)) continue;
+      if (skip.has(name) || keep.has(name)) continue;
       try {
         fs.rmSync(path.join(this.stagingRoot, name), { recursive: true, force: true });
       } catch {
         this.log({ event: "profile.staging_wipe_failed", entry: name });
       }
     }
+  }
+
+  /**
+   * Round-4 finding 2: crash recovery for interrupted commits, run at the
+   * top of wipeStaging (navigator startup and gc both wipe staging, so both
+   * recover). commit() swaps the saved profile with two renames — the old
+   * profile aside to `.old-<id>-<hex>`, the new one into place from
+   * `.new-<id>-<hex>`; a crash between them leaves NO <rootDir>/<profileId>
+   * but valid temp dirs under .staging. Grouped per profile id:
+   *
+   * - <rootDir>/<profileId> EXISTS: the swap completed; the temp entries are
+   *   stale leftovers — removed by the normal wipe.
+   * - ABSENT: recover the best valid saved state — prefer a completed .new-*
+   *   candidate (fully built before the swap), then .old-*; a candidate
+   *   qualifies when it is a real directory (not a symlink), its meta.json
+   *   passes the existing read/validation path (readMeta), and it holds a
+   *   real profile/ dir. The chosen candidate is renamed into
+   *   <rootDir>/<profileId> (mode re-asserted 0700 like commit does) and
+   *   the other temp entries for that profile are cleaned up by the wipe.
+   * - NO candidate qualifies: fail EXPLICITLY — the best remaining candidate
+   *   is still renamed into place so prepare() answers profile_unrestorable
+   *   instead of silently fresh-creating an empty profile. The only saved
+   *   bytes are never deleted without a recovery attempt: when even that
+   *   rename fails, the temp entries are KEPT (returned in the skip set).
+   *
+   * Revoked profile ids (finding 3) are never recovered — their temp entries
+   * are wiped with the rest, matching the revoke intent. Best-effort per
+   * entry: failures are logged (metadata only) and never throw. Returns the
+   * entry names the wipe must skip.
+   */
+  private recoverInterruptedCommits(entryNames: readonly string[]): Set<string> {
+    const keep = new Set<string>();
+    // Group the commit temp entries by profile id (junk names that do not
+    // match the temp shape — or whose extracted id fails PROFILE_ID_RE —
+    // are plain staging leftovers and fall through to the normal wipe).
+    const byProfile = new Map<string, Array<{ kind: "new" | "old"; name: string }>>();
+    for (const name of entryNames) {
+      const match = COMMIT_TEMP_RE.exec(name);
+      if (match === null) continue;
+      const kind = match[1] as "new" | "old";
+      const profileId = match[2] as string;
+      if (!PROFILE_ID_RE.test(profileId)) continue;
+      const entries = byProfile.get(profileId) ?? [];
+      entries.push({ kind, name });
+      byProfile.set(profileId, entries);
+    }
+    for (const [profileId, entries] of byProfile) {
+      // A revoked profile is never resurrected — its temp entries are wiped.
+      if (this.revokedProfileIds.has(profileId)) continue;
+      const profileDir = path.join(this.rootDir, profileId);
+      let rootExists: boolean;
+      try {
+        rootExists = lstatOrNull(profileDir) !== null;
+      } catch {
+        // Cannot determine whether the saved dir exists — keep the temp
+        // entries rather than risk deleting the only saved bytes.
+        this.log({ event: "profile.recovery_failed", profileId, reason: "root_unreadable" });
+        for (const entry of entries) keep.add(entry.name);
+        continue;
+      }
+      if (rootExists) continue; // stale leftovers of a completed swap — plain wipe
+      // .new-* first (fully built before the swap), then .old-*; deterministic
+      // name order within one kind.
+      const ordered = [...entries].sort((a, b) =>
+        a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "new" ? -1 : 1,
+      );
+      let recovered = false;
+      for (const candidate of ordered) {
+        const candidatePath = path.join(this.stagingRoot, candidate.name);
+        if (!this.isRecoverableCandidate(candidatePath)) continue;
+        try {
+          fs.renameSync(candidatePath, profileDir);
+          try {
+            fs.chmodSync(profileDir, 0o700);
+          } catch {
+            // best-effort; commit re-asserts the mode on every swap
+          }
+          this.log({ event: "profile.recovered", profileId, source: candidate.kind });
+          recovered = true;
+          break;
+        } catch {
+          this.log({ event: "profile.recovery_failed", profileId, reason: "rename_failed" });
+          keep.add(candidate.name);
+        }
+      }
+      if (recovered) continue;
+      // No candidate validated. Fail explicitly: rename the best remaining
+      // candidate into place anyway, so prepare() refuses with
+      // profile_unrestorable instead of silently fresh-creating. The other
+      // temp entries are wiped as leftovers once the root dir exists again.
+      const fallback = ordered.find((entry) => !keep.has(entry.name));
+      if (fallback === undefined) continue;
+      try {
+        fs.renameSync(path.join(this.stagingRoot, fallback.name), profileDir);
+        this.log({
+          event: "profile.recovery_failed",
+          profileId,
+          reason: "no_valid_candidate",
+        });
+      } catch {
+        this.log({ event: "profile.recovery_failed", profileId, reason: "rename_failed" });
+        keep.add(fallback.name);
+      }
+    }
+    return keep;
+  }
+
+  /**
+   * Whether a commit temp dir qualifies as a recoverable saved profile: a
+   * real directory (not a symlink), a meta.json that passes the existing
+   * read/validation path (O_NOFOLLOW open, shape + schemaVersion check),
+   * and a real profile/ user-data dir (not a symlink). The full tree symlink
+   * walk stays prepare()'s job — a planted link is refused at restore time.
+   */
+  private isRecoverableCandidate(candidateDir: string): boolean {
+    let stat: fs.Stats | null;
+    try {
+      stat = lstatOrNull(candidateDir);
+    } catch {
+      return false;
+    }
+    if (stat === null || stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    try {
+      this.readMeta(candidateDir);
+    } catch {
+      return false;
+    }
+    let dataStat: fs.Stats | null;
+    try {
+      dataStat = lstatOrNull(path.join(candidateDir, "profile"));
+    } catch {
+      return false;
+    }
+    return dataStat !== null && !dataStat.isSymbolicLink() && dataStat.isDirectory();
   }
 
   /**
@@ -618,6 +805,36 @@ export class ProfileStore {
       }
     }
     return { removedProfiles };
+  }
+
+  /**
+   * Round-4 finding 3: revoke one saved profile (Hub-driven cascade /
+   * explicit delete). The tombstone is recorded BEFORE the bytes are
+   * deleted, so an in-flight close commit is refused in any interleaving
+   * (see revokedProfileIds). Best-effort like deleteProfile — never throws
+   * on IO failure — except an invalid id shape, which throws like every
+   * other method. Returns true when saved bytes were removed.
+   */
+  revokeProfile(profileId: string): boolean {
+    assertProfileId(profileId);
+    this.rememberRevokedProfile(profileId);
+    return this.deleteProfile(profileId);
+  }
+
+  /** Whether the Hub has revoked this profile id (see revokedProfileIds). */
+  isProfileRevoked(profileId: string): boolean {
+    return this.revokedProfileIds.has(profileId);
+  }
+
+  /** Record a revocation tombstone, bounded (oldest evicted — ids are never reused). */
+  private rememberRevokedProfile(profileId: string): void {
+    if (this.revokedProfileIds.has(profileId)) return;
+    this.revokedProfileIds.add(profileId);
+    while (this.revokedProfileIds.size > ProfileStore.MAX_REVOKED_PROFILE_IDS) {
+      const oldest = this.revokedProfileIds.values().next();
+      if (oldest.done === true) break;
+      this.revokedProfileIds.delete(oldest.value);
+    }
   }
 
   /**

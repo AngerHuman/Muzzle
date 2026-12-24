@@ -11,7 +11,7 @@
 import { describe, expect, test } from "bun:test";
 import { NavigatorError } from "../src/features/browser/navigator-client";
 import { CODE_MESSAGES } from "../src/features/browser/ops";
-import { asBrowserServiceError } from "../src/features/browser/service";
+import { asBrowserServiceError, BrowserServiceError } from "../src/features/browser/service";
 
 // Substrings stdio MCP clients treat as a dead transport and answer by
 // restarting the MCP subprocess. Matching is case-insensitive.
@@ -66,6 +66,13 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
       ["fill_target_unresolvable", new NavigatorError("boom", 500, "fill_target_unresolvable")],
       ["snapshot_not_settled", new NavigatorError("boom", 500, "snapshot_not_settled")],
       ["snapshot_capture_failed", new NavigatorError("boom", 500, "snapshot_capture_failed")],
+      // Round-4 finding 7: profile_io and the open/lifecycle timeout codes.
+      ["profile_io", new NavigatorError("boom", 500, "profile_io")],
+      ["timeout", new NavigatorError("boom", 0, "timeout")],
+      ["launch_timeout", new NavigatorError("boom", 500, "launch_timeout")],
+      ["context_create_timeout", new NavigatorError("boom", 500, "context_create_timeout")],
+      ["page_create_timeout", new NavigatorError("boom", 500, "page_create_timeout")],
+      ["context_close_timeout", new NavigatorError("boom", 500, "context_close_timeout")],
       ["other", new NavigatorError("boom", 500, "some_code")],
     ];
     for (const [label, error] of cases) {
@@ -74,7 +81,52 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
     }
     // A non-Error thrown value maps to the generic navigator_error text.
     mapped["non-error"] = asBrowserServiceError("boom").message;
+    // Round-4 finding 6: the profile delete's refined not_found message.
+    mapped.profile_not_found = asBrowserServiceError(
+      new BrowserServiceError("not_found", "Profile not found."),
+    ).message;
     expect(markerViolations(mapped)).toEqual([]);
+  });
+
+  test("profile_io and timeout codes map to structured errors, not generic navigator_error (round-4 finding 7)", () => {
+    const profileIo = asBrowserServiceError(new NavigatorError("boom", 500, "profile_io"));
+    expect(profileIo.code).toBe("profile_io");
+    expect(profileIo.message).toBe(CODE_MESSAGES.profile_io);
+    for (const code of [
+      "timeout",
+      "launch_timeout",
+      "context_create_timeout",
+      "page_create_timeout",
+      "context_close_timeout",
+      "proxy_stop_timeout",
+      "browser_close_timeout",
+      "close_lock_timeout",
+    ]) {
+      const mapped = asBrowserServiceError(new NavigatorError("boom", 500, code));
+      expect(mapped.code).toBe("navigator_timeout");
+      expect(mapped.message).toBe(CODE_MESSAGES.navigator_timeout);
+    }
+    // Op-scoped timeouts that already have their own codes are NOT remapped.
+    expect(asBrowserServiceError(new NavigatorError("boom", 500, "snapshot_timeout")).code).toBe(
+      "snapshot_timeout",
+    );
+    expect(asBrowserServiceError(new NavigatorError("boom", 500, "act_timeout")).code).toBe(
+      "act_timeout",
+    );
+    // Truly unknown codes keep the generic contract.
+    expect(asBrowserServiceError(new NavigatorError("boom", 500, "some_code")).code).toBe(
+      "navigator_error",
+    );
+  });
+
+  test("the profile delete not_found message is profile-appropriate (round-4 finding 6)", () => {
+    const mapped = asBrowserServiceError(
+      new BrowserServiceError("not_found", "Profile not found."),
+    );
+    expect(mapped.code).toBe("not_found");
+    expect(mapped.message).toBe("Profile not found.");
+    // The shared secret not_found text is untouched.
+    expect(CODE_MESSAGES.not_found).toBe("Secret not found.");
   });
 
   test("the session error texts stay clear and actionable", () => {

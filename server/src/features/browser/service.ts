@@ -161,11 +161,30 @@ export class BrowserService {
   private openingByExclave = new Map<string, number>();
   /**
    * Phase 1 persistent profiles: ids of profiles currently bound to an open
-   * (or opening) session. Checked synchronously in open() — a second open
-   * naming the same profile fails closed with profile_in_use. Entries are
-   * added at profile resolution and removed on close/failure/cascade.
+   * (or opening) session, mapped to the OWNING sessionId. Checked
+   * synchronously in open() — a second open naming the same profile fails
+   * closed with profile_in_use. Entries are added at profile resolution and
+   * removed on close/failure/cascade/markTerminated. Ownership-aware
+   * (round-4 finding 4): a release only clears the entry when the caller
+   * owns it, so a stale close of a dead session cannot release a NEW
+   * session's lock on the same profile.
    */
-  private readonly activeProfileIds = new Set<string>();
+  private readonly activeProfileIds = new Map<string, string>();
+  /**
+   * Round-4 finding 3: profile ids the Hub has REVOKED (registry row
+   * deleted via deleteProfileRow — cascade, explicit delete, TTL sweep).
+   * Marked synchronously at revocation time, before any await, so a close()
+   * continuation that returns after the revocation cannot report
+   * profileSaved:true for a revoked profile or re-touch its deleted row.
+   * The navigator-side tombstone (ProfileStore.revokeProfile) is the
+   * authoritative defense against byte resurrection; this set is the Hub's
+   * defense-in-depth for the reported result. Bounded: profile ids are
+   * minted fresh (crypto.randomUUID) and never reused, so evicting the
+   * oldest tombstones cannot re-open a race for a live id.
+   */
+  private readonly revokedProfileIds = new Set<string>();
+  /** Bound on the revocation tombstone set (see revokedProfileIds). */
+  private static readonly MAX_REVOKED_PROFILE_IDS = 1024;
   /**
    * In-flight opens tracked by sessionId with their hubSessionId and a
    * cancellation flag. teardownHubSession/set stop can cancel an in-flight
@@ -351,6 +370,14 @@ export class BrowserService {
       );
     }
 
+    // Round-4 finding 5: when a profile is named, a duplicate open of an
+    // ALREADY-OPEN profile answers profile_in_use BEFORE the generic session
+    // cap errors — the cap error must not mask the profile lock. Read-only,
+    // same synchronous block as the cap checks below (no new race window).
+    if (opts.profile !== undefined) {
+      this.assertProfileNotInUse(exclaveId, opts.profile);
+    }
+
     // Cap check + reservation increment in one synchronous block (before
     // any await). Concurrent opens cannot all pass the check — each one
     // atomically reserves a slot that counts toward both caps. The reservation
@@ -435,7 +462,7 @@ export class BrowserService {
       // above, so concurrent opens naming the same profile cannot both pass.
       // Any throw here is caught below and releases the cap reservation.
       if (opts.profile !== undefined) {
-        profileLock = this.resolveProfileForOpen(exclaveId, opts.profile);
+        profileLock = this.resolveProfileForOpen(exclaveId, opts.profile, sessionId);
       }
       // Per-session 256-bit egress token (CSPRNG hex). Never logged, never in
       // MCP responses or audit rows — it travels only inside this grant and
@@ -529,6 +556,14 @@ export class BrowserService {
       }
       // Final cancellation check before registering the session.
       checkCancelled();
+      // Round-4 finding 8: an EXISTING profile's idle TTL refreshes only
+      // now — after the open actually succeeded. Refreshing it at resolve
+      // time (before the navigator open) kept a corrupt profile alive
+      // across failed retries. Rows created by this open carry a fresh TTL
+      // already; the save path refreshes on close (profileSaved).
+      if (profileLock !== null && !profileLock.createdHere) {
+        this.touchProfileRow(profileLock.id);
+      }
       // Success: the reservation converts to a real session (which now counts
       // toward the caps via the sessions map). Release the in-flight slot.
       releaseReservation();
@@ -547,11 +582,12 @@ export class BrowserService {
         void this.deps.navigator.closeSession(sessionId, { saveProfile: false }).catch(() => {});
       }
       releaseReservation();
-      // Phase 1: release the profile lock; a profile row created by THIS
-      // failed open holds no navigator bytes, so roll it back entirely so it
-      // cannot consume quota as an empty profile.
+      // Phase 1: release the profile lock (ownership-aware — this open's own
+      // claim); a profile row created by THIS failed open holds no navigator
+      // bytes, so roll it back entirely so it cannot consume quota as an
+      // empty profile.
       if (profileLock !== null) {
-        this.activeProfileIds.delete(profileLock.id);
+        this.releaseProfileLock(profileLock.id, sessionId);
         if (profileLock.createdHere) this.deleteProfileRow(profileLock.id);
       }
       throw error;
@@ -586,7 +622,13 @@ export class BrowserService {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
     this.sessions.delete(sessionId);
-    const saveProfile = opts.saveProfile === true && session.profileId !== undefined;
+    // Round-4 finding 4: a TERMINATED session never saves, even on the
+    // agent's explicit close — markTerminated already released the profile
+    // lock (the saved copy is intact; the forced close never saves), so the
+    // profile may have been reopened by a NEW session and a late save from
+    // the dead session would race it.
+    const saveProfile =
+      opts.saveProfile === true && session.profileId !== undefined && session.status === "active";
     let recording: MediaArtifactDescriptor | null = null;
     let profileSaved = false;
     try {
@@ -608,9 +650,31 @@ export class BrowserService {
       // (and its profile commit) has finished — releasing it before the await
       // let a concurrent open of the same profile restore the saved tree
       // mid-commit (review fix 9). The finally covers the failure path too.
+      // Ownership-aware (round-4 finding 4): a stale close of a dead session
+      // cannot release a NEW session's lock on the same profile.
       if (session.profileId !== undefined) {
-        this.activeProfileIds.delete(session.profileId);
+        this.releaseProfileLock(session.profileId, session.sessionId);
       }
+    }
+    // Round-4 finding 3: a profile revoked while this close was in flight
+    // (secret/source/exclave cascade or explicit delete — the session was
+    // already out of the sessions map, so the cascade could not force-close
+    // it) must not report profileSaved:true. The navigator refuses the
+    // commit authoritatively (its own tombstone); this override is the Hub's
+    // defense in depth for the reported result, and it also keeps the close
+    // from re-touching the deleted registry row.
+    if (
+      profileSaved &&
+      session.profileId !== undefined &&
+      this.revokedProfileIds.has(session.profileId)
+    ) {
+      profileSaved = false;
+      this.log({
+        ts: new Date().toISOString(),
+        event: "profile.save_refused_revoked",
+        sessionId,
+        profileId: session.profileId,
+      });
     }
     // Phase 1: a saved profile's idle TTL refreshes from the save.
     if (profileSaved && session.profileId !== undefined) {
@@ -767,17 +831,79 @@ export class BrowserService {
   // Phase 1 persistent profile registry (SQLite metadata + navigator bytes)
   // -------------------------------------------------------------------------
 
+  /** Take the profile lock for one session (ownership-aware, finding 4). */
+  private claimProfileLock(profileId: string, sessionId: string): void {
+    this.activeProfileIds.set(profileId, sessionId);
+  }
+
+  /**
+   * Release the profile lock ONLY when the caller owns it (round-4 finding
+   * 4): a stale close of a dead session must not release a NEW session's
+   * lock on the same profile.
+   */
+  private releaseProfileLock(profileId: string, sessionId: string): void {
+    if (this.activeProfileIds.get(profileId) === sessionId) {
+      this.activeProfileIds.delete(profileId);
+    }
+  }
+
+  /** Whether a profile is currently locked by any session. */
+  private isProfileLocked(profileId: string): boolean {
+    return this.activeProfileIds.has(profileId);
+  }
+
+  /**
+   * Round-4 finding 3: record a revocation tombstone, bounded (oldest
+   * evicted — profile ids are minted fresh and never reused).
+   */
+  private markProfileRevoked(profileId: string): void {
+    if (this.revokedProfileIds.has(profileId)) return;
+    this.revokedProfileIds.add(profileId);
+    while (this.revokedProfileIds.size > BrowserService.MAX_REVOKED_PROFILE_IDS) {
+      const oldest = this.revokedProfileIds.values().next();
+      if (oldest.done === true) break;
+      this.revokedProfileIds.delete(oldest.value);
+    }
+  }
+
+  /**
+   * Round-4 finding 5: read-only pre-check that runs BEFORE the generic
+   * session-cap errors in open(), so a duplicate open of an ALREADY-OPEN
+   * profile answers profile_in_use even when the cap is reached (the cap
+   * error must not mask the profile lock). Takes no lock, creates no row
+   * and reserves no slot, so it cannot leak state on any path; the
+   * authoritative check remains resolveProfileForOpen inside open()'s
+   * guarded block (same synchronous run-to-first-await, so no new race
+   * window). Without a registry it defers — resolveProfileForOpen answers
+   * profile_storage_disabled.
+   */
+  private assertProfileNotInUse(exclaveId: string, name: string): void {
+    const db = this.deps.db;
+    if (!db) return;
+    const existing = findProfileByName(db, exclaveId, name);
+    if (existing !== null && this.isProfileLocked(existing.id)) {
+      throw new BrowserServiceError(
+        "profile_in_use",
+        "Profile is in use by an open browser session; close that session first.",
+      );
+    }
+  }
+
   /**
    * Resolves a profile NAME to a registry row and takes the profile lock,
    * synchronously (called inside open()'s reservation block, before any
-   * await). Creates the row on first use; refreshes the idle TTL on reuse;
-   * treats an expired row as absent (deleted, then recreated). Throws
-   * profile_storage_disabled (no db), profile_in_use (lock held) or
-   * profile_quota_exceeded (per-exclave cap reached).
+   * await). Creates the row on first use; treats an expired row as absent
+   * (deleted, then recreated). Round-4 finding 8: the idle TTL is NOT
+   * refreshed here — an existing row's TTL refreshes only after the open
+   * actually succeeds (open()), so a failed open of a corrupt profile cannot
+   * keep it alive across retries. Throws profile_storage_disabled (no db),
+   * profile_in_use (lock held) or profile_quota_exceeded (per-exclave cap
+   * reached).
    */
   private resolveProfileForOpen(
     exclaveId: string,
     name: string,
+    sessionId: string,
   ): { id: string; name: string; createdHere: boolean } {
     const db = this.deps.db;
     if (!db) {
@@ -790,15 +916,14 @@ export class BrowserService {
     const now = Date.now();
     const existing = findProfileByName(db, exclaveId, name);
     if (existing !== null) {
-      if (this.activeProfileIds.has(existing.id)) {
+      if (this.isProfileLocked(existing.id)) {
         throw new BrowserServiceError(
           "profile_in_use",
           "Profile is in use by an open browser session; close that session first.",
         );
       }
       if (existing.expires_at > now) {
-        this.touchProfileRow(existing.id);
-        this.activeProfileIds.add(existing.id);
+        this.claimProfileLock(existing.id, sessionId);
         return { id: existing.id, name, createdHere: false };
       }
       // Expired row: delete it (row + navigator bytes best-effort) and fall
@@ -821,7 +946,7 @@ export class BrowserService {
       last_used_at: now,
       expires_at: now + c.browserProfileTtlMs,
     });
-    this.activeProfileIds.add(id);
+    this.claimProfileLock(id, sessionId);
     return { id, name, createdHere: true };
   }
 
@@ -836,12 +961,21 @@ export class BrowserService {
    * Deletes a profile registry row (secret-link rows cascade) and best-effort
    * deletes the navigator-side bytes. Fail-closed order: the Hub row goes
    * first; the startup gc-profiles sweep re-cleans any navigator orphan.
+   * Round-4 finding 3: the revocation tombstone is marked SYNCHRONOUSLY
+   * first — before the row delete and before the (unawaited) navigator
+   * delete — so a close() continuation that returns after this point cannot
+   * report profileSaved:true for the revoked profile (the navigator-side
+   * tombstone additionally refuses any in-flight commit).
    */
   private deleteProfileRow(profileId: string): void {
+    this.markProfileRevoked(profileId);
     const db = this.deps.db;
     if (db) {
       deleteProfileRowSql(db, profileId);
     }
+    // The profile is destroyed — its lock entry is moot. (Live owners are
+    // force-closed by the cascade before this runs; a mid-close session's
+    // own close() releases its lock ownership-aware.)
     this.activeProfileIds.delete(profileId);
     void this.deps.navigator.deleteProfile(profileId).catch((err: unknown) => {
       this.log({
@@ -858,6 +992,15 @@ export class BrowserService {
    * the scope names (secret key / source's secrets / exclave / all), force-
    * closes any active session bound to them WITHOUT saving, and deletes the
    * rows + navigator bytes. Returns the number of sessions it closed.
+   *
+   * Round-4 finding 3: a session MID-CLOSE (already removed from the sessions
+   * map, navigator close in flight) is covered without being force-closed
+   * here — every affected id is marked revoked SYNCHRONOUSLY before the first
+   * await below (and again in deleteProfileRow), so a mid-close continuation
+   * cannot report profileSaved:true even while another profile in the same
+   * multi-profile cascade is still awaiting its force-close; the navigator
+   * refuses any in-flight commit via its store tombstone. No interleaving
+   * resurrects revoked bytes or reports false success.
    */
   private async revokeProfilesForScope(
     scope: BrowserPolicyChangeScope,
@@ -886,6 +1029,14 @@ export class BrowserService {
       for (const key of sourceKeys) {
         for (const id of profileIdsForSecretKey(db, key)) ids.add(id);
       }
+    }
+    // Mark every profile in this cascade revoked synchronously BEFORE any
+    // await: a mid-close session for profile P1 could otherwise finish and
+    // report profileSaved:true while the loop is awaiting the force-close of
+    // P0 (no bytes resurrect — P1 is still deleted later — but the report
+    // must not claim success for a revoked profile).
+    for (const profileId of ids) {
+      this.markProfileRevoked(profileId);
     }
     let closed = 0;
     for (const profileId of ids) {
@@ -1061,6 +1212,14 @@ export class BrowserService {
     // navigator is already gone, this is a no-op. Forced termination: never
     // save a profile.
     void this.deps.navigator.closeSession(sessionId, { saveProfile: false }).catch(() => {});
+    // Round-4 finding 4: release the profile lock so the saved profile can be
+    // reopened immediately — the forced close never saves, so the saved copy
+    // is intact. Ownership-aware: this session's later explicit close cannot
+    // release a NEW session's lock on the same profile (and a terminated
+    // session never saves — see close()).
+    if (session.profileId !== undefined) {
+      this.releaseProfileLock(session.profileId, sessionId);
+    }
     this.emit("session.terminated", session, { reason });
     return true;
   }
@@ -1207,6 +1366,8 @@ export type BrowserServiceErrorCode =
   | "profile_unrestorable"
   | "profile_quota_exceeded"
   | "profile_storage_disabled"
+  | "profile_io"
+  | "navigator_timeout"
   | "server_error";
 
 export class BrowserServiceError extends Error {
@@ -1314,7 +1475,39 @@ const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
     code: "profile_storage_disabled",
     message: "Persistent browser profiles are disabled on this navigator.",
   },
+  // Round-4 finding 7: profile storage IO failures (fingerprint generation,
+  // copy, staging unreadable, commit failure) get an actionable Hub-controlled
+  // text instead of flattening to the generic navigator_error.
+  profile_io: {
+    code: "profile_io",
+    message:
+      "Persistent browser profile storage failed; retry the open, or delete the profile with browser_profile_delete if it keeps failing.",
+  },
 };
+
+/**
+ * Round-4 finding 7: navigator open/lifecycle TIMEOUT codes (the Hub
+ * client's own fetch timeout plus the navigator's bounded open/close
+ * deadlines) map to one stable, actionable Hub error instead of flattening
+ * to the generic navigator_error. The message text mirrors
+ * CODE_MESSAGES.navigator_timeout in ops.ts (keep in sync; scanned by
+ * server/test/browser-error-messages.test.ts). Op-scoped timeouts that
+ * already have their own structured codes (snapshot_timeout,
+ * screenshot_timeout, act_timeout, navigate_timeout) are NOT remapped here.
+ */
+const NAVIGATOR_TIMEOUT_CODES: ReadonlySet<string> = new Set([
+  "timeout",
+  "launch_timeout",
+  "context_create_timeout",
+  "page_create_timeout",
+  "context_close_timeout",
+  "proxy_stop_timeout",
+  "browser_close_timeout",
+  "close_lock_timeout",
+]);
+
+/** Hub-controlled text for NAVIGATOR_TIMEOUT_CODES (mirrors ops.ts). */
+const NAVIGATOR_TIMEOUT_MESSAGE = "Navigator request timed out; retry.";
 
 /** Maps a navigator-client failure onto the feature error vocabulary. */
 export function asBrowserServiceError(error: unknown): BrowserServiceError {
@@ -1341,6 +1534,11 @@ export function asBrowserServiceError(error: unknown): BrowserServiceError {
         "record_video_unavailable",
         "Video recording is unavailable on the navigator (ffmpeg binary missing).",
       );
+    }
+    // Round-4 finding 7: open/lifecycle timeout codes map to one stable,
+    // actionable error instead of the generic navigator_error.
+    if (NAVIGATOR_TIMEOUT_CODES.has(error.code)) {
+      return new BrowserServiceError("navigator_timeout", NAVIGATOR_TIMEOUT_MESSAGE);
     }
     // Agent-actionable structured codes pass through with Hub-controlled
     // text (a fixed whitelist — arbitrary navigator strings are never
