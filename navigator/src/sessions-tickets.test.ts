@@ -62,6 +62,7 @@ import {
   sessionCount,
   setActTargetResolutionTimeoutMsForTests,
   setEgressIngress,
+  setSnapshotOverallTimeoutMsForTests,
   snapshot,
 } from "./sessions";
 
@@ -189,6 +190,12 @@ interface TicketPageSpec {
    * resolution backstop must fire and map to act_target_unresolvable.
    */
   hangRefs?: boolean;
+  /**
+   * 0.9.1 included-snapshot tests: the aria capture takes this many
+   * milliseconds (a slow capture that must hit the overall snapshot bound
+   * and degrade to a structured omission).
+   */
+  ariaSnapshotDelayMs?: number;
 }
 
 interface FrameRuntime {
@@ -395,6 +402,8 @@ function makeHarness(spec: TicketPageSpec): Harness {
     return {
       ariaSnapshot: async () => {
         state.captureSelectors.push(selector);
+        const delayMs = pageRt.spec.ariaSnapshotDelayMs ?? 0;
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
         return pageRt.spec.snapshotText ?? '- heading "Fake"';
       },
       nth: (i: number) => ({
@@ -2221,6 +2230,96 @@ describe("0.9.1: stale/missing act ref fails fast with act_target_unresolvable",
       expect(sessionCount()).toBe(1); // fail-fast refusal, not a wedge taint
     } finally {
       setActTargetResolutionTimeoutMsForTests(null);
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.1: the included snapshot is bounded by the overall snapshot timeout
+// ---------------------------------------------------------------------------
+
+describe("0.9.1: included snapshot degrades to snapshot_timeout omission on the overall bound", () => {
+  const slowSpec = (): TicketPageSpec => ({
+    url: "https://example.com/",
+    title: "Fake",
+    snapshotText: '- heading "Fake"\n- textbox "User" [ref=e1]\n- button "Go" [ref=e2]',
+    // A slow capture: longer than the shrunk overall bound, shorter than
+    // every inner per-phase bound.
+    ariaSnapshotDelayMs: 300,
+    frames: [
+      {
+        url: "https://example.com/",
+        fields: [
+          { id: "txt", matches: [], tag: "input", type: "text", ref: "e1" },
+          { id: "btn", matches: [], tag: "button", ref: "e2" },
+        ],
+      },
+    ],
+  });
+
+  const makeSession = async () => {
+    const harness = makeHarness(slowSpec());
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    // Shrink the overall snapshot bound so the test does not sleep out the
+    // real 60 s; the slow capture (300 ms) must breach it.
+    setSnapshotOverallTimeoutMsForTests(100);
+    return harness;
+  };
+
+  test("navigate includeSnapshot omits a slow snapshot without failing the navigation", async () => {
+    await makeSession();
+    try {
+      const result = await navigate(SESSION, "https://example.com/", { includeSnapshot: true });
+      // The navigation itself succeeded and the result was still returned.
+      expect(result.url).toBe("https://example.com/");
+      expect(result.title).toBe("Fake");
+      expect(result.snapshot).toBeUndefined();
+      expect(result.snapshotOmitted).toBe("snapshot_timeout");
+      // The omission did not taint the session (deliberate 0.9.1 decision).
+      expect(sessionCount()).toBe(1);
+    } finally {
+      setSnapshotOverallTimeoutMsForTests(null);
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act includeSnapshot omits a slow snapshot without failing the action", async () => {
+    const harness = await makeSession();
+    try {
+      const result = await act(SESSION, { action: "click", ref: "e2", includeSnapshot: true });
+      expect(result.ok).toBe(true);
+      expect(harness.state.actions).toEqual(["click"]);
+      expect(result.snapshot).toBeUndefined();
+      expect(result.snapshotOmitted).toBe("snapshot_timeout");
+      expect(sessionCount()).toBe(1);
+    } finally {
+      setSnapshotOverallTimeoutMsForTests(null);
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batched act includeSnapshot omits a slow snapshot without failing the batch", async () => {
+    await makeSession();
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "fill", ref: "e1", text: "alice" },
+          { action: "click", ref: "e2" },
+        ],
+        includeSnapshot: true,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.actions).toEqual([
+        { action: "fill", ok: true },
+        { action: "click", ok: true },
+      ]);
+      expect(result.snapshot).toBeUndefined();
+      expect(result.snapshotOmitted).toBe("snapshot_timeout");
+      expect(sessionCount()).toBe(1);
+    } finally {
+      setSnapshotOverallTimeoutMsForTests(null);
       await closeSession(SESSION);
     }
   });

@@ -910,10 +910,15 @@ anti-bot stealth contracts:
   because large snapshots bloat agent context (Playwright MCP issue #1304).
   Bounded: the whole result object must fit the session's per-result budget
   (derived from the ops frame cap), with a reserve for the wrapper delta — an
-  over-budget capture is omitted. OMISSION SHAPE: a snapshot failure or
-  oversized capture never fails the host op; the result carries
-  `snapshotOmitted` with a structured reason code (the snapshot pipeline's own
-  code, e.g. `snapshot_blocked_sensitive` / `snapshot_unredactable`,
+  over-budget capture is omitted. The capture also runs under the SAME overall
+  timeout as a standalone snapshot (0.9.1): a slow included snapshot degrades
+  to the omission instead of hanging the host op past the Hub/client
+  deadlines, and (unlike standalone) does not taint the session; the host op
+  already succeeded and the capture is opt-in decoration. OMISSION SHAPE: a
+  snapshot failure or oversized capture never fails the host op; the result
+  carries `snapshotOmitted` with a structured reason code (the snapshot
+  pipeline's own code, e.g. `snapshot_blocked_sensitive` /
+  `snapshot_unredactable`, `snapshot_timeout` for the overall bound,
   `snapshot_too_large` for the budget, `snapshot_failed` as the generic
   fallback). All redaction/reveal/editables gates run exactly as in a
   standalone `browser_snapshot`.

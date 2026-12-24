@@ -2482,8 +2482,22 @@ const SNAPSHOT_CYCLE_RETRY_DELAY_MS = 250;
  * Overall bound for one snapshot() call including all cycle retries — the
  * per-phase bounds alone could stack past the control API's idle timeout.
  * Breaching it taints the session exactly like a wedged single phase.
+ * The same bound caps the opt-in included snapshot on navigate/act (see
+ * captureIncludedSnapshot), where breaching it degrades to a structured
+ * omission instead of tainting.
  */
 const SNAPSHOT_OVERALL_TIMEOUT_MS = 60_000;
+/** Effective overall snapshot bound (test-seam override, see below). */
+let snapshotOverallTimeoutMs = SNAPSHOT_OVERALL_TIMEOUT_MS;
+
+/**
+ * Test seam: override the overall snapshot bound (null restores the
+ * production default). Unit tests shrink it instead of sleeping out the
+ * real 60 s; production behavior is unchanged.
+ */
+export function setSnapshotOverallTimeoutMsForTests(ms: number | null): void {
+  snapshotOverallTimeoutMs = ms ?? SNAPSHOT_OVERALL_TIMEOUT_MS;
+}
 
 /** The result of one capture cycle. */
 interface SnapshotCycleResult {
@@ -2497,7 +2511,7 @@ export async function snapshot(sessionId: string): Promise<SnapshotResult> {
   return withSessionLock(session, () =>
     withTimeout(
       runSnapshot(session, sessionId),
-      SNAPSHOT_OVERALL_TIMEOUT_MS,
+      snapshotOverallTimeoutMs,
       "snapshot timed out",
       "snapshot_timeout",
       () => taintSession(sessionId, "snapshot timeout"),
@@ -2530,6 +2544,25 @@ const INCLUDED_SNAPSHOT_RESERVE_BYTES = 64;
  *
  * UnknownSessionError propagates (a dead session MUST fail the op); every
  * other failure maps to its structured code.
+ *
+ * 0.9.1: the capture is wrapped in the SAME overall bound as a standalone
+ * snapshot (snapshotOverallTimeoutMs). Without it, multi-cycle retries plus
+ * the hidden fallback tier could stack past the bound and hang the host
+ * navigate/act op until the Hub or exclave client deadline destroyed the
+ * whole result. On breach the capture degrades to the structured omission
+ * snapshotOmitted:"snapshot_timeout" and the already-succeeded host op
+ * result is still returned.
+ *
+ * Taint decision (deliberate): unlike standalone snapshot(), breaching the
+ * bound here does NOT taint the session. The included snapshot is opt-in
+ * best-effort decoration on a host op that already succeeded; its
+ * documented contract is that a snapshot problem never fails the host op,
+ * and destroying a healthy session would fail every SUBSEQUENT op over an
+ * optional capture. The standalone taint exists so a late completion cannot
+ * mutate a session the caller already saw FAIL; here the caller saw
+ * success. The late runSnapshot completion remains bounded by the inner
+ * per-phase timeouts (which keep their own wedge-taint semantics); the
+ * agent can retry the capture via a standalone browser_snapshot.
  */
 async function captureIncludedSnapshot(
   session: Session,
@@ -2538,7 +2571,13 @@ async function captureIncludedSnapshot(
 ): Promise<{ snapshot?: string; omitted?: string }> {
   let text: string;
   try {
-    const captured = await runSnapshot(session, sessionId);
+    // Deliberately NO onTimeout taint; see the taint decision above.
+    const captured = await withTimeout(
+      runSnapshot(session, sessionId),
+      snapshotOverallTimeoutMs,
+      "snapshot timed out",
+      "snapshot_timeout",
+    );
     text = captured.snapshot;
   } catch (err) {
     if (err instanceof UnknownSessionError) throw err;
