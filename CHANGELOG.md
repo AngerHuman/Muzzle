@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.3](https://github.com/AngerHuman/Muzzle/compare/v0.8.2...v0.8.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* handle empty-body HTTP error pages and hidden checkbox clicks ([8b652cd](https://github.com/AngerHuman/Muzzle/commit/8b652cdc5c94b0f0aad75de13d3c3473d94aac8f))
+* handle empty-body HTTP error pages and hidden checkbox clicks ([6139f94](https://github.com/AngerHuman/Muzzle/commit/6139f94535e206fea49f60099e5a3ff361307e0e))
+
 ## [0.8.2](https://github.com/AngerHuman/Muzzle/compare/v0.8.1...v0.8.2) (2026-12-24)
 
 
