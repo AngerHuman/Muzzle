@@ -65,7 +65,12 @@ import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { resolveBrowserFill } from "./fill-policy";
 import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
-import { asBrowserServiceError, BrowserService, type BrowserSession } from "./service";
+import {
+  asBrowserServiceError,
+  BrowserService,
+  BrowserServiceError,
+  type BrowserSession,
+} from "./service";
 
 export const BROWSER_METHODS = [
   "browser.open",
@@ -120,7 +125,9 @@ type BrowserErrorCode =
   | "profile_in_use"
   | "profile_unrestorable"
   | "profile_quota_exceeded"
-  | "profile_storage_disabled";
+  | "profile_storage_disabled"
+  | "profile_io"
+  | "navigator_timeout";
 
 // Agent-facing error texts. None of these may contain substrings that MCP
 // client heuristics treat as dead-transport markers (e.g. "session not found",
@@ -181,6 +188,14 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   profile_quota_exceeded:
     "Profile limit reached for this exclave; delete an unused profile with browser_profile_delete first.",
   profile_storage_disabled: "Persistent browser profiles are disabled on this Hub.",
+  // Round-4 finding 7: profile storage IO failures and open/lifecycle
+  // timeouts get stable, actionable texts instead of the generic
+  // navigator_error. Keep in sync with service.ts (STRUCTURED_NAVIGATOR_
+  // ERROR_TEXT / NAVIGATOR_TIMEOUT_MESSAGE); scanned by
+  // server/test/browser-error-messages.test.ts.
+  profile_io:
+    "Persistent browser profile storage failed; retry the open, or delete the profile with browser_profile_delete if it keeps failing.",
+  navigator_timeout: "Navigator request timed out; retry.",
 };
 
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
@@ -295,6 +310,26 @@ function sendErr(
 
 function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcome {
   const mapped = asBrowserServiceError(error);
+  // Round-4 finding 6: a BrowserServiceError carries a Hub-controlled,
+  // context-specific message (constructed in service.ts) that can be more
+  // precise than the shared CODE_MESSAGES text for its code — the profile
+  // delete's "Profile not found." vs the generic not_found "Secret not
+  // found.". When the service error refines the generic text for not_found,
+  // the refined message is what the agent should see; the CODE stays
+  // not_found for client compatibility, and the secret fill/vault not_found
+  // text ("Secret not found.") is untouched (it does not come through this
+  // path). Scoped to not_found deliberately: other service codes either
+  // mirror CODE_MESSAGES or carry reason-style text (browser_disabled)
+  // that must stay in details.reason. Navigator-mapped errors keep the
+  // whitelisted CODE_MESSAGES text.
+  if (
+    error instanceof BrowserServiceError &&
+    mapped.code === "not_found" &&
+    mapped.message !== CODE_MESSAGES.not_found
+  ) {
+    sendOpsError(conn, opId, mapped.code, mapped.message, { reason: mapped.message });
+    return { status: "err", errorCode: mapped.code };
+  }
   return sendErr(conn, opId, mapped.code, { reason: mapped.message });
 }
 
@@ -534,7 +569,8 @@ function buildMethods(
    *
    * A `timeout` error (the navigator is alive but slow) does NOT
    * terminate the session — only `unreachable` (connection failed) does.
-   * The timeout is surfaced as navigator_error so the agent can retry.
+   * The timeout is surfaced as the structured navigator_timeout error
+   * (round-4 finding 7) so the agent can retry.
    */
   const failOp = (ctx: OpContext, session: BrowserSession, error: unknown): OpOutcome => {
     if (error instanceof NavigatorError && error.code === "unreachable") {

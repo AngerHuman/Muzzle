@@ -235,6 +235,34 @@ export const BROWSER_CLOSE_TIMEOUT_MS = 15_000;
 /** How long closeSession waits for in-flight ops before tearing down anyway. */
 export const CLOSE_LOCK_WAIT_MS = 5_000;
 /**
+ * Round-4 finding 1 (observed live on 0.8.0): Firefox buffers persistent-
+ * profile storage writes (localStorage, IndexedDB, cookies) and flushes them
+ * to the user-data dir on a ~5 s cadence. teardownSession used to close the
+ * context immediately and then commit, so a browser_close within ~5 s of the
+ * last write killed the browser before the pending writes reached disk — the
+ * close answered profileSaved:true while the most recent data was lost.
+ * On the clean normal-save path ONLY, teardownSession waits this bounded
+ * grace window BEFORE closing the context so the pending writes flush into
+ * the staging dir. Forced/no-save/taint/expiry/crash paths never wait (they
+ * never save), and a revoked profile skips the wait (its staging dir is
+ * discarded either way). Bounded by the close budget: the Hub's navigator-
+ * client call timeout is 60 s and the context close is capped at
+ * CONTEXT_CLOSE_TIMEOUT_MS (10 s), so the grace cannot push a close past the
+ * Hub deadline.
+ */
+export const PROFILE_FLUSH_GRACE_MS = 6_000;
+/** Effective flush grace window (test-seam override, see below). */
+let profileFlushGraceMs = PROFILE_FLUSH_GRACE_MS;
+
+/**
+ * Test seam: override the profile flush grace window (null restores the
+ * production default). Unit tests use a short override instead of sleeping
+ * out the real 6 s; production behavior is unchanged.
+ */
+export function setProfileFlushGraceMsForTest(ms: number | null): void {
+  profileFlushGraceMs = ms ?? PROFILE_FLUSH_GRACE_MS;
+}
+/**
  * Backstop margin above a Playwright-native timeout. The native timeout
  * aborts the operation inside Playwright; the backstop only fires when the
  * operation is wedged beyond it, and then taints the session (fail-closed).
@@ -591,13 +619,22 @@ export function setProfileStore(store: ProfileStore | null): void {
 }
 
 /**
- * Phase 1: delete a saved profile (Hub-driven cascade / explicit delete).
- * Best-effort — answers false when the store is not configured or the
- * profile is absent. Never throws into the control API.
+ * Phase 1: revoke a saved profile (Hub-driven cascade / explicit delete).
+ * Round-4 finding 3: the revocation is authoritative across a closing
+ * commit race — the profile id is tombstoned in the store before the bytes
+ * are deleted, and the commit/prepare paths refuse a revoked id. Best-effort
+ * — answers false when the store is not configured or the profile is
+ * absent. Never throws into the control API.
  */
 export function deleteSavedProfile(profileId: string): boolean {
   try {
-    return profileStore?.deleteProfile(profileId) ?? false;
+    const store = profileStore;
+    if (store === null) return false;
+    // Round-4 finding 3: revocation is authoritative — revokeProfile records
+    // the tombstone BEFORE deleting the bytes, so an in-flight close commit
+    // is refused in any interleaving (commit-then-delete lets the delete
+    // remove the committed bytes; delete-then-commit is refused).
+    return store.revokeProfile(profileId);
   } catch {
     return false;
   }
@@ -1126,6 +1163,32 @@ async function teardownSession(
     "proxy stop timed out",
     "proxy_stop_timeout",
   ).catch(() => {});
+  // Round-4 finding 1 (live): the flush grace window. Firefox buffers
+  // profile storage writes and flushes them to the user-data dir on a ~5 s
+  // cadence (see PROFILE_FLUSH_GRACE_MS), so on the clean normal-save path
+  // ONLY we wait a bounded grace BEFORE closing the context — otherwise the
+  // close kills the browser before the pending writes reach the staging dir
+  // and the commit would persist a stale tree while answering
+  // profileSaved:true. Forced/no-save/taint/expiry/crash paths never wait
+  // (they never save), and a revoked profile skips the wait (finding 3: its
+  // staging dir is discarded either way).
+  const graceStore = profileStore;
+  if (
+    saveProfile &&
+    session.profileId !== null &&
+    session.profileStagingDir !== null &&
+    graceStore !== null &&
+    !graceStore.isProfileRevoked(session.profileId) &&
+    profileFlushGraceMs > 0
+  ) {
+    logLine({
+      event: "session.profile_flush_grace",
+      sessionId,
+      profileId: session.profileId,
+      graceMs: profileFlushGraceMs,
+    });
+    await delay(profileFlushGraceMs);
+  }
   // Phase 1 persistent profile: the profile is committed ONLY when the
   // context closed cleanly. A close that threw or timed out means the
   // browser may still be alive holding open FDs on the staging dir —
@@ -1158,24 +1221,40 @@ async function teardownSession(
   if (session.profileId !== null && session.profileStagingDir !== null) {
     const store = profileStore;
     if (saveProfile && store !== null && contextClosedCleanly) {
-      try {
-        store.commit(session.profileId, sessionId, {
-          browserVersion: store.browserVersion,
-          fingerprint: session.profileFingerprint ?? {},
-        });
-        profileSaved = true;
-        logLine({ event: "session.profile_saved", sessionId, profileId: session.profileId });
-      } catch (err) {
-        // Fail closed: a profile that cannot be committed cleanly (symlink
-        // planted, IO failure) is never saved — wipe the staging dir so no
-        // session state lingers outside the saved-profile layout.
+      if (store.isProfileRevoked(session.profileId)) {
+        // Round-4 finding 3: the Hub revoked this profile while the close
+        // was in flight (secret/source/exclave cascade or explicit delete).
+        // Refuse the commit — the staging dir is discarded and the close
+        // answers profileSaved:false, so deleted bytes are never resurrected
+        // in any interleaving (the store's own commit check is the second
+        // line of defense behind this one).
         logLine({
-          event: "session.profile_save_failed",
+          event: "session.profile_save_refused",
           sessionId,
           profileId: session.profileId,
-          reason: err instanceof Error ? err.message : String(err),
+          reason: "profile_revoked",
         });
         store.discardStaging(sessionId);
+      } else {
+        try {
+          store.commit(session.profileId, sessionId, {
+            browserVersion: store.browserVersion,
+            fingerprint: session.profileFingerprint ?? {},
+          });
+          profileSaved = true;
+          logLine({ event: "session.profile_saved", sessionId, profileId: session.profileId });
+        } catch (err) {
+          // Fail closed: a profile that cannot be committed cleanly (symlink
+          // planted, IO failure) is never saved — wipe the staging dir so no
+          // session state lingers outside the saved-profile layout.
+          logLine({
+            event: "session.profile_save_failed",
+            sessionId,
+            profileId: session.profileId,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          store.discardStaging(sessionId);
+        }
       }
     } else {
       if (saveProfile && !contextClosedCleanly) {

@@ -457,7 +457,10 @@ describe("ProfileStore staging lifecycle", () => {
     const store = makeStore(rootDir);
     store.prepare("prof-1", "sess-1");
     store.prepare("prof-2", "sess-2");
-    fs.mkdirSync(path.join(rootDir, ".staging", ".new-junk-deadbeef"));
+    // A junk entry that does NOT match the commit temp shape (.new-<id>-<hex>
+    // / .old-<id>-<hex>) — temp-shaped entries have crash-recovery semantics
+    // (see the recovery tests below) and are not plain junk.
+    fs.mkdirSync(path.join(rootDir, ".staging", "stale-junk"));
     store.wipeStaging();
     const staging = path.join(rootDir, ".staging");
     expect(fs.readdirSync(staging)).toEqual([]);
@@ -657,5 +660,216 @@ describe("ProfileStore logging", () => {
     expect(events).toContain("profile.prepared");
     expect(events).toContain("profile.committed");
     expect(events).toContain("profile.deleted");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-4 finding 2: crash recovery for interrupted commits
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds a commit temp entry (.new-<id>-<hex> / .old-<id>-<hex>) under
+ * .staging — the state a crash between the commit renames leaves behind.
+ * The meta defaults to a valid b1 meta; rawMeta overrides it with raw bytes
+ * (corrupt candidate); noProfileDir omits the profile/ dir.
+ */
+function makeTempEntry(
+  rootDir: string,
+  kind: "new" | "old",
+  profileId: string,
+  hex: string,
+  opts: {
+    files?: Record<string, string>;
+    fingerprint?: Record<string, unknown>;
+    rawMeta?: string;
+    noProfileDir?: boolean;
+  } = {},
+): string {
+  const dir = path.join(rootDir, ".staging", `.${kind}-${profileId}-${hex}`);
+  fs.mkdirSync(dir, { recursive: true });
+  if (opts.noProfileDir !== true) {
+    const profileDir = path.join(dir, "profile");
+    fs.mkdirSync(profileDir, { recursive: true });
+    for (const [name, content] of Object.entries(opts.files ?? { "a.txt": "data" })) {
+      fs.writeFileSync(path.join(profileDir, name), content);
+    }
+  }
+  const meta =
+    opts.rawMeta ??
+    JSON.stringify({
+      schemaVersion: PROFILE_SCHEMA_VERSION,
+      browserVersion: "b1",
+      fingerprint: opts.fingerprint ?? { seed: "s" },
+    });
+  fs.writeFileSync(path.join(dir, "meta.json"), meta);
+  return dir;
+}
+
+describe("ProfileStore crash recovery for interrupted commits (round-4 finding 2)", () => {
+  test("old+new with the root absent recovers the completed .new candidate", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    // Crash state: the old profile was moved aside (.old-*) and the fully
+    // built .new-* never got renamed into place; <root>/prof-1 is absent.
+    makeTempEntry(rootDir, "old", "prof-1", "aaaaaaaa", {
+      files: { "old.txt": "old" },
+      fingerprint: { seed: "old" },
+    });
+    makeTempEntry(rootDir, "new", "prof-1", "bbbbbbbb", {
+      files: { "new.txt": "new" },
+      fingerprint: { seed: "new" },
+    });
+    store.wipeStaging();
+    // The .new candidate (fully built before the swap) wins.
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "profile", "new.txt"), "utf8")).toBe("new");
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "old.txt"))).toBe(false);
+    // The other temp entries were cleaned up.
+    expect(fs.readdirSync(path.join(rootDir, ".staging"))).toEqual([]);
+    // No silent fresh-create: prepare restores the recovered fingerprint.
+    const restored = store.prepare("prof-1", "sess-9");
+    expect(restored.status).toBe("restored");
+    expect(restored.fingerprint).toEqual({ seed: "new" });
+  });
+
+  test("only an .old leftover (root absent) is recovered", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    makeTempEntry(rootDir, "old", "prof-1", "cccccccc", {
+      files: { "a.txt": "old-data" },
+      fingerprint: { seed: "old" },
+    });
+    store.wipeStaging();
+    const restored = store.prepare("prof-1", "sess-9");
+    expect(restored.status).toBe("restored");
+    expect(restored.fingerprint).toEqual({ seed: "old" });
+    expect(fs.readFileSync(path.join(restored.stagingDir, "a.txt"), "utf8")).toBe("old-data");
+  });
+
+  test("only a .new leftover (root absent) is recovered", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    makeTempEntry(rootDir, "new", "prof-1", "dddddddd", {
+      files: { "a.txt": "new-data" },
+      fingerprint: { seed: "new" },
+    });
+    store.wipeStaging();
+    const restored = store.prepare("prof-1", "sess-9");
+    expect(restored.status).toBe("restored");
+    expect(restored.fingerprint).toEqual({ seed: "new" });
+  });
+
+  test("stale temp leftovers are removed when the root profile exists", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "saved" });
+    // Leftovers of a completed swap (crash after the new rename, before the
+    // old temp was dropped).
+    makeTempEntry(rootDir, "new", "prof-1", "eeeeeeee", { files: { "x.txt": "x" } });
+    makeTempEntry(rootDir, "old", "prof-1", "ffffffff", { files: { "y.txt": "y" } });
+    store.wipeStaging();
+    // The saved profile is untouched and the temps are gone.
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "profile", "a.txt"), "utf8")).toBe("saved");
+    expect(fs.readdirSync(path.join(rootDir, ".staging"))).toEqual([]);
+    expect(store.prepare("prof-1", "sess-9").status).toBe("restored");
+  });
+
+  test("a corrupt .new candidate falls back to a valid .old candidate", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    makeTempEntry(rootDir, "new", "prof-1", "aaaaaaaa", { rawMeta: "not json{" });
+    makeTempEntry(rootDir, "old", "prof-1", "bbbbbbbb", {
+      files: { "a.txt": "old-data" },
+      fingerprint: { seed: "old" },
+    });
+    store.wipeStaging();
+    // The corrupt .new temp was cleaned up with the recovery.
+    expect(fs.readdirSync(path.join(rootDir, ".staging"))).toEqual([]);
+    const restored = store.prepare("prof-1", "sess-9");
+    expect(restored.status).toBe("restored");
+    expect(restored.fingerprint).toEqual({ seed: "old" });
+  });
+
+  test("no valid candidate fails explicitly: the invalid candidate is restored so prepare refuses (no silent created)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    makeTempEntry(rootDir, "new", "prof-1", "cccccccc", { rawMeta: "not json{" });
+    store.wipeStaging();
+    // The only saved bytes were NOT deleted — the invalid candidate was
+    // renamed into place.
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(true);
+    // prepare refuses loudly (profile_unrestorable) instead of silently
+    // fresh-creating an empty profile under the id.
+    expectStoreError(() => store.prepare("prof-1", "sess-9"), "profile_unrestorable");
+  });
+
+  test("a candidate without a profile/ dir does not validate", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    makeTempEntry(rootDir, "new", "prof-1", "dddddddd", { noProfileDir: true });
+    makeTempEntry(rootDir, "old", "prof-1", "eeeeeeee", {
+      files: { "a.txt": "old-data" },
+      fingerprint: { seed: "old" },
+    });
+    store.wipeStaging();
+    const restored = store.prepare("prof-1", "sess-9");
+    expect(restored.status).toBe("restored");
+    expect(restored.fingerprint).toEqual({ seed: "old" });
+  });
+
+  test("a revoked profile id is never recovered from temp leftovers", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    store.revokeProfile("prof-1"); // tombstone (no saved bytes yet)
+    makeTempEntry(rootDir, "new", "prof-1", "ffffffff", { files: { "a.txt": "data" } });
+    store.wipeStaging();
+    // The revoke intent wins: temps wiped, nothing resurrected.
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    expect(fs.readdirSync(path.join(rootDir, ".staging"))).toEqual([]);
+    expectStoreError(() => store.prepare("prof-1", "sess-9"), "profile_unrestorable");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-4 finding 3: revocation tombstones
+// ---------------------------------------------------------------------------
+
+describe("ProfileStore revocation tombstones (round-4 finding 3)", () => {
+  test("revokeProfile tombstones the id, deletes the bytes, and prepare/commit refuse it", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    expect(store.isProfileRevoked("prof-1")).toBe(false);
+    expect(store.revokeProfile("prof-1")).toBe(true);
+    expect(store.isProfileRevoked("prof-1")).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectStoreError(
+      () => store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: {} }),
+      "profile_unrestorable",
+    );
+  });
+
+  test("commit refuses a revoked id even with a live staging dir (caller discards it)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "a.txt"), "a");
+    store.revokeProfile("prof-1");
+    expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
+      "profile_unrestorable",
+    );
+    // The refused commit never touched the staging dir — the caller
+    // (teardownSession) discards it.
+    expect(fs.existsSync(prepared.stagingDir)).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("revoking an absent profile still tombstones the id", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    expect(store.revokeProfile("prof-1")).toBe(false);
+    expect(store.isProfileRevoked("prof-1")).toBe(true);
+    expectStoreError(() => store.prepare("prof-1", "sess-1"), "profile_unrestorable");
   });
 });

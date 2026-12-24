@@ -172,8 +172,11 @@ setArtifactStore(artifactStore);
 // docker-entrypoint.sh from the camoucat build's version.json) is the version
 // stamped into every saved profile's meta.json; a mismatch on restore makes
 // the profile profile_unrestorable. Empty skips the version check (local dev).
-// Staging leftovers from a hard crash are wiped at startup; the Hub's
-// startup gc-profiles call additionally removes orphaned saved profiles.
+// Staging leftovers from a hard crash are wiped at startup — but commit temp
+// dirs (.new-* / .old-*) are RECOVERED first (profile-store wipeStaging): a
+// crash between the commit renames leaves the only saved bytes there, and
+// recovering them avoids silent profile loss. The Hub's startup gc-profiles
+// call additionally removes orphaned saved profiles.
 const profilesDir = envOptionalPath(process.env.NAVIGATOR_PROFILES_DIR);
 const browserVersion = envOptionalPath(process.env.NAVIGATOR_BROWSER_VERSION) ?? "";
 if (profilesDir !== undefined) {

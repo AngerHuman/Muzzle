@@ -21,6 +21,7 @@ import {
   type CamoucatLaunchOptions,
   closeSession,
   configureBrowserLaunch,
+  deleteSavedProfile,
   gcSavedProfiles,
   killAll,
   NavigatorError,
@@ -28,6 +29,7 @@ import {
   sessionCount,
   setArtifactStore,
   setEgressIngress,
+  setProfileFlushGraceMsForTest,
   setProfileStore,
 } from "./sessions";
 
@@ -99,12 +101,17 @@ beforeEach(() => {
     generateFingerprint: () => FAKE_FINGERPRINT,
   });
   setProfileStore(store);
+  // The production flush grace (6 s, round-4 finding 1) would slow every
+  // save-path close past the test timeout; existing tests run with the grace
+  // disabled and the dedicated grace tests set their own short override.
+  setProfileFlushGraceMsForTest(0);
 });
 
 afterEach(async () => {
   await killAll().catch(() => {});
   configureBrowserLaunch({});
   setProfileStore(null);
+  setProfileFlushGraceMsForTest(null);
   rmSync(profilesDir, { recursive: true, force: true });
 });
 
@@ -619,5 +626,161 @@ describe("startup orphan GC protects live sessions (Phase 1)", () => {
     expect(removed.removedProfiles).toEqual([PROFILE_ID]);
     expect(fs.existsSync(savedProfileDir())).toBe(false);
     expect(fs.existsSync(stagingDir("bs_orphan-session"))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-4 finding 1: the profile flush grace window
+// ---------------------------------------------------------------------------
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+describe("profile flush grace before context close (round-4 finding 1)", () => {
+  test("the normal save path waits for the flush grace BEFORE closing the context", async () => {
+    // Firefox flushes buffered storage writes (localStorage/IndexedDB/
+    // cookies) to the user-data dir on a ~5 s cadence; the save path must
+    // hold the browser open for the grace window so the pending writes land
+    // in the staging dir before context.close() kills it.
+    setProfileFlushGraceMsForTest(500);
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const closing = closeSession("bs_profile-test-1", { saveProfile: true });
+    // Mid-grace the context must still be open (the browser is holding still
+    // so Firefox can flush), and the close must not have completed.
+    await sleep(150);
+    expect(controls.contextClosed).toBe(false);
+    const result = await closing;
+    expect(result.profileSaved).toBe(true);
+    expect(controls.contextClosed).toBe(true);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(500);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
+  });
+
+  test("a forced close (saveProfile:false) does not wait for the grace", async () => {
+    setProfileFlushGraceMsForTest(5_000);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: false });
+    expect(result.profileSaved).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_500);
+  });
+
+  test("an immediate revoke does not wait for the grace", async () => {
+    setProfileFlushGraceMsForTest(5_000);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { immediateRevoke: true });
+    expect(result.profileSaved).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_500);
+  });
+
+  test("an absent saveProfile flag does not wait for the grace (fail closed)", async () => {
+    setProfileFlushGraceMsForTest(5_000);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1");
+    expect(result.profileSaved).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_500);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-4 finding 3: profile revocation is authoritative across a closing
+// commit race (navigator side)
+// ---------------------------------------------------------------------------
+
+describe("profile revocation refuses a late commit (round-4 finding 3)", () => {
+  test("delete-then-close: the commit is refused, nothing is resurrected", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    // The Hub revokes the profile (cascade / explicit delete) BEFORE the
+    // close commits.
+    expect(deleteSavedProfile(PROFILE_ID)).toBe(false); // no saved bytes yet
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(false);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+  });
+
+  test("a revoke landing mid-close (during the flush grace) still prevents resurrection", async () => {
+    // Session one saves a profile; session two restores it and is closing
+    // (save path, inside the flush grace) when the Hub's cascade delete
+    // arrives. The in-flight commit must be refused — the deleted bytes must
+    // not come back.
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// session data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
+
+    setProfileFlushGraceMsForTest(500);
+    await openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID }));
+    const closing = closeSession("bs_profile-test-2", { saveProfile: true });
+    await sleep(150); // inside the grace window, before context.close
+    expect(deleteSavedProfile(PROFILE_ID)).toBe(true); // bytes deleted + tombstoned
+    const result = await closing;
+    expect(result.profileSaved).toBe(false);
+    // No resurrection: the saved profile dir stays deleted.
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-2"))).toBe(false);
+  });
+
+  test("a revoked profile id cannot be opened (prepare refuses it)", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(deleteSavedProfile(PROFILE_ID)).toBe(true);
+    // An in-flight open that reaches prepare() after the revoke fails closed
+    // instead of launching deleted bytes or fresh-creating under the id.
+    await expect(
+      openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID })),
+    ).rejects.toMatchObject({ code: "profile_unrestorable" });
+    expect(sessionCount()).toBe(0);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+  });
+
+  test("a normal close still saves and answers profileSaved:true when nothing was revoked", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
   });
 });
