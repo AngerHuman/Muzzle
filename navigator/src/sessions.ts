@@ -1983,6 +1983,7 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
         capturedNavigation !== undefined &&
         capturedNavigation.status >= 400 &&
         (message.includes("NS_ERROR_NET_EMPTY_RESPONSE") ||
+          message.includes("NS_ERROR_NET_ERROR_RESPONSE") ||
           message.includes("ERR_HTTP_RESPONSE_CODE_FAILURE"));
       if (emptyHttpError) {
         httpStatus = capturedNavigation?.status;

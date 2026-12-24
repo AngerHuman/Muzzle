@@ -115,6 +115,8 @@ export interface BrowserNavigateResult {
   title: string;
   /** Challenge state of the final page; absent on older Hubs. */
   challenge?: BrowserChallengeState;
+  /** HTTP status of the main-frame response when available; absent on older Hubs. */
+  httpStatus?: number;
 }
 
 export interface BrowserSnapshotResult {
