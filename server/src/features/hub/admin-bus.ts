@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { AdminEvent } from "@muzzle/protocol";
+import { ADMIN_EVENT_MAX_BYTES } from "@muzzle/protocol/admin";
 import { listExclaves } from "../exclaves";
 import { matchesLogFilter, type OpLogRecord } from "../logs";
 import { listSessions } from "../sessions";
@@ -12,13 +13,6 @@ import {
 } from "./admin-requests";
 import type { AdminChannel } from "./ports";
 import type { Presence } from "./presence";
-
-/**
- * Events larger than the admin WS frame cap are dropped by `broadcast`
- * (F63) instead of failing the send and evicting the channel. Matches the
- * transport's inbound `maxPayloadLength`.
- */
-const ADMIN_EVENT_MAX_BYTES = 65_536;
 
 /** Per-channel admin bookkeeping: liveness, the resync floor, the log tail. */
 interface AdminState {

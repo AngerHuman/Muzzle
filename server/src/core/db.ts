@@ -715,6 +715,20 @@ function purgeLegacyUpdateFetchOpsLog(db: Database): void {
   }
 }
 
+/**
+ * True when a thrown value is a SQLite constraint violation of the given kind.
+ * bun:sqlite surfaces these as plain Errors whose message names the constraint
+ * ("UNIQUE constraint failed: …", "FOREIGN KEY constraint failed"), so features
+ * match on the message — this is the one shared matcher instead of per-feature
+ * `.includes("… constraint failed")` copies.
+ */
+export function isSqliteConstraintError(
+  error: unknown,
+  kind: "UNIQUE" | "FOREIGN KEY" | "CHECK",
+): boolean {
+  return error instanceof Error && error.message.includes(`${kind} constraint failed`);
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });

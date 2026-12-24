@@ -45,16 +45,12 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   chownSync,
-  closeSync,
   existsSync,
-  fsyncSync,
   mkdirSync,
-  openSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
-  writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
@@ -69,6 +65,7 @@ import {
 import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { type Config, getConfig } from "../config";
+import { writeAtomicRootOwned } from "./atomic-write";
 import { ensureHostState } from "./host-state";
 import { mintExecdDownloadTokenOverMtls } from "./mtls-mint";
 import {
@@ -81,7 +78,7 @@ import {
   type SudoGatePaths,
 } from "./paths";
 import { assertTrustedSource, checkRuntimeDir, RUNTIME_DIR_MODE } from "./self-install";
-import { type AgentUser, resolveAgentUser } from "./user";
+import { type AgentUser, parseGroup, resolveAgentUser } from "./user";
 
 export const SUDO_GATE_USAGE = `muzzle-mcp --sudo-gate — one-command host setup for the Muzzle sudo gate
 
@@ -288,27 +285,6 @@ export function redactToken(line: string): string {
   return line.replace(/exd_[0-9a-f]{16,}/g, "exd_<redacted>");
 }
 
-/** Writes `bytes` to `path` atomically as `mode root:root`. */
-function writeRootOwned(path: string, bytes: string | Uint8Array, mode: number): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o755 });
-  const temp = `${path}.tmp-${process.pid}`;
-  const fd = openSync(temp, "w", mode);
-  try {
-    if (typeof bytes === "string") writeSync(fd, bytes);
-    else writeSync(fd, bytes);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  chmodSync(temp, mode);
-  try {
-    chownSync(temp, 0, 0);
-  } catch {
-    // Non-root tests: the file is still written, ownership stays as-is.
-  }
-  renameSync(temp, path);
-}
-
 /** The production command runner: no shell, inherited `PATH`, captured output. */
 const defaultExec: ExecFn = (argv) => {
   const proc = Bun.spawnSync(argv, {
@@ -459,7 +435,7 @@ function installExecd(options: {
   // replaces anything, so a corrupt download never overwrites a working host.
   const staged = `${options.paths.execdBinary}.new-${process.pid}`;
   mkdirSync(dirname(options.paths.execdBinary), { recursive: true, mode: 0o755 });
-  writeRootOwned(staged, options.artifact.bytes, 0o755);
+  writeAtomicRootOwned(staged, options.artifact.bytes, { mode: 0o755 });
   try {
     const reported = options.exec([staged, "--version"]);
     if (reported.status !== 0) {
@@ -597,7 +573,9 @@ async function ensureGrantKeys(options: {
         "Copy the file from the Console (Host setup) and retry.",
     );
   }
-  writeRootOwned(options.paths.grantKeys, raw.endsWith("\n") ? raw : `${raw}\n`, 0o644);
+  writeAtomicRootOwned(options.paths.grantKeys, raw.endsWith("\n") ? raw : `${raw}\n`, {
+    mode: 0o644,
+  });
   options.log(`grant-keys.json — installed ${options.paths.grantKeys} (${kids.length} key(s))`);
   return { action: "installed", kids };
 }
@@ -641,19 +619,13 @@ function ensureSocketGroup(options: {
       return "";
     }
   };
+  // The shared parseGroup (./user.ts, itself the @muzzle/protocol/os-accounts
+  // parser) instead of a hand-rolled line scan: a malformed group row is
+  // skipped, so a corrupt /etc/group fails loudly at groupadd below instead of
+  // being read as a healthy membership list.
   const groupLine = (text: string): { members: string[] } | null => {
-    for (const line of text.split("\n")) {
-      const fields = line.split(":");
-      if (fields[0] === EXECD_SOCKET_GROUP) {
-        return {
-          members: (fields[3] ?? "")
-            .split(",")
-            .map((member) => member.trim())
-            .filter((member) => member.length > 0),
-        };
-      }
-    }
-    return null;
+    const row = parseGroup(text).find((group) => group.name === EXECD_SOCKET_GROUP);
+    return row === undefined ? null : { members: row.members };
   };
 
   let current = groupLine(read());
@@ -728,7 +700,7 @@ function applyService(options: {
     ? readFileSync(options.paths.unit, "utf8")
     : null;
   const unitChanged = previousUnit !== unit;
-  writeRootOwned(options.paths.unit, unit, 0o644);
+  writeAtomicRootOwned(options.paths.unit, unit, { mode: 0o644 });
   options.log(`unit — wrote ${options.paths.unit}`);
 
   const reload = options.exec(["systemctl", "daemon-reload"]);

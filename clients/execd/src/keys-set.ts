@@ -37,7 +37,7 @@ import {
 import { dirname } from "node:path";
 import { grantKeysJson } from "@muzzle/protocol/daemon-unit";
 import { loadGrantKeys } from "./config";
-import type { ExecFn } from "./status";
+import { defaultExec, type ExecFn } from "./status";
 
 export interface KeysSetOptions {
   /** `keys set <path>` — the candidate file to install. */
@@ -55,7 +55,18 @@ export interface KeysSetDeps {
   enforcePermissions?: boolean;
 }
 
-/** Writes `bytes` to `path` atomically as `0644 root:root`, fsyncing both. */
+/**
+ * Writes `bytes` to `path` atomically as `0644 root:root`, fsyncing both.
+ *
+ * Deliberately a LOCAL copy (SSOT F18 remainder): the repo boundary contract
+ * (scripts/check-boundaries.test.ts) keeps every `@muzzle/protocol` subpath
+ * runtime-pure — no `node:` imports, so the web console can import any of
+ * them — and the two client packages must not link each other (the root
+ * executor never links the agent). No legal single owner exists without a new
+ * package, so the executor keeps this copy; `clients/basic/src/sudo-gate/
+ * atomic-write.ts` holds the agent-side one. Any durability fix must land in
+ * both.
+ */
 export function writeAtomicRootOwned(path: string, bytes: string, mode = 0o644): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o755 });
   const temp = `${path}.tmp-${process.pid}`;
@@ -87,20 +98,6 @@ export function writeAtomicRootOwned(path: string, bytes: string, mode = 0o644):
     // Directory fsync is best-effort (some filesystems refuse a read-only fd).
   }
 }
-
-const defaultExec: ExecFn = (argv) => {
-  const proc = Bun.spawnSync(argv, {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" },
-  });
-  return {
-    status: proc.exitCode ?? 1,
-    stdout: proc.stdout.toString(),
-    stderr: proc.stderr.toString(),
-  };
-};
 
 /**
  * Validates → writes → reloads. Every failure is one actionable line; the

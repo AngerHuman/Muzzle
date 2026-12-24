@@ -2,18 +2,24 @@
  * Every path the ops commands (`status`, `keys set`, `uninstall`) look at, in
  * one object — the root-executor half of the installer's `SudoGatePaths`.
  *
- * Three of them are imported from the contract modules rather than re-typed:
- * the unit path (`@muzzle/protocol/daemon-unit`), the host state file
- * (`@muzzle/protocol/host-state`) and the socket (`@muzzle/protocol/execd`).
- * The rest are literals here because nothing else in `clients/execd` needs
- * them, and the installer's copy in `clients/basic/src/sudo-gate/paths.ts`
- * lives in a package this binary must not depend on (the executor is the small,
- * root-only side; it never links the agent).
+ * Six of them are imported from the contract modules rather than re-typed:
+ * the unit path, binary path, config directory and grant-keys file
+ * (`@muzzle/protocol/daemon-unit`), the host state file
+ * (`@muzzle/protocol/host-state`) and the socket (`@muzzle/protocol/execd`) —
+ * the same constants the installer in `clients/basic/src/sudo-gate/paths.ts`
+ * imports, so the two packages cannot drift. The remaining literals are
+ * OS-standard file locations (`/etc/passwd`, `/etc/sudoers`, …) or
+ * executor-only paths nothing else shares.
  *
  * Reading these paths is all `status` does — no file here is written by it.
  */
 
-import { EXECD_UNIT_PATH } from "@muzzle/protocol/daemon-unit";
+import {
+  EXECD_BINARY_PATH,
+  EXECD_CONFIG_DIR,
+  EXECD_GRANT_KEYS_PATH,
+  EXECD_UNIT_PATH,
+} from "@muzzle/protocol/daemon-unit";
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
 
@@ -48,10 +54,10 @@ export interface ExecdPaths {
 
 /** What a host installed by `sudo ./muzzle-mcp --sudo-gate` looks like. */
 export const EXECD_PATHS: ExecdPaths = {
-  binary: "/usr/local/sbin/muzzle-execd",
+  binary: EXECD_BINARY_PATH,
   unit: EXECD_UNIT_PATH,
-  configDir: "/etc/muzzle",
-  grantKeys: "/etc/muzzle/grant-keys.json",
+  configDir: EXECD_CONFIG_DIR,
+  grantKeys: EXECD_GRANT_KEYS_PATH,
   stateDir: "/var/lib/muzzle-execd",
   hostState: DEFAULT_HOST_STATE_PATH,
   socket: DEFAULT_EXECD_SOCKET_PATH,

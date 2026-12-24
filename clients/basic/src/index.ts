@@ -19,17 +19,7 @@ import {
 } from "./mcp";
 import { isSudoGateInvocation, runSudoGate } from "./sudo-gate";
 import { Tool } from "./tools";
-import {
-  BrowserActTool,
-  BrowserCloseTool,
-  BrowserFillSecretTool,
-  BrowserNavigateTool,
-  BrowserOpenTool,
-  BrowserProfileDeleteTool,
-  BrowserProfilesListTool,
-  BrowserScreenshotTool,
-  BrowserSnapshotTool,
-} from "./tools/browser";
+import { BROWSER_TOOLS } from "./tools/browser";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
 import { GetPlainSecretTool } from "./tools/plain";
@@ -228,17 +218,11 @@ function getState() {
       new ListSecretsTool(api),
       new InjectSecretTool(api),
       // Browser tools are always listed (static catalog, like the secrets
-      // tools). A Hub without the browser.* capabilities rejects the calls
-      // locally; a disabled feature answers browser_disabled. Fail-closed.
-      new BrowserOpenTool(api),
-      new BrowserNavigateTool(api),
-      new BrowserSnapshotTool(api),
-      new BrowserActTool(api),
-      new BrowserFillSecretTool(api),
-      new BrowserScreenshotTool(api),
-      new BrowserCloseTool(api),
-      new BrowserProfilesListTool(api),
-      new BrowserProfileDeleteTool(api),
+      // tools), instantiated from the shared BROWSER_TOOLS catalog so the
+      // listed set cannot drift from the tool definitions. A Hub without the
+      // browser.* capabilities rejects the calls locally; a disabled feature
+      // answers browser_disabled. Fail-closed.
+      ...BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(api)),
     ];
     // Linux-only: every other platform has no executor socket, so the tool
     // is absent from `tools/list` entirely and the catalog stays static.

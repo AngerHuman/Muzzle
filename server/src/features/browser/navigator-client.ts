@@ -22,13 +22,19 @@
 import type { BrowserActAction } from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE, type MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
+import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
+  IsArrayOf,
   IsBoolean,
+  IsIn,
+  IsNullable,
+  IsNumber,
   IsOptional,
   IsString,
   Matches,
   STRICT_VALIDATE_OPTIONS,
   Validator,
+  type ValidatorClass,
 } from "@muzzle/validator";
 import { isRecord } from "../../core/validation";
 
@@ -151,11 +157,12 @@ export interface NavigatorScreenshotArtifact {
 }
 
 /**
- * Session id path-segment shape (mirrors the navigator's SessionPathDto).
+ * Session id path-segment shape — the shared @muzzle/protocol/wire-shapes
+ * ID_SEGMENT_RE (the navigator's SessionPathDto imports the same constant).
  * Alnum-first: a leading dot would make "."/".." valid path segments.
  * Minted session ids (bs_<uuid>) start alphanumeric.
  */
-const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SESSION_ID_RE = ID_SEGMENT_RE;
 
 class SessionIdPathDto extends Validator {
   @Matches(SESSION_ID_RE)
@@ -182,6 +189,144 @@ class NavigatorCloseAnswerDto extends Validator {
   @IsBoolean()
   @IsOptional()
   profileSaved?: boolean;
+}
+
+/**
+ * F14: shared guard for the nested `challenge` object — the validator has no
+ * nested-DTO decorator, so challenge-bearing answers check it after the
+ * enclosing DTO parse. Fail-closed: anything outside the documented shape
+ * (including `detected: true, kind: null` UNVERIFIABLE, which IS valid) is
+ * rejected rather than cast.
+ */
+export function isNavigatorChallengeState(value: unknown): value is NavigatorChallengeState {
+  if (!isRecord(value)) return false;
+  if (typeof value.detected !== "boolean") return false;
+  const kind = value.kind;
+  return kind === null || kind === "cloudflare" || kind === "anubis" || kind === "generic";
+}
+
+/**
+ * F14 response DTOs for the navigator control API. All use the DEFAULT
+ * (tolerant) validate options: a newer navigator may add fields this client
+ * does not know — they are stripped, not rejected, so version skew stays
+ * compatible — while a malformed KNOWN field fails the parse closed
+ * (malformed_response) instead of flowing on as an unchecked `as T` cast.
+ */
+class NavigatorHealthDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsNumber()
+  @IsOptional()
+  sessions?: number;
+
+  @IsString()
+  @IsOptional()
+  version?: string;
+}
+
+class NavigatorOpenAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  sessionId: string;
+
+  @IsIn(["created", "restored"])
+  @IsOptional()
+  profileStatus?: "created" | "restored";
+}
+
+class NavigatorNavigateAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  url: string;
+
+  @IsString()
+  title: string;
+
+  @IsNumber()
+  @IsOptional()
+  httpStatus?: number;
+}
+
+class NavigatorSnapshotAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  snapshot: string;
+}
+
+class NavigatorUrlAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  url: string;
+}
+
+class NavigatorActAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  url: string;
+
+  @IsString()
+  @IsNullable()
+  title: string | null;
+
+  @IsBoolean()
+  urlChanged: boolean;
+}
+
+class NavigatorFillSecretAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsArrayOf("string")
+  filled: string[];
+
+  @IsIn(["filled", "no_form", "challenge"])
+  status: NavigatorFillStatus;
+}
+
+class NavigatorScreenshotAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  imageBase64: string;
+
+  @IsString()
+  mimeType: string;
+}
+
+class NavigatorDeletedAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsBoolean()
+  deleted: boolean;
+}
+
+class NavigatorRemovedAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsNumber()
+  removed: number;
+}
+
+class NavigatorRevokedAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsNumber()
+  revoked: number;
 }
 
 export interface NavigatorHealth {
@@ -246,12 +391,12 @@ export class NavigatorClient {
     }
   }
 
-  private async call<T>(
+  private async call(
     method: string,
     path: string,
     body?: unknown,
     timeoutMs = this.timeoutMs,
-  ): Promise<T> {
+  ): Promise<unknown> {
     this.assertTransportAllowed();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -282,7 +427,7 @@ export class NavigatorClient {
             : `navigator answered ${response.status}`;
         throw new NavigatorError(message, response.status, code);
       }
-      return parsed as T;
+      return parsed;
     } catch (error) {
       if (error instanceof NavigatorError) throw error;
       // Distinguish timeout from unreachable. An AbortError from our
@@ -300,29 +445,113 @@ export class NavigatorClient {
   }
 
   /**
+   * F14: DTO-validated call. The successful answer must parse against the
+   * response DTO (tolerant options — unknown keys are stripped for version
+   * skew); a malformed known field fails closed with malformed_response
+   * instead of reaching callers as an unchecked cast.
+   */
+  private async callDto<T>(
+    dto: ValidatorClass<T>,
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs?: number,
+  ): Promise<T> {
+    const raw = await this.call(method, path, body, timeoutMs);
+    const parsed = dto.validate<T>(isRecord(raw) ? raw : {});
+    if (!parsed.ok) {
+      throw new NavigatorError(
+        "navigator answered a malformed response",
+        502,
+        "malformed_response",
+      );
+    }
+    return parsed.value;
+  }
+
+  /**
    * Health probe with a short cap: a stopped navigator can blackhole the
    * connection (no RST on an internal network), and the periodic health
    * timer must detect the loss quickly to mark sessions terminated.
+   * F06: the answer is DTO-validated and `ok === true` is REQUIRED — a 200
+   * answer that is malformed or reports ok=false throws, so the Hub's
+   * periodic probe can never accept a non-healthy navigator as healthy.
    */
-  health(): Promise<NavigatorHealth> {
-    return this.call<NavigatorHealth>("GET", "/health", undefined, Math.min(this.timeoutMs, 5000));
+  async health(): Promise<NavigatorHealth> {
+    const answer = await this.callDto(
+      NavigatorHealthDto,
+      "GET",
+      "/health",
+      undefined,
+      Math.min(this.timeoutMs, 5000),
+    );
+    if (answer.ok !== true) {
+      throw new NavigatorError("navigator reported ok=false on /health", 502, "unhealthy");
+    }
+    return {
+      ok: true,
+      sessions: answer.sessions ?? 0,
+      version: answer.version ?? "unknown",
+    };
   }
 
-  openSession(
+  async openSession(
     input: NavigatorSessionOpen,
     timeoutMs?: number,
   ): Promise<{ ok: boolean; sessionId: string; profileStatus?: "created" | "restored" }> {
-    return this.call("POST", "/sessions", input, timeoutMs);
+    const answer = await this.callDto(
+      NavigatorOpenAnswerDto,
+      "POST",
+      "/sessions",
+      input,
+      timeoutMs,
+    );
+    return answer.profileStatus !== undefined
+      ? { ok: answer.ok, sessionId: answer.sessionId, profileStatus: answer.profileStatus }
+      : { ok: answer.ok, sessionId: answer.sessionId };
   }
 
-  navigate(sessionId: string, url: string): Promise<{ ok: boolean } & NavigatorNavigateResult> {
-    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, { url });
+  async navigate(
+    sessionId: string,
+    url: string,
+  ): Promise<{ ok: boolean } & NavigatorNavigateResult> {
+    const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, {
+      url,
+    });
+    const record = isRecord(raw) ? raw : {};
+    const parsed = NavigatorNavigateAnswerDto.validate(record);
+    const challenge = record.challenge;
+    if (!parsed.ok || !isNavigatorChallengeState(challenge)) {
+      throw new NavigatorError(
+        "navigator answered a malformed navigate answer",
+        502,
+        "malformed_response",
+      );
+    }
+    return {
+      ok: parsed.value.ok,
+      url: parsed.value.url,
+      title: parsed.value.title,
+      challenge,
+      ...(parsed.value.httpStatus !== undefined ? { httpStatus: parsed.value.httpStatus } : {}),
+    };
   }
 
-  snapshot(
+  async snapshot(
     sessionId: string,
   ): Promise<{ ok: boolean; snapshot: string; challenge: NavigatorChallengeState }> {
-    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {});
+    const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {});
+    const record = isRecord(raw) ? raw : {};
+    const parsed = NavigatorSnapshotAnswerDto.validate(record);
+    const challenge = record.challenge;
+    if (!parsed.ok || !isNavigatorChallengeState(challenge)) {
+      throw new NavigatorError(
+        "navigator answered a malformed snapshot answer",
+        502,
+        "malformed_response",
+      );
+    }
+    return { ok: parsed.value.ok, snapshot: parsed.value.snapshot, challenge };
   }
 
   /**
@@ -331,22 +560,68 @@ export class NavigatorClient {
    * trusted — the live URL is fetched fresh from the navigator.
    */
   getCurrentUrl(sessionId: string): Promise<{ ok: boolean; url: string }> {
-    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/url`, {});
+    return this.callDto(
+      NavigatorUrlAnswerDto,
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/url`,
+      {},
+    );
   }
 
   act(sessionId: string, act: NavigatorAct): Promise<{ ok: boolean } & NavigatorActResult> {
-    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/act`, act);
+    return this.callDto(
+      NavigatorActAnswerDto,
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/act`,
+      act,
+    );
   }
 
-  fillSecret(
+  async fillSecret(
     sessionId: string,
     fill: NavigatorFillSecret,
   ): Promise<{ ok: boolean } & NavigatorFillSecretResult> {
-    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/fill-secret`, fill);
+    const raw = await this.call(
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/fill-secret`,
+      fill,
+    );
+    const record = isRecord(raw) ? raw : {};
+    const parsed = NavigatorFillSecretAnswerDto.validate(record);
+    if (!parsed.ok) {
+      throw new NavigatorError(
+        "navigator answered a malformed fill-secret answer",
+        502,
+        "malformed_response",
+      );
+    }
+    // challenge is optional here; when present it must be well-formed.
+    let challenge: NavigatorChallengeState | undefined;
+    if (record.challenge !== undefined) {
+      if (!isNavigatorChallengeState(record.challenge)) {
+        throw new NavigatorError(
+          "navigator answered a malformed fill-secret answer",
+          502,
+          "malformed_response",
+        );
+      }
+      challenge = record.challenge;
+    }
+    return {
+      ok: parsed.value.ok,
+      filled: parsed.value.filled,
+      status: parsed.value.status,
+      ...(challenge !== undefined ? { challenge } : {}),
+    };
   }
 
   screenshot(sessionId: string): Promise<{ ok: boolean } & NavigatorScreenshot> {
-    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/screenshot`, {});
+    return this.callDto(
+      NavigatorScreenshotAnswerDto,
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/screenshot`,
+      {},
+    );
   }
 
   /**
@@ -358,7 +633,7 @@ export class NavigatorClient {
    * Web UI). The answer is DTO-validated — a malformed descriptor fails closed.
    */
   async screenshotArtifact(sessionId: string): Promise<NavigatorScreenshotArtifact> {
-    const raw = await this.call<unknown>(
+    const raw = await this.call(
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/screenshot-artifact`,
       {},
@@ -387,7 +662,7 @@ export class NavigatorClient {
     sessionId: string,
     opts: { saveProfile?: boolean } = {},
   ): Promise<{ ok: boolean; recording?: MediaArtifactDescriptor; profileSaved?: boolean }> {
-    const raw = await this.call<unknown>(
+    const raw = await this.call(
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/close`,
       opts.saveProfile !== undefined ? { saveProfile: opts.saveProfile } : {},
@@ -427,7 +702,11 @@ export class NavigatorClient {
     if (!parsed.ok) {
       throw new NavigatorError("malformed profile id", 0, "bad_request");
     }
-    return this.call("DELETE", `/profiles/${encodeURIComponent(profileId)}`);
+    return this.callDto(
+      NavigatorDeletedAnswerDto,
+      "DELETE",
+      `/profiles/${encodeURIComponent(profileId)}`,
+    );
   }
 
   /**
@@ -436,7 +715,9 @@ export class NavigatorClient {
    * leftovers. Best-effort by the caller.
    */
   gcProfiles(keepProfileIds: readonly string[]): Promise<{ ok: boolean; removed: number }> {
-    return this.call("POST", "/admin/gc-profiles", { keepProfileIds: [...keepProfileIds] });
+    return this.callDto(NavigatorRemovedAnswerDto, "POST", "/admin/gc-profiles", {
+      keepProfileIds: [...keepProfileIds],
+    });
   }
 
   /**
@@ -562,6 +843,6 @@ export class NavigatorClient {
    * by the caller — a navigator restart wipes its own registry anyway.
    */
   revokeStale(hubBootId: string): Promise<{ ok: boolean; revoked: number }> {
-    return this.call("POST", "/admin/revoke-stale", { hubBootId });
+    return this.callDto(NavigatorRevokedAnswerDto, "POST", "/admin/revoke-stale", { hubBootId });
   }
 }

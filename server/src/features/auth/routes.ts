@@ -4,7 +4,7 @@ import { crossOrigin } from "../../core/http/origin";
 import { errorJson, json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
 import { normalizePairingCode, type PairingCodes } from "./pairing";
-import { type Auth, requireAdmin } from "./service";
+import { type Auth, withAdmin } from "./service";
 import type { AdminIdentity, LoginResponse, PairingResponse, SessionResponse } from "./types";
 
 export interface AuthRouteDeps {
@@ -52,12 +52,11 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
   // server banner issues one on startup and rotates it every TTL; `bun run
   // pair` does the same on demand.
   router.add("/api/auth/pair", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, (_req) => {
       const { code, expiresIn } = deps.pairing.issue();
       const body: PairingResponse = { code, expires_in: expiresIn };
       return json(body);
-    },
+    }),
   });
 
   // Redeeming a code is public, because the code is the credential. The
@@ -91,26 +90,24 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
   });
 
   router.add("/api/auth/session", {
-    GET: async (req, ctx) => {
-      const identity = await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, _ctx, identity) => {
       const body: SessionResponse = {
         authenticated: true,
         user: identity.user,
         expiresAt: identity.expiresAt,
       };
       return json(body);
-    },
+    }),
   });
 
   router.add("/api/auth/logout", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, async (req) => {
       const token = deps.auth.sessionTokenFromRequest(req);
       if (token) await deps.auth.deleteSession(token);
       return json({ ok: true }, 200, {
         "set-cookie": deps.auth.clearSessionCookie(req),
       });
-    },
+    }),
   });
 }
 

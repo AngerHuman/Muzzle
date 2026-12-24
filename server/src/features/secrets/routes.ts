@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { AdminEvent } from "@muzzle/protocol";
+import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
-import { type Auth, requireAdmin } from "../auth";
+import { type Auth, withAdmin } from "../auth";
 import {
   createSecret,
   deleteSecret,
@@ -34,26 +35,17 @@ export interface SecretRouteDeps {
    * sessions. Phase 1: updates/deletes also carry the secret KEY so the
    * persistent-profile cascade revokes every profile that filled from it.
    *
-   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
-   * it is declared inline (not imported) so the secrets feature never imports
-   * the browser feature (architecture rule: no cross-feature import cycles) —
-   * the composition root's wiring is the type-checked contract between them.
+   * The scope/callback types are the shared core/browser-policy contract —
+   * imported from core/ (not features/browser) so no cross-feature import
+   * cycle is created; the composition root's wiring is the type-checked
+   * contract between them.
    */
-  onBrowserPolicyChanged?: (
-    scope: {
-      exclaveId?: string;
-      secretKey?: string;
-      sourceId?: string;
-      revokeAllProfiles?: boolean;
-    },
-    reason: string,
-  ) => void | Promise<void>;
+  onBrowserPolicyChanged?: BrowserPolicyChangedCallback;
 }
 
 export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): void {
   router.add("/api/secrets", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, _ctx) => {
       const records = listSecrets(deps.db);
       if (!deps.enrichRecords) return json(records);
       const extras = deps.enrichRecords(records.map((r) => r.id));
@@ -63,20 +55,18 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
           return extra ? { ...r, ...extra } : r;
         }),
       );
-    },
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    }),
+    POST: withAdmin(deps.auth, async (req) => {
       const input = validateSecretCreate(await readJsonObject(req));
       const record = createSecret(deps.db, input);
       deps.events.broadcast({ type: "secret.created", secret: record });
       await deps.onBrowserPolicyChanged?.({}, "secret created");
       return json(record, 201);
-    },
+    }),
   });
 
   router.add("/api/secrets/:id", {
-    PATCH: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    PATCH: withAdmin(deps.auth, async (req, ctx) => {
       const id = decodeParam(ctx.params.id);
       const row = getSecretRow(deps.db, id);
       if (!row) return errorJson("Secret not found.", 404);
@@ -105,13 +95,12 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       // from this secret are revoked); the session scope stays global.
       await deps.onBrowserPolicyChanged?.({ secretKey: row.key }, "secret updated");
       return json(enriched);
-    },
-    DELETE: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    }),
+    DELETE: withAdmin(deps.auth, async (_req, ctx) => {
       const record = deleteSecret(deps.db, decodeParam(ctx.params.id));
       deps.events.broadcast({ type: "secret.deleted", secret: record });
       await deps.onBrowserPolicyChanged?.({ secretKey: record.key }, "secret deleted");
       return empty(204);
-    },
+    }),
   });
 }

@@ -27,7 +27,7 @@
 import { existsSync, rmSync, unlinkSync } from "node:fs";
 import { loadHostState } from "./config";
 import { EXECD_PATHS, type ExecdPaths, installedBinaryPath } from "./paths";
-import type { ExecFn } from "./status";
+import { defaultExec, type ExecFn } from "./status";
 
 export interface UninstallOptions {
   /** Also remove `/etc/muzzle` and `/var/lib/muzzle-execd`. */
@@ -48,21 +48,6 @@ export interface UninstallDeps {
   /** `false` only for tests running as a non-root user (see `config.ts`). */
   enforcePermissions?: boolean;
 }
-
-/** The production command runner: no shell, inherited `PATH`, captured output. */
-const defaultExec: ExecFn = (argv) => {
-  const proc = Bun.spawnSync(argv, {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" },
-  });
-  return {
-    status: proc.exitCode ?? 1,
-    stdout: proc.stdout.toString(),
-    stderr: proc.stderr.toString(),
-  };
-};
 
 export function runUninstall(options: UninstallOptions, deps: UninstallDeps = {}): number {
   const out = deps.out ?? ((line: string) => process.stdout.write(`${line}\n`));

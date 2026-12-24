@@ -1,12 +1,12 @@
 import type { BuildTarget } from "@muzzle/protocol";
+import { SHA256_HEX_LENGTH, SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
 
 export type { BuildExclaveResponse, ExclaveRecord, ExclaveStatus } from "@muzzle/protocol";
 export { BUILD_TARGETS } from "@muzzle/protocol";
 export type { BuildTarget };
 
-/** A sha256 hex digest, as stored and compared for certificates and pins. */
-export const SHA256_HEX_LENGTH = 64;
-export const SHA256_HEX_RE = new RegExp(`^[0-9a-f]{${SHA256_HEX_LENGTH}}$`);
+/** A sha256 hex digest, as stored and compared for certificates and pins — the shared wire shape. */
+export { SHA256_HEX_LENGTH, SHA256_HEX_RE };
 
 export interface ExclavePresence {
   connected: boolean;

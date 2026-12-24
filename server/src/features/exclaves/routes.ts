@@ -1,12 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { basename, join } from "node:path";
+import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import type { ServerConfig } from "../../core/config";
+import { isSqliteConstraintError } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import type { ServerCertificate } from "../../core/tls";
-import { type Auth, requireAdmin } from "../auth";
+import { type Auth, withAdmin } from "../auth";
 import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
 import {
@@ -75,33 +77,21 @@ export interface ExclaveRouteDeps {
    * Awaited by the routes; the composition root never lets it throw into the
    * request path.
    *
-   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
-   * it is declared inline (not imported) so the exclaves feature never
-   * imports the browser feature (architecture rule: no cross-feature import
-   * cycles) — the composition root's wiring is the type-checked contract.
+   * The scope/callback types are the shared core/browser-policy contract —
+   * imported from core/ (not features/browser) so no cross-feature import
+   * cycle is created; the composition root's wiring is the type-checked
+   * contract.
    */
-  onBrowserPolicyChanged?: (
-    scope: {
-      exclaveId?: string;
-      secretKey?: string;
-      sourceId?: string;
-      revokeAllProfiles?: boolean;
-    },
-    reason: string,
-  ) => void | Promise<void>;
+  onBrowserPolicyChanged?: BrowserPolicyChangedCallback;
 }
 
 export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): void {
   router.add("/api/exclaves", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      return json(listExclaves(deps.db, deps.runtime));
-    },
+    GET: withAdmin(deps.auth, (_req, _ctx) => json(listExclaves(deps.db, deps.runtime))),
   });
 
   router.add("/api/exclaves/rotation-status", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       // `pinsHash` = pinsHashOfCerts of the server-pin set embedded in the NEW
       // binaries. With it, safeToRotate requires every exclave to be both fresh
       // AND attested to run a binary carrying that pin set — liveness alone
@@ -129,41 +119,41 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
             upgraded,
           };
         });
-      const safeToRotate = exclaves.every(
+      // The SERVER-CERT rotation policy (distinct from the sudo grant-key
+      // policy in features/sudo/service.ts — see SSOT F07): every exclave must
+      // be LIVE (not stale) and either never attested a pin set (upgraded ===
+      // null) or already attests the expected one. A stale exclave blocks
+      // here because a live dial with the old pins would fail mid-rotation.
+      const serverCertSafeToRotate = exclaves.every(
         (entry) => !entry.stale && (entry.upgraded === null || entry.upgraded),
       );
       return json({
         rotationWindowMs: windowMs,
         expectPinsHash,
-        safeToRotate,
+        safeToRotate: serverCertSafeToRotate,
         exclaves,
       });
-    },
+    }),
   });
 
   router.add("/api/exclaves/build", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      return buildExclave(req, deps);
-    },
+    POST: withAdmin(deps.auth, (req) => buildExclave(req, deps)),
   });
 
   // Self-update (`docs/design/self-update.md`): rebuild one exclave, rebuild the
   // fleet, or put one row back on its previous release. Static `/update-all`
   // wins over `/:id/update` because the router sorts param-less paths first.
   router.add("/api/exclaves/update-all", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, async (_req, _ctx) => {
       const result = await updateAllExclaves(updateDeps(deps));
       // Every rebuilt exclave minted new client credentials.
       await deps.onBrowserPolicyChanged?.({}, "fleet update rotated exclave credentials");
       return json(result);
-    },
+    }),
   });
 
   router.add("/api/exclaves/:id/update", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, async (_req, ctx) => {
       const id = decodeParam(ctx.params.id);
       const record = await updateExclave(updateDeps(deps), id);
       // The update minted a NEW client certificate for this exclave.
@@ -172,12 +162,11 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
         "exclave credentials rotated (update)",
       );
       return json(record);
-    },
+    }),
   });
 
   router.add("/api/exclaves/:id/rollback", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, async (req, ctx) => {
       const id = decodeParam(ctx.params.id);
       // Downgrade is never implicit: a rollback reinstalls a lower version on
       // hosts that already updated, so the operator has to say so.
@@ -195,55 +184,47 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
         "exclave credentials rotated (rollback)",
       );
       return json(record);
-    },
+    }),
   });
 
   router.add("/api/exclaves/:id/release", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       const release = releaseInfo(deps.db, decodeParam(ctx.params.id));
       if (!release) return errorJson("Exclave not found.", 404);
       return json(release);
-    },
+    }),
   });
 
   router.add("/api/exclaves/:id/download", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      return downloadExclave(decodeParam(ctx.params.id), deps);
-    },
+    GET: withAdmin(deps.auth, (_req, ctx) => downloadExclave(decodeParam(ctx.params.id), deps)),
   });
 
   router.add("/api/exclaves/:id/revoke", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, async (_req, ctx) => {
       const record = await revokeExclave(decodeParam(ctx.params.id), deps);
       return json(record);
-    },
+    }),
   });
 
   router.add("/api/exclaves/:id/sessions", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       const id = decodeParam(ctx.params.id);
       const exclave = getExclaveRow(deps.db, id);
       if (!exclave) return errorJson("Exclave not found.", 404);
       return json(listSessions(deps.db, { exclaveId: id }));
-    },
+    }),
   });
 
   router.add("/api/exclaves/:id", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       const record = getExclaveRecord(deps.db, decodeParam(ctx.params.id), deps.runtime);
       if (!record) return errorJson("Exclave not found.", 404);
       return json(record);
-    },
-    DELETE: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    }),
+    DELETE: withAdmin(deps.auth, async (_req, ctx) => {
       await deleteExclave(decodeParam(ctx.params.id), deps);
       return empty(204);
-    },
+    }),
   });
 }
 
@@ -308,7 +289,7 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
     return json(body, 201);
   } catch (error) {
     removeIfPresent(artifactPath);
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+    if (isSqliteConstraintError(error, "UNIQUE")) {
       return errorJson(`An exclave named "${input.name}" already exists.`, 409);
     }
     throw error;

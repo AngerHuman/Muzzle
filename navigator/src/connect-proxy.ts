@@ -52,6 +52,7 @@ import {
   EGRESS_OPEN_STATUS_NO_READY,
   EGRESS_OPEN_STATUS_TIMEOUT,
   EgressOpenError,
+  type EgressOpenErrorCode,
   parseConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
 
@@ -96,7 +97,7 @@ const MAX_HEADER_BYTES = 16 * 1024;
  * Non-EgressOpenError rejections keep the historical 502 Bad Gateway — a
  * codeless openStream failure is a transport-level failure.
  */
-const OPEN_ERROR_STATUS_BY_CODE: Record<string, number> = {
+const OPEN_ERROR_STATUS_BY_CODE: Partial<Record<EgressOpenErrorCode, number>> = {
   policy_denied: 403,
   dial_failed: 502,
   no_ready: EGRESS_OPEN_STATUS_NO_READY,
@@ -117,7 +118,10 @@ const OPEN_ERROR_FALLBACK_STATUS = 502;
 /** Resolve the browser-facing status for an openStream failure. */
 function browserStatusForOpenError(err: unknown): number {
   if (err instanceof EgressOpenError) {
-    return OPEN_ERROR_STATUS_BY_CODE[err.code] ?? OPEN_ERROR_DEFAULT_STATUS;
+    // The wire code is an arbitrary string (the exclave's error header); the
+    // cast only narrows the lookup — a code with no entry answers the safe
+    // default, exactly like an unknown wire code.
+    return OPEN_ERROR_STATUS_BY_CODE[err.code as EgressOpenErrorCode] ?? OPEN_ERROR_DEFAULT_STATUS;
   }
   return OPEN_ERROR_FALLBACK_STATUS;
 }

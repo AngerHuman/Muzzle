@@ -11,6 +11,7 @@
 
 import { type SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
+import { SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
 import { pinsOfPem } from "@muzzle/protocol/x509";
 import { type BunTlsOptions, createBunDialer } from "@muzzle/tunnel/bun";
 import { type ConnectedSocket, type ExclaveDialer, ExclavePinError } from "@muzzle/tunnel/exclave";
@@ -45,7 +46,8 @@ export const DEFAULT_MINT_TIMEOUT_MS = 15_000;
 
 /** The token shape the Hub mints (`exd_` + 64 lowercase hex). */
 const TOKEN_RE = /^exd_[0-9a-f]{64}$/;
-const SHA256_RE = /^[0-9a-f]{64}$/;
+/** sha256 digest shape — the shared @muzzle/protocol/wire-shapes SHA256_HEX_RE. */
+const SHA256_RE = SHA256_HEX_RE;
 
 /** `url` must be token-free: the token rides only the Authorization header. */
 function isTokenFreeUrl(value: unknown): boolean {

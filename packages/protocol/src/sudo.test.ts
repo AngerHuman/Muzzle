@@ -25,7 +25,7 @@ function linuxPosture(overrides: object = {}, os: ExclavePosture["os"] = "linux"
     executor: {
       available: true,
       version: "2.0.0",
-      hostId: "host_1",
+      hostId: "host-0001",
       pinnedGrantKids: ["kid1"],
       callerUid: 1000,
       ...overrides,
@@ -146,6 +146,11 @@ describe("isValidPosture", () => {
     expect(isValidPosture(linuxPosture({ available: "yes" }))).toBe(false);
     expect(isValidPosture(linuxPosture({ version: 7 }))).toBe(false);
     expect(isValidPosture(linuxPosture({ hostId: undefined }))).toBe(false);
+    // The pinned identity carries the shared HOST_ID_RE shape: too short,
+    // wrong alphabet, or too long all fail closed.
+    expect(isValidPosture(linuxPosture({ hostId: "host_1" }))).toBe(false);
+    expect(isValidPosture(linuxPosture({ hostId: "host id!" }))).toBe(false);
+    expect(isValidPosture(linuxPosture({ hostId: "h".repeat(129) }))).toBe(false);
     expect(isValidPosture(linuxPosture({ pinnedGrantKids: "kid1" }))).toBe(false);
     expect(isValidPosture(linuxPosture({ pinnedGrantKids: [1] }))).toBe(false);
     expect(isValidPosture(linuxPosture({ callerUid: "1000" }))).toBe(false);

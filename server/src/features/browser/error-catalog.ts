@@ -1,0 +1,92 @@
+import { COMPOSE_ERROR_MESSAGES } from "../../core/ops";
+
+/**
+ * The single owner of every agent-facing browser error text. Two surfaces
+ * read from this one table so the wording cannot drift between copies:
+ *
+ * - `ops.ts` answers ops frames with `CODE_MESSAGES` (this table, checked
+ *   complete against `BrowserErrorCode` there);
+ * - `service.ts` maps navigator error codes onto the same codes and texts
+ *   (`asBrowserServiceError`), where the text rides the frame's
+ *   `details.reason`.
+ *
+ * None of these texts may contain substrings that MCP client heuristics
+ * treat as dead-transport markers (e.g. "session not found", "connection
+ * closed") — a tool error must never be misread as a transport failure and
+ * trigger a client restart. server/test/browser-error-messages.test.ts scans
+ * every text here against that marker list.
+ *
+ * Contextual refinements (rate-limit counts, "Profile not found.", a
+ * disabled-feature reason) deliberately stay at their construction sites in
+ * service.ts: they ride `details.reason`, never the frame `message`.
+ */
+export const BROWSER_ERROR_MESSAGES = {
+  ...COMPOSE_ERROR_MESSAGES,
+  browser_disabled: "Browser is disabled.",
+  session_not_found: "Browser session is no longer open.",
+  session_terminated: "Browser lost connection to this session; close it and open a new one.",
+  record_video_disabled: "Video recording is disabled on this Hub.",
+  record_video_unavailable:
+    "Video recording is unavailable on the navigator (ffmpeg binary missing).",
+  not_allowed: "Target is not allowed by the browser egress policy.",
+  not_found: "Secret not found.",
+  secret_unsupported: "Secret cannot be used for browser fill.",
+  secret_pending: "Secret is pending metadata from its external source.",
+  human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
+  navigator_error: "Navigator request failed.",
+  // Round-5 finding 3: structured codes for navigator unavailability and
+  // non-profile launch/setup failures.
+  navigator_unavailable: "Navigator is unavailable; retry shortly.",
+  navigator_launch_failed: "Browser launch failed on the navigator; retry the open.",
+  navigator_setup_failed: "Browser session setup failed on the navigator; retry the open.",
+  snapshot_too_large:
+    "Snapshot exceeds the ops frame size budget; try a lighter page or a screenshot instead.",
+  snapshot_timeout: "Snapshot timed out while capturing the page.",
+  screenshot_timeout: "Screenshot timed out while capturing the page.",
+  click_at_out_of_viewport: "Click coordinates are outside the current page viewport.",
+  screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
+  artifact_too_large: "Screenshot exceeds the 2 MiB media artifact limit.",
+  screenshot_blocked_sensitive:
+    "Screenshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a screenshot.",
+  screenshot_unmaskable:
+    "Screenshot refused: a page frame could not be verified for password masking.",
+  snapshot_unredactable:
+    "Snapshot refused: the page's editable content could not be safely cleared for capture.",
+  snapshot_blocked_sensitive:
+    "Snapshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a snapshot.",
+  snapshot_not_settled:
+    "Snapshot is empty because the page did not settle into renderable content; retry shortly.",
+  snapshot_capture_failed: "Snapshot capture failed on the page.",
+  act_timeout:
+    "Browser action timed out; it may already have been applied — take a snapshot before retrying.",
+  act_fill_disabled: "Fill target is disabled or read-only.",
+  act_fill_not_fillable: "Fill target is not a fillable element.",
+  act_dialog_auto_dismissed:
+    "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
+  act_native_shortcut:
+    "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
+  act_native_control:
+    "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
+  fill_cross_origin_target: "Fill target is in a cross-origin frame.",
+  fill_target_unresolvable: "Fill target could not be resolved on the page.",
+  upstream_unavailable: "External secret source is unavailable.",
+  upstream_auth: "External secret source authentication failed.",
+  upstream_timeout: "External secret source timed out.",
+  upstream_rate_limited: "External secret source rate-limited the request.",
+  profile_in_use: "Profile is in use by an open browser session; close that session first.",
+  profile_unrestorable:
+    "Stored browser profile could not be restored; delete it with browser_profile_delete and open a new session.",
+  profile_quota_exceeded:
+    "Profile limit reached for this exclave; delete an unused profile with browser_profile_delete first.",
+  // One text for both the Hub-side (no profile store configured) and the
+  // navigator-reported profile_storage_disabled: the frame message agents see
+  // has always been this ops text; the service's reason text is aligned to it
+  // here so the two surfaces cannot drift.
+  profile_storage_disabled: "Persistent browser profiles are disabled on this Hub.",
+  // Round-4 finding 7: profile storage IO failures and open/lifecycle
+  // timeouts get stable, actionable texts instead of the generic
+  // navigator_error.
+  profile_io:
+    "Persistent browser profile storage failed; retry the open, or delete the profile with browser_profile_delete if it keeps failing.",
+  navigator_timeout: "Navigator request timed out; retry.",
+} as const;

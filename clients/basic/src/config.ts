@@ -3,7 +3,7 @@ import {
   DEFAULT_EXECD_VERSION_ALLOWED,
   EXECD_VERSION_RANGE_RE,
 } from "@muzzle/protocol/execd";
-import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
+import { DEFAULT_EXCLAVE_TCP_PORT, MAX_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
@@ -12,6 +12,7 @@ import {
   IsNotEmpty,
   IsString,
   Matches,
+  Max,
   Min,
   Trim,
   Validator,
@@ -128,8 +129,13 @@ class BaseUrlDto extends Validator {
   baseUrl: string;
 }
 
-/** Exclave TCP port: `Number()` coercion quirks and all, then integer >= 1. */
+/**
+ * Exclave TCP port: `Number()` coercion quirks and all, then an integer in
+ * 1..65535 (the shared protocol MAX_PORT) — a port above 65535 is not a
+ * usable port and must never reach the dialer.
+ */
 class TcpPortDto extends Validator {
+  @Max(MAX_PORT)
   @Min(1)
   @IsInt()
   @CoerceNumber()

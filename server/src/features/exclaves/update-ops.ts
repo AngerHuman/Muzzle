@@ -38,6 +38,8 @@ import type { ServerConfig } from "../../core/config";
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
+  createOpsResponder,
+  dispatchOpFrame,
   type ExclaveOpsDescriptor,
   type ExclaveOpsHandler,
   type OpAuditContext,
@@ -48,11 +50,7 @@ import {
   type OpOutcome,
   type OpsPeer,
   ordinaryAuditRow,
-  parseOpId,
-  sendOpsError,
-  sendOpsOk,
 } from "../../core/ops";
-import { isRecord } from "../../core/validation";
 import { artifactFileFor, manifestFor } from "./update";
 
 class FetchParamsDto extends Validator {
@@ -73,16 +71,14 @@ const UPDATE_ERRORS = {
   not_found: "No artifact is available for this exclave.",
 } as const;
 
-type UpdateErrorCode = keyof typeof UPDATE_ERRORS;
+// The shared responders (core/ops createOpsResponder) over this handler's
+// error table; the aliases keep the call-site signatures, and sendOpOk
+// attaches the audit observation metadata.
+const respond = createOpsResponder(UPDATE_ERRORS);
+const sendOpErr = respond.err;
 
 function sendOpOk(conn: OpsPeer, opId: number, result: unknown, audit?: unknown): OpOutcome {
-  sendOpsOk(conn, opId, result);
-  return { status: "ok", errorCode: null, ...(audit === undefined ? {} : { audit }) };
-}
-
-function sendOpErr(conn: OpsPeer, opId: number | null, code: UpdateErrorCode): OpOutcome {
-  sendOpsError(conn, opId, code, UPDATE_ERRORS[code]);
-  return { status: "err", errorCode: code };
+  return respond.ok(conn, opId, result, audit === undefined ? undefined : { audit });
 }
 
 /** The wire capability list: exactly the methods this handler dispatches. */
@@ -484,6 +480,58 @@ export function createExclaveUpdateOpsHandler(
   // hub's audit recorder), so the in-memory state is shared, never recreated.
   const audit = createUpdateAudit(auditOptions);
 
+  // The tunnel identity is the only authorization input: an exclave can ask
+  // for its own release and nothing else.
+  const methods = {
+    "update.check": async (
+      conn: OpsPeer,
+      opId: number,
+      _params: Record<string, unknown>,
+    ): Promise<OpOutcome> => {
+      const manifest: UpdateManifest | null = await manifestFor({ db }, conn.identity.exclaveId);
+      return sendOpOk(conn, opId, { manifest }, new CheckObservation(manifest));
+    },
+    "update.fetch": async (
+      conn: OpsPeer,
+      opId: number,
+      params: Record<string, unknown>,
+    ): Promise<OpOutcome> => {
+      const exclaveId = conn.identity.exclaveId;
+      const parsed = FetchParamsDto.validate(params);
+      if (!parsed.ok) return sendOpErr(conn, opId, "bad_request");
+
+      const artifact = artifactFileFor(db, exclaveId);
+      if (!artifact) return sendOpErr(conn, opId, "not_found");
+
+      // An offset past the end is not a chunk: it is a client that lost its
+      // place, and answering an empty `eof` chunk would hide that.
+      if (parsed.value.offset >= artifact.sizeBytes) {
+        return sendOpErr(conn, opId, "bad_request");
+      }
+
+      const { chunk, chunkBytes } = await readChunk(
+        artifact.path,
+        artifact.sizeBytes,
+        parsed.value.offset,
+        parsed.value.length,
+      );
+      return sendOpOk(
+        conn,
+        opId,
+        chunk,
+        new FetchChunkObservation(
+          parsed.value.offset,
+          chunk.eof,
+          chunkBytes,
+          artifact.sizeBytes,
+          artifact.version,
+          artifact.sha256,
+          artifact.path,
+        ),
+      );
+    },
+  };
+
   return {
     describe: () => ({
       ...describe(config),
@@ -494,60 +542,15 @@ export function createExclaveUpdateOpsHandler(
     }),
 
     async handle(conn, payload): Promise<OpOutcome> {
-      const opId = parseOpId(payload.opId);
-      try {
-        const method = payload.method;
-        const params = payload.params;
-        if (opId === null || typeof method !== "string" || !isRecord(params)) {
-          return sendOpErr(conn, opId, "bad_request");
-        }
-
-        // The tunnel identity is the only authorization input: an exclave can
-        // ask for its own release and nothing else.
-        const exclaveId = conn.identity.exclaveId;
-
-        if (method === "update.check") {
-          const manifest: UpdateManifest | null = await manifestFor({ db }, exclaveId);
-          return sendOpOk(conn, opId, { manifest }, new CheckObservation(manifest));
-        }
-
-        if (method !== "update.fetch") return sendOpErr(conn, opId, "unknown_op");
-
-        const parsed = FetchParamsDto.validate(params);
-        if (!parsed.ok) return sendOpErr(conn, opId, "bad_request");
-
-        const artifact = artifactFileFor(db, exclaveId);
-        if (!artifact) return sendOpErr(conn, opId, "not_found");
-
-        // An offset past the end is not a chunk: it is a client that lost its
-        // place, and answering an empty `eof` chunk would hide that.
-        if (parsed.value.offset >= artifact.sizeBytes) {
-          return sendOpErr(conn, opId, "bad_request");
-        }
-
-        const { chunk, chunkBytes } = await readChunk(
-          artifact.path,
-          artifact.sizeBytes,
-          parsed.value.offset,
-          parsed.value.length,
-        );
-        return sendOpOk(
-          conn,
-          opId,
-          chunk,
-          new FetchChunkObservation(
-            parsed.value.offset,
-            chunk.eof,
-            chunkBytes,
-            artifact.sizeBytes,
-            artifact.version,
-            artifact.sha256,
-            artifact.path,
-          ),
-        );
-      } catch {
-        return sendOpErr(conn, opId, "server_error");
-      }
+      // The shared dispatch shell (core/ops dispatchOpFrame) over the two
+      // methods this handler dispatches; any defect becomes server_error.
+      return dispatchOpFrame(
+        conn,
+        payload,
+        methods,
+        (c, id, code) => sendOpErr(c, id, code),
+        (handler, admitted) => handler(conn, admitted.opId, admitted.params),
+      );
     },
   };
 }

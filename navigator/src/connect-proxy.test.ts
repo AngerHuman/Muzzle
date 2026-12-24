@@ -195,6 +195,9 @@ describe("connect-proxy open failure status mapping", () => {
       new EgressOpenError("aborted", 499),
       new EgressOpenError("pool_full", 429),
       new EgressOpenError("some_future_code", 418),
+      // A KNOWN code (EGRESS_OPEN_ERROR_CODES) with no map entry still answers
+      // the safe default — the map is a deliberate allowlist, not exhaustive.
+      new EgressOpenError("bad_authority", 400),
     ];
     for (const err of unmapped) {
       openError = err;

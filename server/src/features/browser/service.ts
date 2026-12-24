@@ -28,13 +28,15 @@ import {
   type EgressGrant,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import type { BrowserPolicyChangeScope } from "../../core/browser-policy";
 import type { ServerConfig } from "../../core/config";
 // The source→secret-keys hop lives in the external feature (it owns the
 // secret_bindings table); the browser feature already reads external views
 // (fill-policy.ts), so the import is acyclic.
 import { secretKeysForSource } from "../external";
-import { NavigatorClient, NavigatorError } from "./navigator-client";
+import { BROWSER_ERROR_MESSAGES } from "./error-catalog";
+import { type NavigatorChallengeState, NavigatorClient, NavigatorError } from "./navigator-client";
 import {
   allProfileIds,
   countProfilesByExclave,
@@ -52,11 +54,58 @@ import {
 
 /**
  * Headroom subtracted from the ops frame cap when deriving the per-result
- * budget the navigator enforces for snapshot/screenshot results: the op
- * frame envelope (type/opId/result wrapper) plus the JSON-escaping slope of
- * aria snapshots (newlines and quotes escape to two bytes each).
+ * budget (`maxResultBytes`) the navigator enforces for snapshot/screenshot
+ * results — derived from the actual wire envelope (F11) instead of a fixed
+ * guess. The cap the codec enforces is the `OpResult` wire message body
+ * (`packages/wire/src/messages/ops.ts`): the UTF-8 bytes of
+ * `{"opId":<id>,"result":<R>,"durationMs":<ms>}` (the `type` discriminant is
+ * stripped before encoding). The headroom is the fixed wrapper around the
+ * result payload R:
+ *
+ * - the OpResult envelope: `{"opId":` + up to 10 digits (MAX_OP_ID) +
+ *   `,"result":` + `,"durationMs":` + up to 10 digits + `}`;
+ * - the largest result wrapper (browser.snapshot): `{"snapshot":` +
+ *   `,"challenge":` + the largest challenge-state JSON + `}`.
+ *
+ * The snapshot text itself is measured by the navigator as
+ * utf8ByteLength(JSON.stringify(raw)) against maxResultBytes, so its
+ * JSON-escaping slope (quotes, backslashes, newlines) and multi-byte UTF-8
+ * are already inside the budget — the headroom covers only the fixed
+ * wrapper bytes. server/test/browser-result-budget.test.ts encodes the
+ * worst-case frame and asserts it fits the cap exactly.
  */
-const RESULT_ENVELOPE_HEADROOM_BYTES = 8 * 1024;
+export const RESULT_ENVELOPE_HEADROOM_BYTES = deriveResultEnvelopeHeadroomBytes();
+
+function deriveResultEnvelopeHeadroomBytes(): number {
+  // The OpResult wire body wrapper at the largest opId and a 10-digit duration.
+  const opResultEnvelope =
+    '{"opId":'.length +
+    String(MAX_OP_ID).length +
+    ',"result":'.length +
+    ',"durationMs":'.length +
+    10 +
+    "}".length;
+  // The largest result wrapper: browser.snapshot's keys plus the largest
+  // challenge-state JSON ("cloudflare" is the longest challenge kind).
+  const largestChallenge = JSON.stringify({
+    detected: true,
+    kind: "cloudflare",
+  } satisfies NavigatorChallengeState).length;
+  const snapshotResultWrapper =
+    '{"snapshot":'.length + ',"challenge":'.length + largestChallenge + "}".length;
+  return opResultEnvelope + snapshotResultWrapper;
+}
+
+/**
+ * The per-result budget the Hub hands the navigator for one browser session:
+ * the configured ops frame cap (clamped to the wire cap) minus the derived
+ * envelope headroom, floored at 1 byte so a tiny cap fails closed — every
+ * result refuses with its structured too-large code — instead of a floor
+ * that could exceed the cap and hard-close the tunnel.
+ */
+export function browserMaxResultBytes(opsFrameBytes: number): number {
+  return Math.max(1, Math.min(opsFrameBytes, OP_FRAME_MAX_BYTES) - RESULT_ENVELOPE_HEADROOM_BYTES);
+}
 
 export type BrowserSessionStatus = "active" | "terminated";
 
@@ -103,28 +152,11 @@ export interface ClosedRecording {
 }
 
 /**
- * Phase 1: the scope of a browser-relevant policy/credential change.
- * `exclaveId` scopes SESSION termination (absent = global, the pre-profile
- * behavior); the remaining fields drive the persistent-profile cascade.
+ * Phase 1: the scope of a browser-relevant policy/credential change — the
+ * shared core/browser-policy owner, re-exported here so the feature's public
+ * path keeps working.
  */
-export interface BrowserPolicyChangeScope {
-  exclaveId?: string;
-  /** Revoke every profile that has filled from this secret key. */
-  secretKey?: string;
-  /** Revoke every profile that has filled from a secret bound to this source. */
-  sourceId?: string;
-  /**
-   * Pre-snapshotted secret keys for the source cascade. Used when the
-   * secret_bindings rows are ALREADY gone at cascade time (a force-deleted
-   * source removes its bindings before the policy-change hook runs) — the
-   * route snapshots the keys before the delete and passes them here. When
-   * present it takes precedence over the sourceId lookup (which would
-   * return [] against the deleted bindings).
-   */
-  secretKeys?: string[];
-  /** Revoke every profile in the registry (used sparingly). */
-  revokeAllProfiles?: boolean;
-}
+export type { BrowserPolicyChangeScope } from "../../core/browser-policy";
 
 export interface BrowserServiceDeps {
   config: ServerConfig;
@@ -521,10 +553,7 @@ export class BrowserService {
             // those structured codes through to the agent (see
             // asBrowserServiceError) instead of flattening them to
             // navigator_error.
-            maxResultBytes: Math.max(
-              1024,
-              Math.min(c.opsFrameBytes, OP_FRAME_MAX_BYTES) - RESULT_ENVELOPE_HEADROOM_BYTES,
-            ),
+            maxResultBytes: browserMaxResultBytes(c.opsFrameBytes),
             // Test-only knob for self-signed test targets; default false.
             ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
             // Phase 1: per-session opt-in recordVideo (.webm) capture.
@@ -887,10 +916,7 @@ export class BrowserService {
     if (!db) return;
     const existing = findProfileByName(db, exclaveId, name);
     if (existing !== null && this.isProfileLocked(existing.id)) {
-      throw new BrowserServiceError(
-        "profile_in_use",
-        "Profile is in use by an open browser session; close that session first.",
-      );
+      throw new BrowserServiceError("profile_in_use", BROWSER_ERROR_MESSAGES.profile_in_use);
     }
   }
 
@@ -914,7 +940,7 @@ export class BrowserService {
     if (!db) {
       throw new BrowserServiceError(
         "profile_storage_disabled",
-        "Persistent browser profiles are not enabled on this Hub.",
+        BROWSER_ERROR_MESSAGES.profile_storage_disabled,
       );
     }
     const c = this.deps.config;
@@ -922,10 +948,7 @@ export class BrowserService {
     const existing = findProfileByName(db, exclaveId, name);
     if (existing !== null) {
       if (this.isProfileLocked(existing.id)) {
-        throw new BrowserServiceError(
-          "profile_in_use",
-          "Profile is in use by an open browser session; close that session first.",
-        );
+        throw new BrowserServiceError("profile_in_use", BROWSER_ERROR_MESSAGES.profile_in_use);
       }
       if (existing.expires_at > now) {
         this.claimProfileLock(existing.id, sessionId);
@@ -1102,7 +1125,7 @@ export class BrowserService {
     if (!db) {
       throw new BrowserServiceError(
         "profile_storage_disabled",
-        "Persistent browser profiles are not enabled on this Hub.",
+        BROWSER_ERROR_MESSAGES.profile_storage_disabled,
       );
     }
     const row = findProfileByName(db, exclaveId, name);
@@ -1134,10 +1157,7 @@ export class BrowserService {
           .catch(() => {});
       } else {
         // Registered active session: the delete must fail.
-        throw new BrowserServiceError(
-          "profile_in_use",
-          "Profile is in use by an open browser session; close that session first.",
-        );
+        throw new BrowserServiceError("profile_in_use", BROWSER_ERROR_MESSAGES.profile_in_use);
       }
     }
     this.deleteProfileRow(row.id);
@@ -1264,6 +1284,9 @@ export class BrowserService {
 
   private async checkNavigatorHealth(): Promise<void> {
     try {
+      // F06: health() only RESOLVES when the navigator answered a
+      // DTO-valid /health body with ok === true (a malformed or ok=false
+      // answer throws) — resolving here therefore means genuinely healthy.
       await this.deps.navigator.health();
       this.navigatorHealthy = true;
     } catch {
@@ -1491,135 +1514,58 @@ export class BrowserServiceError extends Error {
 
 /**
  * Agent-actionable navigator codes that keep their structured meaning through
- * the Hub instead of flattening to navigator_error. The message text is
- * Hub-controlled (never the navigator's raw string) and mirrors
- * CODE_MESSAGES in ops.ts; server/test/browser-error-messages.test.ts scans
- * every text against the dead-transport marker list.
+ * the Hub instead of flattening to navigator_error. The mapping is code-only:
+ * the message text comes from the single owned catalog (error-catalog.ts
+ * BROWSER_ERROR_MESSAGES), so this surface and the ops surface cannot drift.
+ * The text is Hub-controlled (never the navigator's raw string — a fixed
+ * whitelist); server/test/browser-error-messages.test.ts scans every text
+ * against the dead-transport marker list.
  */
-const STRUCTURED_NAVIGATOR_ERROR_TEXT: Record<
-  string,
-  { code: BrowserServiceErrorCode; message: string }
-> = {
-  snapshot_too_large: {
-    code: "snapshot_too_large",
-    message:
-      "Snapshot exceeds the ops frame size budget; try a lighter page or a screenshot instead.",
-  },
-  snapshot_timeout: {
-    code: "snapshot_timeout",
-    message: "Snapshot timed out while capturing the page.",
-  },
-  snapshot_unredactable: {
-    code: "snapshot_unredactable",
-    message:
-      "Snapshot refused: the page's editable content could not be safely cleared for capture.",
-  },
-  snapshot_blocked_sensitive: {
-    code: "snapshot_blocked_sensitive",
-    message:
-      "Snapshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a snapshot.",
-  },
-  snapshot_not_settled: {
-    code: "snapshot_not_settled",
-    message:
-      "Snapshot is empty because the page did not settle into renderable content; retry shortly.",
-  },
-  snapshot_capture_failed: {
-    code: "snapshot_capture_failed",
-    message: "Snapshot capture failed on the page.",
-  },
-  screenshot_timeout: {
-    code: "screenshot_timeout",
-    message: "Screenshot timed out while capturing the page.",
-  },
-  click_at_out_of_viewport: {
-    code: "click_at_out_of_viewport",
-    message: "Click coordinates are outside the current page viewport.",
-  },
-  act_timeout: {
-    code: "act_timeout",
-    message:
-      "Browser action timed out; it may already have been applied — take a snapshot before retrying.",
-  },
-  act_fill_disabled: {
-    code: "act_fill_disabled",
-    message: "Fill target is disabled or read-only.",
-  },
-  act_fill_not_fillable: {
-    code: "act_fill_not_fillable",
-    message: "Fill target is not a fillable element.",
-  },
-  act_dialog_auto_dismissed: {
-    code: "act_dialog_auto_dismissed",
-    message:
-      "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
-  },
-  act_native_shortcut: {
-    code: "act_native_shortcut",
-    message:
-      "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
-  },
-  act_native_control: {
-    code: "act_native_control",
-    message:
-      "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
-  },
-  fill_cross_origin_target: {
-    code: "fill_cross_origin_target",
-    message: "Fill target is in a cross-origin frame.",
-  },
-  fill_target_unresolvable: {
-    code: "fill_target_unresolvable",
-    message: "Fill target could not be resolved on the page.",
-  },
+const STRUCTURED_NAVIGATOR_ERROR_CODES: Record<string, BrowserServiceErrorCode> = {
+  snapshot_too_large: "snapshot_too_large",
+  snapshot_timeout: "snapshot_timeout",
+  snapshot_unredactable: "snapshot_unredactable",
+  snapshot_blocked_sensitive: "snapshot_blocked_sensitive",
+  snapshot_not_settled: "snapshot_not_settled",
+  snapshot_capture_failed: "snapshot_capture_failed",
+  screenshot_timeout: "screenshot_timeout",
+  click_at_out_of_viewport: "click_at_out_of_viewport",
+  act_timeout: "act_timeout",
+  act_fill_disabled: "act_fill_disabled",
+  act_fill_not_fillable: "act_fill_not_fillable",
+  act_dialog_auto_dismissed: "act_dialog_auto_dismissed",
+  act_native_shortcut: "act_native_shortcut",
+  act_native_control: "act_native_control",
+  fill_cross_origin_target: "fill_cross_origin_target",
+  fill_target_unresolvable: "fill_target_unresolvable",
   // Phase 1 persistent profiles: the navigator's structured profile codes
   // pass through with Hub-controlled text (a fixed whitelist — arbitrary
-  // navigator strings are never echoed). Keep in sync with CODE_MESSAGES.
-  profile_unrestorable: {
-    code: "profile_unrestorable",
-    message:
-      "Stored browser profile could not be restored; delete it with browser_profile_delete and open a new session.",
-  },
-  profile_storage_disabled: {
-    code: "profile_storage_disabled",
-    message: "Persistent browser profiles are disabled on this navigator.",
-  },
+  // navigator strings are never echoed).
+  profile_unrestorable: "profile_unrestorable",
+  profile_storage_disabled: "profile_storage_disabled",
   // Round-4 finding 7: profile storage IO failures (fingerprint generation,
   // copy, staging unreadable, commit failure) get an actionable Hub-controlled
   // text instead of flattening to the generic navigator_error.
-  profile_io: {
-    code: "profile_io",
-    message:
-      "Persistent browser profile storage failed; retry the open, or delete the profile with browser_profile_delete if it keeps failing.",
-  },
+  profile_io: "profile_io",
   // Round-5 finding 3: the navigator control channel is unreachable (connection
   // refused / DNS failure / socket error) — a stable, actionable code instead
   // of the generic navigator_error. The session-op failOp path still marks the
   // session terminated on unreachable; this mapping covers opens and other
   // non-session-scoped calls.
-  unreachable: {
-    code: "navigator_unavailable",
-    message: "Navigator is unavailable; retry shortly.",
-  },
+  unreachable: "navigator_unavailable",
   // Round-5 finding 3: non-profile launch/setup failures get stable codes
   // instead of flattening to the generic navigator_error.
-  launch_failed: {
-    code: "navigator_launch_failed",
-    message: "Browser launch failed on the navigator; retry the open.",
-  },
-  setup_failed: {
-    code: "navigator_setup_failed",
-    message: "Browser session setup failed on the navigator; retry the open.",
-  },
+  launch_failed: "navigator_launch_failed",
+  setup_failed: "navigator_setup_failed",
 };
 
 /**
  * Round-4 finding 7: navigator open/lifecycle TIMEOUT codes (the Hub
  * client's own fetch timeout plus the navigator's bounded open/close
  * deadlines) map to one stable, actionable Hub error instead of flattening
- * to the generic navigator_error. The message text mirrors
- * CODE_MESSAGES.navigator_timeout in ops.ts (keep in sync; scanned by
- * server/test/browser-error-messages.test.ts). Op-scoped timeouts that
+ * to the generic navigator_error. The message text comes from the single
+ * owned catalog (error-catalog.ts BROWSER_ERROR_MESSAGES.navigator_timeout;
+ * scanned by server/test/browser-error-messages.test.ts). Op-scoped timeouts that
  * already have their own structured codes (snapshot_timeout,
  * screenshot_timeout, act_timeout, navigate_timeout) are NOT remapped here.
  */
@@ -1634,48 +1580,42 @@ const NAVIGATOR_TIMEOUT_CODES: ReadonlySet<string> = new Set([
   "close_lock_timeout",
 ]);
 
-/** Hub-controlled text for NAVIGATOR_TIMEOUT_CODES (mirrors ops.ts). */
-const NAVIGATOR_TIMEOUT_MESSAGE = "Navigator request timed out; retry.";
-
 /** Maps a navigator-client failure onto the feature error vocabulary. */
 export function asBrowserServiceError(error: unknown): BrowserServiceError {
   if (error instanceof BrowserServiceError) return error;
   if (error instanceof NavigatorError) {
     if (error.code === "unknown_session") {
-      // Keep in sync with CODE_MESSAGES.session_not_found in ops.ts: the text
-      // must not contain dead-transport marker substrings (see ops.ts).
-      return new BrowserServiceError("session_not_found", "Browser session is no longer open.");
+      // The text comes from the single owned catalog (error-catalog.ts): it
+      // must not contain dead-transport marker substrings.
+      return new BrowserServiceError("session_not_found", BROWSER_ERROR_MESSAGES.session_not_found);
     }
     // Structured code mapping — the navigator answers not_allowed for an
     // egress-policy-blocked navigation (Firefox NS_ERROR_PROXY_FORBIDDEN), so
     // the agent gets the policy error instead of a generic navigator_error.
     if (error.code === "not_allowed") {
-      return new BrowserServiceError(
-        "not_allowed",
-        "Target is not allowed by the browser egress policy.",
-      );
+      return new BrowserServiceError("not_allowed", BROWSER_ERROR_MESSAGES.not_allowed);
     }
     // The navigator pre-checks its pinned ffmpeg binary before opening a
     // recording context — a missing binary must fail the open, not crash.
     if (error.code === "record_video_unavailable") {
       return new BrowserServiceError(
         "record_video_unavailable",
-        "Video recording is unavailable on the navigator (ffmpeg binary missing).",
+        BROWSER_ERROR_MESSAGES.record_video_unavailable,
       );
     }
     // Round-4 finding 7: open/lifecycle timeout codes map to one stable,
     // actionable error instead of the generic navigator_error.
     if (NAVIGATOR_TIMEOUT_CODES.has(error.code)) {
-      return new BrowserServiceError("navigator_timeout", NAVIGATOR_TIMEOUT_MESSAGE);
+      return new BrowserServiceError("navigator_timeout", BROWSER_ERROR_MESSAGES.navigator_timeout);
     }
     // Agent-actionable structured codes pass through with Hub-controlled
-    // text (a fixed whitelist — arbitrary navigator strings are never
-    // echoed). Keep every message in sync with CODE_MESSAGES in ops.ts.
-    const structured = STRUCTURED_NAVIGATOR_ERROR_TEXT[error.code];
+    // text from the single owned catalog (a fixed whitelist — arbitrary
+    // navigator strings are never echoed).
+    const structured = STRUCTURED_NAVIGATOR_ERROR_CODES[error.code];
     if (structured !== undefined) {
-      return new BrowserServiceError(structured.code, structured.message);
+      return new BrowserServiceError(structured, BROWSER_ERROR_MESSAGES[structured]);
     }
-    return new BrowserServiceError("navigator_error", "Navigator request failed.");
+    return new BrowserServiceError("navigator_error", BROWSER_ERROR_MESSAGES.navigator_error);
   }
-  return new BrowserServiceError("navigator_error", "Navigator request failed.");
+  return new BrowserServiceError("navigator_error", BROWSER_ERROR_MESSAGES.navigator_error);
 }

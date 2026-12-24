@@ -23,7 +23,6 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
-  createReadStream,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -35,6 +34,8 @@ import {
   writeSync,
 } from "node:fs";
 import type { UpdateManifest } from "@muzzle/protocol/update";
+import { SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
+import { sha256File } from "./self-check";
 
 /** The blob the running binary must say about itself (see `--self-check`). */
 export interface SelfCheckReport {
@@ -99,14 +100,7 @@ export const nodeUpdateFs: UpdateFs = {
   chmod: (path, mode) => chmodSync(path, mode),
   rename: (from, to) => renameSync(from, to),
   remove: (path) => rmSync(path, { force: true }),
-  hashFile: (path) =>
-    new Promise((resolve, reject) => {
-      const hash = createHash("sha256");
-      const stream = createReadStream(path);
-      stream.on("data", (chunk) => hash.update(chunk));
-      stream.on("end", () => resolve(hash.digest("hex")));
-      stream.on("error", reject);
-    }),
+  hashFile: sha256File,
 };
 
 /** A stage failure with a stable code, so the posture reports a cause and not a stack. */
@@ -328,7 +322,7 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckResult {
   if (typeof value.version !== "string" || value.version === "") {
     return { kind: "failed", reason: "self-check did not report a version" };
   }
-  if (typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)) {
+  if (typeof value.sha256 !== "string" || !SHA256_HEX_RE.test(value.sha256)) {
     return { kind: "failed", reason: "self-check did not report a sha256" };
   }
   return { kind: "ok", report: { ok: true, version: value.version, sha256: value.sha256 } };

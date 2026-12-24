@@ -9,7 +9,9 @@ import {
   SENSITIVE_FIELD_NAMES_BY_TYPE,
   type SecretSummary,
   type SecretSummaryList,
+  secretModesFromFlags,
 } from "@muzzle/protocol";
+import { isSqliteConstraintError } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import { isRecord } from "../../core/validation";
 import type { PolicyPatchInput, SecretSummaryRow } from "./repository";
@@ -140,11 +142,7 @@ function maskSecretFields(data: SecretData): Record<string, unknown> {
 }
 
 export function toSecretRecord(row: SecretRow): SecretRecord {
-  const modes: SecretModes = {
-    plain: row.plain === 1,
-    inject: row.inject === 1,
-    rest: row.rest === 1,
-  };
+  const modes: SecretModes = secretModesFromFlags(row.plain, row.inject, row.rest);
   const { data, corrupt } = parseStoredData(row);
   // The declared column type is kept (when known) even for corrupt rows: the
   // operator should see what the row claims to be, next to the corrupt flag.
@@ -330,11 +328,7 @@ function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
   return {
     key: row.key,
     type,
-    modes: {
-      plain: row.plain === 1,
-      inject: row.inject === 1,
-      rest: row.rest === 1,
-    },
+    modes: secretModesFromFlags(row.plain, row.inject, row.rest),
     ...(corrupt ? { corrupt: true } : {}),
     fields,
     ...(uris.length > 0 ? { uris } : {}),
@@ -350,7 +344,7 @@ export function createSecret(db: Database, input: ValidatedSecretCreate): Secret
   try {
     return toSecretRecord(insertSecretRow(db, input));
   } catch (error) {
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+    if (isSqliteConstraintError(error, "UNIQUE")) {
       throw new HttpError(409, `A secret with key "${input.key}" already exists.`);
     }
     throw error;
@@ -406,7 +400,7 @@ export function updateSecret(
   try {
     return toSecretRecord(updateSecretRow(db, row, resolvePatch(row, patch)));
   } catch (error) {
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+    if (isSqliteConstraintError(error, "UNIQUE")) {
       throw new HttpError(409, `A secret with key "${patch.key ?? row.key}" already exists.`);
     }
     throw error;
@@ -428,7 +422,7 @@ export function updateSecretPolicy(
   try {
     return toSecretRecord(updatePolicyRow(db, row, patch));
   } catch (error) {
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+    if (isSqliteConstraintError(error, "UNIQUE")) {
       throw new HttpError(409, `A secret with key "${patch.key ?? row.key}" already exists.`);
     }
     throw error;

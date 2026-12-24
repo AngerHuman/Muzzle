@@ -1,3 +1,4 @@
+import { ADMIN_EVENT_MAX_BYTES } from "@muzzle/protocol/admin";
 import { withSocketContext } from "../../core/context";
 import type { SocketData } from "./types";
 
@@ -26,8 +27,10 @@ export function createHubWsHandler(deps: HubWsHandlerDeps): Bun.WebSocketHandler
     data: {} as SocketData,
     // Admin inbound frames are small requests (`resync`, `logs.watch`):
     // 64 KiB is generous headroom, and oversize garbage gets a clean 1009
-    // close instead of an unbounded per-frame JSON.parse.
-    maxPayloadLength: 65_536,
+    // close instead of an unbounded per-frame JSON.parse. The shared
+    // ADMIN_EVENT_MAX_BYTES owner — the bus drops outbound events above the
+    // same cap, so the two sides cannot drift.
+    maxPayloadLength: ADMIN_EVENT_MAX_BYTES,
     open: (ws) => withSocketContext(ws, () => deps.admin.open(ws)),
     message: (ws, message) => withSocketContext(ws, () => deps.admin.message(ws, message)),
     pong: (ws) => withSocketContext(ws, () => deps.admin.pong(ws)),

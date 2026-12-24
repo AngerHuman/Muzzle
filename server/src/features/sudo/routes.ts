@@ -9,7 +9,7 @@ import type { ServerConfig } from "../../core/config";
 import { readJsonObject } from "../../core/http/body";
 import { errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
-import { type Auth, requireAdmin } from "../auth";
+import { type Auth, requireAdmin, withAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
 import { type ExecdDistribution } from "./execd-dist";
 import {
@@ -36,7 +36,7 @@ import {
  * badge, `GET /api/execd/download` Bearer-token-only — the token is the
  * credential, never a URL; the installer mints it over mTLS
  * (`sudo.execdDownloadToken`), so no admin mint route exists.
- * Every session route is admin-only (`requireAdmin`), and the mutations ride
+ * Every session route is admin-only (`withAdmin`), and the mutations ride
  * the existing cross-site Origin guard in `MuzzleApp` — the routes themselves
  * add no transport of their own; pushes leave through the service's event port.
  *
@@ -60,19 +60,18 @@ export interface SudoRouteDeps {
 
 export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
   router.add("/api/exclaves/:id/sudo", {
-    PATCH: (req, ctx) =>
+    PATCH: withAdmin(deps.auth, (req, ctx) =>
       withSudoErrors(async () => {
-        await requireAdmin(req, deps.auth, ctx.ip);
         const id = decodeParam(ctx.params.id);
         const patch = validatePolicyPatch(await readJsonObject(req));
         return json(updateExclaveSudoPolicy(deps.sudo, id, patch, deps.presence));
       }),
+    ),
   });
 
   router.add("/api/exclaves/:id/sudo/revoke", {
-    POST: (req, ctx) =>
+    POST: withAdmin(deps.auth, (req, ctx) =>
       withSudoErrors(async () => {
-        await requireAdmin(req, deps.auth, ctx.ip);
         const id = decodeParam(ctx.params.id);
         // The body is optional: a bare POST is the operator's "revoke now"
         // (killInFlight defaults to true), so an empty stream reads as `{}`.
@@ -83,12 +82,12 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
         const body: SudoRevokeResponse = { revoked: true, pushed: result.pushed };
         return json(body);
       }),
+    ),
   });
 
   router.add("/api/sudo/requests", {
-    GET: (req, ctx) =>
+    GET: withAdmin(deps.auth, (_req, ctx) =>
       withSudoErrors(async () => {
-        await requireAdmin(req, deps.auth, ctx.ip);
         const query = parseRequestsQuery(ctx.url.searchParams);
         // Detail read (F63): one full record — the only surface carrying the
         // complete argv — answered in the same envelope.
@@ -121,6 +120,7 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
         const body: SudoRequestsResponse = { requests, nextBefore };
         return json(body);
       }),
+    ),
   });
 
   router.add("/api/sudo/signing-keys", {
@@ -142,26 +142,25 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
   });
 
   router.add("/api/sudo/rotation-status", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       const kid = ctx.url.searchParams.get("kid");
       if (kid === null || kid.trim() === "") {
         return errorJson("The kid query parameter is required.", 400);
       }
       return json(getSudoRotationStatus(deps.sudo, kid));
-    },
+    }),
   });
 
   // Execd distribution: the installer mints its token over mTLS
   // (`sudo.execdDownloadToken`), so the download needs no admin cookie.
   // `GET /api/execd/latest` feeds the console's "update available" badge.
   router.add("/api/execd/latest", {
-    GET: async (req, ctx) =>
+    GET: withAdmin(deps.auth, (_req, _ctx) =>
       withSudoErrors(async () => {
-        await requireAdmin(req, deps.auth, ctx.ip);
         const latest: ExecdLatestResponse = await deps.execdDist.latestRelease();
         return json(latest);
       }),
+    ),
   });
 
   router.add("/api/execd/download", {

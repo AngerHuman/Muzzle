@@ -22,14 +22,10 @@
  */
 
 import {
-  chmodSync,
-  chownSync,
   closeSync,
-  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -41,6 +37,7 @@ import {
   mergeHostState,
   validateHostState,
 } from "@muzzle/protocol/host-state";
+import { writeAtomicRootOwned } from "./atomic-write";
 
 /** How long a lock file owned by a live process may block a second run. */
 const LOCK_WAIT_MS = 10_000;
@@ -146,38 +143,6 @@ function acquireLock(path: string, sleep: (ms: number) => void, now: () => numbe
   }
 }
 
-/** Writes `bytes` to `path` atomically as `0644 root:root`, fsyncing both. */
-function writeAtomicRootOwned(path: string, bytes: string): void {
-  const temp = `${path}.tmp-${process.pid}`;
-  const fd = openSync(temp, "w", 0o644);
-  try {
-    writeSync(fd, bytes);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  chmodSync(temp, 0o644);
-  try {
-    // We run as root, so the owner is already root; the explicit chown keeps
-    // the file root-owned even under an odd umask or a copied-in file.
-    chownSync(temp, 0, 0);
-  } catch {
-    // Non-root tests cannot chown; the file is still written as the test user.
-  }
-  renameSync(temp, path);
-  // Durability: the rename is only metadata until the directory is synced.
-  try {
-    const dirFd = openSync(dirname(path), "r");
-    try {
-      fsyncSync(dirFd);
-    } finally {
-      closeSync(dirFd);
-    }
-  } catch {
-    // Directory fsync is best-effort (some filesystems refuse a read-only fd).
-  }
-}
-
 /**
  * Unions one uid and one exclave into `host.json`, creating the file (and its
  * directory) on first run. Returns what the file now says, so the caller can
@@ -232,7 +197,10 @@ export function ensureHostState(options: EnsureHostStateOptions): HostStateOutco
       current.allowedUids.length !== next.allowedUids.length ||
       current.allowedExclaves.length !== next.allowedExclaves.length;
     if (changed) {
-      writeAtomicRootOwned(options.path, `${JSON.stringify(next, null, 2)}\n`);
+      // The shared ./atomic-write helper; mkdir stays false because the state
+      // directory is created above with mode 0700 — a missing directory here
+      // must not be papered over with a 0755 one.
+      writeAtomicRootOwned(options.path, `${JSON.stringify(next, null, 2)}\n`, { mkdir: false });
     }
     return { state: next, created: current === null, changed };
   } finally {

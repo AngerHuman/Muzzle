@@ -69,6 +69,7 @@ import {
   EGRESS_HEADER_HUB_BOOT_ID,
   EGRESS_HEADER_SESSION_ID,
   EGRESS_READY_PATH,
+  EGRESS_READY_POOL_CAP,
   EGRESS_UPGRADE_TOKEN,
   type EgressGrant,
   formatConnectAuthority,
@@ -101,13 +102,14 @@ import { messageOf } from "./utils";
 export const DEFAULT_POOL_SIZE = 4;
 export const MIN_POOL_SIZE = 1;
 /**
- * Hard cap on the configured pool size. Aligned with the navigator's
- * MAX_READY_PER_SESSION (8): a larger client pool would hit 429 pool_full on
- * every excess phase-1 request. pool_full itself is treated as nonfatal
- * (backoff retry) so a transient navigator-side full pool cannot kill live
- * egress.
+ * Hard cap on the configured pool size — the shared EGRESS_READY_POOL_CAP
+ * (@muzzle/protocol/egress-policy), the same constant the navigator's
+ * MAX_READY_PER_SESSION derives from: a larger client pool would hit 429
+ * pool_full on every excess phase-1 request. pool_full itself is treated as
+ * nonfatal (backoff retry) so a transient navigator-side full pool cannot
+ * kill live egress.
  */
-export const MAX_POOL_SIZE = 8;
+export const MAX_POOL_SIZE = EGRESS_READY_POOL_CAP;
 /** Target dial timeout (bounds a blackholed address; one shared deadline). */
 export const DIAL_TIMEOUT_MS = 10_000;
 /** Default deadline for the first READY after browser.open (fail-closed). */

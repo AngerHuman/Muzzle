@@ -7,7 +7,22 @@
  * and every other module in this folder takes a `SudoGatePaths` argument. That
  * is also what makes the installer testable without root — a test hands in a
  * temp root and gets the same code path.
+ *
+ * The muzzle-owned locations are imported from the contract modules
+ * (`@muzzle/protocol/daemon-unit`, `@muzzle/protocol/host-state`,
+ * `@muzzle/protocol/execd`) — the same constants `clients/execd/src/paths.ts`
+ * imports, so the installer and the executor cannot drift. The remaining
+ * literals are OS-standard file locations.
  */
+
+import {
+  EXECD_BINARY_PATH,
+  EXECD_CONFIG_DIR,
+  EXECD_GRANT_KEYS_PATH,
+  EXECD_UNIT_PATH,
+} from "@muzzle/protocol/daemon-unit";
+import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
+import { DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
 
 /** The install locations the plan pins; overridden only by tests. */
 export interface SudoGatePaths {
@@ -41,13 +56,13 @@ export const SUDO_GATE_PATHS: SudoGatePaths = {
   group: "/etc/group",
   sudoers: "/etc/sudoers",
   sudoersDir: "/etc/sudoers.d",
-  configDir: "/etc/muzzle",
-  grantKeys: "/etc/muzzle/grant-keys.json",
-  execdBinary: "/usr/local/sbin/muzzle-execd",
-  hostState: "/var/lib/muzzle-execd/host.json",
-  unit: "/etc/systemd/system/muzzle-execd.service",
+  configDir: EXECD_CONFIG_DIR,
+  grantKeys: EXECD_GRANT_KEYS_PATH,
+  execdBinary: EXECD_BINARY_PATH,
+  hostState: DEFAULT_HOST_STATE_PATH,
+  unit: EXECD_UNIT_PATH,
   systemdDir: "/run/systemd/system",
-  socket: "/run/muzzle/exec.sock",
+  socket: DEFAULT_EXECD_SOCKET_PATH,
 };
 
 /** The group that owns the socket; the agent user must be added to it. */

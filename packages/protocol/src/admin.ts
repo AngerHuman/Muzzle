@@ -117,6 +117,27 @@ export interface ExclaveSession {
 // --- ops log ----------------------------------------------------------------------------
 
 /**
+ * The ops-log storage contract, owned here so the Hub's repository and the
+ * web console's Logs page derive from one set of numbers instead of
+ * mirroring literals (SSOT F21).
+ */
+/** Retention window: rows older than this many days are pruned. */
+export const OPS_LOG_RETENTION_DAYS = 30;
+/**
+ * Per-exclave row cap (~1 GiB at max 4 KiB params + metadata ≈ 4.3 KiB/row).
+ * Enforced via index-only count + rowid range delete (no blob scans).
+ */
+export const OPS_LOG_MAX_ROWS_PER_EXCLAVE = 250_000;
+/** Stored cap for one `params` blob, in bytes: longer payloads keep their head. */
+export const OPS_PARAMS_BYTES = 4_096;
+/**
+ * The admin WS frame cap, in bytes: events larger than this are dropped by
+ * `broadcast` instead of failing the send, and inbound frames above it get a
+ * clean 1009 close. One owner for the Hub's bus and its WS transport.
+ */
+export const ADMIN_EVENT_MAX_BYTES = 65_536;
+
+/**
  * One row of the server's `ops_log`: an ops request an exclave made (request
  * side only). History is kept for 30 days (up to 1 GB) per exclave.
  */
@@ -244,7 +265,9 @@ export interface SessionResponse {
 
 // --- source descriptors ---------------------------------------------------------------------------
 
-export type ConfigFieldType = "string" | "email" | "env" | "secret" | "int" | "enum";
+/** The config-field types the console renders; runtime form for wire guards. */
+export const CONFIG_FIELD_TYPES = ["string", "email", "env", "secret", "int", "enum"] as const;
+export type ConfigFieldType = (typeof CONFIG_FIELD_TYPES)[number];
 
 /**
  * One config field as the server describes it. The console renders exactly
@@ -278,7 +301,16 @@ export interface SourceKindDescriptor {
 // --- sources ------------------------------------------------------------------------------------------
 
 /** The health/lifecycle status the server derives for a source. */
-export type SourceStatus = "no_driver" | "disabled" | "locked" | "degraded" | "unprobed" | "ready";
+/** The source statuses the console renders; runtime form for wire guards. */
+export const SOURCE_STATUSES = [
+  "no_driver",
+  "disabled",
+  "locked",
+  "degraded",
+  "unprobed",
+  "ready",
+] as const;
+export type SourceStatus = (typeof SOURCE_STATUSES)[number];
 
 /** The source record the server produces (`GET /api/sources` and mutation events). */
 export interface SourceRecord {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { OPS_METHOD_NAMES } from "@muzzle/protocol/vocabulary";
 import {
   Api,
   type BrowserActParams,
@@ -16,6 +17,7 @@ import {
 } from "../api";
 import { createMcpHandler, type McpResponse } from "../mcp";
 import {
+  BROWSER_TOOLS,
   BrowserActTool,
   BrowserCloseTool,
   BrowserFillSecretTool,
@@ -1117,5 +1119,38 @@ describe("MCP tools/call", () => {
     const content = resultOf(call).content as { type: string; text: string }[];
     const parsed = JSON.parse(content[0]?.text ?? "{}") as BrowserSnapshotResult;
     expect(parsed.snapshot).toContain("ref=e3");
+  });
+});
+
+describe("BROWSER_TOOLS catalog (F13)", () => {
+  /** MCP tool name -> ops method, in wire order (the server's BROWSER_METHODS). */
+  const EXPECTED: ReadonlyArray<readonly [string, string]> = [
+    ["browser_open", "browser.open"],
+    ["browser_navigate", "browser.navigate"],
+    ["browser_snapshot", "browser.snapshot"],
+    ["browser_act", "browser.act"],
+    ["browser_fill_secret", "browser.fill_secret"],
+    ["browser_screenshot", "browser.screenshot"],
+    ["browser_close", "browser.close"],
+    ["browser_profiles_list", "browser.profiles.list"],
+    ["browser_profile_delete", "browser.profile.delete"],
+  ];
+
+  test("the catalog instantiates exactly the nine browser tools in wire order", () => {
+    // The constructor only stores the api; no call is made.
+    const stub = {} as Api;
+    const tools = BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(stub));
+    expect(tools.map((tool) => tool.name)).toEqual(EXPECTED.map(([name]) => name));
+  });
+
+  test("every tool's ops method is in the shared protocol catalog", () => {
+    for (const [, method] of EXPECTED) {
+      expect((OPS_METHOD_NAMES as readonly string[]).includes(method), method).toBe(true);
+    }
+    // And the catalog lists no browser method without a tool.
+    const catalogBrowser = (OPS_METHOD_NAMES as readonly string[]).filter((name) =>
+      name.startsWith("browser."),
+    );
+    expect(catalogBrowser.sort()).toEqual(EXPECTED.map(([, method]) => method).sort());
   });
 });

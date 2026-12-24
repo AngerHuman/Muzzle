@@ -34,6 +34,7 @@ import {
   BrowserProfileNameFieldsDto,
 } from "@muzzle/protocol/browser-dto";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
+import { ID_SEGMENT_RE, NAVIGATE_URL_RE } from "@muzzle/protocol/wire-shapes";
 import {
   type CompileOptions,
   IsBoolean,
@@ -49,7 +50,7 @@ import type { BrowserProfilesListResult, BrowserScreenshotResult } from "../api"
 import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
 
-// --- shared DTO shapes (mirror the Hub's op param DTOs) -------------------------
+// --- shared DTO shapes (the Hub's op param DTOs import the same wire shapes) ---
 //
 // The browser_act contract itself (action whitelist, ref shape, coordinate
 // caps, text/key caps and the companion rule) is NOT declared here: ActDto
@@ -57,14 +58,16 @@ import { Tool } from ".";
 // same contract the Hub's browser.act op params and the navigator's
 // control-API act body validate against, so the three surfaces cannot drift.
 
-const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// The shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE — the navigator's
+// SESSION_ID_RE and the Hub ops DTOs import the same constant.
+const SESSION_ID_RE = ID_SEGMENT_RE;
 const SESSION_ID_MESSAGE =
   "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores, starting with a letter or number";
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
 // no C0 control characters or DEL (WHATWG URL parsing would silently strip
-// them, hiding malformed input instead of rejecting it).
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
-const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s\x00-\x1f\x7f]*)?$/;
+// them, hiding malformed input instead of rejecting it). The shared
+// @muzzle/protocol/wire-shapes NAVIGATE_URL_RE.
+const HTTPS_URL_RE = NAVIGATE_URL_RE;
 const URL_MESSAGE =
   "url must be an https:// URL without credentials, IPv6 literals or control characters";
 const SECRET_KEY_MESSAGE = `secretKey must be 1-${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;

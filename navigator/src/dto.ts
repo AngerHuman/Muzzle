@@ -1,6 +1,12 @@
 import { BROWSER_REF_RE, BrowserActFieldsDto } from "@muzzle/protocol/browser-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
 import {
+  ID_SEGMENT_RE,
+  SHA256_HEX_RE,
+  NAVIGATE_URL_RE as SHARED_NAVIGATE_URL_RE,
+  UUID_RE,
+} from "@muzzle/protocol/wire-shapes";
+import {
   Custom,
   IsArrayOf,
   IsBoolean,
@@ -38,21 +44,20 @@ import {
  * Session id shape; also the /sessions/:id path-segment shape and the
  * exclaveId shape. MUST start with an alphanumeric: a leading dot would
  * make ".", ".." or ".staging" valid ids, and the profile store joins ids
- * into filesystem paths for rmSync (arbitrary directory deletion). Keep in
- * sync with PROFILE_ID_RE in profile-store.ts, the Hub ops DTOs and the
- * exclave client. Minted ids (bs_<uuid>, ex_<hex>) all start alphanumeric.
+ * into filesystem paths for rmSync (arbitrary directory deletion). This is
+ * the shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE — the Hub ops DTOs,
+ * the exclave client and the profile store import the same constant.
+ * Minted ids (bs_<uuid>, ex_<hex>) all start alphanumeric.
  */
-export const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** Navigation target: https origin (host[:port]) with optional path/query/fragment; no credentials, whitespace, C0 controls or DEL (WHATWG URL parsing would silently strip them). Keeps in sync with the Hub op params and the exclave client tool. */
-export const NAVIGATE_URL_RE =
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
-  /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s\x00-\x1f\x7f]*)?$/;
-/** Per-session egress token: 256 bits, hex-encoded. */
-export const EGRESS_TOKEN_RE = /^[0-9a-f]{64}$/;
-/** Hub boot id: randomUUID() generated once per Hub process. */
-export const HUB_BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** Profile id path segment (Hub-minted opaque id, e.g. bp_<uuid>; mirrors PROFILE_ID_RE in profile-store.ts — alnum-first, see SESSION_ID_RE). */
-export const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const SESSION_ID_RE = ID_SEGMENT_RE;
+/** Navigation target: https origin (host[:port]) with optional path/query/fragment; no credentials, whitespace, C0 controls or DEL (WHATWG URL parsing would silently strip them). The shared @muzzle/protocol/wire-shapes NAVIGATE_URL_RE — the Hub op params and the exclave client tool import the same constant. */
+export const NAVIGATE_URL_RE = SHARED_NAVIGATE_URL_RE;
+/** Per-session egress token: 256 bits, hex-encoded (the shared SHA256_HEX_RE wire shape). */
+export const EGRESS_TOKEN_RE = SHA256_HEX_RE;
+/** Hub boot id: randomUUID() generated once per Hub process (the shared UUID_RE wire shape). */
+export const HUB_BOOT_ID_RE = UUID_RE;
+/** Profile id path segment (Hub-minted opaque id, e.g. bp_<uuid>; the shared ID_SEGMENT_RE wire shape, alnum-first — see SESSION_ID_RE). */
+export const PROFILE_ID_RE = ID_SEGMENT_RE;
 
 /** The shared browser_act action union (re-exported for local consumers). */
 export type { BrowserActAction as ActAction } from "@muzzle/protocol/browser-dto";
@@ -125,6 +130,7 @@ export class OpenSessionDto extends Validator {
 
 export class NavigateDto extends Validator {
   @Matches(NAVIGATE_URL_RE)
+  @MaxLength(2048)
   @IsString()
   url: string;
 

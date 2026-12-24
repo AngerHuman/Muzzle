@@ -141,6 +141,16 @@ export interface FakeNavigator {
    * computed from the request body's username/password fields).
    */
   fillFilled: string[] | null;
+  /**
+   * F06/F14 tests: when set, /health answers 200 with this body instead of
+   * the well-formed default (ok=false / malformed answer tests).
+   */
+  healthAnswer: Record<string, unknown> | null;
+  /**
+   * F14 tests: when set, the navigate route answers 200 with this body
+   * instead of the well-formed default (malformed answer tests).
+   */
+  navigateAnswer: Record<string, unknown> | null;
   stop: () => Promise<void>;
 }
 
@@ -172,6 +182,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
       challenge?: { detected: boolean; kind: string | null };
     } | null,
     fillFilled: null as string[] | null,
+    healthAnswer: null as Record<string, unknown> | null,
+    navigateAnswer: null as Record<string, unknown> | null,
     artifactStatusOverride: null as number | null,
     artifactStall: false,
     artifactStreamCancelled: false,
@@ -206,6 +218,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
       requests.push({ method: req.method, path: url.pathname, body });
       if (url.pathname === "/health") {
         if (state.failHealth) return Response.json({ error: "down" }, { status: 500 });
+        if (state.healthAnswer !== null) return Response.json(state.healthAnswer);
         return Response.json({ ok: true, sessions: sessions.size, version: "fake-0.1" });
       }
       // Phase 1: GET /sessions/:id/artifacts/:artifactId — Range-aware artifact
@@ -336,6 +349,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         }
         switch (action) {
           case "navigate": {
+            if (state.navigateAnswer !== null) return Response.json(state.navigateAnswer);
             if (state.failNavigateCode !== null) {
               return Response.json(
                 { error: state.failNavigateCode, message: "navigation blocked by egress policy" },
@@ -517,6 +531,18 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failHealth(v: boolean) {
       state.failHealth = v;
+    },
+    get healthAnswer() {
+      return state.healthAnswer;
+    },
+    set healthAnswer(v: Record<string, unknown> | null) {
+      state.healthAnswer = v;
+    },
+    get navigateAnswer() {
+      return state.navigateAnswer;
+    },
+    set navigateAnswer(v: Record<string, unknown> | null) {
+      state.navigateAnswer = v;
     },
     get closeRecording() {
       return state.closeRecording;

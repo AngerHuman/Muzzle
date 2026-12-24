@@ -10,7 +10,7 @@
  * fetchArtifactStream primitive it depends on are part of that contract.
  *
  * Endpoint: `GET /api/browser/sessions/:sessionId/artifacts/:artifactId` —
- * operator-authenticated (requireAdmin, same convention as every /api
+ * operator-authenticated (withAdmin, same convention as every /api
  * admin route; no open unauthenticated route exists). An operator console
  * cannot dial the navigator itself, so the Hub proxies the navigator's
  * CONTROL-API artifact route (`GET /sessions/:id/artifacts/:id` on :9300,
@@ -44,19 +44,21 @@
  */
 import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
+import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import { IsString, Matches, STRICT_VALIDATE_OPTIONS, Validator } from "@muzzle/validator";
 import { HttpError } from "../../core/errors";
 import { decodeParam, type Router } from "../../core/http/router";
-import { type Auth, requireAdmin } from "../auth";
+import { type Auth, withAdmin } from "../auth";
 import { NavigatorError } from "./navigator-client";
 import type { BrowserService } from "./service";
 
 /** Whole-relay deadline (bounded): a 20 MiB artifact streams well inside this. */
 export const MEDIA_RELAY_TIMEOUT_MS = 120_000;
 
-// Alnum-first (mirrors the navigator's SESSION_ID_RE): a leading dot would
+// Alnum-first (the shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE — the
+// navigator's SESSION_ID_RE imports the same constant): a leading dot would
 // make "."/".." valid path segments. Minted ids (bs_<uuid>) start alphanumeric.
-const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SESSION_ID_RE = ID_SEGMENT_RE;
 
 /** Path params of the relay route (structured input — DTO, AGENTS.md). */
 class ArtifactPathDto extends Validator {
@@ -88,8 +90,7 @@ export interface BrowserRouteDeps {
 
 export function registerBrowserRoutes(router: Router, deps: BrowserRouteDeps): void {
   router.add("/api/browser/sessions/:sessionId/artifacts/:artifactId", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, async (req, ctx) => {
       if (deps.service === null) {
         throw new HttpError(404, "Not found.");
       }
@@ -159,6 +160,6 @@ export function registerBrowserRoutes(router: Router, deps: BrowserRouteDeps): v
           : {}),
       });
       return new Response(upstream.body, { status: upstream.status, headers });
-    },
+    }),
   });
 }

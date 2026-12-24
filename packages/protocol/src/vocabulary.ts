@@ -70,6 +70,14 @@ export const OPS_METHOD_NAMES = [
   "browser.fill_secret",
   "browser.screenshot",
   "browser.close",
+  // Phase 1 persistent profiles: the catalog must list every method the
+  // browser ops handler dispatches (server features/browser/ops.ts
+  // BROWSER_METHODS) — the console's ops-log method filter reads THIS list,
+  // so a method missing here would render its log rows with a blank method
+  // (SSOT F13). A contract test (server/test/browser-method-catalog.test.ts)
+  // pins the two catalogs together.
+  "browser.profiles.list",
+  "browser.profile.delete",
 ] as const;
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
 
@@ -140,6 +148,15 @@ export interface SecretModes {
   plain: boolean;
   inject: boolean;
   rest: boolean;
+}
+
+/**
+ * SQL-style 0/1 flags → modes projection: the ONE mapping every read model
+ * used to hand-build (`{ plain: row.plain === 1, … }` copies in the secrets
+ * and sources services). Any flag that is not exactly 1 reads as false.
+ */
+export function secretModesFromFlags(plain: number, inject: number, rest: number): SecretModes {
+  return { plain: plain === 1, inject: inject === 1, rest: rest === 1 };
 }
 
 /** The `modes` defaults a create payload receives. */
@@ -245,7 +262,11 @@ export function compareProductVersions(a: string, b: string): number | null {
 
 /**
  * The syntax a `secrets.inject` environment variable name must satisfy: a
- * shell-safe identifier. Syntax alone is not enough — see the denylist below.
+ * shell-safe identifier, at most 256 chars total. Syntax alone is not enough —
+ * see the denylist below. (The server's source-config env names use the same
+ * alphabet with a deliberately tighter 128-char cap — see
+ * server/src/features/sources/config-schema.ts ENV_NAME_RE; the two caps govern
+ * different surfaces and are documented there.)
  */
 export const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 
@@ -350,7 +371,16 @@ export const MAX_SCOPE_LENGTH = 255;
 
 /** The 2^31-1 integer window both op ids and paging offsets live in. */
 export const MAX_INT31 = 2 ** 31 - 1;
+/**
+ * Largest op id on the ops plane. The kernel-level wire package
+ * (`@muzzle/wire` messages/constants) declares the same value for its u31
+ * fields — that package must stay dependency-free, so it cannot import this
+ * one; a contract test (server/test/wire-constants-contract.test.ts) pins the
+ * two owners to the same value instead.
+ */
 export const MAX_OP_ID = MAX_INT31;
+/** Default concurrent ops the Hub admits per exclave session (`welcome.limits.maxInflight`). */
+export const DEFAULT_OPS_MAX_CONCURRENT = 4;
 /** The `secrets.list` entry cap: 1..512. */
 export const MAX_LIST_ENTRIES = 512;
 export const MAX_COMMAND_LENGTH = 1024;

@@ -43,6 +43,7 @@ import {
   isExecdProbeResult,
   MAX_UDS_RESPONSE_BYTES,
 } from "@muzzle/protocol/execd";
+import { isRecord } from "@muzzle/protocol/guards";
 import { readGrantJti, type SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import { readLines } from "../framing";
 
@@ -134,10 +135,7 @@ type ExchangeFailure = Exclude<ExchangeOutcome, { kind: "result" }>;
 // Result frames are validated through the colocated guards in
 // `@muzzle/protocol/execd` (`isExecd*Result` / `isExecdErrorPayload`) — the
 // same functions the test fakes use, so client and daemon cannot drift.
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+// `isRecord` is the shared @muzzle/protocol/guards predicate (imported above).
 
 function malformed(detail: string): ExecdError {
   return new ExecdError("internal_error", `muzzle: execd: malformed_response: ${detail}`, false);

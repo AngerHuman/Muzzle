@@ -3,6 +3,7 @@ import type { ServerConfig } from "../../core/config";
 import { cookieName, readCookie, serializeCookie } from "../../core/cookies";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
+import type { RouteContext, RouteHandler } from "../../core/http/router";
 import { recentInWindow, retryAfterSeconds } from "../../core/ratelimit";
 import {
   deleteAdminSession,
@@ -248,4 +249,21 @@ export async function requireAdmin(req: Request, auth: Auth, ip: string): Promis
   }
 
   return identity;
+}
+
+/**
+ * Wraps an admin route handler with the `requireAdmin` guard: the guard runs
+ * first (per-IP rate budget, then credentials) and the resolved identity is
+ * handed to the handler. This is the one admin-route prologue every
+ * `/api` feature routes.ts used to repeat inline.
+ */
+export function withAdmin(
+  auth: Auth,
+  handler: (
+    req: Request,
+    ctx: RouteContext,
+    identity: AdminIdentity,
+  ) => Response | Promise<Response>,
+): RouteHandler {
+  return async (req, ctx) => handler(req, ctx, await requireAdmin(req, auth, ctx.ip));
 }

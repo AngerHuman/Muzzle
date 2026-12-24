@@ -3,14 +3,14 @@ import { errorJson } from "./response";
 
 type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE" | "HEAD";
 
-interface RouteContext {
+export interface RouteContext {
   url: URL;
   params: Record<string, string>;
   /** Client address, computed by the composition root. */
   ip: string;
 }
 
-type RouteHandler = (req: Request, ctx: RouteContext) => Response | Promise<Response>;
+export type RouteHandler = (req: Request, ctx: RouteContext) => Response | Promise<Response>;
 
 type RouteHandlers = Partial<Record<HttpMethod, RouteHandler>>;
 

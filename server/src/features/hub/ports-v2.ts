@@ -47,6 +47,7 @@ import type {
   OpOutcome,
 } from "../../core/ops";
 import { ordinaryAuditRow } from "../../core/ops";
+import { isRecord } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
@@ -59,6 +60,7 @@ import {
   updateExclavePosture,
 } from "../exclaves";
 import { insertOpLog } from "../logs";
+import { OPS_ERROR_CODES } from "../vault";
 import { CLOSE_CODES, closeReasonFor } from "./close";
 import type { ExclaveConnection, ExclaveIdentity, ExclaveOpsHandler } from "./ports";
 import type { Hub } from "./service";
@@ -104,11 +106,6 @@ class AttestBinaryVersionDto extends Validator {
   binaryVersion?: string;
 }
 
-/** True for non-null, non-array objects: the posture frame is a plain JSON object. */
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export interface HubPortsV2 {
   authPort: HubAuthPort;
   opsPort: HubOpsPort;
@@ -116,15 +113,26 @@ export interface HubPortsV2 {
   slotPolicy: NonNullable<HubServerOptions["slotPolicy"]>;
 }
 
-/** Op error codes a peer may legitimately retry. */
-const RETRYABLE_OP_ERRORS: ReadonlySet<string> = new Set([
+/** The exported op error vocabulary the retryable list is checked against. */
+type OpErrorCode = (typeof OPS_ERROR_CODES)[number];
+
+/**
+ * Op error codes a peer may legitimately retry. The list is checked at compile
+ * time against the exported op error vocabulary (`OPS_ERROR_CODES`, the union
+ * every feature's error table draws the shared upstream/busy/rate-limit slice
+ * from); the set itself stays `ReadonlySet<string>` because `has()` receives
+ * an untrusted wire string, not a known code.
+ */
+const RETRYABLE_OP_ERROR_CODES = [
   "busy",
   "rate_limited",
   "server_error",
   "upstream_unavailable",
   "upstream_timeout",
   "upstream_rate_limited",
-]);
+] as const satisfies readonly OpErrorCode[];
+
+const RETRYABLE_OP_ERRORS: ReadonlySet<string> = new Set(RETRYABLE_OP_ERROR_CODES);
 
 /** READY lifetime: the attestation expires an hour after it was taken. */
 const READY_TTL_MS = 60 * 60 * 1000;
@@ -618,7 +626,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // postures warn and are dropped: telemetry must never break the
       // handshake.
       const posture = attest.posture;
-      if (isPlainRecord(posture) && Object.keys(posture).length > 0) {
+      if (isRecord(posture) && Object.keys(posture).length > 0) {
         const postureJson = JSON.stringify(posture);
         const postureBytes = Buffer.byteLength(postureJson, "utf8");
         if (postureBytes <= MAX_POSTURE_BYTES) {

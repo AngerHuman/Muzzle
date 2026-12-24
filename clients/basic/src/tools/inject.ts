@@ -1,3 +1,4 @@
+import { MAX_INJECT_ENV_FIELDS } from "@muzzle/protocol/vocabulary";
 import {
   type CompileOptions,
   IsArrayOf,
@@ -87,7 +88,7 @@ export class InjectSecretTool extends Tool {
   name = "inject_secret";
   description =
     "Execute a command with secret fields injected into environment variables; redacts the sensitive fields from stdout/stderr. " +
-    '`env` maps env var names to fields of ONE secret, e.g. {USER: "username", PASS: "password"} (text/note: {TOKEN: "value"}), up to 16 entries, revealed atomically. ' +
+    `\`env\` maps env var names to fields of ONE secret, e.g. {USER: "username", PASS: "password"} (text/note: {TOKEN: "value"}), up to ${MAX_INJECT_ENV_FIELDS} entries, revealed atomically. ` +
     "Args are passed to the process directly — no shell, so $VAR does not expand; " +
     'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (env names must be identifiers; loader, shell, interpreter and proxy names such as LD_*, PATH or NODE_OPTIONS are refused)';
   inputSchema = {
@@ -102,7 +103,7 @@ export class InjectSecretTool extends Tool {
         additionalProperties: { type: "string" },
         description:
           'Map of environment variable name to secret field, e.g. {USER: "username", PASS: "password"}. ' +
-          "All entries are revealed from the same secret in one atomic call; at most 16 entries.",
+          `All entries are revealed from the same secret in one atomic call; at most ${MAX_INJECT_ENV_FIELDS} entries.`,
       },
       command: {
         type: "string",

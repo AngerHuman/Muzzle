@@ -32,7 +32,10 @@ COPY web/package.json web/tsconfig.json ./web/
 RUN bun install --frozen-lockfile --production --filter @muzzle/web
 
 # web/src imports @muzzle/protocol (workspace, exports ./src/index.ts).
+# Protocol's runtime guards import @muzzle/validator, so its source tree must
+# be present in the web build stage too.
 COPY packages/protocol ./packages/protocol
+COPY packages/validator/src ./packages/validator/src
 COPY web/src ./web/src
 RUN bun --cwd web build
 

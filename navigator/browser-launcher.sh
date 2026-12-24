@@ -52,10 +52,14 @@ if [ -n "$profile_dir" ] && [ -d "$profile_dir" ]; then
 fi
 
 # Fail-closed env guard: the child env must be the buildBrowserEnv()
-# allowlist (HOME/PATH/TMPDIR/LANG/LC_ALL/TZ) — no supervisor secret may
-# reach the browser process. Refuse to launch if one did; the browser
+# allowlist (HOME/PATH/TMPDIR/LANG/LC_ALL/TZ — the single owner is
+# navigator/src/browser-env.ts, unit-tested in sessions.test.ts) — no
+# supervisor var may reach the browser process. The guard refuses on ANY
+# NAVIGATOR_* var (the scrubbed child env never carries one), not just the
+# four best-known secrets, so a newly added supervisor var cannot leak
+# through an outdated denylist. Refuse to launch if one did; the browser
 # failing to start is fail-closed, a leaked control token is not.
-if env | grep -qE "^(NAVIGATOR_CONTROL_TOKEN|NAVIGATOR_TLS_KEY|NAVIGATOR_EGRESS_TLS_KEY|NAVIGATOR_EGRESS_TLS_CERT)="; then
+if env | grep -qE "^NAVIGATOR_[A-Z0-9_]*="; then
   echo "browser-launcher: REFUSING to start: supervisor secret in child env" >&2
   exit 1
 fi

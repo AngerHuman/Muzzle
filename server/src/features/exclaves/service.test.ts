@@ -109,7 +109,7 @@ describe("exclave records", () => {
     const record = toExclaveRecord({
       ...ROW,
       last_posture_json:
-        '{"os":"linux","arch":"x64","agentUid":1000,"executor":{"available":true,"version":"2.0.0","hostId":"h1","pinnedGrantKids":["k1"],"callerUid":1000}}',
+        '{"os":"linux","arch":"x64","agentUid":1000,"executor":{"available":true,"version":"2.0.0","hostId":"host-0001","pinnedGrantKids":["k1"],"callerUid":1000}}',
       last_posture_at: "2026-01-02T00:00:00.000Z",
     });
 
@@ -124,7 +124,7 @@ describe("exclave records", () => {
         executor: {
           available: true,
           version: "2.0.0",
-          hostId: "h1",
+          hostId: "host-0001",
           pinnedGrantKids: ["k1"],
           callerUid: 1000,
         },

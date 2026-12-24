@@ -369,6 +369,20 @@ describe("configuration", () => {
     expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "" }).exclaveTcpPort).toBe(8443);
   });
 
+  test("port env is bounded to 0..65535 / 1..65535: out-of-range reads as absent (F10)", () => {
+    // API_PORT: 1..65535 — above the max falls back instead of reaching the listener.
+    expect(loadConfig({}, { API_PORT: "65535" }).port).toBe(65535);
+    expect(loadConfig({}, { API_PORT: "65536" }).port).toBe(8081);
+    expect(loadConfig({}, { API_PORT: "99999" }).port).toBe(8081);
+    expect(loadConfig({}, { API_PORT: "0" }).port).toBe(8081);
+    // Exclave TCP port: 0..65535 — the ephemeral 0 stays valid, the max is bounded.
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "65535" }).exclaveTcpPort).toBe(65535);
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "65536" }).exclaveTcpPort).toBe(8443);
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "99999" }).exclaveTcpPort).toBe(8443);
+    // The legacy renamed env var is bounded the same way.
+    expect(loadConfig({}, { MUZZLE_ENCLAVE_TCP_PORT: "70000" }).exclaveTcpPort).toBe(8443);
+  });
+
   test("clamped sudo knobs: blank takes the default, junk takes the default, bounds clamp", () => {
     expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: " " }).sudoGrantTtlSec).toBe(60);
     expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "" }).sudoGrantTtlSec).toBe(60);

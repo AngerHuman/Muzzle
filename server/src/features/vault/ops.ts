@@ -31,9 +31,8 @@ import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
-  parseOpId,
-  sendOpsError,
-  sendOpsOk,
+  createOpsResponder,
+  dispatchOpFrame,
 } from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
@@ -95,13 +94,14 @@ interface OpContext {
 }
 
 /**
- * Thin wrappers over the shared `core/ops` frame senders: they add the
- * `OpOutcome` the hub logs. The frame shape and the shared error texts are
- * owned by `core/ops`.
+ * The shared responders (core/ops createOpsResponder) over the vault's
+ * message table; the thin aliases keep the call-site signatures and attach
+ * the sourceId outcome metadata.
  */
+const respond = createOpsResponder(CODE_MESSAGES);
+
 function sendOpOk(conn: OpsPeer, opId: number, result: unknown, sourceId?: string): OpOutcome {
-  sendOpsOk(conn, opId, result);
-  return { status: "ok", errorCode: null, ...(sourceId ? { sourceId } : {}) };
+  return respond.ok(conn, opId, result, sourceId ? { sourceId } : undefined);
 }
 
 function sendOpErr(
@@ -111,8 +111,7 @@ function sendOpErr(
   details?: Record<string, unknown>,
   sourceId?: string,
 ): OpOutcome {
-  sendOpsError(conn, opId, code, CODE_MESSAGES[code], details);
-  return { status: "err", errorCode: code, ...(sourceId ? { sourceId } : {}) };
+  return respond.err(conn, opId, code, details, sourceId ? { sourceId } : undefined);
 }
 
 function sendProviderError(
@@ -386,25 +385,20 @@ export function createVaultOpsHandler(
   return {
     describe: () => describeOps(config),
     async handle(conn, payload): Promise<OpOutcome> {
-      const opId = parseOpId(payload.opId);
-      try {
-        const method = payload.method;
-        const params = payload.params;
-        if (opId === null || typeof method !== "string" || !isRecord(params)) {
-          return sendOpErr(conn, opId, "bad_request");
-        }
-
-        const handler = Object.hasOwn(OPS_METHODS, method)
-          ? OPS_METHODS[method as OpsMethodName]
-          : undefined;
-        if (!handler) {
-          return sendOpErr(conn, opId, "unknown_op");
-        }
-
-        return await handler(db, { conn, opId, params, registry, flight }, config);
-      } catch {
-        return sendOpErr(conn, opId, "server_error");
-      }
+      // The shared dispatch shell (core/ops dispatchOpFrame); the vault's own
+      // error texts ride through sendOpErr.
+      return dispatchOpFrame(
+        conn,
+        payload,
+        OPS_METHODS,
+        (c, id, code) => sendOpErr(c, id, code),
+        (handler, admitted) =>
+          handler(
+            db,
+            { conn, opId: admitted.opId, params: admitted.params, registry, flight },
+            config,
+          ),
+      );
     },
   };
 }

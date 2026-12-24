@@ -60,6 +60,7 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseGroupRows, parsePasswdRows } from "@muzzle/protocol/os-accounts";
 
 /** Groups whose membership is root-equivalent on the platforms we support. */
 const PRIVILEGED_GROUPS = ["root", "sudo", "wheel", "admin"] as const;
@@ -112,38 +113,17 @@ export class SudoGateUserError extends Error {
  *
  * Documented exception to the AGENTS.md validator rule: this is OS/external
  * file format parsing (`/etc/passwd`, sudoers), not a structured DTO input —
- * no decorator set describes the colon-separated system format.
+ * no decorator set describes the colon-separated system format. The parsing
+ * itself is the shared @muzzle/protocol/os-accounts implementation (also used
+ * by clients/execd), so the two packages cannot drift.
  */
 export function parsePasswd(text: string): PasswdEntry[] {
-  const entries: PasswdEntry[] = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "" || line.startsWith("#")) continue;
-    const fields = line.split(":");
-    const name = fields[0];
-    const uid = Number.parseInt(fields[2] ?? "", 10);
-    const gid = Number.parseInt(fields[3] ?? "", 10);
-    if (name === undefined || !Number.isSafeInteger(uid) || !Number.isSafeInteger(gid)) continue;
-    entries.push({ name, uid, gid, home: fields[5] ?? "", shell: fields[6] ?? "" });
-  }
-  return entries;
+  return parsePasswdRows(text);
 }
 
 /** Parses `/etc/group`; malformed rows are skipped, not fatal. */
 export function parseGroup(text: string): GroupEntry[] {
-  const entries: GroupEntry[] = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "" || line.startsWith("#")) continue;
-    const fields = line.split(":");
-    const name = fields[0];
-    const gid = Number.parseInt(fields[2] ?? "", 10);
-    if (name === undefined || !Number.isSafeInteger(gid)) continue;
-    const members = (fields[3] ?? "")
-      .split(",")
-      .map((member) => member.trim())
-      .filter((member) => member.length > 0);
-    entries.push({ name, gid, members });
-  }
-  return entries;
+  return parseGroupRows(text);
 }
 
 /** Every group name the account belongs to: primary first, then supplementary. */

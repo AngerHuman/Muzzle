@@ -923,10 +923,17 @@ export function getSudoRotationStatus(
     const upgraded = posture?.executor.pinnedGrantKids.includes(expectKid) ?? false;
     return { id: row.id, lastSeenAt, stale, upgraded };
   });
+  // The GRANT-KEY rotation policy (distinct from the server-cert policy in
+  // features/exclaves/routes.ts — see SSOT F07): an exclave is safe when it
+  // already pins the expected kid, OR when it is stale — a stale exclave has
+  // not dialed within the window, so it cannot be mid-session holding the old
+  // kid when the rotation lands (it re-attests on its next dial). Liveness
+  // here reads last_seen_at (the mTLS handshake stamp), not heartbeat presence.
+  const grantKeySafeToRotate = exclaves.every((entry) => entry.stale || entry.upgraded);
   return {
     rotationWindowMs: window,
     expectKid,
-    safeToRotate: exclaves.every((entry) => entry.stale || entry.upgraded),
+    safeToRotate: grantKeySafeToRotate,
     exclaves,
   };
 }

@@ -30,6 +30,7 @@ import type {
   Response,
 } from "playwright-core";
 import { ArtifactStore, ArtifactStoreError, type StoredArtifact } from "./artifact-store";
+import { BROWSER_ENV_ALLOWLIST } from "./browser-env";
 import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 import type { ActAction, SecretField } from "./dto";
@@ -401,14 +402,13 @@ export function configureBrowserLaunch(cfg: BrowserLaunchConfig): void {
   browserLaunch = cfg;
 }
 
-/** Env vars the browser child may inherit; everything else is scrubbed. */
-const BROWSER_ENV_ALLOWLIST = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"] as const;
-
 /**
  * The browser child environment — an allowlist scrub of the supervisor
- * env (no control token, no TLS key paths, no supervisor secrets). Exported
- * for the unit test; the wrapper additionally refuses to launch if a
- * supervisor secret reaches the child env (fail-closed backstop).
+ * env (no control token, no TLS key paths, no supervisor secrets). The
+ * allowlist itself is the shared ./browser-env owner (the wrapper guard and
+ * the unit test reference the same list). Exported for the unit test; the
+ * wrapper additionally refuses to launch if a supervisor secret reaches the
+ * child env (fail-closed backstop).
  */
 export function buildBrowserEnv(): Record<string, string> {
   const env: Record<string, string> = {};
@@ -2485,11 +2485,7 @@ async function snapshotCycle(
   // under stashKey, hence the only frames the restore may touch.
   const stashedFrames = new Set<Frame>();
   try {
-    if (tier === "clear") {
-      await clearEditableContent(page, sessionId, stashKey, stashedFrames);
-    } else {
-      await hideEditableContent(page, sessionId, stashKey, stashedFrames);
-    }
+    await runEditableContentPhase1(page, sessionId, tier, stashKey, stashedFrames);
     // Phase 2 — capture. mode "ai" emits [ref=eN] markers for interactable
     // elements (frame-qualified fNeN inside iframes). Bounded snapshot
     // timeout — a wedged page must not hang the control API forever.
@@ -2516,11 +2512,7 @@ async function snapshotCycle(
     // window (page JS refilling a region, a new iframe) must not slip
     // through. Frames are re-listed, so an iframe added mid-capture is
     // scanned too.
-    if (tier === "clear") {
-      await assertNoEditableContent(page, sessionId);
-    } else {
-      await assertEditableContentHidden(page, sessionId);
-    }
+    await assertNoEditableContentPhase(page, sessionId, tier);
     // Post-capture reveal scan (round-3 E38): a password revealed in plain
     // text during the capture window refuses the snapshot closed, exactly
     // like the screenshot TOCTOU scan. The set is stable here — every
@@ -2562,11 +2554,7 @@ async function snapshotCycle(
     // phase-1 op succeeded. A restore failure cannot leak (the capture
     // already ran on cleared/hidden regions); it can only leave a region
     // empty or hidden, which is logged without page details.
-    if (tier === "clear") {
-      await restoreEditableContent(page, sessionId, stashKey, stashedFrames);
-    } else {
-      await restoreHiddenEditableContent(page, sessionId, stashKey, stashedFrames);
-    }
+    await restoreEditableContentPhase(page, sessionId, tier, stashKey, stashedFrames);
   }
 }
 
@@ -2817,28 +2805,36 @@ async function runFrameEditableContentOp(
 }
 
 /**
- * Phase 1: empty every non-empty editable region in every frame (light DOM
- * and shadow roots). Fail-closed for any attached frame whose content can
- * appear in the capture but could not be cleared (see runEditableContentOp
- * for the classification); detached frames and frames that never committed
- * a document are skipped as provably unable to contribute content. A
- * timeout keeps its own structured code, like every other bounded snapshot
- * phase. Every frame whose clear SUCCEEDED is recorded in clearedFrames —
- * filled incrementally so the finally's restore still refills the frames
- * cleared so far when a later frame refuses the snapshot.
+ * Phase 1 of a snapshot cycle (DRY #5 — one parameterized helper for the
+ * clear and hide tiers, formerly two near-identical wrappers): run the
+ * phase-1 op across every frame — `tier` "clear" empties every non-empty
+ * editable region (light DOM and shadow roots), `tier` "hide" removes them
+ * from the capture via display:none instead (the hidden fallback tier for
+ * reactive editors: the editor's content is never mutated, so its
+ * re-render-on-mutation cannot fight the capture).
+ *
+ * Fail-closed per frame (see runFrameEditableContentOp for the
+ * classification): any attached frame whose content can appear in the capture
+ * but could not be cleared/hidden refuses the snapshot; detached frames and
+ * frames that never committed a document are skipped as provably unable to
+ * contribute content. A timeout keeps its own structured code. Every frame
+ * whose op SUCCEEDED is recorded in `succeededFrames` — filled incrementally
+ * so the finally's restore still refills the frames cleared so far when a
+ * later frame refuses the snapshot. Exported for the phase unit tests.
  */
-async function clearEditableContent(
+export async function runEditableContentPhase1(
   page: Page,
   sessionId: string,
+  tier: "clear" | "hide",
   stashKey: string,
-  clearedFrames: Set<Frame>,
+  succeededFrames: Set<Frame>,
 ): Promise<void> {
   try {
     await runEditableContentOp(
       page,
       sessionId,
-      { op: "clear", stashKey },
-      { succeeded: clearedFrames },
+      { op: tier, stashKey },
+      { succeeded: succeededFrames },
     );
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
@@ -2850,54 +2846,34 @@ async function clearEditableContent(
 }
 
 /**
- * Phase 1 of the hidden fallback tier (reactive editors): hide every
- * non-empty editable region from the capture via display:none instead of
- * emptying it — the editor's content is never mutated, so its
- * re-render-on-mutation cannot fight the capture. Same per-frame
- * classification as the clear tier (fail-closed on any attached frame whose
- * content can appear in the capture but could not be hidden).
+ * Phase 3 of a snapshot cycle (DRY #5 — one parameterized helper for the scan
+ * and verifyHidden tiers): refuse the snapshot if any frame carries non-empty
+ * editable content AFTER the capture — content that appeared during the
+ * capture window would otherwise be in the returned snapshot unverified.
+ * `tier` "clear" re-scans for content (`scan`); `tier` "hide" verifies every
+ * region is STILL hidden (computed display:none on the region or an ancestor)
+ * — a page that reverted the hiding or added visible editable content during
+ * the window fails closed exactly like the clear tier's post-capture scan.
+ * Frames are re-listed, so an iframe added mid-capture is scanned too.
+ * Fail-closed on evaluation errors per the same classification as phase 1,
+ * with one difference: a frame that was listed at scan start but DETACHED
+ * when its op persistently fails refuses the snapshot (failClosedOnDetach) —
+ * it may have rendered editable content into the already-captured text.
+ * Exported for the phase unit tests.
  */
-async function hideEditableContent(
+export async function assertNoEditableContentPhase(
   page: Page,
   sessionId: string,
-  stashKey: string,
-  hiddenFrames: Set<Frame>,
+  tier: "clear" | "hide",
 ): Promise<void> {
-  try {
-    await runEditableContentOp(
-      page,
-      sessionId,
-      { op: "hide", stashKey },
-      { succeeded: hiddenFrames },
-    );
-  } catch (err) {
-    if (err instanceof NavigatorError) throw err;
-    throw new UnredactableError(
-      "frame_unverifiable",
-      "snapshot withheld: cannot verify page content",
-    );
-  }
-}
-
-/**
- * Phase 3: refuse the snapshot if any frame carries non-empty editable
- * content AFTER the capture — content that appeared during the capture
- * window would otherwise be in the returned snapshot unverified. Frames are
- * re-listed, so an iframe added mid-capture is scanned too. Fail-closed on
- * evaluation errors per the same classification as phase 1, with one
- * difference: a frame that was listed at scan start but DETACHED when its
- * op persistently fails refuses the snapshot (failClosedOnDetach) — it may
- * have rendered editable content into the already-captured text.
- */
-async function assertNoEditableContent(page: Page, sessionId: string): Promise<void> {
+  const op = tier === "clear" ? "scan" : "verifyHidden";
+  const redirtiedMessage =
+    tier === "clear"
+      ? "snapshot withheld: editable content appeared during capture"
+      : "snapshot withheld: editable content was visible during capture";
   let results: EditableContentResult[];
   try {
-    results = await runEditableContentOp(
-      page,
-      sessionId,
-      { op: "scan" },
-      { failClosedOnDetach: true },
-    );
+    results = await runEditableContentOp(page, sessionId, { op }, { failClosedOnDetach: true });
   } catch (err) {
     if (err instanceof NavigatorError) throw err;
     throw new UnredactableError(
@@ -2907,96 +2883,37 @@ async function assertNoEditableContent(page: Page, sessionId: string): Promise<v
   }
   for (const result of results) {
     if (result.found === true) {
-      throw new UnredactableError(
-        "content_redirtied",
-        "snapshot withheld: editable content appeared during capture",
-      );
+      throw new UnredactableError("content_redirtied", redirtiedMessage);
     }
   }
 }
 
 /**
- * Phase 3 of the hidden fallback tier: refuse the snapshot unless every
- * non-empty editable region is STILL hidden (computed display:none on the
- * region or an ancestor) after the capture — a page that reverted the hiding
- * or added visible editable content during the window fails closed, exactly
- * like the clear tier's post-capture scan.
- */
-async function assertEditableContentHidden(page: Page, sessionId: string): Promise<void> {
-  let results: EditableContentResult[];
-  try {
-    results = await runEditableContentOp(
-      page,
-      sessionId,
-      { op: "verifyHidden" },
-      { failClosedOnDetach: true },
-    );
-  } catch (err) {
-    if (err instanceof NavigatorError) throw err;
-    throw new UnredactableError(
-      "frame_unverifiable",
-      "snapshot withheld: cannot verify page content",
-    );
-  }
-  for (const result of results) {
-    if (result.found === true) {
-      throw new UnredactableError(
-        "content_redirtied",
-        "snapshot withheld: editable content was visible during capture",
-      );
-    }
-  }
-}
-
-/**
- * Phase 4: put the stashed child nodes back — ONLY in the frames whose
- * Phase-1 clear succeeded (the only frames holding a stash under stashKey).
+ * Phase 4 of a snapshot cycle (DRY #5 — one parameterized helper for the
+ * restore and restoreHidden tiers): put the stashed child nodes (clear tier)
+ * or the previous inline display (hide tier) back — ONLY in the frames whose
+ * phase-1 op succeeded (the only frames holding a stash under stashKey).
  * Skipped/untouched frames never received a stash, so restoring them only
  * produced false-alarm logs and could block the finally on a wedged
  * evaluate. Best-effort per frame — a restore failure cannot leak (the
- * capture already ran on empty regions); it can only leave a region empty,
- * which is logged without page details. Frames that detached since the
- * clear are skipped: their stash died with the frame. The guard inside the
- * in-page op never clobbers content added during the capture window.
+ * capture already ran on cleared/hidden regions); it can only leave a region
+ * empty or hidden, which is logged without page details. Frames that detached
+ * since the phase-1 op are skipped: their stash died with the frame. The
+ * guard inside the in-page op never clobbers content added during the capture
+ * window. Exported for the phase unit tests.
  */
-async function restoreEditableContent(
+export async function restoreEditableContentPhase(
   page: Page,
   sessionId: string,
+  tier: "clear" | "hide",
   stashKey: string,
   frames: Set<Frame>,
 ): Promise<void> {
+  const op = tier === "clear" ? "restore" : "restoreHidden";
   for (const frame of frames) {
     if (!isFrameAttached(page, frame)) continue; // stash died with the frame
     try {
-      const request: EditableContentRequest = { op: "restore", stashKey };
-      await withTimeout(
-        frame.evaluate(editableContentOp, request),
-        SNAPSHOT_TIMEOUT_MS,
-        "snapshot timed out",
-        "snapshot_timeout",
-      );
-    } catch {
-      logLine({ event: "snapshot.editable_restore_failed", sessionId });
-    }
-  }
-}
-
-/**
- * Phase 4 of the hidden fallback tier: put the previous inline display back
- * — ONLY in the frames whose hide succeeded. Best-effort per frame, same
- * reasoning as restoreEditableContent; the in-page guard never clobbers a
- * page change made during the capture window.
- */
-async function restoreHiddenEditableContent(
-  page: Page,
-  sessionId: string,
-  stashKey: string,
-  frames: Set<Frame>,
-): Promise<void> {
-  for (const frame of frames) {
-    if (!isFrameAttached(page, frame)) continue; // stash died with the frame
-    try {
-      const request: EditableContentRequest = { op: "restoreHidden", stashKey };
+      const request: EditableContentRequest = { op, stashKey };
       await withTimeout(
         frame.evaluate(editableContentOp, request),
         SNAPSHOT_TIMEOUT_MS,

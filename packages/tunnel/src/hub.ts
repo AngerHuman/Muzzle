@@ -25,6 +25,7 @@ import {
   MAX_OP_ID,
   MESSAGE_TYPE,
 } from "@muzzle/wire";
+import { closePhaseViolation, runQuietly as notifyQuietly } from "./phase";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,
@@ -45,7 +46,6 @@ import type {
   TunnelCloseInfo,
   TunnelTimingOptions,
   Welcome,
-  WireMessageType,
   WriterOptions,
 } from "./types";
 import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from "./types";
@@ -269,14 +269,6 @@ function rejectSocket(socket: ByteSocket, code: TunnelCloseCode, reason: string)
   socket.terminate();
 }
 
-/**
- * The peer sent a message outside the current phase: the shared close shape of
- * the read loop (1002 + `phase_violation:<TYPE>@<phase>`).
- */
-function closePhaseViolation(tunnel: Tunnel, type: WireMessageType, phase: ProtocolPhase): void {
-  tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[type]}@${phase}`);
-}
-
 /** Unwrapped decision shapes of the auth port, for the per-message handlers. */
 type EnrollDecision = Awaited<ReturnType<NonNullable<HubAuthPort["onEnroll"]>>>;
 type HelloDecision = Awaited<ReturnType<HubAuthPort["onHello"]>>;
@@ -330,15 +322,6 @@ export function createHubServer(options: HubServerOptions): HubServer {
       binding = bound;
     })();
     return listenPromise;
-  }
-
-  /** A host notification must never break the connection state machine. */
-  function notifyQuietly(fn: (() => void) | undefined): void {
-    try {
-      fn?.();
-    } catch {
-      // Notifications are observational; the tunnel state is already settled.
-    }
   }
 
   function close(code: TunnelCloseCode = 1001, reason = "server shutdown"): Promise<void> {

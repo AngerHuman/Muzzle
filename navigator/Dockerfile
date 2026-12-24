@@ -95,6 +95,9 @@ RUN HOME=/home/bun bun navigator/node_modules/playwright-core/cli.js install ffm
 # (@muzzle/validator and @muzzle/protocol, exports point at ./src).
 # /app stays ROOT-owned: with the compose read_only rootfs neither the
 # supervisor nor the browser can modify the code at runtime.
+# The root version.txt is the product-version owner the navigator's /health
+# answers from (navigator/src/version.ts resolves ../../version.txt).
+COPY version.txt ./version.txt
 COPY packages/validator/src ./packages/validator/src
 COPY packages/protocol/src ./packages/protocol/src
 COPY navigator/src ./navigator/src

@@ -6,6 +6,15 @@
  * the same shapes from `@muzzle/protocol/sudo`.
  */
 
+import {
+  isNullableSafeInteger,
+  isNullableString,
+  isOneOf,
+  isSafeInteger,
+  isString,
+  isStringArray,
+} from "./guards";
+import { HOST_ID_RE } from "./host-state";
 import type { ExclaveUpdateState } from "./update";
 import { type BuildTarget, MAX_ARGS, MAX_COMMAND_LENGTH } from "./vocabulary";
 
@@ -277,6 +286,20 @@ export interface ExclaveSudoState {
 }
 
 /**
+ * The sudo state an admin record carries when the gate was never populated
+ * (a legacy row or an untouched gate): disabled, no lease, no posture. The
+ * single owner — the web console imports this instead of re-declaring the
+ * literal, so a new `ExclaveSudoState` field cannot leave the fallback stale.
+ */
+export const LEGACY_SUDO_STATE: ExclaveSudoState = {
+  enabled: false,
+  policy: "always",
+  leaseExpiresAt: null,
+  posture: null,
+  lastPostureAt: null,
+};
+
+/**
  * One row of `sudo_requests` as the audit LIST serves it (F63): the full
  * `args` argv (up to 128 × 1 KiB) is replaced by a bounded preview plus the
  * count, so a page of 200 rows cannot carry megabytes of argv. The full
@@ -319,23 +342,9 @@ export interface SudoRequestRecord extends SudoRequestListItem {
 }
 
 // --- runtime guards ----------------------------------------------------------------------------
-
-const isOneOf = <T extends string>(values: readonly T[], value: unknown): value is T =>
-  typeof value === "string" && (values as readonly string[]).includes(value);
-
-const isString = (value: unknown): value is string => typeof value === "string";
-
-const isNullableString = (value: unknown): value is string | null =>
-  value === null || typeof value === "string";
-
-const isStringArray = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every(isString);
-
-const isNullableSafeInteger = (value: unknown): value is number | null =>
-  value === null || (typeof value === "number" && Number.isSafeInteger(value));
-
-const isSafeInteger = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value);
+//
+// The shared @muzzle/protocol/guards predicates (imported above) — one
+// implementation for every consumer.
 
 /**
  * Runtime guard for an `Attest.posture` crossing the wire: a posture with a
@@ -357,7 +366,10 @@ export function isValidPosture(value: unknown): value is ExclavePosture {
   return (
     typeof exec.available === "boolean" &&
     isNullableString(exec.version) &&
-    isNullableString(exec.hostId) &&
+    // The pinned host identity carries the shared shape (@muzzle/protocol/
+    // host-state HOST_ID_RE): the execd only ever writes conforming ids, so a
+    // malformed one means a hand-crafted or corrupted posture — reject it.
+    (exec.hostId === null || (typeof exec.hostId === "string" && HOST_ID_RE.test(exec.hostId))) &&
     isStringArray(exec.pinnedGrantKids) &&
     isNullableSafeInteger(exec.callerUid)
   );

@@ -1,4 +1,13 @@
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
+import {
+  isFiniteNumber,
+  isNullableSafeInteger,
+  isNullableString,
+  isRecord,
+  isSafeInteger,
+  isString,
+  isStringArray,
+} from "./guards";
 
 /**
  * The local wire contract between `clients/basic` (unprivileged, the exclave
@@ -338,29 +347,9 @@ export interface ExecdExecResult {
 
 // --- runtime guards ---------------------------------------------------------------------
 //
-// Colocated with the result types so a frame shape and its wire guard cannot
-// drift apart: every client (and the test fakes) validates inbound results
-// through these instead of hand-rolled copies.
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const isString = (value: unknown): value is string => typeof value === "string";
-
-const isNullableString = (value: unknown): value is string | null =>
-  value === null || typeof value === "string";
-
-const isStringArray = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every(isString);
-
-const isSafeInteger = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value);
-
-const isNullableSafeInteger = (value: unknown): value is number | null =>
-  value === null || isSafeInteger(value);
-
-const isFiniteNumber = (value: unknown): value is number =>
-  typeof value === "number" && Number.isFinite(value);
+// The shared @muzzle/protocol/guards predicates (imported above) — one
+// implementation for every consumer, so a frame shape and its wire guard
+// cannot drift apart.
 
 /** Runtime guard for a `probe` result crossing the UDS (shape only; version skew is the caller's call). */
 export function isExecdProbeResult(value: unknown): value is ExecdProbeResult {

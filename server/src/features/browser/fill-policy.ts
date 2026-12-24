@@ -26,12 +26,10 @@ import type { Database } from "bun:sqlite";
 import {
   type ProviderError,
   type ProviderRegistry,
-  type ProviderReveal,
-  RegistryError,
   type RegistryErrorCode,
 } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
-import { type BindingView, getBindingView } from "../external";
+import { type BindingView, getBindingView, revealExternalBinding } from "../external";
 import { getSecretRowByKey, parseStoredData, type SecretRow } from "../secrets";
 import { BrowserServiceError, type BrowserServiceErrorCode } from "./service";
 
@@ -198,7 +196,6 @@ async function resolveExternalFill(
     return fail("upstream_unavailable", "External secret sources are disabled.");
   }
 
-  const sourceId = binding.sourceId;
   // Resolve only the fields that were requested. Generic fill (no
   // requestedField) resolves password always and username when present —
   // the pre-existing behavior.
@@ -212,46 +209,35 @@ async function resolveExternalFill(
     targets.push("password");
   }
 
-  // ONE reveal call serves every requested field (single-flight deduped +
-  // registry concurrency gated), exactly like the vault read model.
-  let revealed: ProviderReveal;
-  try {
-    const call = (): Promise<ProviderReveal> =>
-      registry.withProvider(sourceId, (provider) =>
-        provider.reveal({
-          sourceId,
-          ref: binding.externalRef,
-          // A revision guards a *cached* copy against going stale; an `op`
-          // read is fresh by definition (same rule as the vault read model).
-          ...(binding.refreshMode === "cache" && binding.revision
-            ? { revision: binding.revision }
-            : {}),
-        }),
-      );
-    revealed = providers.flight
-      ? await providers.flight.run(`${sourceId} ${binding.externalRef}`, call)
-      : await call();
-  } catch (error) {
-    if (error instanceof RegistryError) {
-      return fail(mapRegistryError(error.code), "External secret source is unavailable.");
+  // ONE reveal call serves every requested field — the shared neutral core
+  // (features/external revealExternalBinding), exactly like the vault read
+  // model: single-flight deduped, registry concurrency gated, cache-revision
+  // guarded, and validate-before-return over every requested target.
+  const revealed = await revealExternalBinding(registry, providers.flight, binding, targets);
+  if (!revealed.ok) {
+    const failure = revealed.failure;
+    switch (failure.kind) {
+      case "registry":
+        return fail(mapRegistryError(failure.code), "External secret source is unavailable.");
+      case "driver":
+        return fail("upstream_unavailable", "External secret source is unavailable.");
+      case "provider":
+        // Generic message only: provider details never cross to the agent.
+        return fail(
+          mapProviderError(failure.code),
+          "External secret source could not reveal this item.",
+        );
+      case "field_invalid":
+        return fail("secret_unsupported", "Secret cannot be used for browser fill.");
     }
-    return fail("upstream_unavailable", "External secret source is unavailable.");
   }
 
-  if ("error" in revealed) {
-    // Generic message only: provider details never cross to the agent.
-    return fail(
-      mapProviderError(revealed.error),
-      "External secret source could not reveal this item.",
-    );
-  }
-
-  // Validate every requested value BEFORE returning any of them: one bad
-  // field fails the whole fill with zero values (validate-before-return).
   const values: BrowserFillValues = {};
   for (const target of targets) {
-    const value = revealed.fields[target];
-    if (typeof value !== "string" || value === "") {
+    const value = revealed.values[target];
+    // Unreachable — the core validates every target before answering ok — but
+    // fail closed rather than skip a requested field.
+    if (value === undefined) {
       return fail("secret_unsupported", "Secret cannot be used for browser fill.");
     }
     if (target === "password") values.password = value;

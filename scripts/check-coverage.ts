@@ -42,7 +42,10 @@ const E2E_ONLY = new Set(["clients/basic/src/index.ts", "navigator/src/main.ts"]
  * Interfaces and type aliases only: the re-export is `export type { … }`, so
  * the module is erased at compile time and no test can ever load it.
  */
-const TYPES_ONLY = new Set(["packages/validator/src/types.ts"]);
+const TYPES_ONLY = new Set([
+  "packages/validator/src/types.ts",
+  "server/src/core/browser-policy.ts",
+]);
 
 function toPosix(path: string): string {
   return path.split(sep).join("/");

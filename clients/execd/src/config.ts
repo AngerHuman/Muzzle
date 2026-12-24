@@ -1,8 +1,9 @@
 import { createHash, createPublicKey, type KeyObject } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { GRANT_KEYS_VERSION } from "@muzzle/protocol/daemon-unit";
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { type HostState, validateHostState } from "@muzzle/protocol/host-state";
-import { SUDO_GRANT_ALGS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
+import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 
 /**
  * The two root-owned inputs of `muzzle-execd` and the compiled-in ceilings it
@@ -94,13 +95,16 @@ export const EXECD_DEFAULTS: ExecdRuntimeConfig = {
   socketPath: DEFAULT_EXECD_SOCKET_PATH,
   socketGroup: "muzzle-sudo",
   jtiDbPath: "/var/lib/muzzle-execd/jti.db",
-  maxGrantTtlSec: 60,
+  // The grant ceilings are the shared SUDO_REQUEST_LIMITS contract
+  // (@muzzle/protocol/sudo) — the Hub validates against the same numbers, so
+  // an executor ceiling can never drift past what a grant can carry.
+  maxGrantTtlSec: SUDO_REQUEST_LIMITS.maxGrantTtlSec,
   clockSkewSec: 5,
   maxConcurrentExecs: 2,
   maxConcurrentPerUid: 2,
   maxConnections: 128,
-  maxTimeoutMs: 600_000,
-  maxOutputBytes: 1_048_576,
+  maxTimeoutMs: SUDO_REQUEST_LIMITS.maxTimeoutMs,
+  maxOutputBytes: SUDO_REQUEST_LIMITS.maxOutputBytes,
   useSystemdScope: true,
   maxTasksPerExec: 256,
   maxMemoryBytesPerExec: 512 * 1024 * 1024,
@@ -174,9 +178,14 @@ function readConfigObject(path: string, options?: ConfigLoadOptions): Record<str
   return parsed as Record<string, unknown>;
 }
 
+/**
+ * The `v` field must be the one format version the writer owns
+ * (`GRANT_KEYS_VERSION` in @muzzle/protocol/daemon-unit, the same constant
+ * `grantKeysJson` serializes) — reader and writer cannot drift.
+ */
 function requireVersionOne(record: Record<string, unknown>, path: string): void {
-  if (record.v !== 1) {
-    throw new ExecdStartupError(`[muzzle-execd] ${path}: v must be 1.`);
+  if (record.v !== GRANT_KEYS_VERSION) {
+    throw new ExecdStartupError(`[muzzle-execd] ${path}: v must be ${GRANT_KEYS_VERSION}.`);
   }
 }
 

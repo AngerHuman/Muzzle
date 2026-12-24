@@ -10,6 +10,7 @@ import {
   MEDIA_MAX_ARTIFACT_BYTES,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
+import { isNullableString, isOneOf, isRecord } from "@muzzle/protocol/guards";
 import type {
   SudoGrantEnvelope,
   SudoReportParams,
@@ -20,6 +21,7 @@ import type {
 } from "@muzzle/protocol/sudo";
 import { SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
 import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
+import { ID_SEGMENT_RE, SHA256_HEX_RE, SPKI_PIN_RE, UUID_RE } from "@muzzle/protocol/wire-shapes";
 import {
   ArrayMinSize,
   Custom,
@@ -80,9 +82,6 @@ import {
  */
 
 const DEFAULT_OP_TIMEOUT_MS = 10_000;
-
-/** Close codes that end the session for good (bad/revoked identity, session conflict). */
-const TERMINAL_CLOSE_CODES = new Set([4401, 4402, 4403, 4409]);
 
 interface PendingOp {
   resolve(result: Record<string, unknown>): void;
@@ -213,11 +212,17 @@ export class TcpApi extends Api implements UpdateTransport {
       }
       const reason =
         change.closeCode !== undefined ? `close ${change.closeCode}` : `state=${change.state}`;
-      // 4401/4402/4403/4409 are terminal verdicts for this session: retrying
-      // `sudo.status` on a reconnect that will never come only delays the
-      // real diagnosis.
-      const terminalCode = TERMINAL_CLOSE_CODES.has(change.closeCode ?? -1);
-      this.rejectAll(`muzzle: exclave session lost (${reason})`, !terminalCode);
+      // One close-code policy on the whole client path: the channel state
+      // machine has already run the shared `classifyClose` table
+      // (channel/close.ts, via the reconnect policy) — "backoff"/
+      // "connecting" mean a reconnect is coming (a transient close, or a
+      // 4409 duplicate inside the stale-window budget; the third consecutive
+      // conflict goes "terminal"), "terminal"/"closed" mean the session is
+      // gone for good. Pending ops are recoverable exactly when a reconnect
+      // follows, so a recovery read never waits on a session that will not
+      // return and never gives up on one that will.
+      const recoverable = change.state === "backoff" || change.state === "connecting";
+      this.rejectAll(`muzzle: exclave session lost (${reason})`, recoverable);
       if (change.state === "terminal" || change.state === "closed") {
         for (const waiter of Array.from(this.readyWaiters)) waiter(false);
         this.readyWaiters.clear();
@@ -836,17 +841,19 @@ function readRetryAfterMs(details: unknown): number {
 // a malformed descriptor fails the call closed.
 
 /**
- * Session/exclave id shape (mirrors the navigator's SESSION_ID_RE).
- * Alnum-first: a leading dot would make "."/".." valid ids. Minted ids
- * (bs_<uuid>, ex_<hex>) start alphanumeric.
+ * Session/exclave id shape — the shared @muzzle/protocol/wire-shapes
+ * ID_SEGMENT_RE (the navigator's SESSION_ID_RE, the Hub ops DTOs and the
+ * profile store all import the same constant). Alnum-first: a leading dot
+ * would make "."/".." valid ids. Minted ids (bs_<uuid>, ex_<hex>) start
+ * alphanumeric.
  */
-const GRANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** Per-session egress token: 256 bits, hex-encoded (mirrors EGRESS_TOKEN_RE). */
-const GRANT_TOKEN_RE = /^[0-9a-f]{64}$/;
-/** Hub boot id: randomUUID() minted once per Hub process (mirrors HUB_BOOT_ID_RE). */
-const GRANT_HUB_BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** RFC 7469 SPKI pin: `sha256/<base64>` — the same shape app.ts enforces at Hub startup. */
-const GRANT_PIN_RE = /^sha256\/[A-Za-z0-9+/]+={0,2}$/;
+const GRANT_ID_RE = ID_SEGMENT_RE;
+/** Per-session egress token: 256 bits, hex-encoded (the shared SHA256_HEX_RE). */
+const GRANT_TOKEN_RE = SHA256_HEX_RE;
+/** Hub boot id: randomUUID() minted once per Hub process (the shared UUID_RE). */
+const GRANT_HUB_BOOT_ID_RE = UUID_RE;
+/** RFC 7469 SPKI pin: `sha256/<base64>` — the shared SPKI_PIN_RE, the same shape app.ts enforces at Hub startup. */
+const GRANT_PIN_RE = SPKI_PIN_RE;
 
 /** Every pin must be a well-formed `sha256/<base64>` string (array shape owns non-arrays). */
 function grantPinsWellFormed(value: unknown): boolean | string {
@@ -1268,15 +1275,8 @@ function isSecretSummary(value: unknown): value is SecretSummary {
   );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-const isOneOf = <T extends string>(values: readonly T[], value: unknown): value is T =>
-  typeof value === "string" && (values as readonly string[]).includes(value);
-
-const isNullableString = (value: unknown): value is string | null =>
-  value === null || typeof value === "string";
+// The shared @muzzle/protocol/guards predicates (isRecord / isOneOf /
+// isNullableString) — imported above, one implementation for every consumer.
 
 // --- sudo param and result validation -----------------------------------------
 

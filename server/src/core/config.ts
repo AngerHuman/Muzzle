@@ -1,7 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
-import { DEFAULT_EXCLAVE_TCP_PORT, MAX_PORT } from "@muzzle/protocol/vocabulary";
+import {
+  DEFAULT_EXCLAVE_TCP_PORT,
+  DEFAULT_OPS_MAX_CONCURRENT,
+  MAX_PORT,
+} from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
@@ -18,6 +22,8 @@ import {
   Validator,
   type ValidatorClass,
 } from "@muzzle/validator";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS } from "./tls";
 
 type PasswordSource = "env" | "demo" | "generated";
 
@@ -345,6 +351,26 @@ function portEnv(raw: string | undefined, fallback: number): number {
 }
 
 /**
+ * TCP port env value that also allows the ephemeral 0 (tests bind port 0):
+ * 0..65535. Out-of-range and junk read as absent → caller fallback, so a
+ * misconfigured port never reaches the listener.
+ */
+class EphemeralPortEnvDto extends Validator {
+  @Max(MAX_PORT)
+  @Min(0)
+  @IsInt()
+  @CoerceNumber()
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: number;
+}
+
+function ephemeralPortEnv(raw: string | undefined, fallback: number): number {
+  return envInt(EphemeralPortEnvDto, raw, fallback);
+}
+
+/**
  * One compiled DTO per clamp window: an integer env value is clamped into
  * `min..max` (never rejected — a sudo knob cannot drift past a contract bound),
  * while junk reads as absent and takes the fallback.
@@ -579,7 +605,7 @@ export function loadConfig(
 ): ServerConfig {
   const exclaveCertAlg =
     overrides.exclaveCertAlg ??
-    certAlgEnv("MUZZLE_EXCLAVE_CERT_ALG", env.MUZZLE_EXCLAVE_CERT_ALG, "ml-dsa-65");
+    certAlgEnv("MUZZLE_EXCLAVE_CERT_ALG", env.MUZZLE_EXCLAVE_CERT_ALG, DEFAULT_CERT_ALG);
   const { password, passwordSource } = resolvePassword(env, overrides);
   const isProd = (env.NODE_ENV ?? "development") === "production";
   // Resolved insecure-knob values, hoisted so the production gate below can
@@ -626,7 +652,7 @@ export function loadConfig(
     );
 
   return {
-    port: overrides.port ?? positiveInt(env.API_PORT, 8081),
+    port: overrides.port ?? portEnv(env.API_PORT, 8081),
     username: overrides.username ?? (trimmedEnv(env.MUZZLE_WEB_USERNAME) || "operator"),
     password,
     passwordSource,
@@ -662,11 +688,14 @@ export function loadConfig(
     sessionStaleMs,
     opsLimit: overrides.opsLimit ?? positiveInt(env.MUZZLE_OPS_LIMIT, 20),
     opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
-    opsFrameBytes: overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, 131_072),
-    opsMaxConcurrent: overrides.opsMaxConcurrent ?? positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, 4),
+    opsFrameBytes:
+      overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, OP_FRAME_MAX_BYTES),
+    opsMaxConcurrent:
+      overrides.opsMaxConcurrent ??
+      positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, DEFAULT_OPS_MAX_CONCURRENT),
     exclaveTcpPort:
       overrides.exclaveTcpPort ??
-      nonNegativeInt(
+      ephemeralPortEnv(
         renamedEnv(env, "MUZZLE_EXCLAVE_TCP_PORT", "MUZZLE_ENCLAVE_TCP_PORT"),
         DEFAULT_EXCLAVE_TCP_PORT,
       ),
@@ -685,8 +714,8 @@ export function loadConfig(
     tlsKeyPath: overrides.tlsKeyPath ?? trimmedEnv(env.MUZZLE_TLS_KEY_PATH),
     tlsCertAlg:
       overrides.tlsCertAlg ??
-      certAlgEnv("MUZZLE_TLS_CERT_ALG", env.MUZZLE_TLS_CERT_ALG, "ml-dsa-65"),
-    tlsCertDays: overrides.tlsCertDays ?? positiveInt(env.MUZZLE_TLS_CERT_DAYS, 3650),
+      certAlgEnv("MUZZLE_TLS_CERT_ALG", env.MUZZLE_TLS_CERT_ALG, DEFAULT_CERT_ALG),
+    tlsCertDays: overrides.tlsCertDays ?? positiveInt(env.MUZZLE_TLS_CERT_DAYS, DEFAULT_CERT_DAYS),
     exclaveCertAlg,
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
