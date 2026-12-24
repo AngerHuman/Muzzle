@@ -152,8 +152,12 @@ export interface EgressIngressOptions {
   log?: (fields: Record<string, unknown>) => void;
 }
 
-/** Session/exclave id shape (matches the control-API SessionPathDto). */
-const ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+/**
+ * Session/exclave id shape (matches the control-API SessionPathDto).
+ * Alnum-first: a leading dot would make "."/".." valid ids. Minted ids
+ * (bs_<uuid>, ex_<hex>) start alphanumeric.
+ */
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Per-session 256-bit token, hex-encoded (32 bytes). */
 const TOKEN_RE = /^[0-9a-f]{64}$/;
 /** Hub boot id: randomUUID() per Hub process. */

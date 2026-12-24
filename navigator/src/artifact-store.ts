@@ -94,11 +94,13 @@ interface Entry {
  * Buffer and is size-checked by the store, not the DTO.
  */
 class ArtifactPutDto extends Validator {
-  @Matches(/^[A-Za-z0-9._-]{1,64}$/)
+  // Alnum-first (mirrors the navigator's SESSION_ID_RE): a leading dot would
+  // make "."/".." valid ids. Minted ids (bs_<uuid>, ex_<hex>) start alphanumeric.
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
   @IsString()
   sessionId: string;
 
-  @Matches(/^[A-Za-z0-9._-]{1,64}$/)
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
   @IsString()
   exclaveId: string;
 

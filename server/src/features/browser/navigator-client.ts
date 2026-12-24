@@ -22,7 +22,14 @@
 import type { BrowserActAction } from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE, type MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
-import { IsString, Matches, STRICT_VALIDATE_OPTIONS, Validator } from "@muzzle/validator";
+import {
+  IsBoolean,
+  IsOptional,
+  IsString,
+  Matches,
+  STRICT_VALIDATE_OPTIONS,
+  Validator,
+} from "@muzzle/validator";
 import { isRecord } from "../../core/validation";
 
 export class NavigatorError extends Error {
@@ -55,6 +62,12 @@ export interface NavigatorSessionOpen {
    * descriptor in the close answer.
    */
   recordVideo?: boolean;
+  /**
+   * Phase 1 persistent profile: the Hub-minted opaque profile id. The
+   * navigator stages the saved profile and launches a persistent context;
+   * the agent-facing profile NAME never leaves the Hub.
+   */
+  profileId?: string;
 }
 
 export interface NavigatorNavigateResult {
@@ -131,8 +144,12 @@ export interface NavigatorScreenshotArtifact {
   artifact: MediaArtifactDescriptor;
 }
 
-/** Session id path-segment shape (mirrors the navigator's SessionPathDto). */
-const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+/**
+ * Session id path-segment shape (mirrors the navigator's SessionPathDto).
+ * Alnum-first: a leading dot would make "."/".." valid path segments.
+ * Minted session ids (bs_<uuid>) start alphanumeric.
+ */
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 class SessionIdPathDto extends Validator {
   @Matches(SESSION_ID_RE)
@@ -148,6 +165,17 @@ class ArtifactIdPathDto extends Validator {
   artifactId: string;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The close answer's Phase 1 profile flag. Tolerant (default) options: a
+ * newer navigator may add fields this client does not know; a malformed
+ * profileSaved fails the parse closed.
+ */
+class NavigatorCloseAnswerDto extends Validator {
+  @IsBoolean()
+  @IsOptional()
+  profileSaved?: boolean;
 }
 
 export interface NavigatorHealth {
@@ -277,7 +305,7 @@ export class NavigatorClient {
   openSession(
     input: NavigatorSessionOpen,
     timeoutMs?: number,
-  ): Promise<{ ok: boolean; sessionId: string }> {
+  ): Promise<{ ok: boolean; sessionId: string; profileStatus?: "created" | "restored" }> {
     return this.call("POST", "/sessions", input, timeoutMs);
   }
 
@@ -342,21 +370,35 @@ export class NavigatorClient {
   }
 
   /**
-   * Close a session. Phase 1: the answer may carry a recording descriptor
-   * (metadata only) when the session had recordVideo enabled — DTO-validated
-   * here; a malformed descriptor fails closed.
+   * Close a session. Phase 1: `opts.saveProfile` tells the navigator whether
+   * to commit a profile-bound session's staging dir back to its saved profile
+   * (true only for the agent's explicit browser.close; every forced path
+   * passes false). The answer may carry a recording descriptor (metadata
+   * only) and/or profileSaved — both DTO-validated here; a malformed descriptor
+   * fails closed.
    */
   async closeSession(
     sessionId: string,
-  ): Promise<{ ok: boolean; recording?: MediaArtifactDescriptor }> {
+    opts: { saveProfile?: boolean } = {},
+  ): Promise<{ ok: boolean; recording?: MediaArtifactDescriptor; profileSaved?: boolean }> {
     const raw = await this.call<unknown>(
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/close`,
-      {},
+      opts.saveProfile !== undefined ? { saveProfile: opts.saveProfile } : {},
     );
     const record = isRecord(raw) ? raw : {};
+    const answer = NavigatorCloseAnswerDto.validate(record);
+    if (!answer.ok) {
+      throw new NavigatorError(
+        "navigator answered a malformed close answer",
+        502,
+        "malformed_response",
+      );
+    }
+    const profileSaved =
+      answer.value.profileSaved !== undefined ? { profileSaved: answer.value.profileSaved } : {};
     if (record.recording === undefined) {
-      return { ok: true };
+      return { ok: true, ...profileSaved };
     }
     const parsed = MediaArtifactDescriptorDto.validate(record.recording);
     if (!parsed.ok) {
@@ -366,7 +408,29 @@ export class NavigatorClient {
         "malformed_response",
       );
     }
-    return { ok: true, recording: parsed.value };
+    return { ok: true, recording: parsed.value, ...profileSaved };
+  }
+
+  /**
+   * Phase 1: delete a saved profile's bytes on the navigator
+   * (DELETE /profiles/:id). Best-effort by the caller — the Hub registry row
+   * is already gone (fail-closed) and the startup gc sweep re-cleans orphans.
+   */
+  deleteProfile(profileId: string): Promise<{ ok: boolean; deleted: boolean }> {
+    const parsed = SessionIdPathDto.validate({ sessionId: profileId });
+    if (!parsed.ok) {
+      throw new NavigatorError("malformed profile id", 0, "bad_request");
+    }
+    return this.call("DELETE", `/profiles/${encodeURIComponent(profileId)}`);
+  }
+
+  /**
+   * Phase 1: Hub startup orphan GC (POST /admin/gc-profiles). The navigator
+   * deletes every saved profile NOT in keepProfileIds and wipes all .staging
+   * leftovers. Best-effort by the caller.
+   */
+  gcProfiles(keepProfileIds: readonly string[]): Promise<{ ok: boolean; removed: number }> {
+    return this.call("POST", "/admin/gc-profiles", { keepProfileIds: [...keepProfileIds] });
   }
 
   /**

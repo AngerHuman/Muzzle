@@ -29,10 +29,25 @@ export interface SecretRouteDeps {
   /**
    * Called after a browser-relevant credential/policy change (secret
    * create/update/delete — fill_secret resolves live secret values and
-   * allowed_domains policy). Secrets are global, so the scope is global
-   * ({}); the composition root force-terminates affected browser sessions.
+   * allowed_domains policy). Secrets are global, so the session scope is
+   * global ({}); the composition root force-terminates affected browser
+   * sessions. Phase 1: updates/deletes also carry the secret KEY so the
+   * persistent-profile cascade revokes every profile that filled from it.
+   *
+   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
+   * it is declared inline (not imported) so the secrets feature never imports
+   * the browser feature (architecture rule: no cross-feature import cycles) —
+   * the composition root's wiring is the type-checked contract between them.
    */
-  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
+  onBrowserPolicyChanged?: (
+    scope: {
+      exclaveId?: string;
+      secretKey?: string;
+      sourceId?: string;
+      revokeAllProfiles?: boolean;
+    },
+    reason: string,
+  ) => void | Promise<void>;
 }
 
 export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): void {
@@ -86,14 +101,16 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       const extra = deps.enrichRecords?.([record.id]).get(record.id);
       const enriched = extra ? { ...record, ...extra } : record;
       deps.events.broadcast({ type: "secret.updated", secret: enriched });
-      await deps.onBrowserPolicyChanged?.({}, "secret updated");
+      // Phase 1: the key scopes the profile cascade (profiles that filled
+      // from this secret are revoked); the session scope stays global.
+      await deps.onBrowserPolicyChanged?.({ secretKey: row.key }, "secret updated");
       return json(enriched);
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const record = deleteSecret(deps.db, decodeParam(ctx.params.id));
       deps.events.broadcast({ type: "secret.deleted", secret: record });
-      await deps.onBrowserPolicyChanged?.({}, "secret deleted");
+      await deps.onBrowserPolicyChanged?.({ secretKey: record.key }, "secret deleted");
       return empty(204);
     },
   });

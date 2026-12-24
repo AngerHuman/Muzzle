@@ -1909,3 +1909,117 @@ test("stress: repeated open/close leaves no zombie processes and bounded pids (r
     expect(probe.current).toBeLessThan(probe.max * 0.5);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Phase 1 persistent profiles: cookie continuity across sessions
+// ---------------------------------------------------------------------------
+
+test("profile: a saved profile restores the session cookie on reopen (Phase 1)", async () => {
+  const profileName = "e2e-persistent";
+  // Best-effort cleanup of a profile left behind by an interrupted previous
+  // run (not_found is fine) so the first open below is always a fresh create.
+  await callOp(ctx.conn, "browser.profile.delete", { profile: profileName });
+
+  // --- Session one: open with the profile, log in, close (auto-save) ---
+  const open1 = await callOp(ctx.conn, "browser.open", { profile: profileName });
+  ctx.opResponses.push(open1.raw);
+  if (!open1.ok) {
+    console.log("---- hub logs (tail) ----");
+    console.log(compose("logs", "--no-color", "--tail", "30", "muzzle"));
+    console.log("---- navigator logs (tail) ----");
+    console.log(compose("logs", "--no-color", "--tail", "30", "navigator"));
+  }
+  expect(open1.ok).toBe(true);
+  expect(open1.result?.profile).toBe(profileName);
+  expect(open1.result?.profileStatus).toBe("created");
+  const session1 = open1.result?.sessionId as string;
+  writeGrant(session1, open1.result?.grant);
+  await waitForTunnelReady(session1, 90_000);
+
+  const nav1 = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: session1,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(nav1.raw);
+  expect(nav1.ok).toBe(true);
+  const snap1 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
+  ctx.opResponses.push(snap1.raw);
+  const submitRef = /button[^\n]*\[ref=(e\d+)\]/.exec(String(snap1.result?.snapshot ?? ""))?.[1];
+  expect(submitRef).toBeDefined();
+  const fill1 = await callOp(ctx.conn, "browser.fill_secret", {
+    sessionId: session1,
+    secretKey: "poc-login",
+  });
+  ctx.opResponses.push(fill1.raw);
+  expect(fill1.ok).toBe(true);
+  const click1 = await callOp(ctx.conn, "browser.act", {
+    sessionId: session1,
+    action: "click",
+    ref: submitRef,
+  });
+  ctx.opResponses.push(click1.raw);
+  expect(click1.ok).toBe(true);
+  await sleep(1500);
+  const snapLoggedIn = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
+  ctx.opResponses.push(snapLoggedIn.raw);
+  expect(String(snapLoggedIn.result?.snapshot ?? "")).toContain("Logged in as alice");
+
+  // The agent's explicit close is the auto-save path.
+  const close1 = await callOp(ctx.conn, "browser.close", { sessionId: session1 });
+  ctx.opResponses.push(close1.raw);
+  expect(close1.ok).toBe(true);
+  if (close1.result?.profileSaved !== true) {
+    // Diagnostics for the suite log (the stack is torn down right after a
+    // failure, so capture everything HERE): the raw close frame, the profile
+    // registry state, and the service logs around the close. Best-effort —
+    // a dead wire must not mask the original assertion below.
+    try {
+      console.log("---- close1 raw frame ----");
+      console.log(close1.raw);
+      const listAfterClose = await callOp(ctx.conn, "browser.profiles.list", {});
+      console.log("---- profiles.list after close ----");
+      console.log(listAfterClose.raw);
+      console.log("---- hub logs (tail) ----");
+      console.log(compose("logs", "--no-color", "--tail", "80", "muzzle"));
+      console.log("---- navigator logs (tail) ----");
+      console.log(compose("logs", "--no-color", "--tail", "80", "navigator"));
+    } catch (diagErr) {
+      console.log(`diagnostics capture failed: ${(diagErr as Error).message}`);
+    }
+  }
+  expect(close1.result?.profileSaved).toBe(true);
+  removeGrant(session1);
+  await waitForTunnelDown(session1, 60_000);
+
+  // --- Session two: reopen the same profile — the cookie must restore ---
+  const open2 = await callOp(ctx.conn, "browser.open", { profile: profileName });
+  ctx.opResponses.push(open2.raw);
+  expect(open2.ok).toBe(true);
+  expect(open2.result?.profileStatus).toBe("restored");
+  const session2 = open2.result?.sessionId as string;
+  writeGrant(session2, open2.result?.grant);
+  await waitForTunnelReady(session2, 90_000);
+
+  // Straight to the protected page — no login flow this time. The session
+  // cookie came back from the saved profile, not from a fresh login.
+  const nav2 = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: session2,
+    url: "https://login.poc.test/private",
+  });
+  ctx.opResponses.push(nav2.raw);
+  expect(nav2.ok).toBe(true);
+  const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
+  ctx.opResponses.push(snap2.raw);
+  expect(String(snap2.result?.snapshot ?? "")).toContain("Logged in as alice");
+
+  const close2 = await callOp(ctx.conn, "browser.close", { sessionId: session2 });
+  ctx.opResponses.push(close2.raw);
+  expect(close2.ok).toBe(true);
+  removeGrant(session2);
+  await waitForTunnelDown(session2, 60_000);
+
+  // Leave no profile behind for the next run.
+  const del = await callOp(ctx.conn, "browser.profile.delete", { profile: profileName });
+  ctx.opResponses.push(del.raw);
+  expect(del.ok).toBe(true);
+});

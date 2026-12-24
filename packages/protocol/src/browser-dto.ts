@@ -40,6 +40,55 @@ import {
   Validator,
 } from "@muzzle/validator";
 
+// --- persistent browser profiles (Phase 1) -------------------------------------
+//
+// The profile NAME is the agent-facing handle (browser.open `profile`,
+// browser.profile.delete `profile`); the Hub maps it to an opaque profileId
+// that alone reaches the navigator. The name shape is declared ONCE here so
+// the exclave client's MCP tool input and the Hub's op params cannot drift.
+
+/**
+ * Profile name shape: 1-64 chars of letters, numbers, dots, dashes or
+ * underscores, starting with a letter or number (no leading dot/dash, so a
+ * name can never read as a hidden file or an option flag anywhere it is
+ * echoed). Same alphabet family as the session-id shape.
+ */
+export const BROWSER_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const BROWSER_PROFILE_NAME_MESSAGE =
+  "profile must be 1-64 chars of letters, numbers, dots, dashes or underscores, starting with a letter or number";
+
+/** The `profileStatus` values a profile-bound browser.open answer carries. */
+export const BROWSER_PROFILE_STATUSES = ["created", "restored"] as const;
+export type BrowserProfileStatus = (typeof BROWSER_PROFILE_STATUSES)[number];
+
+/**
+ * The optional `profile` field of `browser.open`, shared as a base class:
+ * the Hub's open params DTO and the exclave client's tool input DTO both
+ * extend this class (adding only their own fields), so the name constraint
+ * is enforced identically on both surfaces. STRICT options: unknown keys are
+ * rejected, not stripped.
+ */
+export class BrowserOpenProfileFieldsDto extends Validator {
+  @Matches(BROWSER_PROFILE_NAME_RE, BROWSER_PROFILE_NAME_MESSAGE)
+  @IsString(BROWSER_PROFILE_NAME_MESSAGE)
+  @IsOptional()
+  profile?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The required `profile` field of `browser.profile.delete`, shared as a base
+ * class the same way (Hub op params + exclave tool input).
+ */
+export class BrowserProfileNameFieldsDto extends Validator {
+  @Matches(BROWSER_PROFILE_NAME_RE, BROWSER_PROFILE_NAME_MESSAGE)
+  @IsString(BROWSER_PROFILE_NAME_MESSAGE)
+  profile: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
 /** The whitelisted browser actions — no evaluate, no selectors, no CDP. */
 export const BROWSER_ACT_ACTIONS = ["click", "fill", "type", "press", "click_at"] as const;
 export type BrowserActAction = (typeof BROWSER_ACT_ACTIONS)[number];

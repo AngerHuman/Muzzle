@@ -196,6 +196,19 @@ export interface ServerConfig {
    * entirely (browser.open with recordVideo fails closed).
    */
   browserMaxRecordingSessions: number;
+  /**
+   * Phase 1 persistent profiles: max saved browser profiles per exclave.
+   * Default 10. A browser.open naming an 11th distinct profile fails closed
+   * with profile_quota_exceeded. Env: MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE.
+   */
+  browserMaxProfilesPerExclave: number;
+  /**
+   * Phase 1 persistent profiles: idle TTL for a saved profile, in
+   * milliseconds. Default 30 days. last_used_at refreshes on every open;
+   * the sweep deletes expired profiles (rows + navigator-side bytes) that
+   * are not in use. Env: MUZZLE_BROWSER_PROFILE_TTL_DAYS.
+   */
+  browserProfileTtlMs: number;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -742,5 +755,12 @@ export function loadConfig(
     browserMaxRecordingSessions:
       overrides.browserMaxRecordingSessions ??
       nonNegativeInt(env.MUZZLE_BROWSER_MAX_RECORDING_SESSIONS, 1),
+    browserMaxProfilesPerExclave:
+      overrides.browserMaxProfilesPerExclave ??
+      positiveInt(env.MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE, 10),
+    browserProfileTtlMs:
+      overrides.browserProfileTtlMs ??
+      // Env is in DAYS (operator-facing); the config carries milliseconds.
+      positiveInt(env.MUZZLE_BROWSER_PROFILE_TTL_DAYS, 30) * 86_400_000,
   };
 }

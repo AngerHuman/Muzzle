@@ -1,6 +1,8 @@
 import { BROWSER_REF_RE, BrowserActFieldsDto } from "@muzzle/protocol/browser-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
 import {
+  Custom,
+  IsArrayOf,
   IsBoolean,
   IsIn,
   IsInt,
@@ -32,8 +34,15 @@ import {
  * @muzzle/protocol/egress-dto MediaRangeHeaderDto.
  */
 
-/** Session id shape; also the /sessions/:id path-segment shape. */
-export const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+/**
+ * Session id shape; also the /sessions/:id path-segment shape and the
+ * exclaveId shape. MUST start with an alphanumeric: a leading dot would
+ * make ".", ".." or ".staging" valid ids, and the profile store joins ids
+ * into filesystem paths for rmSync (arbitrary directory deletion). Keep in
+ * sync with PROFILE_ID_RE in profile-store.ts, the Hub ops DTOs and the
+ * exclave client. Minted ids (bs_<uuid>, ex_<hex>) all start alphanumeric.
+ */
+export const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Navigation target: https origin (host[:port]) with optional path/query/fragment; no credentials, whitespace, C0 controls or DEL (WHATWG URL parsing would silently strip them). Keeps in sync with the Hub op params and the exclave client tool. */
 export const NAVIGATE_URL_RE =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
@@ -42,6 +51,8 @@ export const NAVIGATE_URL_RE =
 export const EGRESS_TOKEN_RE = /^[0-9a-f]{64}$/;
 /** Hub boot id: randomUUID() generated once per Hub process. */
 export const HUB_BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Profile id path segment (Hub-minted opaque id, e.g. bp_<uuid>; mirrors PROFILE_ID_RE in profile-store.ts — alnum-first, see SESSION_ID_RE). */
+export const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** The shared browser_act action union (re-exported for local consumers). */
 export type { BrowserActAction as ActAction } from "@muzzle/protocol/browser-dto";
@@ -95,6 +106,19 @@ export class OpenSessionDto extends Validator {
   @IsBoolean()
   @IsOptional()
   recordVideo?: boolean;
+
+  /**
+   * Phase 1 persistent profile: the Hub-minted opaque profile id. When
+   * present, the session stages the saved profile into
+   * .staging/<sessionId> and launches a PERSISTENT context there; a normal
+   * close saves it back. Absent keeps the existing ephemeral behavior.
+   * The navigator fails closed with profile_storage_disabled when no
+   * profile volume is configured (NAVIGATOR_PROFILES_DIR unset).
+   */
+  @Matches(PROFILE_ID_RE)
+  @IsString()
+  @IsOptional()
+  profileId?: string;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -199,6 +223,62 @@ export class RevokeStaleDto extends Validator {
   @Matches(HUB_BOOT_ID_RE)
   @IsString()
   hubBootId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * Phase 1 persistent-profile close body. `saveProfile` is FAIL-CLOSED:
+ * absent reads as false (no save) — only an explicit true commits a
+ * profile-bound session's staging dir back to its saved profile. The Hub
+ * always sends an explicit value (true only for the agent's browser.close;
+ * false for every forced path), so an absent flag means a caller that did
+ * not ask for a save.
+ */
+export class CloseSessionDto extends Validator {
+  @IsBoolean()
+  @IsOptional()
+  saveProfile?: boolean;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/** Path-segment DTO for DELETE /profiles/:id (structured input, not a body). */
+export class ProfilePathDto extends Validator {
+  @Matches(PROFILE_ID_RE)
+  @IsString()
+  profileId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * Hub startup orphan GC: the live profile id list the Hub's registry holds.
+ * The navigator deletes every saved profile NOT in the list and wipes
+ * .staging leftovers (crash remnants) — but never a live or in-flight
+ * session's staging dir or profile (gcSavedProfiles passes those through).
+ * Strict: unknown keys rejected.
+ * Every item must be a well-formed profile id (the store re-validates
+ * defensively too) and the list is size-capped.
+ */
+function keepProfileIdsWellFormed(value: unknown): boolean | string {
+  if (!Array.isArray(value)) return true; // array shape owned by @IsArrayOf
+  for (const id of value) {
+    if (typeof id !== "string" || !PROFILE_ID_RE.test(id)) {
+      return "keepProfileIds items must be profile ids (1-64 chars of letters, numbers, dots, dashes or underscores, starting with a letter or number)";
+    }
+  }
+  return true;
+}
+
+export class GcProfilesDto extends Validator {
+  @Custom(keepProfileIdsWellFormed)
+  @IsArrayOf("string", {
+    maxSize: 10_000,
+    maxSizeMessage: "keepProfileIds must list at most 10000 profile ids",
+    itemMessage: "keepProfileIds items must be profile id strings",
+  })
+  keepProfileIds: string[];
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

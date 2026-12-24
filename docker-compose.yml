@@ -39,6 +39,10 @@ services:
       # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod;
       # refused at startup under NODE_ENV=production unless the explicit harness
       # allowance MUZZLE_ALLOW_INSECURE_KNOBS=1 is set — see docs/design/navigator.md)
+      # Persistent browser profiles (Phase 1, optional): saved profiles are
+      # limited per exclave and expire after an idle TTL —
+      #   MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE: "10"   (default 10)
+      #   MUZZLE_BROWSER_PROFILE_TTL_DAYS: "30"           (default 30)
     volumes:
       - ./data:/app/data
       # - ./secrets.json:/app/secrets.json:ro
@@ -117,6 +121,13 @@ services:
       # fpgen fingerprint model, pre-provisioned on the host (the navigator has
       # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.
       CAMOUCAT_FPGEN_DATA: "/models/fpgen"
+      # Phase 1 persistent browser profiles: the dedicated profile volume
+      # (named volume navigator-profiles below). Saved profiles contain
+      # cookies/session tokens in PLAINTEXT — encrypt the host disk and its
+      # backups, and monitor the volume's disk usage (no per-profile size
+      # cap; see docs/design/navigator.md). Unset this to disable profile
+      # opens (they fail closed with profile_storage_disabled).
+      NAVIGATOR_PROFILES_DIR: "/var/lib/navigator/profiles"
     # Networks: navigator_net (internal) carries ONLY the Hub control
     # channel; egress_net carries the inbound exclave ingress. The
     # entrypoint's OUTPUT default-drop makes the navigator unable to
@@ -187,6 +198,15 @@ services:
       # — the model files are immutable inputs; the launcher's transient
       # lock file is handled by the tmpfs overlay below.
       - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen:ro
+      # Phase 1 persistent browser profiles (named volume, NOT tmpfs):
+      # saved profiles + the .staging area live here so a normal close
+      # commits with a same-filesystem atomic rename and concurrent
+      # sessions cannot exhaust the 256m /home/browser tmpfs. The
+      # entrypoint prepares the root (uid 1000, mode 0711) and .staging
+      # (0711) while still root; saved profile dirs are 0700 uid 1000 —
+      # inaccessible to the browser uid (1001). PLAINTEXT cookies/session
+      # tokens: encrypt the host disk and backups; monitor disk usage.
+      - navigator-profiles:/var/lib/navigator/profiles
     # Writable runtime paths via tmpfs (container-local, lost on restart;
     # required because the rootfs is read-only):
     # - fontconfig: the launcher writes a runtime conf here at every launch
@@ -233,3 +253,12 @@ networks:
     ipam:
       config:
         - subnet: "${MUZZLE_NAVIGATOR_EGRESS_NET_SUBNET:-172.32.0.0/24}"
+
+volumes:
+  # Phase 1 persistent browser profiles (navigator service): saved Firefox
+  # profiles + the .staging area. PLAINTEXT cookies/session tokens — encrypt
+  # the host disk and its backups, and monitor disk usage (no per-profile
+  # size cap in Phase 1; see docs/design/navigator.md). Remove with
+  # `docker compose down -v` only when you intend to destroy every saved
+  # profile.
+  navigator-profiles:

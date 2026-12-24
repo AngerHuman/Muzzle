@@ -7,6 +7,7 @@ export {
 } from "./ops";
 export { type BrowserRouteDeps, registerBrowserRoutes } from "./routes";
 export {
+  type BrowserPolicyChangeScope,
   BrowserService,
   type BrowserServiceDeps,
   BrowserServiceError,

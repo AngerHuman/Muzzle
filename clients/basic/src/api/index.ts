@@ -1,3 +1,4 @@
+import type { BrowserProfileStatus } from "@muzzle/protocol/browser-dto";
 import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import type { SecretSummaryList } from "@muzzle/protocol/secrets";
 import type {
@@ -85,14 +86,28 @@ export interface BrowserChallengeState {
 /**
  * `browser.open` params (Phase 1): `recordVideo` opts the session into a
  * Playwright `recordVideo` (.webm) capture. Absent keeps the existing
- * no-recording behavior unchanged.
+ * no-recording behavior unchanged. `profile` (persistent browser sessions,
+ * Phase 1) attaches the session to a named profile: cookies/storage survive
+ * `browser.close` and are restored on the next open with the same name.
  */
 export interface BrowserOpenParams {
   recordVideo?: boolean;
+  /** Persistent profile name (shape: BROWSER_PROFILE_NAME_RE, shared DTO). */
+  profile?: string;
 }
 
 export interface BrowserOpenResult {
   sessionId: string;
+  /**
+   * Echo of the profile name the session was bound to; absent when the open
+   * carried no profile (or on an older Hub — version skew).
+   */
+  profile?: string;
+  /**
+   * "created" — a new profile was minted for this name; "restored" — an
+   * existing saved profile was loaded. Absent on older Hubs / unnamed opens.
+   */
+  profileStatus?: BrowserProfileStatus;
 }
 
 export interface BrowserNavigateResult {
@@ -148,6 +163,28 @@ export interface BrowserCloseResult {
    * Absent otherwise.
    */
   recording?: MediaArtifactDescriptor;
+  /**
+   * Persistent profiles (Phase 1): true when the closed session was bound to
+   * a named profile and its cookies/storage were saved into that profile.
+   * Absent for unnamed sessions and on older Hubs.
+   */
+  profileSaved?: boolean;
+}
+
+/** One saved browser profile, as listed by `browser.profiles.list`. */
+export interface BrowserProfileSummary {
+  name: string;
+  /** Epoch ms of the last session bound to this profile. */
+  lastUsedAt: number;
+  /** Epoch ms when the profile expires (30 days idle) and is deleted. */
+  expiresAt: number;
+  /** True while a live session is bound to the profile (delete refuses). */
+  inUse: boolean;
+}
+
+/** The `browser.profiles.list` result, scoped to the calling exclave. */
+export interface BrowserProfilesListResult {
+  profiles: BrowserProfileSummary[];
 }
 
 /**
@@ -254,6 +291,20 @@ export abstract class Api {
 
   /** `browser.close`: destroy the context; also accepts terminated sessions. */
   abstract browserClose(sessionId: string): Promise<BrowserCloseResult>;
+
+  /**
+   * `browser.profiles.list`: the calling exclave's saved persistent browser
+   * profiles (name, lastUsedAt/expiresAt epoch ms, inUse). Scoped to this
+   * exclave by the Hub.
+   */
+  abstract browserProfilesList(): Promise<BrowserProfilesListResult>;
+
+  /**
+   * `browser.profile.delete`: delete one saved profile by name. Fails with
+   * `profile_in_use` while a live session is bound to it, `not_found` when
+   * the name is unknown, `browser_disabled` when the feature is off.
+   */
+  abstract browserProfileDelete(profile: string): Promise<{ ok: boolean }>;
 
   /**
    * Stop every live browser egress tunnel (TcpApi only; other Api

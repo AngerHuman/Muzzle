@@ -33,6 +33,13 @@ export interface SourceRouteDeps {
   /** Optional cascade-unbind hook for `?force=1` deletes. */
   onForceUnbind?: (sourceId: string) => number;
   /**
+   * Optional lookup of the secret KEYS bound to a source (key names only,
+   * never values), injected by the composition root. The `?force=1` DELETE
+   * snapshots these BEFORE deleteSource removes the secret_bindings rows —
+   * the browser profile cascade needs them after the bindings are gone.
+   */
+  sourceSecretKeys?: (sourceId: string) => string[];
+  /**
    * Optional best-effort hook after a successful probe: the composition root
    * uses it to reconcile imported items immediately instead of waiting for the
    * next periodic pass. Failures are swallowed by the route, not the probe.
@@ -41,13 +48,30 @@ export interface SourceRouteDeps {
   /**
    * Called after a browser-relevant credential change (external source
    * create/update/delete — imported secret values feed browser.fill_secret).
-   * Sources are global, so the scope is global ({}); the composition root
-   * force-terminates affected browser sessions. Deliberately NOT wired to
-   * /api/sources/:id/probe or the periodic reconcile: fill_secret
+   * Sources are global, so the session scope is global ({}); the composition
+   * root force-terminates affected browser sessions. Phase 1: updates and
+   * deletes also carry the source id so the persistent-profile cascade
+   * revokes profiles that filled from this source's secrets. Deliberately
+   * NOT wired to /api/sources/:id/probe or the periodic reconcile: fill_secret
    * re-resolves the live value at fill time and fails closed
    * (secret_pending) while an import is stale.
+   *
+   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
+   * it is declared inline (not imported) so the sources feature never
+   * imports the browser feature (architecture rule: no cross-feature import
+   * cycles) — the composition root's wiring is the type-checked contract.
    */
-  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
+  onBrowserPolicyChanged?: (
+    scope: {
+      exclaveId?: string;
+      secretKey?: string;
+      sourceId?: string;
+      /** Pre-snapshotted bound secret keys (force-delete: bindings already gone). */
+      secretKeys?: string[];
+      revokeAllProfiles?: boolean;
+    },
+    reason: string,
+  ) => void | Promise<void>;
 }
 
 export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): void {
@@ -97,19 +121,26 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       const patch = validateSourcePatch(row.kind, await readJsonObject(req));
       const record = updateSource(deps.db, row, patch, deps.registry);
       deps.events.broadcast({ type: "source.updated", source: record });
-      await deps.onBrowserPolicyChanged?.({}, "external source updated");
+      await deps.onBrowserPolicyChanged?.({ sourceId: row.id }, "external source updated");
       return json(record);
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
       const force = ctx.url.searchParams.get("force") === "1";
+      // Snapshot the bound secret keys BEFORE deleteSource removes the
+      // secret_bindings rows: the browser profile cascade runs after the
+      // delete and can no longer resolve them from the (now empty) bindings.
+      const secretKeys = deps.sourceSecretKeys?.(row.id);
       const result = deleteSource(deps.db, row, deps.registry, {
         force,
         onForceUnbind: deps.onForceUnbind,
       });
       deps.events.broadcast({ type: "source.deleted", source: result });
-      await deps.onBrowserPolicyChanged?.({}, "external source deleted");
+      await deps.onBrowserPolicyChanged?.(
+        { sourceId: row.id, ...(secretKeys !== undefined ? { secretKeys } : {}) },
+        "external source deleted",
+      );
       return json(result);
     },
   });

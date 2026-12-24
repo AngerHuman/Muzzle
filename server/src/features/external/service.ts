@@ -32,6 +32,7 @@ import {
   listBindingViewsBySource,
   markMissingBindings,
   type PresenceSyncReport,
+  secretKeysForSource,
   touchBindingCheck,
   writeBindingReconciliation,
   writeBindingUndecryptable,
@@ -340,4 +341,5 @@ export {
   getBindingView,
   isBound,
   listBindingViewsBySource,
+  secretKeysForSource,
 };

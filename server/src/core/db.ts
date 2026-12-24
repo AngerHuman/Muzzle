@@ -263,6 +263,35 @@ CREATE INDEX IF NOT EXISTS idx_sudo_requests_grant_exp
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sudo_requests_idempotency
   ON sudo_requests(exclave_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
+-- Phase 1 persistent browser profiles (docs/design/navigator.md). Hub-side
+-- METADATA ONLY: the profile bytes (cookies, storage) live on the navigator's
+-- dedicated volume, never here. exclave_id deliberately has no foreign key
+-- (like ops_log): the exclave delete/revoke routes cascade explicitly so they
+-- can enumerate the rows before deleting them and drive the navigator-side
+-- deletion. Timestamps are epoch milliseconds.
+CREATE TABLE IF NOT EXISTS browser_profiles (
+  id TEXT PRIMARY KEY,
+  exclave_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  UNIQUE(exclave_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_browser_profiles_exclave ON browser_profiles(exclave_id);
+CREATE INDEX IF NOT EXISTS idx_browser_profiles_expiry ON browser_profiles(expires_at);
+
+-- Which secret KEYS a profile has filled from (key names only, never values).
+-- Populated by recordFillSecret when a profile-bound session fills a secret;
+-- read by the secret/source cascades to find the profiles a credential
+-- change must revoke. Cascades on the profile row delete.
+CREATE TABLE IF NOT EXISTS browser_profile_secrets (
+  profile_id TEXT NOT NULL REFERENCES browser_profiles(id) ON DELETE CASCADE,
+  secret_key TEXT NOT NULL,
+  PRIMARY KEY (profile_id, secret_key)
+);
+CREATE INDEX IF NOT EXISTS idx_browser_profile_secrets_key ON browser_profile_secrets(secret_key);
+
 ${OPS_LOG_SCHEMA}
 `;
 

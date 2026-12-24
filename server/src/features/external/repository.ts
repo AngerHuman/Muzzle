@@ -276,6 +276,21 @@ export function bindingCountsBySource(db: Database): Map<string, number> {
   return map;
 }
 
+/**
+ * The secret KEYS bound to one external source (the source cascade's first
+ * hop: source → its secrets' keys → the profiles that filled from them).
+ * Key names only — never values. Callers that delete the source must
+ * snapshot this BEFORE the delete removes the secret_bindings rows.
+ */
+export function secretKeysForSource(db: Database, sourceId: string): string[] {
+  const rows = db
+    .query(
+      "SELECT s.key AS key FROM secrets s JOIN secret_bindings b ON b.secret_id = s.id WHERE b.source_id = ?",
+    )
+    .all(sourceId) as Array<{ key: string }>;
+  return rows.map((row) => row.key);
+}
+
 export interface InsertBindingInput {
   secretId: string;
   sourceId: string;

@@ -4,6 +4,7 @@ export {
   bindingCountsBySource,
   bindingsForSecrets,
   getBindingView,
+  secretKeysForSource,
   syncAllSourcesPresence,
   syncSourcePresence,
   unbindAllForSource,

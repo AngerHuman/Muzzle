@@ -57,21 +57,23 @@ handshake layer. Production MUST set both. The Hub pins the CA via
 `MUZZLE_NAVIGATOR_CA_CERT`. Providing only one of key/cert fails closed at
 startup.
 
-| method | path                                  | body                                                                                                                         | response                                                                                                                                                                                        |
-| ------ | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/health`                             | —                                                                                                                            | `200 {ok:true, sessions:<count>, version:"0.1.0"}`                                                                                                                                              |
-| POST   | `/sessions`                           | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, ignoreHTTPSErrors?, maxResultBytes?, recordVideo?}` | `201 {ok:true, sessionId}`                                                                                                                                                                      |
-| POST   | `/sessions/:id/navigate`              | `NavigateDto {url}` (https, optional path/query/fragment)                                                                    | `200 {ok:true, url, title, challenge?}`                                                                                                                                                         |
-| POST   | `/sessions/:id/snapshot`              | empty object                                                                                                                 | `200 {ok:true, snapshot, challenge?}` (aria snapshot)                                                                                                                                           |
-| POST   | `/sessions/:id/act`                   | `ActDto {action, ref?, text?, key?, x?, y?}`                                                                                 | `200 {ok:true, url, title, urlChanged}`                                                                                                                                                         |
-| POST   | `/sessions/:id/fill-secret`           | `FillSecretDto {username?, password?, ref?, field?, expectedHost}` — `expectedHost` is REQUIRED (TOCTOU re-check)            | `200 {ok:true, filled:[...], status, challenge?}`                                                                                                                                               |
-| POST   | `/sessions/:id/screenshot`            | empty object                                                                                                                 | `200 {ok:true, imageBase64, mimeType:"image/jpeg"}` (legacy inline)                                                                                                                             |
-| POST   | `/sessions/:id/screenshot-artifact`   | empty object                                                                                                                 | `200 {ok:true, artifact:{artifactId, mimeType, byteLength, sha256, expiresAt}}` — metadata-only descriptor; the bytes are fetched over the media paths                                          |
-| GET    | `/sessions/:id/artifacts/:artifactId` | — (optional `Range` header)                                                                                                  | `200` whole artifact / `206` single range (`Content-Range`) / `416` multi-range or unsatisfiable / `404` unknown session or artifact / `400` malformed Range / `429 {error:"media_stream_cap"}` |
-| POST   | `/sessions/:id/url`                   | empty object                                                                                                                 | `200 {ok:true, url}` (live page URL, TOCTOU)                                                                                                                                                    |
-| POST   | `/sessions/:id/close`                 | empty object                                                                                                                 | `200 {ok:true, recording?}` — `recording` is the metadata-only descriptor when the session had `recordVideo`                                                                                    |
-| POST   | `/admin/kill`                         | empty object                                                                                                                 | `200 {ok:true}` (closes every session)                                                                                                                                                          |
-| POST   | `/admin/revoke-stale`                 | `RevokeStaleDto {hubBootId}` — Hub-startup stale-session revoke                                                              | `200 {ok:true, revoked:<count>}` (closes browser sessions + ingress registrations registered under older boot ids)                                                                              |
+| method | path                                  | body                                                                                                                                                                                                                     | response                                                                                                                                                                                        |
+| ------ | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/health`                             | —                                                                                                                                                                                                                        | `200 {ok:true, sessions:<count>, version:"0.1.0"}`                                                                                                                                              |
+| POST   | `/sessions`                           | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, ignoreHTTPSErrors?, maxResultBytes?, recordVideo?, profileId?}` — `profileId` is the opaque id the Hub resolved from the agent's `profile` name | `201 {ok:true, sessionId}`                                                                                                                                                                      |
+| POST   | `/sessions/:id/navigate`              | `NavigateDto {url}` (https, optional path/query/fragment)                                                                                                                                                                | `200 {ok:true, url, title, challenge?}`                                                                                                                                                         |
+| POST   | `/sessions/:id/snapshot`              | empty object                                                                                                                                                                                                             | `200 {ok:true, snapshot, challenge?}` (aria snapshot)                                                                                                                                           |
+| POST   | `/sessions/:id/act`                   | `ActDto {action, ref?, text?, key?, x?, y?}`                                                                                                                                                                             | `200 {ok:true, url, title, urlChanged}`                                                                                                                                                         |
+| POST   | `/sessions/:id/fill-secret`           | `FillSecretDto {username?, password?, ref?, field?, expectedHost}` — `expectedHost` is REQUIRED (TOCTOU re-check)                                                                                                        | `200 {ok:true, filled:[...], status, challenge?}`                                                                                                                                               |
+| POST   | `/sessions/:id/screenshot`            | empty object                                                                                                                                                                                                             | `200 {ok:true, imageBase64, mimeType:"image/jpeg"}` (legacy inline)                                                                                                                             |
+| POST   | `/sessions/:id/screenshot-artifact`   | empty object                                                                                                                                                                                                             | `200 {ok:true, artifact:{artifactId, mimeType, byteLength, sha256, expiresAt}}` — metadata-only descriptor; the bytes are fetched over the media paths                                          |
+| GET    | `/sessions/:id/artifacts/:artifactId` | — (optional `Range` header)                                                                                                                                                                                              | `200` whole artifact / `206` single range (`Content-Range`) / `416` multi-range or unsatisfiable / `404` unknown session or artifact / `400` malformed Range / `429 {error:"media_stream_cap"}` |
+| POST   | `/sessions/:id/url`                   | empty object                                                                                                                                                                                                             | `200 {ok:true, url}` (live page URL, TOCTOU)                                                                                                                                                    |
+| POST   | `/sessions/:id/close`                 | `CloseSessionDto {saveProfile?}` — fail-closed: absent reads as no save; the Hub always sends an explicit value (`true` only for the agent's explicit `browser_close`)                                                   | `200 {ok:true, recording?, profileSaved?}` — `recording` is the metadata-only descriptor when the session had `recordVideo`; `profileSaved: true` when a profile-bound session auto-saved       |
+| POST   | `/admin/kill`                         | empty object                                                                                                                                                                                                             | `200 {ok:true}` (closes every session)                                                                                                                                                          |
+| POST   | `/admin/revoke-stale`                 | `RevokeStaleDto {hubBootId}` — Hub-startup stale-session revoke                                                                                                                                                          | `200 {ok:true, revoked:<count>}` (closes browser sessions + ingress registrations registered under older boot ids)                                                                              |
+| DELETE | `/profiles/:id`                       | — (Hub-driven saved-profile deletion; best-effort — the Hub row is already gone)                                                                                                                                         | `200 {ok:true, deleted:<bool>}` (never 404: an absent profile is not an error)                                                                                                                  |
+| POST   | `/admin/gc-profiles`                  | `GcProfilesDto {keepProfileIds:[...]}` — Hub-startup orphan sweep (the live profileId list)                                                                                                                              | `200 {ok:true, removed:<count>}` (staging leftovers and profile dirs not on the list are wiped)                                                                                                 |
 
 Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
 path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
@@ -140,6 +142,8 @@ receives the two fill fields, and TOTP/MFA material is refused Hub-side as
 | `NAVIGATOR_BROWSER_HOME`             | no       | browser child HOME (exported by the entrypoint as `/home/browser`); the child env is otherwise scrubbed to an allowlist                                                                                                                                                                                                                                             |
 | `NAVIGATOR_VIDEO_DIR`                | no       | base dir for per-session Playwright recordVideo dirs; must be absolute and `..`-free. Default: the OS temp dir — in the container that is the compose `/tmp` tmpfs overlay (bounded, lost on restart; the rootfs is read-only)                                                                                                                                      |
 | `NAVIGATOR_MEDIA_RETENTION_MS`       | no       | bounded post-close window (ms, default `300000` = 5 min; accepted range 1000..3600000 — an out-of-range or junk value is rejected by the env DTO and FALLS BACK to the default, nothing is clamped) during which a closed session's recording stays fetchable on the media paths; at its end the ingress session is fully revoked (artifacts wiped + 410 tombstone) |
+| `NAVIGATOR_PROFILES_DIR`             | no       | root of the persistent profile store (compose: `/var/lib/navigator/profiles` on the `navigator-profiles` named volume); UNSET → every profile open fails closed with `profile_storage_disabled` (non-profile sessions are unaffected)                                                                                                                               |
+| `NAVIGATOR_BROWSER_VERSION`          | no*      | browser version string exported by `docker-entrypoint.sh` from the camoucat build's `version.json` (e.g. `"159.0-beta.48"`); written into every profile's `meta.json` and re-validated on restore — a mismatch makes the profile `profile_unrestorable`                                                                                                             |
 | `PLAYWRIGHT_BROWSERS_PATH`           | no       | Playwright browser/ffmpeg registry dir override — read by `ffmpegAvailable()` to locate the pinned ffmpeg build (`ffmpeg-<rev>/`); default `~/.cache/ms-playwright` (the image bakes ffmpeg there at build time; a relative path resolves against the process cwd)                                                                                                  |
 | `CAMOUCAT_FPGEN_DATA`                | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                                                                                                                                                                                                                                                                                 |
 | `CAMOUCAT_VIRTUAL_DISPLAY_SIZE`      | no       | X screen for the per-session Xvfb (e.g. `1920x1080x24`); default is the camoucore Firefox-engine `1x1x24` — the rendered window follows the fingerprint identity, not the X screen                                                                                                                                                                                  |
@@ -307,6 +311,115 @@ screenshot; `CAMOUCAT_VIRTUAL_DISPLAY_SIZE` in the supervisor env overrides
 the X screen if ever needed). The image therefore installs the Debian
 `xvfb` package (no font packages — `-fp built-ins`; no xauth — `-ac`).
 
+## Persistent browser profiles (Phase 1) — operator guide
+
+Phase 1 of persistent sessions — **engine only, no Web UI yet**. An agent
+can pass an optional `profile` name to `browser_open`; the Hub maps the
+name to an opaque `profileId` and the navigator stores the full Firefox
+profile (cookies, storage) on a dedicated Docker volume, restoring it on
+the next open with the same name. The design (storage layout, save/no-save
+paths, Hub registry and revocation cascades, MCP surface) lives in
+[docs/design/navigator.md](../docs/design/navigator.md) ("Persistent
+browser profiles (Phase 1)"); this section is the operator runbook.
+
+**Recommended usage: ONE credential set / site identity per profile** — a
+recommendation, not hard-enforced. Profiles are scoped per exclave: max 10
+(`MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE`, Hub env, default 10), idle TTL
+30 days (`MUZZLE_BROWSER_PROFILE_TTL_DAYS`, Hub env, default 30;
+`last_used_at` refreshed on every open, expired profiles swept at Hub
+startup). There is **NO per-profile size cap** in Phase 1.
+
+### Volume setup (compose)
+
+```yaml
+services:
+  navigator:
+    volumes:
+      - navigator-profiles:/var/lib/navigator/profiles
+    environment:
+      NAVIGATOR_PROFILES_DIR: /var/lib/navigator/profiles
+      # NAVIGATOR_BROWSER_VERSION is exported by docker-entrypoint.sh from
+      # the camoucat build's version.json — do not set it by hand.
+
+volumes:
+  navigator-profiles:
+```
+
+Hub env: `MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE` (default 10),
+`MUZZLE_BROWSER_PROFILE_TTL_DAYS` (default 30). When
+`NAVIGATOR_PROFILES_DIR` is unset, every profile open **fails closed**
+with `profile_storage_disabled` — non-profile sessions are unaffected.
+
+### Permissions model
+
+- `docker-entrypoint.sh` chowns the volume to uid 1000 **while still root,
+  before dropping privileges** (it deliberately does not chmod: the root
+  phase runs without CAP_FOWNER, so chmod on an already-bun-owned path —
+  e.g. a fresh named volume that inherited the image mountpoint's
+  ownership — would fail with EPERM). The supervisor's ProfileStore then
+  enforces the **0711** mode on the root and `.staging/` itself as the
+  directory owner at store init — self-healing on every start; a volume
+  the supervisor does not own fails store init closed
+  (`profile_storage_disabled`).
+- `<root>/<profileId>/` is mode **0700, uid 1000** (the supervisor) — a
+  dormant profile is INACCESSIBLE to the browser uid (1001).
+- `<root>/.staging/` is mode **0711** (traverse-only) — concurrent
+  uid-1001 browsers cannot list sibling session dirs. The live session's
+  `user_data_dir` is `.staging/<sessionId>` on the SAME persistent volume
+  (not tmpfs — avoids ENOSPC and makes the commit a same-filesystem atomic
+  rename).
+- Restore walks the saved tree with `lstat` and **rejects any symlink**
+  (symlink-escape protection). The commit first strips transient caches
+  (`cache2`, `startupCache`, `thumbnails`, `safebrowsing`, `shader-cache`)
+  and Firefox lockfiles (`.parentlock`, `parent.lock`, `lock`, `.lock`) —
+  several are **symlinks by design** (Firefox's `.parentlock` on Linux) and
+  `rmSync` never follows links — then walks what remains and rejects any
+  symlink there, so the walk covers exactly the tree that persists, before
+  the atomic rename into `<profileId>/` (the old profile is swapped out via
+  `.staging/.old-*` and removed).
+- Only a **normal `browser_close` auto-saves** (the close answer carries
+  `profileSaved: true`), and only when the context close **completed
+  cleanly** — a close that threw or timed out discards the staging dir
+  instead of committing a tree a still-live browser may be writing.
+  Crash / taint / timeout / grant expiry / forced
+  policy termination / Hub-session teardown save NOTHING — the staging dir
+  is wiped unconditionally. Staging leftovers from a hard crash are wiped
+  at navigator startup and by the Hub's startup GC (`POST
+  /admin/gc-profiles` with the live profileId list) — the sweep always
+  skips live and in-flight sessions' staging dirs and profiles.
+- The fingerprint is a full fpgen object drawn once at profile creation
+  (camoucore's `generateFingerprint`, resolved through the camoucat package
+  path — no new dependency), persisted in the profile's `meta.json`
+  (`{schemaVersion:1, browserVersion, fingerprint}`) and reused on every
+  restore (fingerprint continuity). `browserVersion` comes from
+  `NAVIGATOR_BROWSER_VERSION` (entrypoint-exported from the camoucat
+  build's `version.json`, e.g. `"159.0-beta.48"`).
+- The uid split (supervisor 1000 / browser 1001), read-only rootfs, egress
+  lockdown and tini reaping are unchanged.
+
+### Backup, encryption and disk monitoring — read before enabling
+
+- **Profiles are stored PLAINTEXT on the host volume** — no app-level
+  encryption in Phase 1. The host disk **AND its backups must be
+  encrypted**.
+- Profile data contains **cookies/session tokens** — treat the volume as
+  sensitive as the secrets vault (same backup and access policy).
+- **NO per-profile size cap**: monitor the volume's disk usage (alert on
+  the filesystem backing the Docker volume) — operators may enforce a
+  host-level filesystem quota.
+- Backups must preserve uid-1000 ownership and the 0700/0711 modes, or
+  restores will fail the permission checks.
+
+### Troubleshooting
+
+| symptom                                                     | meaning                                                                                            | action                                                                                                                                            |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `profile_storage_disabled` on `browser_open` with `profile` | `NAVIGATOR_PROFILES_DIR` unset or the volume not mounted                                           | set the env var + mount the `navigator-profiles` volume, restart the navigator                                                                    |
+| `profile_unrestorable`                                      | `meta.json` `schemaVersion`/`browserVersion` mismatch (e.g. the camoucat browser was upgraded)     | the agent deletes the profile (`browser_profile_delete`) and opens a fresh session — old profile data is NOT migrated                             |
+| `profile_in_use` on `browser_profile_delete`                | a live session is using the profile                                                                | `browser_close` the session first, then delete                                                                                                    |
+| `profile_quota_exceeded`                                    | more than `MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE` (default 10) profiles on the exclave           | delete unused profiles (`browser_profiles_list` shows `lastUsedAt`/`expiresAt`/`inUse`) or raise the Hub env — and watch disk usage (no size cap) |
+| a profile was silently not saved                            | the session ended on a no-save path (crash/taint/timeout/grant expiry/forced termination/teardown) | expected behavior — only a normal `browser_close` auto-saves (`profileSaved: true`)                                                               |
+
 ## Security notes
 
 - **Secret values never appear in logs, errors or responses.** Every fill goes
@@ -399,9 +512,22 @@ not the restarts.
 5. Verify with a fresh `browser.open` + `browser.navigate` after each step;
    agents re-open sessions after each restart.
 
-- **RAM-only contexts**; the temp Playwright profile dir is removed on
-  `browser.close()` (verified). `close`/`kill`/`SIGTERM` all tear
-  sessions down.
+- **RAM-only contexts** for non-profile sessions; the temp Playwright
+  profile dir is removed on `browser.close()` (verified). Profile-bound
+  sessions instead stage in `.staging/<sessionId>` on the persistent volume
+  and auto-save on a normal close (no save on crash/taint/expiry/forced
+  termination — see "Persistent browser profiles (Phase 1)" above).
+  `close`/`kill`/`SIGTERM` all tear sessions down.
+- **Persistent profiles are PLAINTEXT on the host volume** (Phase 1, no
+  app-level encryption): the host disk AND its backups must be encrypted,
+  and the volume must be treated as sensitive as the secrets vault (it
+  holds cookies/session tokens). Dormant profiles are mode 0700 uid 1000 —
+  the browser uid (1001) cannot read them — and `.staging` is 0711
+  traverse-only, so concurrent browsers cannot list sibling session dirs;
+  symlink walks reject planted links on both restore and commit. There is
+  NO per-profile size cap — monitor the volume's disk usage. Full operator
+  notes: "Persistent browser profiles (Phase 1) — operator guide" above
+  and [docs/design/navigator.md](../docs/design/navigator.md).
 - Firefox proxy-refusal (`NS_ERROR_PROXY_FORBIDDEN`, i.e. an egress-policy
   denial surfaced through the per-session proxy — a dialer refusal: bad port
   or non-public IP; the proxy itself performs no port or host checks) is mapped
@@ -446,9 +572,15 @@ not the restarts.
   guards the snapshot channel exactly like the screenshot channel).
 - Identity is stable **within** a session (one launch per session) but redrawn
   per launch by default; pass `fingerprint`/`fingerprint_preset` later if a target
-  must see a consistent identity across sessions.
-- No MFA/CAPTCHA human takeover; no persistent profiles; single page per
-  session. Anti-bot interstitials (Cloudflare/Anubis) are detected and
+  must see a consistent identity across sessions. Profile-bound sessions
+  are the exception: the fingerprint persisted in the profile's `meta.json`
+  is reused on every restore (fingerprint continuity — see "Persistent
+  browser profiles (Phase 1)" above).
+- No MFA/CAPTCHA human takeover; single page per session. Persistent
+  profiles exist in Phase 1 (engine only — see "Persistent browser
+  profiles (Phase 1)" above); app-level encryption of the profile volume
+  is NOT built (plaintext on the host volume — the host disk and its
+  backups must be encrypted). Anti-bot interstitials (Cloudflare/Anubis) are detected and
   reported as challenge state on navigate/snapshot/fill_secret, and the agent
   completes them itself in the same session via `browser_act` on the
   snapshot refs (the launch runs `humanize: true` — myuri human-like

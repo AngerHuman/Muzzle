@@ -1,0 +1,623 @@
+/**
+ * Phase 1 persistent-profile session tests (navigator side): openSession with
+ * a profileId stages the saved profile and launches a PERSISTENT context
+ * (persistent_context / user_data_dir / fingerprint launch options), a normal
+ * close commits the staging dir back to the saved profile (profileSaved),
+ * every forced path discards it, and corrupt / version-mismatched / symlinked
+ * profiles fail closed with profile_unrestorable.
+ *
+ * Uses the configureBrowserLaunch launcher seam with a fake persistent
+ * browser, a real egress ingress and a real ProfileStore on a tmp dir.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Browser, BrowserContext, Page } from "playwright-core";
+import { ArtifactStore } from "./artifact-store";
+import { EgressIngress } from "./egress-ingress";
+import { ProfileStore } from "./profile-store";
+import {
+  type CamoucatLaunchOptions,
+  closeSession,
+  configureBrowserLaunch,
+  gcSavedProfiles,
+  killAll,
+  NavigatorError,
+  openSession,
+  sessionCount,
+  setArtifactStore,
+  setEgressIngress,
+  setProfileStore,
+} from "./sessions";
+
+const hasOpenssl = Bun.which("openssl") !== null;
+
+const TOKEN = "a".repeat(64);
+const BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
+const PROFILE_ID = "bp_test-profile-1";
+
+/** The fake fpgen draw every new profile gets in these tests. */
+const FAKE_FINGERPRINT = {
+  navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Fake/1.0" },
+  screen: { width: 1920, height: 1080 },
+};
+
+let dir: string;
+let ingress: EgressIngress;
+let artifactStore: ArtifactStore;
+let profilesDir: string;
+let store: ProfileStore;
+
+beforeAll(async () => {
+  if (!hasOpenssl) throw new Error("openssl is required for these tests");
+  dir = mkdtempSync(join(tmpdir(), "muzzle-navigator-profiles-"));
+  const result = Bun.spawnSync({
+    cmd: [
+      "openssl",
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      "ingress.key",
+      "-out",
+      "ingress.crt",
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=localhost",
+    ],
+    cwd: dir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(`openssl failed: ${result.stderr.toString()}`);
+  }
+  ingress = new EgressIngress({
+    host: "127.0.0.1",
+    port: 0,
+    tlsKeyPath: join(dir, "ingress.key"),
+    tlsCertPath: join(dir, "ingress.crt"),
+  });
+  await ingress.start();
+  setEgressIngress(ingress);
+  artifactStore = new ArtifactStore({ log: () => {} });
+  ingress.setArtifacts(artifactStore);
+  setArtifactStore(artifactStore);
+});
+
+beforeEach(() => {
+  // A fresh profile volume per test. The fingerprint generator is faked:
+  // tests must never load the real camoucore fpgen draw (hermetic).
+  profilesDir = mkdtempSync(join(tmpdir(), "muzzle-profiles-volume-"));
+  store = new ProfileStore({
+    rootDir: profilesDir,
+    browserVersion: "test-browser-1",
+    generateFingerprint: () => FAKE_FINGERPRINT,
+  });
+  setProfileStore(store);
+});
+
+afterEach(async () => {
+  await killAll().catch(() => {});
+  configureBrowserLaunch({});
+  setProfileStore(null);
+  rmSync(profilesDir, { recursive: true, force: true });
+});
+
+afterAll(async () => {
+  setEgressIngress(null);
+  setArtifactStore(null);
+  setProfileStore(null);
+  artifactStore.wipeAll();
+  await ingress.stop().catch(() => {});
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// Fake browser surface — mirrors the REAL camoucore return shapes:
+// Camoucat({persistent_context: true}) resolves to the BrowserContext
+// DIRECTLY (no .contexts()/.newContext() on it); a normal launch resolves to
+// a Browser. Mocking a Browser for the persistent path is what masked the
+// contexts()[0] TypeError in review round 1.
+// ---------------------------------------------------------------------------
+
+interface FakeControls {
+  browserClosed: boolean;
+  contextClosed: boolean;
+  /** When true, the fake context's close() rejects (fix-4 regression seam). */
+  failContextClose?: boolean;
+  /** Files the fake "browser" writes into the user_data_dir at launch. */
+  writeOnLaunch?: (userDataDir: string) => void;
+}
+
+interface CapturedLaunch {
+  options: CamoucatLaunchOptions | null;
+}
+
+function makeFakePage(): Page {
+  return {
+    frames: () => [
+      {
+        evaluate: async () => false,
+        url: () => "https://example.com/",
+        locator: () => ({}),
+      },
+    ],
+    locator: () => ({ ariaSnapshot: async () => '- heading "Fake"' }),
+    screenshot: async () => Buffer.alloc(0),
+    viewportSize: () => ({ width: 1280, height: 720 }),
+    setViewportSize: async () => {},
+    url: () => "https://example.com/",
+    title: async () => "Fake",
+  } as unknown as Page;
+}
+
+function makeFakeContext(controls: FakeControls): BrowserContext {
+  const page = makeFakePage();
+  return {
+    newPage: async () => page,
+    pages: () => [page],
+    close: async () => {
+      if (controls.failContextClose === true) {
+        throw new Error("fake context close failure");
+      }
+      controls.contextClosed = true;
+    },
+  } as unknown as BrowserContext;
+}
+
+function makeFakeBrowser(controls: FakeControls): Browser {
+  const context = makeFakeContext(controls);
+  return {
+    contexts: () => [context],
+    newContext: async () => context,
+    close: async () => {
+      controls.browserClosed = true;
+    },
+  } as unknown as Browser;
+}
+
+/**
+ * Configures the launcher seam; returns the captured launch options. The fake
+ * returns the handle shape camoucore really returns for the given options:
+ * the context itself for persistent_context, a Browser otherwise.
+ */
+function captureLaunch(controls: FakeControls): CapturedLaunch {
+  const captured: CapturedLaunch = { options: null };
+  configureBrowserLaunch({
+    launcher: async (options: CamoucatLaunchOptions) => {
+      captured.options = options;
+      if (options.user_data_dir !== undefined && controls.writeOnLaunch !== undefined) {
+        controls.writeOnLaunch(options.user_data_dir);
+      }
+      return options.persistent_context === true
+        ? makeFakeContext(controls)
+        : makeFakeBrowser(controls);
+    },
+  });
+  return captured;
+}
+
+function openInput(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: "bs_profile-test-1",
+    exclaveId: "ex_profile-test-1",
+    token: TOKEN,
+    grantExpiresAt: Date.now() + 60_000,
+    hubBootId: BOOT_ID,
+    ...overrides,
+  };
+}
+
+function savedProfileDir(profileId: string = PROFILE_ID): string {
+  return join(profilesDir, profileId);
+}
+
+function stagingDir(sessionId: string): string {
+  return join(profilesDir, ".staging", sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("persistent profile open (Phase 1)", () => {
+  test("a profile open without a configured store fails closed with profile_storage_disabled", async () => {
+    setProfileStore(null);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await expect(openSession(openInput({ profileId: PROFILE_ID }))).rejects.toMatchObject({
+      code: "profile_storage_disabled",
+    });
+    expect(sessionCount()).toBe(0);
+    expect(controls.browserClosed).toBe(false);
+  });
+
+  test("a first open launches a persistent context at the staging dir with a fresh fingerprint", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    const captured = captureLaunch(controls);
+    const result = await openSession(openInput({ profileId: PROFILE_ID }));
+    expect(result.profileStatus).toBe("created");
+    const options = captured.options as CamoucatLaunchOptions;
+    expect(options.persistent_context).toBe(true);
+    expect(options.user_data_dir).toBe(stagingDir("bs_profile-test-1"));
+    // The full fpgen object the store drew — not a partial { seed } placeholder.
+    expect(options.fingerprint).toEqual(FAKE_FINGERPRINT);
+    // Ephemeral launch options are untouched.
+    expect(options.headless).toBe("virtual");
+    expect(options.humanize).toBe(true);
+    await closeSession("bs_profile-test-1", { saveProfile: false });
+  });
+
+  test("ignoreHTTPSErrors rides the persistent launch options (newContext is never called)", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    const captured = captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID, ignoreHTTPSErrors: true }));
+    const options = captured.options as CamoucatLaunchOptions;
+    expect(options.ignoreHTTPSErrors).toBe(true);
+    await closeSession("bs_profile-test-1", { saveProfile: false });
+
+    const captured2 = captureLaunch(controls);
+    await openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID }));
+    expect((captured2.options as CamoucatLaunchOptions).ignoreHTTPSErrors).toBe(false);
+    await closeSession("bs_profile-test-2", { saveProfile: false });
+  });
+
+  test("a launcher that returns a Browser for a persistent open fails closed", async () => {
+    // Wrong handle shape: camoucore must return the context itself for
+    // persistent_context — a Browser here means the launch ignored the
+    // persistent options; never fall back to an ephemeral context.
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    configureBrowserLaunch({
+      launcher: async () => makeFakeBrowser(controls),
+    });
+    await expect(openSession(openInput({ profileId: PROFILE_ID }))).rejects.toMatchObject({
+      code: "profile_unrestorable",
+    });
+    expect(sessionCount()).toBe(0);
+    // The wrongly-shaped handle was closed, and the staging dir dropped.
+    expect(controls.browserClosed).toBe(true);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+  });
+
+  test("a launcher that returns a context for an ephemeral open fails closed", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    configureBrowserLaunch({
+      launcher: async () => makeFakeContext(controls),
+    });
+    await expect(openSession(openInput())).rejects.toThrow(NavigatorError);
+    expect(sessionCount()).toBe(0);
+    expect(controls.contextClosed).toBe(true);
+  });
+
+  test("an ephemeral open (no profileId) keeps the pre-profile launch shape", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    const captured = captureLaunch(controls);
+    const result = await openSession(openInput());
+    expect(result.profileStatus).toBeUndefined();
+    const options = captured.options as CamoucatLaunchOptions;
+    expect("persistent_context" in options).toBe(false);
+    expect("user_data_dir" in options).toBe(false);
+    await closeSession("bs_profile-test-1");
+  });
+});
+
+describe("persistent profile close (Phase 1)", () => {
+  test("a normal close commits the staging dir to the saved profile (profileSaved)", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+        // Transient caches/locks must be stripped at commit.
+        fs.mkdirSync(join(dir, "cache2"), { recursive: true });
+        fs.writeFileSync(join(dir, "cache2", "entry"), "cache");
+        fs.writeFileSync(join(dir, ".parentlock"), "lock");
+      },
+    };
+    const captured = captureLaunch(controls);
+    const open = await openSession(openInput({ profileId: PROFILE_ID }));
+    const fingerprint = (captured.options as CamoucatLaunchOptions).fingerprint;
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    // The saved profile holds the data dir + meta.json; the staging dir is gone.
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "cache2"))).toBe(false);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", ".parentlock"))).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+    const meta = JSON.parse(fs.readFileSync(join(savedProfileDir(), "meta.json"), "utf8"));
+    expect(meta.schemaVersion).toBe(1);
+    expect(meta.browserVersion).toBe("test-browser-1");
+    expect(meta.fingerprint).toEqual(fingerprint);
+    expect(open.profileStatus).toBe("created");
+  });
+
+  test("a forced close (saveProfile:false) discards the staging dir without saving", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: false });
+    expect(result.profileSaved).toBe(false);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+  });
+
+  test("an immediate revoke never saves, even without an explicit saveProfile flag", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { immediateRevoke: true });
+    expect(result.profileSaved).toBe(false);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+  });
+
+  test("a symlink planted in the staging dir fails the save closed (staging wiped, nothing saved)", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+        // A compromised browser uid plants a link to a supervisor-only file.
+        fs.symlinkSync("/etc/hostname", join(dir, "escape-link"));
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(false);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+  });
+
+  test("a real Firefox lock symlink (.parentlock) does NOT block the save (e2e regression)", async () => {
+    // Isolated-e2e regression: Firefox creates .parentlock as a symlink on
+    // Linux, and the commit used to walk for symlinks before stripping
+    // transients — refusing every real profile so profileSaved never became
+    // true. Transient lockfiles are stripped first; only links that would
+    // persist are refused.
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+        fs.symlinkSync("/etc/hostname", join(dir, ".parentlock"));
+        fs.mkdirSync(join(dir, "cache2"), { recursive: true });
+        fs.writeFileSync(join(dir, "cache2", "entry"), "cache");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", ".parentlock"))).toBe(false);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "cache2"))).toBe(false);
+  });
+
+  test("an absent saveProfile flag fails closed: no save (only an explicit true saves)", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1");
+    expect(result.profileSaved).toBe(false);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+  });
+
+  test("a context close failure on a normal close never commits the profile (fail closed)", async () => {
+    // Review fix 4: teardown used to swallow context.close() errors and
+    // commit anyway — racing a potentially still-live browser writing the
+    // staging dir. Now the staging dir is discarded and nothing is saved.
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      failContextClose: true,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(false);
+    // Nothing was committed and the staging dir was wiped.
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+    expect(sessionCount()).toBe(0);
+  });
+
+  test("a context close failure does not destroy a previously saved profile", async () => {
+    // The saved profile from session one must survive session two's failed
+    // close — the commit never ran, so the old saved tree is untouched.
+    const good: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// session one");
+      },
+    };
+    captureLaunch(good);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
+
+    const bad: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      failContextClose: true,
+    };
+    captureLaunch(bad);
+    await openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-2", { saveProfile: true });
+    expect(result.profileSaved).toBe(false);
+    // The old saved profile is intact and still restorable.
+    expect(fs.readFileSync(join(savedProfileDir(), "profile", "prefs.js"), "utf8")).toBe(
+      "// session one",
+    );
+    expect(fs.existsSync(stagingDir("bs_profile-test-2"))).toBe(false);
+  });
+});
+
+describe("persistent profile restore (Phase 1)", () => {
+  test("a second open restores the saved profile with the SAME fingerprint (continuity)", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// session one");
+      },
+    };
+    const first = captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const firstFingerprint = (first.options as CamoucatLaunchOptions).fingerprint;
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+
+    // Second session: same profile id, new session id.
+    const second = captureLaunch(controls);
+    const result = await openSession(
+      openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID }),
+    );
+    expect(result.profileStatus).toBe("restored");
+    const options = second.options as CamoucatLaunchOptions;
+    expect(options.user_data_dir).toBe(stagingDir("bs_profile-test-2"));
+    // Fingerprint continuity: the restored launch reuses the persisted one.
+    expect(options.fingerprint).toEqual(firstFingerprint);
+    // The saved data was staged into the new session's dir.
+    expect(fs.readFileSync(join(stagingDir("bs_profile-test-2"), "prefs.js"), "utf8")).toBe(
+      "// session one",
+    );
+    await closeSession("bs_profile-test-2", { saveProfile: false });
+  });
+
+  test("a corrupt meta.json fails the open closed with profile_unrestorable", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    // Corrupt the saved metadata.
+    fs.writeFileSync(join(savedProfileDir(), "meta.json"), "{not json");
+    await expect(
+      openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID })),
+    ).rejects.toMatchObject({ code: "profile_unrestorable" });
+    expect(sessionCount()).toBe(0);
+  });
+
+  test("a browser-version mismatch fails the open closed with profile_unrestorable", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    // The browser was upgraded: a store with a different version refuses the
+    // old profile instead of silently restoring an incompatible one.
+    const upgraded = new ProfileStore({
+      rootDir: profilesDir,
+      browserVersion: "test-browser-2",
+      generateFingerprint: () => FAKE_FINGERPRINT,
+    });
+    setProfileStore(upgraded);
+    await expect(
+      openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID })),
+    ).rejects.toMatchObject({ code: "profile_unrestorable" });
+    expect(sessionCount()).toBe(0);
+  });
+
+  test("a symlink planted in the SAVED profile fails the restore closed", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    fs.symlinkSync("/etc/hostname", join(savedProfileDir(), "profile", "escape-link"));
+    await expect(
+      openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID })),
+    ).rejects.toMatchObject({ code: "profile_unrestorable" });
+    expect(sessionCount()).toBe(0);
+  });
+
+  test("a failed profile open leaves no session and no staging dir behind", async () => {
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    fs.writeFileSync(join(savedProfileDir(), "meta.json"), "{not json");
+    try {
+      await openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID }));
+      throw new Error("expected the open to fail");
+    } catch (err) {
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("profile_unrestorable");
+    }
+    expect(sessionCount()).toBe(0);
+    expect(fs.existsSync(stagingDir("bs_profile-test-2"))).toBe(false);
+  });
+});
+
+describe("startup orphan GC protects live sessions (Phase 1)", () => {
+  test("gcSavedProfiles never wipes a live session's staging dir or its profile", async () => {
+    // Review fix 5: gc used to wipe .staging unconditionally, deleting the
+    // running browser's user_data_dir out from under a live session.
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// live session data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    // Sanity: the live session's staging dir exists and holds browser data.
+    expect(fs.existsSync(join(stagingDir("bs_profile-test-1"), "prefs.js"))).toBe(true);
+
+    // The Hub calls startup GC with an empty keep-list (e.g. it restarted and
+    // has not re-registered yet) — the live session must survive regardless.
+    const removed = gcSavedProfiles([]);
+    expect(removed.removedProfiles).toEqual([]);
+    expect(fs.existsSync(join(stagingDir("bs_profile-test-1"), "prefs.js"))).toBe(true);
+
+    // The session still closes cleanly and commits afterwards.
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
+  });
+
+  test("gcSavedProfiles still collects orphans once no session is live", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await closeSession("bs_profile-test-1", { saveProfile: true });
+    // A crash leftover staging dir from a dead session.
+    store.prepare("bp_orphan", "bs_orphan-session");
+
+    const removed = gcSavedProfiles([]);
+    expect(removed.removedProfiles).toEqual([PROFILE_ID]);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_orphan-session"))).toBe(false);
+  });
+});

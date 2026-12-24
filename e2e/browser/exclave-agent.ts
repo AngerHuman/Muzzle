@@ -50,11 +50,13 @@ const GRANTS_DIR = path.join(STATE_DIR, "grants");
 
 /** Grant file shape (AGENTS.md: structured input goes through a DTO). */
 class GrantFileDto extends Validator {
-  @Matches(/^[A-Za-z0-9._-]{1,64}$/)
+  // Alnum-first (mirrors the navigator's SESSION_ID_RE): sessionId is joined
+  // into marker file paths, so "."/".." must not be valid ids.
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
   @IsString()
   sessionId!: string;
 
-  @Matches(/^[A-Za-z0-9._-]{1,64}$/)
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
   @IsString()
   exclaveId!: string;
 

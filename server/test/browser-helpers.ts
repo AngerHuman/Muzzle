@@ -57,6 +57,13 @@ export interface FakeNavigator {
    */
   openGate: Promise<void> | null;
   /**
+   * When set, the close route waits on this promise before answering (the
+   * close is already recorded). Tests use it to hold a close in flight while
+   * a concurrent open fires — the profile lock must be held until the
+   * navigator close (and its profile commit) completes.
+   */
+  closeGate: Promise<void> | null;
+  /**
    * When set, the navigate route answers 500 {error: <code>} instead of
    * succeeding (structured navigator error-code mapping tests).
    */
@@ -91,6 +98,27 @@ export interface FakeNavigator {
    * navigator close succeeding).
    */
   failClose: boolean;
+  /**
+   * Phase 1 persistent profiles: the profileStatus the open route answers
+   * (null = absent, the pre-profile answer shape).
+   */
+  openProfileStatus: "created" | "restored" | null;
+  /** Phase 1: every close request body (carries saveProfile). */
+  closeBodies: Array<Record<string, unknown>>;
+  /** Phase 1: when true, the close route answers profileSaved: true. */
+  closeProfileSaved: boolean;
+  /** Phase 1: profile ids the DELETE /profiles/:id route received. */
+  deletedProfiles: string[];
+  /** Phase 1: keepProfileIds lists the POST /admin/gc-profiles route received. */
+  gcKeepLists: string[][];
+  /** Phase 1: the removed count the gc-profiles route answers. */
+  gcRemoved: number;
+  /**
+   * Phase 1: when set, the open route answers 500 {error: <code>} instead of
+   * succeeding (structured navigator error-code mapping tests, e.g.
+   * profile_unrestorable / profile_storage_disabled).
+   */
+  failOpenCode: string | null;
   /** Per-session live URL, set by navigate and returned by the url route. */
   sessionUrls: Map<string, string>;
   /**
@@ -129,6 +157,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const state = {
     failHealth: false,
     openGate: null as Promise<void> | null,
+    closeGate: null as Promise<void> | null,
     failNavigateCode: null as string | null,
     failSnapshotCode: null as string | null,
     failActCode: null as string | null,
@@ -146,7 +175,14 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     artifactStatusOverride: null as number | null,
     artifactStall: false,
     artifactStreamCancelled: false,
+    openProfileStatus: null as "created" | "restored" | null,
+    closeProfileSaved: false,
+    gcRemoved: 0,
+    failOpenCode: null as string | null,
   };
+  const closeBodies: Array<Record<string, unknown>> = [];
+  const deletedProfiles: string[] = [];
+  const gcKeepLists: string[][] = [];
   const sessions = new Set<string>();
   const sessionUrls = new Map<string, string>();
 
@@ -251,9 +287,28 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         // Hub-startup stale-session revoke — record and answer success.
         return Response.json({ ok: true, revoked: 0 });
       }
+      // Phase 1: Hub startup orphan GC for saved profiles.
+      if (url.pathname === "/admin/gc-profiles" && req.method === "POST") {
+        const b = body as { keepProfileIds?: string[] };
+        gcKeepLists.push([...(b.keepProfileIds ?? [])]);
+        return Response.json({ ok: true, removed: state.gcRemoved });
+      }
+      // Phase 1: Hub-driven saved-profile delete.
+      const profileMatch = /^\/profiles\/([^/]+)$/.exec(url.pathname);
+      if (profileMatch !== null && req.method === "DELETE") {
+        const profileId = profileMatch[1];
+        if (profileId !== undefined) deletedProfiles.push(profileId);
+        return Response.json({ ok: true, deleted: true });
+      }
       if (url.pathname === "/sessions" && req.method === "POST") {
         const b = body as Record<string, unknown>;
         openBodies.push(b);
+        if (state.failOpenCode !== null) {
+          return Response.json(
+            { error: state.failOpenCode, message: "open refused" },
+            { status: 500 },
+          );
+        }
         const sid = String(b.sessionId);
         sessions.add(sid);
         sessionUrls.set(sid, "about:blank");
@@ -261,7 +316,14 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         // registered, so tests can fire a teardown/timeout mid-open.
         const gate = state.openGate;
         if (gate !== null) await gate;
-        return Response.json({ ok: true, sessionId: b.sessionId }, { status: 201 });
+        return Response.json(
+          {
+            ok: true,
+            sessionId: b.sessionId,
+            ...(state.openProfileStatus !== null ? { profileStatus: state.openProfileStatus } : {}),
+          },
+          { status: 201 },
+        );
       }
       const m =
         /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|screenshot-artifact|close|url)$/.exec(
@@ -393,11 +455,20 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
           case "close":
             if (state.failClose) return Response.json({ error: "down" }, { status: 500 });
             closeCalls.push(sessionId);
+            closeBodies.push((body ?? {}) as Record<string, unknown>);
             sessions.delete(sessionId);
             sessionUrls.delete(sessionId);
+            // Test seam: hold the close response (the profile commit happens
+            // on the navigator side before this answer) while a concurrent
+            // open fires.
+            {
+              const gate = state.closeGate;
+              if (gate !== null) await gate;
+            }
             return Response.json({
               ok: true,
               ...(state.closeRecording !== null ? { recording: state.closeRecording } : {}),
+              ...(state.closeProfileSaved ? { profileSaved: true } : {}),
             });
         }
       }
@@ -413,7 +484,34 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     openBodies,
     actBodies,
     closeCalls,
+    closeBodies,
+    deletedProfiles,
+    gcKeepLists,
     sessionUrls,
+    get openProfileStatus() {
+      return state.openProfileStatus;
+    },
+    set openProfileStatus(v: "created" | "restored" | null) {
+      state.openProfileStatus = v;
+    },
+    get closeProfileSaved() {
+      return state.closeProfileSaved;
+    },
+    set closeProfileSaved(v: boolean) {
+      state.closeProfileSaved = v;
+    },
+    get gcRemoved() {
+      return state.gcRemoved;
+    },
+    set gcRemoved(v: number) {
+      state.gcRemoved = v;
+    },
+    get failOpenCode() {
+      return state.failOpenCode;
+    },
+    set failOpenCode(v: string | null) {
+      state.failOpenCode = v;
+    },
     get failHealth() {
       return state.failHealth;
     },
@@ -442,6 +540,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set openGate(v: Promise<void> | null) {
       state.openGate = v;
+    },
+    get closeGate() {
+      return state.closeGate;
+    },
+    set closeGate(v: Promise<void> | null) {
+      state.closeGate = v;
     },
     get failNavigateCode() {
       return state.failNavigateCode;

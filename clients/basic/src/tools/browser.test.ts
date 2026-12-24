@@ -6,7 +6,9 @@ import {
   type BrowserCloseResult,
   type BrowserFillSecretResult,
   type BrowserNavigateResult,
+  type BrowserOpenParams,
   type BrowserOpenResult,
+  type BrowserProfilesListResult,
   type BrowserScreenshotResult,
   type BrowserSnapshotResult,
   type InjectResult,
@@ -19,6 +21,8 @@ import {
   BrowserFillSecretTool,
   BrowserNavigateTool,
   BrowserOpenTool,
+  BrowserProfileDeleteTool,
+  BrowserProfilesListTool,
   BrowserScreenshotTool,
   BrowserSnapshotTool,
 } from "./browser";
@@ -49,9 +53,15 @@ class MockBrowserApi extends Api {
     if (this.browserError !== undefined) throw this.browserError;
   }
 
-  async browserOpen(): Promise<BrowserOpenResult> {
-    this.record("browserOpen", []);
-    return { sessionId: "sess-abc-123" };
+  async browserOpen(params?: BrowserOpenParams): Promise<BrowserOpenResult> {
+    this.record("browserOpen", [params ?? {}]);
+    // Echo the profile back like the Hub does (created on first use).
+    return {
+      sessionId: "sess-abc-123",
+      ...(params?.profile !== undefined
+        ? { profile: params.profile, profileStatus: "created" as const }
+        : {}),
+    };
   }
 
   async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
@@ -92,6 +102,31 @@ class MockBrowserApi extends Api {
     return { ok: true };
   }
 
+  async browserProfilesList(): Promise<BrowserProfilesListResult> {
+    this.record("browserProfilesList", []);
+    return {
+      profiles: [
+        {
+          name: "work",
+          lastUsedAt: 1_800_000_000_000,
+          expiresAt: 1_802_592_000_000,
+          inUse: false,
+        },
+        {
+          name: "personal",
+          lastUsedAt: 1_799_000_000_000,
+          expiresAt: 1_801_592_000_000,
+          inUse: true,
+        },
+      ],
+    };
+  }
+
+  async browserProfileDelete(profile: string): Promise<{ ok: boolean }> {
+    this.record("browserProfileDelete", [profile]);
+    return { ok: true };
+  }
+
   // --- unused Api members (stubs so MockBrowserApi stays a valid Api) -----
 
   async get(): Promise<string> {
@@ -129,7 +164,7 @@ describe("browser_open", () => {
     const tool = new BrowserOpenTool(api);
     const result = (await tool.execute({})) as BrowserOpenResult;
     expect(result.sessionId).toBe("sess-abc-123");
-    expect(api.calls).toEqual([{ method: "browserOpen", args: [] }]);
+    expect(api.calls).toEqual([{ method: "browserOpen", args: [{}] }]);
   });
 
   test("surfaces Hub errors verbatim (browser_disabled, navigator_error, ...)", async () => {
@@ -139,6 +174,52 @@ describe("browser_open", () => {
     await expect(tool.execute({})).rejects.toThrow(
       "muzzle: browser_disabled: Browser is disabled.",
     );
+  });
+
+  test("passes the profile through and returns the profile echo", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    const result = (await tool.execute({ profile: "work" })) as BrowserOpenResult;
+    expect(result).toEqual({
+      sessionId: "sess-abc-123",
+      profile: "work",
+      profileStatus: "created",
+    });
+    expect(api.calls).toEqual([{ method: "browserOpen", args: [{ profile: "work" }] }]);
+  });
+
+  test("passes recordVideo and profile together", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    await tool.execute({ recordVideo: true, profile: "work" });
+    expect(api.calls).toEqual([
+      { method: "browserOpen", args: [{ recordVideo: true, profile: "work" }] },
+    ]);
+  });
+
+  test("rejects a malformed profile name before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    for (const profile of [
+      ".hidden", // leading dot reads as a hidden file
+      "-flag", // leading dash reads as an option flag
+      "bad name", // whitespace
+      "x".repeat(65), // over the 64-char cap
+      "",
+      42,
+    ]) {
+      await expect(tool.execute({ profile })).rejects.toThrow("profile must be 1-64 chars");
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects unknown input keys (strict options inherited from the shared DTO)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    await expect(tool.execute({ profile: "work", bogus: 1 })).rejects.toThrow(
+      'Unknown key "bogus".',
+    );
+    expect(api.calls).toEqual([]);
   });
 });
 
@@ -594,8 +675,86 @@ describe("browser_close", () => {
   });
 });
 
+describe("browser_profiles_list", () => {
+  test("returns the calling exclave's saved profiles", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserProfilesListTool(api);
+    const result = (await tool.execute({})) as BrowserProfilesListResult;
+    expect(result.profiles).toHaveLength(2);
+    expect(result.profiles[0]).toEqual({
+      name: "work",
+      lastUsedAt: 1_800_000_000_000,
+      expiresAt: 1_802_592_000_000,
+      inUse: false,
+    });
+    expect(result.profiles[1]?.inUse).toBe(true);
+    expect(api.calls).toEqual([{ method: "browserProfilesList", args: [] }]);
+  });
+
+  test("accepts an absent input (no arguments)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserProfilesListTool(api);
+    await tool.execute(undefined);
+    expect(api.calls).toEqual([{ method: "browserProfilesList", args: [] }]);
+  });
+
+  test("rejects any input key before any Hub call (the op takes {})", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserProfilesListTool(api);
+    await expect(tool.execute({ profile: "work" })).rejects.toThrow('Unknown key "profile".');
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces Hub errors verbatim (browser_disabled)", async () => {
+    const api = new MockBrowserApi();
+    api.browserError = new Error("muzzle: browser_disabled: Browser is disabled.");
+    const tool = new BrowserProfilesListTool(api);
+    await expect(tool.execute({})).rejects.toThrow("browser_disabled");
+  });
+});
+
+describe("browser_profile_delete", () => {
+  test("passes the profile name through and returns ok", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserProfileDeleteTool(api);
+    const result = (await tool.execute({ profile: "work" })) as { ok: boolean };
+    expect(result).toEqual({ ok: true });
+    expect(api.calls).toEqual([{ method: "browserProfileDelete", args: ["work"] }]);
+  });
+
+  test("rejects a malformed profile name before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserProfileDeleteTool(api);
+    for (const profile of [".hidden", "-flag", "bad name", "x".repeat(65), ""]) {
+      await expect(tool.execute({ profile })).rejects.toThrow("profile must be 1-64 chars");
+    }
+    await expect(tool.execute({})).rejects.toThrow("profile must be 1-64 chars");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects unknown input keys", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserProfileDeleteTool(api);
+    await expect(tool.execute({ profile: "work", sessionId: "sess-1" })).rejects.toThrow(
+      'Unknown key "sessionId".',
+    );
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces profile_in_use and not_found verbatim", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserProfileDeleteTool(api);
+    api.browserError = new Error(
+      "muzzle: profile_in_use: Profile is bound to a live session; close it first.",
+    );
+    await expect(tool.execute({ profile: "work" })).rejects.toThrow("profile_in_use");
+    api.browserError = new Error("muzzle: not_found: Profile not found.");
+    await expect(tool.execute({ profile: "work" })).rejects.toThrow("not_found");
+  });
+});
+
 describe("tool metadata", () => {
-  test("all seven tools have distinct names and non-empty descriptions", () => {
+  test("all nine tools have distinct names and non-empty descriptions", () => {
     const api = new MockBrowserApi();
     const tools = [
       new BrowserOpenTool(api),
@@ -605,6 +764,8 @@ describe("tool metadata", () => {
       new BrowserFillSecretTool(api),
       new BrowserScreenshotTool(api),
       new BrowserCloseTool(api),
+      new BrowserProfilesListTool(api),
+      new BrowserProfileDeleteTool(api),
     ];
     const names = tools.map((t) => t.name);
     expect(names).toEqual([
@@ -615,8 +776,10 @@ describe("tool metadata", () => {
       "browser_fill_secret",
       "browser_screenshot",
       "browser_close",
+      "browser_profiles_list",
+      "browser_profile_delete",
     ]);
-    expect(new Set(names).size).toBe(7);
+    expect(new Set(names).size).toBe(9);
     for (const tool of tools) {
       expect(tool.description.length).toBeGreaterThan(20);
       expect(tool.inputSchema).toBeDefined();
@@ -633,6 +796,8 @@ describe("tool metadata", () => {
       new BrowserFillSecretTool(api),
       new BrowserScreenshotTool(api),
       new BrowserCloseTool(api),
+      new BrowserProfilesListTool(api),
+      new BrowserProfileDeleteTool(api),
     ];
     // Schema property names and enum values must not offer banned capabilities.
     // (Descriptions legitimately mention what is NOT exposed, as warnings.)
@@ -689,6 +854,8 @@ function allBrowserTools(api: Api) {
     new BrowserFillSecretTool(api),
     new BrowserScreenshotTool(api),
     new BrowserCloseTool(api),
+    new BrowserProfilesListTool(api),
+    new BrowserProfileDeleteTool(api),
   ];
 }
 
@@ -711,7 +878,7 @@ function errorOf(response: McpResponse | undefined): { code: number; message: st
 }
 
 describe("MCP tools/list", () => {
-  test("lists all seven browser tools with action-only schemas", async () => {
+  test("lists all nine browser tools with action-only schemas", async () => {
     const handler = makeMcpHandler(new MockBrowserApi());
     // Legacy handshake first.
     await handler.handle({ id: 1, method: "initialize", params: {} });
@@ -732,6 +899,8 @@ describe("MCP tools/list", () => {
       "browser_fill_secret",
       "browser_screenshot",
       "browser_close",
+      "browser_profiles_list",
+      "browser_profile_delete",
     ]);
 
     // browser_act schema: action enum is the whitelist, no free-form command.
@@ -764,9 +933,25 @@ describe("MCP tools/list", () => {
     const nav = byName("browser_navigate");
     expect((nav.inputSchema.required as string[]).sort()).toEqual(["sessionId", "url"]);
 
-    // browser_open takes no required args.
+    // browser_open takes no required args; profile is an optional string.
     const open = byName("browser_open");
     expect(open.inputSchema.required).toBeUndefined();
+    const openProps = open.inputSchema.properties as Record<string, { type?: string }>;
+    expect(openProps?.profile?.type).toBe("string");
+    expect(openProps?.recordVideo?.type).toBe("boolean");
+
+    // browser_profiles_list takes no input properties at all.
+    const profilesList = byName("browser_profiles_list");
+    expect(profilesList.inputSchema.required).toBeUndefined();
+    expect(
+      Object.keys((profilesList.inputSchema.properties as Record<string, unknown>) ?? {}),
+    ).toEqual([]);
+
+    // browser_profile_delete requires exactly the profile name.
+    const del = byName("browser_profile_delete");
+    expect((del.inputSchema.required as string[]).sort()).toEqual(["profile"]);
+    const delProps = del.inputSchema.properties as Record<string, { type?: string }>;
+    expect(delProps?.profile?.type).toBe("string");
   });
 });
 
@@ -786,7 +971,7 @@ describe("MCP tools/call", () => {
     expect(content[0]?.type).toBe("text");
     const parsed = JSON.parse(content[0]?.text ?? "{}") as BrowserOpenResult;
     expect(parsed.sessionId).toBe("sess-abc-123");
-    expect(api.calls).toEqual([{ method: "browserOpen", args: [] }]);
+    expect(api.calls).toEqual([{ method: "browserOpen", args: [{}] }]);
   });
 
   test("rejects a string boolean at the MCP boundary — no coercion before the strict DTO (A30)", async () => {
@@ -921,7 +1106,7 @@ describe("MCP tools/call", () => {
     const list = await handler.handle({ id: 2, method: "tools/list", params: {} });
     expect(resultOf(list).resultType).toBe("complete");
     const tools = JSON.parse(JSON.stringify(resultOf(list).tools)) as { name: string }[];
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(9);
 
     const call = await handler.handle({
       id: 3,
