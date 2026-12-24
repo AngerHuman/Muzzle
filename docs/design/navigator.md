@@ -597,9 +597,17 @@ before the page) answers `act_native_shortcut`, and `click` on a native
 picker control (`<input type=date/time/datetime-local/month/week/color/
 file>`, whose click opens a browser-native dialog) answers
 `act_native_control`. Both refusals are fail-closed for page confinement —
-a refused shortcut can never open/close a tab or focus the address bar —
-and the click pre-check is best-effort (an unresolvable target falls
-through to the normal click path). ·
+a refused shortcut can never open/close a tab or focus the address bar.
+0.9.1 fail-fast: a stale/missing/unresolvable ref (single action and each
+batch item, click/fill/type/press) answers `act_target_unresolvable`
+within a few seconds; target resolution is bounded
+(`ACT_TARGET_RESOLUTION_TIMEOUT_MS`) instead of being absorbed by the
+action's full 30 s wait, which wedged the whole op past the exclave
+client's 35 s browser-op deadline and destroyed the structured response.
+Actionability waits for a RESOLVED target (overlay/disabled/not-visible)
+are unchanged; only resolution is bounded, and the refusal never taints
+the session. The click pre-check stays best-effort for its EVALUATION half
+(an evaluation failure falls through to the normal click path).
 `browser.fill_secret {sessionId, secretKey, ref?, field?}` — `ref` is optional
 but REQUIRES `field` when present (a ref without a field is rejected); without
 `ref` the fill targets the page's login form generically → the filled field
@@ -722,7 +730,7 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   `screenshot_too_large`, `artifact_too_large`, `screenshot_blocked_sensitive`,
   `screenshot_unmaskable`, `click_at_out_of_viewport`, `act_timeout`,
   `act_fill_disabled`, `act_fill_not_fillable`, `act_dialog_auto_dismissed`,
-  `act_native_shortcut`, `act_native_control`,
+  `act_native_shortcut`, `act_native_control`, `act_target_unresolvable`,
   `fill_cross_origin_target`, `fill_target_unresolvable`). No secret values or
   provider payloads appear in any error. A tool execution failure answers a
   standard MCP `tools/call` result — `{ content: [{ type: "text", text }],
@@ -902,10 +910,15 @@ anti-bot stealth contracts:
   because large snapshots bloat agent context (Playwright MCP issue #1304).
   Bounded: the whole result object must fit the session's per-result budget
   (derived from the ops frame cap), with a reserve for the wrapper delta — an
-  over-budget capture is omitted. OMISSION SHAPE: a snapshot failure or
-  oversized capture never fails the host op; the result carries
-  `snapshotOmitted` with a structured reason code (the snapshot pipeline's own
-  code, e.g. `snapshot_blocked_sensitive` / `snapshot_unredactable`,
+  over-budget capture is omitted. The capture also runs under the SAME overall
+  timeout as a standalone snapshot (0.9.1): a slow included snapshot degrades
+  to the omission instead of hanging the host op past the Hub/client
+  deadlines, and (unlike standalone) does not taint the session; the host op
+  already succeeded and the capture is opt-in decoration. OMISSION SHAPE: a
+  snapshot failure or oversized capture never fails the host op; the result
+  carries `snapshotOmitted` with a structured reason code (the snapshot
+  pipeline's own code, e.g. `snapshot_blocked_sensitive` /
+  `snapshot_unredactable`, `snapshot_timeout` for the overall bound,
   `snapshot_too_large` for the budget, `snapshot_failed` as the generic
   fallback). All redaction/reveal/editables gates run exactly as in a
   standalone `browser_snapshot`.

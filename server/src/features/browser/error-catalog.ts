@@ -67,6 +67,8 @@ export const BROWSER_ERROR_MESSAGES = {
     "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
   act_native_control:
     "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
+  act_target_unresolvable:
+    "Action target could not be resolved on the page; the ref is stale or missing. Take a fresh snapshot and retry.",
   fill_cross_origin_target: "Fill target is in a cross-origin frame.",
   fill_target_unresolvable: "Fill target could not be resolved on the page.",
   upstream_unavailable: "External secret source is unavailable.",

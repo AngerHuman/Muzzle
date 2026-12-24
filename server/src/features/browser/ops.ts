@@ -122,6 +122,7 @@ type BrowserErrorCode =
   | "act_dialog_auto_dismissed"
   | "act_native_shortcut"
   | "act_native_control"
+  | "act_target_unresolvable"
   | "fill_cross_origin_target"
   | "fill_target_unresolvable"
   | "upstream_unavailable"

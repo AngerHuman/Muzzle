@@ -335,6 +335,8 @@ export class BrowserActTool extends Tool {
     "Browser-chrome shortcuts (new/close tab or window, tab switching, zoom, address-bar focus) are refused " +
     "fast with act_native_shortcut, and clicks on native picker controls (date/time/color/file inputs) with " +
     "act_native_control — neither waits on the browser's native UI. " +
+    "A stale or missing ref fails fast with act_target_unresolvable (take a fresh browser_snapshot and retry) " +
+    "instead of waiting out the full action timeout. " +
     "Prefer ref clicks; use click_at as the fallback when an element is rendered " +
     "(e.g. a challenge widget in a shadow DOM or an unevaluable iframe, like the " +
     "Cloudflare Turnstile checkbox) but absent from the aria snapshot, so no ref exists — " +

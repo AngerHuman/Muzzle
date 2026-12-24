@@ -1796,6 +1796,8 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     const state: FakePageState = {
       url: "https://example.com/",
       title: "Before",
+      // 0.9.1: the click pre-check resolves the ref first; declare it visible.
+      visible: { "aria-ref=e5": true },
       onAction: () => {
         state.url = "https://example.com/after";
         state.title = "After";
@@ -1817,7 +1819,12 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
   });
 
   test("act reports urlChanged: false when the action does not navigate", async () => {
-    const state: FakePageState = { url: "https://example.com/", title: "Same" };
+    // 0.9.1: the click pre-check resolves the ref first; declare it visible.
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "Same",
+      visible: { "aria-ref=f1e2": true },
+    };
     configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
     await openSession(openInput());
     try {
