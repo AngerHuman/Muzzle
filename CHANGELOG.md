@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.9.1](https://github.com/AngerHuman/Muzzle/compare/v0.9.0...v0.9.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **navigator:** bound the included snapshot with the overall snapshot timeout ([f5c3d1c](https://github.com/AngerHuman/Muzzle/commit/f5c3d1c63b4a29d9797cfe5bb86e6b9ce149b49e))
+* **navigator:** fail fast on stale/missing act refs with act_target_unresolvable ([0c3a8f7](https://github.com/AngerHuman/Muzzle/commit/0c3a8f7c070e48f0eca8c41316686004b58200ec))
+* release 0.9.1 stale-ref fail-fast + included snapshot timeout ([e79329d](https://github.com/AngerHuman/Muzzle/commit/e79329ddb3cb02add273761441405ee4e95ad38c))
+
 ## [0.9.0](https://github.com/AngerHuman/Muzzle/compare/v0.8.5...v0.9.0) (2026-12-24)
 
 
