@@ -27,6 +27,7 @@ import type {
   JSHandle,
   Locator,
   Page,
+  Response,
 } from "playwright-core";
 import { ArtifactStore, ArtifactStoreError, type StoredArtifact } from "./artifact-store";
 import { type ChallengeState, detectChallenge } from "./challenge";
@@ -1927,6 +1928,26 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     await adoptPendingPopup(session);
     const { page } = session;
     let httpStatus: number | undefined;
+    let effectiveUrl: string | undefined;
+    // Round-5 finding 9 follow-up: Firefox can reject page.goto with
+    // NS_ERROR_NET_EMPTY_RESPONSE (and Chromium with
+    // net::ERR_HTTP_RESPONSE_CODE_FAILURE) for a 4xx/5xx response whose body
+    // is empty, even though the response WAS received and the browser renders
+    // its error page. The response event fired before the rejection carries
+    // the real HTTP status and URL, so listen for the main-frame navigation
+    // response and treat that exact shape as a successful error-page
+    // navigation instead of flattening it to generic navigator_error.
+    let capturedNavigation: { status: number; url: string } | undefined;
+    const onResponse = (response: Response): void => {
+      try {
+        if (!response.request().isNavigationRequest()) return;
+        if (response.frame() !== page.mainFrame()) return;
+        capturedNavigation = { status: response.status(), url: response.url() };
+      } catch {
+        // Best-effort listener — never let a status read fail navigation.
+      }
+    };
+    page.on?.("response", onResponse);
     try {
       // The backstop races the goto above its native timeout — a
       // navigation wedged past both taints the session so a late completion
@@ -1945,18 +1966,38 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
       if (response !== null) {
         try {
           httpStatus = response.status();
+          effectiveUrl = response.url();
         } catch {
           // Best-effort: a status read failure must not fail the navigation.
         }
       }
     } catch (err) {
-      if (err instanceof NavigatorError) throw err;
-      if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
-        // Structured code: the Hub maps "not_allowed" onto its own
-        // not_allowed error instead of the generic navigator_error.
-        throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
+      // Follow-up: empty-body 4xx/5xx responses reject goto in Firefox
+      // (NS_ERROR_NET_EMPTY_RESPONSE) / Chromium
+      // (ERR_HTTP_RESPONSE_CODE_FAILURE) after the response event delivered
+      // the status; the browser renders its error page. Treat only that
+      // exact captured-response shape as a successful error-page navigation
+      // with the real status/URL.
+      const message = err instanceof Error ? err.message : "";
+      const emptyHttpError =
+        capturedNavigation !== undefined &&
+        capturedNavigation.status >= 400 &&
+        (message.includes("NS_ERROR_NET_EMPTY_RESPONSE") ||
+          message.includes("ERR_HTTP_RESPONSE_CODE_FAILURE"));
+      if (emptyHttpError) {
+        httpStatus = capturedNavigation?.status;
+        effectiveUrl = capturedNavigation?.url;
+      } else {
+        if (err instanceof NavigatorError) throw err;
+        if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
+          // Structured code: the Hub maps "not_allowed" onto its own
+          // not_allowed error instead of the generic navigator_error.
+          throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
+        }
+        throw new NavigatorError("navigation failed");
       }
-      throw new NavigatorError("navigation failed");
+    } finally {
+      page.off?.("response", onResponse);
     }
     // The title read is bounded too — a wedged title() must not hang the
     // session lock (and with it every queued op and closeSession).
@@ -1975,7 +2016,7 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     // same document and marker, so they do not clear).
     await reconcileInjectedPasswords(session);
     return {
-      url: page.url(),
+      url: effectiveUrl ?? page.url(),
       title,
       challenge,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
@@ -3447,7 +3488,14 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           // compatibility are preserved.
           if (await shouldSyntheticCheckboxClick(session.page, ref)) {
             await run("click", () =>
-              target(ref).dispatchEvent("click", undefined, { timeout: ACT_TIMEOUT_MS }),
+              target(ref).evaluate((el) => {
+                // Round-5 finding 8 follow-up: locator.dispatchEvent waits on
+                // Playwright's actionability loop and timed out on hidden
+                // checkboxes; locator.evaluate resolves the aria-ref and calls
+                // the element's click() directly (bounded by the run wrapper).
+                const node = el as unknown as { click?: () => void };
+                node.click?.();
+              }),
             );
             break;
           }
