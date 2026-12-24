@@ -377,6 +377,9 @@ function makeRound2Browser(spec: Round2Spec): { browser: Browser; state: Round2S
       dispatchEvent: async () => {
         state.dispatches.push(ref);
       },
+      evaluate: async () => {
+        state.dispatches.push(ref);
+      },
       fill: async () => {},
       press: async () => {},
       pressSequentially: async (_chunk: string, _options?: { timeout?: number }) => {
