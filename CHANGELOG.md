@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.4](https://github.com/AngerHuman/Muzzle/compare/v0.8.3...v0.8.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* classify Firefox NET_ERROR_RESPONSE and pass navigate httpStatus ([b7da3da](https://github.com/AngerHuman/Muzzle/commit/b7da3daf1a7ad2c6b9d171d4549aef971eaae86d))
+* classify Firefox NET_ERROR_RESPONSE and pass navigate httpStatus ([ef40ab5](https://github.com/AngerHuman/Muzzle/commit/ef40ab5fe4a5a7f51e459364ea56bfaf1ea3ea7e))
+
 ## [0.8.3](https://github.com/AngerHuman/Muzzle/compare/v0.8.2...v0.8.3) (2026-12-24)
 
 
