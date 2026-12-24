@@ -10,7 +10,7 @@ function linuxPosture(): ExclavePosture {
     executor: {
       available: true,
       version: "2.0.0",
-      hostId: "host_1",
+      hostId: "host-0001",
       pinnedGrantKids: ["kid1"],
       callerUid: 1000,
     },

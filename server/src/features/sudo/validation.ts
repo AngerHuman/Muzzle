@@ -12,6 +12,7 @@ import {
   type SudoRequestStatus,
   type SudoStatusParams,
 } from "@muzzle/protocol";
+import { HOST_ID_RE } from "@muzzle/protocol/host-state";
 import {
   type ArrayOfOptions,
   CoerceNumber,
@@ -77,7 +78,6 @@ const {
 export const DEFAULT_REQUESTS_LIMIT = 200;
 export const MAX_REQUESTS_LIMIT = 200;
 
-const HOST_ID_RE = /^[A-Za-z0-9_.-]+$/;
 /** Unicode control category: NUL/C0, DEL and C1 never ride an argv path. */
 const CONTROL_CHAR_RE = /\p{Cc}/u;
 const MAX_SIGNAL_LENGTH = 64;
@@ -87,6 +87,9 @@ const MAX_SIGNAL_LENGTH = 64;
 const COMMAND_MESSAGE = `command must be a non-empty string without "/" and at most ${MAX_COMMAND_LENGTH} chars.`;
 const EXEC_PATH_MESSAGE = `execPath must be an absolute path without ".." or control chars, at most ${MAX_EXEC_PATH_LENGTH} chars.`;
 const SHA256_MESSAGE = "binarySha256 must be a 64-char lowercase hex digest.";
+// The shape regex is the shared @muzzle/protocol/host-state HOST_ID_RE
+// (8..128 chars); the Min/MaxLength decorators below carry the same bounds
+// from SUDO_REQUEST_LIMITS so the two owners cannot drift silently.
 const HOST_ID_MESSAGE = `hostId must be 8..${MAX_HOST_ID_LENGTH} chars of letters, digits, ".", "_" or "-".`;
 const CALLER_UID_MESSAGE = "callerUid must be a whole number >= 1.";
 const CWD_MESSAGE = `cwd must be an absolute path without ".." and at most ${MAX_CWD_LENGTH} chars.`;

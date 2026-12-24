@@ -30,6 +30,8 @@ import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
+import { OPS_METHOD_NAMES, type OpsMethodName } from "@muzzle/protocol/vocabulary";
+import { ID_SEGMENT_RE, NAVIGATE_URL_RE } from "@muzzle/protocol/wire-shapes";
 import {
   IsBoolean,
   IsIn,
@@ -54,15 +56,16 @@ import type {
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
+  createOpsResponder,
+  dispatchOpFrame,
   ordinaryAuditRow,
-  parseOpId,
   sendOpsError,
-  sendOpsOk,
 } from "../../core/ops";
 import type { ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
+import { BROWSER_ERROR_MESSAGES } from "./error-catalog";
 import { resolveBrowserFill } from "./fill-policy";
 import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
 import {
@@ -72,18 +75,18 @@ import {
   type BrowserSession,
 } from "./service";
 
-export const BROWSER_METHODS = [
-  "browser.open",
-  "browser.navigate",
-  "browser.snapshot",
-  "browser.act",
-  "browser.fill_secret",
-  "browser.screenshot",
-  "browser.close",
-  "browser.profiles.list",
-  "browser.profile.delete",
-] as const;
-export type BrowserMethod = (typeof BROWSER_METHODS)[number];
+/**
+ * The browser.* slice of the shared ops method catalog — derived, not copied
+ * (F13), so the dispatch table cannot drift from OPS_METHOD_NAMES (which the
+ * console's ops-log method filter reads). The `Record<BrowserMethod, …>`
+ * dispatch tables below still fail to compile when a catalog method lacks a
+ * handler, and server/test/browser-method-catalog.test.ts pins the two
+ * catalogs together at runtime.
+ */
+export type BrowserMethod = Extract<OpsMethodName, `browser.${string}`>;
+export const BROWSER_METHODS: readonly BrowserMethod[] = OPS_METHOD_NAMES.filter(
+  (name): name is BrowserMethod => name.startsWith("browser."),
+);
 
 type BrowserErrorCode =
   | keyof typeof COMPOSE_ERROR_MESSAGES
@@ -132,93 +135,28 @@ type BrowserErrorCode =
   | "profile_io"
   | "navigator_timeout";
 
-// Agent-facing error texts. None of these may contain substrings that MCP
-// client heuristics treat as dead-transport markers (e.g. "session not found",
-// "session terminated", "connection closed", "broken pipe") — a tool error
-// must never be misread as a transport failure and trigger a client restart.
-// server/test/browser-error-messages.test.ts scans every message here.
-export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
-  ...COMPOSE_ERROR_MESSAGES,
-  browser_disabled: "Browser is disabled.",
-  session_not_found: "Browser session is no longer open.",
-  session_terminated: "Browser lost connection to this session; close it and open a new one.",
-  record_video_disabled: "Video recording is disabled on this Hub.",
-  record_video_unavailable:
-    "Video recording is unavailable on the navigator (ffmpeg binary missing).",
-  not_allowed: "Target is not allowed by the browser egress policy.",
-  not_found: "Secret not found.",
-  secret_unsupported: "Secret cannot be used for browser fill.",
-  secret_pending: "Secret is pending metadata from its external source.",
-  human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
-  navigator_error: "Navigator request failed.",
-  // Round-5 finding 3: structured codes for navigator unavailability and
-  // non-profile launch/setup failures. Keep in sync with service.ts
-  // (STRUCTURED_NAVIGATOR_ERROR_TEXT); scanned by
-  // server/test/browser-error-messages.test.ts.
-  navigator_unavailable: "Navigator is unavailable; retry shortly.",
-  navigator_launch_failed: "Browser launch failed on the navigator; retry the open.",
-  navigator_setup_failed: "Browser session setup failed on the navigator; retry the open.",
-  snapshot_too_large:
-    "Snapshot exceeds the ops frame size budget; try a lighter page or a screenshot instead.",
-  snapshot_timeout: "Snapshot timed out while capturing the page.",
-  screenshot_timeout: "Screenshot timed out while capturing the page.",
-  click_at_out_of_viewport: "Click coordinates are outside the current page viewport.",
-  screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
-  artifact_too_large: "Screenshot exceeds the 2 MiB media artifact limit.",
-  screenshot_blocked_sensitive:
-    "Screenshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a screenshot.",
-  screenshot_unmaskable:
-    "Screenshot refused: a page frame could not be verified for password masking.",
-  snapshot_unredactable:
-    "Snapshot refused: the page's editable content could not be safely cleared for capture.",
-  snapshot_blocked_sensitive:
-    "Snapshot refused: a filled password is visible in plain text. Hide it or navigate away before taking a snapshot.",
-  snapshot_not_settled:
-    "Snapshot is empty because the page did not settle into renderable content; retry shortly.",
-  snapshot_capture_failed: "Snapshot capture failed on the page.",
-  act_timeout:
-    "Browser action timed out; it may already have been applied — take a snapshot before retrying.",
-  act_fill_disabled: "Fill target is disabled or read-only.",
-  act_fill_not_fillable: "Fill target is not a fillable element.",
-  act_dialog_auto_dismissed:
-    "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
-  act_native_shortcut:
-    "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
-  act_native_control:
-    "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
-  fill_cross_origin_target: "Fill target is in a cross-origin frame.",
-  fill_target_unresolvable: "Fill target could not be resolved on the page.",
-  upstream_unavailable: "External secret source is unavailable.",
-  upstream_auth: "External secret source authentication failed.",
-  upstream_timeout: "External secret source timed out.",
-  upstream_rate_limited: "External secret source rate-limited the request.",
-  profile_in_use: "Profile is in use by an open browser session; close that session first.",
-  profile_unrestorable:
-    "Stored browser profile could not be restored; delete it with browser_profile_delete and open a new session.",
-  profile_quota_exceeded:
-    "Profile limit reached for this exclave; delete an unused profile with browser_profile_delete first.",
-  profile_storage_disabled: "Persistent browser profiles are disabled on this Hub.",
-  // Round-4 finding 7: profile storage IO failures and open/lifecycle
-  // timeouts get stable, actionable texts instead of the generic
-  // navigator_error. Keep in sync with service.ts (STRUCTURED_NAVIGATOR_
-  // ERROR_TEXT / NAVIGATOR_TIMEOUT_MESSAGE); scanned by
-  // server/test/browser-error-messages.test.ts.
-  profile_io:
-    "Persistent browser profile storage failed; retry the open, or delete the profile with browser_profile_delete if it keeps failing.",
-  navigator_timeout: "Navigator request timed out; retry.",
-};
+// Agent-facing error texts: the single owned catalog (error-catalog.ts) both
+// browser surfaces read from, so the wording cannot drift between copies.
+// The Record annotation keeps the catalog complete against BrowserErrorCode.
+// None of these texts may contain substrings that MCP client heuristics treat
+// as dead-transport markers (e.g. "session not found", "connection closed") —
+// a tool error must never be misread as a transport failure and trigger a
+// client restart. server/test/browser-error-messages.test.ts scans every text.
+export const CODE_MESSAGES: Record<BrowserErrorCode, string> = BROWSER_ERROR_MESSAGES;
 
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
 
-// Alnum-first (mirrors the navigator's SESSION_ID_RE): a leading dot would
-// make "."/".." valid ids. Minted session ids (bs_<uuid>) start alphanumeric.
-const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// Alnum-first (the shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE — the
+// navigator's SESSION_ID_RE and the exclave client import the same constant):
+// a leading dot would make "."/".." valid ids. Minted session ids (bs_<uuid>)
+// start alphanumeric.
+const SESSION_ID_RE = ID_SEGMENT_RE;
 // https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
 // no C0 control characters or DEL (WHATWG URL parsing would silently strip
-// them, hiding malformed input instead of rejecting it). Keeps in sync with
-// the exclave client tool and the navigator control DTO.
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
-const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s\x00-\x1f\x7f]*)?$/;
+// them, hiding malformed input instead of rejecting it). The shared
+// @muzzle/protocol/wire-shapes NAVIGATE_URL_RE — the exclave client tool and
+// the navigator control DTO import the same constant.
+const HTTPS_URL_RE = NAVIGATE_URL_RE;
 
 class SessionParamsDto extends Validator {
   @Matches(SESSION_ID_RE)
@@ -303,20 +241,11 @@ interface OpContext {
 
 type OpsHandlerFn = (db: Database, ctx: OpContext) => Promise<OpOutcome>;
 
-function sendOk(conn: OpsPeer, opId: number, result: unknown): OpOutcome {
-  sendOpsOk(conn, opId, result);
-  return { status: "ok", errorCode: null };
-}
-
-function sendErr(
-  conn: OpsPeer,
-  opId: number | null,
-  code: BrowserErrorCode,
-  details?: Record<string, unknown>,
-): OpOutcome {
-  sendOpsError(conn, opId, code, CODE_MESSAGES[code], details);
-  return { status: "err", errorCode: code };
-}
+// The shared responders (core/ops createOpsResponder) over this feature's
+// message table: sendOk/sendErr keep their call-site signatures.
+const respond = createOpsResponder(CODE_MESSAGES);
+const sendOk = respond.ok;
+const sendErr = respond.err;
 
 function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcome {
   const mapped = asBrowserServiceError(error);
@@ -337,8 +266,7 @@ function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcom
     mapped.code === "not_found" &&
     mapped.message !== CODE_MESSAGES.not_found
   ) {
-    sendOpsError(conn, opId, mapped.code, mapped.message, { reason: mapped.message });
-    return { status: "err", errorCode: mapped.code };
+    return sendOpsError(conn, opId, mapped.code, mapped.message, { reason: mapped.message });
   }
   return sendErr(conn, opId, mapped.code, { reason: mapped.message });
 }
@@ -529,20 +457,14 @@ export function createBrowserOpsHandler(
       return descriptor;
     },
     async handle(conn, payload): Promise<OpOutcome> {
-      const opId = parseOpId(payload.opId);
-      try {
-        const method = payload.method;
-        const params = payload.params;
-        if (opId === null || typeof method !== "string" || !isRecord(params)) {
-          return sendErr(conn, opId, "bad_request");
-        }
-        if (!Object.hasOwn(METHODS, method)) {
-          return sendErr(conn, opId, "unknown_op");
-        }
-        return await METHODS[method as BrowserMethod](db, { conn, opId, params });
-      } catch {
-        return sendErr(conn, opId, "server_error");
-      }
+      // The shared dispatch shell (core/ops dispatchOpFrame) over the METHODS table.
+      return dispatchOpFrame(
+        conn,
+        payload,
+        METHODS,
+        (c, id, code) => sendErr(c, id, code),
+        (handler, admitted) => handler(db, { conn, opId: admitted.opId, params: admitted.params }),
+      );
     },
   };
 }

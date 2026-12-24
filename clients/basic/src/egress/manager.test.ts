@@ -33,6 +33,7 @@ import {
   EGRESS_HEADER_HUB_BOOT_ID,
   EGRESS_HEADER_SESSION_ID,
   EGRESS_READY_PATH,
+  EGRESS_READY_POOL_CAP,
   EGRESS_UPGRADE_TOKEN,
   type EgressGrant,
 } from "@muzzle/protocol/egress-policy";
@@ -846,8 +847,12 @@ describe.skipIf(!hasOpenssl)("EgressManager hardening", () => {
     }
   });
 
-  test("MAX_POOL_SIZE is aligned with the navigator READY cap (8)", () => {
-    expect(MAX_POOL_SIZE).toBe(8);
+  test("MAX_POOL_SIZE is aligned with the navigator READY cap (the shared constant, not a literal)", () => {
+    // Both sides derive from EGRESS_READY_POOL_CAP (@muzzle/protocol/
+    // egress-policy): the client pool cap here and the navigator's
+    // MAX_READY_PER_SESSION. Comparing against the canonical constant (not a
+    // literal 8) is what keeps the two sides aligned when the cap changes.
+    expect(MAX_POOL_SIZE).toBe(EGRESS_READY_POOL_CAP);
   });
 });
 

@@ -47,6 +47,11 @@ export interface ConfigSchema {
   atLeastOneOf?: readonly string[];
 }
 
+// Source-config env names cap at 128 chars total — deliberately tighter than
+// the protocol's ENV_VAR_RE (256) for `secrets.inject` names: these names are
+// stored in the source's bounded config column and echoed back through the
+// console's maxLength rendering, so the stricter cap is the storage contract,
+// not an oversight. The alphabet matches ENV_VAR_RE either way.
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 function isAbsent(value: unknown): boolean {

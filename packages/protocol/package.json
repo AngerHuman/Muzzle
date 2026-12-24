@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./x509": "./src/x509.ts",
     "./vocabulary": "./src/vocabulary.ts",
+    "./wire-shapes": "./src/wire-shapes.ts",
     "./admin": "./src/admin.ts",
     "./sudo": "./src/sudo.ts",
     "./secrets": "./src/secrets.ts",
@@ -14,8 +15,10 @@
     "./daemon-unit": "./src/daemon-unit.ts",
     "./egress-policy": "./src/egress-policy.ts",
     "./egress-dto": "./src/egress-dto.ts",
+    "./guards": "./src/guards.ts",
     "./browser-dto": "./src/browser-dto.ts",
     "./host-state": "./src/host-state.ts",
+    "./os-accounts": "./src/os-accounts.ts",
     "./http-body": "./src/http-body.ts",
     "./insecure-knobs": "./src/insecure-knobs.ts",
     "./update": "./src/update.ts"

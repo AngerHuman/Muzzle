@@ -17,9 +17,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Frame, Page } from "playwright-core";
+import { BROWSER_ENV_ALLOWLIST } from "./browser-env";
 import { EgressIngress } from "./egress-ingress";
 import {
   act,
+  assertNoEditableContentPhase,
   buildBrowserEnv,
   closeSession,
   configureBrowserLaunch,
@@ -34,6 +37,8 @@ import {
   navigate,
   openSession,
   redactSnapshotValues,
+  restoreEditableContentPhase,
+  runEditableContentPhase1,
   SCREENSHOT_TIMEOUT_MS,
   SNAPSHOT_TIMEOUT_MS,
   sessionCount,
@@ -557,11 +562,11 @@ describe("browser child env scrub (buildBrowserEnv)", () => {
     process.env.PATH = "/usr/bin";
     try {
       const env = buildBrowserEnv();
-      // Every key must be from the allowlist (the ambient test env may
-      // carry extra allowlist vars like LANG/TMPDIR — subset, not equality).
-      const allowlist = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
+      // Every key must be from the shared allowlist (the ambient test env may
+      // carry extra allowlist vars like LANG/TMPDIR — subset, not equality;
+      // the exact-equality case below pins the list itself).
       for (const key of Object.keys(env)) {
-        expect(allowlist).toContain(key);
+        expect((BROWSER_ENV_ALLOWLIST as readonly string[]).includes(key)).toBe(true);
       }
       expect(env.HOME).toBe("/home/bun");
       expect(env.PATH).toBe("/usr/bin");
@@ -580,6 +585,23 @@ describe("browser child env scrub (buildBrowserEnv)", () => {
       expect(buildBrowserEnv().HOME).toBe("/home/browser");
     } finally {
       configureBrowserLaunch({});
+      process.env = { ...ORIGINAL_ENV };
+    }
+  });
+
+  test("the scrub is EXACTLY the shared allowlist (equality, not subset)", () => {
+    // Controlled env: drop every ambient allowlist var, then set a known
+    // subset plus a supervisor secret that must not survive.
+    for (const key of BROWSER_ENV_ALLOWLIST) delete process.env[key];
+    process.env.HOME = "/home/bun";
+    process.env.TZ = "UTC";
+    process.env.NAVIGATOR_CONTROL_TOKEN = "super-secret-token";
+    try {
+      const env = buildBrowserEnv();
+      expect(Object.keys(env).sort()).toEqual(["HOME", "TZ"]);
+      expect(env.HOME).toBe("/home/bun");
+      expect(env.TZ).toBe("UTC");
+    } finally {
       process.env = { ...ORIGINAL_ENV };
     }
   });
@@ -711,5 +733,153 @@ describe("typeTextBounded (T21 typing budget, R1)", () => {
     // humanized chunk (~8 s at ~125 ms/char) ≈ 33 s, still under the 35 s
     // outer act backstop (ACT_TIMEOUT_MS + backstop margin).
     expect(DEFAULT_TYPE_BUDGET.softDeadlineMs + 8_000).toBeLessThan(35_000);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Editable-content phase helpers (DRY #5): the parameterized phase wrappers
+// keep the per-tier op names, error mapping and fail-closed classification.
+// Fake Page/Frame doubles drive them without a browser.
+// ---------------------------------------------------------------------------
+
+type FakeFrame = {
+  evaluate: (fn: unknown, request: { op: string; stashKey?: string }) => Promise<unknown>;
+  url: () => string;
+};
+
+function fakePage(frames: Frame[]): Page {
+  return { frames: () => frames } as unknown as Page;
+}
+
+function fakeFrame(overrides: Partial<FakeFrame> = {}): FakeFrame {
+  return {
+    evaluate: async () => ({}),
+    url: () => "https://example.com/",
+    ...overrides,
+  };
+}
+
+describe("editable-content phase helpers (DRY #5)", () => {
+  test("phase 1 sends the tier's op and records succeeded frames", async () => {
+    const requests: Array<{ op: string; stashKey?: string }> = [];
+    const frame = fakeFrame({
+      evaluate: async (_fn, request) => {
+        requests.push(request);
+        return { cleared: 1 };
+      },
+    });
+    const page = fakePage([frame as unknown as Frame]);
+    const succeeded = new Set<Frame>();
+    await runEditableContentPhase1(page, "bs_t", "clear", "stashK", succeeded);
+    expect(requests).toEqual([{ op: "clear", stashKey: "stashK" }]);
+    expect(succeeded.size).toBe(1);
+
+    requests.length = 0;
+    const succeededHide = new Set<Frame>();
+    await runEditableContentPhase1(page, "bs_t", "hide", "stashK2", succeededHide);
+    expect(requests).toEqual([{ op: "hide", stashKey: "stashK2" }]);
+  });
+
+  test("phase 1 propagates a NavigatorError unchanged (structured code kept)", async () => {
+    const boom = new NavigatorError("boom", "snapshot_timeout");
+    const frame = fakeFrame({
+      evaluate: async () => {
+        throw boom;
+      },
+    });
+    const page = fakePage([frame as unknown as Frame]);
+    const err = await runEditableContentPhase1(page, "bs_t", "clear", "k", new Set()).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBe(boom);
+  });
+
+  test("phase 1 maps a persistent plain failure on a committed frame to frame_unverifiable", async () => {
+    // Attached frame with a committed document whose evaluate keeps failing:
+    // after the bounded retries the classification refuses the snapshot
+    // fail-closed instead of capturing unverified content.
+    const frame = fakeFrame({
+      evaluate: async () => {
+        throw new Error("wedged evaluate");
+      },
+    });
+    const page = fakePage([frame as unknown as Frame]);
+    const err = await runEditableContentPhase1(page, "bs_t", "clear", "k", new Set()).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(NavigatorError);
+    expect((err as NavigatorError).code).toBe("snapshot_unredactable");
+    expect((err as Error).message).toBe("snapshot withheld: cannot verify page content");
+  });
+
+  test("phase 3 refuses found content with the tier's message and op", async () => {
+    const requests: Array<{ op: string }> = [];
+    const frame = fakeFrame({
+      evaluate: async (_fn, request) => {
+        requests.push(request);
+        return { found: true };
+      },
+    });
+    const page = fakePage([frame as unknown as Frame]);
+
+    const clearErr = await assertNoEditableContentPhase(page, "bs_t", "clear").catch(
+      (e: unknown) => e,
+    );
+    expect((clearErr as NavigatorError).code).toBe("snapshot_unredactable");
+    expect((clearErr as Error).message).toBe(
+      "snapshot withheld: editable content appeared during capture",
+    );
+
+    const hideErr = await assertNoEditableContentPhase(page, "bs_t", "hide").catch(
+      (e: unknown) => e,
+    );
+    expect((hideErr as Error).message).toBe(
+      "snapshot withheld: editable content was visible during capture",
+    );
+    expect(requests.map((r) => r.op)).toEqual(["scan", "verifyHidden"]);
+  });
+
+  test("phase 3 resolves when no frame found content", async () => {
+    const frame = fakeFrame({ evaluate: async () => ({ found: false }) });
+    const page = fakePage([frame as unknown as Frame]);
+    await expect(assertNoEditableContentPhase(page, "bs_t", "clear")).resolves.toBeUndefined();
+  });
+
+  test("phase 4 restores with the tier's op, skips detached frames, swallows failures", async () => {
+    const requests: Array<{ op: string; stashKey?: string }> = [];
+    const attached = fakeFrame({
+      evaluate: async (_fn, request) => {
+        requests.push(request);
+        return { restored: 1 };
+      },
+    });
+    const detached = fakeFrame({
+      evaluate: async () => {
+        throw new Error("must never be called for a detached frame");
+      },
+    });
+    const failing = fakeFrame({
+      evaluate: async () => {
+        throw new Error("best-effort restore failure");
+      },
+    });
+    // Only `attached` and `failing` are in page.frames(); `detached` is not.
+    const page = fakePage([attached as unknown as Frame, failing as unknown as Frame]);
+    const frames = new Set<Frame>([
+      attached as unknown as Frame,
+      detached as unknown as Frame,
+      failing as unknown as Frame,
+    ]);
+
+    await expect(
+      restoreEditableContentPhase(page, "bs_t", "clear", "stashK", frames),
+    ).resolves.toBeUndefined();
+    expect(requests).toEqual([{ op: "restore", stashKey: "stashK" }]);
+
+    requests.length = 0;
+    await expect(
+      restoreEditableContentPhase(page, "bs_t", "hide", "stashK2", frames),
+    ).resolves.toBeUndefined();
+    expect(requests).toEqual([{ op: "restoreHidden", stashKey: "stashK2" }]);
   });
 });

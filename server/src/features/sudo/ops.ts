@@ -3,11 +3,10 @@ import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
-  parseOpId,
+  dispatchOpFrame,
   sendOpsError,
   sendOpsOk,
 } from "../../core/ops";
-import { isRecord } from "../../core/validation";
 import {
   handleSudoExecdDownloadToken,
   handleSudoReport,
@@ -57,34 +56,75 @@ export const SUDO_EPHEMERAL_OP_METHODS: readonly string[] = ["sudo.execdDownload
  * The errors this handler itself raises reuse the shared
  * `COMPOSE_ERROR_MESSAGES` from `core/ops` (the exclave is not trusted with
  * a schema oracle, so the texts are fixed); `SudoError` frames carry the
- * domain service's own message.
+ * domain service's own message. Frames go out through the shared
+ * `core/ops` outcome primitives (`sendOpsOk`/`sendOpsError`).
  */
-
-/** Thin wrappers over the shared `core/ops` frame senders: they add the `OpOutcome` the hub logs. */
-function sendOpOk(conn: OpsPeer, opId: number, result: unknown): OpOutcome {
-  sendOpsOk(conn, opId, result);
-  return { status: "ok", errorCode: null };
-}
-
-function sendOpErr(
-  conn: OpsPeer,
-  opId: number | null,
-  code: string,
-  message: string,
-  details?: Record<string, unknown>,
-): OpOutcome {
-  sendOpsError(conn, opId, code, message, details);
-  return { status: "err", errorCode: code };
-}
 
 /**
  * Builds the `sudo.*` ops handler from a `SudoServiceDeps` bag. Validation
- * throws `SudoError` (its `details` carry the machine `reason`), and any
- * non-`SudoError` defect becomes a fixed `server_error` — the handler never
- * rejects, matching the `ExclaveOpsHandler` contract.
+ * throws `SudoError` (its `details` carry the machine `reason`); the shared
+ * dispatch shell's error mapper turns it into the domain service's own
+ * frame, and any non-`SudoError` defect becomes a fixed `server_error` — the
+ * handler never rejects, matching the `ExclaveOpsHandler` contract.
  */
 export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
   const config = deps.config;
+
+  type SudoMethod = (typeof SUDO_OP_METHODS)[number];
+  type SudoMethodHandler = (
+    conn: OpsPeer,
+    opId: number,
+    params: Record<string, unknown>,
+    payload: Record<string, unknown>,
+  ) => Promise<OpOutcome>;
+
+  // The method table the shared dispatch shell (core/ops dispatchOpFrame)
+  // admits against; the Record typing keeps it exactly SUDO_OP_METHODS.
+  const methods: Record<SudoMethod, SudoMethodHandler> = {
+    "sudo.request": async (conn, opId, params, payload) => {
+      const validated = validateSudoRequestParams(params);
+      const rawIdempotencyKey = payload.idempotencyKey;
+      // An empty or whitespace-only key is no key at all: `""` must not
+      // become the replay bucket every keyless request of an exclave
+      // would share. A present key is bounded like `requestId` — it is
+      // written into an indexed column and kept for the retention
+      // window, so an unbounded one is a storage DoS.
+      let idempotencyKey: string | null = null;
+      if (typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim() !== "") {
+        if (rawIdempotencyKey.length > SUDO_REQUEST_LIMITS.maxRequestIdLength) {
+          return sendOpsError(conn, opId, "bad_request", "Idempotency key is too long.", {
+            reason: "idempotencyKey",
+            maxLength: SUDO_REQUEST_LIMITS.maxRequestIdLength,
+          });
+        }
+        idempotencyKey = rawIdempotencyKey;
+      }
+      const result = await handleSudoRequest(
+        deps,
+        conn.identity.exclaveId,
+        conn.sessionId ?? null,
+        validated,
+        idempotencyKey,
+      );
+      return sendOpsOk(conn, opId, result);
+    },
+    "sudo.status": async (conn, opId, params, _payload) => {
+      const validated = validateSudoStatusParams(params);
+      const result = handleSudoStatus(deps, conn.identity.exclaveId, validated.requestId);
+      return sendOpsOk(conn, opId, result);
+    },
+    "sudo.report": async (conn, opId, params, _payload) => {
+      const validated = validateSudoReportParams(params);
+      handleSudoReport(deps, conn.identity.exclaveId, validated);
+      return sendOpsOk(conn, opId, { reported: true });
+    },
+    "sudo.execdDownloadToken": async (conn, opId, params, _payload) => {
+      // The one-shot mint; it never reads `conn.sessionId` (absent pre-HELLO).
+      const validated = validateSudoExecdDownloadTokenParams(params);
+      const result = await handleSudoExecdDownloadToken(deps, conn.identity.exclaveId, validated);
+      return sendOpsOk(conn, opId, result);
+    },
+  };
 
   return {
     describe(): ExclaveOpsDescriptor {
@@ -94,71 +134,17 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
       };
     },
     async handle(conn, payload): Promise<OpOutcome> {
-      const opId = parseOpId(payload.opId);
-      try {
-        const method = payload.method;
-        const params = payload.params;
-        if (opId === null || typeof method !== "string" || !isRecord(params)) {
-          return sendOpErr(conn, opId, "bad_request", COMPOSE_ERROR_MESSAGES.bad_request);
-        }
-
-        switch (method) {
-          case "sudo.request": {
-            const validated = validateSudoRequestParams(params);
-            const rawIdempotencyKey = payload.idempotencyKey;
-            // An empty or whitespace-only key is no key at all: `""` must not
-            // become the replay bucket every keyless request of an exclave
-            // would share. A present key is bounded like `requestId` — it is
-            // written into an indexed column and kept for the retention
-            // window, so an unbounded one is a storage DoS.
-            let idempotencyKey: string | null = null;
-            if (typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim() !== "") {
-              if (rawIdempotencyKey.length > SUDO_REQUEST_LIMITS.maxRequestIdLength) {
-                return sendOpErr(conn, opId, "bad_request", "Idempotency key is too long.", {
-                  reason: "idempotencyKey",
-                  maxLength: SUDO_REQUEST_LIMITS.maxRequestIdLength,
-                });
-              }
-              idempotencyKey = rawIdempotencyKey;
-            }
-            const result = await handleSudoRequest(
-              deps,
-              conn.identity.exclaveId,
-              conn.sessionId ?? null,
-              validated,
-              idempotencyKey,
-            );
-            return sendOpOk(conn, opId, result);
-          }
-          case "sudo.status": {
-            const validated = validateSudoStatusParams(params);
-            const result = handleSudoStatus(deps, conn.identity.exclaveId, validated.requestId);
-            return sendOpOk(conn, opId, result);
-          }
-          case "sudo.report": {
-            const validated = validateSudoReportParams(params);
-            handleSudoReport(deps, conn.identity.exclaveId, validated);
-            return sendOpOk(conn, opId, { reported: true });
-          }
-          case "sudo.execdDownloadToken": {
-            // The one-shot mint; it never reads `conn.sessionId` (absent pre-HELLO).
-            const validated = validateSudoExecdDownloadTokenParams(params);
-            const result = await handleSudoExecdDownloadToken(
-              deps,
-              conn.identity.exclaveId,
-              validated,
-            );
-            return sendOpOk(conn, opId, result);
-          }
-          default:
-            return sendOpErr(conn, opId, "unknown_op", COMPOSE_ERROR_MESSAGES.unknown_op);
-        }
-      } catch (error) {
-        if (error instanceof SudoError) {
-          return sendOpErr(conn, opId, error.code, error.message, error.details);
-        }
-        return sendOpErr(conn, opId, "server_error", COMPOSE_ERROR_MESSAGES.server_error);
-      }
+      return dispatchOpFrame(
+        conn,
+        payload,
+        methods,
+        (c, id, code) => sendOpsError(c, id, code, COMPOSE_ERROR_MESSAGES[code]),
+        (handler, admitted) => handler(conn, admitted.opId, admitted.params, payload),
+        (error, c, id) =>
+          error instanceof SudoError
+            ? sendOpsError(c, id, error.code, error.message, error.details)
+            : undefined,
+      );
     },
   };
 }

@@ -11,6 +11,7 @@ import {
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
 import { SHA256_HEX_RE } from "@muzzle/protocol/update";
+import { BASE64URL_RE } from "@muzzle/protocol/wire-shapes";
 import {
   Custom,
   IsArrayOf,
@@ -48,9 +49,6 @@ import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
  * message/details still distinguish the failure modes (unknown kid vs
  * algorithm drift vs bad signature) without widening the code vocabulary.
  */
-
-/** Strict base64url alphabet; `Buffer.from(..., "base64url")` silently drops anything else. */
-const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 /**
  * The jti is interpolated into the systemd scope unit name

@@ -1,3 +1,4 @@
+import { PROTOCOL_VERSION_LEGACY, PROTOCOL_VERSION_MODERN } from "../../clients/basic/src/mcp";
 import { drainStream, LineSplitter, OutputTail } from "./io";
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -158,7 +159,7 @@ export class McpProcess {
 
   async initialize(): Promise<void> {
     await this.request("initialize", {
-      protocolVersion: "2024-11-05",
+      protocolVersion: PROTOCOL_VERSION_LEGACY,
       capabilities: {},
       clientInfo: { name: "muzzle-e2e", version: "1.0.0" },
     });
@@ -173,16 +174,16 @@ export class McpProcess {
   async discover(): Promise<Record<string, unknown>> {
     const result = await this.request("server/discover", {
       _meta: {
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION_MODERN,
         "io.modelcontextprotocol/clientInfo": { name: "muzzle-e2e", version: "1.0.0" },
         "io.modelcontextprotocol/clientCapabilities": {},
       },
     });
     assertComplete(result);
     const versions = result.supportedVersions;
-    if (!Array.isArray(versions) || !versions.includes("2026-07-28")) {
+    if (!Array.isArray(versions) || !versions.includes(PROTOCOL_VERSION_MODERN)) {
       throw new Error(
-        `server/discover supportedVersions missing 2026-07-28: ${JSON.stringify(result)}`,
+        `server/discover supportedVersions missing ${PROTOCOL_VERSION_MODERN}: ${JSON.stringify(result)}`,
       );
     }
     return result;

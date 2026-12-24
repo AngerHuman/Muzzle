@@ -16,7 +16,7 @@ import { compareProductVersions, PRODUCT_VERSION_RE } from "./vocabulary";
 export const UPDATE_VERSION_RE = PRODUCT_VERSION_RE;
 
 /** sha256 of a downloaded artifact, lowercase hex (the only shape accepted). */
-export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+export { SHA256_HEX_RE } from "./wire-shapes";
 
 /**
  * Where an exclave's updater stands. `idle` and `downloading` are transient,

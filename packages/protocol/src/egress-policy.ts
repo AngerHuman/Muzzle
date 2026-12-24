@@ -350,15 +350,48 @@ export const EGRESS_OPEN_STATUS_NO_READY = 503;
 export const EGRESS_OPEN_STATUS_TIMEOUT = 504;
 
 /**
+ * The canonical READY-pool cap: the max parked (idle, authenticated) phase-1
+ * connections per session. BOTH sides derive from this one number — the
+ * navigator ingress parks at most this many READY sockets per session and the
+ * exclave client's EgressManager keeps a pool no larger — so a client pool can
+ * never hit 429 pool_full on every excess phase-1 request (SSOT F12). The
+ * alignment test reads this constant, not a literal.
+ */
+export const EGRESS_READY_POOL_CAP = 8;
+
+/**
+ * The known openStream/CONNECT failure codes (F12): the phase-2 CONNECT
+ * rejections (EGRESS_CONNECT_ERROR_CODES, answered by the exclave over the
+ * wire error header) plus the navigator-local open failures. The wire stays
+ * OPEN — the exclave's error header is an arbitrary string at runtime — so
+ * `EgressOpenError.code` keeps accepting any string; this union is the known
+ * vocabulary the status maps and tests pin against.
+ */
+export const EGRESS_OPEN_ERROR_CODES = [
+  ...EGRESS_CONNECT_ERROR_CODES,
+  "no_ready",
+  "active_stream_cap",
+  "stale_conn",
+  "timeout",
+  "revoked",
+  "grant_expired",
+  "aborted",
+  "bad_response",
+] as const;
+export type EgressOpenErrorCode = (typeof EGRESS_OPEN_ERROR_CODES)[number];
+
+/**
  * An openStream/CONNECT failure carrying the HTTP status the loopback CONNECT
  * proxy must answer the browser with. Thrown by the navigator ingress (and
  * mapped 1:1 by connect-proxy); the exclave answers the same statuses on the
  * wire, so browser-visible behavior is identical for local and remote
- * failures.
+ * failures. `code` accepts any string on purpose: the exclave's CONNECT
+ * error header is wire-controlled, and unknown codes must still propagate
+ * (connect-proxy answers them with its safe default status).
  */
 export class EgressOpenError extends Error {
   constructor(
-    readonly code: string,
+    readonly code: EgressOpenErrorCode | (string & {}),
     readonly httpStatus: number,
     message?: string,
   ) {
@@ -460,8 +493,8 @@ export function mediaArtifactPath(artifactId: string): string {
 /** Artifact id shape: 128-bit random, hex-encoded (16 bytes). */
 export const MEDIA_ARTIFACT_ID_RE = /^[0-9a-f]{32}$/;
 
-/** sha256 digest shape (lowercase hex, 32 bytes). */
-export const MEDIA_SHA256_RE = /^[0-9a-f]{64}$/;
+/** sha256 digest shape (lowercase hex, 32 bytes) — the shared wire shape. */
+export { SHA256_HEX_RE as MEDIA_SHA256_RE } from "./wire-shapes";
 
 /**
  * MIME types the navigator may store as a media artifact (Phase 0: still

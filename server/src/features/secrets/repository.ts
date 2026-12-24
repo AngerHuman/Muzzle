@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { secretModesFromFlags } from "@muzzle/protocol";
 import { randomHex } from "../../core/crypto";
 import type {
   ResolvedSecretPatch,
@@ -100,6 +101,44 @@ export interface PolicyPatchInput {
   note?: string;
 }
 
+/**
+ * The shared policy-column assignments both update paths build (key, modes
+ * merged over the row's current flags, allowed_domains, allowed_bins, note) —
+ * ONE builder so the two UPDATE statements cannot drift. Returns the
+ * `col = ?` fragments and their values in order; the caller appends its own
+ * columns (type, updated_at) and the `WHERE id = ?`.
+ */
+function policyAssignments(
+  row: SecretRow,
+  patch: PolicyPatchInput,
+): { columns: string[]; values: Array<string | number> } {
+  const columns: string[] = [];
+  const values: Array<string | number> = [];
+
+  if (patch.key !== undefined) {
+    columns.push("key = ?");
+    values.push(patch.key);
+  }
+  if (patch.modes !== undefined) {
+    const modes = { ...secretModesFromFlags(row.plain, row.inject, row.rest), ...patch.modes };
+    columns.push("plain = ?", "inject = ?", "rest = ?");
+    values.push(Number(modes.plain), Number(modes.inject), Number(modes.rest));
+  }
+  if (patch.allowedDomains !== undefined) {
+    columns.push("allowed_domains = ?");
+    values.push(JSON.stringify(patch.allowedDomains));
+  }
+  if (patch.allowedBins !== undefined) {
+    columns.push("allowed_bins = ?");
+    values.push(JSON.stringify(patch.allowedBins));
+  }
+  if (patch.note !== undefined) {
+    columns.push("note = ?");
+    values.push(patch.note);
+  }
+  return { columns, values };
+}
+
 /** Inserts a policy-only row into `secrets` (no local value in `secret_values`). */
 export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretRow {
   const now = new Date().toISOString();
@@ -130,35 +169,7 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
 
 /** Updates policy columns on `secrets` without touching `secret_values`. */
 export function updatePolicyRow(db: Database, row: SecretRow, patch: PolicyPatchInput): SecretRow {
-  const columns: string[] = [];
-  const values: Array<string | number> = [];
-
-  if (patch.key !== undefined) {
-    columns.push("key = ?");
-    values.push(patch.key);
-  }
-  if (patch.modes !== undefined) {
-    const modes = {
-      plain: row.plain === 1,
-      inject: row.inject === 1,
-      rest: row.rest === 1,
-      ...patch.modes,
-    };
-    columns.push("plain = ?", "inject = ?", "rest = ?");
-    values.push(Number(modes.plain), Number(modes.inject), Number(modes.rest));
-  }
-  if (patch.allowedDomains !== undefined) {
-    columns.push("allowed_domains = ?");
-    values.push(JSON.stringify(patch.allowedDomains));
-  }
-  if (patch.allowedBins !== undefined) {
-    columns.push("allowed_bins = ?");
-    values.push(JSON.stringify(patch.allowedBins));
-  }
-  if (patch.note !== undefined) {
-    columns.push("note = ?");
-    values.push(patch.note);
-  }
+  const { columns, values } = policyAssignments(row, patch);
 
   if (columns.length > 0) {
     columns.push("updated_at = ?");
@@ -227,39 +238,10 @@ export function updateSecretRow(
   patch: ResolvedSecretPatch,
 ): SecretRow {
   const now = new Date().toISOString();
-  const columns: string[] = [];
-  const values: Array<string | number> = [];
-
-  if (patch.key !== undefined) {
-    columns.push("key = ?");
-    values.push(patch.key);
-  }
+  const { columns, values } = policyAssignments(row, patch);
 
   columns.push("type = ?");
   values.push(patch.type);
-
-  if (patch.modes !== undefined) {
-    const modes = {
-      plain: row.plain === 1,
-      inject: row.inject === 1,
-      rest: row.rest === 1,
-      ...patch.modes,
-    };
-    columns.push("plain = ?", "inject = ?", "rest = ?");
-    values.push(Number(modes.plain), Number(modes.inject), Number(modes.rest));
-  }
-  if (patch.allowedDomains !== undefined) {
-    columns.push("allowed_domains = ?");
-    values.push(JSON.stringify(patch.allowedDomains));
-  }
-  if (patch.allowedBins !== undefined) {
-    columns.push("allowed_bins = ?");
-    values.push(JSON.stringify(patch.allowedBins));
-  }
-  if (patch.note !== undefined) {
-    columns.push("note = ?");
-    values.push(patch.note);
-  }
 
   columns.push("updated_at = ?");
   values.push(now, row.id);

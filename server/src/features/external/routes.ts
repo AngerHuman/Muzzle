@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
 import type { AdminEvent } from "@muzzle/protocol";
+import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import { HttpError } from "../../core/errors";
 import { json } from "../../core/http/response";
-import { decodeParam, type Router } from "../../core/http/router";
+import { decodeParam, type RouteHandler, type Router } from "../../core/http/router";
 import type { ProviderRegistry, SourceDirectory } from "../../core/providers/port";
-import { type Auth, requireAdmin } from "../auth";
+import { type Auth, withAdmin } from "../auth";
 import {
   getBindingView,
   listBindingViewsBySource,
@@ -33,77 +34,63 @@ export interface ExternalRouteDeps {
    * value at fill time and fails closed (secret_pending) while an import is
    * stale.
    *
-   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
-   * it is declared inline (not imported) so the external feature never
-   * imports the browser feature (architecture rule: no cross-feature import
-   * cycles) — the composition root's wiring is the type-checked contract.
+   * The scope/callback types are the shared core/browser-policy contract —
+   * imported from core/ (not features/browser) so no cross-feature import
+   * cycle is created; the composition root's wiring is the type-checked
+   * contract.
    */
-  onBrowserPolicyChanged?: (
-    scope: {
-      exclaveId?: string;
-      secretKey?: string;
-      sourceId?: string;
-      revokeAllProfiles?: boolean;
-    },
-    reason: string,
-  ) => void | Promise<void>;
+  onBrowserPolicyChanged?: BrowserPolicyChangedCallback;
 }
 
 export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps): void {
+  /**
+   * The one unbind handler both unbind routes share: same admin gate, same
+   * unbind + `secret.deleted` broadcast + browser-policy callback, same
+   * answer. Only the path parameter name differs (:id vs :secretId).
+   */
+  const unbindHandler = (param: string): RouteHandler =>
+    withAdmin(deps.auth, async (_req, ctx) => {
+      const secretId = decodeParam(ctx.params[param]);
+      const result = unbindSecret(deps.db, secretId);
+      deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
+      await deps.onBrowserPolicyChanged?.(
+        { secretKey: result.secret.key },
+        "external secret unbound",
+      );
+      return json({ secretId: result.secretId });
+    });
+
   router.add("/api/sources/:id/bindings", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       const sourceId = decodeParam(ctx.params.id);
       if (!deps.sources.get(sourceId)) throw new HttpError(404, "Source not found.");
       return json({ bindings: listBindingViewsBySource(deps.db, sourceId) });
-    },
+    }),
   });
 
   router.add("/api/sources/:id/sync", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, async (_req, ctx) => {
       const sourceId = decodeParam(ctx.params.id);
       const report = await syncSourcePresence(deps.db, deps.sources, sourceId, deps.registry);
       deps.events.broadcast({ type: "source.synced", report });
       return json({ report });
-    },
+    }),
   });
 
   router.add("/api/secrets/:id/binding", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       const secretId = decodeParam(ctx.params.id);
       const binding = getBindingView(deps.db, secretId);
       if (!binding) throw new HttpError(404, "Binding not found.");
       return json(binding);
-    },
+    }),
   });
 
   router.add("/api/secrets/:id/unbind", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      const secretId = decodeParam(ctx.params.id);
-      const result = unbindSecret(deps.db, secretId);
-      deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
-      await deps.onBrowserPolicyChanged?.(
-        { secretKey: result.secret.key },
-        "external secret unbound",
-      );
-      return json({ secretId: result.secretId });
-    },
+    POST: unbindHandler("id"),
   });
 
   router.add("/api/bindings/:secretId", {
-    DELETE: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      const secretId = decodeParam(ctx.params.secretId);
-      const result = unbindSecret(deps.db, secretId);
-      deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
-      await deps.onBrowserPolicyChanged?.(
-        { secretKey: result.secret.key },
-        "external secret unbound",
-      );
-      return json({ secretId: result.secretId });
-    },
+    DELETE: unbindHandler("secretId"),
   });
 }

@@ -1,3 +1,4 @@
+import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
 import { IsOptional, OmitWhen, Validator } from "@muzzle/validator";
 import { Tool } from ".";
 
@@ -5,7 +6,12 @@ import { Tool } from ".";
  * The `list_secrets` paging params (AGENTS.md). Invalid values are dropped
  * (`@OmitWhen`), never an error: the caller sends no paging field and the
  * server applies its own default, so a malformed page request cannot fail the
- * listing.
+ * listing. Integers pass through deliberately — the SERVER owns the bounds
+ * (it clamps limit into 1..MAX_LIST_ENTRIES and offset to >= 0, see
+ * listSecretSummaries), so the client DTO and the inputSchema bounds cannot
+ * drift into a rejection the server would never produce. The inputSchema
+ * below DERIVES its bounds from the same shared MAX_LIST_ENTRIES constant and
+ * says so in the field descriptions (F16: one owner, consistent wording).
  */
 class ListPagingDto extends Validator {
   @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
@@ -30,13 +36,22 @@ export class ListSecretsTool extends Tool {
   name = "list_secrets";
   description =
     "List available secrets with type, modes, field presence markers, the non-secret note (e.g. host URL) and login URIs (never values or sizes). " +
-    "Returns {secrets, total, truncated}: page with limit (1-512) / offset for large vaults, " +
+    `Returns {secrets, total, truncated}: page with limit (1-${MAX_LIST_ENTRIES}) / offset for large vaults, ` +
     "truncated=true means more rows exist beyond this page - keep paging with offset";
   inputSchema = {
     type: "object",
     properties: {
-      limit: { type: "integer", minimum: 1, maximum: 512, description: "Page size" },
-      offset: { type: "integer", minimum: 0, description: "Rows to skip (sorted by key)" },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: MAX_LIST_ENTRIES,
+        description: `Page size (1..${MAX_LIST_ENTRIES}); the server clamps out-of-range values`,
+      },
+      offset: {
+        type: "integer",
+        minimum: 0,
+        description: "Rows to skip, sorted by key; the server clamps negatives to 0",
+      },
     },
   };
 

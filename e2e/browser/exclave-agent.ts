@@ -32,6 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { EgressGrant } from "@muzzle/protocol/egress-policy";
 import { isEgressAllowedPorts } from "@muzzle/protocol/egress-policy";
+import { ID_SEGMENT_RE, SHA256_HEX_RE, SPKI_PIN_RE, UUID_RE } from "@muzzle/protocol/wire-shapes";
 import {
   ArrayMinSize,
   Custom,
@@ -48,19 +49,19 @@ import { EgressManager, egressOptionsFromEnv } from "../../clients/basic/src/egr
 const STATE_DIR = process.env.BROWSER_E2E_STATE_DIR ?? "/state";
 const GRANTS_DIR = path.join(STATE_DIR, "grants");
 
-/** Grant file shape (AGENTS.md: structured input goes through a DTO). */
+/** Grant file shape (AGENTS.md: structured input goes through a DTO). Wire shapes are the shared @muzzle/protocol/wire-shapes constants. */
 class GrantFileDto extends Validator {
-  // Alnum-first (mirrors the navigator's SESSION_ID_RE): sessionId is joined
+  // Alnum-first (the shared ID_SEGMENT_RE): sessionId is joined
   // into marker file paths, so "."/".." must not be valid ids.
-  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+  @Matches(ID_SEGMENT_RE)
   @IsString()
   sessionId!: string;
 
-  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+  @Matches(ID_SEGMENT_RE)
   @IsString()
   exclaveId!: string;
 
-  @Matches(/^[0-9a-f]{64}$/)
+  @Matches(SHA256_HEX_RE)
   @IsString()
   token!: string;
 
@@ -68,7 +69,7 @@ class GrantFileDto extends Validator {
   @IsInt()
   grantExpiresAt!: number;
 
-  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  @Matches(UUID_RE)
   @IsString()
   hubBootId!: string;
 
@@ -83,8 +84,7 @@ class GrantFileDto extends Validator {
   // Accepted-pin list (current+next during rotation); the manager
   // accepts the handshake when the presented pin is any entry.
   @Custom((value: unknown) =>
-    Array.isArray(value) &&
-    value.every((p) => typeof p === "string" && /^sha256\/[A-Za-z0-9+/]+={0,2}$/.test(p))
+    Array.isArray(value) && value.every((p) => typeof p === "string" && SPKI_PIN_RE.test(p))
       ? true
       : "ingressSpkiPins must be a list of sha256/<base64> pins",
   )

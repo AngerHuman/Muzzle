@@ -1,11 +1,12 @@
 import type { Database } from "bun:sqlite";
 import type { AdminEvent } from "@muzzle/protocol";
+import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
 import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import type { ProviderRegistry } from "../../core/providers/port";
-import { type Auth, requireAdmin } from "../auth";
+import { type Auth, withAdmin } from "../auth";
 import {
   createSource,
   deleteSource,
@@ -56,22 +57,12 @@ export interface SourceRouteDeps {
    * re-resolves the live value at fill time and fails closed
    * (secret_pending) while an import is stale.
    *
-   * The scope shape mirrors the browser feature's BrowserPolicyChangeScope;
-   * it is declared inline (not imported) so the sources feature never
-   * imports the browser feature (architecture rule: no cross-feature import
-   * cycles) — the composition root's wiring is the type-checked contract.
+   * The scope/callback types are the shared core/browser-policy contract —
+   * imported from core/ (not features/browser) so no cross-feature import
+   * cycle is created; the composition root's wiring is the type-checked
+   * contract.
    */
-  onBrowserPolicyChanged?: (
-    scope: {
-      exclaveId?: string;
-      secretKey?: string;
-      sourceId?: string;
-      /** Pre-snapshotted bound secret keys (force-delete: bindings already gone). */
-      secretKeys?: string[];
-      revokeAllProfiles?: boolean;
-    },
-    reason: string,
-  ) => void | Promise<void>;
+  onBrowserPolicyChanged?: BrowserPolicyChangedCallback;
 }
 
 export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): void {
@@ -82,50 +73,42 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
   };
 
   router.add("/api/sources", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, _ctx) => {
       const counts = deps.bindingCounts?.();
       const sources = listSources(deps.db).map((s) =>
         counts ? { ...s, bindingCount: counts.get(s.id) ?? 0 } : s,
       );
       return json({ sources });
-    },
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    }),
+    POST: withAdmin(deps.auth, async (req) => {
       const input = validateSourceCreate(await readJsonObject(req));
       const record = createSource(deps.db, input);
       deps.events.broadcast({ type: "source.created", source: record });
       await deps.onBrowserPolicyChanged?.({}, "external source created");
       return json(record, 201);
-    },
+    }),
   });
 
   // The console renders a create form from these facts instead of coding
   // provider fields into the SPA. Static path wins over `/api/sources/:id`.
   router.add("/api/sources/kinds", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      return json({ kinds: describeSourceKinds() });
-    },
+    GET: withAdmin(deps.auth, (_req, _ctx) => json({ kinds: describeSourceKinds() })),
   });
 
   router.add("/api/sources/:id", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, (_req, ctx) => {
       const row = requireSource(decodeParam(ctx.params.id));
       return json(toSourceRecord(row));
-    },
-    PATCH: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    }),
+    PATCH: withAdmin(deps.auth, async (req, ctx) => {
       const row = requireSource(decodeParam(ctx.params.id));
       const patch = validateSourcePatch(row.kind, await readJsonObject(req));
       const record = updateSource(deps.db, row, patch, deps.registry);
       deps.events.broadcast({ type: "source.updated", source: record });
       await deps.onBrowserPolicyChanged?.({ sourceId: row.id }, "external source updated");
       return json(record);
-    },
-    DELETE: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    }),
+    DELETE: withAdmin(deps.auth, async (_req, ctx) => {
       const row = requireSource(decodeParam(ctx.params.id));
       const force = ctx.url.searchParams.get("force") === "1";
       // Snapshot the bound secret keys BEFORE deleteSource removes the
@@ -142,12 +125,11 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
         "external source deleted",
       );
       return json(result);
-    },
+    }),
   });
 
   router.add("/api/sources/:id/probe", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    POST: withAdmin(deps.auth, async (_req, ctx) => {
       const row = requireSource(decodeParam(ctx.params.id));
       let record = await probeSource(deps.db, row, deps.registry);
       // A probe that just unlocked the source also reconciles the items the
@@ -163,14 +145,13 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       }
       deps.events.broadcast({ type: "source.updated", source: record });
       return json(record);
-    },
+    }),
   });
 
   router.add("/api/sources/:id/items", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+    GET: withAdmin(deps.auth, async (_req, ctx) => {
       const row = requireSource(decodeParam(ctx.params.id));
       return json(await listSourceItems(row, deps.registry));
-    },
+    }),
   });
 }

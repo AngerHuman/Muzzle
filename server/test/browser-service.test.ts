@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config";
 import type { NavigatorClient } from "../src/features/browser/navigator-client";
-import { BrowserService } from "../src/features/browser/service";
+import { BrowserService, RESULT_ENVELOPE_HEADROOM_BYTES } from "../src/features/browser/service";
 
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return loadConfig(
@@ -183,8 +183,8 @@ describe("BrowserService grant expiry", () => {
     try {
       await service.open("ex1", "hub1");
       const sent = calls.open[0] as Record<string, unknown>;
-      // 128 KiB wire cap minus the 8 KiB envelope headroom.
-      expect(sent.maxResultBytes).toBe(131_072 - 8 * 1024);
+      // Wire cap minus the derived envelope headroom (F11).
+      expect(sent.maxResultBytes).toBe(131_072 - RESULT_ENVELOPE_HEADROOM_BYTES);
     } finally {
       await service.stop();
     }
@@ -200,7 +200,7 @@ describe("BrowserService grant expiry", () => {
     try {
       await service.open("ex1", "hub1");
       const sent = calls.open[0] as Record<string, unknown>;
-      expect(sent.maxResultBytes).toBe(128 * 1024 - 8 * 1024);
+      expect(sent.maxResultBytes).toBe(128 * 1024 - RESULT_ENVELOPE_HEADROOM_BYTES);
     } finally {
       await service.stop();
     }

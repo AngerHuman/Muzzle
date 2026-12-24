@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import type { AdminEvent } from "@muzzle/protocol";
+import { SPKI_PIN_RE } from "@muzzle/protocol/wire-shapes";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
 import { isDatabaseEmpty, openDatabase } from "./core/db";
@@ -12,6 +13,7 @@ import { composeExclaveOps, type ExclaveEventPort } from "./core/ops";
 import type { ProviderRegistry } from "./core/providers/port";
 import { createProviderRegistry } from "./core/providers/registry";
 import { createSingleFlight } from "./core/providers/singleflight";
+import { requireBunVersion } from "./core/runtime";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
 import {
   Auth,
@@ -277,22 +279,6 @@ class MuzzleApp {
 }
 
 /**
- * The exclave TCP channel needs Bun.listen TLS + getPeerX509Certificate,
- * available since Bun 1.4.5 (on 1.4.0–1.4.4 the TLS listener silently stayed
- * plaintext). Muzzle pins Bun 1.5.0; fail fast with a clear message instead
- * of a dead channel.
- */
-function requireBunVersion(): void {
-  const [major = 0, minor = 0] = Bun.version.split(".").map(Number);
-  const ok = major > 1 || (major === 1 && minor >= 5);
-  if (!ok) {
-    throw new Error(
-      `Muzzle requires Bun >= 1.5.0 for the exclave mTLS TCP channel (muzzle-tcp-v2); running ${Bun.version}.`,
-    );
-  }
-}
-
-/**
  * Opens the database, reconciles sessions left open by a crash, optionally
  * seeds data, and starts the HTTP(S) + admin WS server plus the exclave mTLS
  * TCP listener.
@@ -410,7 +396,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     // Fail startup loudly on malformed pins — a bad pin would otherwise
     // only surface as a fatal pin mismatch on every exclave dial.
     for (const pin of config.browserEgressIngressSpkiPins) {
-      if (!/^sha256\/[A-Za-z0-9+/]+={0,2}$/.test(pin)) {
+      if (!SPKI_PIN_RE.test(pin)) {
         throw new Error(
           `MUZZLE_NAVIGATOR_URL requires well-formed SPKI pins (sha256/<base64>), got: ${pin}`,
         );

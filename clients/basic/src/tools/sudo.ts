@@ -148,8 +148,10 @@ function badRequest(message: string): Error {
  * verdict-shaped error are terminal — a recovery read cannot change them.
  */
 function isRecoverable(error: unknown): boolean {
-  // Terminal transport verdicts (4401/4402/4403) carry recoverable=false:
-  // waiting for a session that will never return only delays the real cause.
+  // Terminal transport verdicts carry recoverable=false — the channel state
+  // machine sets that from the one shared close-code policy (channel/close.ts:
+  // 4401/4402/4403, a pin mismatch, or the third consecutive 4409): waiting
+  // for a session that will never return only delays the real cause.
   return error instanceof ApiTransportError && error.recoverable !== false;
 }
 
@@ -209,7 +211,11 @@ export class SudoExecTool extends Tool {
         type: "integer",
         minimum: SUDO_REQUEST_LIMITS.minTimeoutMs,
         maximum: SUDO_REQUEST_LIMITS.maxTimeoutMs,
-        description: "Execution budget; clamped to the host's maxTimeoutMs",
+        // F16 wording: input validation REJECTS values outside the wire
+        // bounds (the DTO's @Min/@Max); inside them the grant is clamped to
+        // the host's budget in execute(). The old text said only "clamped",
+        // which misdescribed the out-of-range rejection.
+        description: `Execution budget in ms; values outside ${SUDO_REQUEST_LIMITS.minTimeoutMs}..${SUDO_REQUEST_LIMITS.maxTimeoutMs} are rejected, and the grant is clamped to the host's maxTimeoutMs`,
       },
     },
     required: ["command", "reason"],

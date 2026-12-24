@@ -40,6 +40,8 @@ import {
   Validator,
 } from "@muzzle/validator";
 
+import { ID_SEGMENT_RE } from "./wire-shapes";
+
 // --- persistent browser profiles (Phase 1) -------------------------------------
 //
 // The profile NAME is the agent-facing handle (browser.open `profile`,
@@ -51,9 +53,10 @@ import {
  * Profile name shape: 1-64 chars of letters, numbers, dots, dashes or
  * underscores, starting with a letter or number (no leading dot/dash, so a
  * name can never read as a hidden file or an option flag anywhere it is
- * echoed). Same alphabet family as the session-id shape.
+ * echoed). Same alphabet family as the session-id shape — both are the shared
+ * ID_SEGMENT_RE wire shape.
  */
-export const BROWSER_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const BROWSER_PROFILE_NAME_RE = ID_SEGMENT_RE;
 export const BROWSER_PROFILE_NAME_MESSAGE =
   "profile must be 1-64 chars of letters, numbers, dots, dashes or underscores, starting with a letter or number";
 

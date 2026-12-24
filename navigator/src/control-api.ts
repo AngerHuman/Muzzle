@@ -40,6 +40,7 @@ import {
   snapshot,
   UnknownSessionError,
 } from "./sessions";
+import { NAVIGATOR_VERSION } from "./version";
 
 /**
  * Narrow authenticated HTTP control API between the Hub and this navigator.
@@ -227,7 +228,9 @@ async function handle(
   try {
     switch (route.name) {
       case "health":
-        return json(200, { ok: true, sessions: sessionCount(), version: "0.1.0" });
+        // The shared product version owner (./version.ts reads the root
+        // version.txt) — never a hardcoded literal.
+        return json(200, { ok: true, sessions: sessionCount(), version: NAVIGATOR_VERSION });
       case "openSession": {
         const body = await readValidatedBody(req, OpenSessionDto);
         if (!body.ok) return body.response;

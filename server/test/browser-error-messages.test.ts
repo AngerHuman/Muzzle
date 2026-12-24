@@ -9,6 +9,7 @@
  * marker list.
  */
 import { describe, expect, test } from "bun:test";
+import { BROWSER_ERROR_MESSAGES } from "../src/features/browser/error-catalog";
 import { NavigatorError } from "../src/features/browser/navigator-client";
 import { CODE_MESSAGES } from "../src/features/browser/ops";
 import { asBrowserServiceError, BrowserServiceError } from "../src/features/browser/service";
@@ -152,6 +153,48 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
     expect(mapped.message).toBe("Profile not found.");
     // The shared secret not_found text is untouched.
     expect(CODE_MESSAGES.not_found).toBe("Secret not found.");
+  });
+
+  test("ops and service surfaces read one owned catalog (F23)", () => {
+    // ops.ts answers frames with the catalog itself...
+    expect(CODE_MESSAGES).toBe(BROWSER_ERROR_MESSAGES);
+    // ...and every structured navigator mapping answers the catalog text for
+    // its code, so the two surfaces cannot drift apart again.
+    const navigatorCodes = [
+      "unknown_session",
+      "not_allowed",
+      "record_video_unavailable",
+      "timeout",
+      "snapshot_too_large",
+      "snapshot_timeout",
+      "snapshot_unredactable",
+      "snapshot_blocked_sensitive",
+      "snapshot_not_settled",
+      "snapshot_capture_failed",
+      "screenshot_timeout",
+      "click_at_out_of_viewport",
+      "act_timeout",
+      "act_fill_disabled",
+      "act_fill_not_fillable",
+      "act_dialog_auto_dismissed",
+      "act_native_shortcut",
+      "act_native_control",
+      "fill_cross_origin_target",
+      "fill_target_unresolvable",
+      "profile_unrestorable",
+      "profile_storage_disabled",
+      "profile_io",
+      "unreachable",
+      "launch_failed",
+      "setup_failed",
+      "some_unknown_code",
+    ];
+    for (const navCode of navigatorCodes) {
+      const mapped = asBrowserServiceError(new NavigatorError("boom", 500, navCode));
+      const catalogText =
+        BROWSER_ERROR_MESSAGES[mapped.code as keyof typeof BROWSER_ERROR_MESSAGES];
+      expect(mapped.message).toBe(catalogText);
+    }
   });
 
   test("the session error texts stay clear and actionable", () => {

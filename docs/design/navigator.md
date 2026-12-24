@@ -571,7 +571,9 @@ file>`, whose click opens a browser-native dialog) answers
 a refused shortcut can never open/close a tab or focus the address bar —
 and the click pre-check is best-effort (an unresolvable target falls
 through to the normal click path). ·
-`browser.fill_secret {sessionId, secretKey, ref?, field?}` → the filled field
+`browser.fill_secret {sessionId, secretKey, ref?, field?}` — `ref` is optional
+but REQUIRES `field` when present (a ref without a field is rejected); without
+`ref` the fill targets the page's login form generically → the filled field
 NAMES, never values, plus `status` (`filled` / `no_form` / `challenge`) ·
 `browser.screenshot {sessionId}` → an artifact descriptor
 `{artifactId, mimeType, byteLength, sha256, expiresAt}` for clients that
@@ -636,6 +638,14 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 | `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`           | `{filled, status?, challenge?}`                                                                                                                          |
 | `browser_screenshot`  | `{sessionId}`                                    | MCP `image` content block (JPEG) — artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise |
 | `browser_close`       | `{sessionId}`                                    | `{ok, recording?}` — metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                 |
+
+The `ref?`/`text?`/`key?`/`x?`/`y?` markers in the table above are conditional,
+not freely optional (the companion rule, enforced identically client-side and
+Hub-side): `browser_act` `click` requires `ref` and no `x`/`y`; `fill`/`type`
+require `ref`+`text`; `press` requires `ref`+`key`; `click_at` requires `x`+`y`
+with no `ref`/`text`/`key`. `browser_fill_secret`'s `ref` is optional but
+requires `field` when present; without `ref` the fill targets the page's login
+form generically.
 
 `recordVideo` and the close-time recording descriptor are specified in
 "Binary streaming Phase 1" below; recording retrieval is operator/admin-only

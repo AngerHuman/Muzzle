@@ -1,9 +1,18 @@
+import { DEFAULT_OPS_MAX_CONCURRENT } from "@muzzle/protocol/vocabulary";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ExclaveLimits } from "./types";
 
-/** Server defaults for the advertised ops limits; a valid v2 `welcome` mirrors them. */
+/**
+ * Server defaults for the advertised ops limits; a valid v2 `welcome` mirrors
+ * them. Both values are the shared owners — `OP_FRAME_MAX_BYTES`
+ * (@muzzle/wire, the frame cap the Hub clamps `maxBody` to) and
+ * `DEFAULT_OPS_MAX_CONCURRENT` (@muzzle/protocol/vocabulary, the Hub config
+ * default for `maxInflight`) — so the fallback can never drift from what the
+ * Hub actually advertises.
+ */
 export const DEFAULT_LIMITS: ExclaveLimits = {
-  maxOpFrameBytes: 131_072,
-  maxConcurrentOps: 4,
+  maxOpFrameBytes: OP_FRAME_MAX_BYTES,
+  maxConcurrentOps: DEFAULT_OPS_MAX_CONCURRENT,
 };
 
 export function positiveNumber(value: unknown, fallback: number): number {

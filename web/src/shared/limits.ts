@@ -2,16 +2,25 @@
  * The numbers the Logs page states or enforces, named once so the copy, the
  * feed and the tests cannot drift apart.
  *
- * Server-contract numbers point at their authoritative constant — when the
- * server changes one, this file changes with it:
- * - retention window: `OPS_LOG_RETENTION_DAYS` (server/src/features/logs/repository.ts)
- * - per-exclave size cap: `OPS_LOG_MAX_ROWS_PER_EXCLAVE` (same file; 250 000
- *   rows ≈ 1 GiB at the max row size)
- * - stored params head: `OPS_PARAMS_BYTES` (same file; 4 KiB)
+ * Server-contract numbers are DERIVED from their authoritative constants in
+ * `@muzzle/protocol/admin` (the same module the Hub's logs repository imports),
+ * so a server-side change moves this page with it:
+ * - retention window: `OPS_LOG_RETENTION_DAYS`
+ * - per-exclave size cap: `OPS_LOG_MAX_ROWS_PER_EXCLAVE` (250 000 rows ≈ 1 GiB
+ *   at the max row size — the GiB figure below is the rounded UI copy of that
+ *   cap, not an independent number)
+ * - stored params head: `OPS_PARAMS_BYTES` (4 KiB)
  */
-export const HISTORY_RETENTION_DAYS = 30;
+import { OPS_LOG_RETENTION_DAYS, OPS_PARAMS_BYTES } from "@muzzle/protocol/admin";
+
+export const HISTORY_RETENTION_DAYS = OPS_LOG_RETENTION_DAYS;
+/**
+ * Rounded UI copy of the per-exclave row cap (`OPS_LOG_MAX_ROWS_PER_EXCLAVE`
+ * rows at the max row size ≈ this many GiB) — display text, not an enforced
+ * number, so it stays a literal next to the constant it summarizes.
+ */
 export const HISTORY_RETENTION_GIB = 1;
-export const PARAMS_STORED_KIB = 4;
+export const PARAMS_STORED_KIB = OPS_PARAMS_BYTES / 1024;
 
 /** Preview lengths the feed clips to (the full value rides the tooltip). */
 export const PARAMS_PREVIEW_CHARS = 70;

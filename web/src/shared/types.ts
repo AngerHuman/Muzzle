@@ -1,12 +1,13 @@
-import type {
-  ExclaveRecord,
-  ExclaveSession,
-  OpLogEntry,
-  SecretRecord,
-  SourceKindDescriptor,
-  SourceRecord,
+import {
+  CONFIG_FIELD_TYPES,
+  type ExclaveRecord,
+  type ExclaveSession,
+  type OpLogEntry,
+  type SecretRecord,
+  SOURCE_STATUSES,
+  type SourceKindDescriptor,
+  type SourceRecord,
 } from "@muzzle/protocol/admin";
-import type { ExclaveSudoState } from "@muzzle/protocol/sudo";
 import { isUpdateStatus } from "@muzzle/protocol/update";
 import {
   type BuildTarget,
@@ -16,6 +17,7 @@ import {
   FIELD_PRESENT,
   OPS_METHOD_NAMES,
   BUILD_TARGETS as PROTOCOL_BUILD_TARGETS,
+  REFRESH_MODES,
   SECRET_FIELDS_BY_TYPE,
   SECRET_TYPES,
   type SecretModes,
@@ -65,12 +67,14 @@ export type {
   SudoRequestRecord,
   SudoRequestStatus,
 } from "@muzzle/protocol/sudo";
+/** A record whose `sudo` was never populated (legacy / untouched gate) — the shared protocol owner. */
 export {
   canPostureElevate,
   isExclaveSudoState,
   isSudoRequestListItem,
   isSudoRequestRecord,
   isValidPosture,
+  LEGACY_SUDO_STATE as LEGACY_SUDO,
   SUDO_REQUEST_STATUSES,
 } from "@muzzle/protocol/sudo";
 // Self-update (`docs/design/self-update.md`): the manifest contract and the
@@ -103,15 +107,6 @@ export {
   type SecretType,
   type SourceKindDescriptor,
   type SourceRecord,
-};
-
-/** A record whose `sudo` was never populated (legacy / untouched gate). */
-export const LEGACY_SUDO: ExclaveSudoState = {
-  enabled: false,
-  policy: "always",
-  leaseExpiresAt: null,
-  posture: null,
-  lastPostureAt: null,
 };
 
 /** The presence vocabulary the UI derives from a record's live fields. */
@@ -262,7 +257,10 @@ export function isOpLogEntry(value: unknown): value is OpLogEntry {
     optionalStringOrNull("method") &&
     optionalStringOrNull("params") &&
     optionalStringOrNull("errorCode") &&
-    (row.opId === null || (typeof row.opId === "number" && Number.isSafeInteger(row.opId)))
+    (row.opId === null || (typeof row.opId === "number" && Number.isSafeInteger(row.opId))) &&
+    // `sourceId` was added after the first ops-log shape: an older gateway may
+    // omit the key entirely, so absent/null/string all pass.
+    (row.sourceId === undefined || row.sourceId === null || typeof row.sourceId === "string")
   );
 }
 
@@ -669,10 +667,12 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     typeof row.enabled === "boolean" &&
     typeof row.decryptable === "boolean" &&
     typeof row.status === "string" &&
+    (SOURCE_STATUSES as readonly string[]).includes(row.status) &&
     modesValid &&
     typeof freshness === "object" &&
     freshness !== null &&
     typeof freshness.mode === "string" &&
+    (REFRESH_MODES as readonly string[]).includes(freshness.mode) &&
     optionalStringOrNull("lastError") &&
     optionalStringOrNull("credentialRef") &&
     (freshness.syncedAt === undefined ||
@@ -694,6 +694,7 @@ function isConfigField(value: unknown): boolean {
   return (
     typeof field.name === "string" &&
     typeof field.type === "string" &&
+    (CONFIG_FIELD_TYPES as readonly string[]).includes(field.type) &&
     typeof field.label === "string" &&
     typeof field.required === "boolean" &&
     (field.values === undefined ||

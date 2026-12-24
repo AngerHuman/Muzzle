@@ -13,6 +13,8 @@
  * the console and the tests can read the same shape.
  */
 
+import { isRecord } from "./guards";
+
 /** The only schema version `host.json` may declare. */
 export const HOST_STATE_VERSION = 1;
 
@@ -64,10 +66,6 @@ export type HostStateValidation =
  */
 export function hostIdFromUuid(uuid: string): string {
   return `host_${uuid}`;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function fail(problem: HostStateProblem, message: string): HostStateValidation {

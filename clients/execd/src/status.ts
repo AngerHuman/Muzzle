@@ -94,7 +94,12 @@ export interface StatusReport {
   warnings: string[];
 }
 
-const defaultExec: ExecFn = (argv) => {
+/**
+ * The production command runner: no shell, fixed `PATH`, captured output.
+ * Exported so `keys-set.ts` and `uninstall.ts` share this one implementation
+ * instead of re-declaring it.
+ */
+export const defaultExec: ExecFn = (argv) => {
   const proc = Bun.spawnSync(argv, {
     stdin: "ignore",
     stdout: "pipe",

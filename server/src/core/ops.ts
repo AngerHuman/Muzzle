@@ -225,22 +225,143 @@ export function buildOpsLimits(config: ServerConfig): ExclaveOpsLimits {
   };
 }
 
-/** Sends an `ok` frame; the exact shape the ops wire contract expects. */
-export function sendOpsOk(conn: OpsPeer, opId: number, result: unknown): void {
-  conn.send({ type: "ok", opId, result });
+/** Feature-specific metadata riding an ok/err outcome (vault's sourceId, update's audit). */
+export interface OpOutcomeExtra {
+  sourceId?: string;
+  audit?: unknown;
 }
 
-/** Sends an `err` frame; `details` is omitted from the frame entirely when absent. */
+function outcomeExtra(extra: OpOutcomeExtra | undefined): { sourceId?: string; audit?: unknown } {
+  return {
+    ...(extra?.sourceId ? { sourceId: extra.sourceId } : {}),
+    ...(extra?.audit !== undefined ? { audit: extra.audit } : {}),
+  };
+}
+
+/** Sends an `ok` frame; returns the outcome the hub logs. */
+export function sendOpsOk(
+  conn: OpsPeer,
+  opId: number,
+  result: unknown,
+  extra?: OpOutcomeExtra,
+): OpOutcome {
+  conn.send({ type: "ok", opId, result });
+  return { status: "ok", errorCode: null, ...outcomeExtra(extra) };
+}
+
+/**
+ * Sends an `err` frame; `details` is omitted from the frame entirely when
+ * absent. Returns the outcome the hub logs.
+ */
 export function sendOpsError(
   conn: OpsPeer,
   opId: number | null,
   code: string,
   message: string,
   details?: Record<string, unknown>,
-): void {
+  extra?: OpOutcomeExtra,
+): OpOutcome {
   const frame: Record<string, unknown> = { type: "err", opId, code, message };
   if (details) frame.details = details;
   conn.send(frame);
+  return { status: "err", errorCode: code, ...outcomeExtra(extra) };
+}
+
+// --- shared op-frame admission + outcome responders -----------------------------
+//
+// Every ops handler used to re-implement the same shell: parse the opId,
+// require a string method and record params, refuse unknown methods, wrap the
+// frame senders in local sendOk/sendErr pairs that also built the OpOutcome
+// the hub logs, and turn any defect into a server_error frame. `admitOpFrame`,
+// `createOpsResponder` and `dispatchOpFrame` own that shell once; each surface
+// keeps its own error-text table (through `refuse` / the responder's
+// `messages`) and its extra outcome metadata (vault's sourceId, the update
+// handler's audit record).
+
+/** The admission refusal codes every ops surface shares. */
+export type OpAdmissionErrorCode = "bad_request" | "unknown_op" | "server_error";
+
+/** Sends a refusal frame over the surface's own error-text table. */
+export type OpAdmissionRefuse = (
+  conn: OpsPeer,
+  opId: number | null,
+  code: OpAdmissionErrorCode,
+) => OpOutcome;
+
+/** A frame that passed admission: usable opId, dispatched method, record params. */
+export interface AdmittedOpFrame {
+  ok: true;
+  opId: number;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+/**
+ * The one op-frame admission: parse the opId, require a string `method` and
+ * record `params` (`bad_request` otherwise), then check the method against
+ * the surface's dispatch table (`unknown_op` otherwise).
+ */
+export function admitOpFrame(
+  conn: OpsPeer,
+  payload: Record<string, unknown>,
+  hasMethod: (method: string) => boolean,
+  refuse: OpAdmissionRefuse,
+): AdmittedOpFrame | { ok: false; outcome: OpOutcome } {
+  const opId = parseOpId(payload.opId);
+  const method = payload.method;
+  const params = payload.params;
+  if (opId === null || typeof method !== "string" || !isRecord(params)) {
+    return { ok: false, outcome: refuse(conn, opId, "bad_request") };
+  }
+  if (!hasMethod(method)) {
+    return { ok: false, outcome: refuse(conn, opId, "unknown_op") };
+  }
+  return { ok: true, opId, method, params };
+}
+
+/** A feature's ok/err responders over its own error-text table. */
+export function createOpsResponder<Code extends string>(messages: Readonly<Record<Code, string>>) {
+  return {
+    ok: sendOpsOk,
+    err: (
+      conn: OpsPeer,
+      opId: number | null,
+      code: Code,
+      details?: Record<string, unknown>,
+      extra?: OpOutcomeExtra,
+    ): OpOutcome => sendOpsError(conn, opId, code, messages[code], details, extra),
+  };
+}
+
+/**
+ * The shared dispatch shell: admission over the method table, then the
+ * looked-up handler inside a try/catch that refuses through the same table.
+ * `mapError` lets a surface with its own defect mapping (sudo's SudoError
+ * mapping) answer specific errors itself; anything unmapped — and any defect
+ * in a surface without a mapper — becomes server_error.
+ */
+export async function dispatchOpFrame<Handler>(
+  conn: OpsPeer,
+  payload: Record<string, unknown>,
+  methods: Readonly<Record<string, Handler>>,
+  refuse: OpAdmissionRefuse,
+  invoke: (handler: Handler, admitted: AdmittedOpFrame) => Promise<OpOutcome>,
+  mapError?: (error: unknown, conn: OpsPeer, opId: number) => OpOutcome | undefined,
+): Promise<OpOutcome> {
+  const admitted = admitOpFrame(conn, payload, (m) => Object.hasOwn(methods, m), refuse);
+  if (!admitted.ok) return admitted.outcome;
+  const handler = methods[admitted.method];
+  if (handler === undefined) {
+    // Unreachable: admission checked membership against this same table.
+    return refuse(conn, admitted.opId, "unknown_op");
+  }
+  try {
+    return await invoke(handler, admitted);
+  } catch (error) {
+    const mapped = mapError?.(error, conn, admitted.opId);
+    if (mapped !== undefined) return mapped;
+    return refuse(conn, admitted.opId, "server_error");
+  }
 }
 
 function sendComposeErr(
@@ -249,18 +370,14 @@ function sendComposeErr(
   code: ComposeErrorCode,
   details?: Record<string, unknown>,
 ): OpOutcome {
-  sendOpsError(conn, opId, code, COMPOSE_ERROR_MESSAGES[code], details);
+  const outcome = sendOpsError(conn, opId, code, COMPOSE_ERROR_MESSAGES[code], details);
   // The rate gate's backoff rides the outcome too, so an audit policy can
   // keep it from cutting an active attempt short.
   const retryAfterMs =
     code === "rate_limited" && typeof details?.retryAfterMs === "number"
       ? details.retryAfterMs
       : undefined;
-  return {
-    status: "err",
-    errorCode: code,
-    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
-  };
+  return retryAfterMs === undefined ? outcome : { ...outcome, retryAfterMs };
 }
 
 /**
@@ -298,15 +415,15 @@ export function composeExclaveOps(
   const opWindows: Map<string, number[]> = new Map();
   /** Isolated per-method windows: exclave id -> method -> timestamps. */
   const methodWindows: Map<string, Map<string, number[]>> = new Map();
-  const dispatch = new Map<string, ExclaveOpsHandler>();
+  const dispatch: Record<string, ExclaveOpsHandler> = {};
   const capabilities: string[] = [];
   const methodRateLimits: Record<string, MethodRateLimit> = {};
   const auditPolicies: Record<string, OpAuditPolicy> = {};
   for (const handler of handlers) {
     const described = handler.describe();
     for (const capability of described.capabilities) {
-      if (!dispatch.has(capability)) {
-        dispatch.set(capability, handler);
+      if (dispatch[capability] === undefined) {
+        dispatch[capability] = handler;
         capabilities.push(capability);
       }
     }
@@ -383,7 +500,10 @@ export function composeExclaveOps(
         // unknown, or an ordinary method — spends the shared window as before,
         // so a burst of `sudo.*` still cannot outrun `secrets.*`.
         const isolated =
-          opId !== null && typeof method === "string" && isRecord(params) && dispatch.has(method)
+          opId !== null &&
+          typeof method === "string" &&
+          isRecord(params) &&
+          Object.hasOwn(dispatch, method)
             ? methodRateLimits[method]
             : undefined;
         const retryAfterMs =
@@ -394,15 +514,16 @@ export function composeExclaveOps(
           return sendComposeErr(conn, opId, "rate_limited", { retryAfterMs });
         }
 
-        if (opId === null || typeof method !== "string" || !isRecord(params)) {
-          return sendComposeErr(conn, opId, "bad_request");
-        }
-
-        const handler = dispatch.get(method);
-        if (handler === undefined) {
-          return sendComposeErr(conn, opId, "unknown_op");
-        }
-        return await handler.handle(conn, payload);
+        // The shared dispatch shell: bad_request for a malformed frame,
+        // unknown_op for a method no composed handler owns, server_error for
+        // any sub-handler defect.
+        return await dispatchOpFrame(
+          conn,
+          payload,
+          dispatch,
+          (c, id, code) => sendComposeErr(c, id, code),
+          (handler) => handler.handle(conn, payload),
+        );
       } catch {
         return sendComposeErr(conn, opId, "server_error");
       }

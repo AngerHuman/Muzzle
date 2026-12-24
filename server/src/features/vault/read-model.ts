@@ -1,12 +1,7 @@
 import type { Database } from "bun:sqlite";
-import {
-  type ProviderError,
-  type ProviderRegistry,
-  type ProviderReveal,
-  RegistryError,
-} from "../../core/providers/port";
+import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
-import { bindingsForSecrets, getBindingView } from "../external";
+import { bindingsForSecrets, getBindingView, revealExternalBinding } from "../external";
 import {
   asSecretType,
   authorizePolicyAccess,
@@ -147,50 +142,35 @@ export async function revealFieldsFromVault(
   // Nothing to reveal: the wire never sends an empty map, so this is a guard.
   if (firstTarget === undefined) return { error: "field_required", type };
 
-  // 4. External value resolution: ONE reveal call serves every field
-  // (single-flight deduped + registry concurrency gated).
-  let revealed: ProviderReveal;
-  try {
-    const call = (): Promise<ProviderReveal> =>
-      registry.withProvider(sourceId, (provider) =>
-        provider.reveal({
-          sourceId,
-          ref: binding.externalRef,
-          // A revision guards a *cached* copy against going stale. An `op` read
-          // is fresh by definition, so demanding a token there would turn every
-          // upstream edit into an unreadable secret until the next sync pass.
-          ...(binding.refreshMode === "cache" && binding.revision
-            ? { revision: binding.revision }
-            : {}),
-        }),
-      );
-    revealed = flight ? await flight.run(`${sourceId} ${binding.externalRef}`, call) : await call();
-  } catch (error) {
-    if (error instanceof RegistryError) return fail(error.code, error.message);
-    return fail("upstream_unavailable", "driver failed");
-  }
-
-  if ("error" in revealed) {
-    if (revealed.error === "field_missing") {
-      // Presence was validated above, so the provider's word is the only
-      // signal about which field went missing upstream; name the first one.
-      return { error: "field_not_found", field: firstTarget };
+  // 4. External value resolution: ONE reveal call serves every field — the
+  // shared neutral core (features/external revealExternalBinding): single-flight
+  // deduped, registry concurrency gated, cache-revision guarded, and
+  // validate-before-return over every requested target.
+  const revealed = await revealExternalBinding(registry, flight, binding, targets);
+  if (!revealed.ok) {
+    const failure = revealed.failure;
+    switch (failure.kind) {
+      case "registry":
+        return fail(failure.code, failure.message);
+      case "driver":
+        return fail("upstream_unavailable", "driver failed");
+      case "provider":
+        // Presence was validated above, so the provider's word is the only
+        // signal about which field went missing upstream; name the first one.
+        if (failure.code === "field_missing") {
+          return { error: "field_not_found", field: firstTarget };
+        }
+        return fail(failure.code, failure.detail);
+      case "field_invalid":
+        return { error: "field_not_found", field: failure.field };
     }
-    return fail(revealed.error, revealed.detail);
   }
 
-  // 5. Validate every value BEFORE returning any of them: one bad field fails
-  // the whole reveal with zero values.
-  const values: Record<string, string> = {};
-  for (const target of targets) {
-    const value = revealed.fields[target];
-    if (typeof value !== "string" || value === "") {
-      return { error: "field_not_found", field: target };
-    }
-    values[target] = value;
-  }
-
-  return { values, sensitiveFields: sensitiveFieldsForType(type, targets), sourceId };
+  return {
+    values: revealed.values,
+    sensitiveFields: sensitiveFieldsForType(type, targets),
+    sourceId,
+  };
 }
 
 /**

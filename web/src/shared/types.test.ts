@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { SECRET_FIELDS_BY_TYPE, SECRET_TYPES } from "@muzzle/protocol/vocabulary";
 import { exclave, posture, sudoState } from "../../test/fixtures";
 import type { ExclaveRecord, ExclaveSudoState, SecretDraft } from "./types";
 import {
@@ -8,10 +9,14 @@ import {
   draftToPatchBody,
   isExclaveRecord,
   isExclaveSudoState,
+  isOpLogEntry,
   isSecretRecord,
+  isSourceKindDescriptor,
+  isSourceSummary,
   isSudoRequestsResponse,
   LEGACY_SUDO,
   requiredFieldsFor,
+  SECRET_FIELDS,
   SUDO_REQUEST_STATUSES,
 } from "./types";
 
@@ -270,5 +275,159 @@ describe("SudoRequestsResponse", () => {
     expect(isSudoRequestsResponse({ requests: [{ status: "banana" }], nextBefore: null })).toBe(
       true,
     );
+  });
+});
+
+describe("isOpLogEntry", () => {
+  function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: 1,
+      ts: "2026-11-28T09:00:00.000Z",
+      exclaveId: "ex_1",
+      exclaveName: null,
+      sessionId: null,
+      opId: 7,
+      method: "secrets.get",
+      params: "{}",
+      paramsTruncated: false,
+      status: "ok",
+      errorCode: null,
+      durationMs: 3,
+      sourceId: null,
+      ...overrides,
+    };
+  }
+
+  test("a complete row passes, with or without sourceId", () => {
+    expect(isOpLogEntry(row())).toBe(true);
+    expect(isOpLogEntry(row({ sourceId: "src_1" }))).toBe(true);
+    // Version skew: a gateway that predates sourceId omits the key entirely.
+    expect(isOpLogEntry(row({ sourceId: undefined }))).toBe(true);
+  });
+
+  test("a wrongly-typed sourceId drops the row", () => {
+    expect(isOpLogEntry(row({ sourceId: 7 }))).toBe(false);
+    expect(isOpLogEntry(row({ sourceId: {} }))).toBe(false);
+  });
+
+  test("the fields the log table dereferences are required", () => {
+    expect(isOpLogEntry(row({ status: "banana" }))).toBe(false);
+    expect(isOpLogEntry(row({ paramsTruncated: "no" }))).toBe(false);
+    expect(isOpLogEntry(row({ opId: "7" }))).toBe(false);
+    expect(isOpLogEntry(null)).toBe(false);
+  });
+});
+
+describe("isSourceSummary", () => {
+  function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: "src_1",
+      name: "home-vault",
+      kind: "vaultwarden",
+      baseUrl: null,
+      enabled: true,
+      decryptable: true,
+      freshness: { mode: "cache", syncedAt: null },
+      refreshTtlMs: null,
+      maxConcurrent: 1,
+      defaultModes: { plain: false, inject: true, rest: true },
+      credentialRef: null,
+      config: {},
+      status: "ready",
+      lastError: null,
+      createdAt: "2026-11-28T09:00:00.000Z",
+      updatedAt: "2026-11-28T09:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  test("a complete row passes", () => {
+    expect(isSourceSummary(row())).toBe(true);
+    // Version skew: a gateway that predates defaultModes omits the key.
+    expect(isSourceSummary(row({ defaultModes: undefined }))).toBe(true);
+  });
+
+  test("an arbitrary status string drops the row (protocol SOURCE_STATUSES)", () => {
+    expect(isSourceSummary(row({ status: "banana" }))).toBe(false);
+    expect(isSourceSummary(row({ status: "ready " }))).toBe(false);
+    for (const status of ["no_driver", "disabled", "locked", "degraded", "unprobed", "ready"]) {
+      expect(isSourceSummary(row({ status }))).toBe(true);
+    }
+  });
+
+  test("an arbitrary freshness mode drops the row (protocol REFRESH_MODES)", () => {
+    expect(isSourceSummary(row({ freshness: { mode: "banana", syncedAt: null } }))).toBe(false);
+    expect(isSourceSummary(row({ freshness: { mode: "op", syncedAt: null } }))).toBe(true);
+  });
+});
+
+describe("isSourceKindDescriptor", () => {
+  function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      kind: "vaultwarden",
+      requiresBaseUrl: true,
+      config: {
+        fields: [
+          {
+            name: "baseUrl",
+            type: "string",
+            required: true,
+            label: "Base URL",
+          },
+        ],
+        together: [],
+        atLeastOneOf: [],
+      },
+      ...overrides,
+    };
+  }
+
+  test("a complete descriptor passes", () => {
+    expect(isSourceKindDescriptor(row())).toBe(true);
+  });
+
+  test("an arbitrary config-field type drops the descriptor (protocol CONFIG_FIELD_TYPES)", () => {
+    const withType = (type: string) =>
+      row({
+        config: {
+          fields: [{ name: "f", type, required: false, label: "F" }],
+          together: [],
+          atLeastOneOf: [],
+        },
+      });
+    expect(isSourceKindDescriptor(withType("banana"))).toBe(false);
+    for (const type of ["string", "email", "env", "secret", "int", "enum"]) {
+      expect(isSourceKindDescriptor(withType(type))).toBe(true);
+    }
+  });
+});
+
+describe("secret field vocabulary parity, web side (F15)", () => {
+  test("every form field maps to a protocol spec (no undefined lookups)", () => {
+    for (const type of SECRET_TYPES) {
+      for (const field of SECRET_FIELDS[type]) {
+        expect(typeof field.secret, `${type}.${field.name} secret`).toBe("boolean");
+        expect(typeof field.required, `${type}.${field.name} required`).toBe("boolean");
+      }
+    }
+  });
+
+  test("the form covers every protocol field except uris (edited apart)", () => {
+    for (const type of SECRET_TYPES) {
+      const formNames = new Set(SECRET_FIELDS[type].map((field) => field.name));
+      for (const spec of SECRET_FIELDS_BY_TYPE[type]) {
+        if (spec.name === "uris") continue; // the dialog edits URIs apart
+        expect(formNames.has(spec.name), `${type}.${spec.name} missing from the form`).toBe(true);
+      }
+    }
+  });
+
+  test("every protocol-required field is a form field (a valid create is possible)", () => {
+    for (const type of SECRET_TYPES) {
+      const required = SECRET_FIELDS_BY_TYPE[type]
+        .filter((spec) => spec.required)
+        .map((spec) => spec.name);
+      expect(requiredFieldsFor(type).sort(), `${type} required`).toEqual([...required].sort());
+    }
   });
 });

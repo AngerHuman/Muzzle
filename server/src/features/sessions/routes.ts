@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { CoerceNumber, IsInt, IsOptional, OmitWhen, Transform, Validator } from "@muzzle/validator";
 import { json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
-import { type Auth, requireAdmin } from "../auth";
+import { type Auth, withAdmin } from "../auth";
 import { listSessions } from "./service";
 
 /**
@@ -30,10 +30,7 @@ export interface SessionRouteDeps {
 
 export function registerSessionRoutes(router: Router, deps: SessionRouteDeps): void {
   router.add("/api/sessions", {
-    GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      return json(sessionsFromQuery(deps.db, ctx.url));
-    },
+    GET: withAdmin(deps.auth, (_req, ctx) => json(sessionsFromQuery(deps.db, ctx.url))),
   });
 }
 

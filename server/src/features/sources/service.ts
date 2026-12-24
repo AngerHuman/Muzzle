@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
-import type { SourceStatus, SourceSyncReport } from "@muzzle/protocol";
+import { type SourceStatus, type SourceSyncReport, secretModesFromFlags } from "@muzzle/protocol";
 import type { ServerConfig } from "../../core/config";
+import { isSqliteConstraintError } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import { httpStatusForProvider } from "../../core/providers/http-status";
 import {
@@ -124,11 +125,7 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
     },
     refreshTtlMs: row.refresh_ttl_ms,
     maxConcurrent: row.max_concurrent,
-    defaultModes: {
-      plain: row.default_plain === 1,
-      inject: row.default_inject === 1,
-      rest: row.default_rest === 1,
-    },
+    defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
     credentialRef: row.credential_ref,
     config: safeConfig,
     status: deriveStatus(row),
@@ -154,11 +151,7 @@ export function createSourceDirectory(db: Database): SourceDirectory {
         enabled: row.enabled === 1,
         decryptable: row.decryptable === 1,
         syncedAt: row.last_sync_at,
-        defaultModes: {
-          plain: row.default_plain === 1,
-          inject: row.default_inject === 1,
-          rest: row.default_rest === 1,
-        },
+        defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
       };
     },
     listEnabled() {
@@ -168,11 +161,7 @@ export function createSourceDirectory(db: Database): SourceDirectory {
         enabled: true,
         decryptable: row.decryptable === 1,
         syncedAt: row.last_sync_at,
-        defaultModes: {
-          plain: row.default_plain === 1,
-          inject: row.default_inject === 1,
-          rest: row.default_rest === 1,
-        },
+        defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
       }));
     },
     recordHealth(id, health) {
@@ -198,7 +187,7 @@ export function createSource(db: Database, input: ValidatedSourceCreate): Source
   try {
     return toSourceRecord(insertSourceRow(db, input));
   } catch (error) {
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+    if (isSqliteConstraintError(error, "UNIQUE")) {
       throw new HttpError(409, `A source named "${input.name}" already exists.`);
     }
     throw error;
@@ -229,9 +218,7 @@ export function updateSource(
   if (patch.maxConcurrent !== undefined) columns.max_concurrent = patch.maxConcurrent;
   if (patch.defaultModes !== undefined) {
     const modes = {
-      plain: row.default_plain === 1,
-      inject: row.default_inject === 1,
-      rest: row.default_rest === 1,
+      ...secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
       ...patch.defaultModes,
     };
     columns.default_plain = modes.plain ? 1 : 0;
@@ -246,7 +233,7 @@ export function updateSource(
   } catch (error) {
     // A second writer between the check above and this UPDATE still loses the
     // race, and the operator should see the same 409 as the first one would.
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+    if (isSqliteConstraintError(error, "UNIQUE")) {
       throw new HttpError(409, `A source named "${patch.name ?? row.name}" already exists.`);
     }
     throw error;
@@ -280,7 +267,7 @@ export function deleteSource(
       deleteSourceRow(db, row.id);
     })();
   } catch (error) {
-    if (error instanceof Error && error.message.includes("FOREIGN KEY constraint failed")) {
+    if (isSqliteConstraintError(error, "FOREIGN KEY")) {
       throw new HttpError(
         409,
         `Source "${row.name}" still has bound secrets. Unbind them before deleting.`,

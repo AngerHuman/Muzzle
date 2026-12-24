@@ -7,6 +7,7 @@ import {
   MEDIA_SESSION_QUOTA_BYTES,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
+import { ID_SEGMENT_RE, UUID_RE } from "@muzzle/protocol/wire-shapes";
 import { IsIn, IsString, Matches, Validator } from "@muzzle/validator";
 
 /**
@@ -94,17 +95,17 @@ interface Entry {
  * Buffer and is size-checked by the store, not the DTO.
  */
 class ArtifactPutDto extends Validator {
-  // Alnum-first (mirrors the navigator's SESSION_ID_RE): a leading dot would
+  // Alnum-first (the shared ID_SEGMENT_RE wire shape): a leading dot would
   // make "."/".." valid ids. Minted ids (bs_<uuid>, ex_<hex>) start alphanumeric.
-  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+  @Matches(ID_SEGMENT_RE)
   @IsString()
   sessionId: string;
 
-  @Matches(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+  @Matches(ID_SEGMENT_RE)
   @IsString()
   exclaveId: string;
 
-  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  @Matches(UUID_RE)
   @IsString()
   hubBootId: string;
 

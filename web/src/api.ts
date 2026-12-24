@@ -67,7 +67,11 @@ export interface SessionResponse {
   expiresAt: string;
 }
 
-/** `mock: true` means builds are faked and data lives in memory, not SQLite. */
+/**
+ * `mock: true` means the Hub answers exclave builds with a mock manifest
+ * instead of compiling a binary (`MUZZLE_BUILD_MOCK`, server
+ * features/exclaves/build.ts) — it says nothing about where data lives.
+ */
 export interface HealthResponse {
   ok: true;
   mock: boolean;

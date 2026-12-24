@@ -19,6 +19,7 @@ import {
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
+import { BASE64URL_RE } from "@muzzle/protocol/wire-shapes";
 import type { ServerConfig } from "../../core/config";
 
 /**
@@ -64,9 +65,6 @@ const PUB_FILE_NAME = "sudo-grant-pub.pem";
  * cap via `EXECD_MAX_GRANT_ENVELOPE_BYTES`).
  */
 export const MAX_GRANT_ENVELOPE_BYTES = SUDO_REQUEST_LIMITS.maxGrantEnvelopeBytes;
-
-/** Strict base64url alphabet; `Buffer.from(..., "base64url")` drops anything else silently. */
-const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 type SudoSigningConfig = Pick<
   ServerConfig,

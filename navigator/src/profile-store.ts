@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import { ID_SEGMENT_RE, ID_SEGMENT_SOURCE } from "@muzzle/protocol/wire-shapes";
 import {
   Custom,
   IsIn,
@@ -59,11 +60,11 @@ import {
  * alphanumeric: a leading dot would make ".", "..", ".staging" or the
  * commit temp dirs (".new-*"/".old-*") valid ids, and path.join(root, "..")
  * would escape the store root on rmSync (arbitrary directory deletion).
- * Keep in sync with SESSION_ID_RE/PROFILE_ID_RE in dto.ts, the Hub ops DTOs
- * and the exclave client, and with BROWSER_PROFILE_NAME_RE in
- * @muzzle/protocol (the Hub-minted profile name shape).
+ * This is the shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE — dto.ts
+ * (SESSION_ID_RE/PROFILE_ID_RE), the Hub ops DTOs, the exclave client and
+ * BROWSER_PROFILE_NAME_RE in @muzzle/protocol all import the same constant.
  */
-export const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const PROFILE_ID_RE = ID_SEGMENT_RE;
 /** Version of the persisted meta.json shape; bumped on any format change. */
 export const PROFILE_SCHEMA_VERSION = 1;
 
@@ -236,7 +237,7 @@ const TRANSIENT_ENTRY_NAMES = [
  * PROFILE_ID_RE before any path is built from it (defense in depth, same as
  * every public method).
  */
-const COMMIT_TEMP_RE = /^\.(new|old)-([A-Za-z0-9][A-Za-z0-9._-]{0,63})-([0-9a-f]{8})$/;
+const COMMIT_TEMP_RE = new RegExp(`^\\.(new|old)-(${ID_SEGMENT_SOURCE})-([0-9a-f]{8})$`);
 
 export class ProfileStore {
   /** The configured browser version, echoed back for callers writing meta.json. */

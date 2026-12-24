@@ -36,6 +36,7 @@ import {
   EGRESS_OPEN_STATUS_TIMEOUT,
   EGRESS_READY_ERROR_STATUS,
   EGRESS_READY_PATH,
+  EGRESS_READY_POOL_CAP,
   EGRESS_UPGRADE_TOKEN,
   EgressOpenError,
   type EgressReadyErrorCode,
@@ -49,6 +50,11 @@ import {
   mediaUnsatisfiableContentRange,
   resolveMediaRange,
 } from "@muzzle/protocol/egress-policy";
+import {
+  ID_SEGMENT_RE,
+  SHA256_HEX_RE,
+  UUID_RE as SHARED_UUID_RE,
+} from "@muzzle/protocol/wire-shapes";
 import { CoerceNumber, IsInt, IsString, Matches, Min, Validator } from "@muzzle/validator";
 import type { StoredArtifact } from "./artifact-store";
 
@@ -60,8 +66,8 @@ export const PHASE1_HEADERS_TIMEOUT_MS = 5_000;
 export const PHASE1_MAX_HEADER_BYTES = 8192;
 /** Max time to claim a READY connection and negotiate CONNECT. */
 export const OPEN_TIMEOUT_MS = 10_000;
-/** Max READY (idle, authenticated) connections parked per session. */
-export const MAX_READY_PER_SESSION = 8;
+/** Max READY (idle, authenticated) connections parked per session — the shared EGRESS_READY_POOL_CAP. */
+export const MAX_READY_PER_SESSION = EGRESS_READY_POOL_CAP;
 /** Max active (CONNECT-negotiated) streams per session. */
 export const MAX_ACTIVE_STREAMS_PER_SESSION = 64;
 /**
@@ -153,15 +159,16 @@ export interface EgressIngressOptions {
 }
 
 /**
- * Session/exclave id shape (matches the control-API SessionPathDto).
- * Alnum-first: a leading dot would make "."/".." valid ids. Minted ids
- * (bs_<uuid>, ex_<hex>) start alphanumeric.
+ * Session/exclave id shape (matches the control-API SessionPathDto) — the
+ * shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE. Alnum-first: a leading
+ * dot would make "."/".." valid ids. Minted ids (bs_<uuid>, ex_<hex>) start
+ * alphanumeric.
  */
-const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** Per-session 256-bit token, hex-encoded (32 bytes). */
-const TOKEN_RE = /^[0-9a-f]{64}$/;
-/** Hub boot id: randomUUID() per Hub process. */
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ID_RE = ID_SEGMENT_RE;
+/** Per-session 256-bit token, hex-encoded (32 bytes) — the shared SHA256_HEX_RE. */
+const TOKEN_RE = SHA256_HEX_RE;
+/** Hub boot id: randomUUID() per Hub process — the shared UUID_RE. */
+const UUID_RE = SHARED_UUID_RE;
 
 /**
  * Phase-1 grant headers, DTO-validated before use (AGENTS.md). Header values

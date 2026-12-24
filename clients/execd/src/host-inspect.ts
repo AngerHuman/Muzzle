@@ -22,6 +22,7 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { type GroupRow, parseGroupRows, parsePasswdRows } from "@muzzle/protocol/os-accounts";
 
 /** Groups whose membership is root-equivalent on the platforms v2 supports. */
 export const PRIVILEGED_GROUPS = ["root", "sudo", "wheel", "admin"] as const;
@@ -70,55 +71,27 @@ function readOptional(read: ReadText, path: string): string {
  *
  * Documented exception to the AGENTS.md validator rule: this is OS/external
  * file format parsing (`/etc/passwd`, `/etc/group`, sudoers), not a structured
- * DTO input — see also `clients/basic/src/sudo-gate/user.ts`.
+ * DTO input. The parsing itself is the shared @muzzle/protocol/os-accounts
+ * implementation (also used by clients/basic), so the two packages cannot
+ * drift; the executor's `HostAccount` projection adds the empty `groups` list
+ * the report fills in later.
  */
 export function parsePasswd(text: string): HostAccount[] {
-  const entries: HostAccount[] = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "" || line.startsWith("#")) continue;
-    const fields = line.split(":");
-    const name = fields[0];
-    const uid = Number.parseInt(fields[2] ?? "", 10);
-    const gid = Number.parseInt(fields[3] ?? "", 10);
-    if (
-      name === undefined ||
-      name === "" ||
-      !Number.isSafeInteger(uid) ||
-      !Number.isSafeInteger(gid)
-    ) {
-      continue;
-    }
-    entries.push({ name, uid, gid, groups: [] });
-  }
-  return entries;
+  return parsePasswdRows(text).map((row) => ({
+    name: row.name,
+    uid: row.uid,
+    gid: row.gid,
+    groups: [],
+  }));
 }
 
 /** One `/etc/group` row: `name:x:gid:member,member`. */
-export interface GroupRow {
-  name: string;
-  gid: number;
-  members: string[];
-}
+/** One `/etc/group` row: `name:x:gid:member,member` — the shared os-accounts shape. */
+export type { GroupRow };
 
-/** Parses `/etc/group`; malformed rows are skipped, not fatal. */
+/** Parses `/etc/group`; malformed rows are skipped, not fatal (the shared os-accounts parser). */
 export function parseGroup(text: string): GroupRow[] {
-  const rows: GroupRow[] = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "" || line.startsWith("#")) continue;
-    const fields = line.split(":");
-    const name = fields[0];
-    const gid = Number.parseInt(fields[2] ?? "", 10);
-    if (name === undefined || name === "" || !Number.isSafeInteger(gid)) continue;
-    rows.push({
-      name,
-      gid,
-      members: (fields[3] ?? "")
-        .split(",")
-        .map((member) => member.trim())
-        .filter((member) => member.length > 0),
-    });
-  }
-  return rows;
+  return parseGroupRows(text);
 }
 
 /** Every group name an account belongs to: primary first, then supplementary. */

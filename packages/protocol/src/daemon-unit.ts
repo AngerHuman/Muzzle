@@ -12,6 +12,18 @@
 /** Where the unit belongs on a systemd host. */
 export const EXECD_UNIT_PATH = "/etc/systemd/system/muzzle-execd.service";
 
+/** The installed executor binary path (`0755 root:root`). */
+export const EXECD_BINARY_PATH = "/usr/local/sbin/muzzle-execd";
+
+/** The root-owned config directory the unit and the installer share. */
+export const EXECD_CONFIG_DIR = "/etc/muzzle";
+
+/** `/etc/muzzle/grant-keys.json` — the pinned grant-signing public keys. */
+export const EXECD_GRANT_KEYS_PATH = "/etc/muzzle/grant-keys.json";
+
+/** The only `v` field `grant-keys.json` may declare; bumped on any format change. */
+export const GRANT_KEYS_VERSION = 1;
+
 export interface ExecdUnitOptions {
   /** Installed binary path (`0755 root:root`). */
   binaryPath?: string;
@@ -43,8 +55,8 @@ export interface ExecdUnitOptions {
  * restrictive umask is needed for its own hygiene.
  */
 export function execdSystemdUnit(options: ExecdUnitOptions = {}): string {
-  const binaryPath = options.binaryPath ?? "/usr/local/sbin/muzzle-execd";
-  const configDir = options.configDir ?? "/etc/muzzle";
+  const binaryPath = options.binaryPath ?? EXECD_BINARY_PATH;
+  const configDir = options.configDir ?? EXECD_CONFIG_DIR;
   const socketGroup = options.socketGroup ?? "muzzle-sudo";
   const runtimeDir = options.runtimeDir ?? "muzzle";
   const stateDir = options.stateDir ?? "muzzle-execd";
@@ -110,7 +122,7 @@ export function grantKeysJson(
   options: GrantKeysJsonOptions = {},
 ): string {
   const payload = {
-    v: 1,
+    v: GRANT_KEYS_VERSION,
     keys: keys.map((key) => ({ kid: key.kid, alg: key.alg, pubPem: key.pubPem })),
   };
   const json = JSON.stringify(payload, null, 2);

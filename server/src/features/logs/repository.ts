@@ -1,7 +1,17 @@
 import type { Database } from "bun:sqlite";
 import type { OpLogEntry, OpLogStatus } from "@muzzle/protocol";
+import {
+  OPS_LOG_MAX_ROWS_PER_EXCLAVE,
+  OPS_LOG_RETENTION_DAYS,
+  OPS_PARAMS_BYTES,
+} from "@muzzle/protocol/admin";
 
 export type { OpLogStatus };
+
+// The ops-log storage contract is owned by @muzzle/protocol/admin (the web
+// console derives its Logs-page numbers from the same constants) — re-exported
+// here so the feature's existing import path keeps working.
+export { OPS_LOG_MAX_ROWS_PER_EXCLAVE, OPS_LOG_RETENTION_DAYS, OPS_PARAMS_BYTES };
 
 interface OpLogRow {
   id: number;
@@ -44,18 +54,7 @@ export interface NewOpLog {
   sourceId?: string | null;
 }
 
-/** Retention window: rows older than 30 days are pruned. */
-export const OPS_LOG_RETENTION_DAYS = 30;
 const OPS_LOG_RETENTION_MS = OPS_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-
-/**
- * Per-exclave row cap (~1 GiB at max 4 KiB params + metadata ≈ 4.3 KiB/row).
- * Enforced via index-only count + rowid range delete (no blob scans).
- */
-export const OPS_LOG_MAX_ROWS_PER_EXCLAVE = 250_000;
-
-/** Stored cap for one `params` blob, in bytes: longer payloads keep their head. */
-export const OPS_PARAMS_BYTES = 4_096;
 
 /** `method` arrives as agent text; a 100 KB one would ride every admin poll. */
 export const OPS_METHOD_CHARS = 64;

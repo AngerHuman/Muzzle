@@ -12,6 +12,7 @@
  */
 
 import { DrainAck, EventAck, MESSAGE_TYPE } from "@muzzle/wire";
+import { closePhaseViolation, runQuietly as quietly } from "./phase";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,
@@ -34,7 +35,6 @@ import type {
   TunnelCloseInfo,
   TunnelTimingOptions,
   Welcome,
-  WireMessageType,
   WriterOptions,
 } from "./types";
 import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from "./types";
@@ -186,15 +186,6 @@ function resolveRenewDelay(
   if (!Number.isFinite(delay)) delay = INVALID_EXPIRY_FALLBACK_MS;
   return Math.min(Math.max(delay, 0), MAX_TIMER_DELAY_MS);
 }
-
-/**
- * The peer sent a message outside the current phase: the shared close shape of
- * the read loop (1002 + `phase_violation:<TYPE>@<phase>`).
- */
-function closePhaseViolation(tunnel: Tunnel, type: WireMessageType, phase: ProtocolPhase): void {
-  tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[type]}@${phase}`);
-}
-
 export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession {
   const { handlers } = options;
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
@@ -211,15 +202,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   let renewTimer: ReturnType<typeof setTimeout> | undefined;
   let stopPromise: Promise<void> | null = null;
-
-  /** A host callback must never break the session state machine. */
-  function quietly(fn: (() => void) | undefined): void {
-    try {
-      fn?.();
-    } catch {
-      // Observational only; the session state is already settled.
-    }
-  }
 
   function setState(next: ExclaveSessionState): void {
     if (state === next) return;

@@ -344,6 +344,20 @@ describe("getConfig tcpPort / exclaveId / baseUrl borders", () => {
     expect(getConfig({ baseUrl: "http://x", ...CREDS, tcpPort: 1.5 }).tcpPort).toBe(8443);
   });
 
+  test("tcpPort is bounded to 1..65535 (F10): above the max falls back to the default", () => {
+    withBaseEnv();
+    for (const raw of ["65536", "99999", "70000"]) {
+      process.env.EXCLAVE_TCP_PORT = raw;
+      expect(getConfig().tcpPort, `EXCLAVE_TCP_PORT=${raw}`).toBe(8443);
+    }
+    process.env.EXCLAVE_TCP_PORT = "65535";
+    expect(getConfig().tcpPort).toBe(65535);
+    // Explicit inputs are bounded too.
+    expect(getConfig({ baseUrl: "http://x", ...CREDS, tcpPort: 65535 }).tcpPort).toBe(65535);
+    expect(getConfig({ baseUrl: "http://x", ...CREDS, tcpPort: 65536 }).tcpPort).toBe(8443);
+    expect(getConfig({ baseUrl: "http://x", ...CREDS, tcpPort: 99999 }).tcpPort).toBe(8443);
+  });
+
   test("the embedded MUZZLE_EMBED_EXCLAVE_TCP_PORT is read before the plain env name", () => {
     withBaseEnv();
     process.env.EXCLAVE_TCP_PORT = "9001";

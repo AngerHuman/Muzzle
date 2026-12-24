@@ -10,6 +10,7 @@ export {
   Auth,
   requireAdmin,
   SESSION_COOKIE,
+  withAdmin,
 } from "./service";
 export type {
   LoginResponse,

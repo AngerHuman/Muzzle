@@ -168,3 +168,109 @@ describe("NavigatorClient.fetchArtifactStream relay deadline (Phase 1 review fix
     }
   });
 });
+
+describe("NavigatorClient response validation (F06 health + F14 response DTOs)", () => {
+  const OPEN_INPUT = {
+    sessionId: "bs_f14-1",
+    exclaveId: "ex-1",
+    token: "t".repeat(64),
+    grantExpiresAt: Date.now() + 60_000,
+    hubBootId: "boot-1",
+  };
+
+  test("health refuses an ok=false 200 answer (unhealthy, not healthy)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      fake.healthAnswer = { ok: false, sessions: 0, version: "fake-0.1" };
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await expectNavError(client.health(), "unhealthy");
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("health refuses a malformed 200 answer (missing/wrong-typed ok)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      fake.healthAnswer = { sessions: 3, version: "fake-0.1" };
+      await expectNavError(client.health(), "malformed_response");
+      fake.healthAnswer = { ok: "yes", sessions: 3, version: "fake-0.1" };
+      await expectNavError(client.health(), "malformed_response");
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("health tolerates version skew: unknown extra keys are stripped, not rejected", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      fake.healthAnswer = {
+        ok: true,
+        sessions: 2,
+        version: "fake-0.2",
+        futureField: { nested: ["anything"] },
+      };
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      const health = await client.health();
+      expect(health.ok).toBe(true);
+      expect(health.sessions).toBe(2);
+      expect(health.version).toBe("fake-0.2");
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("navigate refuses a malformed challenge object (fail-closed, no cast)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.navigateAnswer = {
+        ok: true,
+        url: "https://example.com/",
+        title: "T",
+        challenge: { detected: "yes", kind: null },
+      };
+      await expectNavError(
+        client.navigate("bs_f14-1", "https://example.com/"),
+        "malformed_response",
+      );
+      fake.navigateAnswer = {
+        ok: true,
+        url: "https://example.com/",
+        title: "T",
+        challenge: { detected: false, kind: "not-a-kind" },
+      };
+      await expectNavError(
+        client.navigate("bs_f14-1", "https://example.com/"),
+        "malformed_response",
+      );
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("navigate accepts the well-formed answer including the UNVERIFIABLE challenge state", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      // detected: true, kind: null is the documented UNVERIFIABLE state —
+      // fail-closed but VALID; it must not be rejected as malformed.
+      fake.navigateAnswer = {
+        ok: true,
+        url: "https://example.com/",
+        title: "T",
+        challenge: { detected: true, kind: null },
+        httpStatus: 403,
+      };
+      const res = await client.navigate("bs_f14-1", "https://example.com/");
+      expect(res.ok).toBe(true);
+      expect(res.challenge).toEqual({ detected: true, kind: null });
+      expect(res.httpStatus).toBe(403);
+    } finally {
+      await fake.stop();
+    }
+  });
+});
