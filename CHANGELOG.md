@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.5](https://github.com/AngerHuman/Muzzle/compare/v0.8.4...v0.8.5) (2026-12-24)
+
+
+### Bug Fixes
+
+* consolidate SSOT contracts, error catalogs and shared helpers ([a977615](https://github.com/AngerHuman/Muzzle/commit/a977615a5d2522a59c940f8e274c80db0d38d39f))
+* consolidate SSOT contracts, error catalogs and shared helpers ([90c55f9](https://github.com/AngerHuman/Muzzle/commit/90c55f9391a4b8f4f8994bbb356f511baa309a05))
+
 ## [0.8.4](https://github.com/AngerHuman/Muzzle/compare/v0.8.3...v0.8.4) (2026-12-24)
 
 
