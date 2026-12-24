@@ -28,6 +28,17 @@ set -e
 # this script runs as the supervisor uid, so this grants nothing the
 # supervisor could not already do. Recursive because Playwright pre-writes
 # user.js into the dir (default umask could make it 0600).
+#
+# Round-5 finding 6 review note: this is NOT a fix for sibling-staging
+# isolation. True per-session isolation between browser sessions (all run as
+# uid 1001) is not achievable with POSIX modes alone and would need separate
+# per-session UIDs or mount namespaces (an architectural change outside this
+# wrapper). Changing a+rwX to o+rwX removes unnecessary supervisor-GROUP
+# access (mkdtemp already creates 0700 with no group bits) while keeping the
+# browser ("other") access it needs; the .staging parent stays 0711
+# (traverse-only, no listing) and saved profile dirs stay 0700. The residual
+# same-UID sibling path-knowledge risk is reclassified as an accepted/deferred
+# architectural residual risk, not claimed fixed here.
 profile_dir=
 prev=
 for arg in "$@"; do
@@ -37,7 +48,7 @@ for arg in "$@"; do
   prev=$arg
 done
 if [ -n "$profile_dir" ] && [ -d "$profile_dir" ]; then
-  chmod -R a+rwX "$profile_dir" 2>/dev/null || true
+  chmod -R o+rwX "$profile_dir" 2>/dev/null || true
 fi
 
 # Fail-closed env guard: the child env must be the buildBrowserEnv()

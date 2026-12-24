@@ -75,6 +75,12 @@ export interface NavigatorNavigateResult {
   title: string;
   /** Challenge/interstitial state of the final page (see the navigator). */
   challenge: NavigatorChallengeState;
+  /**
+   * Round-5 finding 9: the HTTP status of the main-frame response, when
+   * available. A 4xx/5xx error page is a successful navigation (the page
+   * rendered); the status lets the agent distinguish it from a normal page.
+   */
+  httpStatus?: number;
 }
 
 /**

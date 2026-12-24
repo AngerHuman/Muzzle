@@ -322,7 +322,121 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     commitProfile(store, rootDir, "prof-1", "sess-1", { "sub/deep.txt": "deep" });
     fs.symlinkSync("/etc/passwd", path.join(rootDir, "prof-1", "profile", "sub", "evil.link"));
     const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
-    expect(err.message).toBe("profile contains a symlink");
+    expect(err.message).toBe("profile contains an unsafe entry");
+  });
+
+  // Round-5 finding 1: special files and hardlinks are refused alongside
+  // symlinks — the tree walk rejects ANY entry that is not a plain regular
+  // file or directory, plus regular files with link count > 1.
+  test("a hardlinked regular file inside the saved profile tree is refused (round-5 finding 1)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "prefs.js": "prefs" });
+    // Create a hardlink: same inode reachable from outside the profile tree.
+    const outside = path.join(makeRootDir(), "outside.txt");
+    fs.writeFileSync(outside, "host-secret");
+    fs.linkSync(outside, path.join(rootDir, "prof-1", "profile", "hardlinked.txt"));
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(err.message).toBe("profile contains an unsafe entry");
+    expect(err.entry).toBe("hardlinked.txt");
+  });
+
+  test("a FIFO inside the saved profile tree is refused (round-5 finding 1)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "prefs.js": "prefs" });
+    const fifoPath = path.join(rootDir, "prof-1", "profile", "evil.fifo");
+    // mkfifo via shell; skip the test when unavailable (non-POSIX).
+    try {
+      Bun.spawnSync(["mkfifo", fifoPath]);
+    } catch {
+      return; // mkfifo unavailable — skip
+    }
+    if (!fs.existsSync(fifoPath)) return; // mkfifo failed — skip
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(err.message).toBe("profile contains an unsafe entry");
+    expect(err.entry).toBe("evil.fifo");
+  });
+
+  test("a hardlinked regular file in the staging tree refuses the commit (round-5 finding 1)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "prefs");
+    const outside = path.join(makeRootDir(), "outside.txt");
+    fs.writeFileSync(outside, "host-secret");
+    fs.linkSync(outside, path.join(prepared.stagingDir, "hardlinked.txt"));
+    const err = expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_unrestorable",
+    );
+    expect(err.message).toBe("staging contains an unsafe entry");
+    // Fail closed: the tainted tree is gone and nothing was saved.
+    expect(fs.existsSync(prepared.stagingDir)).toBe(false);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("a FIFO in the staging tree refuses the commit and wipes the staging dir (round-5 finding 1)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "prefs");
+    const fifoPath = path.join(prepared.stagingDir, "evil.fifo");
+    try {
+      Bun.spawnSync(["mkfifo", fifoPath]);
+    } catch {
+      return; // mkfifo unavailable — skip
+    }
+    if (!fs.existsSync(fifoPath)) return; // mkfifo failed — skip
+    const err = expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_unrestorable",
+    );
+    expect(err.message).toBe("staging contains an unsafe entry");
+    expect(fs.existsSync(prepared.stagingDir)).toBe(false);
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("a normal regular-file/directory tree still passes the safety walk (round-5 finding 1)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    // Nested dirs, regular files, empty dirs — all valid.
+    commitProfile(store, rootDir, "prof-1", "sess-1", {
+      "prefs.js": "prefs",
+      "sub/deep/nested.txt": "nested",
+      "another/file.txt": "data",
+    });
+    // An empty directory is fine too.
+    const prepared = store.prepare("prof-1", "sess-2");
+    expect(prepared.status).toBe("restored");
+    fs.mkdirSync(path.join(prepared.stagingDir, "emptydir"));
+    store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "emptydir"))).toBe(true);
+  });
+
+  // Round-5 finding 5: malformed-tree validation — empty fingerprint and
+  // empty profile/ dir are refused as profile_unrestorable.
+  test("an empty fingerprint object in meta.json is refused (round-5 finding 5)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const metaPath = path.join(rootDir, "prof-1", "meta.json");
+    const meta = readMeta(rootDir, "prof-1");
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: {} }));
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+  });
+
+  test("an empty profile/ user-data dir is refused (round-5 finding 5)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    // Empty out the profile/ dir (keep the dir itself).
+    const profileDataDir = path.join(rootDir, "prof-1", "profile");
+    for (const entry of fs.readdirSync(profileDataDir)) {
+      fs.rmSync(path.join(profileDataDir, entry), { recursive: true, force: true });
+    }
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(err.message).toBe("profile data dir is empty");
   });
 });
 
@@ -337,7 +451,7 @@ describe("ProfileStore commit symlink fail-closed", () => {
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
-    expect(err.message).toBe("staging contains a symlink");
+    expect(err.message).toBe("staging contains an unsafe entry");
     // Fail closed: the tainted tree is gone and nothing was saved.
     expect(fs.existsSync(prepared.stagingDir)).toBe(false);
     expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
@@ -388,7 +502,7 @@ describe("ProfileStore commit transient stripping", () => {
     // Regression test for the isolated-e2e failure: Firefox creates
     // .parentlock as a symlink on Linux, and the commit used to walk for
     // symlinks BEFORE stripping transients — refusing every real Firefox
-    // profile ("staging contains a symlink") so profileSaved never became
+    // profile ("staging contains an unsafe entry") so profileSaved never became
     // true. Transients are stripped first (rmSync never follows links), then
     // the walk covers exactly what persists.
     const rootDir = makeRootDir();
@@ -431,7 +545,7 @@ describe("ProfileStore commit transient stripping", () => {
     // The tree was wiped and nothing was saved.
     expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
     expect(fs.existsSync(prepared.stagingDir)).toBe(false);
-    const rejected = logs.find((f) => f.event === "profile.symlink_rejected");
+    const rejected = logs.find((f) => f.event === "profile.unsafe_entry_rejected");
     expect(rejected).toBeDefined();
     expect(rejected?.location).toBe("staging");
     expect(rejected?.entry).toBe(path.join("sub", "escape-link"));

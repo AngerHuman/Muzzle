@@ -98,6 +98,9 @@ type BrowserErrorCode =
   | "secret_pending"
   | "human_required"
   | "navigator_error"
+  | "navigator_unavailable"
+  | "navigator_launch_failed"
+  | "navigator_setup_failed"
   | "snapshot_too_large"
   | "snapshot_timeout"
   | "screenshot_timeout"
@@ -148,6 +151,13 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   secret_pending: "Secret is pending metadata from its external source.",
   human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
   navigator_error: "Navigator request failed.",
+  // Round-5 finding 3: structured codes for navigator unavailability and
+  // non-profile launch/setup failures. Keep in sync with service.ts
+  // (STRUCTURED_NAVIGATOR_ERROR_TEXT); scanned by
+  // server/test/browser-error-messages.test.ts.
+  navigator_unavailable: "Navigator is unavailable; retry shortly.",
+  navigator_launch_failed: "Browser launch failed on the navigator; retry the open.",
+  navigator_setup_failed: "Browser session setup failed on the navigator; retry the open.",
   snapshot_too_large:
     "Snapshot exceeds the ops frame size budget; try a lighter page or a screenshot instead.",
   snapshot_timeout: "Snapshot timed out while capturing the page.",
@@ -658,6 +668,9 @@ function buildMethods(
           url: result.url,
           title: result.title,
           challenge: result.challenge,
+          // Round-5 finding 9: surface the HTTP status so the agent can
+          // distinguish an error page (4xx/5xx) from a normal page.
+          ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
         });
       } catch (error) {
         return failOp(ctx, gate.session, error);
@@ -808,7 +821,19 @@ function buildMethods(
           }
         }
         const result = await service.navigator.fillSecret(sessionId, fillRequest);
-        service.recordFillSecret(gate.session, secretKey, result.filled);
+        // Round-5 findings 2+7: recordFillSecret is fail-closed — it re-checks
+        // the session is still active and the profile not revoked (a cascade
+        // may have run during the fill await), and refuses to report success
+        // when the secret-link insert fails (revoking the profile instead).
+        const recorded = service.recordFillSecret(gate.session, secretKey, result.filled);
+        if (!recorded.ok) {
+          return sendErr(ctx.conn, ctx.opId, recorded.code, {
+            reason:
+              recorded.code === "session_terminated"
+                ? "Session was terminated during the fill."
+                : "Profile secret link could not be recorded; the profile was revoked.",
+          });
+        }
         // Field names only, never values — plus the fill status so a
         // challenge page ("not ready") is distinguishable from "no form".
         return sendOk(ctx.conn, ctx.opId, {

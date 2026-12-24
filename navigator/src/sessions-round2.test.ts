@@ -165,7 +165,9 @@ class FakeText extends FakeNode {
 class FakeEl extends FakeNode {
   override readonly nodeType = 1;
   tagName = "div";
+  type = "";
   isContentEditable = false;
+  nextElementSibling: FakeEl | null = null;
   shadowRoot: FakeShadowRoot | null = null;
   style: { display: string } = { display: "" };
   disabled = false;
@@ -271,10 +273,11 @@ interface Round2State {
   captures: number;
   fills: Array<{ ref: string; value: string }>;
   clicks: string[];
+  dispatches: string[];
 }
 
 function makeRound2Browser(spec: Round2Spec): { browser: Browser; state: Round2State } {
-  const state: Round2State = { captures: 0, fills: [], clicks: [] };
+  const state: Round2State = { captures: 0, fills: [], clicks: [], dispatches: [] };
 
   const runInCtx = (ctx: vm.Context, fn: (arg?: unknown) => unknown, arg?: unknown): unknown => {
     const fnStr = fn.toString();
@@ -370,6 +373,9 @@ function makeRound2Browser(spec: Round2Spec): { browser: Browser; state: Round2S
       click: async () => {
         state.clicks.push(ref);
         if (spec.clickError != null) throw spec.clickError;
+      },
+      dispatchEvent: async () => {
+        state.dispatches.push(ref);
       },
       fill: async () => {},
       press: async () => {},
@@ -685,6 +691,106 @@ describe("act timeout semantics", () => {
       const err = await act(SESSION, { action: "click", ref: "e1" }).catch((e: unknown) => e);
       expect((err as NavigatorError).message).toBe("action click failed");
       expect(String(err)).not.toContain("SECRET-CONTENT");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hidden checkbox/radio click fallback (round-5 finding 8, review-hardened)
+// ---------------------------------------------------------------------------
+
+describe("hidden checkbox click fallback", () => {
+  const timeoutError = (): Error => {
+    const err = new Error("Locator.click: Timeout 30000ms exceeded.");
+    err.name = "TimeoutError";
+    return err;
+  };
+
+  function hiddenCheckboxWithLabel(): { input: FakeEl; label: FakeEl } {
+    const label = el({ tag: "label" });
+    label.rect = { x: 0, y: 0, width: 40, height: 20 };
+    const input = el({ tag: "input" });
+    input.type = "checkbox";
+    input.style.display = "none"; // visually hidden / zero-visibility TodoMVC shape
+    input.nextElementSibling = label;
+    input.hitTarget = label; // label is the top interactive surface
+    return { input, label };
+  }
+
+  test("an enabled hidden checkbox with an unobstructed label uses the click-event fallback", async () => {
+    const { input } = hiddenCheckboxWithLabel();
+    const spec = healthySpec({ refs: { e1: input } });
+    const { browser, state } = makeRound2Browser(spec);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput());
+    try {
+      await act(SESSION, { action: "click", ref: "e1" });
+      expect(state.dispatches).toEqual(["e1"]);
+      expect(state.clicks).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a visible checkbox keeps the normal trusted click path", async () => {
+    const input = el({ tag: "input" });
+    input.type = "checkbox";
+    input.rect = { x: 0, y: 0, width: 20, height: 20 };
+    const spec = healthySpec({ refs: { e1: input } });
+    const { browser, state } = makeRound2Browser(spec);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput());
+    try {
+      await act(SESSION, { action: "click", ref: "e1" });
+      expect(state.clicks).toEqual(["e1"]);
+      expect(state.dispatches).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a disabled hidden checkbox never uses the fallback (normal click reports disabled)", async () => {
+    const { input } = hiddenCheckboxWithLabel();
+    input.disabled = true;
+    const spec = healthySpec({
+      refs: { e1: input },
+      clickError: timeoutError(),
+    });
+    const { browser, state } = makeRound2Browser(spec);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput());
+    try {
+      const err = await act(SESSION, { action: "click", ref: "e1" }).catch((e: unknown) => e);
+      expect((err as NavigatorError).code).toBe("act_timeout");
+      expect((err as NavigatorError).message).toBe(
+        "action click timed out: the target is disabled",
+      );
+      expect(state.dispatches).toEqual([]);
+      expect(state.clicks).toEqual(["e1"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a hidden checkbox covered by an unrelated overlay keeps the normal path (overlay refused)", async () => {
+    const { input } = hiddenCheckboxWithLabel();
+    const overlay = el({ tag: "div" });
+    input.hitTarget = overlay; // top element at the label center is a modal overlay
+    const spec = healthySpec({
+      refs: { e1: input },
+      clickError: timeoutError(),
+    });
+    const { browser, state } = makeRound2Browser(spec);
+    configureBrowserLaunch({ launcher: async () => browser });
+    await openSession(openInput());
+    try {
+      const err = await act(SESSION, { action: "click", ref: "e1" }).catch((e: unknown) => e);
+      expect((err as NavigatorError).code).toBe("act_timeout");
+      expect((err as NavigatorError).message).toContain("intercepting the click");
+      expect(state.dispatches).toEqual([]);
+      expect(state.clicks).toEqual(["e1"]);
     } finally {
       await closeSession(SESSION);
     }

@@ -74,6 +74,10 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
       ["page_create_timeout", new NavigatorError("boom", 500, "page_create_timeout")],
       ["context_close_timeout", new NavigatorError("boom", 500, "context_close_timeout")],
       ["other", new NavigatorError("boom", 500, "some_code")],
+      // Round-5 finding 3: unreachable, launch_failed, setup_failed.
+      ["unreachable", new NavigatorError("boom", 0, "unreachable")],
+      ["launch_failed", new NavigatorError("boom", 500, "launch_failed")],
+      ["setup_failed", new NavigatorError("boom", 500, "setup_failed")],
     ];
     for (const [label, error] of cases) {
       const serviceError = asBrowserServiceError(error);
@@ -117,6 +121,27 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
     expect(asBrowserServiceError(new NavigatorError("boom", 500, "some_code")).code).toBe(
       "navigator_error",
     );
+  });
+
+  test("unreachable/launch_failed/setup_failed map to structured errors, not generic navigator_error (round-5 finding 3)", () => {
+    const unreachable = asBrowserServiceError(new NavigatorError("boom", 0, "unreachable"));
+    expect(unreachable.code).toBe("navigator_unavailable");
+    expect(unreachable.message).toBe(CODE_MESSAGES.navigator_unavailable);
+
+    const launchFailed = asBrowserServiceError(new NavigatorError("boom", 500, "launch_failed"));
+    expect(launchFailed.code).toBe("navigator_launch_failed");
+    expect(launchFailed.message).toBe(CODE_MESSAGES.navigator_launch_failed);
+
+    const setupFailed = asBrowserServiceError(new NavigatorError("boom", 500, "setup_failed"));
+    expect(setupFailed.code).toBe("navigator_setup_failed");
+    expect(setupFailed.message).toBe(CODE_MESSAGES.navigator_setup_failed);
+
+    // profile_unrestorable from a profile-bound launch failure passes through.
+    const profileUnrestorable = asBrowserServiceError(
+      new NavigatorError("boom", 500, "profile_unrestorable"),
+    );
+    expect(profileUnrestorable.code).toBe("profile_unrestorable");
+    expect(profileUnrestorable.message).toBe(CODE_MESSAGES.profile_unrestorable);
   });
 
   test("the profile delete not_found message is profile-appropriate (round-4 finding 6)", () => {
