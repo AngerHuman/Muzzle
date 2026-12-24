@@ -23,6 +23,7 @@ import {
   configureBrowserLaunch,
   deleteSavedProfile,
   gcSavedProfiles,
+  HUMANIZE_SETTINGS,
   killAll,
   NavigatorError,
   openSession,
@@ -256,7 +257,7 @@ describe("persistent profile open (Phase 1)", () => {
     expect(options.fingerprint).toEqual(FAKE_FINGERPRINT);
     // Ephemeral launch options are untouched.
     expect(options.headless).toBe("virtual");
-    expect(options.humanize).toBe(true);
+    expect(options.humanize).toEqual(HUMANIZE_SETTINGS);
     await closeSession("bs_profile-test-1", { saveProfile: false });
   });
 
@@ -736,6 +737,53 @@ describe("profile flush grace before context close (round-4 finding 1)", () => {
     const result = await closeSession("bs_profile-test-1");
     expect(result.profileSaved).toBe(false);
     expect(Date.now() - started).toBeLessThan(2_500);
+  });
+
+  test("SpeedUp Phase 2: a close after idle past the grace sleeps nothing (idle-aware flush)", async () => {
+    // The flush cadence runs from the last WRITE, so idle time since the
+    // last profile-mutating op already counts toward the window: a session
+    // that has been idle longer than the grace closes without any sleep.
+    setProfileFlushGraceMsForTest(400);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    // Idle past the grace window (no mutating ops in between).
+    await sleep(450);
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(Date.now() - started).toBeLessThan(300);
+  });
+
+  test("SpeedUp Phase 2: an immediate close after open still sleeps the remaining grace", async () => {
+    // No idle time has accumulated, so the full remaining grace is slept —
+    // the round-4 durability window is preserved for fresh writes.
+    setProfileFlushGraceMsForTest(400);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+  });
+
+  test("SpeedUp Phase 2: a close after partial idle sleeps only the remaining grace", async () => {
+    // Half the grace window has already elapsed since the last mutation, so
+    // only the remainder is slept.
+    setProfileFlushGraceMsForTest(600);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    await sleep(400);
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    const elapsed = Date.now() - started;
+    // Remaining grace is ~200 ms: clearly less than the full 600 ms window
+    // and clearly more than zero.
+    expect(elapsed).toBeLessThan(450);
+    expect(elapsed).toBeGreaterThanOrEqual(120);
   });
 });
 

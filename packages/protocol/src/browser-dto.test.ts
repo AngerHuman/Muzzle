@@ -10,18 +10,27 @@ import { describe, expect, test } from "bun:test";
 import { IsBoolean, IsOptional } from "@muzzle/validator";
 import {
   ACT_COMPANIONS_MESSAGE,
+  ACT_MODE_MESSAGE,
   actCompanionsOk,
+  actModeOk,
   BROWSER_ACT_ACTIONS,
   BROWSER_ACT_ACTIONS_MESSAGE,
+  BROWSER_INCLUDE_SNAPSHOT_MESSAGE,
+  BROWSER_NAVIGATE_URL_MESSAGE,
   BROWSER_PROFILE_NAME_MESSAGE,
   BROWSER_PROFILE_NAME_RE,
   BROWSER_PROFILE_STATUSES,
   BROWSER_REF_MESSAGE,
   BROWSER_REF_RE,
+  BROWSER_WAIT_UNTIL_MESSAGE,
+  BROWSER_WAIT_UNTIL_VALUES,
   BrowserActFieldsDto,
+  BrowserActInputDto,
+  BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
   CLICK_COORD_MESSAGE,
+  MAX_BATCH_ACTIONS,
   MAX_CLICK_COORD,
 } from "./browser-dto";
 
@@ -234,5 +243,214 @@ describe("browser profile contract (Phase 1 persistent sessions)", () => {
 
   test("the profileStatus vocabulary is exactly created/restored", () => {
     expect([...BROWSER_PROFILE_STATUSES]).toEqual(["created", "restored"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SpeedUp Phase 2: browser_navigate shared fields (waitUntil/includeSnapshot)
+// ---------------------------------------------------------------------------
+
+describe("browser-navigate shared fields (SpeedUp Phase 2)", () => {
+  test("the waitUntil vocabulary is exactly load/domcontentloaded (never networkidle)", () => {
+    expect([...BROWSER_WAIT_UNTIL_VALUES]).toEqual(["load", "domcontentloaded"]);
+  });
+
+  test("accepts the url alone (backward-compatible default)", () => {
+    const r = BrowserNavigateFieldsDto.validate({ url: "https://example.com/" });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.waitUntil).toBeUndefined();
+      expect(r.value.includeSnapshot).toBeUndefined();
+    }
+  });
+
+  test("accepts waitUntil load/domcontentloaded and includeSnapshot true", () => {
+    expect(
+      BrowserNavigateFieldsDto.validate({
+        url: "https://example.com/",
+        waitUntil: "load",
+      }).ok,
+    ).toBe(true);
+    expect(
+      BrowserNavigateFieldsDto.validate({
+        url: "https://example.com/",
+        waitUntil: "domcontentloaded",
+        includeSnapshot: true,
+      }).ok,
+    ).toBe(true);
+  });
+
+  test("rejects networkidle and unknown waitUntil values with the shared message", () => {
+    for (const waitUntil of ["networkidle", "commit", "Load", ""]) {
+      const r = BrowserNavigateFieldsDto.validate({ url: "https://example.com/", waitUntil });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_WAIT_UNTIL_MESSAGE);
+    }
+  });
+
+  test("rejects a non-boolean includeSnapshot with the shared message", () => {
+    const r = BrowserNavigateFieldsDto.validate({
+      url: "https://example.com/",
+      includeSnapshot: "yes",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_INCLUDE_SNAPSHOT_MESSAGE);
+  });
+
+  test("keeps the https url shape constraint with the shared message", () => {
+    const r = BrowserNavigateFieldsDto.validate({ url: "http://example.com/" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_NAVIGATE_URL_MESSAGE);
+  });
+
+  test("rejects unknown keys (strict)", () => {
+    expect(BrowserNavigateFieldsDto.validate({ url: "https://example.com/", bogus: 1 }).ok).toBe(
+      false,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SpeedUp Phase 2: batched actions[] on browser_act (BrowserActInputDto)
+// ---------------------------------------------------------------------------
+
+describe("browser-act single-or-batch input (SpeedUp Phase 2)", () => {
+  test("the mode rule encodes exactly-one-of and mutual exclusivity", () => {
+    expect(actModeOk({ action: "click", ref: "e1" })).toBe(true);
+    expect(actModeOk({ actions: [{ action: "click", ref: "e1" }] })).toBe(true);
+    expect(actModeOk({})).toBe(false);
+    expect(actModeOk({ action: "click", ref: "e1", actions: [{ action: "click" }] })).toBe(false);
+    expect(actModeOk({ actions: [{ action: "click" }], ref: "e1" })).toBe(false);
+    expect(actModeOk({ actions: [] })).toBe(false);
+    expect(actModeOk({ actions: [{ action: "click" }], x: 1 })).toBe(false);
+  });
+
+  test("single-action mode is strictly backward-compatible", () => {
+    expect(BrowserActInputDto.validate({ action: "click", ref: "e1" }).ok).toBe(true);
+    expect(BrowserActInputDto.validate({ action: "fill", ref: "e1", text: "a" }).ok).toBe(true);
+    expect(BrowserActInputDto.validate({ action: "type", ref: "e1", text: "a" }).ok).toBe(true);
+    expect(BrowserActInputDto.validate({ action: "press", ref: "e1", key: "Enter" }).ok).toBe(true);
+    expect(BrowserActInputDto.validate({ action: "click_at", x: 1, y: 2 }).ok).toBe(true);
+    // Missing companions still fail with the shared companion message.
+    const r = BrowserActInputDto.validate({ action: "click" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_COMPANIONS_MESSAGE);
+    // Unknown actions still fail with the actions message.
+    const bad = BrowserActInputDto.validate({ action: "evaluate", ref: "e1" });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.issues[0]?.message).toBe(BROWSER_ACT_ACTIONS_MESSAGE);
+  });
+
+  test("neither action nor actions fails with the mode message", () => {
+    const r = BrowserActInputDto.validate({});
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_MODE_MESSAGE);
+  });
+
+  test("action combined with actions fails with the mode message", () => {
+    const r = BrowserActInputDto.validate({
+      action: "click",
+      ref: "e1",
+      actions: [{ action: "click", ref: "e2" }],
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_MODE_MESSAGE);
+  });
+
+  test("actions combined with any single-action companion fails with the mode message", () => {
+    for (const extra of [{ ref: "e1" }, { text: "a" }, { key: "Enter" }, { x: 1 }, { y: 2 }]) {
+      const r = BrowserActInputDto.validate({
+        actions: [{ action: "click", ref: "e1" }],
+        ...extra,
+      });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_MODE_MESSAGE);
+    }
+  });
+
+  test("an empty actions array fails with the mode message", () => {
+    const r = BrowserActInputDto.validate({ actions: [] });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_MODE_MESSAGE);
+  });
+
+  test("a valid batch passes and parses every item", () => {
+    const r = BrowserActInputDto.validate({
+      actions: [
+        { action: "fill", ref: "e1", text: "alice" },
+        { action: "press", ref: "e1", key: "Enter" },
+        { action: "click_at", x: 10, y: 20 },
+      ],
+      includeSnapshot: true,
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.action).toBeUndefined();
+      expect(r.value.actions?.length).toBe(3);
+      expect(r.value.actions?.[0]).toEqual({ action: "fill", ref: "e1", text: "alice" });
+      expect(r.value.includeSnapshot).toBe(true);
+    }
+  });
+
+  test("a batch item missing its companions fails with the companion message at the item path", () => {
+    const r = BrowserActInputDto.validate({ actions: [{ action: "click" }] });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.issues[0]?.message).toBe(ACT_COMPANIONS_MESSAGE);
+      expect(r.issues[0]?.path).toContain("actions[0]");
+    }
+  });
+
+  test("a batch item with an unknown action fails on the whitelist", () => {
+    const r = BrowserActInputDto.validate({ actions: [{ action: "evaluate", ref: "e1" }] });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_ACT_ACTIONS_MESSAGE);
+  });
+
+  test("batch items reject unknown keys (strict policy inherited)", () => {
+    const r = BrowserActInputDto.validate({
+      actions: [{ action: "click", ref: "e1", bogus: 1 }],
+    });
+    expect(r.ok).toBe(false);
+  });
+
+  test("the batch size is capped at MAX_BATCH_ACTIONS", () => {
+    expect(MAX_BATCH_ACTIONS).toBe(16);
+    const atCap = Array.from({ length: MAX_BATCH_ACTIONS }, () => ({ action: "click", ref: "e1" }));
+    expect(BrowserActInputDto.validate({ actions: atCap }).ok).toBe(true);
+    const overCap = Array.from({ length: MAX_BATCH_ACTIONS + 1 }, () => ({
+      action: "click",
+      ref: "e1",
+    }));
+    expect(BrowserActInputDto.validate({ actions: overCap }).ok).toBe(false);
+  });
+
+  test("a non-array actions value fails", () => {
+    expect(BrowserActInputDto.validate({ actions: "nope" }).ok).toBe(false);
+    expect(BrowserActInputDto.validate({ actions: { action: "click" } }).ok).toBe(false);
+  });
+
+  test("includeSnapshot is optional in both modes and must be boolean", () => {
+    expect(
+      BrowserActInputDto.validate({ action: "click", ref: "e1", includeSnapshot: true }).ok,
+    ).toBe(true);
+    expect(
+      BrowserActInputDto.validate({
+        actions: [{ action: "click", ref: "e1" }],
+        includeSnapshot: false,
+      }).ok,
+    ).toBe(true);
+    const r = BrowserActInputDto.validate({ action: "click", ref: "e1", includeSnapshot: "yes" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_INCLUDE_SNAPSHOT_MESSAGE);
+  });
+
+  test("the single-action contract (BrowserActFieldsDto) is unchanged and serves as the item shape", () => {
+    expect(BrowserActFieldsDto.validate({ action: "click", ref: "e1" }).ok).toBe(true);
+    expect(BrowserActFieldsDto.validate({}).ok).toBe(false);
+    // A batch item must not itself carry a nested actions array.
+    expect(BrowserActFieldsDto.validate({ action: "click", ref: "e1", actions: [] }).ok).toBe(
+      false,
+    );
   });
 });

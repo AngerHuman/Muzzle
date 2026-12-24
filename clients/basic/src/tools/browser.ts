@@ -29,12 +29,13 @@ import {
   BROWSER_PROFILE_NAME_MESSAGE,
   BROWSER_REF_MESSAGE,
   BROWSER_REF_RE,
-  BrowserActFieldsDto,
+  BrowserActInputDto,
+  BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
 } from "@muzzle/protocol/browser-dto";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
-import { ID_SEGMENT_RE, NAVIGATE_URL_RE } from "@muzzle/protocol/wire-shapes";
+import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
   type CompileOptions,
   IsBoolean,
@@ -42,7 +43,6 @@ import {
   IsOptional,
   IsString,
   Matches,
-  MaxLength,
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
@@ -53,23 +53,18 @@ import { Tool } from ".";
 // --- shared DTO shapes (the Hub's op param DTOs import the same wire shapes) ---
 //
 // The browser_act contract itself (action whitelist, ref shape, coordinate
-// caps, text/key caps and the companion rule) is NOT declared here: ActDto
-// extends the shared @muzzle/protocol/browser-dto BrowserActFieldsDto, the
-// same contract the Hub's browser.act op params and the navigator's
-// control-API act body validate against, so the three surfaces cannot drift.
+// caps, text/key caps, the companion rule, the single-or-batch mode rule and
+// includeSnapshot) is NOT declared here: ActDto extends the shared
+// @muzzle/protocol/browser-dto BrowserActInputDto, the same contract the
+// Hub's browser.act op params and the navigator's control-API act body
+// validate against, so the three surfaces cannot drift. The navigate url
+// shape likewise lives in the shared BrowserNavigateFieldsDto.
 
 // The shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE — the navigator's
 // SESSION_ID_RE and the Hub ops DTOs import the same constant.
 const SESSION_ID_RE = ID_SEGMENT_RE;
 const SESSION_ID_MESSAGE =
   "sessionId must be 1-64 chars of letters, numbers, dots, dashes or underscores, starting with a letter or number";
-// https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
-// no C0 control characters or DEL (WHATWG URL parsing would silently strip
-// them, hiding malformed input instead of rejecting it). The shared
-// @muzzle/protocol/wire-shapes NAVIGATE_URL_RE.
-const HTTPS_URL_RE = NAVIGATE_URL_RE;
-const URL_MESSAGE =
-  "url must be an https:// URL without credentials, IPv6 literals or control characters";
 const SECRET_KEY_MESSAGE = `secretKey must be 1-${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
 const ROOT_MESSAGE = "arguments must be an object";
@@ -85,15 +80,10 @@ class SessionIdDto extends Validator {
   };
 }
 
-class NavigateDto extends Validator {
+class NavigateDto extends BrowserNavigateFieldsDto {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
-
-  @Matches(HTTPS_URL_RE, URL_MESSAGE)
-  @MaxLength(2048, URL_MESSAGE)
-  @IsString(URL_MESSAGE)
-  url: string;
 
   static override readonly validateOptions: CompileOptions = {
     ...STRICT_VALIDATE_OPTIONS,
@@ -103,13 +93,15 @@ class NavigateDto extends Validator {
 
 /**
  * `browser_act` input: the SHARED browser_act contract
- * (@muzzle/protocol/browser-dto BrowserActFieldsDto — action whitelist, ref
- * shape, coordinate caps, text/key caps and the companion rule) plus this
- * surface's sessionId. The companion rule runs inside the shared DTO, so a
- * missing/conflicting companion fails here with the shared message instead
- * of a late Hub/navigator error.
+ * (@muzzle/protocol/browser-dto BrowserActInputDto — action whitelist, ref
+ * shape, coordinate caps, text/key caps, the companion rule, the
+ * single-or-batch mode rule for actions[] and the opt-in includeSnapshot)
+ * plus this surface's sessionId. The companion and mode rules run inside the
+ * shared DTO, so a missing/conflicting companion or a mixed single+batch
+ * body fails here with the shared message instead of a late Hub/navigator
+ * error.
  */
-class ActDto extends BrowserActFieldsDto {
+class ActDto extends BrowserActInputDto {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
@@ -234,6 +226,15 @@ export class BrowserOpenTool extends Tool {
  * dialer is the single owner of port 443 + SSRF/public-IP enforcement on
  * every egress CONNECT (redirects and subresources included); a refused
  * CONNECT surfaces back as `not_allowed`.
+ *
+ * SpeedUp Phase 2 options: `waitUntil` ("load" default — backward-compatible;
+ * "domcontentloaded" opt-in resolves as soon as the HTML is parsed, without
+ * waiting for images/fonts/trackers — typically much faster on heavy pages)
+ * and `includeSnapshot` (opt-in, default false: the post-navigation snapshot
+ * rides in the result, bounded by the ops frame budget; a snapshot failure
+ * never fails the navigation — the result carries a structured
+ * `snapshotOmitted` reason instead). Keep includeSnapshot opt-in: large
+ * snapshots bloat agent context.
  */
 export class BrowserNavigateTool extends Tool {
   name = "browser_navigate";
@@ -244,7 +245,12 @@ export class BrowserNavigateTool extends Tool {
     "challenge state: {detected, kind} when an anti-bot interstitial is showing (cloudflare / anubis / " +
     "generic; kind null with detected true means the scan could not verify the page). " +
     "On a challenge page, take a browser_snapshot and complete the challenge with browser_act " +
-    "(e.g. click the Turnstile checkbox ref inside its iframe) instead of retrying the navigation.";
+    "(e.g. click the Turnstile checkbox ref inside its iframe) instead of retrying the navigation. " +
+    'Optional waitUntil: "load" (default, waits for all subresources) or "domcontentloaded" ' +
+    "(faster on heavy pages — resolves when the HTML is parsed, without waiting for images/fonts/trackers). " +
+    "Optional includeSnapshot: true (default false) also returns the post-navigation aria snapshot in the " +
+    "result, bounded by the ops frame budget — keep it opt-in because large snapshots bloat context; " +
+    "if the snapshot cannot be captured the result carries snapshotOmitted with a reason code instead of failing.";
   inputSchema = {
     type: "object",
     properties: {
@@ -253,6 +259,17 @@ export class BrowserNavigateTool extends Tool {
         type: "string",
         description: "https:// URL to navigate to",
       },
+      waitUntil: {
+        type: "string",
+        enum: ["load", "domcontentloaded"],
+        description:
+          'Optional navigation wait condition: "load" (default — waits for images/fonts/trackers) or "domcontentloaded" (faster on heavy pages — resolves when the HTML is parsed)',
+      },
+      includeSnapshot: {
+        type: "boolean",
+        description:
+          "Optional (default false): also return the post-navigation aria snapshot in the result, bounded by the ops frame budget. Keep opt-in — large snapshots bloat agent context. If the snapshot cannot be captured, the result carries snapshotOmitted with a reason code instead of failing the navigation.",
+      },
     },
     required: ["sessionId", "url"],
   };
@@ -260,8 +277,11 @@ export class BrowserNavigateTool extends Tool {
   async execute(input: unknown) {
     const validated = NavigateDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, url } = validated.value;
-    return await this.api.browserNavigate(sessionId, url);
+    const { sessionId, url, waitUntil, includeSnapshot } = validated.value;
+    return await this.api.browserNavigate(sessionId, url, {
+      ...(waitUntil !== undefined ? { waitUntil } : {}),
+      ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+    });
   }
 }
 
@@ -299,9 +319,9 @@ export class BrowserSnapshotTool extends Tool {
 }
 
 /**
- * `browser_act` — one whitelisted action: click/fill/type/press on a snapshot
- * ref, or click_at at viewport pixel coordinates. No arbitrary selectors, no
- * evaluate, no raw CDP.
+ * `browser_act` — one whitelisted action (click/fill/type/press on a snapshot
+ * ref, or click_at at viewport pixel coordinates), or a BATCH of actions in
+ * one call (SpeedUp Phase 2). No arbitrary selectors, no evaluate, no raw CDP.
  */
 export class BrowserActTool extends Tool {
   name = "browser_act";
@@ -323,7 +343,15 @@ export class BrowserActTool extends Tool {
     "A click-initiated navigation may still be in flight when urlChanged is read — " +
     "take a browser_snapshot to observe the result. " +
     "Use this to complete anti-bot challenges yourself (e.g. click the Turnstile " +
-    '"Verify you are human" checkbox) — there is no human-takeover flow.';
+    '"Verify you are human" checkbox) — there is no human-takeover flow. ' +
+    "BATCHED MODE: pass actions[] (an array of 1-16 action objects, each shaped like a single action: " +
+    "{action, ref?, text?, key?, x?, y?}) instead of the single-action fields — the actions execute in order " +
+    "in ONE round-trip and stop at the first error, dialog or popup; the result carries per-action statuses " +
+    "(actions: [{action, ok, code?, message?}]) plus the final page state, with ok:false and stoppedReason " +
+    "when the batch stopped early. actions[] cannot be combined with action/ref/text/key/x/y. " +
+    "Optional includeSnapshot: true (default false) also returns the bounded post-op snapshot in the result " +
+    "(snapshotOmitted with a reason code when it cannot be captured) — keep it opt-in because large " +
+    "snapshots bloat agent context.";
   inputSchema = {
     type: "object",
     properties: {
@@ -331,7 +359,8 @@ export class BrowserActTool extends Tool {
       action: {
         type: "string",
         enum: ["click", "fill", "type", "press", "click_at"],
-        description: "The action to perform",
+        description:
+          "The action to perform (single-action mode; mutually exclusive with actions[])",
       },
       ref: {
         type: "string",
@@ -356,15 +385,50 @@ export class BrowserActTool extends Tool {
         description:
           "Viewport pixel y coordinate for click_at (top-left origin); required for click_at only, must be inside the current viewport",
       },
+      actions: {
+        type: "array",
+        description:
+          "Batched mode (mutually exclusive with action/ref/text/key/x/y): 1-16 action objects executed in order in one round-trip, stopping at the first error, dialog or popup. Each item is shaped like a single action: {action, ref?, text?, key?, x?, y?} with the same companion rules (click needs ref; fill/type need ref+text; press needs ref+key; click_at needs x+y and no ref/text/key). The result carries per-action statuses plus the final page state.",
+        items: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["click", "fill", "type", "press", "click_at"],
+              description: "The action to perform",
+            },
+            ref: { type: "string", description: "Snapshot ref (click/fill/type/press)" },
+            text: { type: "string", description: "Text for fill/type" },
+            key: { type: "string", description: "Key name for press" },
+            x: { type: "integer", description: "Viewport x for click_at" },
+            y: { type: "integer", description: "Viewport y for click_at" },
+          },
+          required: ["action"],
+        },
+      },
+      includeSnapshot: {
+        type: "boolean",
+        description:
+          "Optional (default false): also return the bounded post-op aria snapshot in the result (snapshotOmitted with a reason code when it cannot be captured — never a failure of the action itself). Keep opt-in — large snapshots bloat agent context.",
+      },
     },
-    required: ["sessionId", "action"],
+    required: ["sessionId"],
   };
 
   async execute(input: unknown) {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, action, ref, text, key, x, y } = validated.value;
-    return await this.api.browserAct(sessionId, { action, ref, text, key, x, y });
+    const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot } = validated.value;
+    return await this.api.browserAct(sessionId, {
+      ...(action !== undefined ? { action } : {}),
+      ...(ref !== undefined ? { ref } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(key !== undefined ? { key } : {}),
+      ...(x !== undefined ? { x } : {}),
+      ...(y !== undefined ? { y } : {}),
+      ...(actions !== undefined ? { actions } : {}),
+      ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+    });
   }
 }
 

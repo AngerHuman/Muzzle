@@ -205,6 +205,8 @@ interface HarnessState {
   captureSelectors: string[];
   actions: string[];
   screenshotOptions: Array<Record<string, unknown>>;
+  /** The options object of every page.goto call (SpeedUp Phase 2 waitUntil). */
+  gotoOptions: Array<Record<string, unknown> | undefined>;
   pages: PageRuntime[];
   /** Hook run after each handle evaluate — used to simulate mid-fill
    *  navigation deterministically (T5). */
@@ -235,6 +237,7 @@ function makeHarness(spec: TicketPageSpec): Harness {
     captureSelectors: [],
     actions: [],
     screenshotOptions: [],
+    gotoOptions: [],
     pages: [],
   };
 
@@ -503,7 +506,8 @@ function makeHarness(spec: TicketPageSpec): Harness {
       },
       evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) =>
         runInCtx((pageRt.frames[0] as FrameRuntime).ctx, fn, arg),
-      goto: async (url: string) => {
+      goto: async (url: string, options?: Record<string, unknown>) => {
+        state.gotoOptions.push(options);
         pageSpec.url = url;
         const main = pageSpec.frames[0];
         if (main !== undefined) main.url = url;
@@ -1214,44 +1218,62 @@ describe("T9: act fill target gate", () => {
 // ---------------------------------------------------------------------------
 
 describe("T12: popups and JS dialogs", () => {
-  test("R2: a popup whose page event arrives AFTER the click promise settles is still adopted", async () => {
+  test("R2: a popup whose page event arrives AFTER the click promise settles is still adopted (non-blocking grace)", async () => {
     // Production ordering (regression R2): the context "page" event for a
     // target=_blank popup can be delivered after the click promise resolves.
     // The old code cleared actInProgress in act's finally immediately after
-    // the action, so the listener closed the late popup as spontaneous and
-    // the act result stranded a silent success on the old page. The
-    // settlement grace keeps the classification window open.
-    let harness: Harness;
-    harness = makeHarness({
+    // the action and then BLOCKED up to 500 ms in a poll loop so the listener
+    // classified the late popup correctly — every non-popup click paid the
+    // full wait. SpeedUp Phase 1 made the grace NON-BLOCKING: act() stamps
+    // session.popupGraceUntil and returns immediately; the listener queues a
+    // popup arriving within the window and the NEXT op adopts it.
+    const harness = makeHarness({
       url: "https://example.com/windows",
       frames: [
         { url: "https://example.com/windows", fields: [{ id: "link", matches: [], ref: "e1" }] },
       ],
-      onAction: (action) => {
-        if (action === "click") {
-          // Fire the page event ~50 ms AFTER the click promise settles.
-          setTimeout(() => {
-            harness.openPopup({
-              url: "https://example.com/windows/new",
-              title: "New Window",
-              frames: [{ url: "https://example.com/windows/new" }],
-              snapshotText: '- heading "New Window"',
-            });
-          }, 50);
-        }
-      },
     });
     configureBrowserLaunch({ launcher: async () => harness.browser });
     await openSession(openInput());
     try {
       const result = await act(SESSION, { action: "click", ref: "e1" });
-      // The act result reports the POPUP's URL — the late event was queued
-      // during the grace and adopted, not closed as spontaneous.
-      expect(result.url).toBe("https://example.com/windows/new");
-      expect(result.urlChanged).toBe(true);
-      // Subsequent ops work on the popup.
+      // act returned WITHOUT waiting out the grace — the click landed on the
+      // original page and no popup exists yet.
+      expect(result.url).toBe("https://example.com/windows");
+      expect(result.urlChanged).toBe(false);
+      // The late page event arrives now — after the action promise settled,
+      // inside the grace window act stamped. The listener must QUEUE it (not
+      // close it as spontaneous).
+      harness.openPopup({
+        url: "https://example.com/windows/new",
+        title: "New Window",
+        frames: [{ url: "https://example.com/windows/new" }],
+        snapshotText: '- heading "New Window"',
+      });
+      // The NEXT op adopts the queued popup instead of closing it.
       const snap = await snapshot(SESSION);
       expect(snap.snapshot).toContain("New Window");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("SpeedUp Phase 1: a click that opens no popup does not wait out the grace window", async () => {
+    // The old blocking waitForLatePopup polled the full 500 ms grace when no
+    // popup was queued; the non-blocking popupGraceUntil stamp returns
+    // immediately. The fake-browser click path takes milliseconds, so an
+    // elapsed time well under the grace proves the wait is gone.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [{ url: "https://example.com/", fields: [{ id: "btn", matches: [], ref: "e1" }] }],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const started = Date.now();
+      await act(SESSION, { action: "click", ref: "e1" });
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeLessThan(400);
     } finally {
       await closeSession(SESSION);
     }
@@ -1721,6 +1743,311 @@ describe("round-3 E38: snapshot reveal scan for injected passwords", () => {
       // No fill_secret ever ran — the scan is disarmed and pays nothing.
       const result = await snapshot(SESSION);
       expect(result.snapshot).toContain(PASSWORD);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SpeedUp Phase 1+2: navigate options, includeSnapshot, batched actions
+// ---------------------------------------------------------------------------
+
+describe("SpeedUp Phase 1+2: navigate options, includeSnapshot, batched actions", () => {
+  const basicSpec = (): TicketPageSpec => ({
+    url: "https://example.com/",
+    title: "Fake",
+    snapshotText: '- heading "Fake"\n- textbox "User" [ref=e1]',
+    frames: [
+      {
+        url: "https://example.com/",
+        fields: [
+          { id: "txt", matches: [], tag: "input", type: "text", ref: "e1" },
+          { id: "btn", matches: [], tag: "button", ref: "e2" },
+          { id: "date", matches: [], tag: "input", type: "date", ref: "e9" },
+        ],
+      },
+    ],
+  });
+
+  const makeSession = async (spec: TicketPageSpec, openOverrides: Record<string, unknown> = {}) => {
+    const harness = makeHarness(spec);
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput(openOverrides));
+    return harness;
+  };
+
+  test("navigate passes waitUntil to page.goto (default load, opt-in domcontentloaded)", async () => {
+    const harness = await makeSession(basicSpec());
+    try {
+      const first = await navigate(SESSION, "https://example.com/a");
+      expect(first.snapshot).toBeUndefined();
+      expect(first.snapshotOmitted).toBeUndefined();
+      expect(harness.state.gotoOptions[0]).toMatchObject({ waitUntil: "load" });
+      await navigate(SESSION, "https://example.com/b", { waitUntil: "domcontentloaded" });
+      expect(harness.state.gotoOptions[1]).toMatchObject({ waitUntil: "domcontentloaded" });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate includeSnapshot returns the bounded post-navigation snapshot", async () => {
+    await makeSession(basicSpec());
+    try {
+      const result = await navigate(SESSION, "https://example.com/", { includeSnapshot: true });
+      expect(result.url).toBe("https://example.com/");
+      expect(result.snapshot).toContain('- heading "Fake"');
+      expect(result.snapshotOmitted).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate includeSnapshot omits an over-budget snapshot without failing the navigation", async () => {
+    // A tiny per-result budget: the snapshot cannot fit next to the result
+    // wrapper, so it is omitted with a structured reason — the navigation
+    // itself still succeeds.
+    await makeSession(basicSpec(), { maxResultBytes: 100 });
+    try {
+      const result = await navigate(SESSION, "https://example.com/", { includeSnapshot: true });
+      expect(result.url).toBe("https://example.com/");
+      expect(result.title).toBe("Fake");
+      expect(result.snapshot).toBeUndefined();
+      expect(result.snapshotOmitted).toBe("snapshot_too_large");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act includeSnapshot returns the bounded post-op snapshot", async () => {
+    await makeSession(basicSpec());
+    try {
+      const result = await act(SESSION, { action: "click", ref: "e2", includeSnapshot: true });
+      expect(result.ok).toBe(true);
+      expect(result.snapshot).toContain('- heading "Fake"');
+      expect(result.snapshotOmitted).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act includeSnapshot omits a blocked snapshot without failing the action", async () => {
+    // A filled password mirrored into visible text blocks the snapshot
+    // (snapshot_blocked_sensitive) — the action itself still succeeds and
+    // the result carries the structured omission reason.
+    await makeSession({
+      url: "https://example.com/login",
+      title: "Login",
+      snapshotText: `- textbox "Password" [ref=e1]: ${PASSWORD}\n- text: "${PASSWORD}"`,
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [
+            passwordField("pw", { ref: "e1" }),
+            { id: "btn", matches: [], tag: "button", ref: "e2" },
+          ],
+          dom: [
+            domEl("input", [], { type: "password", value: PASSWORD }),
+            domEl("span", [domText(PASSWORD)]),
+          ],
+        },
+      ],
+    });
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      const result = await act(SESSION, { action: "click", ref: "e2", includeSnapshot: true });
+      expect(result.ok).toBe(true);
+      expect(result.snapshot).toBeUndefined();
+      expect(result.snapshotOmitted).toBe("snapshot_blocked_sensitive");
+      // No secret material in the result.
+      expect(JSON.stringify(result)).not.toContain(PASSWORD);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batched actions execute in order in one call with per-action statuses", async () => {
+    const harness = await makeSession(basicSpec());
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "fill", ref: "e1", text: "alice" },
+          { action: "press", ref: "e1", key: "Enter" },
+          { action: "click", ref: "e2" },
+        ],
+      });
+      expect(result.ok).toBe(true);
+      expect(result.stoppedReason).toBeUndefined();
+      expect(result.actions).toEqual([
+        { action: "fill", ok: true },
+        { action: "press", ok: true },
+        { action: "click", ok: true },
+      ]);
+      expect(result.url).toBe("https://example.com/");
+      expect(result.urlChanged).toBe(false);
+      // Every item ran through the same per-action path as single mode.
+      expect(harness.state.fillLog).toEqual([{ fieldId: "txt", value: "alice" }]);
+      expect(harness.state.actions).toEqual(["press", "click"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batched actions fail fast on a security refusal with per-action statuses", async () => {
+    const harness = await makeSession(basicSpec());
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "fill", ref: "e1", text: "alice" },
+          { action: "click", ref: "e9" }, // date input — native picker refusal
+          { action: "click", ref: "e2" }, // never executed
+        ],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stoppedReason).toBe("error");
+      expect(result.actions?.length).toBe(2);
+      expect(result.actions?.[0]).toEqual({ action: "fill", ok: true });
+      expect(result.actions?.[1]?.action).toBe("click");
+      expect(result.actions?.[1]?.ok).toBe(false);
+      expect(result.actions?.[1]?.code).toBe("act_native_control");
+      // The refused click never dispatched and the third item never ran.
+      expect(harness.state.actions).toEqual([]);
+      expect(harness.state.fillLog).toEqual([{ fieldId: "txt", value: "alice" }]);
+      expect(sessionCount()).toBe(1); // refused fast, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batched actions fail fast on a browser-chrome shortcut refusal", async () => {
+    const harness = await makeSession(basicSpec());
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "press", ref: "e1", key: "Control+t" },
+          { action: "click", ref: "e2" },
+        ],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stoppedReason).toBe("error");
+      expect(result.actions?.[0]?.code).toBe("act_native_shortcut");
+      expect(harness.state.actions).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batched actions fail fast on a JS dialog", async () => {
+    let harness: Harness;
+    harness = makeHarness({
+      ...basicSpec(),
+      onAction: (action, pageRt) => {
+        if (action === "click") harness.fireDialog(pageRt);
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "click", ref: "e2" },
+          { action: "click", ref: "e2" },
+        ],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stoppedReason).toBe("dialog");
+      expect(result.actions?.length).toBe(1);
+      expect(result.actions?.[0]?.ok).toBe(false);
+      expect(result.actions?.[0]?.code).toBe("act_dialog_auto_dismissed");
+      // The dialog was auto-dismissed; the second click never ran.
+      expect(harness.state.actions).toEqual(["click"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batched actions fail fast when an item opens a popup (and adopt it)", async () => {
+    let harness: Harness;
+    harness = makeHarness({
+      ...basicSpec(),
+      onAction: (action) => {
+        if (action === "click") {
+          harness.openPopup({
+            url: "https://example.com/new",
+            title: "New Window",
+            frames: [{ url: "https://example.com/new" }],
+            snapshotText: '- heading "New Window"',
+          });
+        }
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "click", ref: "e2" },
+          { action: "click", ref: "e2" },
+        ],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stoppedReason).toBe("popup");
+      expect(result.actions).toEqual([{ action: "click", ok: true }]);
+      // The popup was adopted — the final page state reports it.
+      expect(result.url).toBe("https://example.com/new");
+      expect(result.urlChanged).toBe(true);
+      // Only the first click dispatched.
+      expect(harness.state.actions).toEqual(["click"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("batched actions with includeSnapshot return the final bounded snapshot", async () => {
+    const harness = await makeSession(basicSpec());
+    try {
+      const result = await act(SESSION, {
+        actions: [
+          { action: "fill", ref: "e1", text: "alice" },
+          { action: "click", ref: "e2" },
+        ],
+        includeSnapshot: true,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.snapshot).toContain('- heading "Fake"');
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act re-checks the single-or-batch mode contract at runtime (fail-closed)", async () => {
+    const harness = await makeSession(basicSpec());
+    try {
+      await expect(
+        act(SESSION, { action: "click", ref: "e2", actions: [{ action: "click", ref: "e2" }] }),
+      ).rejects.toThrow("mutually exclusive");
+      await expect(act(SESSION, { actions: [] })).rejects.toThrow("non-empty");
+      await expect(act(SESSION, {})).rejects.toThrow("requires action or actions");
+      expect(harness.state.actions).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("single-action mode still throws on failure (strictly backward-compatible)", async () => {
+    const harness = await makeSession(basicSpec());
+    try {
+      const err = await act(SESSION, { action: "click", ref: "e9" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("act_native_control");
+      // No structured batch fields on the single-action path.
+      expect(harness.state.actions).toEqual([]);
     } finally {
       await closeSession(SESSION);
     }

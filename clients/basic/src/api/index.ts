@@ -59,8 +59,8 @@ export interface SecretListPaging {
 /** The action-only whitelist the Hub accepts on `browser.act`. */
 export type BrowserAction = "click" | "fill" | "type" | "press" | "click_at";
 
-/** `browser.act` params; companion fields are per-action (see the Hub DTO). */
-export interface BrowserActParams {
+/** One action of a batched `browser.act` call (SpeedUp Phase 2). */
+export interface BrowserActActionItem {
   action: BrowserAction;
   ref?: string;
   text?: string;
@@ -69,6 +69,27 @@ export interface BrowserActParams {
   x?: number;
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
+}
+
+/**
+ * `browser.act` params; companion fields are per-action (see the Hub DTO).
+ * Either a single action (`action` + companions — the pre-SpeedUp shape) or
+ * a batch (`actions[]`, mutually exclusive with the single-action fields),
+ * plus the opt-in `includeSnapshot` (SpeedUp Phase 2).
+ */
+export interface BrowserActParams {
+  action?: BrowserAction;
+  ref?: string;
+  text?: string;
+  key?: string;
+  /** Viewport pixel x coordinate (click_at only). */
+  x?: number;
+  /** Viewport pixel y coordinate (click_at only). */
+  y?: number;
+  /** SpeedUp Phase 2: batched actions, one round-trip, fail-fast. */
+  actions?: BrowserActActionItem[];
+  /** SpeedUp Phase 2: opt-in post-op snapshot in the result (default false). */
+  includeSnapshot?: boolean;
 }
 
 /**
@@ -117,6 +138,16 @@ export interface BrowserNavigateResult {
   challenge?: BrowserChallengeState;
   /** HTTP status of the main-frame response when available; absent on older Hubs. */
   httpStatus?: number;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): the bounded post-navigation
+   * snapshot; absent when not requested, on older Hubs, or when omitted.
+   */
+  snapshot?: string;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): structured reason the requested
+   * snapshot was omitted (a snapshot problem never fails the navigation).
+   */
+  snapshotOmitted?: string;
 }
 
 export interface BrowserSnapshotResult {
@@ -126,12 +157,31 @@ export interface BrowserSnapshotResult {
   challenge?: BrowserChallengeState;
 }
 
+/** One executed item of a batched `browser.act` call (SpeedUp Phase 2). */
+export interface BrowserActActionStatus {
+  action: BrowserAction;
+  ok: boolean;
+  code?: string;
+  message?: string;
+}
+
 export interface BrowserActResult {
   ok: boolean;
   /** Post-action page state (Phase 0 feedback); absent on older Hubs. */
   url?: string;
   title?: string | null;
   urlChanged?: boolean;
+  /**
+   * SpeedUp Phase 2 batch mode: per-action statuses of the executed items;
+   * absent in single-action mode and on older Hubs.
+   */
+  actions?: BrowserActActionStatus[];
+  /** SpeedUp Phase 2 batch mode: why the batch stopped early, when it did. */
+  stoppedReason?: "error" | "dialog" | "popup";
+  /** SpeedUp Phase 2 (includeSnapshot opt-in): the bounded post-op snapshot. */
+  snapshot?: string;
+  /** SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason. */
+  snapshotOmitted?: string;
 }
 
 export type BrowserFillStatus = "filled" | "no_form" | "challenge";
@@ -268,7 +318,11 @@ export abstract class Api {
   abstract browserOpen(params?: BrowserOpenParams): Promise<BrowserOpenResult>;
 
   /** `browser.navigate`: HTTPS URL shape validated Hub-side; port 443 + SSRF enforced by the exclave dialer. */
-  abstract browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult>;
+  abstract browserNavigate(
+    sessionId: string,
+    url: string,
+    options?: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean },
+  ): Promise<BrowserNavigateResult>;
 
   /** `browser.snapshot`: aria snapshot with `eN` refs, password values masked. */
   abstract browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult>;

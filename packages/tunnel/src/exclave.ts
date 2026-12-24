@@ -151,7 +151,7 @@ export interface ExclaveSession {
   start(): void;
   stop(code?: TunnelCloseCode, reason?: string): Promise<void>;
   /** Sends one encoded message on the current tunnel; false when there is no live tunnel. */
-  send(message: ExclaveOutboundMessage): boolean;
+  send(message: ExclaveOutboundMessage, encoded?: Uint8Array): boolean;
 }
 
 /** Upper bound for any renewal delay: the 32-bit setTimeout cap, not a policy choice. */
@@ -601,12 +601,12 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     return stopPromise;
   }
 
-  function send(message: ExclaveOutboundMessage): boolean {
+  function send(message: ExclaveOutboundMessage, encoded?: Uint8Array): boolean {
     // The phase gate is type-level (`ExclaveOutboundMessage`) plus the
     // session state: "connected" implies phase ready/draining, so no runtime
     // phase check is needed here.
     if (state !== "connected" || currentTunnel === null) return false;
-    return currentTunnel.send(message);
+    return currentTunnel.send(message, encoded);
   }
 
   return {

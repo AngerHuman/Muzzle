@@ -37,6 +37,7 @@ import {
   navigate,
   openSession,
   redactSnapshotValues,
+  remainingFlushGraceMs,
   restoreEditableContentPhase,
   runEditableContentPhase1,
   SCREENSHOT_TIMEOUT_MS,
@@ -881,5 +882,40 @@ describe("editable-content phase helpers (DRY #5)", () => {
       restoreEditableContentPhase(page, "bs_t", "hide", "stashK2", frames),
     ).resolves.toBeUndefined();
     expect(requests).toEqual([{ op: "restoreHidden", stashKey: "stashK2" }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SpeedUp Phase 2: idle-aware profile flush — remaining-grace math
+// ---------------------------------------------------------------------------
+
+describe("remainingFlushGraceMs (SpeedUp Phase 2 idle-aware profile flush)", () => {
+  const GRACE = 6_000;
+
+  test("an immediate close after the last mutation sleeps the full grace", () => {
+    const now = 1_000_000;
+    expect(remainingFlushGraceMs(now, now, GRACE)).toBe(GRACE);
+    expect(remainingFlushGraceMs(now, now + 1, GRACE)).toBe(GRACE - 1);
+  });
+
+  test("idle time since the last mutation counts toward the grace", () => {
+    const lastMutation = 1_000_000;
+    expect(remainingFlushGraceMs(lastMutation, lastMutation + 2_000, GRACE)).toBe(4_000);
+    expect(remainingFlushGraceMs(lastMutation, lastMutation + 5_999, GRACE)).toBe(1);
+  });
+
+  test("a session idle past the grace needs no sleep at all (never negative)", () => {
+    const lastMutation = 1_000_000;
+    expect(remainingFlushGraceMs(lastMutation, lastMutation + GRACE, GRACE)).toBe(0);
+    expect(remainingFlushGraceMs(lastMutation, lastMutation + 60_000, GRACE)).toBe(0);
+  });
+
+  test("never exceeds the configured grace, even with a future-dated mutation", () => {
+    const now = 1_000_000;
+    expect(remainingFlushGraceMs(now + 10_000, now, GRACE)).toBe(GRACE);
+  });
+
+  test("a zero grace always means no sleep", () => {
+    expect(remainingFlushGraceMs(0, 1_000_000, 0)).toBe(0);
   });
 });

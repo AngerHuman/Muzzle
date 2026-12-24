@@ -198,8 +198,15 @@ export interface Tunnel {
    * Encodes one message and writes it atomically; false when the socket is
    * gone or the backlog overflowed. Framing and partial-write handling stay
    * inside the kernel.
+   *
+   * `encoded` (SpeedUp Phase 1): optional pre-encoded wire bytes for THIS
+   * message, skipping the kernel's own encodeWireMessage call — a caller
+   * that already encoded the message (e.g. to measure the frame size before
+   * sending) passes its bytes here so the same message is never encoded
+   * twice. The bytes MUST come from encodeWireMessage(message) for the same
+   * message object; the kernel does not re-validate them.
    */
-  send(message: WireMessage): boolean;
+  send(message: WireMessage, encoded?: Uint8Array): boolean;
   /**
    * Single-consumer inbound stream of decoded messages; ends when the tunnel
    * closes. Consuming it twice is a programming error. Inbound is a bounded

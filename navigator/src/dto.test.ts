@@ -399,3 +399,70 @@ describe("EmptyBodyDto", () => {
     expect(EmptyBodyDto.validate({ extra: 1 }).ok).toBe(false);
   });
 });
+
+describe("ActDto SpeedUp Phase 2 fields (batched actions[] and includeSnapshot)", () => {
+  test("accepts a batched actions[] body (mutually exclusive with single-action fields)", () => {
+    const r = ActDto.validate({
+      actions: [
+        { action: "fill", ref: "e1", text: "alice" },
+        { action: "press", ref: "e1", key: "Enter" },
+      ],
+      includeSnapshot: true,
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.action).toBeUndefined();
+      expect(r.value.actions?.length).toBe(2);
+      expect(r.value.includeSnapshot).toBe(true);
+    }
+  });
+
+  test("rejects a body mixing action and actions[] (422 at the DTO)", () => {
+    expect(
+      ActDto.validate({ action: "click", ref: "e1", actions: [{ action: "click", ref: "e2" }] }).ok,
+    ).toBe(false);
+    expect(ActDto.validate({ actions: [{ action: "click", ref: "e1" }], ref: "e9" }).ok).toBe(
+      false,
+    );
+    expect(ActDto.validate({ actions: [] }).ok).toBe(false);
+    expect(ActDto.validate({}).ok).toBe(false);
+  });
+
+  test("rejects a batch item that violates the companion rule (422 at the DTO)", () => {
+    expect(ActDto.validate({ actions: [{ action: "fill", ref: "e1" }] }).ok).toBe(false);
+    expect(ActDto.validate({ actions: [{ action: "evaluate", ref: "e1" }] }).ok).toBe(false);
+  });
+
+  test("rejects a non-boolean includeSnapshot", () => {
+    expect(ActDto.validate({ action: "click", ref: "e1", includeSnapshot: "yes" }).ok).toBe(false);
+  });
+});
+
+describe("NavigateDto SpeedUp Phase 2 fields (waitUntil and includeSnapshot)", () => {
+  test("accepts the url alone (backward-compatible default)", () => {
+    const r = NavigateDto.validate({ url: "https://example.com/" });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.waitUntil).toBeUndefined();
+      expect(r.value.includeSnapshot).toBeUndefined();
+    }
+  });
+
+  test("accepts waitUntil load/domcontentloaded and includeSnapshot", () => {
+    expect(
+      NavigateDto.validate({ url: "https://example.com/", waitUntil: "domcontentloaded" }).ok,
+    ).toBe(true);
+    expect(NavigateDto.validate({ url: "https://example.com/", includeSnapshot: true }).ok).toBe(
+      true,
+    );
+  });
+
+  test("rejects networkidle and non-boolean includeSnapshot (422 at the DTO)", () => {
+    expect(NavigateDto.validate({ url: "https://example.com/", waitUntil: "networkidle" }).ok).toBe(
+      false,
+    );
+    expect(NavigateDto.validate({ url: "https://example.com/", includeSnapshot: 1 }).ok).toBe(
+      false,
+    );
+  });
+});

@@ -534,7 +534,16 @@ path, no hook needed.
 
 `browser.open` → `{sessionId}` (the egress grant rides only inside the
 internal op result — see "The grant and its lifecycle") ·
-`browser.navigate {sessionId, url}` → `{url, title, challenge}` ·
+`browser.navigate {sessionId, url, waitUntil?, includeSnapshot?}` →
+`{url, title, challenge, httpStatus?, snapshot?, snapshotOmitted?}` —
+SpeedUp Phase 2 options: `waitUntil` is `"load"` (default, backward-compatible)
+or `"domcontentloaded"` (opt-in faster mode that resolves when the HTML is
+parsed, without waiting for images/fonts/trackers; `networkidle` is
+deliberately not offered — it flakes on polling/WebSocket apps), and
+`includeSnapshot` (opt-in, default false) makes the bounded post-navigation
+aria snapshot ride in the result — a snapshot failure or an over-budget
+capture NEVER fails the navigation, the result carries a structured
+`snapshotOmitted` reason code instead ·
 `browser.snapshot {sessionId}` → aria snapshot with `eN` refs (main-frame
 refs may carry an `fN` prefix like `f1e12` after navigations/reloads;
 frame-qualified `fNeN` inside iframes — consumers must accept the `f?eN`
@@ -560,6 +569,26 @@ issue #150 — without it the humanized mouse moves over the widget but clicks
 never activate the checkbox). Trade-off: camoucore warns disabling COOP can
 potentially be detected by sophisticated WAFs; accepted deliberately (the
 warning is suppressed by `i_know_what_im_doing: true`) ·
+`browser.act {sessionId, actions: [...], includeSnapshot?}` — SpeedUp Phase 2
+BATCHED mode: 1-16 action objects (each shaped exactly like a single action
+with its companion rules) executed in order in ONE round-trip under one
+session lock, fail-fast on the first error, JS dialog or popup. `actions[]`
+is mutually exclusive with the single-action fields (`action`/`ref`/`text`/
+`key`/`x`/`y` — enforced identically by the shared DTO on every surface and
+re-checked at runtime navigator-side). Every item keeps ALL per-action safety
+checks (native-control fast refusal, hidden-checkbox fallback, fill gates,
+browser-chrome shortcut refusal, click_at viewport bounds, humanized input,
+session lock). The result carries per-action statuses of the executed items
+(`actions: [{action, ok, code?, message?}]`) plus the final page state;
+`ok: false` with `stoppedReason` (`"error"` / `"dialog"` / `"popup"`) when
+the batch stopped early — a well-formed batch answer is a successful op
+result carrying the statuses, NOT an op error (single-action failures still
+throw navigator-side and answer coded op errors, strictly
+backward-compatible). Items after a fail-fast stop are not executed ·
+`browser.act` also accepts opt-in `includeSnapshot: true` (default false) in
+both modes — the bounded post-op snapshot rides in the result
+(`snapshotOmitted` with a reason code when it cannot be captured; never a
+failure of the action itself).
 Native browser-UI inputs are refused FAST with structured codes instead of
 wedging for the full action timeout (round-3 findings E02/E04/E23):
 `press` with a browser-chrome shortcut (new/close tab or window, tab
@@ -629,23 +658,31 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                  | Args                                             | Returns                                                                                                                                                  |
-| --------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser_open`        | `{recordVideo?}`                                 | `{sessionId}`                                                                                                                                            |
-| `browser_navigate`    | `{sessionId, url}`                               | `{url, title, challenge?}`                                                                                                                               |
-| `browser_snapshot`    | `{sessionId}`                                    | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs — main-frame refs may carry an `fN` prefix after navigations)                                           |
-| `browser_act`         | `{sessionId, action, ref?, text?, key?, x?, y?}` | `{ok, url?, title?, urlChanged?}`                                                                                                                        |
-| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`           | `{filled, status?, challenge?}`                                                                                                                          |
-| `browser_screenshot`  | `{sessionId}`                                    | MCP `image` content block (JPEG) — artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise |
-| `browser_close`       | `{sessionId}`                                    | `{ok, recording?}` — metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                 |
+| Tool                  | Args                                                                          | Returns                                                                                                                                                  |
+| --------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_open`        | `{recordVideo?}`                                                              | `{sessionId}`                                                                                                                                            |
+| `browser_navigate`    | `{sessionId, url, waitUntil?, includeSnapshot?}`                              | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?}`                                                                                     |
+| `browser_snapshot`    | `{sessionId}`                                                                 | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs — main-frame refs may carry an `fN` prefix after navigations)                                           |
+| `browser_act`         | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?}`                                                                 |
+| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`                                        | `{filled, status?, challenge?}`                                                                                                                          |
+| `browser_screenshot`  | `{sessionId}`                                                                 | MCP `image` content block (JPEG) — artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise |
+| `browser_close`       | `{sessionId}`                                                                 | `{ok, recording?}` — metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                 |
 
 The `ref?`/`text?`/`key?`/`x?`/`y?` markers in the table above are conditional,
 not freely optional (the companion rule, enforced identically client-side and
 Hub-side): `browser_act` `click` requires `ref` and no `x`/`y`; `fill`/`type`
 require `ref`+`text`; `press` requires `ref`+`key`; `click_at` requires `x`+`y`
-with no `ref`/`text`/`key`. `browser_fill_secret`'s `ref` is optional but
+with no `ref`/`text`/`key`. `browser_act` takes exactly one of `action`
+(single-action mode) or `actions[]` (batched mode, 1-16 items, each with the
+same companion rules) — never both, never neither; `action` is therefore
+optional at the schema level and the mode rule runs in the shared DTO.
+`browser_fill_secret`'s `ref` is optional but
 requires `field` when present; without `ref` the fill targets the page's login
-form generically.
+form generically. `waitUntil` is `"load"` (default) or `"domcontentloaded"`;
+`includeSnapshot` is opt-in (default false) on `browser_navigate` and
+`browser_act` — keep it opt-in because large snapshots bloat agent context;
+when the capture fails or exceeds the ops frame budget the result carries
+`snapshotOmitted` with a structured reason code instead of failing the op.
 
 `recordVideo` and the close-time recording descriptor are specified in
 "Binary streaming Phase 1" below; recording retrieval is operator/admin-only
@@ -785,7 +822,8 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   anti-bot interstitial is showing). `human_required` is produced ONLY for
   secrets carrying MFA/TOTP material — there is no human-takeover flow; the
   agent completes challenge pages itself via `browser_act` on the snapshot
-  refs (the navigator launches with `humanize: true`, and iframe refs are
+  refs (the navigator launches with tuned `myuri` humanization
+  (SpeedUp Phase 1 — see "Browser iteration speed"), and iframe refs are
   frame-qualified `fNeN` — main-frame refs may carry an `fN` prefix after
   navigations too — so the Turnstile checkbox is clickable). When the
   widget is rendered but absent from the aria snapshot (closed shadow DOM /
@@ -795,6 +833,85 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   `disable_coop: true` (COOP off, so the cross-origin/OOPIF widget iframe is
   not process-isolated — see the `click_at` note above; WAF-detectability
   trade-off documented there).
+
+## Browser iteration speed (SpeedUp Phase 1 + Phase 2)
+
+Measured baseline (0.8.5, all browser MCP calls): persistent-profile
+`browser_close` slept a blind 6 s flush grace; every click/press paid a
+blocking 500 ms popup-settle poll; `myuri` defaults typed at ~125 ms/char with
+intentional typos; navigation waited for `"load"`; every navigate/act was
+followed by a separate `browser_snapshot` round-trip. Phase 1 + Phase 2 attack
+these without regressing the Round 2-5 reliability, security, durability or
+anti-bot stealth contracts:
+
+- **Tuned `myuri` humanization (Phase 1).** The launch passes
+  `humanize: { settings: ... }` (HUMANIZE_SETTINGS in `navigator/src/sessions.ts`)
+  instead of bare `true`: mouse `speedFactor 2.2`, overshoot only past 900 px
+  with a 10-25 ms dwell, scroll `speedFactor 2.0`, typing at 180 wpm with
+  `mistakeMultiplier 0` (no intentional typos/backspaces) and pauses at
+  0.2 rate / 0.3 length. Real Bezier mouse paths and a non-zero human cadence
+  are preserved on every channel — the Turnstile/WAF stealth contract
+  (synthetic instant input scores as a bot) is intact; `headless: "virtual"`
+  and `disable_coop: true` are unchanged.
+- **Non-blocking popup grace (Phase 1).** `act()` no longer blocks up to
+  500 ms in `waitForLatePopup` after every click/press. It stamps
+  `session.popupGraceUntil = now + 500 ms` and returns immediately; the
+  context `"page"` listener queues any popup arriving within the window
+  (round-2 regression R2 preserved) and the NEXT op adopts it via
+  `adoptPendingPopup`. Non-popup clicks pay 0 ms. Boundary (unchanged): a
+  popup arriving after the window is still closed as spontaneous.
+- **Merged click pre-check (Phase 1).** The native-picker fast refusal
+  (round-3 E23) and the hidden-checkbox synthetic fallback (round-5 finding 8)
+  used to cost two elementHandle resolutions + two evaluations per click; they
+  now run as ONE `inspectClickTarget` (one handle, one in-page evaluation).
+  Best-effort fall-through, refusal codes and the narrow fallback conditions
+  are unchanged.
+- **Parallel per-frame snapshot ops (Phase 1).** The per-frame
+  editable-content clear/scan/restore loops, the reveal scan and the challenge
+  scan run concurrently (`Promise.allSettled`) instead of sequentially.
+  Fail-closed semantics are preserved: every frame op SETTLES before any error
+  propagates (so a refusing frame can never leave a still-running clear
+  unrestored), and the first failure in frame order wins — deterministic error
+  semantics, per-frame isolation, same refusal codes.
+- **Single wire encode (Phase 1).** `clients/basic/src/api/tcp.ts` encoded
+  every op twice (once to measure the frame size, once inside the tunnel
+  kernel on send). The tunnel `send` chain now accepts the caller's
+  pre-encoded bytes (`send(message, encoded?)` through
+  `packages/tunnel` → the client channel façade), so each op is encoded
+  exactly once. Wire format and limits are unchanged.
+- **Idle-aware profile flush (Phase 2).** The clean persistent-profile close
+  used to sleep the blind 6 s `PROFILE_FLUSH_GRACE_MS`. The session now tracks
+  `lastMutationAt` (updated on every successful navigate/act/fill_secret) and
+  sleeps only `max(0, grace - idle)` (`remainingFlushGraceMs`) — Firefox's
+  ~5 s storage flush cadence runs from the last write, so agent think time and
+  snapshots already count toward it. An immediate close after a write still
+  gets the full window (durability invariant preserved); `page.close()` is
+  deliberately NOT called before `context.close()` on persistent contexts
+  (Playwright issue #24021: it can disrupt the final profile write sequence).
+  All Round 4/5 commit/revocation/lock invariants are unchanged.
+- **Configurable `waitUntil` (Phase 2).** `browser_navigate` accepts
+  `waitUntil: "load" | "domcontentloaded"` through the full path (shared DTO →
+  Hub → navigator → `page.goto`). DEFAULT IS `"load"` (backward-compatible):
+  the faster `"domcontentloaded"` default was NOT adopted because the full
+  reliability/error-page/Turnstile/e2e gates could not be re-verified against
+  it in this change — it stays opt-in. `networkidle` is deliberately not
+  offered.
+- **Opt-in `includeSnapshot` (Phase 2).** `browser_navigate` and `browser_act`
+  accept `includeSnapshot: true` (default false) — the post-op snapshot rides
+  in the result, saving a full MCP round-trip and LLM turn. It stays opt-in
+  because large snapshots bloat agent context (Playwright MCP issue #1304).
+  Bounded: the whole result object must fit the session's per-result budget
+  (derived from the ops frame cap), with a reserve for the wrapper delta — an
+  over-budget capture is omitted. OMISSION SHAPE: a snapshot failure or
+  oversized capture never fails the host op; the result carries
+  `snapshotOmitted` with a structured reason code (the snapshot pipeline's own
+  code, e.g. `snapshot_blocked_sensitive` / `snapshot_unredactable`,
+  `snapshot_too_large` for the budget, `snapshot_failed` as the generic
+  fallback). All redaction/reveal/editables gates run exactly as in a
+  standalone `browser_snapshot`.
+- **Batched `actions[]` on `browser_act` (Phase 2).** 1-16 whitelisted actions
+  in ONE MCP → Hub → Navigator round-trip (see "Agent-facing ops" above for
+  the semantics). Collapses multi-field form flows from N turns to 1.
 
 ## Verification
 
@@ -900,7 +1017,7 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   distinguishes `no_form` from `challenge` instead of answering a blind
   `{filled: []}`. The agent completes challenges itself in the same session
   (Turnstile checkbox via its frame-qualified `fNeN` ref; the launch runs
-  `humanize: true` and `disable_coop: true` — the latter keeps the
+  tuned `myuri` humanization (SpeedUp Phase 1) and `disable_coop: true` — the latter keeps the
   cross-origin Turnstile iframe in the same process group so `click_at`
   clicks register; Camoucat issue #150, ticket
   `bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74`) — human

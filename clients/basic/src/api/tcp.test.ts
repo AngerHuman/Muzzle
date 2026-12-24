@@ -7,7 +7,7 @@ import type {
 } from "@muzzle/protocol/sudo";
 import type { ExclaveOutboundMessage } from "@muzzle/tunnel/exclave";
 import type { Op } from "@muzzle/wire";
-import { ErrorMessage, OpResult } from "@muzzle/wire";
+import { ErrorMessage, encodeWireMessage, OpResult } from "@muzzle/wire";
 import type { Config } from "../config";
 import type {
   ExclaveEvent,
@@ -60,6 +60,8 @@ const APPROVED_RESULT: SudoRequestResult = {
 
 class FakeExclaveSession implements ExclaveSession {
   readonly sentOps: Op[] = [];
+  /** The pre-encoded bytes handed to send alongside each op (SpeedUp Phase 1). */
+  readonly sentEncoded: (Uint8Array | undefined)[] = [];
   currentState: ExclaveSessionState = "ready";
   sudoFlag = true;
   advertisedCapabilities = [
@@ -94,8 +96,9 @@ class FakeExclaveSession implements ExclaveSession {
   sudoEnabled(): boolean {
     return this.sudoFlag;
   }
-  send(message: ExclaveOutboundMessage): boolean {
+  send(message: ExclaveOutboundMessage, encoded?: Uint8Array): boolean {
     this.sentOps.push(message as Op);
+    this.sentEncoded.push(encoded);
     return true;
   }
   onMessage(callback: (answer: ExclaveOpAnswer) => void): void {
@@ -1561,6 +1564,136 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     const pending = api.browserAct("sess-1", { action: "click", ref: "e1" });
     answerResult(session, { ok: true, urlChanged: "yes" });
     await expect(pending).rejects.toThrow("malformed result");
+  });
+
+  test("SpeedUp Phase 1: the op is encoded ONCE — send receives the pre-encoded bytes", async () => {
+    // The TcpApi encodes the op to prove schema validity and measure the
+    // frame size, then hands THOSE bytes to session.send so the tunnel
+    // kernel never encodes the same op a second time.
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    const op = session.lastOp();
+    const encoded = session.sentEncoded.at(-1);
+    expect(encoded).toBeDefined();
+    // The handed bytes are exactly encodeWireMessage(op) for the sent op.
+    expect(encoded).toEqual(encodeWireMessage(op));
+    answerResult(session, { ok: true });
+    await expect(pending).resolves.toEqual({ ok: true });
+  });
+
+  test("SpeedUp Phase 2: browserAct sends a batched actions[] and includeSnapshot", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", {
+      actions: [
+        { action: "fill", ref: "e1", text: "alice" },
+        { action: "press", ref: "e1", key: "Enter" },
+      ],
+      includeSnapshot: true,
+    });
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.act");
+    expect(op.params).toEqual({
+      sessionId: "sess-1",
+      actions: [
+        { action: "fill", ref: "e1", text: "alice" },
+        { action: "press", ref: "e1", key: "Enter" },
+      ],
+      includeSnapshot: true,
+    });
+    expect(op.params).not.toHaveProperty("action");
+    answerResult(session, {
+      ok: true,
+      url: "https://login.test/",
+      title: "t",
+      urlChanged: false,
+      actions: [
+        { action: "fill", ok: true },
+        { action: "press", ok: true },
+      ],
+      snapshot: '- heading "Fake"',
+    });
+    await expect(pending).resolves.toEqual({
+      ok: true,
+      url: "https://login.test/",
+      title: "t",
+      urlChanged: false,
+      actions: [
+        { action: "fill", ok: true },
+        { action: "press", ok: true },
+      ],
+      snapshot: '- heading "Fake"',
+    });
+  });
+
+  test("SpeedUp Phase 2: browserAct parses a fail-fast batch answer", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", {
+      actions: [
+        { action: "click", ref: "e1" },
+        { action: "click", ref: "e2" },
+      ],
+    });
+    answerResult(session, {
+      ok: false,
+      url: "https://login.test/",
+      title: "t",
+      urlChanged: false,
+      actions: [{ action: "click", ok: false, code: "act_native_control", message: "refused" }],
+      stoppedReason: "error",
+      snapshotOmitted: "snapshot_too_large",
+    });
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      url: "https://login.test/",
+      title: "t",
+      urlChanged: false,
+      actions: [{ action: "click", ok: false, code: "act_native_control", message: "refused" }],
+      stoppedReason: "error",
+      snapshotOmitted: "snapshot_too_large",
+    });
+  });
+
+  test("SpeedUp Phase 2: browserNavigate sends waitUntil/includeSnapshot and parses the snapshot", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserNavigate("sess-1", "https://login.test/", {
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+    });
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.navigate");
+    expect(op.params).toEqual({
+      sessionId: "sess-1",
+      url: "https://login.test/",
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+    });
+    answerResult(session, {
+      url: "https://login.test/",
+      title: "t",
+      snapshot: '- heading "Fake"',
+    });
+    await expect(pending).resolves.toEqual({
+      url: "https://login.test/",
+      title: "t",
+      snapshot: '- heading "Fake"',
+    });
+  });
+
+  test("SpeedUp Phase 2: browserNavigate parses a structured snapshot omission", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserNavigate("sess-1", "https://login.test/", {
+      includeSnapshot: true,
+    });
+    answerResult(session, {
+      url: "https://login.test/",
+      title: "t",
+      snapshotOmitted: "snapshot_too_large",
+    });
+    await expect(pending).resolves.toEqual({
+      url: "https://login.test/",
+      title: "t",
+      snapshotOmitted: "snapshot_too_large",
+    });
   });
 
   test("browserNavigate passes the challenge state and httpStatus through", async () => {

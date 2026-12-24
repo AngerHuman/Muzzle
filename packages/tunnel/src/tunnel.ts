@@ -397,14 +397,21 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     );
   }
 
-  function send(message: WireMessage): boolean {
+  function send(message: WireMessage, encoded?: Uint8Array): boolean {
     if (state !== "open") return false;
     let bytes: Uint8Array;
-    try {
-      bytes = encodeWireMessage(message);
-    } catch (err) {
-      failEncode(err);
-      return false;
+    if (encoded !== undefined) {
+      // SpeedUp Phase 1: the caller already encoded this exact message (e.g.
+      // to measure the frame size before sending) — write its bytes instead
+      // of encoding the same message a second time.
+      bytes = encoded;
+    } else {
+      try {
+        bytes = encodeWireMessage(message);
+      } catch (err) {
+        failEncode(err);
+        return false;
+      }
     }
     if (!writer.write(bytes)) {
       // A cap overflow is a slow consumer (1009); a dead socket is a transport

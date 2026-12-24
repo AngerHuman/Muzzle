@@ -52,6 +52,8 @@ import {
   ApiRateLimitedError,
   ApiTransportError,
   assertValidField,
+  type BrowserActActionStatus,
+  type BrowserAction,
   type BrowserActParams,
   type BrowserActResult,
   type BrowserChallengeState,
@@ -356,10 +358,21 @@ export class TcpApi extends Api implements UpdateTransport {
     };
   }
 
-  async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
+  async browserNavigate(
+    sessionId: string,
+    url: string,
+    options: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean } = {},
+  ): Promise<BrowserNavigateResult> {
     const result = await this.request(
       "browser.navigate",
-      { sessionId, url },
+      {
+        sessionId,
+        url,
+        ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+        ...(options.includeSnapshot !== undefined
+          ? { includeSnapshot: options.includeSnapshot }
+          : {}),
+      },
       { timeoutMs: BROWSER_OP_TIMEOUT_MS },
     );
     return readBrowserNavigateResult(result);
@@ -375,12 +388,17 @@ export class TcpApi extends Api implements UpdateTransport {
   }
 
   async browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult> {
-    const opParams: Record<string, unknown> = { sessionId, action: params.action };
+    const opParams: Record<string, unknown> = { sessionId };
+    if (params.action !== undefined) opParams.action = params.action;
     if (params.ref !== undefined) opParams.ref = params.ref;
     if (params.text !== undefined) opParams.text = params.text;
     if (params.key !== undefined) opParams.key = params.key;
     if (params.x !== undefined) opParams.x = params.x;
     if (params.y !== undefined) opParams.y = params.y;
+    // SpeedUp Phase 2: batched actions[] and the opt-in includeSnapshot ride
+    // the same op (one round-trip for many actions).
+    if (params.actions !== undefined) opParams.actions = params.actions;
+    if (params.includeSnapshot !== undefined) opParams.includeSnapshot = params.includeSnapshot;
     const result = await this.request("browser.act", opParams, {
       timeoutMs: BROWSER_OP_TIMEOUT_MS,
     });
@@ -642,9 +660,10 @@ export class TcpApi extends Api implements UpdateTransport {
       ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     });
     // Encode once here: the wire bytes prove the op is schema-valid before it
-    // ever reaches the tunnel (the tunnel re-encodes on send), and the frame
-    // size is measured from them so an oversized op is denied with the
-    // advertised limit.
+    // ever reaches the tunnel AND are handed to session.send below, so the
+    // same op is never encoded twice (SpeedUp Phase 1 — the tunnel kernel
+    // writes these bytes instead of re-encoding). The frame size is measured
+    // from them so an oversized op is denied with the advertised limit.
     let encoded: Uint8Array;
     try {
       encoded = encodeWireMessage(op);
@@ -672,7 +691,9 @@ export class TcpApi extends Api implements UpdateTransport {
 
       this.pending.set(opId, { resolve, reject, timer });
 
-      if (!this.session.send(op)) {
+      // Hand the already-encoded bytes to the tunnel so the op is not
+      // encoded a second time inside the kernel (SpeedUp Phase 1).
+      if (!this.session.send(op, encoded)) {
         clearTimeout(timer);
         this.pending.delete(opId);
         reject(new ApiTransportError("muzzle: exclave session lost (send failed)"));
@@ -1039,17 +1060,28 @@ class BrowserNavigateResultDto extends Validator {
   @IsInt()
   @IsOptional()
   httpStatus?: number;
+
+  // SpeedUp Phase 2 (includeSnapshot opt-in): optional for version skew.
+  @IsString()
+  @IsOptional()
+  snapshot?: string;
+
+  @IsString()
+  @IsOptional()
+  snapshotOmitted?: string;
 }
 
 function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
   const parsed = BrowserNavigateResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("navigate", parsed.issues);
-  const { url, title, challenge, httpStatus } = parsed.value;
+  const { url, title, challenge, httpStatus, snapshot, snapshotOmitted } = parsed.value;
   return {
     url,
     title,
     ...(challenge !== undefined ? { challenge } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(snapshot !== undefined ? { snapshot } : {}),
+    ...(snapshotOmitted !== undefined ? { snapshotOmitted } : {}),
   };
 }
 
@@ -1074,6 +1106,24 @@ function readBrowserSnapshotResult(result: Record<string, unknown>): BrowserSnap
   };
 }
 
+/** One executed item of a batched act result (SpeedUp Phase 2). */
+class BrowserActActionStatusDto extends Validator {
+  @IsIn(["click", "fill", "type", "press", "click_at"])
+  @IsString()
+  action: BrowserAction;
+
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  @IsOptional()
+  code?: string;
+
+  @IsString()
+  @IsOptional()
+  message?: string;
+}
+
 class BrowserActResultDto extends Validator {
   @IsBoolean()
   ok: boolean;
@@ -1093,16 +1143,40 @@ class BrowserActResultDto extends Validator {
   @IsBoolean()
   @IsOptional()
   urlChanged?: boolean;
+
+  // SpeedUp Phase 2 batch mode: optional for version skew (single-action
+  // answers never carry these); when present they must be well-formed.
+  @IsArrayOf(() => BrowserActActionStatusDto)
+  @IsOptional()
+  actions?: BrowserActActionStatus[];
+
+  @IsIn(["error", "dialog", "popup"])
+  @IsString()
+  @IsOptional()
+  stoppedReason?: "error" | "dialog" | "popup";
+
+  @IsString()
+  @IsOptional()
+  snapshot?: string;
+
+  @IsString()
+  @IsOptional()
+  snapshotOmitted?: string;
 }
 
 function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
   const parsed = BrowserActResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("act", parsed.issues);
-  const { ok, url, title, urlChanged } = parsed.value;
+  const { ok, url, title, urlChanged, actions, stoppedReason, snapshot, snapshotOmitted } =
+    parsed.value;
   const out: BrowserActResult = { ok };
   if (url !== undefined) out.url = url;
   if (title !== undefined) out.title = title;
   if (urlChanged !== undefined) out.urlChanged = urlChanged;
+  if (actions !== undefined) out.actions = actions;
+  if (stoppedReason !== undefined) out.stoppedReason = stoppedReason;
+  if (snapshot !== undefined) out.snapshot = snapshot;
+  if (snapshotOmitted !== undefined) out.snapshotOmitted = snapshotOmitted;
   return out;
 }
 

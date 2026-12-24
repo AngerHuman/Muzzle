@@ -22,7 +22,8 @@
 import type { Database } from "bun:sqlite";
 import {
   BROWSER_REF_RE,
-  BrowserActFieldsDto,
+  BrowserActInputDto,
+  BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
 } from "@muzzle/protocol/browser-dto";
@@ -31,14 +32,13 @@ import {
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
 import { OPS_METHOD_NAMES, type OpsMethodName } from "@muzzle/protocol/vocabulary";
-import { ID_SEGMENT_RE, NAVIGATE_URL_RE } from "@muzzle/protocol/wire-shapes";
+import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
   IsBoolean,
   IsIn,
   IsOptional,
   IsString,
   Matches,
-  MaxLength,
   STRICT_VALIDATE_OPTIONS,
   Transform,
   Validator,
@@ -151,12 +151,10 @@ export const CODE_MESSAGES: Record<BrowserErrorCode, string> = BROWSER_ERROR_MES
 // a leading dot would make "."/".." valid ids. Minted session ids (bs_<uuid>)
 // start alphanumeric.
 const SESSION_ID_RE = ID_SEGMENT_RE;
-// https://host[:port][/path][?query][#frag] — no credentials, no whitespace,
-// no C0 control characters or DEL (WHATWG URL parsing would silently strip
-// them, hiding malformed input instead of rejecting it). The shared
-// @muzzle/protocol/wire-shapes NAVIGATE_URL_RE — the exclave client tool and
-// the navigator control DTO import the same constant.
-const HTTPS_URL_RE = NAVIGATE_URL_RE;
+// The https URL shape itself is NOT re-declared here: NavigateParamsDto
+// extends the shared @muzzle/protocol/browser-dto BrowserNavigateFieldsDto,
+// which owns the url constraint (the shared wire-shapes NAVIGATE_URL_RE) so
+// the Hub, the exclave client tool and the navigator control DTO cannot drift.
 
 class SessionParamsDto extends Validator {
   @Matches(SESSION_ID_RE)
@@ -184,28 +182,30 @@ class ProfilesListParamsDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-class NavigateParamsDto extends Validator {
+/**
+ * `browser.navigate` params: the SHARED browser_navigate contract
+ * (@muzzle/protocol/browser-dto BrowserNavigateFieldsDto — the https URL
+ * shape plus the SpeedUp Phase 2 options: optional waitUntil ("load"
+ * default / "domcontentloaded" opt-in) and opt-in includeSnapshot) plus this
+ * surface's sessionId, so the Hub and the exclave client tool cannot drift.
+ */
+class NavigateParamsDto extends BrowserNavigateFieldsDto {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
-
-  @Matches(HTTPS_URL_RE)
-  @MaxLength(2048)
-  @IsString()
-  url: string;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /**
  * `browser.act` params: the SHARED browser_act contract
- * (@muzzle/protocol/browser-dto BrowserActFieldsDto — action whitelist, ref
- * shape, coordinate caps, text/key caps and the companion rule) plus this
- * surface's sessionId. The companion rule runs inside the shared DTO, so a
- * missing/conflicting companion answers bad_request here instead of reaching
- * the navigator (which enforces the same contract on its control DTO).
+ * (@muzzle/protocol/browser-dto BrowserActInputDto — action whitelist, ref
+ * shape, coordinate caps, text/key caps, the companion rule, the
+ * single-or-batch mode rule for actions[] and the opt-in includeSnapshot)
+ * plus this surface's sessionId. The companion and mode rules run inside the
+ * shared DTO, so a missing/conflicting companion or a mixed single+batch
+ * body answers bad_request here instead of reaching the navigator (which
+ * enforces the same contract on its control DTO).
  */
-class ActParamsDto extends BrowserActFieldsDto {
+class ActParamsDto extends BrowserActInputDto {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;
@@ -557,7 +557,7 @@ function buildMethods(
     "browser.navigate": async (_db, ctx) => {
       const params = NavigateParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
-      const { sessionId, url } = params.value;
+      const { sessionId, url, waitUntil, includeSnapshot } = params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       // Hub-side shape check BEFORE the navigator ever sees the URL: a
@@ -570,7 +570,12 @@ function buildMethods(
         return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "url" });
       }
       try {
-        const result = await service.navigator.navigate(sessionId, url);
+        // SpeedUp Phase 2: optional waitUntil (default "load" navigator-side,
+        // backward-compatible) and opt-in includeSnapshot ride the request.
+        const result = await service.navigator.navigate(sessionId, url, {
+          ...(waitUntil !== undefined ? { waitUntil } : {}),
+          ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+        });
         // The final URL after redirects must be a well-formed HTTPS URL. No
         // host allowlist and no port check is enforced on redirect targets —
         // a redirect to another host or port is followed, and every egress
@@ -593,6 +598,12 @@ function buildMethods(
           // Round-5 finding 9: surface the HTTP status so the agent can
           // distinguish an error page (4xx/5xx) from a normal page.
           ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+          // SpeedUp Phase 2: opt-in includeSnapshot pass-through — the
+          // bounded snapshot or its structured omission reason.
+          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          ...(result.snapshotOmitted !== undefined
+            ? { snapshotOmitted: result.snapshotOmitted }
+            : {}),
         });
       } catch (error) {
         return failOp(ctx, gate.session, error);
@@ -629,7 +640,7 @@ function buildMethods(
     "browser.act": async (_db, ctx) => {
       const params = ActParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
-      const { sessionId, action, ref, text, key, x, y } = params.value;
+      const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot } = params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       try {
@@ -637,15 +648,37 @@ function buildMethods(
         // they ride the op params to the navigator like ref/text/key do, and
         // browser.act records no audit row (metadata-only audit conventions
         // unchanged: coordinates are not secrets and never reach a log row).
-        const result = await service.navigator.act(sessionId, { action, ref, text, key, x, y });
+        // SpeedUp Phase 2: a batched actions[] rides the same op (one
+        // round-trip for many actions); includeSnapshot is opt-in.
+        const result = await service.navigator.act(sessionId, {
+          ...(action !== undefined ? { action } : {}),
+          ...(ref !== undefined ? { ref } : {}),
+          ...(text !== undefined ? { text } : {}),
+          ...(key !== undefined ? { key } : {}),
+          ...(x !== undefined ? { x } : {}),
+          ...(y !== undefined ? { y } : {}),
+          ...(actions !== undefined ? { actions } : {}),
+          ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+        });
         service.touch(gate.session);
         // Post-action page state (Phase 0 feedback) instead of a bare
         // {ok:true}: the agent can see whether the action navigated.
+        // SpeedUp Phase 2 batch mode: the navigator answers a well-formed
+        // result with per-action statuses (ok false when the batch stopped
+        // early) — passed through as a successful op result so the agent
+        // sees exactly which item failed and why; single-action failures
+        // still throw navigator-side and answer a coded op error below.
         return sendOk(ctx.conn, ctx.opId, {
-          ok: true,
+          ok: result.ok,
           url: result.url,
           title: result.title,
           urlChanged: result.urlChanged,
+          ...(result.actions !== undefined ? { actions: result.actions } : {}),
+          ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
+          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          ...(result.snapshotOmitted !== undefined
+            ? { snapshotOmitted: result.snapshotOmitted }
+            : {}),
         });
       } catch (error) {
         return failOp(ctx, gate.session, error);

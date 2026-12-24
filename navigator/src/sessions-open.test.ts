@@ -29,6 +29,7 @@ import {
   closeSession,
   configureBrowserLaunch,
   fillSecret,
+  HUMANIZE_SETTINGS,
   killAll,
   NavigatorError,
   navigate,
@@ -773,7 +774,7 @@ describe("revokeStaleHubSessions", () => {
 // ---------------------------------------------------------------------------
 
 describe("browser launch options", () => {
-  test('openSession launches with headless: "virtual" (per-session Xvfb), humanize: true and disable_coop: true (Turnstile OOPIF click workaround)', async () => {
+  test('openSession launches with headless: "virtual" (per-session Xvfb), tuned myuri humanize settings and disable_coop: true (Turnstile OOPIF click workaround)', async () => {
     const controls: FakeBrowserControls = {
       browserClosed: false,
       contextClosed: false,
@@ -797,10 +798,23 @@ describe("browser launch options", () => {
       // The virtual-display launch: the launcher starts a per-session Xvfb
       // in the supervisor process and runs the browser headed on it.
       expect(options.headless).toBe("virtual");
-      // humanize: true — myuri human-like input on every channel (mouse
-      // paths/clicks, typing, scroll), driver-side. This is what lets the
-      // agent click challenge checkboxes (Cloudflare Turnstile) itself.
-      expect(options.humanize).toBe(true);
+      // humanize — myuri human-like input on every channel (mouse
+      // paths/clicks, typing, scroll), driver-side, with the tuned SpeedUp
+      // Phase 1 settings (HUMANIZE_SETTINGS): still real Bezier paths and
+      // human cadence (the stealth contract — this is what lets the agent
+      // click challenge checkboxes like Cloudflare Turnstile itself), but
+      // faster and without intentional typos.
+      expect(options.humanize).toEqual(HUMANIZE_SETTINGS);
+      // The tuned settings keep humanized input present on every channel
+      // while cutting the default cadence roughly in half or better.
+      const settings = (options.humanize as { settings: Record<string, unknown> }).settings;
+      expect(settings.mouse).toEqual({ speedFactor: 2.2 });
+      expect(settings.scroll).toEqual({ speedFactor: 2.0 });
+      expect(settings.typing).toEqual({
+        wpm: 180,
+        mistakeMultiplier: 0,
+        pauses: { rate: 0.2, length: 0.3 },
+      });
       // disable_coop: true — Camoucat sets
       // browser.tabs.remote.useCrossOriginOpenerPolicy=false so synthetic
       // mouse clicks land in cross-origin/OOPIF iframes (the Turnstile
@@ -1792,6 +1806,7 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     try {
       const result = await act(SESSION, { action: "click", ref: "e5" });
       expect(result).toEqual({
+        ok: true,
         url: "https://example.com/after",
         title: "After",
         urlChanged: true,
@@ -1829,6 +1844,7 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
       const result = await act(SESSION, { action: "click_at", x: 350, y: 175 });
       expect(state.mouseClicks).toEqual([[350, 175]]);
       expect(result).toEqual({
+        ok: true,
         url: "https://example.com/challenge",
         title: "Verified",
         urlChanged: false,
