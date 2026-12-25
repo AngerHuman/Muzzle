@@ -35,6 +35,7 @@ COPY packages/validator/src ./packages/validator/src
 COPY packages/protocol/src ./packages/protocol/src
 COPY clients/basic/src/egress ./clients/basic/src/egress
 COPY e2e/browser/exclave-agent.ts ./e2e/browser/exclave-agent.ts
+COPY e2e/browser/grant-file.ts ./e2e/browser/grant-file.ts
 COPY e2e/browser/target ./e2e/browser/target
 
 # No CMD: services override the command, e.g.
