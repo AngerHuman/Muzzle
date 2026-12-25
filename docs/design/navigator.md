@@ -321,9 +321,13 @@ tool. The token never appears in MCP responses, audit rows or logs.
 
 One browser session per exclave by default: `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`
 defaults to **1** and the global cap `MUZZLE_BROWSER_MAX_SESSIONS` to **2**,
-sized against the compose navigator `mem_limit: 6g` (worst-case budget 2 GB
-per Camoucat+Firefox session x 2 + 2 GB headroom) so the defaults cannot
-OOM-kill the navigator and every session at once.
+sized against the compose navigator `mem_limit` (default `6g`, override with
+`MUZZLE_NAVIGATOR_MEM_LIMIT`) using the shared formula in
+`@muzzle/protocol/vocabulary` (`navigatorMemoryBytes`): worst-case 2 GB per
+Camoucat+Firefox session x the cap + 2 GB runtime headroom — cap 2 => 6g,
+cap 3 => 8g — so the defaults cannot OOM-kill the navigator and every
+session at once. `scripts/check-compose.ts` (CI: `bun run check:compose`)
+asserts the rendered compose limits match this formula.
 
 Because a live session holds page state (cookies, filled credentials) that
 was resolved under the policy and credentials in effect at open time, any
@@ -430,10 +434,12 @@ path, no hook needed.
   from ops-window throttling — which keeps the generic "Operation rate limit
   exceeded." text and its `retryAfterMs`. The cap texts never name another
   session's id, profile, page or content. The defaults are sized so they
-  cannot OOM the compose navigator `mem_limit: 6g`: worst-case budget 2 GB
-  per Camoucat+Firefox session x the global cap 2 + 2 GB runtime headroom).
-  Operators raising the caps MUST raise `mem_limit` accordingly (~2 GB per
-  session + headroom).
+  cannot OOM the compose navigator `mem_limit` (default `6g`): worst-case
+  budget 2 GB per Camoucat+Firefox session x the global cap 2 + 2 GB runtime
+  headroom, per the shared `navigatorMemoryBytes` formula in
+  `@muzzle/protocol/vocabulary`). Operators raising the caps MUST raise
+  `mem_limit` accordingly — set `MUZZLE_NAVIGATOR_MEM_LIMIT` to the computed
+  `navigatorMemoryBytes(cap)` value (~2 GB per session + headroom).
 - **`markTerminated` best-effort close**: when a session is marked terminated,
   the Hub best-effort closes the navigator context so cookies do not outlive
   termination (the close also revokes the ingress pool).
@@ -506,10 +512,15 @@ path, no hook needed.
   target-type check), so no navigator operation can navigate between
   validation and fill, and a page-initiated navigation fails the second
   check closed.
-- **Container hardening**: `shm_size: 1gb` (Firefox breaks with the
-  64m default), `mem_limit: 6g`, `pids_limit: 512`, `cap_drop: ALL` (only
-  NET_ADMIN survives for the entrypoint), `security_opt: no-new-privileges`,
-  `read_only: true` on the navigator service.
+- **Container hardening**: `shm_size` (default `1gb`, override
+  `MUZZLE_NAVIGATOR_SHM_SIZE` — Firefox breaks with the 64m default),
+  `mem_limit` (default `6g`, override `MUZZLE_NAVIGATOR_MEM_LIMIT` — derived
+  from `MUZZLE_BROWSER_MAX_SESSIONS` via the shared `navigatorMemoryBytes`
+  formula: cap x 2 GB + 2 GB headroom), `pids_limit` (default `512`, override
+  `MUZZLE_NAVIGATOR_PIDS_LIMIT`), `cap_drop: ALL` (only NET_ADMIN survives
+  for the entrypoint), `security_opt: no-new-privileges`, `read_only: true`
+  on the navigator service. The defaults and the formula are enforced in CI
+  by `scripts/check-compose.ts` (`bun run check:compose`).
 - **Read-only cache/fpgen mounts**: the Camoucat cache and fpgen
   model are mounted `:ro` (kernel-enforced EROFS). Writable runtime paths
   (fontconfig cache, temp profiles, browser home, wrapper runtime dir, secure
