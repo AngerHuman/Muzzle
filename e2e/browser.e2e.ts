@@ -2368,6 +2368,21 @@ test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and red
       expect(fullText).toContain(`[ref=${ref}]`);
     }
 
+    // Act on a ref returned by the INTERACTIVE snapshot: refs stay
+    // actionable (fill the username textbox). This must run before any
+    // later navigation (modeOnlyNav/navIncluded below), which reloads the
+    // page and invalidates the refs captured here (stale-ref fast-refusal).
+    const userRef = /textbox[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(interactiveText)?.[1];
+    expect(userRef).toBeDefined();
+    const fillAct = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "fill",
+      ref: userRef,
+      text: "alice",
+    });
+    ctx.opResponses.push(fillAct.raw);
+    expect(fillAct.ok, fillAct.raw).toBe(true);
+
     // Compact mode keeps the static content but still carries the refs.
     const compact = await callOp(ctx.conn, "browser.snapshot", {
       sessionId: sid,
@@ -2420,19 +2435,6 @@ test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and red
     ctx.opResponses.push(badNav.raw);
     expect(badNav.ok).toBe(false);
     expect(badNav.code).toBe("bad_request");
-
-    // Act on a ref returned by the INTERACTIVE snapshot: refs stay
-    // actionable (fill the username textbox).
-    const userRef = /textbox[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(interactiveText)?.[1];
-    expect(userRef).toBeDefined();
-    const fillAct = await callOp(ctx.conn, "browser.act", {
-      sessionId: sid,
-      action: "fill",
-      ref: userRef,
-      text: "alice",
-    });
-    ctx.opResponses.push(fillAct.raw);
-    expect(fillAct.ok).toBe(true);
 
     // navigate includeSnapshot + snapshotMode interactive returns the
     // compacted post-navigation snapshot in the result.
