@@ -2830,8 +2830,11 @@ const INLINE_SCREENSHOT_OMISSION_CODES: ReadonlySet<string> = new Set([
  * if any, is already inside it and budgeted FIRST) must leave enough of
  * session.maxResultBytes for the base64 payload plus the JSON wrapper
  * reserve — so a valid result can never blow the Hub->exclave frame cap.
- * The quality ladder [40, 20] steps down until the base64 fits; when
- * neither quality fits, the capture is omitted with "too_large".
+ * The budget is computed BEFORE any settle/scan/capture: when nothing can
+ * fit, the capture is omitted with "too_large" immediately, without
+ * touching pixels. The quality ladder [40, 20] steps down until the
+ * base64 fits; when neither quality fits, the capture is omitted with
+ * "too_large".
  *
  * Dedup (auto mode only): the sha256 of the JPEG buffer is compared against
  * session.lastScreenshotSha256; an unchanged frame answers
@@ -2861,18 +2864,25 @@ async function captureInlineScreenshot(
     logLine({ event: "screenshot.inline_omitted", sessionId, reason: "sensitive_page" });
     return { omitted: "sensitive_page" };
   }
+  // Budget FIRST (review fix): the snapshot (if any) is already inside
+  // resultWithoutScreenshot and was budgeted first; the screenshot fits
+  // into the REMAINING wire budget, capped at the inline base64 ceiling.
+  // When nothing can fit, omit immediately — no settle, no disclosure
+  // scan, no capture (an includeSnapshot that already exhausted
+  // session.maxResultBytes must not spend a capture to learn "too_large").
+  const restBytes = utf8ByteLength(JSON.stringify(resultWithoutScreenshot));
+  const wireRemaining = Math.max(
+    0,
+    session.maxResultBytes - restBytes - INLINE_SCREENSHOT_RESERVE_BYTES,
+  );
+  const base64Limit = Math.min(INLINE_SCREENSHOT_MAX_BASE64_BYTES, wireRemaining);
+  if (base64Limit <= 0) {
+    logLine({ event: "screenshot.inline_omitted", sessionId, reason: "too_large" });
+    return { omitted: "too_large" };
+  }
   try {
     // Bounded visual settle (advisory; never fails or taints the host op).
     await settleInlineScreenshot(session.page);
-    // Budget: the snapshot (if any) is already inside resultWithoutScreenshot
-    // and was budgeted first; the screenshot fits into the REMAINING wire
-    // budget, capped at the inline base64 ceiling.
-    const restBytes = utf8ByteLength(JSON.stringify(resultWithoutScreenshot));
-    const wireRemaining = Math.max(
-      0,
-      session.maxResultBytes - restBytes - INLINE_SCREENSHOT_RESERVE_BYTES,
-    );
-    const base64Limit = Math.min(INLINE_SCREENSHOT_MAX_BASE64_BYTES, wireRemaining);
     const captured = await withScreenshotProtection(
       session,
       sessionId,

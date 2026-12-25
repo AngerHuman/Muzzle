@@ -2715,8 +2715,10 @@ describe("0.9.3 inline visual feedback", () => {
   });
 
   test("the remaining wire budget bounds the inline capture (snapshot budgeted first)", async () => {
-    // A tiny per-result budget leaves no room next to the result wrapper.
-    await makeInlineSession(inlineSpec(), { maxResultBytes: 100 });
+    // A tiny per-result budget leaves no room next to the result wrapper:
+    // the omission short-circuits BEFORE any settle/disclosure-scan/capture
+    // (review fix) — no pixels are touched at all.
+    const harness = await makeInlineSession(inlineSpec(), { maxResultBytes: 100 });
     try {
       const result = await navigate(SESSION, "https://example.com/", {
         includeSnapshot: true,
@@ -2725,6 +2727,8 @@ describe("0.9.3 inline visual feedback", () => {
       expect(result.url).toBe("https://example.com/");
       expect(result.screenshot).toBeUndefined();
       expect(result.screenshotOmitted).toBe("too_large");
+      // No capture ran: the budget short-circuit fired before the ladder.
+      expect(harness.state.screenshotOptions).toEqual([]);
     } finally {
       await closeSession(SESSION);
     }
