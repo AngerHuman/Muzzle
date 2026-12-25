@@ -18,13 +18,17 @@
  *
  * Detection heuristics (0.7.14 test finding: bare prose markers false-
  * positived on ordinary articles/docs whose title or text quotes phrases
- * like "verify you are human"):
+ * like "verify you are human"; 0.9.5 finding: vendor scripts false-
+ * positived on normal full-content pages such as the Reddit homepage,
+ * which loads reCAPTCHA/hCaptcha for its login/signup modals):
  * - STRONG title markers ("just a moment", "attention required") match the
- *   title only — classic interstitial titles;
+ *   title only — classic interstitial titles, unconditional;
  * - VENDOR signals: challenge-vendor scripts actually loaded by the page
- *   (script src / link href) — prose can never trigger these. hCaptcha,
- *   reCAPTCHA and DataDome walls are covered here and report as "generic"
- *   (the wire enum is fixed: cloudflare | anubis | generic);
+ *   (script src / link href) — prose can never trigger these, but normal
+ *   pages routinely load them for their own forms, so they only count on
+ *   WALL-SHAPED pages (same shape as text markers). hCaptcha, reCAPTCHA
+ *   and DataDome walls are covered here and report as "generic" (the wire
+ *   enum is fixed: cloudflare | anubis | generic);
  * - TEXT markers ("verify you are human", "are you a robot", ...) only count
  *   on WALL-SHAPED pages: little visible text (interstitials are sparse;
  *   articles are long) AND at least one interactive element (input, button,
@@ -112,19 +116,42 @@ export function detectChallengeInPage(): { kind: string | null } {
     return { kind: "cloudflare" };
   }
 
-  // Vendor signals: challenge-vendor scripts the page actually loads.
+  // Wall shape: interstitials carry little visible text AND at least one
+  // interactive element (input, button, form, checkbox/button role).
+  // Ordinary full-content pages (articles, application homepages) are long,
+  // so they fail this shape even when they load challenge-vendor scripts
+  // for their own forms (reCAPTCHA/hCaptcha on login/signup modals,
+  // DataDome tags on protected sites) — the 0.9.5 Reddit false positive.
+  // Both vendor and text markers below require this shape.
+  const WALL_TEXT_MAX_CHARS = 2000;
+  let interactive = false;
+  if (typeof doc.querySelector === "function") {
+    try {
+      interactive =
+        doc.querySelector(
+          "input, button, select, textarea, form, [role=checkbox], [role=button]",
+        ) != null;
+    } catch {
+      interactive = false;
+    }
+  }
+  const wallShaped = fullText.length <= WALL_TEXT_MAX_CHARS && interactive;
+
+  // Vendor signals: challenge-vendor scripts the page actually loads,
+  // but only on WALL-SHAPED pages — normal full-content pages routinely
+  // load these scripts for their own forms without being challenge walls.
   // [kind, needle] — hCaptcha/reCAPTCHA/DataDome report as "generic" (the
   // wire enum is fixed).
-  const vendorNeedles: Array<[string, string]> = [
-    ["cloudflare", "challenges.cloudflare.com"],
-    ["cloudflare", "turnstile/v0"],
-    ["generic", "hcaptcha.com"],
-    ["generic", "recaptcha/api.js"],
-    ["generic", "google.com/recaptcha"],
-    ["generic", "captcha-delivery.com"],
-    ["generic", "datadome"],
-  ];
-  if (typeof doc.querySelectorAll === "function") {
+  if (wallShaped && typeof doc.querySelectorAll === "function") {
+    const vendorNeedles: Array<[string, string]> = [
+      ["cloudflare", "challenges.cloudflare.com"],
+      ["cloudflare", "turnstile/v0"],
+      ["generic", "hcaptcha.com"],
+      ["generic", "recaptcha/api.js"],
+      ["generic", "google.com/recaptcha"],
+      ["generic", "captcha-delivery.com"],
+      ["generic", "datadome"],
+    ];
     let nodes: ArrayLike<unknown>;
     try {
       nodes = doc.querySelectorAll("script[src], link[href]");
@@ -141,24 +168,11 @@ export function detectChallengeInPage(): { kind: string | null } {
     }
   }
 
-  // Text markers only count on WALL-SHAPED pages: interstitials carry
-  // little visible text and at least one interactive element. Ordinary
-  // articles/docs quoting the phrases are long (or carry no controls), so
-  // they no longer false-positive.
-  const WALL_TEXT_MAX_CHARS = 2000;
-  if (fullText.length > WALL_TEXT_MAX_CHARS) return { kind: null };
-  let interactive = false;
-  if (typeof doc.querySelector === "function") {
-    try {
-      interactive =
-        doc.querySelector(
-          "input, button, select, textarea, form, [role=checkbox], [role=button]",
-        ) != null;
-    } catch {
-      interactive = false;
-    }
-  }
-  if (!interactive) return { kind: null };
+  // Text markers only count on WALL-SHAPED pages (same shape as vendor
+  // matches): interstitials carry little visible text and at least one
+  // interactive element. Ordinary articles/docs quoting the phrases are
+  // long (or carry no controls), so they no longer false-positive.
+  if (!wallShaped) return { kind: null };
 
   // Marker table: [kind, needle]. All needles are lowercase; the haystacks
   // are lowercased above. First match wins within a frame; the navigator

@@ -6,11 +6,13 @@
  * the browser runs. The aggregator (detectChallenge) is tested with a fake
  * Page whose frames run the real in-page function.
  *
- * Coverage includes the 0.7.14 false-positive findings: ordinary
- * articles/docs whose title or text quotes marker phrases ("verify you are
- * human", "are you a robot") must NOT report a challenge — text markers only
- * count on wall-shaped pages (little visible text AND an interactive
- * element), while strong title markers and loaded vendor scripts remain
+ * Coverage includes the 0.7.14 false-positive findings (ordinary
+ * articles/docs whose title or text quotes marker phrases must NOT report a
+ * challenge) and the 0.9.5 false-positive finding (normal full-content pages
+ * such as the Reddit homepage that merely LOAD challenge-vendor scripts for
+ * their own forms must NOT report a challenge either): both text markers and
+ * vendor script matches only count on wall-shaped pages (little visible text
+ * AND an interactive element), while strong title markers remain
  * unconditional signals.
  */
 import { afterEach, describe, expect, test } from "bun:test";
@@ -289,12 +291,12 @@ describe("detectChallengeInPage: wall-shape heuristics (0.7.14 findings)", () =>
   });
 });
 
-describe("detectChallengeInPage: vendor script signals (0.7.14 misses)", () => {
-  test("a loaded Cloudflare challenge script reports cloudflare even on long pages", () => {
+describe("detectChallengeInPage: vendor script signals (0.7.14 misses, 0.9.5 false positive)", () => {
+  test("a loaded Cloudflare challenge script on a WALL-SHAPED page reports cloudflare", () => {
     withDocument(
       {
         title: "Welcome",
-        body: { innerText: "x".repeat(10_000) },
+        body: { innerText: "Please verify to continue" },
         scriptSrcs: ["https://challenges.cloudflare.com/turnstile/v0/api.js"],
       },
       () => {
@@ -303,7 +305,23 @@ describe("detectChallengeInPage: vendor script signals (0.7.14 misses)", () => {
     );
   });
 
-  test("hCaptcha / reCAPTCHA / DataDome walls report generic", () => {
+  test("a loaded Cloudflare challenge script on a LONG page is NOT a challenge (0.9.5)", () => {
+    // Normal full-content pages can load challenge-vendor scripts for their
+    // own embedded widgets; the wall-shape requirement (0.9.5) means the
+    // vendor match no longer fires on long pages.
+    withDocument(
+      {
+        title: "Welcome",
+        body: { innerText: "x".repeat(10_000) },
+        scriptSrcs: ["https://challenges.cloudflare.com/turnstile/v0/api.js"],
+      },
+      () => {
+        expect(detectChallengeInPage()).toEqual({ kind: null });
+      },
+    );
+  });
+
+  test("hCaptcha / reCAPTCHA / DataDome walls (sparse + interactive) report generic", () => {
     for (const src of [
       "https://js.hcaptcha.com/1/api.js",
       "https://www.google.com/recaptcha/api.js",
@@ -317,6 +335,43 @@ describe("detectChallengeInPage: vendor script signals (0.7.14 misses)", () => {
     }
   });
 
+  test("vendor scripts on a LONG normal page are NOT a challenge (0.9.5 Reddit false positive)", () => {
+    // The production 0.9.3/0.9.4 false positive: a normal application
+    // homepage with ~74K chars of rendered text that loads reCAPTCHA /
+    // hCaptcha for its login/signup modals must not report a challenge.
+    for (const src of [
+      "https://www.google.com/recaptcha/api.js",
+      "https://js.hcaptcha.com/1/api.js",
+      "https://tags.datadome.co/tags.js",
+    ]) {
+      withDocument(
+        {
+          title: "Welcome",
+          body: { innerText: "x".repeat(74_000) },
+          scriptSrcs: [src, "https://example.com/app.js"],
+        },
+        () => {
+          expect(detectChallengeInPage()).toEqual({ kind: null });
+        },
+      );
+    }
+  });
+
+  test("vendor script on a sparse page with NO interactive element is NOT a challenge", () => {
+    // Wall shape requires BOTH little text AND an interactive element.
+    withDocument(
+      {
+        title: "",
+        body: { innerText: "short page" },
+        interactive: false,
+        scriptSrcs: ["https://www.google.com/recaptcha/api.js"],
+      },
+      () => {
+        expect(detectChallengeInPage()).toEqual({ kind: null });
+      },
+    );
+  });
+
   test("ordinary scripts do not trigger the vendor signal", () => {
     withDocument(
       {
@@ -328,6 +383,57 @@ describe("detectChallengeInPage: vendor script signals (0.7.14 misses)", () => {
         expect(detectChallengeInPage()).toEqual({ kind: null });
       },
     );
+  });
+});
+
+describe("detectChallengeInPage: Reddit-shaped homepage fixture (0.9.5 regression)", () => {
+  test("normal Reddit homepage DOM shape returns {detected:false, kind:null}", () => {
+    // Mirrors the production false-positive evidence: httpStatus 200, title
+    // "Reddit - The heart of the internet", ~74.6K chars of rendered text
+    // (skip link, navigation, search textbox, Log In link, main feed/sort
+    // controls), and reCAPTCHA loaded for the login/signup modals.
+    const redditHomeText = [
+      "Skip to main content",
+      "Reddit - The heart of the internet",
+      "Home Popular Explore All",
+      "Search Reddit",
+      "Log In Sign Up",
+      "Sort by: Best Hot New Top Rising",
+      "r/aww: 1.2M members. Posted by u/catlover 3 hours ago.",
+      "The cutest cat pictures on the internet today. Upvote Downvote Share Save.",
+      ...Array.from({ length: 200 }, (_, i) => `Post ${i} comment thread with replies and awards.`),
+    ].join("\n");
+    // Pad past the 2000-char wall-shape threshold to match the real ~74K snapshot.
+    const fullText = `${redditHomeText}\n${"feed content ".repeat(5000)}`;
+
+    withDocument(
+      {
+        title: "Reddit - The heart of the internet",
+        body: { innerText: fullText },
+        interactive: true,
+        scriptSrcs: [
+          "https://www.redditstatic.com/shreddit-assets/home.js",
+          "https://www.google.com/recaptcha/api.js",
+          "https://www.redditstatic.com/desktop2x/css/reddit.css",
+        ],
+      },
+      () => {
+        expect(detectChallengeInPage()).toEqual({ kind: null });
+      },
+    );
+  });
+
+  test("Reddit-shaped page via the aggregator returns CHALLENGE_CLEAN", async () => {
+    const longText = "feed content ".repeat(5000);
+    const page = fakePage([
+      {
+        title: "Reddit - The heart of the internet",
+        body: { innerText: longText },
+        interactive: true,
+        scriptSrcs: ["https://www.google.com/recaptcha/api.js"],
+      },
+    ]);
+    await expect(detectChallenge(page, 1000)).resolves.toEqual(CHALLENGE_CLEAN);
   });
 });
 
