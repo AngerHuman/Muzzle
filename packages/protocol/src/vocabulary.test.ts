@@ -8,6 +8,8 @@ import {
   MAX_INJECT_ENV_FIELDS,
   MAX_PRODUCT_VERSION_LENGTH,
   PRODUCT_VERSION_RE,
+  SOURCE_ENV_NAME_MAX_LENGTH,
+  SOURCE_ENV_NAME_RE,
 } from "./vocabulary";
 
 /**
@@ -76,6 +78,47 @@ describe("inject env var denylist", () => {
 describe("inject env map limit", () => {
   test("MAX_INJECT_ENV_FIELDS is 16", () => {
     expect(MAX_INJECT_ENV_FIELDS).toBe(16);
+  });
+});
+
+/**
+ * The source-config env-name rule: the same alphabet as the inject rule, but
+ * capped at 128 chars because these names live in the source's bounded config
+ * column. The server's config-schema validation and the web console's submit
+ * validation both read this one pattern.
+ */
+describe("source-config env name syntax", () => {
+  test("accepts shell-safe identifiers up to 128 chars", () => {
+    for (const name of ["TOKEN", "_TOKEN", "A", "LI_PASS", "API_KEY", "A".repeat(128)]) {
+      expect(SOURCE_ENV_NAME_RE.test(name)).toBe(true);
+    }
+    expect(SOURCE_ENV_NAME_MAX_LENGTH).toBe(128);
+    // The cap constant and the pattern cannot drift: the longest accepted
+    // name is exactly SOURCE_ENV_NAME_MAX_LENGTH chars.
+    expect(SOURCE_ENV_NAME_RE.test("A".repeat(SOURCE_ENV_NAME_MAX_LENGTH))).toBe(true);
+  });
+
+  test("rejects a leading digit, punctuation, spaces, empties and 129+ chars", () => {
+    for (const name of [
+      "1BAD",
+      "-BAD",
+      "BAD-NAME",
+      "BAD NAME",
+      "",
+      "A".repeat(129),
+      "A".repeat(256),
+    ]) {
+      expect(SOURCE_ENV_NAME_RE.test(name)).toBe(false);
+    }
+  });
+
+  test("stays deliberately tighter than the inject cap, which is unchanged", () => {
+    // The two caps govern different surfaces and must not be merged: a name
+    // the inject rule accepts can still be too long for source config.
+    const name = "A".repeat(256);
+    expect(ENV_VAR_RE.test(name)).toBe(true);
+    expect(SOURCE_ENV_NAME_RE.test(name)).toBe(false);
+    expect(ENV_VAR_RE.test("A".repeat(257))).toBe(false);
   });
 });
 

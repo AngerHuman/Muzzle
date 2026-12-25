@@ -267,12 +267,35 @@ export function compareProductVersions(a: string, b: string): number | null {
 /**
  * The syntax a `secrets.inject` environment variable name must satisfy: a
  * shell-safe identifier, at most 256 chars total. Syntax alone is not enough —
- * see the denylist below. (The server's source-config env names use the same
- * alphabet with a deliberately tighter 128-char cap — see
- * server/src/features/sources/config-schema.ts ENV_NAME_RE; the two caps govern
- * different surfaces and are documented there.)
+ * see the denylist below. Source-config `env` field values use the same
+ * alphabet with a deliberately tighter cap — see SOURCE_ENV_NAME_RE below; the
+ * two caps govern different surfaces and must not be merged.
  */
 export const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
+
+// --- source-config env names ------------------------------------------------------
+
+/**
+ * Longest env name a source-config `env` field accepts, in chars total.
+ * Deliberately tighter than the 256-char `ENV_VAR_RE` cap for `secrets.inject`
+ * names: a source-config env name is stored in the source's bounded config
+ * column and echoed back through the console's maxLength rendering, so the
+ * stricter cap is the storage contract, not an oversight. The alphabet matches
+ * ENV_VAR_RE either way; the two rules govern different surfaces (stored
+ * provider config vs. per-op inject mapping) and must not be merged into one
+ * cap.
+ */
+export const SOURCE_ENV_NAME_MAX_LENGTH = 128;
+
+/**
+ * The syntax a source-config `env` field value must satisfy — the shared rule
+ * the server's config-schema validation and the web console's submit
+ * validation both read, so the two surfaces cannot drift. Values are stored
+ * verbatim (never trimmed), so the pattern is tested against the raw value.
+ */
+export const SOURCE_ENV_NAME_RE = new RegExp(
+  `^[A-Za-z_][A-Za-z0-9_]{0,${SOURCE_ENV_NAME_MAX_LENGTH - 1}}$`,
+);
 
 /**
  * Prefixes a child's dynamic loader reads before `main` runs: a secret written

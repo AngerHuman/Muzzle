@@ -13,6 +13,7 @@ import type {
   SourceConfigDescriptor,
   SourceConfigFieldDescriptor,
 } from "@muzzle/protocol";
+import { SOURCE_ENV_NAME_RE } from "@muzzle/protocol";
 import { invalid, isRecord } from "../../core/validation";
 
 export type { ConfigFieldType, SourceConfigDescriptor, SourceConfigFieldDescriptor };
@@ -47,12 +48,11 @@ export interface ConfigSchema {
   atLeastOneOf?: readonly string[];
 }
 
-// Source-config env names cap at 128 chars total — deliberately tighter than
-// the protocol's ENV_VAR_RE (256) for `secrets.inject` names: these names are
-// stored in the source's bounded config column and echoed back through the
-// console's maxLength rendering, so the stricter cap is the storage contract,
-// not an oversight. The alphabet matches ENV_VAR_RE either way.
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+// Source-config env names use the shared protocol rule (SOURCE_ENV_NAME_RE,
+// 128 chars total) — deliberately tighter than the protocol's ENV_VAR_RE (256)
+// for `secrets.inject` names. The why lives with the rule in
+// packages/protocol/src/vocabulary.ts; both the server and the web console
+// read it from there so the surfaces cannot drift.
 
 function isAbsent(value: unknown): boolean {
   return value === undefined || value === null || value === "";
@@ -80,7 +80,7 @@ function readField(field: ConfigField, raw: Record<string, unknown>): string | n
       return value.trim();
     }
     case "env": {
-      if (typeof value !== "string" || !ENV_NAME_RE.test(value)) {
+      if (typeof value !== "string" || !SOURCE_ENV_NAME_RE.test(value)) {
         invalid(`Field "config.${field.name}" must be an environment variable name.`);
       }
       return value;
