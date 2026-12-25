@@ -2,19 +2,28 @@
  * F28: executable shared compose contract check.
  *
  * Runs `docker compose config --format json` (no image builds, no container
- * starts — fast and deterministic) against three scenarios and asserts the
+ * starts — fast and deterministic) against four scenarios and asserts the
  * rendered limits and ports match the shared constants in
  * `@muzzle/protocol/vocabulary`:
  *
+ *   0. Profile gating: root compose WITHOUT --profile browser must not
+ *      include the navigator service (the browser feature stays disabled
+ *      on a plain `docker compose up`).
  *   1. Root docker-compose.yml, default env (browser profile):
  *      navigator mem_limit = 6g (cap 2 x 2 GB + 2 GB headroom),
- *      shm_size = 1gb, pids_limit = 512; Hub ports 8081/8443, ingress 9444.
+ *      shm_size = 1gb, pids_limit = 512; Hub ports 8081/8443, ingress 9444;
+ *      hardening: read_only, cap_drop ALL, no-new-privileges:true.
  *   2. Root compose with a raised session cap (cap 3 => mem_limit 8g):
  *      verifies the MUZZLE_NAVIGATOR_MEM_LIMIT override path and that the
  *      computed value matches navigatorMemoryBytes(3).
  *   3. Root + e2e/browser/compose.override.yml with the e2e env from
  *      e2e/browser/stack.ts: published ports 18081/18443/19444, in-container
  *      targets unchanged (8081/8443/9444), memory/PID/SHM limits unchanged.
+ *
+ * Isolation: every render passes `--env-file /dev/null` (no repo .env) and
+ * strips ambient MUZZLE_ / BROWSER_E2E_ / CAMOUCAT_ prefixed variables from
+ * the subprocess env, so a developer's shell or local .env cannot leak
+ * secrets or overrides into the check.
  *
  * Requires Docker Compose v2. Exits non-zero on the first assertion failure.
  * Run via `bun run check:compose`.
@@ -52,6 +61,10 @@ interface ComposeService {
   shm_size?: string;
   pids_limit?: number;
   ports?: ComposePort[];
+  read_only?: boolean;
+  cap_add?: string[];
+  cap_drop?: string[];
+  security_opt?: string[];
 }
 
 interface ComposeConfig {
@@ -80,16 +93,48 @@ function section(title: string): void {
 }
 
 /**
+ * Env var prefixes that parameterize the compose file. These are stripped
+ * from the ambient process env before each render so a developer's shell
+ * (or a repo .env) cannot leak real secrets/overrides into the contract
+ * check and make Scenario 1 non-deterministic. Only the explicit per-scenario
+ * env passed to renderCompose() is visible to docker compose.
+ */
+const COMPOSE_ENV_PREFIXES = ["MUZZLE_", "BROWSER_E2E_", "CAMOUCAT_"] as const;
+
+/**
+ * Returns a copy of process.env with every compose-parameterizing variable
+ * removed. PATH/HOME/etc. are kept — Docker needs them to function — but they
+ * do not appear as interpolation variables in docker-compose.yml (HOME is only
+ * used inside a CAMOUCAT_* default, which is itself filtered).
+ */
+function isolatedBaseEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (COMPOSE_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
+/**
  * Runs `docker compose config --format json` with the given extra env and
  * compose files, returning the parsed config. Throws CheckFailure if docker
  * is unavailable or the command fails.
+ *
+ * Isolation guarantees (F28 review):
+ * - `--env-file /dev/null` prevents a repo `.env` from being loaded.
+ * - The subprocess env is `isolatedBaseEnv()` (ambient MUZZLE_ / BROWSER_E2E_ /
+ *   CAMOUCAT_ prefixed vars stripped) merged with ONLY the explicit scenario
+ *   env, so the check is deterministic regardless of the developer's shell
+ *   state.
  */
 function renderCompose(
   files: string[],
   env: Record<string, string>,
   profile?: string,
 ): ComposeConfig {
-  const args = ["compose"];
+  const args = ["compose", "--env-file", "/dev/null"];
   for (const f of files) args.push("-f", f);
   if (profile) args.push("--profile", profile);
   args.push("config", "--format", "json");
@@ -101,7 +146,7 @@ function renderCompose(
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, ...env },
+      env: { ...isolatedBaseEnv(), ...env },
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -117,11 +162,19 @@ function publishedPort(service: ComposeService, target: number): string | undefi
   return service.ports?.find((p) => p.target === target)?.published;
 }
 
-/** Parses a docker memory string ("6g", "512m", "1073741824") into bytes. */
+/**
+ * Parses a docker memory string into bytes. Accepts raw byte counts
+ * ("1073741824"), single-letter units ("6g", "512m", "256k", "128b") and
+ * the explicit-byte forms Docker also emits ("6gb", "512mb", "1gb").
+ */
 function parseDockerMemory(value: string | undefined): number {
   if (value === undefined) return Number.NaN;
-  const m = /^(\d+)([bkmg]?)$/i.exec(value.trim());
-  if (!m) return Number.NaN;
+  const m = /^(\d+)\s*([bkmg])(?:b)?$/i.exec(value.trim());
+  if (!m) {
+    // Bare integer = bytes.
+    const bare = /^(\d+)$/.exec(value.trim());
+    return bare ? Number(bare[1]) : Number.NaN;
+  }
   const n = Number(m[1]);
   const unit = (m[2] ?? "b").toLowerCase();
   const mult: Record<string, number> = {
@@ -131,6 +184,19 @@ function parseDockerMemory(value: string | undefined): number {
     g: 1024 * 1024 * 1024,
   };
   return n * (mult[unit] ?? 1);
+}
+
+// --- scenario 0: profile gating -------------------------------------------------------------------------------------
+
+function checkProfileGating(): void {
+  section("Scenario 0: profile gating (no --profile browser => no navigator)");
+
+  const config = renderCompose(["docker-compose.yml"], {
+    MUZZLE_WEB_PASSWORD: "check-compose-web-password",
+  });
+
+  check("navigator absent without browser profile", "navigator" in config.services, false);
+  check("muzzle present without browser profile", "muzzle" in config.services, true);
 }
 
 // --- scenario 1: root compose, default env ------------------------------------------------------------------------
@@ -175,8 +241,15 @@ function checkDefault(): void {
     String(DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT),
   );
 
-  // Security invariants must survive parameterization.
-  check("navigator read_only", (nav as Record<string, unknown>).read_only, true);
+  // Security invariants must survive parameterization (F28 review: assert the
+  // full hardening set, not just read_only).
+  check("navigator read_only", nav.read_only, true);
+  check("navigator cap_drop includes ALL", nav.cap_drop?.includes("ALL"), true);
+  check(
+    "navigator security_opt includes no-new-privileges:true",
+    nav.security_opt?.includes("no-new-privileges:true"),
+    true,
+  );
 }
 
 // --- scenario 2: raised session cap --------------------------------------------------------------------------------
@@ -203,7 +276,6 @@ function checkRaisedCap(): void {
   const nav = config.services.navigator;
   if (!nav) throw new CheckFailure("navigator service missing from rendered config");
 
-  check("raised cap", raisedCap, 3);
   check("computed mem_limit string", expectedMemLimit, "8g");
   check("navigator mem_limit (bytes)", parseDockerMemory(nav.mem_limit), expectedMemBytes);
   check("navigator shm_size (bytes)", parseDockerMemory(nav.shm_size), BROWSER_SHM_SIZE_BYTES);
@@ -265,6 +337,7 @@ async function main(): Promise<void> {
   console.log("F28 compose contract check (docker compose config only; no builds/starts)");
 
   try {
+    checkProfileGating();
     checkDefault();
     checkRaisedCap();
     checkE2eOverlay();
