@@ -19,7 +19,11 @@
  * needs, never the whole secret) and never come back.
  */
 
-import { BROWSER_ACT_ACTIONS, type BrowserActAction } from "@muzzle/protocol/browser-dto";
+import {
+  BROWSER_ACT_ACTIONS,
+  type BrowserActAction,
+  type BrowserSnapshotMode,
+} from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE, type MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
@@ -176,6 +180,12 @@ export interface NavigatorAct {
   actions?: NavigatorActItem[];
   /** SpeedUp Phase 2: opt-in post-op snapshot in the result (default false). */
   includeSnapshot?: boolean;
+  /**
+   * 0.9.2: optional mode for the included snapshot ("full" default /
+   * "compact" / "interactive"; companion-ruled at the DTO surfaces to
+   * require includeSnapshot: true).
+   */
+  snapshotMode?: BrowserSnapshotMode;
 }
 
 export interface NavigatorFillSecret {
@@ -615,7 +625,11 @@ export class NavigatorClient {
   async navigate(
     sessionId: string,
     url: string,
-    options: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean } = {},
+    options: {
+      waitUntil?: "load" | "domcontentloaded";
+      includeSnapshot?: boolean;
+      snapshotMode?: BrowserSnapshotMode;
+    } = {},
   ): Promise<{ ok: boolean } & NavigatorNavigateResult> {
     const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, {
       url,
@@ -623,6 +637,7 @@ export class NavigatorClient {
       ...(options.includeSnapshot !== undefined
         ? { includeSnapshot: options.includeSnapshot }
         : {}),
+      ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
     });
     const record = isRecord(raw) ? raw : {};
     const parsed = NavigatorNavigateAnswerDto.validate(record);
@@ -650,8 +665,14 @@ export class NavigatorClient {
 
   async snapshot(
     sessionId: string,
+    options: { mode?: BrowserSnapshotMode; maxDepth?: number } = {},
   ): Promise<{ ok: boolean; snapshot: string; challenge: NavigatorChallengeState }> {
-    const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {});
+    // 0.9.2: optional compaction fields ride the request; {} remains the
+    // backward-compatible "full" capture.
+    const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {
+      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+    });
     const record = isRecord(raw) ? raw : {};
     const parsed = NavigatorSnapshotAnswerDto.validate(record);
     const challenge = record.challenge;

@@ -1,4 +1,4 @@
-import type { BrowserProfileStatus } from "@muzzle/protocol/browser-dto";
+import type { BrowserProfileStatus, BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import type { SecretSummaryList } from "@muzzle/protocol/secrets";
 import type {
@@ -90,6 +90,12 @@ export interface BrowserActParams {
   actions?: BrowserActActionItem[];
   /** SpeedUp Phase 2: opt-in post-op snapshot in the result (default false). */
   includeSnapshot?: boolean;
+  /**
+   * 0.9.2: optional mode for the included snapshot ("full" default /
+   * "compact" / "interactive"; companion-ruled at the DTO surfaces to
+   * require includeSnapshot: true).
+   */
+  snapshotMode?: BrowserSnapshotMode;
 }
 
 /**
@@ -155,6 +161,18 @@ export interface BrowserSnapshotResult {
   snapshot: string;
   /** Challenge state of the page; absent on older Hubs. */
   challenge?: BrowserChallengeState;
+}
+
+/**
+ * 0.9.2 `browser.snapshot` options: optional compaction of the redacted aria
+ * snapshot, performed navigator-side after every security gate (refs are
+ * preserved verbatim). Absent keeps the backward-compatible "full" capture.
+ */
+export interface BrowserSnapshotOptions {
+  /** "full" (default), "compact" or "interactive". */
+  mode?: BrowserSnapshotMode;
+  /** Optional depth cap (1..32); clipped children get a truncation marker. */
+  maxDepth?: number;
 }
 
 /** One executed item of a batched `browser.act` call (SpeedUp Phase 2). */
@@ -321,11 +339,18 @@ export abstract class Api {
   abstract browserNavigate(
     sessionId: string,
     url: string,
-    options?: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean },
+    options?: {
+      waitUntil?: "load" | "domcontentloaded";
+      includeSnapshot?: boolean;
+      snapshotMode?: BrowserSnapshotMode;
+    },
   ): Promise<BrowserNavigateResult>;
 
   /** `browser.snapshot`: aria snapshot with `eN` refs, password values masked. */
-  abstract browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult>;
+  abstract browserSnapshot(
+    sessionId: string,
+    options?: BrowserSnapshotOptions,
+  ): Promise<BrowserSnapshotResult>;
 
   /** `browser.act`: one whitelisted action (click/fill/type/press) by ref. */
   abstract browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult>;

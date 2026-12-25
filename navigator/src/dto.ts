@@ -2,6 +2,7 @@ import {
   BROWSER_REF_RE,
   BrowserActInputDto,
   BrowserNavigateFieldsDto,
+  BrowserSnapshotFieldsDto,
 } from "@muzzle/protocol/browser-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
 import {
@@ -144,6 +145,16 @@ export class OpenSessionDto extends Validator {
 export class NavigateDto extends BrowserNavigateFieldsDto {}
 
 /**
+ * The control-API snapshot body (0.9.2): the SHARED browser_snapshot contract
+ * (@muzzle/protocol/browser-dto BrowserSnapshotFieldsDto - optional `mode`
+ * ("full" default / "compact" / "interactive") and optional `maxDepth`
+ * 1..32), so the navigator cannot drift from the Hub's op params and the
+ * exclave client's tool input. `{}` remains valid (the backward-compatible
+ * "full" default). No local fields: the session id comes from the URL path.
+ */
+export class SnapshotDto extends BrowserSnapshotFieldsDto {}
+
+/**
  * The control-API act body: the SHARED browser_act contract
  * (@muzzle/protocol/browser-dto BrowserActInputDto — action whitelist,
  * aria-ref shape, click_at coordinate caps, text/key length caps, the
@@ -218,9 +229,9 @@ export class ArtifactIdDto extends Validator {
 /**
  * Body-less POST routes still run their (empty object) body through a DTO, so
  * a non-object body is rejected with 422 like any other malformed input.
- * One shared class for every body-less route (snapshot, screenshot,
- * screenshot-artifact, close, kill) — the copies this replaces were
- * identical.
+ * One shared class for the body-less routes (screenshot, screenshot-artifact,
+ * close, kill, url) - the copies this replaces were identical. (snapshot has
+ * its own SnapshotDto since 0.9.2: it carries the optional mode/maxDepth.)
  */
 export class EmptyBodyDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;

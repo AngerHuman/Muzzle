@@ -2,6 +2,7 @@ import {
   BROWSER_PROFILE_NAME_RE,
   BROWSER_PROFILE_STATUSES,
   type BrowserProfileStatus,
+  type BrowserSnapshotMode,
 } from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
 import {
@@ -66,6 +67,7 @@ import {
   type BrowserProfileSummary,
   type BrowserProfilesListResult,
   type BrowserScreenshotResult,
+  type BrowserSnapshotOptions,
   type BrowserSnapshotResult,
   type InjectResult,
   type SecretListPaging,
@@ -361,7 +363,11 @@ export class TcpApi extends Api implements UpdateTransport {
   async browserNavigate(
     sessionId: string,
     url: string,
-    options: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean } = {},
+    options: {
+      waitUntil?: "load" | "domcontentloaded";
+      includeSnapshot?: boolean;
+      snapshotMode?: BrowserSnapshotMode;
+    } = {},
   ): Promise<BrowserNavigateResult> {
     const result = await this.request(
       "browser.navigate",
@@ -372,16 +378,25 @@ export class TcpApi extends Api implements UpdateTransport {
         ...(options.includeSnapshot !== undefined
           ? { includeSnapshot: options.includeSnapshot }
           : {}),
+        ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
       },
       { timeoutMs: BROWSER_OP_TIMEOUT_MS },
     );
     return readBrowserNavigateResult(result);
   }
 
-  async browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult> {
+  async browserSnapshot(
+    sessionId: string,
+    options: BrowserSnapshotOptions = {},
+  ): Promise<BrowserSnapshotResult> {
     const result = await this.request(
       "browser.snapshot",
-      { sessionId },
+      {
+        sessionId,
+        // 0.9.2: optional compaction fields; absent keeps the "full" capture.
+        ...(options.mode !== undefined ? { mode: options.mode } : {}),
+        ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      },
       { timeoutMs: BROWSER_OP_TIMEOUT_MS },
     );
     return readBrowserSnapshotResult(result);
@@ -396,9 +411,10 @@ export class TcpApi extends Api implements UpdateTransport {
     if (params.x !== undefined) opParams.x = params.x;
     if (params.y !== undefined) opParams.y = params.y;
     // SpeedUp Phase 2: batched actions[] and the opt-in includeSnapshot ride
-    // the same op (one round-trip for many actions).
+    // the same op (one round-trip for many actions); 0.9.2: snapshotMode.
     if (params.actions !== undefined) opParams.actions = params.actions;
     if (params.includeSnapshot !== undefined) opParams.includeSnapshot = params.includeSnapshot;
+    if (params.snapshotMode !== undefined) opParams.snapshotMode = params.snapshotMode;
     const result = await this.request("browser.act", opParams, {
       timeoutMs: BROWSER_OP_TIMEOUT_MS,
     });

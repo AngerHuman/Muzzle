@@ -673,3 +673,84 @@ describe("persistent profile routes (Phase 1)", () => {
     expect(body.error).toBe("unknown_session");
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.2 compact snapshot mode: DTO validation on the control API surface
+// ---------------------------------------------------------------------------
+
+describe("0.9.2 snapshot mode DTO validation", () => {
+  const post = (path: string, body: unknown) =>
+    fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  test("snapshot rejects an invalid mode / maxDepth / unknown key with 422", async () => {
+    for (const body of [
+      { mode: "minimal" },
+      { mode: 1 },
+      { maxDepth: 0 },
+      { maxDepth: 33 },
+      { maxDepth: 1.5 },
+      { selector: ".foo" },
+      { mode: "full", bogus: 1 },
+    ]) {
+      const res = await post("/sessions/bs_nonexistent/snapshot", body);
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
+  test("snapshot accepts {} and valid mode/maxDepth bodies (404 on the unknown session)", async () => {
+    for (const body of [
+      {},
+      { mode: "full" },
+      { mode: "compact" },
+      { mode: "interactive", maxDepth: 4 },
+    ]) {
+      const res = await post("/sessions/bs_nonexistent/snapshot", body);
+      expect(res.status).toBe(404);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("unknown_session");
+    }
+  });
+
+  test("navigate enforces the snapshotMode companion rule with 422", async () => {
+    const withoutInclude = await post("/sessions/bs_nonexistent/navigate", {
+      url: "https://example.com/",
+      snapshotMode: "compact",
+    });
+    expect(withoutInclude.status).toBe(422);
+    const invalidMode = await post("/sessions/bs_nonexistent/navigate", {
+      url: "https://example.com/",
+      includeSnapshot: true,
+      snapshotMode: "minimal",
+    });
+    expect(invalidMode.status).toBe(422);
+    // Valid companion shape passes the DTO (404 on the unknown session).
+    const valid = await post("/sessions/bs_nonexistent/navigate", {
+      url: "https://example.com/",
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    expect(valid.status).toBe(404);
+  });
+
+  test("act enforces the snapshotMode companion rule with 422", async () => {
+    const withoutInclude = await post("/sessions/bs_nonexistent/act", {
+      action: "click",
+      ref: "e1",
+      snapshotMode: "compact",
+    });
+    expect(withoutInclude.status).toBe(422);
+    const valid = await post("/sessions/bs_nonexistent/act", {
+      action: "click",
+      ref: "e1",
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    expect(valid.status).toBe(404);
+  });
+});

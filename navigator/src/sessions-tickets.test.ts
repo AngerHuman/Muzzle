@@ -2324,3 +2324,148 @@ describe("0.9.1: included snapshot degrades to snapshot_timeout omission on the 
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.2 compact interactive-only snapshot mode (security ordering + wiring)
+// ---------------------------------------------------------------------------
+
+describe("0.9.2 compact snapshot mode", () => {
+  const makeSession = async (spec: TicketPageSpec, openOverrides: Record<string, unknown> = {}) => {
+    const harness = makeHarness(spec);
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput(openOverrides));
+    return harness;
+  };
+
+  test("the reveal backstop runs on the FULL redacted tree before interactive compaction", async () => {
+    // The DOM is clean (the password lives only in its own masked input -
+    // the no-false-positive shape), but the aria capture carries the password
+    // in a STATIC TEXT node that interactive mode would prune. If the
+    // string-level backstop ran after compaction, the reveal would slip
+    // through; it must refuse the snapshot closed on the full redacted tree.
+    await makeSession({
+      url: "https://example.com/login",
+      snapshotText: `- textbox "Password" [ref=e1]: ${PASSWORD}\n- text "mirrored: ${PASSWORD}"`,
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [domEl("input", [], { type: "password", value: PASSWORD })],
+        },
+      ],
+    });
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      const err = await snapshot(SESSION, { mode: "interactive" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("snapshot_blocked_sensitive");
+      // No secret material in the error.
+      expect((err as Error).message).not.toContain(PASSWORD);
+      expect(sessionCount()).toBe(1); // refused, not tainted
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate includeSnapshot + snapshotMode interactive returns the compacted snapshot", async () => {
+    await makeSession({
+      url: "https://example.com/",
+      title: "Fake",
+      snapshotText: '- heading "Fake"\n- text "static paragraph"\n- textbox "User" [ref=e1]',
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "txt", matches: [], tag: "input", type: "text", ref: "e1" }],
+        },
+      ],
+    });
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeSnapshot: true,
+        snapshotMode: "interactive",
+      });
+      expect(result.url).toBe("https://example.com/");
+      expect(result.snapshotOmitted).toBeUndefined();
+      expect(result.snapshot).toContain('- textbox "User" [ref=e1]');
+      expect(result.snapshot).not.toContain("static paragraph");
+      expect(result.snapshot).not.toContain("Fake");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate includeSnapshot + snapshotMode interactive avoids a snapshot_too_large omission", async () => {
+    // The full snapshot (~3 KB of static text) cannot fit next to the result
+    // wrapper in an 800-byte budget; the interactive compaction (~30 B) can.
+    const longText = "a".repeat(3000);
+    await makeSession(
+      {
+        url: "https://example.com/",
+        title: "Fake",
+        snapshotText: [`- text "${longText}"`, '- textbox "User" [ref=e1]'].join("\n"),
+        frames: [
+          {
+            url: "https://example.com/",
+            fields: [{ id: "txt", matches: [], tag: "input", type: "text", ref: "e1" }],
+          },
+        ],
+      },
+      { maxResultBytes: 800 },
+    );
+    try {
+      const full = await navigate(SESSION, "https://example.com/", { includeSnapshot: true });
+      expect(full.snapshot).toBeUndefined();
+      expect(full.snapshotOmitted).toBe("snapshot_too_large");
+      // The navigation itself succeeded in both cases.
+      expect(full.url).toBe("https://example.com/");
+
+      const compacted = await navigate(SESSION, "https://example.com/", {
+        includeSnapshot: true,
+        snapshotMode: "interactive",
+      });
+      expect(compacted.snapshotOmitted).toBeUndefined();
+      expect(compacted.snapshot).toContain('- textbox "User" [ref=e1]');
+      expect(compacted.snapshot).not.toContain(longText);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act includeSnapshot + snapshotMode compact returns the compacted post-op snapshot", async () => {
+    await makeSession({
+      url: "https://example.com/",
+      title: "Fake",
+      snapshotText: '- heading "Fake"\n- textbox "User" [ref=e1]\n- button "Go" [ref=e2]',
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [
+            { id: "txt", matches: [], tag: "input", type: "text", ref: "e1" },
+            { id: "btn", matches: [], tag: "button", ref: "e2" },
+          ],
+        },
+      ],
+    });
+    try {
+      const result = await act(SESSION, {
+        action: "click",
+        ref: "e2",
+        includeSnapshot: true,
+        snapshotMode: "compact",
+      });
+      expect(result.ok).toBe(true);
+      expect(result.snapshotOmitted).toBeUndefined();
+      expect(result.snapshot).toContain('- heading "Fake"');
+      expect(result.snapshot).toContain("[ref=e1]");
+      expect(result.snapshot).toContain("[ref=e2]");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});

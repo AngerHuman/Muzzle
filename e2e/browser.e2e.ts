@@ -2023,3 +2023,143 @@ test("profile: a saved profile restores the session cookie on reopen (Phase 1)",
   ctx.opResponses.push(del.raw);
   expect(del.ok).toBe(true);
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.2 compact interactive-only snapshot mode (live, through the full
+// agent->Hub->navigator contour): modes stay actionable, smaller and
+// redaction-safe; snapshotMode rides includeSnapshot on navigate.
+// ---------------------------------------------------------------------------
+
+test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and redaction-safe", async () => {
+  const { sessionId } = await openSession();
+  const sid = sessionId;
+
+  try {
+    const nav = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: TARGET_URL,
+    });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+
+    // Full snapshot (the backward-compatible default).
+    const full = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(full.raw);
+    expect(full.ok).toBe(true);
+    const fullText = String(full.result?.snapshot ?? "");
+    expect(/\[ref=(?:f\d+)?e\d+\]/.test(fullText)).toBe(true);
+
+    // Interactive mode: only actionable controls plus minimal context.
+    const interactive = await callOp(ctx.conn, "browser.snapshot", {
+      sessionId: sid,
+      mode: "interactive",
+    });
+    ctx.opResponses.push(interactive.raw);
+    expect(interactive.ok).toBe(true);
+    const interactiveText = String(interactive.result?.snapshot ?? "");
+    expect(interactiveText.length).toBeLessThan(fullText.length);
+    // Static heading text is dropped in interactive mode.
+    expect(interactiveText).not.toContain("POC login");
+    // Every ref in the compacted output also exists in the full snapshot
+    // (refs are preserved verbatim by construction).
+    const interactiveRefs = [...interactiveText.matchAll(/\[ref=((?:f\d+)?e\d+)\]/g)].map(
+      (m) => m[1],
+    );
+    expect(interactiveRefs.length).toBeGreaterThan(0);
+    for (const ref of interactiveRefs) {
+      expect(fullText).toContain(`[ref=${ref}]`);
+    }
+
+    // Compact mode keeps the static content but still carries the refs.
+    const compact = await callOp(ctx.conn, "browser.snapshot", {
+      sessionId: sid,
+      mode: "compact",
+    });
+    ctx.opResponses.push(compact.raw);
+    expect(compact.ok).toBe(true);
+    const compactText = String(compact.result?.snapshot ?? "");
+    expect(compactText).toContain("POC login");
+    expect(/\[ref=(?:f\d+)?e\d+\]/.test(compactText)).toBe(true);
+
+    // maxDepth is accepted and answered.
+    const depth = await callOp(ctx.conn, "browser.snapshot", {
+      sessionId: sid,
+      mode: "full",
+      maxDepth: 2,
+    });
+    ctx.opResponses.push(depth.raw);
+    expect(depth.ok).toBe(true);
+
+    // An invalid mode is rejected at the Hub DTO (bad_request).
+    const bad = await callOp(ctx.conn, "browser.snapshot", {
+      sessionId: sid,
+      mode: "minimal",
+    });
+    ctx.opResponses.push(bad.raw);
+    expect(bad.ok).toBe(false);
+    expect(bad.code).toBe("bad_request");
+
+    // The snapshotMode companion rule is enforced on navigate.
+    const badNav = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: TARGET_URL,
+      snapshotMode: "compact",
+    });
+    ctx.opResponses.push(badNav.raw);
+    expect(badNav.ok).toBe(false);
+    expect(badNav.code).toBe("bad_request");
+
+    // Act on a ref returned by the INTERACTIVE snapshot: refs stay
+    // actionable (fill the username textbox).
+    const userRef = /textbox[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(interactiveText)?.[1];
+    expect(userRef).toBeDefined();
+    const fillAct = await callOp(ctx.conn, "browser.act", {
+      sessionId: sid,
+      action: "fill",
+      ref: userRef,
+      text: "alice",
+    });
+    ctx.opResponses.push(fillAct.raw);
+    expect(fillAct.ok).toBe(true);
+
+    // navigate includeSnapshot + snapshotMode interactive returns the
+    // compacted post-navigation snapshot in the result.
+    const navIncluded = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: TARGET_URL,
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    ctx.opResponses.push(navIncluded.raw);
+    expect(navIncluded.ok).toBe(true);
+    const includedText = String(navIncluded.result?.snapshot ?? "");
+    expect(includedText.length).toBeGreaterThan(0);
+    expect(includedText).not.toContain("POC login");
+    expect(/\[ref=(?:f\d+)?e\d+\]/.test(includedText)).toBe(true);
+    expect(navIncluded.result?.snapshotOmitted).toBeUndefined();
+
+    // Redaction invariant in interactive mode: after fill_secret the
+    // password never appears (values are redacted before compaction).
+    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+      sessionId: sid,
+      secretKey: "poc-login",
+    });
+    ctx.opResponses.push(fill.raw);
+    expect(fill.ok).toBe(true);
+
+    const afterFill = await callOp(ctx.conn, "browser.snapshot", {
+      sessionId: sid,
+      mode: "interactive",
+    });
+    ctx.opResponses.push(afterFill.raw);
+    expect(afterFill.ok).toBe(true);
+    const afterFillText = String(afterFill.result?.snapshot ?? "");
+    expect(afterFillText).not.toContain(TARGET_PASSWORD);
+    expect(afterFillText).toContain("[REDACTED]");
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+  }
+});
