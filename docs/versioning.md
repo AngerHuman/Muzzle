@@ -8,7 +8,7 @@ no protocol negotiation.
 ## The single source of truth: `version.txt`
 
 ```
-version.txt      ->  0.8.4
+version.txt      ->  X.Y.Z
 ```
 
 `version.txt` at the repository root holds one `X.Y.Z` line and nothing else.
@@ -47,9 +47,9 @@ version and exits 0 before any config read, mTLS handshake or stdin handling, so
 it works on a machine that has no working credentials.
 
 **Consequence:** the exclave version is the Hub version _at build time_. An
-artifact built by `0.8.3` and running against a `0.8.4` Hub is a normal, working
-pair — the handshake is not blocked, the Hub shows it as `outdated`, and nothing
-else changes. A pair that straddles the 0.2.0 breaking wire change is the
+artifact built by an older Hub and running against a newer Hub is a normal,
+working pair — the handshake is not blocked, the Hub shows it as `outdated`, and
+nothing else changes. A pair that straddles the 0.2.0 breaking wire change is the
 exception and must be rebuilt (see below).
 
 ## Bumping the version
@@ -75,13 +75,13 @@ Never edit `version.txt` by hand except to bootstrap. The release flow is
    release-please with `GITHUB_TOKEN` does not start another workflow, and the
    release pipeline is not allowed to depend on a PAT.
 
-Existing release tags (`v0.1.0` … `v0.8.4`, plus `execd-v2.1.0`) are historical
-and are never moved or deleted.
+Existing release tags (`v0.1.0` through the newest `vX.Y.Z`, plus
+`execd-v2.1.0`) are historical and are never moved or deleted.
 
 `CHANGELOG.md` is maintained by release-please. Its current section is the
-latest release (`0.8.4`), generated from conventional commits; earlier
-hand-written notes remain history below the generated sections. Nobody edits
-the changelog by hand.
+latest release — the one `version.txt` names — generated from conventional
+commits; earlier hand-written notes remain history below the generated
+sections. Nobody edits the changelog by hand.
 
 ### Invariants the CI enforces
 
@@ -89,7 +89,7 @@ the changelog by hand.
   at startup, and `server/test/version.test.ts` checks the file, the manifest and
   the release config agree).
 - A `v*` tag equals `version.txt` (both `ci.yml` and `docker.yml` fail
-  otherwise), so `docker pull ghcr.io/angerhuman/muzzle:0.8.4` can never serve a
+  otherwise), so `docker pull ghcr.io/angerhuman/muzzle:X.Y.Z` can never serve a
   Hub that reports a different version.
 - A `main` push publishes `main` + `sha-*` tags and never moves `latest`; only a
   release produces `X.Y.Z`, `X.Y` and `latest`.
@@ -104,9 +104,9 @@ If the accumulated commits would not produce the intended version, push an empty
 commit whose footer pins it:
 
 ```
-chore: release 0.8.5   # example — pin the NEXT intended version
+chore: release X.Y.Z   # example — X.Y.Z is the NEXT intended version
 
-Release-As: 0.8.5
+Release-As: X.Y.Z
 ```
 
 ## What is _not_ a product version
@@ -147,8 +147,8 @@ What does _not_ change: `PROTOCOL_VERSION = 2` in
 is a wire constant, not a product version, and it does not move with the rollout.
 
 `muzzle-execd` (`clients/execd/`) has its **own** SemVer, fully independent of
-the product version: `clients/execd/version.txt` holds exactly one `X.Y.Z` line
-(currently `2.1.0`). It is a host-level root executor installed outside the
+the product version: `clients/execd/version.txt` holds exactly one `X.Y.Z` line.
+It is a host-level root executor installed outside the
 product image, upgraded on a different cadence. There is **no**
 `EXECD_PROTOCOL_VERSION` and no protocol-version negotiation anywhere: the UDS
 wire contract evolves in lockstep with the binary, `probe.version` and
