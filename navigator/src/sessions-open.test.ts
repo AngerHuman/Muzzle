@@ -3103,3 +3103,137 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.2 compact interactive-only snapshot mode (pipeline)
+// ---------------------------------------------------------------------------
+
+describe("0.9.2 compact snapshot pipeline", () => {
+  const SESSION = "bs_open-test-1";
+
+  function controls(overrides: Partial<FakeBrowserControls> = {}): FakeBrowserControls {
+    return {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: '- heading "Fake"',
+      screenshotBytes: 0,
+      ...overrides,
+    };
+  }
+
+  test("a large raw snapshot over the wire budget fails in full mode but compacts under it", async () => {
+    // 3000 chars of static text plus one control: full ~3 KB (over the
+    // 1000-byte budget), compact ~200 B, interactive ~30 B.
+    const longText = "a".repeat(3000);
+    const snapshotText = [`- text "${longText}"`, '- button "Save" [ref=e5]'].join("\n");
+    configureBrowserLaunch({
+      launcher: async () => makeFakeBrowser(controls({ snapshotText })),
+    });
+    await openSession(openInput({ maxResultBytes: 1000 }));
+    try {
+      // Full mode: the wire budget is enforced on the output - refused.
+      await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_too_large" });
+      // Compact mode: the long static text is truncated under the budget.
+      const compact = await snapshot(SESSION, { mode: "compact" });
+      expect(compact.snapshot).toContain('- button "Save" [ref=e5]');
+      expect(compact.snapshot).not.toContain(longText);
+      expect(compact.snapshot.length).toBeLessThan(1000);
+      // Interactive mode: only the actionable control survives.
+      const interactive = await snapshot(SESSION, { mode: "interactive" });
+      expect(interactive.snapshot).toBe('- button "Save" [ref=e5]');
+      // The session survived every refusal (refused, not tainted).
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("the OOM guard refuses a raw capture over 2 MiB in every mode, before compaction", async () => {
+    // A single 2 MiB raw line compacts to "" in interactive mode (no
+    // interactive elements) - without the raw OOM guard that would succeed.
+    const snapshotText = "x".repeat(2 * 1024 * 1024 + 100);
+    configureBrowserLaunch({
+      launcher: async () => makeFakeBrowser(controls({ snapshotText })),
+    });
+    // A budget above the wire cap, so only the raw OOM guard can fire.
+    await openSession(openInput({ maxResultBytes: 16 * 1024 * 1024 }));
+    try {
+      await expect(snapshot(SESSION, { mode: "interactive" })).rejects.toMatchObject({
+        code: "snapshot_too_large",
+      });
+      await expect(snapshot(SESSION, { mode: "compact" })).rejects.toMatchObject({
+        code: "snapshot_too_large",
+      });
+      expect(sessionCount()).toBe(1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test('a settled page with zero interactive elements returns "" in interactive mode (no snapshot_not_settled retry)', async () => {
+    const snapshotText = '- heading "Static page"\n- text "nothing to click here"';
+    configureBrowserLaunch({
+      launcher: async () => makeFakeBrowser(controls({ snapshotText })),
+    });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      // rawEmpty comes from the RAW capture (non-empty here), so the driver
+      // does not retry and does not throw snapshot_not_settled.
+      const interactive = await snapshot(SESSION, { mode: "interactive" });
+      expect(interactive.snapshot).toBe("");
+      // Full mode still returns the static content.
+      const full = await snapshot(SESSION);
+      expect(full.snapshot).toBe(snapshotText);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("the editable-content gates run identically in interactive mode (clear/capture/scan/restore + redaction)", async () => {
+    const ops: string[] = [];
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as EditableContentRequest;
+            ops.push(request.op);
+            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "scan") return { found: false };
+            return { restored: 1, skipped: 0 };
+          },
+          ariaSnapshot: async () =>
+            '- textbox "Password" [ref=e2]: s3cret\n- text "static paragraph"',
+        }),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION, { mode: "interactive" });
+      expect(ops).toEqual(["clear", "scan", "restore"]);
+      // Value redaction still applies; the static text is pruned by the mode.
+      expect(out).not.toContain("s3cret");
+      expect(out).toContain("[REDACTED]");
+      expect(out).toContain('- textbox "Password" [ref=e2]');
+      expect(out).not.toContain("static paragraph");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("maxDepth is forwarded through the pipeline with a truncation marker", async () => {
+    const snapshotText = [
+      '- form "Login":',
+      '  - textbox "User" [ref=e1]',
+      '  - textbox "Password" [ref=e2]',
+    ].join("\n");
+    configureBrowserLaunch({
+      launcher: async () => makeFakeBrowser(controls({ snapshotText })),
+    });
+    await openSession(openInput({ maxResultBytes: 100_000 }));
+    try {
+      const out = await snapshot(SESSION, { mode: "full", maxDepth: 1 });
+      expect(out.snapshot).toBe(['- form "Login":', "  - ... [truncated]"].join("\n"));
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});

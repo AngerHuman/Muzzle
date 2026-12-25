@@ -14,6 +14,7 @@ import {
   NavigateDto,
   OpenSessionDto,
   SessionPathDto,
+  SnapshotDto,
 } from "./dto";
 
 describe("OpenSessionDto", () => {
@@ -464,5 +465,84 @@ describe("NavigateDto SpeedUp Phase 2 fields (waitUntil and includeSnapshot)", (
     expect(NavigateDto.validate({ url: "https://example.com/", includeSnapshot: 1 }).ok).toBe(
       false,
     );
+  });
+});
+
+describe("SnapshotDto (0.9.2 shared browser_snapshot fields)", () => {
+  test("accepts an empty body (backward-compatible full default)", () => {
+    const r = SnapshotDto.validate({});
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.mode).toBeUndefined();
+      expect(r.value.maxDepth).toBeUndefined();
+    }
+  });
+
+  test("accepts every whitelisted mode and a bounded maxDepth", () => {
+    for (const mode of ["full", "compact", "interactive"] as const) {
+      expect(SnapshotDto.validate({ mode }).ok).toBe(true);
+    }
+    expect(SnapshotDto.validate({ mode: "compact", maxDepth: 1 }).ok).toBe(true);
+    expect(SnapshotDto.validate({ mode: "interactive", maxDepth: 32 }).ok).toBe(true);
+  });
+
+  test("rejects a non-whitelisted mode, out-of-range maxDepth and unknown keys", () => {
+    expect(SnapshotDto.validate({ mode: "minimal" }).ok).toBe(false);
+    expect(SnapshotDto.validate({ maxDepth: 0 }).ok).toBe(false);
+    expect(SnapshotDto.validate({ maxDepth: 33 }).ok).toBe(false);
+    expect(SnapshotDto.validate({ maxDepth: 1.5 }).ok).toBe(false);
+    expect(SnapshotDto.validate({ selector: ".foo" }).ok).toBe(false);
+    expect(SnapshotDto.validate({ mode: "full", bogus: 1 }).ok).toBe(false);
+  });
+});
+
+describe("NavigateDto/ActDto snapshotMode companion rule (0.9.2)", () => {
+  test("navigate accepts snapshotMode only with includeSnapshot: true", () => {
+    expect(
+      NavigateDto.validate({
+        url: "https://example.com/",
+        includeSnapshot: true,
+        snapshotMode: "interactive",
+      }).ok,
+    ).toBe(true);
+    expect(NavigateDto.validate({ url: "https://example.com/", snapshotMode: "compact" }).ok).toBe(
+      false,
+    );
+    expect(
+      NavigateDto.validate({
+        url: "https://example.com/",
+        includeSnapshot: false,
+        snapshotMode: "compact",
+      }).ok,
+    ).toBe(false);
+    expect(
+      NavigateDto.validate({
+        url: "https://example.com/",
+        includeSnapshot: true,
+        snapshotMode: "minimal",
+      }).ok,
+    ).toBe(false);
+  });
+
+  test("act accepts snapshotMode only with includeSnapshot: true (single and batch)", () => {
+    expect(
+      ActDto.validate({
+        action: "click",
+        ref: "e1",
+        includeSnapshot: true,
+        snapshotMode: "compact",
+      }).ok,
+    ).toBe(true);
+    expect(
+      ActDto.validate({
+        actions: [{ action: "click", ref: "e1" }],
+        includeSnapshot: true,
+        snapshotMode: "interactive",
+      }).ok,
+    ).toBe(true);
+    expect(ActDto.validate({ action: "click", ref: "e1", snapshotMode: "full" }).ok).toBe(false);
+    expect(
+      ActDto.validate({ actions: [{ action: "click", ref: "e1" }], snapshotMode: "full" }).ok,
+    ).toBe(false);
   });
 });

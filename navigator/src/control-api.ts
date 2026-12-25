@@ -19,6 +19,7 @@ import {
   ProfilePathDto,
   RevokeStaleDto,
   SessionPathDto,
+  SnapshotDto,
 } from "./dto";
 import {
   act,
@@ -250,6 +251,9 @@ async function handle(
           ...(body.value.includeSnapshot !== undefined
             ? { includeSnapshot: body.value.includeSnapshot }
             : {}),
+          ...(body.value.snapshotMode !== undefined
+            ? { snapshotMode: body.value.snapshotMode }
+            : {}),
         });
         return json(200, {
           ok: true,
@@ -269,9 +273,15 @@ async function handle(
         });
       }
       case "snapshot": {
-        const body = await readValidatedBody(req, EmptyBodyDto);
+        // 0.9.2: the body carries the shared snapshot fields (optional mode
+        // "full" default / "compact" / "interactive" and maxDepth 1..32);
+        // {} remains valid (backward-compatible "full").
+        const body = await readValidatedBody(req, SnapshotDto);
         if (!body.ok) return body.response;
-        const result = await snapshot(route.sessionId);
+        const result = await snapshot(route.sessionId, {
+          ...(body.value.mode !== undefined ? { mode: body.value.mode } : {}),
+          ...(body.value.maxDepth !== undefined ? { maxDepth: body.value.maxDepth } : {}),
+        });
         return json(200, {
           ok: true,
           snapshot: result.snapshot,

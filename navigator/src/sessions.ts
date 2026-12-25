@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import type { BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import {
   MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION,
   MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
@@ -49,6 +50,7 @@ import {
   revealScanOp,
   textContainsInjectedPassword,
 } from "./reveal-scan";
+import { compactSnapshot } from "./snapshot-compact";
 
 /**
  * Session manager around the official Camoucat npm launcher (ESM-only, driven
@@ -207,6 +209,14 @@ export const CONTEXT_CREATE_TIMEOUT_MS = 30_000;
 export const PAGE_META_TIMEOUT_MS = 10_000;
 /** Max aria snapshot bytes the control API will return. */
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024; // 1 MiB
+/**
+ * Internal OOM guard on the RAW capture (0.9.2): the raw aria snapshot is
+ * bounded at 2 MiB before redaction/compaction, so a pathological page
+ * cannot exhaust memory - while a large raw snapshot that compacts under
+ * the wire budget still succeeds in compact/interactive mode (the wire
+ * budget itself is enforced on the compacted OUTPUT, see snapshotCycle).
+ */
+export const MAX_RAW_SNAPSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB
 /** Absolute cap for a screenshot base64 payload (96 KiB ≈ 72 KiB binary). */
 const MAX_SCREENSHOT_BASE64 = 96 * 1024;
 
@@ -2038,6 +2048,13 @@ export interface NavigateOptions {
    * snapshots bloat agent context, so this stays opt-in and bounded).
    */
   includeSnapshot?: boolean;
+  /**
+   * 0.9.2: optional mode for the included snapshot ("full" default /
+   * "compact" / "interactive"; companion-ruled at the DTO surfaces to
+   * require includeSnapshot: true). maxDepth is deliberately not offered
+   * on navigate - agents needing depth limits call browser_snapshot.
+   */
+  snapshotMode?: BrowserSnapshotMode;
 }
 
 export async function navigate(
@@ -2156,7 +2173,9 @@ export async function navigate(
       ...(httpStatus !== undefined ? { httpStatus } : {}),
     };
     if (options.includeSnapshot === true) {
-      const included = await captureIncludedSnapshot(session, sessionId, result);
+      const included = await captureIncludedSnapshot(session, sessionId, result, {
+        mode: options.snapshotMode,
+      });
       if (included.snapshot !== undefined) {
         result.snapshot = included.snapshot;
       } else {
@@ -2506,11 +2525,27 @@ interface SnapshotCycleResult {
   rawEmpty: boolean;
 }
 
-export async function snapshot(sessionId: string): Promise<SnapshotResult> {
+/** 0.9.2: optional snapshot compaction options (default "full" - unchanged). */
+export interface SnapshotOptions {
+  /**
+   * Snapshot mode: "full" (default, byte-identical to pre-0.9.2),
+   * "compact" or "interactive". Compaction runs navigator-side on the
+   * already-redacted snapshot, AFTER every security gate, and preserves
+   * eN/fNeN refs verbatim.
+   */
+  mode?: BrowserSnapshotMode;
+  /** Optional depth cap (1..32, validated at the DTO); top-level = depth 1. */
+  maxDepth?: number;
+}
+
+export async function snapshot(
+  sessionId: string,
+  options: SnapshotOptions = {},
+): Promise<SnapshotResult> {
   const session = getSession(sessionId);
   return withSessionLock(session, () =>
     withTimeout(
-      runSnapshot(session, sessionId),
+      runSnapshot(session, sessionId, options),
       snapshotOverallTimeoutMs,
       "snapshot timed out",
       "snapshot_timeout",
@@ -2563,17 +2598,23 @@ const INCLUDED_SNAPSHOT_RESERVE_BYTES = 64;
  * success. The late runSnapshot completion remains bounded by the inner
  * per-phase timeouts (which keep their own wedge-taint semantics); the
  * agent can retry the capture via a standalone browser_snapshot.
+ *
+ * 0.9.2: an optional snapshotMode ("full" default / "compact" /
+ * "interactive", companion-ruled to require includeSnapshot: true at every
+ * DTO surface) compacts the included capture navigator-side; the whole-result
+ * budget check below then measures the COMPACTED text automatically.
  */
 async function captureIncludedSnapshot(
   session: Session,
   sessionId: string,
   resultWithoutSnapshot: unknown,
+  options: { mode?: BrowserSnapshotMode } = {},
 ): Promise<{ snapshot?: string; omitted?: string }> {
   let text: string;
   try {
     // Deliberately NO onTimeout taint; see the taint decision above.
     const captured = await withTimeout(
-      runSnapshot(session, sessionId),
+      runSnapshot(session, sessionId, { mode: options.mode }),
       snapshotOverallTimeoutMs,
       "snapshot timed out",
       "snapshot_timeout",
@@ -2611,7 +2652,11 @@ async function captureIncludedSnapshot(
  * not verifiably blank fails with a structured snapshot_not_settled error
  * instead of a misleading {snapshot:""} success.
  */
-async function runSnapshot(session: Session, sessionId: string): Promise<SnapshotResult> {
+async function runSnapshot(
+  session: Session,
+  sessionId: string,
+  options: SnapshotOptions = {},
+): Promise<SnapshotResult> {
   if (session.closed) throw new UnknownSessionError();
   // Follow a popup a previous action opened (ticket T12) before touching
   // the page, so every op works on the active page.
@@ -2636,7 +2681,7 @@ async function runSnapshot(session: Session, sessionId: string): Promise<Snapsho
     if (attempt > 1) await delay(SNAPSHOT_CYCLE_RETRY_DELAY_MS * (attempt - 1));
     let cycle: SnapshotCycleResult;
     try {
-      cycle = await snapshotCycle(session, sessionId, "clear");
+      cycle = await snapshotCycle(session, sessionId, "clear", options);
     } catch (err) {
       if (err instanceof UnredactableError) {
         lastRefusal = err;
@@ -2665,7 +2710,7 @@ async function runSnapshot(session: Session, sessionId: string): Promise<Snapsho
     // microtask, so hide the regions from the capture instead. Still
     // fail-closed: verifyHidden refuses when the page un-hides content.
     logLine({ event: "snapshot.hidden_fallback", sessionId });
-    const cycle = await snapshotCycle(session, sessionId, "hide");
+    const cycle = await snapshotCycle(session, sessionId, "hide", options);
     if (!cycle.rawEmpty) {
       const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
       return { snapshot: cycle.text, challenge };
@@ -2702,13 +2747,16 @@ function isVerifiablyBlankPage(page: Page): boolean {
 /**
  * One capture cycle: the phase-1 op (clear or hide) across every frame, the
  * bounded aria capture, the phase-3 verification op (scan or verifyHidden),
- * the size budget and the string redaction — with the matching restore in a
- * finally, exactly like the original single-cycle snapshot.
+ * the OOM guard, the string redaction, the reveal backstop and (0.9.2) the
+ * optional compaction + wire budget on the compacted output - with the
+ * matching restore in a finally, exactly like the original single-cycle
+ * snapshot.
  */
 async function snapshotCycle(
   session: Session,
   sessionId: string,
   tier: "clear" | "hide",
+  options: SnapshotOptions = {},
 ): Promise<SnapshotCycleResult> {
   const { page } = session;
   // Random per-op key: the stash lives in the page under this key between
@@ -2755,13 +2803,12 @@ async function snapshotCycle(
     if (cyclePasswords.length > 0) {
       await assertNoRevealedPasswordInSnapshot(page, cyclePasswords);
     }
-    // Enforce the per-result budget — a pathological page must not blow
-    // past the ops frame cap on the Hub->exclave wire. Compared against
-    // the UTF-8 BYTE length of the JSON-encoded payload: the wire codec
-    // measures UTF-8 bytes, and non-ASCII text is many bytes per UTF-16
-    // code unit (ticket T2 — a `.length` check let CJK/Cyrillic/emoji
-    // snapshots exceed the wire cap and hard-close the tunnel).
-    if (utf8ByteLength(JSON.stringify(raw)) > snapshotByteLimit(session.maxResultBytes)) {
+    // Internal OOM guard on the RAW capture (0.9.2): a pathological page must
+    // not exhaust memory. The raw snapshot may exceed the wire budget when it
+    // compacts under it - the wire budget itself is enforced on the
+    // compacted OUTPUT below. Compared against UTF-8 BYTES (the wire codec
+    // measures bytes, not UTF-16 code units - ticket T2).
+    if (utf8ByteLength(raw) > MAX_RAW_SNAPSHOT_BYTES) {
       throw new NavigatorError("snapshot too large", "snapshot_too_large");
     }
     // Redact form-control values from the snapshot string. The parser
@@ -2773,7 +2820,9 @@ async function snapshotCycle(
     // a password in places the DOM walk does not see (e.g. an aria-label /
     // accessible name). Refuse closed if any line of the RETURNED text
     // still contains an injected password — the artifact itself is the
-    // final guarantee.
+    // final guarantee. 0.9.2: this runs on the FULL redacted tree BEFORE
+    // compaction, so a password revealed in a static text node that
+    // interactive mode would prune still refuses the snapshot closed.
     if (cyclePasswords.length > 0) {
       for (const line of redacted.split("\n")) {
         if (textContainsInjectedPassword(line, cyclePasswords)) {
@@ -2781,7 +2830,26 @@ async function snapshotCycle(
         }
       }
     }
-    return { text: redacted, rawEmpty: raw.trim() === "" };
+    // 0.9.2: rawEmpty comes from the RAW capture, not the compacted output -
+    // a settled page with zero interactive elements compacts to "" in
+    // interactive mode and must NOT falsely retry snapshot_not_settled.
+    const rawEmpty = raw.trim() === "";
+    // 0.9.2: optional navigator-side compaction of the REDACTED tree (after
+    // every security gate above). "full" without maxDepth is a byte-identical
+    // passthrough; refs are preserved verbatim by construction.
+    const output =
+      (options.mode !== undefined && options.mode !== "full") || options.maxDepth !== undefined
+        ? compactSnapshot(redacted, { mode: options.mode, maxDepth: options.maxDepth })
+        : redacted;
+    // Enforce the per-result wire budget on the COMPACTED output - a
+    // pathological page must not blow past the ops frame cap on the
+    // Hub->exclave wire, while a large raw snapshot that compacts under the
+    // budget succeeds. Compared against the UTF-8 BYTE length of the
+    // JSON-encoded payload (ticket T2).
+    if (utf8ByteLength(JSON.stringify(output)) > snapshotByteLimit(session.maxResultBytes)) {
+      throw new NavigatorError("snapshot too large", "snapshot_too_large");
+    }
+    return { text: output, rawEmpty };
   } finally {
     // Phase 4 — restore, best-effort per frame, ONLY in the frames whose
     // phase-1 op succeeded. A restore failure cannot leak (the capture
@@ -3220,6 +3288,13 @@ export interface ActInput {
    * the per-result budget; a snapshot failure never fails the action).
    */
   includeSnapshot?: boolean;
+  /**
+   * 0.9.2: optional mode for the included snapshot ("full" default /
+   * "compact" / "interactive"; companion-ruled at the DTO surfaces to
+   * require includeSnapshot: true). Applies to single-action and batched
+   * mode alike. maxDepth is deliberately not offered on act.
+   */
+  snapshotMode?: BrowserSnapshotMode;
 }
 
 /**
@@ -3864,7 +3939,9 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         urlChanged: urlAfter !== urlBefore,
       };
       if (input.includeSnapshot === true) {
-        const included = await captureIncludedSnapshot(session, sessionId, result);
+        const included = await captureIncludedSnapshot(session, sessionId, result, {
+          mode: input.snapshotMode,
+        });
         if (included.snapshot !== undefined) {
           result.snapshot = included.snapshot;
         } else {
@@ -3940,7 +4017,9 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
       ...(stoppedReason !== undefined ? { stoppedReason } : {}),
     };
     if (input.includeSnapshot === true) {
-      const included = await captureIncludedSnapshot(session, sessionId, result);
+      const included = await captureIncludedSnapshot(session, sessionId, result, {
+        mode: input.snapshotMode,
+      });
       if (included.snapshot !== undefined) {
         result.snapshot = included.snapshot;
       } else {
