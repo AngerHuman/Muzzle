@@ -196,6 +196,39 @@ describe("source records never echo provider secrets", () => {
 
     expect(specFor("toString")).toBeUndefined();
     expect(record.status).toBe("no_driver");
+    // Fail closed: no driver means no declared secret set, so nothing from
+    // config_json crosses the wire — not even non-secret-looking keys.
+    expect(record.config).toEqual({});
+    expect(JSON.stringify(record)).not.toContain("AT-REST-SECRET");
+    expect(JSON.stringify(record)).not.toContain("a@b.c");
+  });
+
+  test("a no_driver row fails closed: its stored config never crosses the wire", () => {
+    // A row restored from a build that had a driver for this kind, carrying an
+    // inline secret at rest. Inserted directly, like a restored database.
+    const { db, cleanup } = createTestDb();
+    try {
+      const now = new Date().toISOString();
+      db.query("INSERT OR IGNORE INTO source_kinds (kind) VALUES ('bitwarden-cli')").run();
+      db.query(
+        `INSERT INTO secret_sources
+          (id, name, kind, base_url, config_json, credential_ref, refresh_mode,
+           refresh_ttl_ms, max_concurrent, enabled, decryptable, created_at, updated_at)
+         VALUES ('src_nodriver', 'nodriver', 'bitwarden-cli', 'https://legacy.example.com/',
+                 ?, NULL, 'op', NULL, 4, 1, 0, ?, ?)`,
+      ).run(JSON.stringify({ email: "a@b.c", masterPassword: "AT-REST-SECRET" }), now, now);
+
+      const row = getSourceRow(db, "src_nodriver");
+      if (!row) throw new Error("legacy row missing");
+      const record = toSourceRecord(row);
+
+      expect(record.status).toBe("no_driver");
+      expect(record.config).toEqual({});
+      expect(JSON.stringify(record)).not.toContain("AT-REST-SECRET");
+      expect(JSON.stringify(record)).not.toContain("a@b.c");
+    } finally {
+      cleanup();
+    }
   });
 });
 

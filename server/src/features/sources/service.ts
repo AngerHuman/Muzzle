@@ -97,8 +97,12 @@ function redactedKey(name: string): string {
 }
 
 export function toSourceRecord(row: SourceRow): SourceRecord {
-  const secretKeys = new Set(specFor(row.kind)?.secretConfigKeys ?? []);
-  const parsed = safeParse(row.config_json);
+  const spec = specFor(row.kind);
+  const secretKeys = new Set(spec?.secretConfigKeys ?? []);
+  // A kind with no driver in this build declares no secret set, so the loop
+  // below would copy every stored value raw. Fail closed instead: no config
+  // crosses the wire for a row this build cannot interpret.
+  const parsed = spec ? safeParse(row.config_json) : {};
   const safeConfig: Record<string, unknown> = {};
   if (isRecord(parsed)) {
     for (const [k, v] of Object.entries(parsed)) {

@@ -79,6 +79,46 @@ describe("sources API renames", () => {
   });
 });
 
+describe("sources API redaction for a row without a driver", () => {
+  test("a no_driver row is listed and detailed, but its stored config never crosses the wire", async () => {
+    // A row restored from a build that had a driver for this kind, carrying an
+    // inline secret at rest. Inserted directly, bypassing validation, like a
+    // database restored from an older version.
+    const now = new Date().toISOString();
+    ctx.instance.db
+      .query("INSERT OR IGNORE INTO source_kinds (kind) VALUES ('bitwarden-cli')")
+      .run();
+    ctx.instance.db
+      .query(
+        `INSERT INTO secret_sources
+          (id, name, kind, base_url, config_json, credential_ref, refresh_mode,
+           refresh_ttl_ms, max_concurrent, enabled, decryptable, created_at, updated_at)
+         VALUES ('src_legacy_api', 'legacy-api', 'bitwarden-cli', 'https://legacy.example.com/',
+                 ?, NULL, 'op', NULL, 4, 1, 0, ?, ?)`,
+      )
+      .run(JSON.stringify({ email: "a@b.c", masterPassword: "AT-REST-SECRET" }), now, now);
+
+    const list = await ctx.api("/api/sources");
+    expect(list.status).toBe(200);
+    const listBody = await list.text();
+    expect(listBody).not.toContain("AT-REST-SECRET");
+    expect(listBody).not.toContain("a@b.c");
+    const listed = JSON.parse(listBody) as { sources: SourceRecord[] };
+    const legacy = listed.sources.find((row) => row.id === "src_legacy_api");
+    expect(legacy?.status).toBe("no_driver");
+    expect(legacy?.config).toEqual({});
+
+    const detail = await ctx.api("/api/sources/src_legacy_api");
+    expect(detail.status).toBe(200);
+    const detailBody = await detail.text();
+    expect(detailBody).not.toContain("AT-REST-SECRET");
+    expect(detailBody).not.toContain("a@b.c");
+    const record = JSON.parse(detailBody) as SourceRecord;
+    expect(record.status).toBe("no_driver");
+    expect(record.config).toEqual({});
+  });
+});
+
 describe("sources API default modes", () => {
   test("a new source defaults to inject-only and accepts explicit modes", async () => {
     const created = await createSource("modes-default");
