@@ -576,13 +576,10 @@ export const PHASE2_MAX_HEADER_SIZE = 8192;
  */
 const MAX_TIMER_MS = 2_147_483_647;
 
-const STATUS_TEXT: Record<number, string> = {
-  400: "Bad Request",
-  403: "Forbidden",
-  405: "Method Not Allowed",
-  431: "Request Header Fields Too Large",
-  502: "Bad Gateway",
-};
+/** Standard reason phrase for a status code (http.STATUS_CODES). */
+export function reasonPhrase(status: number): string {
+  return http.STATUS_CODES[status] ?? "Unknown Status";
+}
 
 /** Fatal dial error: the ingress presented the wrong SPKI pin. */
 class PinMismatchError extends Error {
@@ -770,7 +767,7 @@ export class EgressManager {
       }
       const status = (err as NodeJS.ErrnoException).code === "HPE_HEADER_OVERFLOW" ? 431 : 400;
       socket.end(
-        `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n` +
+        `HTTP/1.1 ${status} ${reasonPhrase(status)}\r\n` +
           "Connection: close\r\nContent-Length: 0\r\n\r\n",
         () => socket.destroy(),
       );
@@ -1309,7 +1306,7 @@ export class EgressManager {
   ): void {
     const status = EGRESS_CONNECT_ERROR_STATUS[code];
     sock.end(
-      `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n` +
+      `HTTP/1.1 ${status} ${reasonPhrase(status)}\r\n` +
         `${EGRESS_HEADER_ERROR}: ${code}\r\n` +
         "Connection: close\r\nContent-Length: 0\r\n\r\n",
       () => sock.destroy(),

@@ -325,15 +325,10 @@ class StaleConnError extends EgressOpenError {
   }
 }
 
-const STATUS_TEXT: Record<number, string> = {
-  400: "Bad Request",
-  401: "Unauthorized",
-  404: "Not Found",
-  409: "Conflict",
-  410: "Gone",
-  416: "Range Not Satisfiable",
-  429: "Too Many Requests",
-};
+/** Standard reason phrase for a status code (http.STATUS_CODES). */
+export function reasonPhrase(status: number): string {
+  return http.STATUS_CODES[status] ?? "Unknown Status";
+}
 
 function tokenOk(presented: string, expected: string): boolean {
   const a = Buffer.from(presented, "utf8");
@@ -1293,7 +1288,7 @@ export class EgressIngress {
       .map(([name, value]) => `${name}: ${value}\r\n`)
       .join("");
     const body =
-      `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n` +
+      `HTTP/1.1 ${status} ${reasonPhrase(status)}\r\n` +
       `${EGRESS_HEADER_ERROR}: ${code}\r\n` +
       extra +
       "Connection: close\r\nContent-Length: 0\r\n\r\n";

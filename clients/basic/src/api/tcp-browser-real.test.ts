@@ -29,6 +29,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -78,11 +79,6 @@ const CONFIG: Config = {
 const HUB_BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
 /** Well-formed pin that never matches a real certificate (plural-list entry). */
 const DUMMY_PIN = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-const STATUS_TEXT: Record<number, string> = {
-  400: "Bad Request",
-  401: "Unauthorized",
-};
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -347,7 +343,8 @@ class FakeIngress {
       this.parked.push({ sock, sessionId });
       return;
     }
-    const text = STATUS_TEXT[answer.status] ?? "Error";
+    // Mirror the real ingress: the standard http.STATUS_CODES reason phrase.
+    const text = http.STATUS_CODES[answer.status] ?? "Unknown Status";
     sock.end(
       `HTTP/1.1 ${answer.status} ${text}\r\n` +
         `${EGRESS_HEADER_ERROR}: ${answer.code}\r\n` +
