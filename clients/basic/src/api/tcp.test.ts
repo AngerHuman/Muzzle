@@ -702,6 +702,34 @@ describe("TcpApi rate_limited answers", () => {
     }
   });
 
+  test("a rate_limited answer with a Hub contextual message surfaces it verbatim (0.9.8 session caps)", async () => {
+    // The browser session-cap rejections keep the rate_limited code but carry
+    // a cap-specific Hub message and structured details without retryAfterMs:
+    // the client must not strip or replace the message, and falls back to the
+    // default wait exactly like any details-less rate_limited answer.
+    const session = updateSession();
+    const api = new TcpApi(CONFIG, session);
+    const capMessage =
+      "Per-exclave browser session limit reached (1); another browser session is active on this exclave. Close it or retry after it finishes.";
+
+    const pending = api.fetchUpdateChunk(0, 1024);
+    const op = session.lastOp();
+    session.emitAnswer(
+      ErrorMessage.build({
+        opId: op.opId,
+        code: "rate_limited",
+        message: capMessage,
+        retryable: true,
+        details: { reason: capMessage, cap: "per_exclave", limit: 1 },
+      }),
+    );
+
+    const error = await pending.catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiRateLimitedError);
+    expect((error as ApiRateLimitedError).retryAfterMs).toBe(1000);
+    expect((error as Error).message).toBe(`muzzle: rate_limited: ${capMessage}`);
+  });
+
   test("other error codes stay plain Errors with the same message", async () => {
     const session = updateSession();
     const api = new TcpApi(CONFIG, session);

@@ -277,24 +277,31 @@ const sendErr = respond.err;
 
 function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcome {
   const mapped = asBrowserServiceError(error);
-  // Round-4 finding 6: a BrowserServiceError carries a Hub-controlled,
-  // context-specific message (constructed in service.ts) that can be more
-  // precise than the shared CODE_MESSAGES text for its code — the profile
-  // delete's "Profile not found." vs the generic not_found "Secret not
-  // found.". When the service error refines the generic text for not_found,
-  // the refined message is what the agent should see; the CODE stays
-  // not_found for client compatibility, and the secret fill/vault not_found
-  // text ("Secret not found.") is untouched (it does not come through this
-  // path). Scoped to not_found deliberately: other service codes either
-  // mirror CODE_MESSAGES or carry reason-style text (browser_disabled)
-  // that must stay in details.reason. Navigator-mapped errors keep the
-  // whitelisted CODE_MESSAGES text.
+  // Round-4 finding 6 + 0.9.8 session caps: a BrowserServiceError carries a
+  // Hub-controlled, context-specific message (constructed in service.ts from
+  // the single owned catalog) that can be more precise than the shared
+  // CODE_MESSAGES text for its code — the profile delete's "Profile not
+  // found." vs the generic not_found "Secret not found.", and the 0.9.8
+  // session-cap rate_limited texts vs the generic ops-window "Operation rate
+  // limit exceeded.". When the service error refines the generic text for one
+  // of the contextual codes, the refined message is what the agent should
+  // see; the CODE stays unchanged for client compatibility, and the service's
+  // structured details (e.g. the cap kind/limit) ride the frame's details
+  // alongside reason. Scoped to not_found and rate_limited deliberately:
+  // other service codes either mirror CODE_MESSAGES or carry reason-style
+  // text (browser_disabled) that must stay in details.reason, and the
+  // ops-window rate_limited never comes through this path (the composer's
+  // rate gate answers it directly with the generic text + retryAfterMs).
+  // Navigator-mapped errors keep the whitelisted CODE_MESSAGES text.
   if (
     error instanceof BrowserServiceError &&
-    mapped.code === "not_found" &&
-    mapped.message !== CODE_MESSAGES.not_found
+    (mapped.code === "not_found" || mapped.code === "rate_limited") &&
+    mapped.message !== CODE_MESSAGES[mapped.code]
   ) {
-    return sendOpsError(conn, opId, mapped.code, mapped.message, { reason: mapped.message });
+    return sendOpsError(conn, opId, mapped.code, mapped.message, {
+      reason: mapped.message,
+      ...(error.details ?? {}),
+    });
   }
   return sendErr(conn, opId, mapped.code, { reason: mapped.message });
 }

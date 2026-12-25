@@ -422,9 +422,16 @@ path, no hook needed.
 - **Session caps**: configurable global (`MUZZLE_BROWSER_MAX_SESSIONS`,
   default 2) and per-exclave (`..._PER_EXCLAVE`, default 1 — one browser
   session per exclave) limits; beyond the cap, `browser.open` fails with
-  `rate_limited`. The defaults are sized so they cannot OOM the compose
-  navigator `mem_limit: 6g`: worst-case budget 2 GB per Camoucat+Firefox
-  session x the global cap 2 + 2 GB runtime headroom).
+  `rate_limited`. 0.9.8: the wire code stays `rate_limited`, but the frame
+  `message` names the cap kind and the configured limit (e.g. "Per-exclave
+  browser session limit reached (1); another browser session is active on
+  this exclave. Close it or retry after it finishes.", with structured
+  `details.cap`/`details.limit`) so the agent can tell a busy session slot
+  from ops-window throttling — which keeps the generic "Operation rate limit
+  exceeded." text and its `retryAfterMs`. The cap texts never name another
+  session's id, profile, page or content. The defaults are sized so they
+  cannot OOM the compose navigator `mem_limit: 6g`: worst-case budget 2 GB
+  per Camoucat+Firefox session x the global cap 2 + 2 GB runtime headroom).
   Operators raising the caps MUST raise `mem_limit` accordingly (~2 GB per
   session + headroom).
 - **`markTerminated` best-effort close**: when a session is marked terminated,
@@ -804,7 +811,11 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   download codes `download_too_large`, `download_timeout`, `download_failed`,
   `artifact_quota_exceeded` and `download_unsupported` (a client without the
   `browser_direct_media_v1` capability cannot fetch download bytes)). No secret values or
-  provider payloads appear in any error. A tool execution failure answers a
+  provider payloads appear in any error. 0.9.8: a `rate_limited` from the
+  browser session caps carries the cap-specific Hub message (cap kind +
+  limit, see "Session caps"); the ops-window throttle keeps the generic
+  "Operation rate limit exceeded." text with `retryAfterMs`. A tool execution
+  failure answers a
   standard MCP `tools/call` result — `{ content: [{ type: "text", text }],
   isError: true }` (modern revisions also carry `resultType: "complete"`) —
   never a JSON-RPC error; JSON-RPC errors stay reserved for protocol-level
@@ -1280,7 +1291,8 @@ per-session dir under the tmpfs (`NAVIGATOR_VIDEO_DIR`, default the OS temp
 dir = the compose `/tmp` tmpfs overlay; the rootfs is read-only). The 640x360
 cap bounds the encoded bitrate for the whole session; the hard byte bound is
 enforced again at close. Hub-side cap: `MUZZLE_BROWSER_MAX_RECORDING_SESSIONS`
-(default 1; 0 → `record_video_disabled`; exceeded → `rate_limited`).
+(default 1; 0 → `record_video_disabled`; exceeded → `rate_limited` with the
+recording-cap frame message, see "Session caps" above).
 
 ffmpeg dependency: Playwright renders the `.webm` through its pinned ffmpeg
 build (`ffmpeg-<rev>/ffmpeg-*` under the browser registry dir —

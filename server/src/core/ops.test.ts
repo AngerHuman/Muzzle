@@ -245,6 +245,9 @@ describe("composeExclaveOps shared rate limit", () => {
     expect(secondOutcome.retryAfterMs).toBeLessThanOrEqual(10_000);
     const frame = onlyFrame(second);
     expect(frame.code).toBe("rate_limited");
+    // 0.9.8: the ops-window throttle keeps the generic shared text — the
+    // browser session-cap messages never leak into this path.
+    expect(frame.message).toBe("Operation rate limit exceeded.");
     const details = frame.details as { retryAfterMs: number };
     expect(details.retryAfterMs).toBeGreaterThan(0);
     expect(details.retryAfterMs).toBeLessThanOrEqual(10_000);
