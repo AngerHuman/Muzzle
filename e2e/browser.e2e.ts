@@ -86,6 +86,7 @@ import {
   type ExclaveCredentials,
   hubApi,
   mintExclave,
+  type OpReply,
   setHubToken,
   type WireConn,
 } from "./browser/wire";
@@ -1466,18 +1467,12 @@ test("auth: a phase-1 ready request with a wrong token is rejected (401 auth)", 
 // main flow session stays open alongside). Scenario: navigate attaches an
 // image -> no-op act dedups (screenshotUnchanged) -> fill_secret never
 // captures -> act on the password page is suppressed (sensitive_page) ->
-// navigate away resumes the image.
+// navigate away resumes the image. The first navigate is retried with
+// fresh sessions when the randomized Camoufox viewport makes the inline
+// JPEG exceed the base64 cap (structured screenshotOmitted "too_large").
 // ---------------------------------------------------------------------------
 
 test("0.9.3: autoScreenshot on_change attaches, dedups, suppresses on sensitive pages and resumes", async () => {
-  const open = await callOp(ctx.conn, "browser.open", { autoScreenshot: "on_change" });
-  ctx.opResponses.push(open.raw);
-  expect(open.ok).toBe(true);
-  const sessionId = open.result?.sessionId as string;
-  const grant = open.result?.grant as Record<string, unknown>;
-  writeGrant(sessionId, grant);
-  await waitForTunnelReady(sessionId, 90_000);
-
   const inlineUrl = `${new URL(TARGET_URL).origin}/inline`;
   // 0.9.3 benchmark instrumentation: wall-clock ms of each op (printed for
   // docs/benchmarks/inline-visual-0.9.3.md; single-sample, compose stack).
@@ -1488,21 +1483,85 @@ test("0.9.3: autoScreenshot on_change attaches, dedups, suppresses on sensitive 
     timings[label] = Math.round(performance.now() - start);
     return value;
   };
-  try {
-    // 1. navigate: the inline JPEG rides in the op result.
-    const nav = await timed("navigate_with_capture_ms", () =>
-      callOp(ctx.conn, "browser.navigate", { sessionId, url: inlineUrl }),
+
+  // Camoufox draws a random fingerprint/screen size per ephemeral launch.
+  // On large randomized viewports the inline JPEG (even at quality 20)
+  // exceeds the 48 KiB base64 cap, and Navigator correctly answers the
+  // structured screenshotOmitted: "too_large". That is documented product
+  // behavior, not a test failure: retry with a fresh session (new random
+  // fingerprint) until one fits. Retry navigates are setup overhead and
+  // are NOT measured — timings.navigate_with_capture_ms records only the
+  // adopted (successful) attempt's navigate.
+  const MAX_NAV_ATTEMPTS = 8;
+  let adoptedSessionId: string | undefined;
+  let adoptedNav: OpReply | undefined;
+  let lastTooLargeRaw = "";
+  for (let attempt = 1; attempt <= MAX_NAV_ATTEMPTS; attempt++) {
+    const open = await callOp(ctx.conn, "browser.open", { autoScreenshot: "on_change" });
+    ctx.opResponses.push(open.raw);
+    expect(open.ok, open.raw).toBe(true);
+    const attemptSessionId = open.result?.sessionId as string;
+    writeGrant(attemptSessionId, open.result?.grant as Record<string, unknown>);
+    let adopted = false;
+    try {
+      await waitForTunnelReady(attemptSessionId, 90_000);
+      const navStart = performance.now();
+      const attemptNav = await callOp(ctx.conn, "browser.navigate", {
+        sessionId: attemptSessionId,
+        url: inlineUrl,
+      });
+      const navElapsedMs = Math.round(performance.now() - navStart);
+      ctx.opResponses.push(attemptNav.raw);
+      if (attemptNav.ok && attemptNav.result?.screenshotOmitted === "too_large") {
+        // Randomized viewport too large for the inline cap: drop this
+        // session (cleanup in finally below) and retry with a fresh one.
+        lastTooLargeRaw = attemptNav.raw;
+        console.log(
+          `0.9.3 autoScreenshot: attempt ${attempt}/${MAX_NAV_ATTEMPTS} returned ` +
+            `screenshotOmitted "too_large" (randomized viewport over the 48 KiB inline ` +
+            `cap); retrying with a fresh session/fingerprint`,
+        );
+        continue;
+      }
+      expect(attemptNav.ok, attemptNav.raw).toBe(true);
+      adoptedSessionId = attemptSessionId;
+      adoptedNav = attemptNav;
+      timings.navigate_with_capture_ms = navElapsedMs;
+      adopted = true;
+      break;
+    } finally {
+      if (!adopted) {
+        // Retried or failed attempt: always release session, grant, tunnel.
+        const close = await callOp(ctx.conn, "browser.close", {
+          sessionId: attemptSessionId,
+        }).catch(() => undefined);
+        if (close) ctx.opResponses.push(close.raw);
+        removeGrant(attemptSessionId);
+        await waitForTunnelDown(attemptSessionId, 60_000).catch(() => {});
+      }
+    }
+  }
+  const sessionId = adoptedSessionId;
+  const nav = adoptedNav;
+  if (sessionId === undefined || nav === undefined) {
+    throw new Error(
+      `0.9.3 autoScreenshot: all ${MAX_NAV_ATTEMPTS} fresh-session navigate attempts ` +
+        `returned screenshotOmitted "too_large" (randomized Camoufox viewport too large ` +
+        `for the 48 KiB inline JPEG cap). Last raw response: ${lastTooLargeRaw}`,
     );
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
+  }
+  try {
+    // 1. navigate: the inline JPEG rides in the op result (captured on the
+    // adopted attempt above; retry attempts are excluded from the timing).
+    expect(nav.ok, nav.raw).toBe(true);
     const shot1 = nav.result?.screenshot as Record<string, unknown> | undefined;
-    expect(shot1?.mimeType).toBe("image/jpeg");
+    expect(shot1?.mimeType, nav.raw).toBe("image/jpeg");
     expect(typeof shot1?.imageBase64).toBe("string");
     const shot1Base64 = shot1?.imageBase64 as string;
     expect(shot1Base64.length).toBeGreaterThan(0);
     expect(typeof shot1?.bytes).toBe("number");
-    expect(nav.result?.screenshotOmitted).toBeUndefined();
-    expect(nav.result?.screenshotUnchanged).toBeUndefined();
+    expect(nav.result?.screenshotOmitted, nav.raw).toBeUndefined();
+    expect(nav.result?.screenshotUnchanged, nav.raw).toBeUndefined();
 
     // 2. no-op act (click on empty page space): the frame hash is unchanged
     // — 0 image bytes re-sent, screenshotUnchanged instead.
