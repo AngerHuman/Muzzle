@@ -1221,7 +1221,10 @@ export class EgressIngress {
     // nosniff, no caching, Accept-Ranges: bytes. A download artifact (one
     // stored with a sanitized filename) additionally carries
     // Content-Disposition: attachment so the exclave's fetch saves it under
-    // the downloaded file's name. A single Range answers 206 with
+    // the downloaded file's name. The header value is always plain ASCII
+    // (downloadContentDisposition emits an RFC 5987 filename* ext-value for
+    // non-ASCII names), so writeHead can never throw ERR_INVALID_CHAR here.
+    // A single Range answers 206 with
     // Content-Range and the exact slice length; no Range answers 200 with
     // the whole artifact. Connection: close — the socket is single-use.
     const baseHeaders = {

@@ -532,6 +532,23 @@ describe("resolveMediaRange (RFC 9110 single ranges, Phase 1)", () => {
   });
 });
 
+/** True when every code point of the value is plain ASCII (<= 0x7E). */
+function isAsciiOnly(value: string): boolean {
+  return [...value].every((ch) => (ch.codePointAt(0) ?? 0) <= 0x7e);
+}
+
+/** Extract and decode the RFC 5987 `filename*` ext-value of a disposition. */
+function decodeFilenameStar(disposition: string): string | null {
+  const match = /; filename\*=UTF-8''([^;]*)$/.exec(disposition);
+  return match === null ? null : decodeURIComponent(match[1] ?? "");
+}
+
+/** Extract the ASCII fallback of the `filename="..."` parameter. */
+function fallbackFilename(disposition: string): string | null {
+  const match = /^attachment; filename="([^"]*)"/.exec(disposition);
+  return match === null ? null : (match[1] ?? "");
+}
+
 describe("download artifacts: MIME, cap, filename sanitization", () => {
   test("application/octet-stream is an accepted artifact MIME with the 20 MiB download cap", () => {
     expect(MEDIA_ARTIFACT_MIME_TYPES).toContain("application/octet-stream");
@@ -587,7 +604,109 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
     }
   });
 
+  test("sanitizeDownloadFilename keeps non-ASCII Unicode (the descriptor keeps the real name)", () => {
+    // Escaped literals only (repo rule: source stays ASCII). Cyrillic "test"
+    // and an emoji survive sanitization verbatim -- only the
+    // Content-Disposition header value is ASCII-folded, never the descriptor.
+    expect(sanitizeDownloadFilename("\u0442\u0435\u0441\u0442.torrent")).toBe(
+      "\u0442\u0435\u0441\u0442.torrent",
+    );
+    expect(sanitizeDownloadFilename("report-\u{1F680}.pdf")).toBe("report-\u{1F680}.pdf");
+  });
+
   test("downloadContentDisposition quotes the sanitized filename", () => {
     expect(downloadContentDisposition("report.pdf")).toBe('attachment; filename="report.pdf"');
+  });
+
+  test("downloadContentDisposition keeps the legacy form for printable ASCII names", () => {
+    expect(downloadContentDisposition("with space.txt")).toBe(
+      'attachment; filename="with space.txt"',
+    );
+    expect(downloadContentDisposition("it's*(v2).txt")).toBe(
+      'attachment; filename="it\'s*(v2).txt"',
+    );
+  });
+
+  test("downloadContentDisposition RFC 5987-encodes a Cyrillic filename", () => {
+    // Cyrillic "test" + .torrent -- the exact production 0.9.6 repro shape.
+    const name = "\u0442\u0435\u0441\u0442.torrent";
+    const out = downloadContentDisposition(name);
+    expect(out).toBe(
+      "attachment; filename=\"____.torrent\"; filename*=UTF-8''%D1%82%D0%B5%D1%81%D1%82.torrent",
+    );
+    expect(isAsciiOnly(out)).toBe(true);
+    expect(fallbackFilename(out)).toBe("____.torrent");
+    expect(decodeFilenameStar(out)).toBe(name);
+  });
+
+  test("downloadContentDisposition RFC 5987-encodes East-Asian filenames", () => {
+    // CJK "test" and katakana "test".
+    const cjk = "\u6d4b\u8bd5.txt";
+    const kana = "\u30c6\u30b9\u30c8.txt";
+    const cjkOut = downloadContentDisposition(cjk);
+    expect(cjkOut).toBe("attachment; filename=\"__.txt\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95.txt");
+    expect(isAsciiOnly(cjkOut)).toBe(true);
+    expect(decodeFilenameStar(cjkOut)).toBe(cjk);
+    const kanaOut = downloadContentDisposition(kana);
+    expect(kanaOut).toBe(
+      "attachment; filename=\"___.txt\"; filename*=UTF-8''%E3%83%86%E3%82%B9%E3%83%88.txt",
+    );
+    expect(isAsciiOnly(kanaOut)).toBe(true);
+    expect(decodeFilenameStar(kanaOut)).toBe(kana);
+  });
+
+  test("downloadContentDisposition RFC 5987-encodes an emoji filename (surrogate pair)", () => {
+    const name = "report-\u{1F680}.pdf";
+    const out = downloadContentDisposition(name);
+    expect(out).toBe(
+      "attachment; filename=\"report-_.pdf\"; filename*=UTF-8''report-%F0%9F%9A%80.pdf",
+    );
+    expect(isAsciiOnly(out)).toBe(true);
+    // One code point (the surrogate pair) folds to a single underscore.
+    expect(fallbackFilename(out)).toBe("report-_.pdf");
+    expect(decodeFilenameStar(out)).toBe(name);
+  });
+
+  test("downloadContentDisposition round-trips every non-ASCII name and stays header-safe", () => {
+    const names = [
+      "\u0442\u0435\u0441\u0442.torrent",
+      "\u6d4b\u8bd5.txt",
+      "\u30c6\u30b9\u30c8.txt",
+      "report-\u{1F680}.pdf",
+      "\u0444\u0430\u0439\u043b \u0441 \u043f\u0440\u043e\u0431\u0435\u043b\u0430\u043c\u0438.zip",
+      "\u30c6\u30b9\u30c8",
+    ];
+    for (const name of names) {
+      const out = downloadContentDisposition(name);
+      expect(isAsciiOnly(out)).toBe(true);
+      expect(out).not.toMatch(/[\r\n]/);
+      expect(decodeFilenameStar(out)).toBe(name);
+      const fallback = fallbackFilename(out);
+      expect(fallback).not.toBeNull();
+      expect(fallback?.length).toBeGreaterThan(0);
+      // The fallback itself carries no raw quote or backslash.
+      expect(fallback).not.toMatch(/["\\]/);
+    }
+  });
+
+  test("downloadContentDisposition is defensive for direct callers with unsafe input", () => {
+    // A caller that skipped sanitizeDownloadFilename: raw quote, backslash,
+    // semicolon and a control char must not break the header or throw.
+    const unsafe = 'we"ird\\na;me\u0007.txt';
+    const out = downloadContentDisposition(unsafe);
+    expect(isAsciiOnly(out)).toBe(true);
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point -- they must be absent from the header
+    expect(out).not.toMatch(/[\r\n\u0007]/);
+    expect(decodeFilenameStar(out)).toBe(unsafe);
+    const fallback = fallbackFilename(out);
+    expect(fallback).not.toBeNull();
+    expect(fallback?.length).toBeGreaterThan(0);
+    expect(fallback).not.toMatch(/["\\]/);
+    // An empty name still yields a non-empty fallback.
+    expect(downloadContentDisposition("")).toBe('attachment; filename="download"');
+    // An all-non-ASCII name still yields a non-empty fallback.
+    const allUnicode = downloadContentDisposition("\u0442\u0435\u0441\u0442");
+    expect(fallbackFilename(allUnicode)).toBe("____");
+    expect(isAsciiOnly(allUnicode)).toBe(true);
   });
 });

@@ -343,6 +343,45 @@ describe("media path: header-only GET /media/artifacts/:id", () => {
     plain.sock.destroy();
   });
 
+  test("a download artifact with a non-ASCII filename is served 200 with an ASCII-only RFC 5987 disposition", async () => {
+    // Escaped literal (repo rule: source stays ASCII): Cyrillic "test" +
+    // .torrent -- the exact production 0.9.6 repro shape that used to make
+    // writeHead throw ERR_INVALID_CHAR and destroy the media socket
+    // ("socket hang up" on the exclave's fetch).
+    const payload = Buffer.from("non-ascii-download-bytes-0123456789");
+    const filename = "\u0442\u0435\u0441\u0442.torrent";
+    const artifactId = storeArtifact(payload, {
+      mimeType: "application/octet-stream",
+      filename,
+    });
+    // Full GET: 200 (the socket is NOT destroyed), the full body, and an
+    // ASCII-only Content-Disposition -- an ASCII fallback plus the RFC 5987
+    // filename* ext-value carrying the exact UTF-8 name.
+    const full = await sendMedia(mediaRequest({ artifactId }), true);
+    expect(full.res.status).toBe(200);
+    expect(full.res.headers["content-disposition"]).toBe(
+      "attachment; filename=\"____.torrent\"; filename*=UTF-8''%D1%82%D0%B5%D1%81%D1%82.torrent",
+    );
+    const disposition = full.res.headers["content-disposition"] ?? "";
+    expect([...disposition].every((ch) => (ch.codePointAt(0) ?? 0) <= 0x7e)).toBe(true);
+    expect(full.res.headers["content-type"]).toBe("application/octet-stream");
+    expect(full.res.headers["content-length"]).toBe(String(payload.length));
+    expect(full.body.equals(payload)).toBe(true);
+    full.sock.destroy();
+    // A Range request on the same artifact keeps the encoded disposition and
+    // answers 206 with the exact slice.
+    const ranged = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=0-9" } }),
+      true,
+    );
+    expect(ranged.res.status).toBe(206);
+    expect(ranged.res.headers["content-disposition"]).toBe(
+      "attachment; filename=\"____.torrent\"; filename*=UTF-8''%D1%82%D0%B5%D1%81%D1%82.torrent",
+    );
+    expect(ranged.body.equals(payload.subarray(0, 10))).toBe(true);
+    ranged.sock.destroy();
+  });
+
   test("Content-Length: 0 is accepted as an empty body (Bun client auto-appends it)", async () => {
     const artifactId = storeArtifact(Buffer.from("cl-zero"));
     const { res, sock } = await sendMedia(
