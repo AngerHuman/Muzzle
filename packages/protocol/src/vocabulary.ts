@@ -69,6 +69,10 @@ export const OPS_METHOD_NAMES = [
   "browser.act",
   "browser.fill_secret",
   "browser.screenshot",
+  // File downloads: lists the session's recent download descriptors (the
+  // bounded per-session ring buffer) so the agent can query downloads that
+  // fired asynchronously after browser.act returned.
+  "browser.downloads",
   "browser.close",
   // Phase 1 persistent profiles: the catalog must list every method the
   // browser ops handler dispatches (server features/browser/ops.ts

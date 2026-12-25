@@ -27,6 +27,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
+  downloadContentDisposition,
   EGRESS_HEADER_ERROR,
   EGRESS_HEADER_EXCLAVE_ID,
   EGRESS_HEADER_GRANT_EXPIRES_AT,
@@ -1217,15 +1218,21 @@ export class EgressIngress {
       ...(resolution.kind === "range" ? { range: `${resolution.start}-${resolution.end}` } : {}),
     });
     // Raw bytes with the exact framing: Content-Length, Content-Type,
-    // nosniff, no caching, Accept-Ranges: bytes. A single Range answers 206
-    // with Content-Range and the exact slice length; no Range answers 200
-    // with the whole artifact. Connection: close — the socket is single-use.
+    // nosniff, no caching, Accept-Ranges: bytes. A download artifact (one
+    // stored with a sanitized filename) additionally carries
+    // Content-Disposition: attachment so the exclave's fetch saves it under
+    // the downloaded file's name. A single Range answers 206 with
+    // Content-Range and the exact slice length; no Range answers 200 with
+    // the whole artifact. Connection: close — the socket is single-use.
     const baseHeaders = {
       "Content-Type": artifact.mimeType,
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "no-store",
       "Accept-Ranges": "bytes",
       Connection: "close",
+      ...(artifact.filename !== undefined
+        ? { "Content-Disposition": downloadContentDisposition(artifact.filename) }
+        : {}),
     } as const;
     if (resolution.kind === "range") {
       const { start, end } = resolution;

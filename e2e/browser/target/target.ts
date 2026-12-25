@@ -60,6 +60,12 @@
  *                    protection and the snapshot succeeds again
  *  - POST /api/login JSON login endpoint for the /inline page (401 on bad
  *                    credentials, 200 + session cookie on success)
+ *  - GET  /download  attachment response (Content-Disposition: attachment,
+ *                    deterministic DOWNLOAD_PAYLOAD bytes) — the file
+ *                    download fixture: navigating to it must answer a
+ *                    successful navigation carrying a download descriptor
+ *  - GET  /download-page  page with a download link to /download for the
+ *                    click-triggered (browser_act) download path
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
@@ -75,6 +81,11 @@ import type net from "node:net";
 export const TEST_USER = "alice";
 export const DEFAULT_TARGET_PASSWORD = "s3cret]poc[pass";
 export const UNRESOLVABLE_HOST = "disallowed.example";
+/** Deterministic payload served by the /download fixture route. */
+export const DOWNLOAD_PAYLOAD = Buffer.from(
+  "muzzle-e2e-download-payload: navigator file download support\n",
+  "utf8",
+);
 
 export interface TargetOptions {
   host?: string; // bind address (default 0.0.0.0)
@@ -335,6 +346,27 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
             `  document.getElementById("mirror").textContent = this.value;` +
             `});` +
             `</script>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/download") {
+        // File-download fixture (navigator file download support e2e): an
+        // attachment response with a deterministic payload. Navigating to it
+        // rejects page.goto with "Download is starting" (treated as a
+        // successful navigation carrying the download descriptor); clicking
+        // the /download-page link triggers the act-path download.
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-disposition": 'attachment; filename="e2e-download.bin"',
+        });
+        res.end(DOWNLOAD_PAYLOAD);
+      } else if (req.method === "GET" && req.url === "/download-page") {
+        // Page carrying a download link for the click-triggered download
+        // path (browser_act click -> download descriptor in the act result).
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><body>` +
+            `<h1>Download page</h1>` +
+            `<a id="dl" href="/download" download>Get the file</a>` +
             `</body></html>`,
         );
       } else if (req.method === "POST" && req.url === "/api/login") {

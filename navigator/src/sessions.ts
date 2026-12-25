@@ -4,9 +4,13 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { BrowserAutoScreenshotMode, BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import {
+  DOWNLOAD_ARTIFACT_MIME_TYPE,
+  type DownloadArtifactDescriptor,
   MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION,
+  MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES,
   MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   type MediaArtifactDescriptor,
+  sanitizeDownloadFilename,
 } from "@muzzle/protocol/egress-policy";
 import {
   CoerceNumber,
@@ -23,6 +27,7 @@ import {
 import type {
   Browser,
   BrowserContext,
+  Download,
   ElementHandle,
   Frame,
   JSHandle,
@@ -130,6 +135,34 @@ function videoDirBase(): string {
 }
 
 /**
+ * Widen Playwright's per-launch download artifacts dir so the uid-split
+ * browser child can write downloaded files into it (see the call site in
+ * openSession for the full reasoning). Best-effort: any failure leaves the
+ * download path degraded (downloads hang until the goto timeout) but never
+ * breaks session open. Only dirs owned by this process are touched, and only
+ * inside the OS temp dir.
+ */
+function ensureDownloadArtifactsWritable(): void {
+  try {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    for (const entry of fs.readdirSync(tmpdir())) {
+      if (!entry.startsWith("playwright-artifacts-")) continue;
+      const full = join(tmpdir(), entry);
+      try {
+        const st = fs.statSync(full);
+        if (!st.isDirectory()) continue;
+        if (uid !== null && st.uid !== uid) continue;
+        fs.chmodSync(full, 0o777);
+      } catch {
+        // Best-effort per entry.
+      }
+    }
+  } catch {
+    // Best-effort overall.
+  }
+}
+
+/**
  * Bounded resolution of a recorded video (Playwright recordVideo `size`):
  * caps the encoded bitrate, so the tmpfs file cannot grow unbounded during a
  * session. The hard byte cap is enforced again at close (the file only
@@ -207,6 +240,14 @@ export const FILL_TIMEOUT_MS = 30_000;
 export const CONTEXT_CREATE_TIMEOUT_MS = 30_000;
 /** Max time for a page title read or a viewport resize. */
 export const PAGE_META_TIMEOUT_MS = 10_000;
+/** Max time to read one browser download stream (bounded with withTimeout). */
+export const DOWNLOAD_STREAM_TIMEOUT_MS = 30_000;
+/** Max time navigate/act wait for a captured download's ingestion to settle. */
+export const DOWNLOAD_SETTLE_TIMEOUT_MS = 30_000;
+/** Max concurrent download ingestions per session (excess is cancelled). */
+export const MAX_CONCURRENT_DOWNLOADS_PER_SESSION = 2;
+/** Bounded per-session ring buffer of completed download descriptors. */
+export const DOWNLOAD_RING_BUFFER_MAX = 16;
 /** Max aria snapshot bytes the control API will return. */
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024; // 1 MiB
 /**
@@ -556,6 +597,8 @@ export function logLine(fields: Record<string, unknown>): void {
 }
 
 interface Session {
+  /** The Hub-minted session id — threaded into download ingestion and logs. */
+  sessionId: string;
   /**
    * The launched Browser — NULL for persistent-profile sessions: camoucore
    * returns the persistent BrowserContext directly (it owns the browser
@@ -675,6 +718,19 @@ interface Session {
   /** Monotonic count of JS dialogs seen (auto-dismissed) — ticket T12. */
   dialogCount: number;
   /**
+   * Completed download descriptors, chronological oldest-first — a bounded
+   * ring buffer (DOWNLOAD_RING_BUFFER_MAX entries, overwrite oldest).
+   * Metadata only; the bytes live in the ArtifactStore and die with it.
+   */
+  downloads: DownloadArtifactDescriptor[];
+  /**
+   * In-flight Playwright Download objects (ingestion concurrency cap and
+   * cancellation at teardown).
+   */
+  activeDownloads: Set<Download>;
+  /** Per-op download waiters armed by navigate/act (see DownloadWaiter). */
+  downloadWaiters: Set<DownloadWaiter>;
+  /**
    * Opt-in Playwright recordVideo capture (Phase 1, default OFF —
    * browser_open without recordVideo behaves exactly as before).
    */
@@ -701,6 +757,22 @@ interface Session {
   profileStagingDir: string | null;
   /** The fingerprint object passed at launch (persisted on commit). */
   profileFingerprint: Record<string, unknown> | null;
+}
+
+/**
+ * Per-op download waiter (navigate/act): armed before the op runs, updated by
+ * the page "download" listener while armed, disarmed when the op ends.
+ * `captured` marks that a download event fired during the op; `pending`
+ * counts ingestions started but not yet settled; `latest`/`failure` hold the
+ * most recent ingestion outcome (last outcome wins); `wake` callbacks let a
+ * bounded settle-wait sleep until the captured ingestion(s) finish.
+ */
+interface DownloadWaiter {
+  captured: boolean;
+  pending: number;
+  latest: DownloadArtifactDescriptor | null;
+  failure: NavigatorError | null;
+  wake: Set<() => void>;
 }
 
 const sessions = new Map<string, Session>();
@@ -1289,6 +1361,15 @@ async function teardownSession(
     session.grantExpiryTimer = null;
   }
   cancelControlMediaStreams(sessionId);
+  // Downloads die with the session: cancel every in-flight ingestion and
+  // drop the completed-descriptor ring synchronously (the store wipe below
+  // kills the bytes; each ingestion's finally deletes the Playwright temp
+  // file, and the cancel here stops the stream read).
+  for (const download of session.activeDownloads) {
+    void download.cancel().catch(() => {});
+  }
+  session.activeDownloads.clear();
+  session.downloads.length = 0;
   const retainMedia = session.recordVideo && !immediateRevoke;
   const retentionMs = closedMediaRetentionMs();
   if (retainMedia) {
@@ -1873,6 +1954,18 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
           launchTimedOut = true;
         },
       );
+      // File downloads (navigator file download support): Playwright creates
+      // its download artifacts dir (tmpdir()/playwright-artifacts-*) as the
+      // DRIVER process with mkdtemp mode 0700, then has the BROWSER process
+      // write downloaded files into it. Under the uid split the driver is the
+      // supervisor (uid 1000) and the browser child is uid 1001, so the
+      // browser cannot write into the 0700 driver-owned dir: the download
+      // never starts, no "download" event fires and page.goto hangs until
+      // its timeout. Widen the per-launch artifacts dir so the browser uid
+      // can write (best-effort; the dir lives on the container's single-tenant
+      // /tmp tmpfs, which the entrypoint already chmods 1777). Without the
+      // uid split (same-uid local runs) this is a no-op semantically.
+      ensureDownloadArtifactsWritable();
     } catch (err) {
       tearDownEgress();
       dropVideoDir();
@@ -1974,6 +2067,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       // the navigator session closes itself — ingress revoke first (READY
       // pool + active streams die), then proxy/context/browser.
       const session: Session = {
+        sessionId: input.sessionId,
         browser,
         context,
         page,
@@ -1997,6 +2091,9 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         popupGraceUntil: 0,
         lastMutationAt: Date.now(),
         dialogCount: 0,
+        downloads: [],
+        activeDownloads: new Set<Download>(),
+        downloadWaiters: new Set<DownloadWaiter>(),
         recordVideo,
         videoDir,
         recordingSuppressed: false,
@@ -2139,6 +2236,14 @@ export interface NavigateResult extends InlineScreenshotResultFields {
    * A snapshot problem NEVER fails the navigation itself.
    */
   snapshotOmitted?: string;
+  /**
+   * Present when the navigation triggered a browser file download (the
+   * response was an attachment, so goto rejected with "Download is starting"
+   * — treated as a SUCCESSFUL navigation; the page stays on its previous
+   * URL). Metadata only — the bytes are fetched separately over the direct
+   * :9444 media path.
+   */
+  download?: DownloadArtifactDescriptor;
 }
 
 /** SpeedUp Phase 2: optional browser_navigate options. */
@@ -2184,6 +2289,7 @@ export async function navigate(
     const { page } = session;
     let httpStatus: number | undefined;
     let effectiveUrl: string | undefined;
+    let download: DownloadArtifactDescriptor | undefined;
     // Round-5 finding 9 follow-up: Firefox can reject page.goto with
     // NS_ERROR_NET_EMPTY_RESPONSE (and Chromium with
     // net::ERR_HTTP_RESPONSE_CODE_FAILURE) for a 4xx/5xx response whose body
@@ -2202,6 +2308,10 @@ export async function navigate(
         // Best-effort listener — never let a status read fail navigation.
       }
     };
+    // Arm the per-op download waiter BEFORE the goto: a navigation whose
+    // response is a file download rejects goto ("Download is starting") and
+    // is treated as a SUCCESSFUL navigation carrying the descriptor.
+    const downloadWaiter = armDownloadWaiter(session);
     page.on?.("response", onResponse);
     try {
       // The backstop races the goto above its native timeout — a
@@ -2255,10 +2365,37 @@ export async function navigate(
           // not_allowed error instead of the generic navigator_error.
           throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
         }
-        throw new NavigatorError("navigation failed");
+        // A navigation that triggers a file download rejects goto with
+        // "Download is starting" (the response is an attachment, not a
+        // document) — or the download event already fired during the goto.
+        // Treat it as a SUCCESSFUL navigation carrying the download
+        // descriptor (structured download support replaces the generic
+        // navigator_error for attachment navigation); a failed ingestion
+        // surfaces its own structured download error instead.
+        if (message.includes("Download is starting") || downloadWaiter.captured) {
+          // Surface the attachment response itself (status + URL) when the
+          // response listener captured it: the page stays on its previous
+          // URL, but the result must describe the URL that was actually
+          // requested (post-redirect) — the Hub re-validates it as HTTPS
+          // before passing the descriptor through, and a fresh session would
+          // otherwise report the previous about:blank page.
+          if (capturedNavigation !== undefined) {
+            httpStatus = capturedNavigation.status;
+            effectiveUrl = capturedNavigation.url;
+          }
+          download = await withTimeout(
+            waitForDownload(downloadWaiter),
+            DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+            "download timed out",
+            "download_timeout",
+          );
+        } else {
+          throw new NavigatorError("navigation failed");
+        }
       }
     } finally {
       page.off?.("response", onResponse);
+      disarmDownloadWaiter(session, downloadWaiter);
     }
     // The title read is bounded too — a wedged title() must not hang the
     // session lock (and with it every queued op and closeSession).
@@ -2285,6 +2422,7 @@ export async function navigate(
       title,
       challenge,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(download !== undefined ? { download } : {}),
     };
     if (options.includeSnapshot === true) {
       const included = await captureIncludedSnapshot(session, sessionId, result, {
@@ -2317,6 +2455,17 @@ export async function navigate(
 export function getCurrentUrl(sessionId: string): string {
   const { page } = getSession(sessionId);
   return page.url();
+}
+
+/**
+ * The session's completed download descriptors — a COPY of the bounded ring
+ * buffer, chronological oldest-first (browser.downloads). Metadata only;
+ * the bytes are fetched over the direct :9444 media path. Throws
+ * UnknownSessionError for unknown sessions (mirrors getCurrentUrl).
+ */
+export function listDownloads(sessionId: string): DownloadArtifactDescriptor[] {
+  const session = getSession(sessionId);
+  return [...session.downloads];
 }
 
 /**
@@ -3716,6 +3865,15 @@ export interface ActResult extends InlineScreenshotResultFields {
    * skipped (a snapshot problem never fails the action itself).
    */
   snapshotOmitted?: string;
+  /**
+   * Present when the action triggered a browser file download (single-action
+   * mode: the download captured during the action; batch mode: the last one
+   * captured during the batch). Downloads firing asynchronously AFTER the op
+   * returns are captured into the session ring buffer instead
+   * (browser.downloads). Metadata only — the bytes are fetched separately
+   * over the direct :9444 media path.
+   */
+  download?: DownloadArtifactDescriptor;
 }
 
 /**
@@ -4228,8 +4386,24 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
       // T12); popups opened outside an action are closed at once (see the
       // context "page" listener in openSession).
       session.actInProgress = true;
+      // Arm the per-op download waiter BEFORE the action: a click that
+      // triggers a file download attaches the descriptor to the result; a
+      // failed ingestion surfaces its structured download error.
+      const downloadWaiter = armDownloadWaiter(session);
+      let download: DownloadArtifactDescriptor | undefined;
       try {
         await executeActAction(session, input, target, run);
+        if (isPopupCapableAction(action) && !downloadWaiter.captured) {
+          await settleDownloadCapture(downloadWaiter, DOWNLOAD_ACT_SETTLE_MS);
+        }
+        if (downloadWaiter.captured) {
+          download = await withTimeout(
+            waitForDownload(downloadWaiter),
+            DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+            "download timed out",
+            "download_timeout",
+          );
+        }
       } finally {
         // SpeedUp Phase 1 (round-2 regression R2, non-blocking): keep the
         // popup classification window open across the action-settlement
@@ -4241,6 +4415,7 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           session.popupGraceUntil = Date.now() + POPUP_SETTLE_GRACE_MS;
         }
         session.actInProgress = false;
+        disarmDownloadWaiter(session, downloadWaiter);
       }
       // A JS dialog appeared during the action (auto-dismissed by the page
       // guard) — report it explicitly instead of silently returning success
@@ -4264,6 +4439,7 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         url: urlAfter,
         title,
         urlChanged: urlAfter !== urlBefore,
+        ...(download !== undefined ? { download } : {}),
       };
       if (input.includeSnapshot === true) {
         const included = await captureIncludedSnapshot(session, sessionId, result, {
@@ -4286,56 +4462,78 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
     // ---- batch mode (SpeedUp Phase 2): fail-fast, per-action statuses ----
     const statuses: ActActionStatus[] = [];
     let stoppedReason: "error" | "dialog" | "popup" | undefined;
-    for (const item of batch) {
-      const itemAction = item.action as ActAction;
-      const dialogsBefore = session.dialogCount;
-      session.actInProgress = true;
-      let failure: NavigatorError | null = null;
-      try {
-        await executeActAction(session, item, target, run);
-      } catch (err) {
-        // A dead session MUST fail the whole op; every other failure is
-        // recorded as this item's structured status and stops the batch.
-        if (err instanceof UnknownSessionError) throw err;
-        failure =
-          err instanceof NavigatorError ? err : new NavigatorError(`action ${itemAction} failed`);
-      } finally {
-        if (isPopupCapableAction(itemAction)) {
-          session.popupGraceUntil = Date.now() + POPUP_SETTLE_GRACE_MS;
+    // One per-op download waiter across the whole batch: the LAST download
+    // captured during the batch is attached to the result.
+    const downloadWaiter = armDownloadWaiter(session);
+    let download: DownloadArtifactDescriptor | undefined;
+    try {
+      for (const item of batch) {
+        const itemAction = item.action as ActAction;
+        const dialogsBefore = session.dialogCount;
+        session.actInProgress = true;
+        let failure: NavigatorError | null = null;
+        try {
+          await executeActAction(session, item, target, run);
+        } catch (err) {
+          // A dead session MUST fail the whole op; every other failure is
+          // recorded as this item's structured status and stops the batch.
+          if (err instanceof UnknownSessionError) throw err;
+          failure =
+            err instanceof NavigatorError ? err : new NavigatorError(`action ${itemAction} failed`);
+        } finally {
+          if (isPopupCapableAction(itemAction)) {
+            session.popupGraceUntil = Date.now() + POPUP_SETTLE_GRACE_MS;
+          }
+          session.actInProgress = false;
         }
-        session.actInProgress = false;
+        if (failure !== null) {
+          statuses.push({
+            action: itemAction,
+            ok: false,
+            ...(failure.code !== undefined ? { code: failure.code } : {}),
+            message: failure.message,
+          });
+          stoppedReason = "error";
+          break;
+        }
+        if (session.dialogCount !== dialogsBefore) {
+          statuses.push({
+            action: itemAction,
+            ok: false,
+            code: "act_dialog_auto_dismissed",
+            message: ACT_DIALOG_MESSAGE,
+          });
+          stoppedReason = "dialog";
+          break;
+        }
+        statuses.push({ action: itemAction, ok: true });
+        session.lastMutationAt = Date.now();
+        // Fail-fast on popup: an item that opened a popup changed the page
+        // context — continuing the batch blind would act on the wrong page.
+        // Adopt the popup (the result reports its URL/title) and stop; the
+        // remaining items are not executed.
+        if (session.popupQueue.length > 0) {
+          await adoptPendingPopup(session);
+          stoppedReason = "popup";
+          break;
+        }
       }
-      if (failure !== null) {
-        statuses.push({
-          action: itemAction,
-          ok: false,
-          ...(failure.code !== undefined ? { code: failure.code } : {}),
-          message: failure.message,
-        });
-        stoppedReason = "error";
-        break;
+      if (
+        !downloadWaiter.captured &&
+        batch.some((item) => isPopupCapableAction(item.action as ActAction))
+      ) {
+        await settleDownloadCapture(downloadWaiter, DOWNLOAD_ACT_SETTLE_MS);
       }
-      if (session.dialogCount !== dialogsBefore) {
-        statuses.push({
-          action: itemAction,
-          ok: false,
-          code: "act_dialog_auto_dismissed",
-          message: ACT_DIALOG_MESSAGE,
-        });
-        stoppedReason = "dialog";
-        break;
+      if (downloadWaiter.captured) {
+        download = await withTimeout(
+          waitForDownload(downloadWaiter),
+          DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+          "download timed out",
+          "download_timeout",
+        );
       }
-      statuses.push({ action: itemAction, ok: true });
-      session.lastMutationAt = Date.now();
-      // Fail-fast on popup: an item that opened a popup changed the page
-      // context — continuing the batch blind would act on the wrong page.
-      // Adopt the popup (the result reports its URL/title) and stop; the
-      // remaining items are not executed.
-      if (session.popupQueue.length > 0) {
-        await adoptPendingPopup(session);
-        stoppedReason = "popup";
-        break;
-      }
+    } finally {
+      disarmDownloadWaiter(session, downloadWaiter);
     }
     // Follow any popup the batch opened (ticket T12).
     await adoptPendingPopup(session);
@@ -4348,6 +4546,7 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
       urlChanged: urlAfter !== urlBefore,
       actions: statuses,
       ...(stoppedReason !== undefined ? { stoppedReason } : {}),
+      ...(download !== undefined ? { download } : {}),
     };
     if (input.includeSnapshot === true) {
       const included = await captureIncludedSnapshot(session, sessionId, result, {
@@ -4773,6 +4972,216 @@ const MAX_SESSION_PAGES = 4;
  * The typeof guard exists for the fake-launcher test seam — a real
  * Playwright Page always implements on().
  */
+// ---------------------------------------------------------------------------
+// Browser file downloads (Navigator layer)
+//
+// Playwright defaults acceptDownloads to true (pinned by tests — no explicit
+// flag anywhere). Every page "download" event is ingested here: the bytes are
+// read bounded (30 s) into RAM, refused mid-stream past the shared 20 MiB
+// per-download cap (never truncated), stored in the session's ArtifactStore
+// as an application/octet-stream artifact under the sanitized suggested
+// filename, and the metadata-only descriptor lands in the session's bounded
+// ring buffer (oldest-first) and resolves any armed per-op waiter. The
+// Playwright temp file is ALWAYS deleted in a finally. navigate/act arm a
+// per-op waiter so a download triggered BY the op is attached to the op
+// result; downloads firing asynchronously after the op returns are captured
+// by the session-level listener into the ring buffer (browser.downloads).
+// ---------------------------------------------------------------------------
+
+/** Arm a per-op download waiter (navigate/act) on the session. */
+function armDownloadWaiter(session: Session): DownloadWaiter {
+  const waiter: DownloadWaiter = {
+    captured: false,
+    pending: 0,
+    latest: null,
+    failure: null,
+    wake: new Set<() => void>(),
+  };
+  session.downloadWaiters.add(waiter);
+  return waiter;
+}
+
+/** Disarm a per-op download waiter (no further events update it). */
+function disarmDownloadWaiter(session: Session, waiter: DownloadWaiter): void {
+  session.downloadWaiters.delete(waiter);
+  waiter.wake.clear();
+}
+
+/**
+ * Settle-wait for a captured download: resolves with the most recent
+ * ingested descriptor once at least one download event fired during the op
+ * and every ingestion started during it has settled; rejects with the
+ * ingestion's structured NavigatorError when the last outcome was a failure.
+ * The caller bounds the wait with withTimeout.
+ */
+function waitForDownload(waiter: DownloadWaiter): Promise<DownloadArtifactDescriptor> {
+  return new Promise((resolve, reject) => {
+    const check = (): boolean => {
+      if (!waiter.captured || waiter.pending > 0) return false;
+      if (waiter.failure !== null) reject(waiter.failure);
+      else if (waiter.latest !== null) resolve(waiter.latest);
+      else reject(new NavigatorError("download failed", "download_failed"));
+      return true;
+    };
+    const wake = (): void => {
+      if (check()) waiter.wake.delete(wake);
+    };
+    if (!check()) waiter.wake.add(wake);
+  });
+}
+
+/**
+ * Short bounded settle window for an action-triggered download: the
+ * "download" event can be delivered just AFTER the click promise resolves,
+ * so act() gives popup-capable actions (click/click_at/press — the only
+ * actions that can trigger a download) this grace to capture the descriptor
+ * into THIS act result. Downloads that still arrive later are recorded in
+ * the session ring buffer either way (browser.downloads). fill/type never
+ * wait. The grace is the latency cost every download-free click pays; it is
+ * kept short and bounded.
+ */
+const DOWNLOAD_ACT_SETTLE_MS = 300;
+
+/** Poll a per-op waiter for a download capture within a bounded window. */
+async function settleDownloadCapture(waiter: DownloadWaiter, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!waiter.captured && Date.now() < deadline) {
+    await delay(25);
+  }
+  return waiter.captured;
+}
+
+/** Push a completed descriptor onto the session's bounded ring buffer. */
+function pushDownloadDescriptor(session: Session, descriptor: DownloadArtifactDescriptor): void {
+  session.downloads.push(descriptor);
+  if (session.downloads.length > DOWNLOAD_RING_BUFFER_MAX) {
+    // Bounded ring: overwrite the oldest entry.
+    session.downloads.splice(0, session.downloads.length - DOWNLOAD_RING_BUFFER_MAX);
+  }
+}
+
+/**
+ * Ingest one Playwright download into the session's ArtifactStore and return
+ * its metadata-only descriptor (carrying the sanitized filename).
+ *
+ * Fail-closed bounds: at most MAX_CONCURRENT_DOWNLOADS_PER_SESSION ingestions
+ * per session (excess is cancelled and refused); the stream read is bounded
+ * (DOWNLOAD_STREAM_TIMEOUT_MS) and refused mid-stream past
+ * MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES (destroy + cancel, never truncate); a
+ * non-null download.failure() after the stream end is a download_failed; the
+ * Playwright temp file is ALWAYS deleted in the finally. Store refusals map
+ * onto the download error contract (artifact_too_large -> download_too_large,
+ * artifact_quota_exceeded -> artifact_quota_exceeded). Logs carry metadata
+ * only — never bytes, never the raw Playwright error.
+ */
+async function ingestDownload(
+  session: Session,
+  sessionId: string,
+  download: Download,
+): Promise<DownloadArtifactDescriptor> {
+  session.activeDownloads.add(download);
+  try {
+    // Concurrency cap (checked after the add, atomically — no await between):
+    // excess downloads are cancelled and refused, and still get the finally
+    // delete below so the Playwright temp file never leaks.
+    if (session.activeDownloads.size > MAX_CONCURRENT_DOWNLOADS_PER_SESSION) {
+      await download.cancel().catch(() => {});
+      throw new NavigatorError("too many concurrent downloads", "download_failed");
+    }
+    const store = artifactStore;
+    if (store === null) {
+      throw new NavigatorError("artifact store not configured", "artifact_store_unconfigured");
+    }
+    // The stream acquisition itself is bounded too: a download that never
+    // completes must not hang the ingestion (and its waiter) past the
+    // deadline — the cancel in onTimeout kills the Playwright side and the
+    // finally below still deletes the temp file.
+    const stream = await withTimeout(
+      download.createReadStream(),
+      DOWNLOAD_STREAM_TIMEOUT_MS,
+      "download timed out",
+      "download_timeout",
+      () => {
+        void download.cancel().catch(() => {});
+      },
+    );
+    if (stream === null) {
+      throw new NavigatorError("download failed", "download_failed");
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let exceeded = false;
+    try {
+      await withTimeout(
+        new Promise<void>((resolve, reject) => {
+          stream.on("data", (chunk: Buffer) => {
+            if (exceeded) return;
+            total += chunk.length;
+            if (total > MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES) {
+              // Over the per-download cap: refuse mid-stream, never truncate.
+              exceeded = true;
+              stream.destroy();
+              reject(new NavigatorError("download exceeds size limit", "download_too_large"));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          stream.on("end", () => resolve());
+          // Raw stream errors can embed local paths — never propagate them.
+          stream.on("error", () => {
+            reject(new NavigatorError("download failed", "download_failed"));
+          });
+        }),
+        DOWNLOAD_STREAM_TIMEOUT_MS,
+        "download timed out",
+        "download_timeout",
+        () => stream.destroy(),
+      );
+    } catch (err) {
+      if (exceeded) await download.cancel().catch(() => {});
+      throw err;
+    }
+    const failure = await download.failure();
+    if (failure !== null) {
+      throw new NavigatorError("download failed", "download_failed");
+    }
+    const filename = sanitizeDownloadFilename(download.suggestedFilename());
+    let stored: MediaArtifactDescriptor;
+    try {
+      stored = store.put({
+        sessionId,
+        exclaveId: session.exclaveId,
+        hubBootId: session.hubBootId,
+        mimeType: DOWNLOAD_ARTIFACT_MIME_TYPE,
+        filename,
+        data: Buffer.concat(chunks, total),
+      });
+    } catch (err) {
+      if (err instanceof ArtifactStoreError) {
+        // Map the store's refusal codes onto the download error contract.
+        if (err.code === "artifact_too_large") {
+          throw new NavigatorError(err.message, "download_too_large");
+        }
+        throw new NavigatorError(err.message, "artifact_quota_exceeded");
+      }
+      throw new NavigatorError("download failed", "download_failed");
+    }
+    const descriptor: DownloadArtifactDescriptor = { ...stored, filename };
+    // Metadata only — never bytes, never the suggested (unsanitized) name.
+    logLine({
+      event: "download.stored",
+      sessionId,
+      artifactId: descriptor.artifactId,
+      byteLength: descriptor.byteLength,
+    });
+    return descriptor;
+  } finally {
+    session.activeDownloads.delete(download);
+    // The Playwright temp download file never outlives the ingestion.
+    await download.delete().catch(() => {});
+  }
+}
+
 function attachPageGuards(session: Session, page: Page): void {
   if (typeof page.on !== "function") return;
   page.on("dialog", (dialog: { dismiss: () => Promise<void> }) => {
@@ -4796,6 +5205,49 @@ function attachPageGuards(session: Session, page: Page): void {
       fallback = null;
     }
     if (fallback !== null) session.page = fallback;
+  });
+  // File downloads: every download event is ingested into the session's
+  // ArtifactStore (bounded, fail-closed — see ingestDownload). Completed
+  // descriptors land in the bounded ring buffer and resolve any per-op
+  // waiter armed by navigate/act; ingestion failures reach armed waiters as
+  // structured NavigatorErrors and are otherwise logged (metadata only).
+  // The waiters present at EVENT time are the ones updated at settle time,
+  // so a waiter armed mid-ingestion is never decremented below zero.
+  page.on("download", (download: Download) => {
+    const armed = [...session.downloadWaiters];
+    for (const waiter of armed) {
+      waiter.captured = true;
+      waiter.pending += 1;
+    }
+    void ingestDownload(session, session.sessionId, download).then(
+      (descriptor) => {
+        pushDownloadDescriptor(session, descriptor);
+        for (const waiter of armed) {
+          waiter.pending -= 1;
+          waiter.latest = descriptor;
+          waiter.failure = null;
+          for (const wake of waiter.wake) wake();
+        }
+      },
+      (err: unknown) => {
+        const failure =
+          err instanceof NavigatorError
+            ? err
+            : new NavigatorError("download failed", "download_failed");
+        // Metadata only — the raw error can embed paths or page values.
+        logLine({
+          event: "download.ingest_failed",
+          sessionId: session.sessionId,
+          code: failure.code ?? "download_failed",
+        });
+        for (const waiter of armed) {
+          waiter.pending -= 1;
+          waiter.latest = null;
+          waiter.failure = failure;
+          for (const wake of waiter.wake) wake();
+        }
+      },
+    );
   });
 }
 

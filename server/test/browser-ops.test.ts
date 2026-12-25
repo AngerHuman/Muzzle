@@ -9,7 +9,11 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BROWSER_DIRECT_MEDIA_CAPABILITY, type EgressGrant } from "@muzzle/protocol/egress-policy";
+import {
+  BROWSER_DIRECT_MEDIA_CAPABILITY,
+  type DownloadArtifactDescriptor,
+  type EgressGrant,
+} from "@muzzle/protocol/egress-policy";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
 import { NavigatorError } from "../src/features/browser/navigator-client";
@@ -1228,7 +1232,7 @@ describe("browser.screenshot", () => {
     }
   });
 
-  test("a quota overflow on the descriptor path maps to navigator_error (not masked)", async () => {
+  test("a quota overflow on the descriptor path maps to the structured artifact_quota_exceeded error", async () => {
     const stack = await setupBrowserStack(
       {},
       {
@@ -1240,9 +1244,10 @@ describe("browser.screenshot", () => {
     try {
       const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
       expect(res.type).toBe(MESSAGE_TYPE.ERROR);
-      // artifact_quota_exceeded is a navigator-side capacity failure, not a
-      // client-visible structured code: it surfaces as navigator_error.
-      expect(res.code).toBe("navigator_error");
+      // Navigator file download support: artifact_quota_exceeded is a
+      // client-visible structured code (the session artifact quota is
+      // shared with downloads), not a masked navigator_error.
+      expect(res.code).toBe("artifact_quota_exceeded");
       expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
     } finally {
       stack.navigator.failScreenshotCode = null;
@@ -1327,6 +1332,200 @@ describe("browser.screenshot", () => {
       expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
     } finally {
       stack.navigator.failScreenshotCode = null;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Navigator file download support
+// ---------------------------------------------------------------------------
+
+/** A well-formed download descriptor the fake navigator answers with. */
+function makeDownloadDescriptor(
+  overrides: Partial<DownloadArtifactDescriptor> = {},
+): DownloadArtifactDescriptor {
+  return {
+    artifactId: "c".repeat(32),
+    filename: "report.pdf",
+    mimeType: "application/octet-stream",
+    byteLength: 1024,
+    sha256: "d".repeat(64),
+    expiresAt: Date.now() + 300_000,
+    ...overrides,
+  };
+}
+
+describe("browser.downloads", () => {
+  test("a direct-media client gets the session's download descriptors", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      { helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY] },
+    );
+    const opened = await openSession(stack);
+    const first = makeDownloadDescriptor({ artifactId: "e".repeat(32), filename: "a.zip" });
+    const second = makeDownloadDescriptor({ artifactId: "f".repeat(32), filename: "b.zip" });
+    stack.navigator.downloadsList = [first, second];
+    try {
+      const res = await callOp(stack.conn, "browser.downloads", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+      const downloads = res.result.downloads as Array<Record<string, unknown>>;
+      expect(downloads).toHaveLength(2);
+      // Chronological order, oldest first — passed through as answered.
+      expect(downloads[0]?.artifactId).toBe(first.artifactId);
+      expect(downloads[0]?.filename).toBe("a.zip");
+      expect(downloads[0]?.mimeType).toBe("application/octet-stream");
+      expect(downloads[1]?.artifactId).toBe(second.artifactId);
+      // The Hub called the downloads route on the navigator.
+      const paths = stack.navigator.requests.map((r) => r.path);
+      expect(paths).toContain(`/sessions/${opened.sessionId}/downloads`);
+    } finally {
+      stack.navigator.downloadsList = [];
+    }
+  });
+
+  test("a client without the direct-media capability gets download_unsupported", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.downloadsList = [makeDownloadDescriptor()];
+    try {
+      const res = await callOp(stack.conn, "browser.downloads", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("download_unsupported");
+      // The gate fails before the navigator call — the Hub never asked.
+      const paths = stack.navigator.requests.map((r) => r.path);
+      expect(paths).not.toContain(`/sessions/${opened.sessionId}/downloads`);
+    } finally {
+      stack.navigator.downloadsList = [];
+    }
+  });
+
+  test("a navigator download_failed answer maps to the structured op error", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      { helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY] },
+    );
+    const opened = await openSession(stack);
+    stack.navigator.failDownloadsCode = "download_failed";
+    try {
+      const res = await callOp(stack.conn, "browser.downloads", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("download_failed");
+      expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failDownloadsCode = null;
+    }
+  });
+
+  test("a malformed download descriptor fails closed (navigator_error)", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      { helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY] },
+    );
+    const opened = await openSession(stack);
+    stack.navigator.downloadsList = [makeDownloadDescriptor({ artifactId: "not-a-valid-id" })];
+    try {
+      const res = await callOp(stack.conn, "browser.downloads", { sessionId: opened.sessionId });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      // The navigator-client DTO rejects the descriptor (malformed_response)
+      // and the op surfaces the generic structured failure.
+      expect(res.code).toBe("navigator_error");
+      expect(JSON.stringify(res)).not.toContain("not-a-valid-id");
+    } finally {
+      stack.navigator.downloadsList = [];
+    }
+  });
+});
+
+describe("navigate/act download descriptor gating", () => {
+  test("navigate passes the download descriptor through for a direct-media client", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      { helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY] },
+    );
+    const opened = await openSession(stack);
+    const descriptor = makeDownloadDescriptor();
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://example.com/report.pdf",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      download: descriptor,
+    };
+    try {
+      const res = await callOp(stack.conn, "browser.navigate", {
+        sessionId: opened.sessionId,
+        url: "https://example.com/report.pdf",
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+      const download = res.result.download as Record<string, unknown>;
+      expect(download.artifactId).toBe(descriptor.artifactId);
+      expect(download.filename).toBe("report.pdf");
+      expect(download.mimeType).toBe("application/octet-stream");
+      expect(download.sha256).toBe(descriptor.sha256);
+    } finally {
+      stack.navigator.navigateAnswer = null;
+    }
+  });
+
+  test("navigate answers download_unsupported when a download rides the answer but the client lacks direct media", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://example.com/report.pdf",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      download: makeDownloadDescriptor(),
+    };
+    try {
+      const res = await callOp(stack.conn, "browser.navigate", {
+        sessionId: opened.sessionId,
+        url: "https://example.com/report.pdf",
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("download_unsupported");
+    } finally {
+      stack.navigator.navigateAnswer = null;
+    }
+  });
+
+  test("act passes the download descriptor through for a direct-media client", async () => {
+    const stack = await setupBrowserStack(
+      {},
+      { helloCapabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY] },
+    );
+    const opened = await openSession(stack);
+    const descriptor = makeDownloadDescriptor();
+    stack.navigator.actResult = { download: descriptor };
+    try {
+      const res = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        action: "click",
+        ref: "e1",
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+      const download = res.result.download as Record<string, unknown>;
+      expect(download.artifactId).toBe(descriptor.artifactId);
+      expect(download.filename).toBe("report.pdf");
+    } finally {
+      stack.navigator.actResult = null;
+    }
+  });
+
+  test("act answers download_unsupported when a download rides the answer but the client lacks direct media", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.actResult = { download: makeDownloadDescriptor() };
+    try {
+      const res = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        action: "click",
+        ref: "e1",
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("download_unsupported");
+    } finally {
+      stack.navigator.actResult = null;
     }
   });
 });
@@ -1535,6 +1734,11 @@ describe("navigator error-code mapping", () => {
       "act_target_unresolvable",
       "fill_cross_origin_target",
       "fill_target_unresolvable",
+      // Navigator file download support: structured download failure codes.
+      "download_too_large",
+      "download_timeout",
+      "download_failed",
+      "artifact_quota_exceeded",
     ];
     for (const code of structuredCodes) {
       const mapped = asBrowserServiceError(new NavigatorError("raw navigator text", 500, code));
@@ -1543,7 +1747,7 @@ describe("navigator error-code mapping", () => {
       expect(mapped.message).not.toContain("raw navigator text");
     }
     // Capacity/internal codes stay on the generic navigator_error contract.
-    for (const code of ["artifact_quota_exceeded", "grant_expired", "ingress_not_configured"]) {
+    for (const code of ["grant_expired", "ingress_not_configured"]) {
       expect(asBrowserServiceError(new NavigatorError("boom", 500, code)).code).toBe(
         "navigator_error",
       );

@@ -518,6 +518,49 @@ describe("unknown session", () => {
     const body = (await res.json()) as { error: string };
     expect(body.error).toBe("unknown_session");
   });
+
+  test("downloads on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/downloads`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("downloads rejects a wrong method (405)", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/downloads`, {
+      method: "GET",
+      headers: { ...auth() },
+    });
+    expect(res.status).toBe(405);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("method_not_allowed");
+  });
+
+  test("downloads validates the body before the session lookup (422 malformed JSON)", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/downloads`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{not json",
+    });
+    expect(res.status).toBe(422);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("bad_request");
+  });
+
+  test("downloads rejects a non-empty body (422, strict EmptyBodyDto)", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/downloads`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ unexpected: true }),
+    });
+    expect(res.status).toBe(422);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("bad_request");
+  });
 });
 
 // ---------------------------------------------------------------------------

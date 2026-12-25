@@ -644,6 +644,42 @@ describe("fetchArtifactRangeBytes (Phase 1, RFC 9110 single ranges)", () => {
     const err = await fetchArtifactBytes(makeGrant(), bigImage).catch((e: unknown) => e);
     expect((err as FetchArtifactError).code).toBe("oversize");
   });
+
+  test("application/octet-stream download descriptors fetch end-to-end under the 20 MiB cap", async () => {
+    // Navigator file download support: a download artifact is stored and
+    // served as application/octet-stream; the exclave fetches it over the
+    // same direct :9444 media path with sha256 verification.
+    const body = Buffer.from("downloaded-file-bytes-\x00\xff");
+    answer = { kind: "ok", body, mimeOverride: "application/octet-stream" };
+    const descriptor = makeDescriptor(body, { mimeType: "application/octet-stream" });
+    const bytes = await fetchArtifactBytes(makeGrant(), descriptor);
+    expect(bytes.equals(body)).toBe(true);
+    const req = requests[requests.length - 1];
+    expect(req?.path).toBe(mediaArtifactPath(descriptor.artifactId));
+
+    // Unlike an image (2 MiB per-MIME cap), a download descriptor over 2 MiB
+    // passes the cap checks and reaches the dial (it fails later on the
+    // scripted content-length mismatch, not on oversize/bad_descriptor).
+    answer = { kind: "ok", body: Buffer.from("x") };
+    const midDownload = makeDescriptor(Buffer.from("x"), {
+      mimeType: "application/octet-stream",
+      byteLength: 3 * 1024 * 1024,
+    });
+    const midErr = await fetchArtifactBytes(makeGrant(), midDownload).catch((e: unknown) => e);
+    expect((midErr as FetchArtifactError).code).toBe("bad_content_length");
+
+    // Over the 20 MiB download cap the descriptor is refused BEFORE dialing
+    // (the shared DTO bounds byteLength by the largest per-artifact cap).
+    const before = requests.length;
+    const hugeDownload = makeDescriptor(Buffer.from("x"), {
+      mimeType: "application/octet-stream",
+      byteLength: 21 * 1024 * 1024,
+    });
+    const err = await fetchArtifactBytes(makeGrant(), hugeDownload).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchArtifactError);
+    expect((err as FetchArtifactError).code).toBe("bad_descriptor");
+    expect(requests.length).toBe(before);
+  });
 });
 
 describe("EgressManager.fetchArtifactRange", () => {

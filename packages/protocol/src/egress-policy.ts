@@ -498,14 +498,19 @@ export { SHA256_HEX_RE as MEDIA_SHA256_RE } from "./wire-shapes";
 
 /**
  * MIME types the navigator may store as a media artifact (Phase 0: still
- * images; Phase 1 adds the opt-in Playwright `recordVideo` .webm capture).
+ * images; Phase 1 adds the opt-in Playwright `recordVideo` .webm capture;
+ * downloads are stored as application/octet-stream).
  */
 export const MEDIA_ARTIFACT_MIME_TYPES = [
   "image/jpeg",
   "image/webp",
   "image/png",
   "video/webm",
+  "application/octet-stream",
 ] as const;
+
+/** The MIME type every browser file download is stored and served as. */
+export const DOWNLOAD_ARTIFACT_MIME_TYPE = "application/octet-stream";
 
 /** Hard per-artifact size cap for still images (Phase 0 screenshot budget: 2 MiB binary). */
 export const MEDIA_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
@@ -518,9 +523,19 @@ export const MEDIA_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
  */
 export const MEDIA_MAX_VIDEO_ARTIFACT_BYTES = 20 * 1024 * 1024;
 
+/**
+ * Hard per-artifact size cap for a browser file download (20 MiB). Sized like
+ * the video cap so a single download fits inside the 25 MiB per-session quota
+ * without threatening the navigator container's mem_limit; larger files are
+ * refused mid-stream, never truncated.
+ */
+export const MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES = 20 * 1024 * 1024;
+
 /** Per-MIME hard per-artifact byte cap the ArtifactStore enforces (refuse, never truncate). */
 export function mediaMaxArtifactBytes(mimeType: string): number {
-  return mimeType === "video/webm" ? MEDIA_MAX_VIDEO_ARTIFACT_BYTES : MEDIA_MAX_ARTIFACT_BYTES;
+  if (mimeType === "video/webm") return MEDIA_MAX_VIDEO_ARTIFACT_BYTES;
+  if (mimeType === DOWNLOAD_ARTIFACT_MIME_TYPE) return MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES;
+  return MEDIA_MAX_ARTIFACT_BYTES;
 }
 
 /** Hard per-session artifact store quota (~25 MiB of RAM/tmpfs). */
@@ -691,6 +706,76 @@ export interface MediaArtifactDescriptor {
   sha256: string;
   /** Epoch ms when the artifact expires (and the grant-bound fetch dies). */
   expiresAt: number;
+  /**
+   * Present on download artifacts only: the sanitized basename of the
+   * downloaded file (never a path — see sanitizeDownloadFilename). The media
+   * surfaces emit it as a safe `Content-Disposition: attachment` filename.
+   */
+  filename?: string;
+}
+
+/**
+ * A browser file download descriptor: a media artifact descriptor whose
+ * `filename` is always present (metadata ONLY — never the bytes). navigate/
+ * act return it under `download`; the exclave fetches the bytes separately
+ * over the direct :9444 media path and verifies sha256.
+ */
+export interface DownloadArtifactDescriptor extends MediaArtifactDescriptor {
+  filename: string;
+}
+
+/** Max length of a sanitized download filename (wire shape + store cap). */
+export const DOWNLOAD_FILENAME_MAX_LENGTH = 128;
+
+/** Fallback filename when sanitization leaves nothing usable. */
+export const DOWNLOAD_FILENAME_FALLBACK = "download.bin";
+
+/**
+ * Wire shape of an ALREADY-SANITIZED download filename (the DTO layer checks
+ * this; producers must run sanitizeDownloadFilename first): 1-128 chars, no
+ * leading dot, no path separators, no control chars/DEL, no quotes or
+ * semicolons — the set that is safe to echo into a quoted
+ * `Content-Disposition` filename and to hand to a local filesystem API.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+export const DOWNLOAD_FILENAME_RE = /^(?!\.)[^\x00-\x1f\x7f\\/"';]{1,128}$/;
+
+/**
+ * Sanitize an untrusted suggested download filename (e.g. Playwright's
+ * `download.suggestedFilename()`, which mirrors the remote
+ * `Content-Disposition`) into a safe basename:
+ *
+ * - basename only — everything up to the last `/` or `\` is dropped;
+ * - path separators, control chars (\x00-\x1f), DEL, quotes and semicolons
+ *   are stripped (header-injection and traversal safe);
+ * - leading dots are stripped (".", ".." and dotfiles);
+ * - capped at DOWNLOAD_FILENAME_MAX_LENGTH chars;
+ * - falls back to DOWNLOAD_FILENAME_FALLBACK when nothing usable remains.
+ *
+ * The result always matches DOWNLOAD_FILENAME_RE. This is domain logic over
+ * an untrusted external string, not DTO shape validation (AGENTS.md
+ * documented exception: OS/external formats).
+ */
+export function sanitizeDownloadFilename(suggested: string): string {
+  let name = suggested;
+  const lastSep = Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\"));
+  if (lastSep !== -1) name = name.slice(lastSep + 1);
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be stripped
+  name = name.replace(/[\x00-\x1f\x7f\\/"';]/g, "");
+  name = name.replace(/^\.+/, "");
+  if (name.length > DOWNLOAD_FILENAME_MAX_LENGTH) {
+    name = name.slice(0, DOWNLOAD_FILENAME_MAX_LENGTH);
+  }
+  return name === "" ? DOWNLOAD_FILENAME_FALLBACK : name;
+}
+
+/**
+ * The `Content-Disposition` header value for a download artifact. The
+ * filename must already be sanitized (DOWNLOAD_FILENAME_RE excludes quotes,
+ * semicolons and control chars), so the quoted-string form is header-safe.
+ */
+export function downloadContentDisposition(filename: string): string {
+  return `attachment; filename="${filename}"`;
 }
 
 /**

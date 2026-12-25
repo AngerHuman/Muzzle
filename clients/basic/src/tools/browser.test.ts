@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import type { DownloadArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import { OPS_METHOD_NAMES } from "@muzzle/protocol/vocabulary";
 import {
   Api,
   type BrowserActParams,
   type BrowserActResult,
   type BrowserCloseResult,
+  type BrowserDownloadSaveParams,
+  type BrowserDownloadSaveResult,
   type BrowserFillSecretResult,
   type BrowserNavigateResult,
   type BrowserOpenParams,
@@ -20,6 +23,8 @@ import {
   BROWSER_TOOLS,
   BrowserActTool,
   BrowserCloseTool,
+  BrowserDownloadSaveTool,
+  BrowserDownloadsTool,
   BrowserFillSecretTool,
   BrowserNavigateTool,
   BrowserOpenTool,
@@ -28,6 +33,16 @@ import {
   BrowserScreenshotTool,
   BrowserSnapshotTool,
 } from "./browser";
+
+/** A sample download descriptor (navigator file download support). */
+const DOWNLOAD_DESCRIPTOR: DownloadArtifactDescriptor = {
+  artifactId: "a".repeat(32),
+  filename: "report.pdf",
+  mimeType: "application/octet-stream",
+  byteLength: 5,
+  sha256: "b".repeat(64),
+  expiresAt: 1_800_000_000_000,
+};
 
 /** A recording mock: every browser method logs its args and returns a canned result. */
 class MockBrowserApi extends Api {
@@ -38,6 +53,8 @@ class MockBrowserApi extends Api {
   navigateResult?: BrowserNavigateResult;
   /** 0.9.3: when set, browserAct answers this instead of { ok: true }. */
   actResult?: BrowserActResult;
+  /** When set, browserNavigate/browserAct answers carry this download descriptor. */
+  downloadDescriptor?: DownloadArtifactDescriptor;
 
   constructor() {
     super({
@@ -81,7 +98,15 @@ class MockBrowserApi extends Api {
     },
   ): Promise<BrowserNavigateResult> {
     this.record("browserNavigate", [sessionId, url, options ?? {}]);
-    return this.navigateResult ?? { url, title: "Login page" };
+    return (
+      this.navigateResult ?? {
+        url,
+        title: "Login page",
+        ...(this.downloadDescriptor !== undefined
+          ? { download: this.downloadDescriptor }
+          : {}),
+      }
+    );
   }
 
   async browserSnapshot(
@@ -97,7 +122,14 @@ class MockBrowserApi extends Api {
 
   async browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult> {
     this.record("browserAct", [sessionId, params]);
-    return this.actResult ?? { ok: true };
+    return (
+      this.actResult ?? {
+        ok: true,
+        ...(this.downloadDescriptor !== undefined
+          ? { download: this.downloadDescriptor }
+          : {}),
+      }
+    );
   }
 
   async browserFillSecret(
@@ -113,6 +145,16 @@ class MockBrowserApi extends Api {
   async browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult> {
     this.record("browserScreenshot", [sessionId]);
     return { imageBase64: "aGVsbG8=", mimeType: "image/jpeg" };
+  }
+
+  async browserDownloads(sessionId: string): Promise<DownloadArtifactDescriptor[]> {
+    this.record("browserDownloads", [sessionId]);
+    return [DOWNLOAD_DESCRIPTOR];
+  }
+
+  async browserDownloadSave(params: BrowserDownloadSaveParams): Promise<BrowserDownloadSaveResult> {
+    this.record("browserDownloadSave", [params]);
+    return { path: params.destPath, byteLength: 5, sha256: "b".repeat(64) };
   }
 
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
@@ -402,6 +444,27 @@ describe("browser_navigate", () => {
     await expect(
       tool.execute({ sessionId: "sess-1", url: "https://evil.example.com/" }),
     ).rejects.toThrow("not_allowed");
+  });
+
+  test("exposes the download descriptor when the navigation triggered a file download", async () => {
+    const api = new MockBrowserApi();
+    api.downloadDescriptor = DOWNLOAD_DESCRIPTOR;
+    const tool = new BrowserNavigateTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/report",
+    })) as BrowserNavigateResult;
+    expect(result.download).toEqual(DOWNLOAD_DESCRIPTOR);
+  });
+
+  test("omits the download key when no download fired (version skew)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/login",
+    })) as BrowserNavigateResult;
+    expect(Object.hasOwn(result, "download")).toBe(false);
   });
 });
 
@@ -788,6 +851,18 @@ describe("browser_act", () => {
     ).rejects.toThrow();
     expect(api.calls).toEqual([]);
   });
+
+  test("exposes the download descriptor when the action triggered a file download", async () => {
+    const api = new MockBrowserApi();
+    api.downloadDescriptor = DOWNLOAD_DESCRIPTOR;
+    const tool = new BrowserActTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e5",
+    })) as BrowserActResult;
+    expect(result.download).toEqual(DOWNLOAD_DESCRIPTOR);
+  });
 });
 
 describe("browser_fill_secret", () => {
@@ -909,6 +984,157 @@ describe("browser_screenshot", () => {
   });
 });
 
+describe("browser_downloads", () => {
+  test("returns the session's download descriptors", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadsTool(api);
+    const result = (await tool.execute({ sessionId: "sess-1" })) as DownloadArtifactDescriptor[];
+    expect(result).toEqual([DOWNLOAD_DESCRIPTOR]);
+    expect(api.calls).toEqual([{ method: "browserDownloads", args: ["sess-1"] }]);
+  });
+
+  test("rejects a malformed sessionId before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadsTool(api);
+    await expect(tool.execute({ sessionId: "bad session!" })).rejects.toThrow(
+      "sessionId must be 1-64 chars",
+    );
+    await expect(tool.execute({})).rejects.toThrow("sessionId");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces download_unsupported and Hub errors verbatim", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadsTool(api);
+    api.browserError = new Error(
+      "muzzle: download_unsupported: This exclave cannot fetch download bytes directly.",
+    );
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("download_unsupported");
+  });
+});
+
+describe("browser_download_save", () => {
+  const VALID = {
+    sessionId: "sess-1",
+    artifactId: "a".repeat(32),
+    destPath: "/tmp/muzzle-download-test/report.pdf",
+  };
+
+  test("passes the params through and returns {path, byteLength, sha256}", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    const result = (await tool.execute(VALID)) as BrowserDownloadSaveResult;
+    expect(result).toEqual({
+      path: VALID.destPath,
+      byteLength: 5,
+      sha256: "b".repeat(64),
+    });
+    expect(api.calls).toEqual([{ method: "browserDownloadSave", args: [VALID] }]);
+  });
+
+  test("passes overwrite: true through", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    await tool.execute({ ...VALID, overwrite: true });
+    expect(api.calls).toEqual([
+      { method: "browserDownloadSave", args: [{ ...VALID, overwrite: true }] },
+    ]);
+  });
+
+  test("rejects a relative destPath before any call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    for (const destPath of ["report.pdf", "./report.pdf", "tmp/report.pdf", ""]) {
+      await expect(tool.execute({ ...VALID, destPath })).rejects.toThrow(
+        "destPath must be an absolute path",
+      );
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects .. traversal in destPath before any call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    for (const destPath of ["/tmp/../etc/passwd", "/..", "/tmp/foo/../../etc/passwd", "/tmp/.."]) {
+      await expect(tool.execute({ ...VALID, destPath })).rejects.toThrow(
+        "destPath must be an absolute path",
+      );
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects control characters in destPath before any call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    for (const destPath of [
+      "/tmp/a\u0000b",
+      "/tmp/a\u0001b",
+      "/tmp/a\u001fb",
+      "/tmp/a\u007fb",
+      "/tmp/\u0000report.pdf",
+    ]) {
+      await expect(tool.execute({ ...VALID, destPath })).rejects.toThrow(
+        "destPath must be an absolute path",
+      );
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects a malformed artifactId before any call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    for (const artifactId of ["xyz", "A".repeat(32), "a".repeat(31), "a".repeat(33), 42]) {
+      await expect(tool.execute({ ...VALID, artifactId })).rejects.toThrow(
+        "artifactId must be 32 lowercase hex characters",
+      );
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects missing fields and unknown keys before any call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    await expect(
+      tool.execute({ artifactId: VALID.artifactId, destPath: VALID.destPath }),
+    ).rejects.toThrow("sessionId");
+    await expect(tool.execute({ sessionId: "sess-1", destPath: VALID.destPath })).rejects.toThrow(
+      "artifactId",
+    );
+    await expect(
+      tool.execute({ sessionId: "sess-1", artifactId: VALID.artifactId }),
+    ).rejects.toThrow("destPath");
+    await expect(tool.execute({ ...VALID, bogus: 1 })).rejects.toThrow('Unknown key "bogus".');
+    await expect(tool.execute("not-an-object")).rejects.toThrow("arguments must be an object");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects a non-boolean overwrite before any call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    await expect(tool.execute({ ...VALID, overwrite: "yes" })).rejects.toThrow(
+      "overwrite must be a boolean",
+    );
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces the save-flow errors verbatim (download_not_found, refusals)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    api.browserError = new Error(
+      'muzzle: download_not_found: no download descriptor cached for artifactId "a" in session "sess-1"',
+    );
+    await expect(tool.execute(VALID)).rejects.toThrow("download_not_found");
+    api.browserError = new Error(
+      'muzzle: download_save_refused: destination "/tmp/x" is a symbolic link',
+    );
+    await expect(tool.execute(VALID)).rejects.toThrow("download_save_refused");
+    api.browserError = new Error(
+      'muzzle: download_exists: destination "/tmp/x" already exists (pass overwrite: true to replace it)',
+    );
+    await expect(tool.execute(VALID)).rejects.toThrow("download_exists");
+  });
+});
+
 describe("browser_close", () => {
   test("returns ok:true", async () => {
     const api = new MockBrowserApi();
@@ -1012,7 +1238,7 @@ describe("browser_profile_delete", () => {
 });
 
 describe("tool metadata", () => {
-  test("all nine tools have distinct names and non-empty descriptions", () => {
+  test("all eleven tools have distinct names and non-empty descriptions", () => {
     const api = new MockBrowserApi();
     const tools = [
       new BrowserOpenTool(api),
@@ -1021,6 +1247,8 @@ describe("tool metadata", () => {
       new BrowserActTool(api),
       new BrowserFillSecretTool(api),
       new BrowserScreenshotTool(api),
+      new BrowserDownloadsTool(api),
+      new BrowserDownloadSaveTool(api),
       new BrowserCloseTool(api),
       new BrowserProfilesListTool(api),
       new BrowserProfileDeleteTool(api),
@@ -1033,11 +1261,13 @@ describe("tool metadata", () => {
       "browser_act",
       "browser_fill_secret",
       "browser_screenshot",
+      "browser_downloads",
+      "browser_download_save",
       "browser_close",
       "browser_profiles_list",
       "browser_profile_delete",
     ]);
-    expect(new Set(names).size).toBe(9);
+    expect(new Set(names).size).toBe(11);
     for (const tool of tools) {
       expect(tool.description.length).toBeGreaterThan(20);
       expect(tool.inputSchema).toBeDefined();
@@ -1053,13 +1283,19 @@ describe("tool metadata", () => {
       new BrowserActTool(api),
       new BrowserFillSecretTool(api),
       new BrowserScreenshotTool(api),
+      new BrowserDownloadsTool(api),
+      new BrowserDownloadSaveTool(api),
       new BrowserCloseTool(api),
       new BrowserProfilesListTool(api),
       new BrowserProfileDeleteTool(api),
     ];
     // Schema property names and enum values must not offer banned capabilities.
     // (Descriptions legitimately mention what is NOT exposed, as warnings.)
-    const banned = ["cookie", "cdp", "evaluate", "selector", "storageState", "download"];
+    // "download" is NOT banned here: file downloads are a supported feature
+    // since navigator file download support (browser_downloads /
+    // browser_download_save) — what stays banned is arbitrary file ACCESS
+    // (file:// URLs, arbitrary selectors, CDP).
+    const banned = ["cookie", "cdp", "evaluate", "selector", "storageState", "file://"];
     for (const tool of tools) {
       const schemaStr = JSON.stringify(tool.inputSchema).toLowerCase();
       for (const word of banned) {
@@ -1121,6 +1357,8 @@ function allBrowserTools(api: Api) {
     new BrowserActTool(api),
     new BrowserFillSecretTool(api),
     new BrowserScreenshotTool(api),
+    new BrowserDownloadsTool(api),
+    new BrowserDownloadSaveTool(api),
     new BrowserCloseTool(api),
     new BrowserProfilesListTool(api),
     new BrowserProfileDeleteTool(api),
@@ -1146,7 +1384,7 @@ function errorOf(response: McpResponse | undefined): { code: number; message: st
 }
 
 describe("MCP tools/list", () => {
-  test("lists all nine browser tools with action-only schemas", async () => {
+  test("lists all eleven browser tools with action-only schemas", async () => {
     const handler = makeMcpHandler(new MockBrowserApi());
     // Legacy handshake first.
     await handler.handle({ id: 1, method: "initialize", params: {} });
@@ -1166,6 +1404,8 @@ describe("MCP tools/list", () => {
       "browser_act",
       "browser_fill_secret",
       "browser_screenshot",
+      "browser_downloads",
+      "browser_download_save",
       "browser_close",
       "browser_profiles_list",
       "browser_profile_delete",
@@ -1222,6 +1462,20 @@ describe("MCP tools/list", () => {
     expect((del.inputSchema.required as string[]).sort()).toEqual(["profile"]);
     const delProps = del.inputSchema.properties as Record<string, { type?: string }>;
     expect(delProps?.profile?.type).toBe("string");
+
+    // browser_downloads requires exactly the sessionId.
+    const downloads = byName("browser_downloads");
+    expect((downloads.inputSchema.required as string[]).sort()).toEqual(["sessionId"]);
+
+    // browser_download_save requires sessionId+artifactId+destPath; overwrite is optional.
+    const save = byName("browser_download_save");
+    expect((save.inputSchema.required as string[]).sort()).toEqual([
+      "artifactId",
+      "destPath",
+      "sessionId",
+    ]);
+    const saveProps = save.inputSchema.properties as Record<string, { type?: string }>;
+    expect(saveProps?.overwrite?.type).toBe("boolean");
   });
 });
 
@@ -1376,7 +1630,7 @@ describe("MCP tools/call", () => {
     const list = await handler.handle({ id: 2, method: "tools/list", params: {} });
     expect(resultOf(list).resultType).toBe("complete");
     const tools = JSON.parse(JSON.stringify(resultOf(list).tools)) as { name: string }[];
-    expect(tools).toHaveLength(9);
+    expect(tools).toHaveLength(11);
 
     const call = await handler.handle({
       id: 3,
@@ -1399,19 +1653,40 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
     ["browser_act", "browser.act"],
     ["browser_fill_secret", "browser.fill_secret"],
     ["browser_screenshot", "browser.screenshot"],
+    ["browser_downloads", "browser.downloads"],
     ["browser_close", "browser.close"],
     ["browser_profiles_list", "browser.profiles.list"],
     ["browser_profile_delete", "browser.profile.delete"],
   ];
+  /**
+   * Client-local tools with NO Hub op: browser_download_save fetches the
+   * bytes over the direct :9444 media path and writes them locally, so it
+   * has no ops-method entry (it sits right after browser_downloads in the
+   * catalog).
+   */
+  const CLIENT_LOCAL = ["browser_download_save"];
+  const EXPECTED_NAMES = [
+    "browser_open",
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_act",
+    "browser_fill_secret",
+    "browser_screenshot",
+    "browser_downloads",
+    "browser_download_save",
+    "browser_close",
+    "browser_profiles_list",
+    "browser_profile_delete",
+  ];
 
-  test("the catalog instantiates exactly the nine browser tools in wire order", () => {
+  test("the catalog instantiates exactly the eleven browser tools in wire order", () => {
     // The constructor only stores the api; no call is made.
     const stub = {} as Api;
     const tools = BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(stub));
-    expect(tools.map((tool) => tool.name)).toEqual(EXPECTED.map(([name]) => name));
+    expect(tools.map((tool) => tool.name)).toEqual(EXPECTED_NAMES);
   });
 
-  test("every tool's ops method is in the shared protocol catalog", () => {
+  test("every op-backed tool's ops method is in the shared protocol catalog", () => {
     for (const [, method] of EXPECTED) {
       expect((OPS_METHOD_NAMES as readonly string[]).includes(method), method).toBe(true);
     }
@@ -1420,6 +1695,11 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
       name.startsWith("browser."),
     );
     expect(catalogBrowser.sort()).toEqual(EXPECTED.map(([, method]) => method).sort());
+    // The client-local tools deliberately have no ops method.
+    for (const name of CLIENT_LOCAL) {
+      expect(EXPECTED_NAMES).toContain(name);
+      expect(EXPECTED.map(([toolName]) => toolName)).not.toContain(name);
+    }
   });
 });
 

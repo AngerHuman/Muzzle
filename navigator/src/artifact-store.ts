@@ -1,19 +1,21 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  DOWNLOAD_FILENAME_RE,
   MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_ARTIFACT_TTL_MS,
   MEDIA_MAX_ARTIFACT_BYTES,
-  MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_SESSION_QUOTA_BYTES,
   type MediaArtifactDescriptor,
+  mediaMaxArtifactBytes,
 } from "@muzzle/protocol/egress-policy";
 import { ID_SEGMENT_RE, UUID_RE } from "@muzzle/protocol/wire-shapes";
-import { IsIn, IsString, Matches, Validator } from "@muzzle/validator";
+import { IsIn, IsOptional, IsString, Matches, Validator } from "@muzzle/validator";
 
 /**
  * Navigator ArtifactStore: the session-scoped RAM store for binary media
- * artifacts (captured screenshots and recordVideo .webm recordings, per-MIME
- * caps — 2 MiB images / 20 MiB video) — ticket
+ * artifacts (captured screenshots, recordVideo .webm recordings and browser
+ * file downloads, per-MIME caps — 2 MiB images / 20 MiB video / 20 MiB
+ * downloads) — ticket
  * bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq.
  *
  * Properties (fail-closed):
@@ -51,9 +53,10 @@ export interface ArtifactStoreOptions {
   /** Per-artifact time-to-live ms. Default MEDIA_ARTIFACT_TTL_MS (5 min). */
   artifactTtlMs?: number;
   /**
-   * Hard per-artifact byte cap for non-video MIME types. Default
-   * MEDIA_MAX_ARTIFACT_BYTES (2 MiB). `video/webm` uses the separate bounded
-   * video cap (MEDIA_MAX_VIDEO_ARTIFACT_BYTES, 20 MiB) — see put().
+   * Hard per-artifact byte cap for still-image MIME types. Default
+   * MEDIA_MAX_ARTIFACT_BYTES (2 MiB). The video and download caps always come
+   * from the shared policy (mediaMaxArtifactBytes: 20 MiB each) — this option
+   * overrides ONLY the image cap (test seam); see put().
    */
   maxArtifactBytes?: number;
   /** Clock seam for tests. */
@@ -68,6 +71,11 @@ export interface StoredArtifact {
   byteLength: number;
   sha256: string;
   expiresAt: number;
+  /**
+   * Present on download artifacts: the sanitized basename (never a path) the
+   * media surfaces echo as a `Content-Disposition: attachment` filename.
+   */
+  filename?: string;
   /** The raw payload bytes (RAM). Never logged, never serialized to JSON. */
   data: Buffer;
 }
@@ -77,6 +85,11 @@ export interface ArtifactPutInput {
   exclaveId: string;
   hubBootId: string;
   mimeType: string;
+  /**
+   * Optional sanitized download filename (must already match
+   * DOWNLOAD_FILENAME_RE — producers run sanitizeDownloadFilename first).
+   */
+  filename?: string;
   data: Buffer;
 }
 
@@ -112,6 +125,16 @@ class ArtifactPutDto extends Validator {
   @IsIn([...MEDIA_ARTIFACT_MIME_TYPES])
   @IsString()
   mimeType: string;
+
+  /**
+   * Download filename (download artifacts only): the ALREADY-SANITIZED
+   * basename — the shared DOWNLOAD_FILENAME_RE wire shape (1-128 chars, no
+   * leading dot, no path separators, no control chars, no quotes/semicolons).
+   */
+  @Matches(DOWNLOAD_FILENAME_RE)
+  @IsString()
+  @IsOptional()
+  filename?: string;
 }
 
 export class ArtifactStore {
@@ -143,16 +166,20 @@ export class ArtifactStore {
       exclaveId: input.exclaveId,
       hubBootId: input.hubBootId,
       mimeType: input.mimeType,
+      filename: input.filename,
     });
     if (!parsed.ok || !Buffer.isBuffer(input.data)) {
       throw new ArtifactStoreError("artifact_too_large", "malformed artifact payload");
     }
-    const { sessionId, exclaveId, hubBootId, mimeType } = parsed.value;
+    const { sessionId, exclaveId, hubBootId, mimeType, filename } = parsed.value;
     const byteLength = input.data.length;
-    // Per-MIME hard cap (Phase 1): still images keep the 2 MiB screenshot
-    // cap; a recorded video gets its own bounded cap (20 MiB) inside the
-    // per-session quota — never unbounded.
-    const cap = mimeType === "video/webm" ? MEDIA_MAX_VIDEO_ARTIFACT_BYTES : this.maxArtifactBytes;
+    // Per-MIME hard cap from the shared policy (mediaMaxArtifactBytes: still
+    // images 2 MiB, video 20 MiB, downloads 20 MiB). The maxArtifactBytes
+    // option overrides ONLY the still-image cap (its documented role and the
+    // test seam) — the video and download caps always come from the shared
+    // policy so every layer enforces the same numbers. Refuse, never truncate.
+    const shared = mediaMaxArtifactBytes(mimeType);
+    const cap = shared === MEDIA_MAX_ARTIFACT_BYTES ? this.maxArtifactBytes : shared;
     if (byteLength < 1 || byteLength > cap) {
       throw new ArtifactStoreError(
         "artifact_too_large",
@@ -175,6 +202,7 @@ export class ArtifactStore {
       byteLength,
       sha256,
       expiresAt,
+      ...(filename !== undefined ? { filename } : {}),
     };
     let sessionArtifacts = this.bySession.get(sessionId);
     if (sessionArtifacts === undefined) {
@@ -202,6 +230,7 @@ export class ArtifactStore {
       mimeType,
       byteLength,
       expiresAt,
+      ...(filename !== undefined ? { filename } : {}),
     });
     return descriptor;
   }
@@ -232,6 +261,7 @@ export class ArtifactStore {
       byteLength: entry.descriptor.byteLength,
       sha256: entry.descriptor.sha256,
       expiresAt: entry.descriptor.expiresAt,
+      ...(entry.descriptor.filename !== undefined ? { filename: entry.descriptor.filename } : {}),
       data: entry.data,
     };
   }

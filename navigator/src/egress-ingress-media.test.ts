@@ -307,6 +307,42 @@ describe("media path: header-only GET /media/artifacts/:id", () => {
     sock.destroy();
   });
 
+  test("a download artifact is served with Content-Disposition attachment and Range still works", async () => {
+    const payload = Buffer.from("downloaded-file-bytes-0123456789");
+    const artifactId = storeArtifact(payload, {
+      mimeType: "application/octet-stream",
+      filename: "report.pdf",
+    });
+    // Full GET: attachment disposition with the sanitized filename, the
+    // download MIME type and nosniff — the exclave saves it under the name.
+    const full = await sendMedia(mediaRequest({ artifactId }), true);
+    expect(full.res.status).toBe(200);
+    expect(full.res.headers["content-type"]).toBe("application/octet-stream");
+    expect(full.res.headers["content-disposition"]).toBe('attachment; filename="report.pdf"');
+    expect(full.res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(full.res.headers["content-length"]).toBe(String(payload.length));
+    expect(full.body.equals(payload)).toBe(true);
+    full.sock.destroy();
+    // A Range request on the same artifact keeps the disposition and answers
+    // 206 with the exact slice.
+    const ranged = await sendMedia(
+      mediaRequest({ artifactId, headers: { Range: "bytes=0-9" } }),
+      true,
+    );
+    expect(ranged.res.status).toBe(206);
+    expect(ranged.res.headers["content-disposition"]).toBe('attachment; filename="report.pdf"');
+    expect(ranged.res.headers["content-range"]).toBe(`bytes 0-9/${payload.length}`);
+    expect(ranged.res.headers["content-type"]).toBe("application/octet-stream");
+    expect(ranged.body.equals(payload.subarray(0, 10))).toBe(true);
+    ranged.sock.destroy();
+    // An artifact WITHOUT a filename (a screenshot) keeps no disposition.
+    const plainId = storeArtifact(Buffer.from("plain-screenshot"));
+    const plain = await sendMedia(mediaRequest({ artifactId: plainId }), true);
+    expect(plain.res.status).toBe(200);
+    expect(plain.res.headers["content-disposition"]).toBeUndefined();
+    plain.sock.destroy();
+  });
+
   test("Content-Length: 0 is accepted as an empty body (Bun client auto-appends it)", async () => {
     const artifactId = storeArtifact(Buffer.from("cl-zero"));
     const { res, sock } = await sendMedia(

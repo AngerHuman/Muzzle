@@ -102,6 +102,12 @@ class FakeApi extends Api {
   async browserScreenshot(): Promise<never> {
     throw new Error("muzzle: not wired");
   }
+  async browserDownloads(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserDownloadSave(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
   async browserClose(): Promise<never> {
     throw new Error("muzzle: not wired");
   }

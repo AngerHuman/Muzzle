@@ -1515,6 +1515,10 @@ export type BrowserServiceErrorCode =
   | "profile_storage_disabled"
   | "profile_io"
   | "navigator_timeout"
+  | "download_too_large"
+  | "download_timeout"
+  | "download_failed"
+  | "artifact_quota_exceeded"
   | "server_error";
 
 export class BrowserServiceError extends Error {
@@ -1573,6 +1577,13 @@ const STRUCTURED_NAVIGATOR_ERROR_CODES: Record<string, BrowserServiceErrorCode> 
   // instead of flattening to the generic navigator_error.
   launch_failed: "navigator_launch_failed",
   setup_failed: "navigator_setup_failed",
+  // Navigator file download support: structured download failure codes pass
+  // through with Hub-controlled text (a fixed whitelist) instead of
+  // flattening to the generic navigator_error.
+  download_too_large: "download_too_large",
+  download_timeout: "download_timeout",
+  download_failed: "download_failed",
+  artifact_quota_exceeded: "artifact_quota_exceeded",
 };
 
 /**

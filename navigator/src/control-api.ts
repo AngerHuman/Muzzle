@@ -29,6 +29,7 @@ import {
   gcSavedProfiles,
   getCurrentUrl,
   killAll,
+  listDownloads,
   logLine,
   lookupControlArtifact,
   NavigatorError,
@@ -65,7 +66,8 @@ type SessionRouteName =
   | "screenshot"
   | "screenshotArtifact"
   | "closeSession"
-  | "getUrl";
+  | "getUrl"
+  | "downloads";
 /** GET /sessions/:sessionId/artifacts/:artifactId — Hub-only artifact relay. */
 type ArtifactRouteName = "artifact";
 /** DELETE /profiles/:profileId — Hub-driven saved-profile delete (Phase 1). */
@@ -89,6 +91,7 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   screenshotArtifact: "POST",
   closeSession: "POST",
   getUrl: "POST",
+  downloads: "POST",
   killAll: "POST",
   revokeStale: "POST",
   gcProfiles: "POST",
@@ -105,6 +108,7 @@ const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
   "screenshot-artifact": "screenshotArtifact",
   close: "closeSession",
   url: "getUrl",
+  downloads: "downloads",
 };
 
 function matchRoute(pathname: string): MatchedRoute | null {
@@ -280,6 +284,9 @@ async function handle(
             ? { screenshotOmitted: result.screenshotOmitted }
             : {}),
           ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+          // A navigation that triggered a file download carries its
+          // metadata-only descriptor (bytes over the direct :9444 path).
+          ...(result.download !== undefined ? { download: result.download } : {}),
         });
       }
       case "snapshot": {
@@ -325,6 +332,9 @@ async function handle(
             ? { screenshotOmitted: result.screenshotOmitted }
             : {}),
           ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+          // An action that triggered a file download carries its
+          // metadata-only descriptor (bytes over the direct :9444 path).
+          ...(result.download !== undefined ? { download: result.download } : {}),
         });
       }
       case "fillSecret": {
@@ -363,6 +373,14 @@ async function handle(
         if (!body.ok) return body.response;
         const url = getCurrentUrl(route.sessionId);
         return json(200, { ok: true, url });
+      }
+      case "downloads": {
+        // browser.downloads: the session's completed download descriptors
+        // (bounded ring buffer, chronological oldest-first). Metadata only —
+        // the bytes are fetched over the direct :9444 media path.
+        const body = await readValidatedBody(req, EmptyBodyDto);
+        if (!body.ok) return body.response;
+        return json(200, { ok: true, downloads: listDownloads(route.sessionId) });
       }
       case "closeSession": {
         // Phase 1: the close body carries saveProfile — FAIL-CLOSED: absent

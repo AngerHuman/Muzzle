@@ -3,7 +3,10 @@ import type {
   BrowserProfileStatus,
   BrowserSnapshotMode,
 } from "@muzzle/protocol/browser-dto";
-import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
+import type {
+  DownloadArtifactDescriptor,
+  MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
 import type { SecretSummaryList } from "@muzzle/protocol/secrets";
 import type {
   SudoReportParams,
@@ -192,6 +195,14 @@ export interface BrowserNavigateResult extends BrowserInlineScreenshotFields {
    * snapshot was omitted (a snapshot problem never fails the navigation).
    */
   snapshotOmitted?: string;
+  /**
+   * Navigator file download support: when the navigation triggered a file
+   * download, its metadata-only descriptor (never the bytes). List a
+   * session's downloads with `browser_downloads`; save the bytes to a local
+   * path with `browser_download_save`. Absent when no download fired and on
+   * older Hubs.
+   */
+  download?: DownloadArtifactDescriptor;
 }
 
 export interface BrowserSnapshotResult {
@@ -238,6 +249,13 @@ export interface BrowserActResult extends BrowserInlineScreenshotFields {
   snapshot?: string;
   /** SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason. */
   snapshotOmitted?: string;
+  /**
+   * Navigator file download support: when the action triggered a file
+   * download, its metadata-only descriptor (never the bytes) — same contract
+   * as `BrowserNavigateResult.download`. Absent when no download fired and
+   * on older Hubs.
+   */
+  download?: DownloadArtifactDescriptor;
 }
 
 export type BrowserFillStatus = "filled" | "no_form" | "challenge";
@@ -258,6 +276,29 @@ export interface BrowserFillSecretResult {
 export interface BrowserScreenshotResult {
   imageBase64: string;
   mimeType: string;
+}
+
+/**
+ * `browser.download_save` params (navigator file download support). The shape
+ * is validated by the tool's @muzzle/validator DTO before TcpApi sees it:
+ * sessionId/artifactId wire shapes, and `destPath` absolute, `..`-free and
+ * control-character-free.
+ */
+export interface BrowserDownloadSaveParams {
+  sessionId: string;
+  /** The download artifact to save (from `browser_downloads`/navigate/act). */
+  artifactId: string;
+  /** Absolute, `..`-free local destination path (validated by the tool DTO). */
+  destPath: string;
+  /** Replace an existing regular file at destPath; symlinks are always refused. */
+  overwrite?: boolean;
+}
+
+/** `browser.download_save` result: the written file plus its verified digest. */
+export interface BrowserDownloadSaveResult {
+  path: string;
+  byteLength: number;
+  sha256: string;
 }
 
 export interface BrowserCloseResult {
@@ -408,6 +449,29 @@ export abstract class Api {
 
   /** `browser.screenshot`: base64 image + MIME type, bounded by the ops frame. */
   abstract browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult>;
+
+  /**
+   * `browser.downloads`: the session's recent file-download descriptors
+   * (metadata only — artifactId, filename, mimeType, byteLength, sha256,
+   * expiresAt), chronological oldest first, from the Hub's bounded
+   * per-session ring buffer. The bytes are NEVER relayed over this op; they
+   * are fetched separately over the direct :9444 media path
+   * (`browserDownloadSave`). Fails with `download_unsupported` on a Hub that
+   * answers it for a client without the direct-media capability.
+   */
+  abstract browserDownloads(sessionId: string): Promise<DownloadArtifactDescriptor[]>;
+
+  /**
+   * `browser.download_save` (navigator file download support; CLIENT-LOCAL —
+   * no Hub op): look up the cached download descriptor, fetch the bytes over
+   * the direct :9444 media path via the session's egress manager
+   * (sha256-verified, per-MIME 20 MiB cap) and write them atomically to the
+   * validated absolute `destPath` (symlinks always refused; an existing
+   * regular file only with `overwrite: true`).
+   */
+  abstract browserDownloadSave(
+    params: BrowserDownloadSaveParams,
+  ): Promise<BrowserDownloadSaveResult>;
 
   /** `browser.close`: destroy the context; also accepts terminated sessions. */
   abstract browserClose(sessionId: string): Promise<BrowserCloseResult>;
