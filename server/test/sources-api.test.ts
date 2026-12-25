@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { isSqliteConstraintError } from "../src/core/db";
 import { insertBindingRow } from "../src/features/external/repository";
 import { insertPolicyRow, type SecretRecord } from "../src/features/secrets";
 import type { SourceRecord } from "../src/features/sources";
@@ -265,5 +266,57 @@ describe("sources API default modes", () => {
     });
     expect(response.status).toBe(404);
     expect(((await response.json()) as { error: string }).error).toBe("Not found.");
+  });
+});
+
+describe("sources API — typed SQLite constraint classification", () => {
+  test("a FOREIGN KEY violation on source delete classifies via typed SQLiteError.code", () => {
+    // Direct database-level test: a source with a bound secret cannot be
+    // deleted (ON DELETE RESTRICT), and the resulting SQLiteError must
+    // classify as FOREIGN KEY via its typed code.
+    const now = new Date().toISOString();
+    ctx.instance.db.query("INSERT OR IGNORE INTO source_kinds (kind) VALUES ('vaultwarden')").run();
+    ctx.instance.db
+      .query(
+        `INSERT INTO secret_sources
+          (id, name, kind, base_url, config_json, refresh_mode, max_concurrent,
+           enabled, decryptable, created_at, updated_at)
+         VALUES ('src_fk_test', 'fk-test', 'vaultwarden', 'https://vault.example.com',
+                 '{}', 'cache', 4, 1, 1, ?, ?)`,
+      )
+      .run(now, now);
+    ctx.instance.db
+      .query(
+        `INSERT INTO secrets (id, key, type, created_at, updated_at)
+         VALUES ('sec_fk_test', 'fk-secret', 'text', ?, ?)`,
+      )
+      .run(now, now);
+    ctx.instance.db
+      .query(
+        `INSERT INTO secret_bindings
+          (secret_id, source_id, external_ref, item_type, created_at, updated_at)
+         VALUES ('sec_fk_test', 'src_fk_test', 'item-1', 'login', ?, ?)`,
+      )
+      .run(now, now);
+
+    // Deleting the source must violate the FOREIGN KEY constraint.
+    try {
+      ctx.instance.db.query("DELETE FROM secret_sources WHERE id = 'src_fk_test'").run();
+      expect.unreachable("should have thrown a FOREIGN KEY constraint error");
+    } catch (error) {
+      expect(isSqliteConstraintError(error, "FOREIGN KEY")).toBe(true);
+      expect(isSqliteConstraintError(error, "UNIQUE")).toBe(false);
+      expect(isSqliteConstraintError(error, "CHECK")).toBe(false);
+    }
+
+    // Cleanup.
+    ctx.instance.db.query("DELETE FROM secret_bindings WHERE secret_id = 'sec_fk_test'").run();
+    ctx.instance.db.query("DELETE FROM secrets WHERE id = 'sec_fk_test'").run();
+    ctx.instance.db.query("DELETE FROM secret_sources WHERE id = 'src_fk_test'").run();
+  });
+
+  test("a plain Error with a FOREIGN KEY message does not classify", () => {
+    const fakeError = new Error("FOREIGN KEY constraint failed");
+    expect(isSqliteConstraintError(fakeError, "FOREIGN KEY")).toBe(false);
   });
 });

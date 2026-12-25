@@ -369,6 +369,24 @@ export class ApiRateLimitedError extends Error {
 }
 
 /**
+ * The Hub does not advertise the requested method in its capability list
+ * (`muzzle: server does not support ${method}`). Not a transport failure and
+ * not a rate limit: the Hub simply predates the op. The updater relies on
+ * this class (never on message text) to treat an unsupported Hub as a quiet
+ * "nothing to do" rather than a failed update. The human-readable message is
+ * preserved verbatim so callers that print or match on it keep working.
+ */
+export class ApiUnsupportedMethodError extends Error {
+  constructor(
+    readonly method: string,
+    message?: string,
+  ) {
+    super(message ?? `muzzle: server does not support ${method}`);
+    this.name = "ApiUnsupportedMethodError";
+  }
+}
+
+/**
  * The self-update half of the exclave→Hub API (`docs/design/self-update.md`).
  *
  * Deliberately not part of `Api`: the updater needs two ops calls, not the MCP

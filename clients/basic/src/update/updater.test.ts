@@ -5,7 +5,7 @@ import {
   type UpdateChunk,
   type UpdateManifest,
 } from "@muzzle/protocol/update";
-import { ApiRateLimitedError, type UpdateTransport } from "../api";
+import { ApiRateLimitedError, ApiUnsupportedMethodError, type UpdateTransport } from "../api";
 import { type SelfCheckResult, type UpdateFs, UpdateStageError } from "./install";
 import { runtimePaths } from "./paths";
 import { createSelfUpdater } from "./updater";
@@ -535,7 +535,38 @@ describe("self updater", () => {
     expect(instance.posture().updateError).toContain("session lost");
   });
 
-  test("a Hub that predates self-update is not an error", async () => {
+  test("a Hub that predates self-update is not an error (typed ApiUnsupportedMethodError)", async () => {
+    const logs: string[] = [];
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport: {
+        checkUpdate: async () => {
+          throw new ApiUnsupportedMethodError("update.check");
+        },
+        fetchUpdateChunk: async () => {
+          throw new Error("unused");
+        },
+      },
+      isReady: () => true,
+      fs: memoryFs(),
+      log: (line) => logs.push(line),
+    });
+    await instance.checkNow();
+    expect(instance.posture()).toEqual({});
+    // The quiet log line is emitted exactly once.
+    expect(logs.some((line) => line.includes("does not offer self-update"))).toBe(true);
+
+    // A second check stays quiet (no duplicate log).
+    const logCountAfterFirst = logs.length;
+    await instance.checkNow();
+    expect(logs.length).toBe(logCountAfterFirst);
+  });
+
+  test("a plain Error with a 'does not support' message is NOT treated as unsupported", async () => {
+    // The old substring-matching implementation would have quietly swallowed
+    // this. The typed classifier must not: only ApiUnsupportedMethodError
+    // counts as an unsupported Hub.
     const instance = createSelfUpdater({
       version: VERSION,
       paths: PATHS,
@@ -551,7 +582,37 @@ describe("self updater", () => {
       fs: memoryFs(),
     });
     await instance.checkNow();
-    expect(instance.posture()).toEqual({});
+    // A plain Error with a misleading message is a real failure, not a quiet skip.
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("does not support");
+  });
+
+  test("transient socket/TLS errors are not misclassified as unsupported", async () => {
+    for (const message of [
+      "muzzle: exclave session lost (close 1006)",
+      "muzzle: op update.check timed out after 10000ms",
+      "ECONNRESET",
+      "socket hang up",
+      "TLS handshake timeout",
+    ]) {
+      const instance = createSelfUpdater({
+        version: VERSION,
+        paths: PATHS,
+        transport: {
+          checkUpdate: async () => {
+            throw new Error(message);
+          },
+          fetchUpdateChunk: async () => {
+            throw new Error("unused");
+          },
+        },
+        isReady: () => true,
+        fs: memoryFs(),
+      });
+      await instance.checkNow();
+      // Transient errors are failures (retried on the next poll), not quiet skips.
+      expect(instance.posture().updateStatus).toBe("failed");
+    }
   });
 
   test("a runtime path is derived from the XDG data home", () => {

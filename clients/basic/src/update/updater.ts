@@ -29,7 +29,7 @@ import {
   type UpdateManifest,
   type UpdateStatus,
 } from "@muzzle/protocol/update";
-import { ApiRateLimitedError, type UpdateTransport } from "../api";
+import { ApiRateLimitedError, ApiUnsupportedMethodError, type UpdateTransport } from "../api";
 import {
   nodeUpdateFs,
   runSelfCheck,
@@ -147,16 +147,17 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
         log(`update — check rate limited, trying again on the next poll`);
         return;
       }
-      const message = cause instanceof Error ? cause.message : String(cause);
       // A Hub that does not advertise `update.check` is not broken — it simply
-      // predates self-update. Say so once and keep polling quietly.
-      if (message.includes("does not support")) {
+      // predates self-update. Say so once and keep polling quietly. Classified
+      // by the typed error, never by message text.
+      if (cause instanceof ApiUnsupportedMethodError) {
         if (!unsupportedLogged) {
           unsupportedLogged = true;
           log("update — this Hub does not offer self-update; nothing to do");
         }
         return;
       }
+      const message = cause instanceof Error ? cause.message : String(cause);
       fail("update.check", message);
       return;
     }

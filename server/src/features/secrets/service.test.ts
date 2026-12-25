@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase } from "../../core/db";
+import { isSqliteConstraintError, openDatabase } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import {
   createSecret,
@@ -911,5 +911,44 @@ describe("multi-field reveal (revealSecretFields)", () => {
     ]);
     // Deduplicated.
     expect(sensitiveFieldsForType("login", ["password", "password"])).toEqual(["password"]);
+  });
+});
+
+describe("secret service — typed SQLite UNIQUE constraint classification", () => {
+  test("a duplicate key surfaces a 409 via typed SQLiteError.code, not message matching", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(db, validateSecretCreate({ key: "duplicate-key", value: "secret-value" }));
+
+      // Second create with the same key: the pre-check catches it, but the
+      // typed SQLiteError path is what guards the race between check and insert.
+      expect(() =>
+        createSecret(db, validateSecretCreate({ key: "duplicate-key", value: "another-value" })),
+      ).toThrow(HttpError);
+
+      // Verify the typed classification directly: trigger a real SQLite
+      // UNIQUE violation and confirm it classifies correctly.
+      try {
+        db.query(
+          "INSERT INTO secrets (id, key, type, created_at, updated_at) VALUES (?, ?, 'text', ?, ?)",
+        ).run("sec_race", "duplicate-key", new Date().toISOString(), new Date().toISOString());
+        expect.unreachable("should have thrown a UNIQUE constraint error");
+      } catch (error) {
+        // The raw SQLiteError must classify as UNIQUE via its typed code.
+        expect(isSqliteConstraintError(error, "UNIQUE")).toBe(true);
+        expect(isSqliteConstraintError(error, "FOREIGN KEY")).toBe(false);
+        expect(isSqliteConstraintError(error, "CHECK")).toBe(false);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a plain Error with a constraint-flavoured message does not produce a 409", () => {
+    // Simulate a non-SQLite error that happens to carry a constraint message.
+    // The typed classifier must reject it — only real SQLiteError instances
+    // with the matching code classify.
+    const fakeError = new Error("UNIQUE constraint failed: secrets.key");
+    expect(isSqliteConstraintError(fakeError, "UNIQUE")).toBe(false);
   });
 });

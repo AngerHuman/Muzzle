@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -716,17 +716,42 @@ function purgeLegacyUpdateFetchOpsLog(db: Database): void {
 }
 
 /**
- * True when a thrown value is a SQLite constraint violation of the given kind.
- * bun:sqlite surfaces these as plain Errors whose message names the constraint
- * ("UNIQUE constraint failed: …", "FOREIGN KEY constraint failed"), so features
- * match on the message — this is the one shared matcher instead of per-feature
- * `.includes("… constraint failed")` copies.
+ * SQLite extended result codes for constraint violations, as surfaced by
+ * bun:sqlite's `SQLiteError.code`. Verified against the runtime:
+ *
+ * - `SQLITE_CONSTRAINT_UNIQUE` (errno 2067) — a UNIQUE column constraint
+ * - `SQLITE_CONSTRAINT_PRIMARYKEY` (errno 1555) — a PRIMARY KEY constraint
+ * - `SQLITE_CONSTRAINT_FOREIGNKEY` (errno 787) — a FOREIGN KEY violation on
+ *   INSERT/UPDATE (a child row references a missing parent)
+ * - `SQLITE_CONSTRAINT_TRIGGER` (errno 1811) — a FOREIGN KEY violation on
+ *   DELETE with `ON DELETE RESTRICT` (SQLite implements RESTRICT via an
+ *   internal trigger, so the extended code is TRIGGER, not FOREIGNKEY)
+ * - `SQLITE_CONSTRAINT_CHECK` (errno 275) — a CHECK constraint
+ *
+ * Callers classify by `code` (the stable string), never by message text: a
+ * plain `Error` that happens to carry a constraint-flavoured message is not a
+ * SQLite constraint violation.
+ */
+const SQLITE_CONSTRAINT_CODES = {
+  UNIQUE: ["SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_PRIMARYKEY"],
+  "FOREIGN KEY": ["SQLITE_CONSTRAINT_FOREIGNKEY", "SQLITE_CONSTRAINT_TRIGGER"],
+  CHECK: ["SQLITE_CONSTRAINT_CHECK"],
+} as const;
+
+/**
+ * True when a thrown value is a SQLite constraint violation of the given kind,
+ * classified by bun:sqlite's typed `SQLiteError.code` metadata — never by
+ * message text. A plain `Error` whose message merely mentions a constraint
+ * (e.g. "UNIQUE constraint failed" from a non-SQLite source) does not match.
  */
 export function isSqliteConstraintError(
   error: unknown,
   kind: "UNIQUE" | "FOREIGN KEY" | "CHECK",
 ): boolean {
-  return error instanceof Error && error.message.includes(`${kind} constraint failed`);
+  if (!(error instanceof SQLiteError)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code !== "string") return false;
+  return (SQLITE_CONSTRAINT_CODES[kind] as readonly string[]).includes(code);
 }
 
 export function openDatabase(path: string): Database {

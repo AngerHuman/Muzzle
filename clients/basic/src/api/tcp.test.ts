@@ -29,7 +29,7 @@ import type {
   ExclaveSessionState,
   ExclaveSessionStateChange,
 } from "../exclave/session";
-import { ApiRateLimitedError, ApiTransportError } from ".";
+import { ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
 import { TcpApi } from "./tcp";
 
 /**
@@ -205,8 +205,13 @@ describe("TcpApi sudo ops", () => {
     session.advertisedCapabilities = ["secrets.list", "secrets.get", "secrets.inject"];
     const api = new TcpApi(CONFIG, session);
 
+    // The human-readable message is preserved verbatim.
     await expect(api.sudoRequest(SUDO_PARAMS, "idem-1")).rejects.toThrow(
       "muzzle: server does not support sudo.request",
+    );
+    // The error is the typed ApiUnsupportedMethodError, not a plain Error.
+    await expect(api.sudoRequest(SUDO_PARAMS, "idem-1")).rejects.toBeInstanceOf(
+      ApiUnsupportedMethodError,
     );
     expect(session.sentOps).toHaveLength(0);
   });
