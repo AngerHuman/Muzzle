@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.9.5](https://github.com/AngerHuman/Muzzle/compare/v0.9.4...v0.9.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **navigator:** require wall shape for challenge vendor matches ([49060c6](https://github.com/AngerHuman/Muzzle/commit/49060c65beabeca6c607efce7847f54024b2ada9))
+* release 0.9.5 challenge detector vendor false-positive ([3f2ce75](https://github.com/AngerHuman/Muzzle/commit/3f2ce75bcb34fb2e4c43bcd44d40172de676198b))
+
 ## [0.9.4](https://github.com/AngerHuman/Muzzle/compare/v0.9.3...v0.9.4) (2026-12-25)
 
 
