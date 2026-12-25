@@ -708,8 +708,11 @@ export interface MediaArtifactDescriptor {
   expiresAt: number;
   /**
    * Present on download artifacts only: the sanitized basename of the
-   * downloaded file (never a path — see sanitizeDownloadFilename). The media
-   * surfaces emit it as a safe `Content-Disposition: attachment` filename.
+   * downloaded file (never a path -- see sanitizeDownloadFilename). Kept
+   * Unicode here (descriptor/UI/local path show the real name); the media
+   * surfaces emit it as an ASCII-only `Content-Disposition: attachment`
+   * header via downloadContentDisposition (RFC 5987 `filename*` when the
+   * name is not printable ASCII).
    */
   filename?: string;
 }
@@ -770,12 +773,81 @@ export function sanitizeDownloadFilename(suggested: string): string {
 }
 
 /**
+ * RFC 5987 attr-char (section 3.2): the characters that may appear
+ * unescaped in an ext-value -- ALPHA / DIGIT / "!" / "#" / "$" / "&" /
+ * "+" / "-" / "." / "^" / "_" / "`" / "|" / "~".
+ */
+const RFC5987_ATTR_CHARS = new Set(
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$&+-.^_`|~",
+);
+
+/** Shared UTF-8 encoder for the RFC 5987 percent-encoding below. */
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Percent-encode a string as an RFC 5987 ext-value (UTF-8, uppercase hex).
+ * Attr-char code points ride through verbatim; everything else is encoded
+ * byte-by-byte. Iterating code points (not UTF-16 units) keeps surrogate
+ * pairs intact, and TextEncoder maps a lone surrogate to U+FFFD, so this
+ * never throws -- a defensive property direct callers rely on.
+ */
+function encodeRFC5987Value(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    if (RFC5987_ATTR_CHARS.has(ch)) {
+      out += ch;
+      continue;
+    }
+    for (const byte of UTF8_ENCODER.encode(ch)) {
+      out += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+    }
+  }
+  return out;
+}
+
+/**
+ * The ASCII-only `filename=` fallback for a name that cannot ride a header
+ * verbatim: printable ASCII (0x20-0x7E) except `"` and `\` is kept, every
+ * other code point becomes a single `_`. Never empty -- an empty input
+ * yields `download`.
+ */
+function asciiFilenameFallback(filename: string): string {
+  let out = "";
+  for (const ch of filename) {
+    const cp = ch.codePointAt(0) ?? 0;
+    out += cp >= 0x20 && cp <= 0x7e && ch !== '"' && ch !== "\\" ? ch : "_";
+  }
+  return out === "" ? "download" : out;
+}
+
+/**
  * The `Content-Disposition` header value for a download artifact. The
- * filename must already be sanitized (DOWNLOAD_FILENAME_RE excludes quotes,
- * semicolons and control chars), so the quoted-string form is header-safe.
+ * result is ALWAYS plain ASCII (no code point above 0x7E, no CR/LF, no raw
+ * quotes or backslashes inside the values), so `res.writeHead` can never
+ * throw ERR_INVALID_CHAR on it -- a non-ASCII name used to destroy the
+ * media socket mid-response ("socket hang up" on the fetch side).
+ *
+ * - A printable-ASCII name without `"` or `\` keeps the legacy quoted-string
+ *   form verbatim: `attachment; filename="report.pdf"`.
+ * - Any other name (non-ASCII Unicode, or header-unsafe characters from a
+ *   direct caller that skipped sanitizeDownloadFilename) gets an ASCII-only
+ *   fallback plus the RFC 5987/6266 `filename*` ext-value carrying the exact
+ *   UTF-8 name, e.g. `attachment; filename="____.torrent";
+ *   filename*=UTF-8''%D1%82%D0%B5%D1%81%D1%82.torrent`. Modern clients
+ *   prefer `filename*` and recover the real name; legacy clients save under
+ *   the fallback.
+ *
+ * The descriptor/UI/local filesystem keep the Unicode name itself -- only
+ * the header value is ASCII-folded. Callers are expected to pass an
+ * already-sanitized name (DOWNLOAD_FILENAME_RE); the fallback and the
+ * ext-value encoding keep direct callers header-safe regardless.
  */
 export function downloadContentDisposition(filename: string): string {
-  return `attachment; filename="${filename}"`;
+  if (/^[\x20-\x7e]+$/.test(filename) && !/["\\]/.test(filename)) {
+    return `attachment; filename="${filename}"`;
+  }
+  if (filename === "") return 'attachment; filename="download"';
+  return `attachment; filename="${asciiFilenameFallback(filename)}"; filename*=UTF-8''${encodeRFC5987Value(filename)}`;
 }
 
 /**

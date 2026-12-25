@@ -1413,7 +1413,17 @@ generic `navigator_error` — the download is captured, stored and described:
   direct :9444 media path (`GET /media/artifacts/:id`, grant-authenticated,
   SPKI-pinned, sha256-verified, RFC 9110 Range supported) served with
   `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`
-  and a safe `Content-Disposition: attachment; filename="..."`. The Hub never
+  and a `Content-Disposition: attachment` header whose value is ALWAYS plain
+  ASCII (RFC 6266/5987 via `downloadContentDisposition` in
+  `packages/protocol/src/egress-policy.ts`): a printable-ASCII filename rides
+  the quoted-string form verbatim (`attachment; filename="report.pdf"`); any
+  other name gets an ASCII-only fallback plus `filename*=UTF-8''<percent-encoded>`
+  so modern clients recover the exact UTF-8 name. The header value can never
+  trip `ERR_INVALID_CHAR` on `writeHead` -- the 0.9.6 bug where a non-ASCII
+  (e.g. Cyrillic) download filename destroyed the media socket mid-response
+  and the exclave's fetch failed with "socket hang up". The descriptor itself
+  keeps the Unicode filename (UI and local paths show the real name); only
+  the header value is ASCII-folded. The Hub never
   relays download bytes on the agent ops path.
 - **Descriptor.** Metadata only — `{artifactId, filename, mimeType,
   byteLength, sha256, expiresAt}` — returned under `download` on
