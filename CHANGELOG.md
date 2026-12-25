@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.9.2](https://github.com/AngerHuman/Muzzle/compare/v0.9.1...v0.9.2) (2026-12-25)
+
+
+### Features
+
+* **hub,client:** plumb snapshot mode/maxDepth/snapshotMode through Hub ops and exclave MCP tools ([7a1d108](https://github.com/AngerHuman/Muzzle/commit/7a1d108844f342459c5fffff90b17d0315fd229f))
+* **navigator:** add pure redacted-snapshot compaction engine (full/compact/interactive) ([17cf21a](https://github.com/AngerHuman/Muzzle/commit/17cf21ae1ee6ed57a1e1490017ca051a0255d886))
+* **navigator:** wire snapshot mode/maxDepth/snapshotMode through the capture pipeline and control API ([2afba41](https://github.com/AngerHuman/Muzzle/commit/2afba41d5517928bbe949a68f96a1ccf69f0963d))
+* **protocol:** add shared browser_snapshot mode/maxDepth DTOs and snapshotMode companion rule ([dd8a708](https://github.com/AngerHuman/Muzzle/commit/dd8a70812ba66c92f0505593c7fa20e77aba1bca))
+* release 0.9.2 compact interactive-only snapshot mode ([a3785e6](https://github.com/AngerHuman/Muzzle/commit/a3785e6bd436616d5889855f58fca411609b6340))
+
+
+### Bug Fixes
+
+* **bench:** move compact snapshot benchmark out of coverage product tree ([34498f7](https://github.com/AngerHuman/Muzzle/commit/34498f7f20f2359d7f8fade453f8008decf10ccc))
+
 ## [0.9.1](https://github.com/AngerHuman/Muzzle/compare/v0.9.0...v0.9.1) (2026-12-24)
 
 
