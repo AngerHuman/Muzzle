@@ -119,13 +119,93 @@ export const BROWSER_WAIT_UNTIL_MESSAGE = 'waitUntil must be one of "load", "dom
 /** The message every surface uses for a malformed `includeSnapshot`. */
 export const BROWSER_INCLUDE_SNAPSHOT_MESSAGE = "includeSnapshot must be a boolean";
 
+// --- browser_snapshot shared fields (0.9.2 compact interactive-only snapshot) ---
+
+/**
+ * The whitelisted snapshot `mode` values. `"full"` is the backward-compatible
+ * default (the complete redacted aria tree); `"compact"` prunes empty
+ * structural wrappers, collapses single-child chains and truncates long
+ * static text; `"interactive"` keeps only actionable controls plus minimal
+ * named ancestor context. The compaction runs navigator-side on the
+ * already-redacted snapshot, so every mode preserves `eN`/`fNeN` refs
+ * verbatim and no security gate is skipped.
+ */
+export const BROWSER_SNAPSHOT_MODES = ["full", "compact", "interactive"] as const;
+export type BrowserSnapshotMode = (typeof BROWSER_SNAPSHOT_MODES)[number];
+export const BROWSER_SNAPSHOT_MODE_MESSAGE = 'mode must be one of "full", "compact", "interactive"';
+export const BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE =
+  'snapshotMode must be one of "full", "compact", "interactive"';
+
+/**
+ * The companion-rule failure message for `snapshotMode` on navigate/act:
+ * the mode only means something when a snapshot is actually requested, so
+ * the rule fails closed (consistent with the act companion rule).
+ */
+export const BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE =
+  "snapshotMode requires includeSnapshot: true";
+
+/** Absolute cap for the optional snapshot `maxDepth` (bounded wire shape). */
+export const MAX_SNAPSHOT_DEPTH = 32;
+export const BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE = `maxDepth must be an integer between 1 and ${MAX_SNAPSHOT_DEPTH}`;
+
+/**
+ * The `snapshotMode` companion rule (domain logic on top of the DTO shapes,
+ * shared by every surface through the @ValidateBy below): `snapshotMode` is
+ * only meaningful together with `includeSnapshot: true`. Raw values are
+ * compared by presence only - type/shape errors are the field-level
+ * decorators' job.
+ */
+export function snapshotModeCompanionOk(raw: Record<string, unknown>): boolean {
+  return raw.snapshotMode === undefined || raw.includeSnapshot === true;
+}
+
+/**
+ * The companion-rule predicate over the raw object, shared by the navigate
+ * and act input contracts. Raw values are compared by presence only.
+ */
+function snapshotModeCompanionPredicate(_value: unknown, args?: ValidationArguments): boolean {
+  const raw = (args?.object ?? {}) as Record<string, unknown>;
+  return snapshotModeCompanionOk(raw);
+}
+
+/**
+ * The shared `browser_snapshot` fields: optional `mode` (default "full",
+ * 100% backward-compatible) and optional `maxDepth` (1..32, depth pruning
+ * with a truncation marker). Every surface (the exclave client's MCP tool
+ * input, the Hub's `browser.snapshot` op params and the navigator's
+ * control-API snapshot body) extends this class, adding only its own
+ * transport fields, so the three surfaces cannot drift. STRICT options:
+ * unknown keys are rejected, not stripped.
+ */
+export class BrowserSnapshotFieldsDto extends Validator {
+  @IsIn(BROWSER_SNAPSHOT_MODES, BROWSER_SNAPSHOT_MODE_MESSAGE)
+  @IsString(BROWSER_SNAPSHOT_MODE_MESSAGE)
+  @IsOptional()
+  mode?: BrowserSnapshotMode;
+
+  /**
+   * Optional depth cap for the emitted tree (top-level nodes are depth 1).
+   * Decorator order is TC39 bottom-up: @IsOptional sits closest to the field
+   * so an absent value short-circuits before @IsInt sees it.
+   */
+  @Max(MAX_SNAPSHOT_DEPTH, BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE)
+  @Min(1, BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE)
+  @IsInt(BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE)
+  @IsOptional()
+  maxDepth?: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
 /**
  * The shared `browser_navigate` fields: the target `url` plus the SpeedUp
  * Phase 2 options — optional `waitUntil` (default "load", backward-compatible)
  * and opt-in `includeSnapshot` (default false; when true the post-navigation
  * snapshot rides in the result, bounded by the ops frame budget, and a
  * snapshot failure never fails the navigation — the result carries a
- * structured omission reason instead). Every surface (the exclave client's
+ * structured omission reason instead) - plus the 0.9.2 optional
+ * `snapshotMode` for that included capture ("full" default / "compact" /
+ * "interactive", companion-ruled to require includeSnapshot: true). Every surface (the exclave client's
  * MCP tool input, the Hub's `browser.navigate` op params and the navigator's
  * control-API navigate body) extends this class, adding only its own
  * transport fields, so the three surfaces cannot drift. STRICT options:
@@ -145,6 +225,25 @@ export class BrowserNavigateFieldsDto extends Validator {
   @IsBoolean(BROWSER_INCLUDE_SNAPSHOT_MESSAGE)
   @IsOptional()
   includeSnapshot?: boolean;
+
+  /**
+   * Optional snapshot mode for the opt-in includeSnapshot capture (0.9.2):
+   * "full" (default), "compact" or "interactive". Companion rule: only
+   * meaningful with includeSnapshot: true - enforced by the @ValidateBy
+   * predicate (top of the stack, runs last in the bottom-up order), so a
+   * mode without includeSnapshot fails closed with
+   * BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE. maxDepth is deliberately
+   * NOT offered here (agents needing depth limits call browser_snapshot).
+   */
+  @ValidateBy({
+    name: "snapshotModeCompanion",
+    validator: snapshotModeCompanionPredicate,
+    defaultMessage: BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE,
+  })
+  @IsIn(BROWSER_SNAPSHOT_MODES, BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE)
+  @IsString(BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE)
+  @IsOptional()
+  snapshotMode?: BrowserSnapshotMode;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -381,7 +480,8 @@ export function actModeOk(raw: Record<string, unknown>): boolean {
  * (`action` + companions, the pre-SpeedUp shape, strictly backward-compatible)
  * or a BATCH (`actions[]`, mutually exclusive with the single-action fields),
  * plus the opt-in `includeSnapshot` (default false) that makes the post-op
- * snapshot ride in the result. Every surface (the exclave client's MCP tool
+ * snapshot ride in the result, plus the 0.9.2 optional `snapshotMode` for
+ * that included capture (companion-ruled to require includeSnapshot: true). Every surface (the exclave client's MCP tool
  * input, the Hub's `browser.act` op params and the navigator's control-API
  * act body) extends this class, adding only its own transport fields.
  *
@@ -428,6 +528,24 @@ export class BrowserActInputDto extends BrowserActCompanionFieldsDto {
   @IsBoolean(BROWSER_INCLUDE_SNAPSHOT_MESSAGE)
   @IsOptional()
   includeSnapshot?: boolean;
+
+  /**
+   * Optional snapshot mode for the opt-in includeSnapshot capture (0.9.2):
+   * "full" (default), "compact" or "interactive". Same companion rule as
+   * browser_navigate: only meaningful with includeSnapshot: true, enforced
+   * fail-closed by the @ValidateBy predicate. Works in both single-action
+   * and batched mode (snapshotMode is not one of the mutually-exclusive
+   * single-action fields). maxDepth is deliberately NOT offered here.
+   */
+  @ValidateBy({
+    name: "snapshotModeCompanion",
+    validator: snapshotModeCompanionPredicate,
+    defaultMessage: BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE,
+  })
+  @IsIn(BROWSER_SNAPSHOT_MODES, BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE)
+  @IsString(BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE)
+  @IsOptional()
+  snapshotMode?: BrowserSnapshotMode;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

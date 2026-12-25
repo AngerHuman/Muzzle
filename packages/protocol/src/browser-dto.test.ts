@@ -22,6 +22,11 @@ import {
   BROWSER_PROFILE_STATUSES,
   BROWSER_REF_MESSAGE,
   BROWSER_REF_RE,
+  BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE,
+  BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE,
+  BROWSER_SNAPSHOT_MODE_MESSAGE,
+  BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE,
+  BROWSER_SNAPSHOT_MODES,
   BROWSER_WAIT_UNTIL_MESSAGE,
   BROWSER_WAIT_UNTIL_VALUES,
   BrowserActFieldsDto,
@@ -29,9 +34,12 @@ import {
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
+  BrowserSnapshotFieldsDto,
   CLICK_COORD_MESSAGE,
   MAX_BATCH_ACTIONS,
   MAX_CLICK_COORD,
+  MAX_SNAPSHOT_DEPTH,
+  snapshotModeCompanionOk,
 } from "./browser-dto";
 
 describe("browser-act contract constants", () => {
@@ -452,5 +460,171 @@ describe("browser-act single-or-batch input (SpeedUp Phase 2)", () => {
     expect(BrowserActFieldsDto.validate({ action: "click", ref: "e1", actions: [] }).ok).toBe(
       false,
     );
+  });
+});
+
+describe("browser-snapshot shared fields (0.9.2 compact interactive-only snapshot)", () => {
+  test("the mode whitelist is exactly full/compact/interactive", () => {
+    expect([...BROWSER_SNAPSHOT_MODES]).toEqual(["full", "compact", "interactive"]);
+  });
+
+  test("BrowserSnapshotFieldsDto accepts an empty body (backward-compatible default)", () => {
+    const r = BrowserSnapshotFieldsDto.validate({});
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.mode).toBeUndefined();
+      expect(r.value.maxDepth).toBeUndefined();
+    }
+  });
+
+  test("BrowserSnapshotFieldsDto accepts every whitelisted mode", () => {
+    for (const mode of BROWSER_SNAPSHOT_MODES) {
+      const r = BrowserSnapshotFieldsDto.validate({ mode });
+      expect(r.ok).toBe(true);
+      if (r.ok) expect(r.value.mode).toBe(mode);
+    }
+  });
+
+  test("BrowserSnapshotFieldsDto rejects a non-whitelisted mode with the mode message", () => {
+    const r = BrowserSnapshotFieldsDto.validate({ mode: "minimal" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_MESSAGE);
+    expect(BrowserSnapshotFieldsDto.validate({ mode: 1 }).ok).toBe(false);
+    expect(BrowserSnapshotFieldsDto.validate({ mode: null }).ok).toBe(false);
+  });
+
+  test("BrowserSnapshotFieldsDto enforces the maxDepth bounds", () => {
+    expect(MAX_SNAPSHOT_DEPTH).toBe(32);
+    expect(BrowserSnapshotFieldsDto.validate({ maxDepth: 1 }).ok).toBe(true);
+    expect(BrowserSnapshotFieldsDto.validate({ maxDepth: MAX_SNAPSHOT_DEPTH }).ok).toBe(true);
+    for (const maxDepth of [0, -1, MAX_SNAPSHOT_DEPTH + 1, 1.5, "3", null]) {
+      const r = BrowserSnapshotFieldsDto.validate({ maxDepth });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE);
+    }
+  });
+
+  test("BrowserSnapshotFieldsDto rejects unknown keys (strict policy)", () => {
+    expect(BrowserSnapshotFieldsDto.validate({ mode: "full", bogus: 1 }).ok).toBe(false);
+    expect(BrowserSnapshotFieldsDto.validate({ selector: ".foo" }).ok).toBe(false);
+  });
+
+  test("the snapshotMode companion predicate encodes one rule for every surface", () => {
+    expect(snapshotModeCompanionOk({})).toBe(true);
+    expect(snapshotModeCompanionOk({ includeSnapshot: true })).toBe(true);
+    expect(snapshotModeCompanionOk({ snapshotMode: "compact", includeSnapshot: true })).toBe(true);
+    expect(snapshotModeCompanionOk({ snapshotMode: "interactive" })).toBe(false);
+    expect(snapshotModeCompanionOk({ snapshotMode: "full", includeSnapshot: false })).toBe(false);
+  });
+});
+
+describe("snapshotMode on browser_navigate (0.9.2)", () => {
+  const url = "https://example.com/";
+
+  test("accepts snapshotMode together with includeSnapshot: true", () => {
+    for (const snapshotMode of BROWSER_SNAPSHOT_MODES) {
+      const r = BrowserNavigateFieldsDto.validate({ url, includeSnapshot: true, snapshotMode });
+      expect(r.ok).toBe(true);
+      if (r.ok) expect(r.value.snapshotMode).toBe(snapshotMode);
+    }
+  });
+
+  test("rejects snapshotMode without includeSnapshot (fail-closed companion rule)", () => {
+    const r = BrowserNavigateFieldsDto.validate({ url, snapshotMode: "compact" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE);
+    }
+    const rFalse = BrowserNavigateFieldsDto.validate({
+      url,
+      includeSnapshot: false,
+      snapshotMode: "interactive",
+    });
+    expect(rFalse.ok).toBe(false);
+    if (!rFalse.ok) {
+      expect(rFalse.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE);
+    }
+  });
+
+  test("rejects a non-whitelisted snapshotMode with the included-mode message", () => {
+    const r = BrowserNavigateFieldsDto.validate({
+      url,
+      includeSnapshot: true,
+      snapshotMode: "minimal",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE);
+  });
+
+  test("omitted snapshotMode keeps the pre-0.9.2 shapes valid", () => {
+    expect(BrowserNavigateFieldsDto.validate({ url }).ok).toBe(true);
+    expect(BrowserNavigateFieldsDto.validate({ url, includeSnapshot: true }).ok).toBe(true);
+    expect(BrowserNavigateFieldsDto.validate({ url, waitUntil: "domcontentloaded" }).ok).toBe(true);
+  });
+
+  test("maxDepth is not part of the navigate contract (unknown key, strict)", () => {
+    expect(BrowserNavigateFieldsDto.validate({ url, includeSnapshot: true, maxDepth: 3 }).ok).toBe(
+      false,
+    );
+  });
+});
+
+describe("snapshotMode on browser_act (0.9.2)", () => {
+  test("accepts snapshotMode with includeSnapshot in single-action mode", () => {
+    const r = BrowserActInputDto.validate({
+      action: "click",
+      ref: "e1",
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.snapshotMode).toBe("interactive");
+  });
+
+  test("accepts snapshotMode with includeSnapshot in batched mode", () => {
+    const r = BrowserActInputDto.validate({
+      actions: [{ action: "click", ref: "e1" }],
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  test("rejects snapshotMode without includeSnapshot in both modes", () => {
+    const single = BrowserActInputDto.validate({
+      action: "click",
+      ref: "e1",
+      snapshotMode: "full",
+    });
+    expect(single.ok).toBe(false);
+    if (!single.ok) {
+      expect(single.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE);
+    }
+    const batch = BrowserActInputDto.validate({
+      actions: [{ action: "click", ref: "e1" }],
+      snapshotMode: "compact",
+    });
+    expect(batch.ok).toBe(false);
+    if (!batch.ok) {
+      expect(batch.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE);
+    }
+  });
+
+  test("rejects a non-whitelisted snapshotMode with the included-mode message", () => {
+    const r = BrowserActInputDto.validate({
+      action: "click",
+      ref: "e1",
+      includeSnapshot: true,
+      snapshotMode: "minimal",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE);
+  });
+
+  test("omitted snapshotMode keeps the pre-0.9.2 shapes valid", () => {
+    expect(BrowserActInputDto.validate({ action: "click", ref: "e1" }).ok).toBe(true);
+    expect(
+      BrowserActInputDto.validate({ action: "click", ref: "e1", includeSnapshot: true }).ok,
+    ).toBe(true);
   });
 });
