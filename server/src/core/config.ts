@@ -1,4 +1,9 @@
 import { fileURLToPath } from "node:url";
+import {
+  BROWSER_AUTO_SCREENSHOT_MESSAGE,
+  BROWSER_AUTO_SCREENSHOT_MODES,
+  type BrowserAutoScreenshotMode,
+} from "@muzzle/protocol/browser-dto";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 import {
@@ -194,6 +199,15 @@ export interface ServerConfig {
    * @muzzle/protocol/insecure-knobs.
    */
   browserIgnoreHTTPSErrors: boolean;
+  /**
+   * 0.9.3 inline visual feedback: the default automatic inline-screenshot
+   * mode for browser sessions ("off" default / "on_change"). Applied when
+   * browser.open omits `autoScreenshot`; an explicit browser_open value
+   * overrides it per session. Env: MUZZLE_BROWSER_AUTO_SCREENSHOT — an
+   * invalid value fails Hub startup fast (fail-closed, unlike the
+   * warn-and-fallback algorithm knobs).
+   */
+  browserAutoScreenshot: BrowserAutoScreenshotMode;
   /**
    * Cap on concurrent browser sessions with `recordVideo` enabled (Phase 1
    * .webm recordings; each recording is bounded by the navigator's 20 MiB
@@ -485,6 +499,36 @@ function sudoAlgEnv(raw: string | undefined): SudoGrantAlg {
     SUDO_ALG_ENV,
     "grant algorithm",
   ) as SudoGrantAlg;
+}
+
+/**
+ * 0.9.3: MUZZLE_BROWSER_AUTO_SCREENSHOT env DTO — absent/blank reads as
+ * absent (the "off" default), otherwise trim then membership in the shared
+ * autoScreenshot vocabulary. Decorator order is TC39 bottom-up.
+ */
+class BrowserAutoScreenshotEnvDto extends Validator {
+  @IsIn(BROWSER_AUTO_SCREENSHOT_MODES, BROWSER_AUTO_SCREENSHOT_MESSAGE)
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString(BROWSER_AUTO_SCREENSHOT_MESSAGE)
+  @IsOptional()
+  value?: BrowserAutoScreenshotMode;
+}
+
+/**
+ * Reads the default automatic inline-screenshot mode. Unlike the
+ * warn-and-fallback algorithm knobs, an invalid non-blank value FAILS HUB
+ * STARTUP FAST (fail-closed): a misconfigured visual-feedback default must
+ * never silently degrade to a mode the operator did not choose.
+ */
+function browserAutoScreenshotEnv(raw: string | undefined): BrowserAutoScreenshotMode {
+  const result = BrowserAutoScreenshotEnvDto.validate<{ value?: BrowserAutoScreenshotMode }>({
+    value: raw,
+  });
+  if (result.ok) return result.value.value ?? "off";
+  throw new Error(
+    `[config] MUZZLE_BROWSER_AUTO_SCREENSHOT: ${BROWSER_AUTO_SCREENSHOT_MESSAGE}; got ${JSON.stringify(raw)}`,
+  );
 }
 
 /**
@@ -781,6 +825,9 @@ export function loadConfig(
       overrides.browserMaxSessionsPerExclave ??
       positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 1),
     browserIgnoreHTTPSErrors,
+    browserAutoScreenshot:
+      overrides.browserAutoScreenshot ??
+      browserAutoScreenshotEnv(env.MUZZLE_BROWSER_AUTO_SCREENSHOT),
     browserMaxRecordingSessions:
       overrides.browserMaxRecordingSessions ??
       nonNegativeInt(env.MUZZLE_BROWSER_MAX_RECORDING_SESSIONS, 1),

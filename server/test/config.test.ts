@@ -654,3 +654,36 @@ describe("insecure-knob production gate (shared policy: @muzzle/protocol/insecur
     expect(config.browserAllowInsecureNavigator).toBe(false);
   });
 });
+
+describe("0.9.3 MUZZLE_BROWSER_AUTO_SCREENSHOT", () => {
+  test("defaults to off when unset or blank", () => {
+    expect(loadConfig({}, {}).browserAutoScreenshot).toBe("off");
+    expect(loadConfig({}, { MUZZLE_BROWSER_AUTO_SCREENSHOT: "" }).browserAutoScreenshot).toBe(
+      "off",
+    );
+    expect(loadConfig({}, { MUZZLE_BROWSER_AUTO_SCREENSHOT: "   " }).browserAutoScreenshot).toBe(
+      "off",
+    );
+  });
+
+  test("accepts off/on_change (trimmed) and the override wins", () => {
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_AUTO_SCREENSHOT: "on_change" }).browserAutoScreenshot,
+    ).toBe("on_change");
+    expect(loadConfig({}, { MUZZLE_BROWSER_AUTO_SCREENSHOT: " off " }).browserAutoScreenshot).toBe(
+      "off",
+    );
+    expect(
+      loadConfig({ browserAutoScreenshot: "on_change" }, { MUZZLE_BROWSER_AUTO_SCREENSHOT: "off" })
+        .browserAutoScreenshot,
+    ).toBe("on_change");
+  });
+
+  test("an invalid value fails Hub startup fast (fail-closed)", () => {
+    for (const bad of ["always", "ON_CHANGE", "1", "onchange"]) {
+      expect(() => loadConfig({}, { MUZZLE_BROWSER_AUTO_SCREENSHOT: bad })).toThrow(
+        /MUZZLE_BROWSER_AUTO_SCREENSHOT/,
+      );
+    }
+  });
+});

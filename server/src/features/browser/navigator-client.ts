@@ -22,6 +22,7 @@
 import {
   BROWSER_ACT_ACTIONS,
   type BrowserActAction,
+  type BrowserAutoScreenshotMode,
   type BrowserSnapshotMode,
 } from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
@@ -31,12 +32,16 @@ import {
   IsArrayOf,
   IsBoolean,
   IsIn,
+  IsInt,
   IsNullable,
   IsNumber,
   IsOptional,
   IsString,
   Matches,
+  Min,
   STRICT_VALIDATE_OPTIONS,
+  Type,
+  ValidateNested,
   Validator,
   type ValidatorClass,
 } from "@muzzle/validator";
@@ -78,9 +83,42 @@ export interface NavigatorSessionOpen {
    * the agent-facing profile NAME never leaves the Hub.
    */
   profileId?: string;
+  /**
+   * 0.9.3: per-session automatic inline-screenshot mode for navigate/act
+   * ("off" / "on_change"). Only sent when non-default (version-skew safe
+   * against an older navigator's STRICT open DTO).
+   */
+  autoScreenshot?: BrowserAutoScreenshotMode;
 }
 
-export interface NavigatorNavigateResult {
+/**
+ * 0.9.3: one bounded inline JPEG attached to a navigate/act answer.
+ * `bytes` is the raw JPEG byte length (metadata only — the base64 itself
+ * never reaches Hub logs or audit rows).
+ */
+export interface NavigatorInlineScreenshot {
+  imageBase64: string;
+  mimeType: "image/jpeg";
+  bytes: number;
+}
+
+/** 0.9.3: the structured reasons an inline screenshot can be omitted. */
+export type NavigatorScreenshotOmittedReason =
+  | "too_large"
+  | "sensitive_page"
+  | "screenshot_blocked_sensitive"
+  | "screenshot_unmaskable"
+  | "screenshot_timeout"
+  | "screenshot_failed";
+
+/** 0.9.3: the inline-screenshot answer fields shared by navigate/act. */
+export interface NavigatorInlineScreenshotFields {
+  screenshot?: NavigatorInlineScreenshot;
+  screenshotOmitted?: NavigatorScreenshotOmittedReason;
+  screenshotUnchanged?: boolean;
+}
+
+export interface NavigatorNavigateResult extends NavigatorInlineScreenshotFields {
   url: string;
   title: string;
   /** Challenge/interstitial state of the final page (see the navigator). */
@@ -113,7 +151,7 @@ export interface NavigatorChallengeState {
   kind: "cloudflare" | "anubis" | "generic" | null;
 }
 
-export interface NavigatorActResult {
+export interface NavigatorActResult extends NavigatorInlineScreenshotFields {
   url: string;
   title: string | null;
   urlChanged: boolean;
@@ -186,6 +224,8 @@ export interface NavigatorAct {
    * require includeSnapshot: true).
    */
   snapshotMode?: BrowserSnapshotMode;
+  /** 0.9.3: opt-in inline screenshot in the result (default false). */
+  includeScreenshot?: boolean;
 }
 
 export interface NavigatorFillSecret {
@@ -301,6 +341,35 @@ class NavigatorOpenAnswerDto extends Validator {
   profileStatus?: "created" | "restored";
 }
 
+/**
+ * 0.9.3: the nested inline screenshot payload of a navigate/act answer.
+ * Optional for version skew — an older navigator never sends it; when
+ * present it must be well-formed. Tolerant (default) options like the
+ * other answer DTOs.
+ */
+class NavigatorInlineScreenshotDto extends Validator {
+  @IsString()
+  imageBase64: string;
+
+  @IsIn(["image/jpeg"])
+  @IsString()
+  mimeType: "image/jpeg";
+
+  @Min(0)
+  @IsInt()
+  bytes: number;
+}
+
+/** The 0.9.3 screenshotOmitted reason vocabulary (shared wire shape). */
+const NAVIGATOR_SCREENSHOT_OMITTED_REASONS = [
+  "too_large",
+  "sensitive_page",
+  "screenshot_blocked_sensitive",
+  "screenshot_unmaskable",
+  "screenshot_timeout",
+  "screenshot_failed",
+] as const;
+
 class NavigatorNavigateAnswerDto extends Validator {
   @IsBoolean()
   ok: boolean;
@@ -324,6 +393,22 @@ class NavigatorNavigateAnswerDto extends Validator {
   @IsString()
   @IsOptional()
   snapshotOmitted?: string;
+
+  // 0.9.3 inline screenshot: optional for version skew; mutually exclusive
+  // with screenshotOmitted/screenshotUnchanged by the navigator's contract.
+  @ValidateNested()
+  @Type(() => NavigatorInlineScreenshotDto)
+  @IsOptional()
+  screenshot?: NavigatorInlineScreenshot;
+
+  @IsIn(NAVIGATOR_SCREENSHOT_OMITTED_REASONS)
+  @IsString()
+  @IsOptional()
+  screenshotOmitted?: NavigatorScreenshotOmittedReason;
+
+  @IsBoolean()
+  @IsOptional()
+  screenshotUnchanged?: boolean;
 }
 
 class NavigatorSnapshotAnswerDto extends Validator {
@@ -392,6 +477,21 @@ class NavigatorActAnswerDto extends Validator {
   @IsString()
   @IsOptional()
   snapshotOmitted?: string;
+
+  // 0.9.3 inline screenshot: optional for version skew.
+  @ValidateNested()
+  @Type(() => NavigatorInlineScreenshotDto)
+  @IsOptional()
+  screenshot?: NavigatorInlineScreenshot;
+
+  @IsIn(NAVIGATOR_SCREENSHOT_OMITTED_REASONS)
+  @IsString()
+  @IsOptional()
+  screenshotOmitted?: NavigatorScreenshotOmittedReason;
+
+  @IsBoolean()
+  @IsOptional()
+  screenshotUnchanged?: boolean;
 }
 
 class NavigatorFillSecretAnswerDto extends Validator {
@@ -629,6 +729,7 @@ export class NavigatorClient {
       waitUntil?: "load" | "domcontentloaded";
       includeSnapshot?: boolean;
       snapshotMode?: BrowserSnapshotMode;
+      includeScreenshot?: boolean;
     } = {},
   ): Promise<{ ok: boolean } & NavigatorNavigateResult> {
     const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, {
@@ -638,6 +739,9 @@ export class NavigatorClient {
         ? { includeSnapshot: options.includeSnapshot }
         : {}),
       ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+      ...(options.includeScreenshot !== undefined
+        ? { includeScreenshot: options.includeScreenshot }
+        : {}),
     });
     const record = isRecord(raw) ? raw : {};
     const parsed = NavigatorNavigateAnswerDto.validate(record);
@@ -660,6 +764,12 @@ export class NavigatorClient {
       ...(parsed.value.snapshotOmitted !== undefined
         ? { snapshotOmitted: parsed.value.snapshotOmitted }
         : {}),
+      // 0.9.3: opt-in inline screenshot pass-through.
+      ...(parsed.value.screenshot !== undefined ? { screenshot: parsed.value.screenshot } : {}),
+      ...(parsed.value.screenshotOmitted !== undefined
+        ? { screenshotOmitted: parsed.value.screenshotOmitted }
+        : {}),
+      ...(parsed.value.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
     };
   }
 

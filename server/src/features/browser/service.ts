@@ -23,6 +23,7 @@
 
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import type { BrowserAutoScreenshotMode } from "@muzzle/protocol/browser-dto";
 import {
   EGRESS_ALLOWED_PORTS,
   type EgressGrant,
@@ -387,7 +388,11 @@ export class BrowserService {
   async open(
     exclaveId: string,
     hubSessionId: string,
-    opts: { recordVideo?: boolean; profile?: string } = {},
+    opts: {
+      recordVideo?: boolean;
+      profile?: string;
+      autoScreenshot?: BrowserAutoScreenshotMode;
+    } = {},
   ): Promise<{
     session: BrowserSession;
     grant: EgressGrant;
@@ -397,6 +402,10 @@ export class BrowserService {
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
     const c = this.deps.config;
     const recordVideo = opts.recordVideo === true;
+    // 0.9.3: the session's automatic inline-screenshot mode — the explicit
+    // browser_open value wins, otherwise the Hub default
+    // (MUZZLE_BROWSER_AUTO_SCREENSHOT, "off" unless configured).
+    const autoScreenshot = opts.autoScreenshot ?? c.browserAutoScreenshot;
     // Recording cap, enforced in the same synchronous block as the session
     // caps: 0 disables recording outright; beyond the cap the open fails
     // closed instead of silently opening an unrecorded session.
@@ -558,6 +567,11 @@ export class BrowserService {
             ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
             // Phase 1: per-session opt-in recordVideo (.webm) capture.
             ...(recordVideo ? { recordVideo: true } : {}),
+            // 0.9.3: the resolved automatic inline-screenshot mode. Only a
+            // non-default value rides the wire — an older navigator's
+            // STRICT open DTO would reject the unknown key, and "off" is
+            // its default anyway (version-skew safe).
+            ...(autoScreenshot !== "off" ? { autoScreenshot } : {}),
             // Phase 1: persistent profile binding (opaque id only — the
             // agent-facing name never leaves the Hub).
             ...(profileLock !== null ? { profileId: profileLock.id } : {}),
