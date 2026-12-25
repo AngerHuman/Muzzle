@@ -2046,3 +2046,82 @@ describe("browser op result DTO guards (malformed vs version-skew)", () => {
     await expect(inUse).rejects.toThrow("muzzle: profile_in_use");
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.2 compact snapshot mode: op param forwarding (mode / maxDepth /
+// snapshotMode ride the browser.* ops; absent fields keep the old wire shape)
+// ---------------------------------------------------------------------------
+
+describe("0.9.2 snapshot mode op param forwarding", () => {
+  function apiWithBrowserOps() {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [
+      ...session.advertisedCapabilities,
+      "browser.navigate",
+      "browser.snapshot",
+      "browser.act",
+    ];
+    const api = new TcpApi(CONFIG, session);
+    return { session, api };
+  }
+
+  function answerResult(session: FakeExclaveSession, result: Record<string, unknown>): void {
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+  }
+
+  test("browserSnapshot forwards mode and maxDepth; {} keeps the old wire shape", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserSnapshot("sess-1", { mode: "interactive", maxDepth: 4 });
+    expect(session.lastOp().method).toBe("browser.snapshot");
+    expect(session.lastOp().params).toEqual({
+      sessionId: "sess-1",
+      mode: "interactive",
+      maxDepth: 4,
+    });
+    answerResult(session, { snapshot: '- button "Save" [ref=e5]' });
+    await expect(pending).resolves.toEqual({ snapshot: '- button "Save" [ref=e5]' });
+
+    const plain = api.browserSnapshot("sess-1");
+    expect(session.lastOp().params).toEqual({ sessionId: "sess-1" });
+    answerResult(session, { snapshot: '- heading "Fake"' });
+    await expect(plain).resolves.toEqual({ snapshot: '- heading "Fake"' });
+  });
+
+  test("browserNavigate forwards snapshotMode with includeSnapshot", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserNavigate("sess-1", "https://example.com/", {
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    expect(session.lastOp().method).toBe("browser.navigate");
+    expect(session.lastOp().params).toEqual({
+      sessionId: "sess-1",
+      url: "https://example.com/",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    answerResult(session, { url: "https://example.com/", title: "T" });
+    await expect(pending).resolves.toMatchObject({ url: "https://example.com/" });
+  });
+
+  test("browserAct forwards snapshotMode with includeSnapshot", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", {
+      action: "click",
+      ref: "e5",
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    expect(session.lastOp().method).toBe("browser.act");
+    expect(session.lastOp().params).toEqual({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e5",
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    answerResult(session, { ok: true });
+    await expect(pending).resolves.toMatchObject({ ok: true });
+  });
+});

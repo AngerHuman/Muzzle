@@ -26,6 +26,7 @@ import {
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
+  BrowserSnapshotFieldsDto,
 } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
@@ -163,6 +164,20 @@ class SessionParamsDto extends Validator {
   sessionId: string;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * `browser.snapshot` params (0.9.2): the SHARED browser_snapshot contract
+ * (@muzzle/protocol/browser-dto BrowserSnapshotFieldsDto - optional `mode`
+ * ("full" default / "compact" / "interactive") and optional `maxDepth`
+ * 1..32) plus this surface's sessionId, so the Hub and the exclave client
+ * tool cannot drift. `{}` (sessionId only) remains the backward-compatible
+ * "full" capture.
+ */
+class SnapshotParamsDto extends BrowserSnapshotFieldsDto {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
 }
 
 /**
@@ -558,7 +573,7 @@ function buildMethods(
     "browser.navigate": async (_db, ctx) => {
       const params = NavigateParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
-      const { sessionId, url, waitUntil, includeSnapshot } = params.value;
+      const { sessionId, url, waitUntil, includeSnapshot, snapshotMode } = params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       // Hub-side shape check BEFORE the navigator ever sees the URL: a
@@ -572,10 +587,12 @@ function buildMethods(
       }
       try {
         // SpeedUp Phase 2: optional waitUntil (default "load" navigator-side,
-        // backward-compatible) and opt-in includeSnapshot ride the request.
+        // backward-compatible) and opt-in includeSnapshot ride the request;
+        // 0.9.2: snapshotMode compacts the included capture.
         const result = await service.navigator.navigate(sessionId, url, {
           ...(waitUntil !== undefined ? { waitUntil } : {}),
           ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+          ...(snapshotMode !== undefined ? { snapshotMode } : {}),
         });
         // The final URL after redirects must be a well-formed HTTPS URL. No
         // host allowlist and no port check is enforced on redirect targets —
@@ -612,12 +629,17 @@ function buildMethods(
     },
 
     "browser.snapshot": async (_db, ctx) => {
-      const params = SessionParamsDto.validate(ctx.params);
+      const params = SnapshotParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
       if (!gate.ok) return gate.outcome;
       try {
-        const result = await service.navigator.snapshot(params.value.sessionId);
+        // 0.9.2: optional mode/maxDepth ride the request; the navigator
+        // compacts the already-redacted snapshot navigator-side.
+        const result = await service.navigator.snapshot(params.value.sessionId, {
+          ...(params.value.mode !== undefined ? { mode: params.value.mode } : {}),
+          ...(params.value.maxDepth !== undefined ? { maxDepth: params.value.maxDepth } : {}),
+        });
         service.touch(gate.session);
         // The navigator returns an aria snapshot with input values redacted
         // (raw aria snapshots include form control values) plus the
@@ -641,7 +663,8 @@ function buildMethods(
     "browser.act": async (_db, ctx) => {
       const params = ActParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
-      const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot } = params.value;
+      const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot, snapshotMode } =
+        params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       try {
@@ -660,6 +683,7 @@ function buildMethods(
           ...(y !== undefined ? { y } : {}),
           ...(actions !== undefined ? { actions } : {}),
           ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+          ...(snapshotMode !== undefined ? { snapshotMode } : {}),
         });
         service.touch(gate.session);
         // Post-action page state (Phase 0 feedback) instead of a bare

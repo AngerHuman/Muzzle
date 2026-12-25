@@ -29,10 +29,13 @@ import {
   BROWSER_PROFILE_NAME_MESSAGE,
   BROWSER_REF_MESSAGE,
   BROWSER_REF_RE,
+  BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE,
+  BROWSER_SNAPSHOT_MODE_MESSAGE,
   BrowserActInputDto,
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
+  BrowserSnapshotFieldsDto,
 } from "@muzzle/protocol/browser-dto";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
@@ -81,6 +84,25 @@ class SessionIdDto extends Validator {
 }
 
 class NavigateDto extends BrowserNavigateFieldsDto {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  static override readonly validateOptions: CompileOptions = {
+    ...STRICT_VALIDATE_OPTIONS,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+/**
+ * `browser_snapshot` input (0.9.2): the SHARED browser_snapshot contract
+ * (@muzzle/protocol/browser-dto BrowserSnapshotFieldsDto - optional `mode`
+ * ("full" default / "compact" / "interactive") and optional `maxDepth`
+ * 1..32) plus this surface's sessionId. The compaction runs navigator-side
+ * on the already-redacted snapshot, so the client cannot drift from the
+ * Hub's op params and the navigator's control-API body.
+ */
+class SnapshotDto extends BrowserSnapshotFieldsDto {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
@@ -250,7 +272,11 @@ export class BrowserNavigateTool extends Tool {
     "(faster on heavy pages — resolves when the HTML is parsed, without waiting for images/fonts/trackers). " +
     "Optional includeSnapshot: true (default false) also returns the post-navigation aria snapshot in the " +
     "result, bounded by the ops frame budget — keep it opt-in because large snapshots bloat context; " +
-    "if the snapshot cannot be captured the result carries snapshotOmitted with a reason code instead of failing.";
+    "if the snapshot cannot be captured the result carries snapshotOmitted with a reason code instead of failing. " +
+    'Optional snapshotMode ("full" default / "compact" / "interactive", requires includeSnapshot: true) ' +
+    "compacts the included snapshot navigator-side on the already-redacted tree (refs preserved verbatim); " +
+    '"interactive" keeps only actionable controls plus minimal named context - a page with zero interactive ' +
+    "elements returns an empty snapshot (fall back to a standalone browser_snapshot with mode compact/full).";
   inputSchema = {
     type: "object",
     properties: {
@@ -270,6 +296,12 @@ export class BrowserNavigateTool extends Tool {
         description:
           "Optional (default false): also return the post-navigation aria snapshot in the result, bounded by the ops frame budget. Keep opt-in — large snapshots bloat agent context. If the snapshot cannot be captured, the result carries snapshotOmitted with a reason code instead of failing the navigation.",
       },
+      snapshotMode: {
+        type: "string",
+        enum: ["full", "compact", "interactive"],
+        description:
+          'Optional mode for the included snapshot (requires includeSnapshot: true): "full" (default), "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty snapshot when the page has zero interactive elements).',
+      },
     },
     required: ["sessionId", "url"],
   };
@@ -277,10 +309,11 @@ export class BrowserNavigateTool extends Tool {
   async execute(input: unknown) {
     const validated = NavigateDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, url, waitUntil, includeSnapshot } = validated.value;
+    const { sessionId, url, waitUntil, includeSnapshot, snapshotMode } = validated.value;
     return await this.api.browserNavigate(sessionId, url, {
       ...(waitUntil !== undefined ? { waitUntil } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+      ...(snapshotMode !== undefined ? { snapshotMode } : {}),
     });
   }
 }
@@ -291,6 +324,20 @@ export class BrowserNavigateTool extends Tool {
  * iframe refs are frame-qualified `fNeN`) for `browser_act` /
  * `browser_fill_secret`. Input values are redacted by the
  * navigator before the snapshot is returned; cookies never appear.
+ *
+ * 0.9.2 optional `mode` compacts the REDACTED snapshot navigator-side
+ * (after every security gate; refs are preserved verbatim):
+ * - "full" (default): the complete redacted aria tree - backward-compatible.
+ * - "compact": prunes empty structural wrappers, collapses single-child
+ *   chains, truncates long static text; scopes to the topmost [modal]
+ *   dialog only when one is explicitly reflected.
+ * - "interactive": keeps only actionable controls plus minimal named
+ *   ancestor context (row/listitem/form/dialog/region/navigation/main) that
+ *   disambiguates duplicate controls; drops static text and unnamed
+ *   wrappers. A page with zero interactive elements returns an empty
+ *   snapshot - fall back to "compact" or "full" to read static content.
+ * Optional `maxDepth` (1..32) caps the emitted tree depth; clipped children
+ * are replaced by a `- ... [truncated]` marker line.
  */
 export class BrowserSnapshotTool extends Tool {
   name = "browser_snapshot";
@@ -302,19 +349,40 @@ export class BrowserSnapshotTool extends Tool {
     "empty and restored afterwards — typed values never appear; cookies and secret values never appear. " +
     "While a filled password is visible in plain text on the page, the snapshot is refused with " +
     "snapshot_blocked_sensitive (hide it or navigate away first). " +
-    "Also returns the challenge state of the page ({detected, kind}).";
+    "Also returns the challenge state of the page ({detected, kind}). " +
+    'Optional mode (default "full"): "compact" prunes empty wrappers, collapses single-child chains and ' +
+    'truncates long static text; "interactive" keeps only actionable controls plus minimal named ancestor ' +
+    "context (row/listitem/form/dialog/region/navigation/main) that disambiguates duplicate controls, " +
+    "dropping static text - a page with zero interactive elements returns an empty snapshot (fall back to " +
+    '"compact" or "full" to read static content). Compaction runs navigator-side on the already-redacted ' +
+    "snapshot after every security gate, and refs are preserved verbatim. A [modal] dialog scopes the " +
+    "snapshot only when explicitly reflected; non-modal dialogs never hide the page. " +
+    "Optional maxDepth (1..32) caps the tree depth; clipped children get a '- ... [truncated]' marker.";
   inputSchema = {
     type: "object",
     properties: {
       sessionId: { type: "string", description: "Session id from browser_open" },
+      mode: {
+        type: "string",
+        enum: ["full", "compact", "interactive"],
+        description: `Optional snapshot mode (default "full"): "compact" prunes empty wrappers/chains and truncates long static text; "interactive" keeps only actionable controls plus minimal named ancestor context (empty snapshot when the page has zero interactive elements - fall back to "compact" or "full" for static content). ${BROWSER_SNAPSHOT_MODE_MESSAGE}.`,
+      },
+      maxDepth: {
+        type: "integer",
+        description: `Optional depth cap (top-level nodes are depth 1); clipped children are replaced by a '- ... [truncated]' marker. ${BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE}.`,
+      },
     },
     required: ["sessionId"],
   };
 
   async execute(input: unknown) {
-    const validated = SessionIdDto.validate(input);
+    const validated = SnapshotDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    return await this.api.browserSnapshot(validated.value.sessionId);
+    const { sessionId, mode, maxDepth } = validated.value;
+    return await this.api.browserSnapshot(sessionId, {
+      ...(mode !== undefined ? { mode } : {}),
+      ...(maxDepth !== undefined ? { maxDepth } : {}),
+    });
   }
 }
 
@@ -353,7 +421,10 @@ export class BrowserActTool extends Tool {
     "when the batch stopped early. actions[] cannot be combined with action/ref/text/key/x/y. " +
     "Optional includeSnapshot: true (default false) also returns the bounded post-op snapshot in the result " +
     "(snapshotOmitted with a reason code when it cannot be captured) — keep it opt-in because large " +
-    "snapshots bloat agent context.";
+    "snapshots bloat agent context. " +
+    'Optional snapshotMode ("full" default / "compact" / "interactive", requires includeSnapshot: true) ' +
+    "compacts the included snapshot navigator-side on the already-redacted tree (refs preserved " +
+    'verbatim); "interactive" keeps only actionable controls plus minimal named context.';
   inputSchema = {
     type: "object",
     properties: {
@@ -413,6 +484,12 @@ export class BrowserActTool extends Tool {
         description:
           "Optional (default false): also return the bounded post-op aria snapshot in the result (snapshotOmitted with a reason code when it cannot be captured — never a failure of the action itself). Keep opt-in — large snapshots bloat agent context.",
       },
+      snapshotMode: {
+        type: "string",
+        enum: ["full", "compact", "interactive"],
+        description:
+          'Optional mode for the included snapshot (requires includeSnapshot: true): "full" (default), "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty snapshot when the page has zero interactive elements).',
+      },
     },
     required: ["sessionId"],
   };
@@ -420,7 +497,8 @@ export class BrowserActTool extends Tool {
   async execute(input: unknown) {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot } = validated.value;
+    const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot, snapshotMode } =
+      validated.value;
     return await this.api.browserAct(sessionId, {
       ...(action !== undefined ? { action } : {}),
       ...(ref !== undefined ? { ref } : {}),
@@ -430,6 +508,7 @@ export class BrowserActTool extends Tool {
       ...(y !== undefined ? { y } : {}),
       ...(actions !== undefined ? { actions } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+      ...(snapshotMode !== undefined ? { snapshotMode } : {}),
     });
   }
 }

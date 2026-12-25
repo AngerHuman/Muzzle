@@ -69,14 +69,21 @@ class MockBrowserApi extends Api {
   async browserNavigate(
     sessionId: string,
     url: string,
-    options?: { waitUntil?: "load" | "domcontentloaded"; includeSnapshot?: boolean },
+    options?: {
+      waitUntil?: "load" | "domcontentloaded";
+      includeSnapshot?: boolean;
+      snapshotMode?: "full" | "compact" | "interactive";
+    },
   ): Promise<BrowserNavigateResult> {
     this.record("browserNavigate", [sessionId, url, options ?? {}]);
     return { url, title: "Login page" };
   }
 
-  async browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult> {
-    this.record("browserSnapshot", [sessionId]);
+  async browserSnapshot(
+    sessionId: string,
+    options?: { mode?: "full" | "compact" | "interactive"; maxDepth?: number },
+  ): Promise<BrowserSnapshotResult> {
+    this.record("browserSnapshot", [sessionId, options ?? {}]);
     return {
       snapshot:
         '- textbox "Username" [ref=e3]\n- textbox "Password" [ref=e4]\n- button "Sign in" [ref=e5]',
@@ -291,6 +298,44 @@ describe("browser_navigate", () => {
     expect(api.calls).toEqual([]);
   });
 
+  test("0.9.2: passes snapshotMode through with includeSnapshot", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/login",
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserNavigate",
+        args: [
+          "sess-1",
+          "https://example.com/login",
+          { includeSnapshot: true, snapshotMode: "interactive" },
+        ],
+      },
+    ]);
+  });
+
+  test("0.9.2: rejects snapshotMode without includeSnapshot before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://example.com/", snapshotMode: "compact" }),
+    ).rejects.toThrow("snapshotMode requires includeSnapshot: true");
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        url: "https://example.com/",
+        includeSnapshot: true,
+        snapshotMode: "minimal",
+      }),
+    ).rejects.toThrow("snapshotMode must be one of");
+    expect(api.calls).toEqual([]);
+  });
+
   test("rejects URLs with NUL/C0 control characters before any Hub call", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserNavigateTool(api);
@@ -361,7 +406,37 @@ describe("browser_snapshot", () => {
     const tool = new BrowserSnapshotTool(api);
     const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserSnapshotResult;
     expect(result.snapshot).toContain("ref=e3");
-    expect(api.calls).toEqual([{ method: "browserSnapshot", args: ["sess-1"] }]);
+    expect(api.calls).toEqual([{ method: "browserSnapshot", args: ["sess-1", {}] }]);
+  });
+
+  test("0.9.2: passes mode and maxDepth through", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserSnapshotTool(api);
+    await tool.execute({ sessionId: "sess-1", mode: "interactive", maxDepth: 4 });
+    expect(api.calls).toEqual([
+      { method: "browserSnapshot", args: ["sess-1", { mode: "interactive", maxDepth: 4 }] },
+    ]);
+    await tool.execute({ sessionId: "sess-1", mode: "compact" });
+    expect(api.calls[1]).toEqual({
+      method: "browserSnapshot",
+      args: ["sess-1", { mode: "compact" }],
+    });
+  });
+
+  test("0.9.2: rejects an invalid mode / maxDepth / unknown key before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserSnapshotTool(api);
+    await expect(tool.execute({ sessionId: "sess-1", mode: "minimal" })).rejects.toThrow(
+      "mode must be one of",
+    );
+    await expect(tool.execute({ sessionId: "sess-1", maxDepth: 0 })).rejects.toThrow(
+      "maxDepth must be an integer between 1 and 32",
+    );
+    await expect(tool.execute({ sessionId: "sess-1", maxDepth: 33 })).rejects.toThrow(
+      "maxDepth must be an integer between 1 and 32",
+    );
+    await expect(tool.execute({ sessionId: "sess-1", selector: ".foo" })).rejects.toThrow();
+    expect(api.calls).toEqual([]);
   });
 
   test("rejects a missing sessionId before any Hub call", async () => {
@@ -547,6 +622,60 @@ describe("browser_act", () => {
         ],
       },
     ]);
+  });
+
+  test("0.9.2: passes snapshotMode through with includeSnapshot (single and batch)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e5",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserAct",
+        args: [
+          "sess-1",
+          { action: "click", ref: "e5", includeSnapshot: true, snapshotMode: "compact" },
+        ],
+      },
+    ]);
+    await tool.execute({
+      sessionId: "sess-1",
+      actions: [{ action: "click", ref: "e5" }],
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    expect(api.calls[1]).toEqual({
+      method: "browserAct",
+      args: [
+        "sess-1",
+        {
+          actions: [{ action: "click", ref: "e5" }],
+          includeSnapshot: true,
+          snapshotMode: "interactive",
+        },
+      ],
+    });
+  });
+
+  test("0.9.2: rejects snapshotMode without includeSnapshot before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "e5", snapshotMode: "full" }),
+    ).rejects.toThrow("snapshotMode requires includeSnapshot: true");
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        actions: [{ action: "click", ref: "e5" }],
+        snapshotMode: "compact",
+      }),
+    ).rejects.toThrow("snapshotMode requires includeSnapshot: true");
+    expect(api.calls).toEqual([]);
   });
 
   test("SpeedUp Phase 2: actions[] is mutually exclusive with the single-action fields", async () => {
@@ -932,8 +1061,9 @@ describe("tool metadata", () => {
         expect(schemaStr).not.toContain(word.toLowerCase());
       }
       // The only string enums are action (click/fill/type/press/click_at),
-      // field (username/password) and the navigation waitUntil condition
-      // (load/domcontentloaded) — no arbitrary command vocabulary.
+      // field (username/password), the navigation waitUntil condition
+      // (load/domcontentloaded) and the 0.9.2 snapshot modes
+      // (full/compact/interactive) - no arbitrary command vocabulary.
       const schema = tool.inputSchema as {
         properties?: Record<string, { enum?: string[] }>;
       };
@@ -950,6 +1080,9 @@ describe("tool metadata", () => {
               "password",
               "load",
               "domcontentloaded",
+              "full",
+              "compact",
+              "interactive",
             ]).toContain(value);
           }
         }
