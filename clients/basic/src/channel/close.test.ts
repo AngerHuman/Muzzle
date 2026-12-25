@@ -44,6 +44,9 @@ describe("classifyClose", () => {
       "certificate verify failed",
       "self-signed certificate in certificate chain",
       "TLS certificate pin mismatch",
+      "pin mismatch",
+      "SELF-SIGNED certificate",
+      "unable to verify the first certificate",
     ]) {
       expect(classifyClose(1006, text, false)).toEqual({
         action: "terminal",
@@ -53,14 +56,35 @@ describe("classifyClose", () => {
     }
   });
 
-  test("a generic socket error keeps the 1006 close transient", () => {
-    for (const text of ["ECONNRESET", "socket hang up", "EPIPE"]) {
+  test("generic transient socket/TLS errors keep the 1006 close transient", () => {
+    for (const text of [
+      "ECONNRESET",
+      "socket hang up",
+      "EPIPE",
+      "ECONNREFUSED",
+      "TLS handshake timeout",
+      "TLS handshake EOF",
+      "read ECONNRESET",
+      "write EPIPE",
+      "network timeout",
+      "connection reset by peer",
+    ]) {
       expect(classifyClose(1006, text, false)).toEqual({ action: "transient" });
     }
-    // Only 1006 consults the error text; a 1001 with a scary message retries.
-    expect(classifyClose(1001, "certificate verify failed", false)).toEqual({
-      action: "transient",
-    });
+  });
+
+  test("non-1006 codes with scary messages stay transient", () => {
+    // Only 1006 consults the error text; any other code with a
+    // certificate-flavoured message retries.
+    for (const code of [1000, 1001, 1002, 1009, 1011, 4408]) {
+      expect(classifyClose(code, "certificate verify failed", false)).toEqual({
+        action: "transient",
+      });
+      expect(classifyClose(code, "self-signed certificate", false)).toEqual({
+        action: "transient",
+      });
+      expect(classifyClose(code, "pin mismatch", false)).toEqual({ action: "transient" });
+    }
   });
 
   test("the duplicate limit is three consecutive conflicts", () => {
@@ -68,13 +92,25 @@ describe("classifyClose", () => {
   });
 });
 
-describe("isUntrustedServerError", () => {
-  test("matches only certificate-flavoured messages", () => {
+describe("isUntrustedServerError — compatibility adapter boundary", () => {
+  test("matches only certificate/pin-flavoured messages", () => {
+    // Matched: real certificate/pin failures → terminal 4402.
     expect(isUntrustedServerError(new Error("certificate verify failed"))).toBe(true);
     expect(isUntrustedServerError("SELF-SIGNED certificate")).toBe(true);
     expect(isUntrustedServerError(new Error("pin mismatch"))).toBe(true);
+    expect(isUntrustedServerError(new Error("TLS certificate pin mismatch"))).toBe(true);
+    expect(isUntrustedServerError("self-signed certificate in certificate chain")).toBe(true);
+    expect(isUntrustedServerError("unable to verify the first certificate")).toBe(true);
+
+    // Not matched: generic transient socket/TLS errors stay transient.
     expect(isUntrustedServerError(new Error("ECONNREFUSED"))).toBe(false);
+    expect(isUntrustedServerError(new Error("ECONNRESET"))).toBe(false);
+    expect(isUntrustedServerError(new Error("socket hang up"))).toBe(false);
+    expect(isUntrustedServerError(new Error("EPIPE"))).toBe(false);
+    expect(isUntrustedServerError(new Error("TLS handshake timeout"))).toBe(false);
+    expect(isUntrustedServerError(new Error("TLS handshake EOF"))).toBe(false);
     expect(isUntrustedServerError(undefined)).toBe(false);
     expect(isUntrustedServerError(42)).toBe(false);
+    expect(isUntrustedServerError(null)).toBe(false);
   });
 });

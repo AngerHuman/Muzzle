@@ -67,9 +67,24 @@ export function classifyClose(
 }
 
 /**
- * Only a real certificate/pin mismatch is terminal 4402. Generic network or
- * transient TLS errors (handshake resets, timeouts, resets mid-handshake)
- * must keep retrying, so they are deliberately NOT matched here.
+ * Compatibility adapter for silent 1006 closes whose error text indicates a
+ * certificate/pin failure. The typed path is the tunnel's `ExclavePinError`,
+ * which the exclave session already maps to close code 4402 — that flows
+ * through the CLOSE_POLICY table above and never reaches this regex.
+ *
+ * This fallback exists for the residual case: a TLS handshake that fails with
+ * a certificate error (e.g. self-signed chain, expired cert) without the
+ * dialer classifying it as a pin mismatch. The dialer surfaces such failures
+ * as a 1006 transport close whose `reason` carries the TLS error text.
+ *
+ * The boundary is deliberately narrow and tested (see close.test.ts):
+ * - MATCHED (terminal 4402): "pin mismatch", "certificate", "self-signed"
+ * - NOT matched (stay transient): ECONNRESET, socket hang up, EPIPE,
+ *   handshake timeout/EOF, and any non-1006 close code regardless of message.
+ *
+ * This is message-text matching by necessity — the tunnel close info carries
+ * only a string `reason` for non-pin-mismatch dial failures. It is a
+ * compatibility adapter, not the primary classification path.
  */
 export function isUntrustedServerError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
