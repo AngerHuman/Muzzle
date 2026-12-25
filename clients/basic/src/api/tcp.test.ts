@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EgressGrantDto } from "@muzzle/protocol/egress-dto";
 import type {
   SudoReportParams,
   SudoRequestParams,
@@ -1389,6 +1390,140 @@ describe("TcpApi browser egress", () => {
 
     test("rejects an empty ingressHost", async () => {
       const { pending, manager } = await openWithGrant({ ...GRANT, ingressHost: "" });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("F04: accepts DNS, IPv4 and bare-IPv6 ingressHost grants", async () => {
+      for (const ingressHost of [
+        "navigator.example",
+        "127.0.0.1",
+        "2001:4860:4860::8888",
+        "::1",
+        "::ffff:8.8.8.8",
+      ]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, ingressHost });
+        await expect(pending).resolves.toEqual({ sessionId: GRANT.sessionId });
+        expect(manager.started).toBe(true);
+      }
+    });
+
+    test("F04: rejects malformed ingressHost grants (controls, empty labels, bracketed/malformed IPv6)", async () => {
+      for (const ingressHost of [
+        "a..b",
+        ".example.com",
+        "example.com.",
+        "exa mple.com",
+        "evil\r\nhost",
+        "host\u0000",
+        "[::1]",
+        "[2001:4860::8888]",
+        "2001:4860:::8888",
+        "fe80::1%eth0",
+        "host:9444",
+      ]) {
+        const { pending, manager } = await openWithGrant({ ...GRANT, ingressHost });
+        await expect(pending).rejects.toThrow("malformed result");
+        expect(manager.started).toBe(false);
+      }
+    });
+
+    test("F04: rejects unknown keys inside the grant (nested strict, fail closed)", async () => {
+      const { pending, manager } = await openWithGrant({ ...GRANT, futureField: 1 });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("F04/F27: nested grant accept/reject parity with the shared EgressGrantDto", async () => {
+      // The production browser.open path (BrowserOpenResultDto nested grant)
+      // and the shared @muzzle/protocol/egress-dto EgressGrantDto — the same
+      // class the e2e agent's grant-file parser calls — must accept/reject
+      // exactly the same shapes.
+      const shapes: unknown[] = [
+        GRANT,
+        { ...GRANT, ingressHost: "127.0.0.1" },
+        { ...GRANT, ingressHost: "2001:4860:4860::8888" },
+        { ...GRANT, token: "short" },
+        { ...GRANT, hubBootId: "not-a-uuid" },
+        { ...GRANT, ingressPort: 0 },
+        { ...GRANT, ingressSpkiPins: [] },
+        { ...GRANT, ingressSpkiPins: ["not-a-pin"] },
+        { ...GRANT, allowedPorts: [80] },
+        { ...GRANT, allowedPorts: [] },
+        { ...GRANT, ingressHost: "[::1]" },
+        { ...GRANT, ingressHost: "a..b" },
+        { ...GRANT, futureField: 1 },
+        "not-an-object",
+        null,
+        42,
+      ];
+      for (const shape of shapes) {
+        const sharedOk = EgressGrantDto.validate(shape).ok;
+        const { pending, manager } = await openWithGrant(shape as Record<string, unknown>);
+        if (sharedOk) {
+          await expect(pending).resolves.toEqual({ sessionId: GRANT.sessionId });
+          expect(manager.started).toBe(true);
+        } else {
+          await expect(pending).rejects.toThrow("malformed result");
+          expect(manager.started).toBe(false);
+        }
+      }
+    });
+  });
+
+  describe("browserOpen exclave binding (F04)", () => {
+    async function openWithConfig(config: Config, grant: Record<string, unknown>) {
+      const session = browserSession();
+      const manager = new FakeManager(true);
+      const api = new TcpApi(config, session, {
+        egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+      });
+      const pending = api.browserOpen();
+      const op = session.lastOp();
+      session.emitAnswer(
+        OpResult.build({
+          opId: op.opId,
+          durationMs: 1,
+          result: { sessionId: GRANT.sessionId, grant },
+        }),
+      );
+      return { pending, manager };
+    }
+
+    test("accepts a grant bound to the configured exclaveId", async () => {
+      const { pending, manager } = await openWithConfig(CONFIG, { ...GRANT, exclaveId: "ex_test" });
+      await expect(pending).resolves.toEqual({ sessionId: GRANT.sessionId });
+      expect(manager.started).toBe(true);
+    });
+
+    test("rejects a grant bound to a DIFFERENT exclaveId (fail closed)", async () => {
+      const { pending, manager } = await openWithConfig(CONFIG, {
+        ...GRANT,
+        exclaveId: "ex_other",
+      });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("empty configured exclaveId keeps the certificate-only compatibility rule", async () => {
+      // A deployment that never set MUZZLE_EMBED_EXCLAVE_ID/EXCLAVE_ID
+      // authenticates by mTLS client certificate alone: the exclave-id
+      // binding check is skipped (the sessionId binding still applies).
+      const certOnlyConfig: Config = { ...CONFIG, exclaveId: "" };
+      const { pending, manager } = await openWithConfig(certOnlyConfig, {
+        ...GRANT,
+        exclaveId: "ex_any",
+      });
+      await expect(pending).resolves.toEqual({ sessionId: GRANT.sessionId });
+      expect(manager.started).toBe(true);
+    });
+
+    test("empty configured exclaveId still enforces the sessionId binding", async () => {
+      const certOnlyConfig: Config = { ...CONFIG, exclaveId: "" };
+      const { pending, manager } = await openWithConfig(certOnlyConfig, {
+        ...GRANT,
+        sessionId: "bs_other",
+      });
       await expect(pending).rejects.toThrow("malformed result");
       expect(manager.started).toBe(false);
     });

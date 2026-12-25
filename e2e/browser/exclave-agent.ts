@@ -14,6 +14,12 @@
  * Grant files:    $STATE_DIR/grants/grant-<sessionId>.json   (host writes)
  * Ready markers:  $STATE_DIR/ready-<sessionId>                (agent writes)
  *
+ * Grant files are parsed with the SHARED production grant DTO
+ * (@muzzle/protocol/egress-dto EgressGrantDto via ./grant-file.ts, SSOT
+ * F04) — the same parser the production TcpApi applies to the internal
+ * browser.open grant, so the e2e agent accepts/rejects exactly the grant
+ * shapes production accepts/rejects.
+ *
  * Env:
  *   BROWSER_E2E_STATE_DIR              state dir mount (default /state)
  *   MUZZLE_EGRESS_POOL_SIZE            READY pool target (default 2 here)
@@ -30,79 +36,11 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import type { EgressGrant } from "@muzzle/protocol/egress-policy";
-import { isEgressAllowedPorts } from "@muzzle/protocol/egress-policy";
-import { ID_SEGMENT_RE, SHA256_HEX_RE, SPKI_PIN_RE, UUID_RE } from "@muzzle/protocol/wire-shapes";
-import {
-  ArrayMinSize,
-  Custom,
-  IsArrayOf,
-  IsInt,
-  IsString,
-  Matches,
-  Max,
-  Min,
-  Validator,
-} from "@muzzle/validator";
 import { EgressManager, egressOptionsFromEnv } from "../../clients/basic/src/egress/manager";
+import { parseGrantFile } from "./grant-file";
 
 const STATE_DIR = process.env.BROWSER_E2E_STATE_DIR ?? "/state";
 const GRANTS_DIR = path.join(STATE_DIR, "grants");
-
-/** Grant file shape (AGENTS.md: structured input goes through a DTO). Wire shapes are the shared @muzzle/protocol/wire-shapes constants. */
-class GrantFileDto extends Validator {
-  // Alnum-first (the shared ID_SEGMENT_RE): sessionId is joined
-  // into marker file paths, so "."/".." must not be valid ids.
-  @Matches(ID_SEGMENT_RE)
-  @IsString()
-  sessionId!: string;
-
-  @Matches(ID_SEGMENT_RE)
-  @IsString()
-  exclaveId!: string;
-
-  @Matches(SHA256_HEX_RE)
-  @IsString()
-  token!: string;
-
-  @Min(0)
-  @IsInt()
-  grantExpiresAt!: number;
-
-  @Matches(UUID_RE)
-  @IsString()
-  hubBootId!: string;
-
-  @IsString()
-  ingressHost!: string;
-
-  @Min(1)
-  @Max(65535)
-  @IsInt()
-  ingressPort!: number;
-
-  // Accepted-pin list (current+next during rotation); the manager
-  // accepts the handshake when the presented pin is any entry.
-  @Custom((value: unknown) =>
-    Array.isArray(value) && value.every((p) => typeof p === "string" && SPKI_PIN_RE.test(p))
-      ? true
-      : "ingressSpkiPins must be a list of sha256/<base64> pins",
-  )
-  @ArrayMinSize(1)
-  @IsArrayOf("string")
-  ingressSpkiPins!: string[];
-
-  // SSOT F03: allowedPorts must be a non-empty subset of the shared
-  // EGRESS_ALLOWED_PORTS (HTTPS: [443]) — same predicate the production
-  // client grant DTO uses, so the e2e agent cannot drift from it.
-  @Custom((value: unknown) =>
-    !Array.isArray(value) || isEgressAllowedPorts(value)
-      ? true
-      : "allowedPorts must be a non-empty subset of EGRESS_ALLOWED_PORTS (HTTPS: [443])",
-  )
-  @IsArrayOf("number")
-  allowedPorts!: number[];
-}
 
 function log(fields: Record<string, unknown>): void {
   process.stdout.write(
@@ -132,12 +70,13 @@ function sync(): void {
     if (managers.has(sessionId)) continue;
     try {
       const raw: unknown = JSON.parse(fs.readFileSync(path.join(GRANTS_DIR, file), "utf8"));
-      const parsed = GrantFileDto.validate(raw);
-      if (!parsed.ok) {
+      // The SHARED production grant parser (F04) — same accept/reject
+      // contract as the production TcpApi browser.open boundary.
+      const grant = parseGrantFile(raw);
+      if (grant === null) {
         log({ event: "agent.bad_grant", file });
         continue;
       }
-      const grant = parsed.value as EgressGrant;
       const manager = new EgressManager({
         grant,
         poolSize: env.poolSize,

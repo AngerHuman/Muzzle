@@ -36,6 +36,9 @@ import {
   EGRESS_READY_PATH,
   EGRESS_UPGRADE_TOKEN,
   EgressOpenError,
+  formatConnectAuthority,
+  isIngressHost,
+  parseConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
 import {
   EgressIngress,
@@ -661,6 +664,49 @@ describe.skipIf(!hasOpenssl)("phase 2: CONNECT negotiation", () => {
     expect(err).toBeInstanceOf(EgressOpenError);
     expect((err as EgressOpenError).code).toBe("policy_denied");
     ex.sock.destroy();
+  });
+
+  // F04: the navigator ingress itself never parses the grant's ingressHost
+  // (it IS the ingress) — but every host shape the shared grant DTO accepts
+  // must be expressible on the CONNECT authority wire this ingress sends
+  // (formatConnectAuthority at egress-ingress.ts) and parses back
+  // (parseConnectAuthority, the exclave side). These cases pin that
+  // cross-boundary host contract navigator-side.
+  test("F04: every grant-accepted host shape round-trips through the CONNECT authority wire", () => {
+    for (const host of [
+      "navigator.example",
+      "my_host-example.com",
+      "127.0.0.1",
+      "2001:4860:4860::8888",
+      "::1",
+      "::ffff:8.8.8.8",
+    ]) {
+      expect(isIngressHost(host)).toBe(true);
+      expect(parseConnectAuthority(formatConnectAuthority(host, 9444))).toEqual({
+        host,
+        port: 9444,
+      });
+    }
+  });
+
+  test("F04: rejected host shapes stay rejected at the grant boundary", () => {
+    for (const host of [
+      "",
+      "a..b",
+      ".example.com",
+      "example.com.",
+      "exa mple.com",
+      "evil\r\nhost",
+      "host\u0000",
+      "[::1]",
+      "[2001:4860::8888]",
+      "2001:4860:::8888",
+      "fe80::1%eth0",
+      "host:9444",
+      "x".repeat(254),
+    ]) {
+      expect(isIngressHost(host)).toBe(false);
+    }
   });
 
   test("an exclave error status maps to EgressOpenError (code + http status)", async () => {

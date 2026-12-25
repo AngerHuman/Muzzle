@@ -7,6 +7,7 @@
  * ref shape, action enum, field enum, expectedHost requirement, length caps).
  */
 import { describe, expect, test } from "bun:test";
+import { EgressGrantIdentityDto } from "@muzzle/protocol/egress-dto";
 import {
   ActDto,
   EmptyBodyDto,
@@ -80,6 +81,42 @@ describe("OpenSessionDto", () => {
   test("rejects missing required fields", () => {
     const { token: _t, ...noToken } = validBody;
     expect(OpenSessionDto.validate(noToken).ok).toBe(false);
+  });
+
+  test("F04: identity-field parity with the shared @muzzle/protocol grant DTO", () => {
+    // OpenSessionDto inherits the identity fields from the shared
+    // EgressGrantIdentityDto — every identity shape must be accepted or
+    // rejected identically by both parsers.
+    for (const bad of [
+      { ...validBody, sessionId: "has space" },
+      { ...validBody, exclaveId: "" },
+      { ...validBody, token: "short" },
+      { ...validBody, grantExpiresAt: -5 },
+      { ...validBody, hubBootId: "not-a-uuid" },
+    ]) {
+      expect(OpenSessionDto.validate(bad).ok).toBe(EgressGrantIdentityDto.validate(bad).ok);
+      expect(OpenSessionDto.validate(bad).ok).toBe(false);
+    }
+    expect(OpenSessionDto.validate(validBody).ok).toBe(
+      EgressGrantIdentityDto.validate(validBody).ok,
+    );
+  });
+
+  test("F04: ingress-only grant fields stay out of the open body (unknown keys, strict)", () => {
+    // The navigator IS the ingress: ingressHost/ingressPort/ingressSpkiPins/
+    // allowedPorts must never ride the control-API open body — the strict
+    // DTO rejects them as unknown keys, exactly like before the shared-DTO
+    // migration.
+    for (const extra of [
+      { ingressHost: "navigator.example" },
+      { ingressPort: 9444 },
+      { ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="] },
+      { allowedPorts: [443] },
+    ]) {
+      const r = OpenSessionDto.validate({ ...validBody, ...extra });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+    }
   });
 });
 
