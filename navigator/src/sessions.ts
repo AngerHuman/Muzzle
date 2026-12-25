@@ -2360,13 +2360,24 @@ export async function navigate(
     // its error page. The response event fired before the rejection carries
     // the real HTTP status and URL, so listen for the main-frame navigation
     // response and treat that exact shape as a successful error-page
-    // navigation instead of flattening it to generic navigator_error.
-    let capturedNavigation: { status: number; url: string } | undefined;
+    // navigation instead of flattening it to generic navigator_error. The
+    // listener also records (best-effort) whether the captured response is
+    // an attachment, for the 4xx/5xx attachment case handled below.
+    let capturedNavigation: { status: number; url: string; attachment: boolean } | undefined;
     const onResponse = (response: Response): void => {
       try {
         if (!response.request().isNavigationRequest()) return;
         if (response.frame() !== page.mainFrame()) return;
-        capturedNavigation = { status: response.status(), url: response.url() };
+        // Own try/catch around the header read: a headers() failure must not
+        // lose the status/URL capture or fail the navigation.
+        let attachment = false;
+        try {
+          const cd = response.headers()["content-disposition"];
+          attachment = typeof cd === "string" && /attachment/i.test(cd);
+        } catch {
+          // Best-effort header read - never let it fail navigation.
+        }
+        capturedNavigation = { status: response.status(), url: response.url(), attachment };
       } catch {
         // Best-effort listener — never let a status read fail navigation.
       }
@@ -2424,13 +2435,23 @@ export async function navigate(
       // exact captured-response shape as a successful error-page navigation
       // with the real status/URL.
       const message = err instanceof Error ? err.message : "";
+      const capturedErrorResponse =
+        capturedNavigation !== undefined && capturedNavigation.status >= 400;
       const emptyHttpError =
-        capturedNavigation !== undefined &&
-        capturedNavigation.status >= 400 &&
+        capturedErrorResponse &&
         (message.includes("NS_ERROR_NET_EMPTY_RESPONSE") ||
           message.includes("NS_ERROR_NET_ERROR_RESPONSE") ||
           message.includes("ERR_HTTP_RESPONSE_CODE_FAILURE"));
-      if (emptyHttpError) {
+      // 0.9.6: a 4xx/5xx response that IS an attachment (e.g. a 404 with
+      // Content-Disposition: attachment and an empty body) rejects goto with
+      // NS_BINDING_ABORTED and NO download event fires (the browser never
+      // starts a download for an error attachment). Treat that captured
+      // shape as a successful error-page navigation with the real status/URL
+      // and NO download descriptor (nothing was ingested, the ring buffer
+      // stays unchanged) instead of flattening it to generic navigator_error.
+      const attachmentErrorResponse =
+        capturedErrorResponse && capturedNavigation?.attachment === true;
+      if (emptyHttpError || attachmentErrorResponse) {
         httpStatus = capturedNavigation?.status;
         effectiveUrl = capturedNavigation?.url;
       } else {

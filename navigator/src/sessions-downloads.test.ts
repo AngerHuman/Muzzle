@@ -9,6 +9,12 @@
  *   an attachment) resolves as a SUCCESSFUL navigation carrying the
  *   metadata-only download descriptor (sanitized filename) instead of the
  *   generic navigator_error;
+ * - a 4xx/5xx ATTACHMENT response (goto rejecting with NS_BINDING_ABORTED,
+ *   no download event fires) resolves as a SUCCESSFUL navigation carrying
+ *   httpStatus and NO download descriptor (0.9.6 fix) - nothing is ingested
+ *   and the ring buffer stays empty; the negative scope (a captured 4xx
+ *   WITHOUT the attachment header) still throws the generic navigation
+ *   failed;
  * - a click-triggered download during act attaches the descriptor to the
  *   ActResult; a download firing asynchronously AFTER act returns lands in
  *   the session ring buffer (listDownloads / browser.downloads);
@@ -192,6 +198,8 @@ interface FakePageControls {
     onClick?: () => void;
   };
   handlers: Record<string, Array<(arg: unknown) => void>>;
+  /** The fake main frame (assigned by makeFakeBrowser); a navigation response event must carry it. */
+  mainFrame?: unknown;
 }
 
 function makeFakePageControls(overrides: Partial<FakePageControls> = {}): FakePageControls {
@@ -210,8 +218,10 @@ function makeFakeBrowser(controls: FakePageControls): Browser {
     url: () => controls.url,
     locator: () => ({}),
   };
+  controls.mainFrame = frame;
   const page = {
     frames: () => [frame],
+    mainFrame: () => frame,
     locator: (selector: string) => ({
       ariaSnapshot: async () => '- heading "Fake"',
       // aria-ref resolution for the click pre-check (inspectClickTarget) and
@@ -283,6 +293,21 @@ function fireAttachmentResponse(controls: FakePageControls, url: string): void {
   const response = {
     url: () => url,
     headers: () => ({ "content-disposition": 'attachment; filename="report.pdf"' }),
+  };
+  for (const cb of controls.handlers.response ?? []) cb(response);
+}
+
+/** Fire a Playwright-style main-frame navigation "response" event. */
+function fireNavigationResponse(
+  controls: FakePageControls,
+  init: { status: number; url: string; headers?: Record<string, string> },
+): void {
+  const response = {
+    url: () => init.url,
+    status: () => init.status,
+    headers: () => init.headers ?? {},
+    request: () => ({ isNavigationRequest: () => true }),
+    frame: () => controls.mainFrame,
   };
   for (const cb of controls.handlers.response ?? []) cb(response);
 }
@@ -372,6 +397,112 @@ describe("navigate with a download-triggering response", () => {
     await expect(navigate("bs_dl-nav-3", "https://example.com/x")).rejects.toThrow(
       "navigation failed",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// navigate: a 4xx/5xx ATTACHMENT response (0.9.6 fix) is a successful
+// error-page navigation carrying httpStatus and NO download descriptor -
+// the browser never starts a download for an error attachment (goto rejects
+// with NS_BINDING_ABORTED and no download event fires), so the result must
+// not flatten to the generic navigator_error and nothing is ingested.
+// ---------------------------------------------------------------------------
+
+describe("navigate with a 4xx/5xx attachment response", () => {
+  test("a 404 attachment rejecting goto with NS_BINDING_ABORTED resolves with httpStatus and no download", async () => {
+    const pageControls = makeFakePageControls();
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-err-att-1" }));
+    pageControls.gotoError = new Error("goto: NS_BINDING_ABORTED");
+    pageControls.onGoto = () =>
+      fireNavigationResponse(pageControls, {
+        status: 404,
+        url: "https://example.com/missing.bin",
+        headers: { "content-disposition": 'attachment; filename="missing.bin"' },
+      });
+
+    const result = await navigate("bs_dl-err-att-1", "https://example.com/missing.bin");
+    // A successful navigation carrying the captured status and URL.
+    expect(result.httpStatus).toBe(404);
+    expect(result.url).toBe("https://example.com/missing.bin");
+    expect(result.title).toBe("Fake");
+    // No download descriptor and nothing ingested: no download event fired,
+    // so the ring buffer and the artifact store stay empty.
+    expect(result.download).toBeUndefined();
+    expect(listDownloads("bs_dl-err-att-1")).toEqual([]);
+    expect(store.artifactCount("bs_dl-err-att-1")).toBe(0);
+    // The session stays healthy and usable for the next navigation.
+    pageControls.gotoError = null;
+    pageControls.onGoto = undefined;
+    const next = await navigate("bs_dl-err-att-1", "https://example.com/page");
+    expect(next.url).toBe("https://example.com/page");
+    expect(next.download).toBeUndefined();
+  });
+
+  for (const status of [403, 500]) {
+    test(`a ${status} attachment rejecting goto with NS_BINDING_ABORTED resolves with httpStatus ${status}`, async () => {
+      const pageControls = makeFakePageControls();
+      configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+      const sessionId = `bs_dl-err-att-${status}`;
+      await openSession(openInput({ sessionId }));
+      pageControls.gotoError = new Error("goto: NS_BINDING_ABORTED");
+      pageControls.onGoto = () =>
+        fireNavigationResponse(pageControls, {
+          status,
+          url: `https://example.com/err-${status}.bin`,
+          headers: { "content-disposition": 'attachment; filename="err.bin"' },
+        });
+
+      const result = await navigate(sessionId, `https://example.com/err-${status}.bin`);
+      expect(result.httpStatus).toBe(status);
+      expect(result.url).toBe(`https://example.com/err-${status}.bin`);
+      expect(result.download).toBeUndefined();
+      expect(listDownloads(sessionId)).toEqual([]);
+    });
+  }
+
+  test("a captured 404 WITHOUT the attachment header still throws the generic navigation failed", async () => {
+    // Negative scope pin: the 4xx/5xx attachment branch requires the
+    // Content-Disposition attachment header - a plain error response whose
+    // goto rejects with an unrecognized error keeps the fail-closed generic
+    // NavigatorError("navigation failed").
+    const pageControls = makeFakePageControls();
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-err-att-neg" }));
+    pageControls.gotoError = new Error("goto: NS_BINDING_ABORTED");
+    pageControls.onGoto = () =>
+      fireNavigationResponse(pageControls, {
+        status: 404,
+        url: "https://example.com/missing-page",
+        headers: { "content-type": "text/html" },
+      });
+
+    await expect(navigate("bs_dl-err-att-neg", "https://example.com/missing-page")).rejects.toThrow(
+      "navigation failed",
+    );
+    expect(listDownloads("bs_dl-err-att-neg")).toEqual([]);
+  });
+
+  test("a captured 404 attachment with the empty-response error still resolves with httpStatus (no download wait)", async () => {
+    // The pre-existing empty-body error-page path and the new attachment
+    // path compose: either captured shape resolves with the status, and the
+    // attachment shape never waits for a download event.
+    const pageControls = makeFakePageControls();
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-err-att-empty" }));
+    pageControls.gotoError = new Error("goto: NS_ERROR_NET_EMPTY_RESPONSE");
+    pageControls.onGoto = () =>
+      fireNavigationResponse(pageControls, {
+        status: 404,
+        url: "https://example.com/empty-att.bin",
+        headers: { "content-disposition": 'attachment; filename="empty-att.bin"' },
+      });
+
+    const result = await navigate("bs_dl-err-att-empty", "https://example.com/empty-att.bin");
+    expect(result.httpStatus).toBe(404);
+    expect(result.url).toBe("https://example.com/empty-att.bin");
+    expect(result.download).toBeUndefined();
+    expect(listDownloads("bs_dl-err-att-empty")).toEqual([]);
   });
 });
 
