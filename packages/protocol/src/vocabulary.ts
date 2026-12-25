@@ -393,6 +393,71 @@ export const MAX_ARGS = 128;
 /** The default exclave mTLS TCP port (server and embedded client agree). */
 export const DEFAULT_EXCLAVE_TCP_PORT = 8443;
 
+// --- local default port set (F28: one SSOT for server, web, scripts, compose, e2e) -------------
+
+/** Default Hub HTTP API port (server `port`, compose `MUZZLE_HTTP_PORT`, Vite `MUZZLE_URL`). */
+export const DEFAULT_API_PORT = 8081;
+/** Default navigator egress ingress port, in-container (TLS :9444 the exclave dials). */
+export const DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT = 9444;
+
+// --- e2e port overlay set (F28: browser e2e suite publishes on these host ports) -----------------
+
+/** E2E override: Hub HTTP API published host port. */
+export const E2E_API_PORT = 18081;
+/** E2E override: exclave TCP published host port. */
+export const E2E_EXCLAVE_TCP_PORT = 18443;
+/** E2E override: navigator egress ingress published host port (in-container stays 9444). */
+export const E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT = 19444;
+
+// --- navigator (Camoucat+Firefox) memory contract (F28) -------------------------------------------
+
+/**
+ * Worst-case memory one Camoucat+Firefox browser session may consume.
+ * The compose navigator `mem_limit` is derived from this: see
+ * `navigatorMemoryBytes` below. 2 GB worst case (1-1.5 GB typical).
+ */
+export const BROWSER_SESSION_MEMORY_BYTES = 2 * 1024 * 1024 * 1024;
+/**
+ * Runtime headroom added on top of the per-session budget when sizing the
+ * navigator `mem_limit` (supervisor, Playwright, Xvfb, tmpfs pressure).
+ */
+export const BROWSER_RUNTIME_HEADROOM_BYTES = 2 * 1024 * 1024 * 1024;
+/** Default global cap on concurrent browser sessions (`MUZZLE_BROWSER_MAX_SESSIONS`). */
+export const DEFAULT_BROWSER_MAX_SESSIONS = 2;
+/** Navigator `/dev/shm` size: Firefox's default 64m causes tab crashes. */
+export const BROWSER_SHM_SIZE_BYTES = 1024 * 1024 * 1024;
+/** Navigator PID cap: bounds process count (Firefox spawns many; fork-bomb guard). */
+export const BROWSER_PIDS_LIMIT = 512;
+
+/**
+ * Derives the navigator container `mem_limit` (in bytes) from the global
+ * browser session cap using the documented formula:
+ *   worst-case 2 GB per session x cap + 2 GB runtime headroom.
+ * Default cap 2 => 6 GB; cap 3 => 8 GB. Operators raising
+ * `MUZZLE_BROWSER_MAX_SESSIONS` MUST raise the compose `mem_limit`
+ * accordingly (or set `MUZZLE_NAVIGATOR_MEM_LIMIT` explicitly) or the
+ * kernel OOM-kills the navigator and every session at once.
+ */
+export function navigatorMemoryBytes(maxSessions: number): number {
+  return maxSessions * BROWSER_SESSION_MEMORY_BYTES + BROWSER_RUNTIME_HEADROOM_BYTES;
+}
+
+/**
+ * Formats a byte count as a Docker memory string (e.g. `6g`, `512m`).
+ * Uses the largest exact unit (g, then m, then k) so the compose file stays
+ * readable; non-exact values fall back to plain bytes.
+ */
+export function formatDockerMemory(bytes: number): string {
+  if (bytes <= 0) return "0";
+  const gib = 1024 * 1024 * 1024;
+  const mib = 1024 * 1024;
+  const kib = 1024;
+  if (bytes % gib === 0) return `${bytes / gib}g`;
+  if (bytes % mib === 0) return `${bytes / mib}m`;
+  if (bytes % kib === 0) return `${bytes / kib}k`;
+  return String(bytes);
+}
+
 // --- presence markers ----------------------------------------------------------------------------
 
 /** A field is present upstream; the value itself never crosses the wire. */

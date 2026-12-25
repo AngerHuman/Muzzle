@@ -1,12 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BROWSER_PIDS_LIMIT,
+  BROWSER_RUNTIME_HEADROOM_BYTES,
+  BROWSER_SESSION_MEMORY_BYTES,
+  BROWSER_SHM_SIZE_BYTES,
+  DEFAULT_API_PORT,
+  DEFAULT_BROWSER_MAX_SESSIONS,
+  DEFAULT_EXCLAVE_TCP_PORT,
+  DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
   DENIED_INJECT_ENV_NAMES,
   DENIED_INJECT_ENV_PREFIXES,
+  E2E_API_PORT,
+  E2E_EXCLAVE_TCP_PORT,
+  E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT,
   ENV_VAR_RE,
+  formatDockerMemory,
   isAllowedInjectEnvVar,
   isDeniedInjectEnvVar,
   MAX_INJECT_ENV_FIELDS,
   MAX_PRODUCT_VERSION_LENGTH,
+  navigatorMemoryBytes,
   PRODUCT_VERSION_RE,
 } from "./vocabulary";
 
@@ -100,5 +113,74 @@ describe("product version shape", () => {
 
   test("caps a product version at 64 characters", () => {
     expect(MAX_PRODUCT_VERSION_LENGTH).toBe(64);
+  });
+});
+
+/**
+ * F28: the shared local/e2e port sets and the navigator memory formula are the
+ * single source of truth for the server config, compose file, web dev server,
+ * pairing script and e2e harness — these tests pin the values so they cannot
+ * drift silently.
+ */
+
+describe("shared port defaults (F28)", () => {
+  test("local default port set", () => {
+    expect(DEFAULT_API_PORT).toBe(8081);
+    expect(DEFAULT_EXCLAVE_TCP_PORT).toBe(8443);
+    expect(DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT).toBe(9444);
+  });
+
+  test("e2e override port set", () => {
+    expect(E2E_API_PORT).toBe(18081);
+    expect(E2E_EXCLAVE_TCP_PORT).toBe(18443);
+    expect(E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT).toBe(19444);
+  });
+
+  test("e2e ports do not collide with local defaults", () => {
+    const local = new Set([
+      DEFAULT_API_PORT,
+      DEFAULT_EXCLAVE_TCP_PORT,
+      DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
+    ]);
+    for (const p of [E2E_API_PORT, E2E_EXCLAVE_TCP_PORT, E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT]) {
+      expect(local.has(p)).toBe(false);
+    }
+  });
+});
+
+describe("navigator memory formula (F28)", () => {
+  test("constant sanity", () => {
+    expect(BROWSER_SESSION_MEMORY_BYTES).toBe(2 * 1024 * 1024 * 1024);
+    expect(BROWSER_RUNTIME_HEADROOM_BYTES).toBe(2 * 1024 * 1024 * 1024);
+    expect(DEFAULT_BROWSER_MAX_SESSIONS).toBe(2);
+    expect(BROWSER_SHM_SIZE_BYTES).toBe(1024 * 1024 * 1024);
+    expect(BROWSER_PIDS_LIMIT).toBe(512);
+  });
+
+  test("default cap 2 => 6 GB", () => {
+    expect(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS)).toBe(6 * 1024 * 1024 * 1024);
+    expect(formatDockerMemory(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS))).toBe("6g");
+  });
+
+  test("raised cap 3 => 8 GB", () => {
+    expect(navigatorMemoryBytes(3)).toBe(8 * 1024 * 1024 * 1024);
+    expect(formatDockerMemory(navigatorMemoryBytes(3))).toBe("8g");
+  });
+
+  test("cap 1 => 4 GB, cap 4 => 10 GB", () => {
+    expect(formatDockerMemory(navigatorMemoryBytes(1))).toBe("4g");
+    expect(formatDockerMemory(navigatorMemoryBytes(4))).toBe("10g");
+  });
+
+  test("formatDockerMemory picks the largest exact unit", () => {
+    expect(formatDockerMemory(6 * 1024 * 1024 * 1024)).toBe("6g");
+    expect(formatDockerMemory(512 * 1024 * 1024)).toBe("512m");
+    expect(formatDockerMemory(256 * 1024)).toBe("256k");
+    expect(formatDockerMemory(1536 * 1024 * 1024)).toBe("1536m");
+    expect(formatDockerMemory(0)).toBe("0");
+  });
+
+  test("shm size formats as 1gb for compose", () => {
+    expect(formatDockerMemory(BROWSER_SHM_SIZE_BYTES)).toBe("1g");
   });
 });
