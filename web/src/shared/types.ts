@@ -90,6 +90,7 @@ export {
   MAX_SCOPE_LENGTH as MAX_SCOPE_ITEM_LENGTH,
   MAX_URI_BYTES,
   MAX_URIS,
+  SOURCE_ENV_NAME_RE,
 } from "@muzzle/protocol/vocabulary";
 // Imported above and re-exported for consumers of `web/src/shared/types`.
 export {

@@ -66,6 +66,21 @@ function renderDialog(
   );
 }
 
+function modeButton(label: string): HTMLButtonElement {
+  const button = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+  ).find((entry) => entry.textContent?.includes(label));
+  if (!button) throw new Error(`no mode button "${label}"`);
+  return button;
+}
+
+async function clickMode(label: string): Promise<void> {
+  await act(async () => {
+    modeButton(label).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
 describe("EditSourceDialog", () => {
   test("starts from the row's current name and patches only that name", async () => {
     const calls = stubFetch();
@@ -207,5 +222,63 @@ describe("EditSourceDialog", () => {
 
     expect(calls).toHaveLength(0);
     expect(closed).toBe(1);
+  });
+
+  test("toggling each mode flips aria-pressed and rides in the patch payload", async () => {
+    const calls = stubFetch();
+    const { container } = renderDialog();
+
+    // The row's stored modes: plain off, inject on, rest off.
+    expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("false");
+    expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("true");
+    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("false");
+
+    await clickMode("Plain");
+    await clickMode("Inject");
+    await clickMode("REST");
+
+    expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("true");
+    expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("false");
+    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("true");
+
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "/api/sources/src_1",
+      method: "PATCH",
+      body: { defaultModes: { plain: true, inject: false, rest: true } },
+    });
+  });
+
+  test("toggling a mode clears a shown validation error", async () => {
+    stubFetch();
+    const { container } = renderDialog();
+
+    type("#source-rename", "Not_Valid");
+    await submitFormAsync(container);
+    expect(document.querySelector(".form-error")?.textContent).toContain("lowercase letters");
+
+    await clickMode("REST");
+    expect(document.querySelector(".form-error")?.textContent ?? "").toBe("");
+  });
+
+  test("the plain warning callout hides again when plain is toggled off", async () => {
+    stubFetch();
+    renderDialog();
+
+    await clickMode("Plain");
+    expect(document.querySelector(".callout")?.textContent).toContain("Plain access is dangerous");
+
+    await clickMode("Plain");
+    expect(document.querySelector(".callout")).toBeNull();
+  });
+
+  test("renders the edit-flow hint text under the picker", () => {
+    stubFetch();
+    renderDialog();
+    expect(document.querySelector(".field--modes .field__hint")?.textContent).toContain(
+      "Applied to newly imported items only. Existing secrets keep their current modes.",
+    );
   });
 });

@@ -1,13 +1,13 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, createSource, syncSource } from "../api";
-import { Icon } from "../icons";
 import {
   DEFAULT_SOURCE_MODES,
-  SECRET_MODE_OPTIONS,
   type SecretModes,
+  SOURCE_ENV_NAME_RE,
   type SourceKindDescriptor,
 } from "../shared/types";
 import { Button } from "./Button";
+import { ModesFieldset, SOURCE_PLAIN_WARNING } from "./ModesFieldset";
 import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
 
@@ -102,6 +102,11 @@ export function AddSourceDialog({
     if (error) setError(null);
   };
 
+  const toggleMode = (mode: keyof SecretModes) => {
+    setModes((current) => ({ ...current, [mode]: !current[mode] }));
+    if (error) setError(null);
+  };
+
   /** Validation and payload construction in one place, so they cannot drift. */
   const validate = (): { error: string | null; config: Record<string, unknown> } => {
     const config: Record<string, unknown> = {};
@@ -137,32 +142,77 @@ export function AddSourceDialog({
       }
     }
 
+    // Descriptor-driven, mirroring the server's readField per type so the
+    // console rejects what the server would reject. The HTML controls
+    // (maxLength, select options) are UX hints only — this loop is the submit
+    // gate; the server remains the authoritative validator.
     for (const field of activeKind.config.fields) {
       const rawValue = values[field.name] ?? "";
       const raw = rawValue.trim();
       if (field.required && raw === "") return { error: `${field.label} is required.`, config };
       if (raw === "") continue;
 
-      if (field.type === "int") {
-        const number = Number(raw);
-        const outOfRange =
-          (field.min !== undefined && number < field.min) ||
-          (field.max !== undefined && number > field.max);
-        if (!Number.isSafeInteger(number) || outOfRange) {
-          const bounds =
-            field.min !== undefined && field.max !== undefined
-              ? ` between ${field.min} and ${field.max}`
-              : "";
-          return { error: `${field.label} must be a whole number${bounds}.`, config };
+      switch (field.type) {
+        case "int": {
+          const number = Number(raw);
+          const outOfRange =
+            (field.min !== undefined && number < field.min) ||
+            (field.max !== undefined && number > field.max);
+          if (!Number.isSafeInteger(number) || outOfRange) {
+            const bounds =
+              field.min !== undefined && field.max !== undefined
+                ? ` between ${field.min} and ${field.max}`
+                : "";
+            return { error: `${field.label} must be a whole number${bounds}.`, config };
+          }
+          config[field.name] = number;
+          break;
         }
-        config[field.name] = number;
-      } else if (field.type === "email") {
-        if (!raw.includes("@"))
-          return { error: `${field.label} must be a valid email address.`, config };
-        config[field.name] = raw; // the server trims email
-      } else {
-        // secret/string/env: the server stores these verbatim, so never trim.
-        config[field.name] = rawValue;
+        case "email": {
+          // The server checks the value it receives — the console sends the
+          // trimmed email — against `maxLength ?? 255`.
+          const maxLength = field.maxLength ?? 255;
+          if (!raw.includes("@")) {
+            return { error: `${field.label} must be a valid email address.`, config };
+          }
+          if (raw.length > maxLength) {
+            return { error: `${field.label} must be at most ${maxLength} characters.`, config };
+          }
+          config[field.name] = raw; // the server trims email
+          break;
+        }
+        case "env": {
+          // Verbatim, like the server: env values are stored untrimmed, so the
+          // shared source-env rule is tested against the raw value.
+          if (!SOURCE_ENV_NAME_RE.test(rawValue)) {
+            return { error: `${field.label} must be an environment variable name.`, config };
+          }
+          config[field.name] = rawValue;
+          break;
+        }
+        case "enum": {
+          // Membership is checked against the descriptor, not the rendered
+          // options, so a crafted/DOM-injected value is refused here too.
+          const allowed = field.values;
+          if (allowed !== undefined && !allowed.includes(rawValue)) {
+            return { error: `${field.label} must be one of: ${allowed.join(", ")}.`, config };
+          }
+          config[field.name] = rawValue;
+          break;
+        }
+        case "secret":
+        case "string": {
+          // Verbatim, like the server: never trim; maxLength is enforced on
+          // the exact value that is sent.
+          if (field.maxLength !== undefined && rawValue.length > field.maxLength) {
+            return {
+              error: `${field.label} must be at most ${field.maxLength} characters.`,
+              config,
+            };
+          }
+          config[field.name] = rawValue;
+          break;
+        }
       }
     }
 
@@ -397,44 +447,12 @@ export function AddSourceDialog({
 
           {hint ? <span className="field__hint">{hint}</span> : null}
 
-          <fieldset className="field field--modes">
-            <legend className="field__label">Default access modes</legend>
-            <div className="mode-picker">
-              {SECRET_MODE_OPTIONS.map((option) => (
-                <button
-                  className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
-                  type="button"
-                  key={option.key}
-                  onClick={() => {
-                    setModes((current) => ({ ...current, [option.key]: !current[option.key] }));
-                    if (error) setError(null);
-                  }}
-                  aria-pressed={modes[option.key]}
-                >
-                  <span className="mode-picker__mark">
-                    {modes[option.key] ? <Icon name="check" size={12} /> : null}
-                  </span>
-                  <span className="mode-picker__copy">
-                    <strong>{option.label}</strong>
-                    <span>{option.description}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
-            <span className="field__hint">
-              Applied to the items imported from this source. Set before the first import runs.
-            </span>
-          </fieldset>
-
-          {modes.plain ? (
-            <div className="callout">
-              <Icon name="alert" size={17} />
-              <p>
-                <strong>Plain access is dangerous.</strong> Items imported from this source will be
-                readable in the clear by any agent holding their key. Prefer <code>inject</code>.
-              </p>
-            </div>
-          ) : null}
+          <ModesFieldset
+            modes={modes}
+            onToggleMode={toggleMode}
+            hint="Applied to the items imported from this source. Set before the first import runs."
+            plainWarning={SOURCE_PLAIN_WARNING}
+          />
         </>
       )}
     </DialogShell>

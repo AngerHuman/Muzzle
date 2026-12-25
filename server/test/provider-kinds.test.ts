@@ -692,3 +692,28 @@ describe("an enum config field", () => {
     expect(() => validateConfig(schema, { note: "too long" })).toThrow(/at most 4/u);
   });
 });
+
+describe("an env config field", () => {
+  test("accepts 128 chars, rejects 129, and stores the value verbatim", () => {
+    const schema = {
+      fields: [{ name: "tokenEnv", type: "env", required: true, label: "Token env" }],
+      together: [],
+      atLeastOneOf: [],
+    } as const satisfies ConfigSchema;
+
+    // The shared protocol rule (SOURCE_ENV_NAME_RE): same alphabet as the
+    // inject rule, capped at 128 chars for the bounded config column.
+    expect(validateConfig(schema, { tokenEnv: "A".repeat(128) })).toEqual({
+      tokenEnv: "A".repeat(128),
+    });
+    expect(() => validateConfig(schema, { tokenEnv: "A".repeat(129) })).toThrow(
+      /must be an environment variable name/u,
+    );
+    // Verbatim, like the server stores it: no trim, so surrounding spaces are
+    // rejected rather than silently cleaned.
+    expect(() => validateConfig(schema, { tokenEnv: " TOKEN " })).toThrow(
+      /must be an environment variable name/u,
+    );
+    expect(validateConfig(schema, { tokenEnv: "MY_TOKEN" })).toEqual({ tokenEnv: "MY_TOKEN" });
+  });
+});
