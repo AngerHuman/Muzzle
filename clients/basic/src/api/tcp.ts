@@ -59,6 +59,7 @@ import {
   Api,
   ApiRateLimitedError,
   ApiTransportError,
+  ApiUnsupportedMethodError,
   assertValidField,
   type BrowserActActionStatus,
   type BrowserAction,
@@ -761,7 +762,7 @@ export class TcpApi extends Api implements UpdateTransport {
     // better (no round-trip, no ambiguity).
     const capabilities = this.session.capabilities();
     if (!capabilities.includes(method)) {
-      return Promise.reject(new Error(`muzzle: server does not support ${method}`));
+      return Promise.reject(new ApiUnsupportedMethodError(method));
     }
 
     const limits = this.session.limits();
