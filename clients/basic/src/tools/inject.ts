@@ -86,9 +86,15 @@ interface CappedOutput {
  */
 export class InjectSecretTool extends Tool {
   name = "inject_secret";
+  override readonly annotations = {
+    title: "Run command with secret env",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  } as const;
   description =
-    "Execute a command with secret fields injected into environment variables; redacts the sensitive fields from stdout/stderr. " +
-    `\`env\` maps env var names to fields of ONE secret, e.g. {USER: "username", PASS: "password"} (text/note: {TOKEN: "value"}), up to ${MAX_INJECT_ENV_FIELDS} entries, revealed atomically. ` +
+    "Execute a command with fields of ONE secret injected into environment variables, redacting the sensitive fields from stdout/stderr. " +
     "Args are passed to the process directly — no shell, so $VAR does not expand; " +
     'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (env names must be identifiers; loader, shell, interpreter and proxy names such as LD_*, PATH or NODE_OPTIONS are refused)';
   inputSchema = {
@@ -120,6 +126,7 @@ export class InjectSecretTool extends Tool {
       },
     },
     required: ["key", "env", "command"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {

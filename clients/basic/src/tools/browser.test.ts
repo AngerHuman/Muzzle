@@ -362,12 +362,37 @@ describe("browser_navigate", () => {
     ]);
   });
 
-  test("0.9.2: rejects snapshotMode without includeSnapshot before any Hub call", async () => {
+  test("0.9.7: snapshotMode without includeSnapshot normalizes to includeSnapshot: true", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/login",
+      snapshotMode: "compact",
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserNavigate",
+        args: [
+          "sess-1",
+          "https://example.com/login",
+          { includeSnapshot: true, snapshotMode: "compact" },
+        ],
+      },
+    ]);
+  });
+
+  test("0.9.7: rejects snapshotMode with an explicit includeSnapshot: false before any Hub call", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserNavigateTool(api);
     await expect(
-      tool.execute({ sessionId: "sess-1", url: "https://example.com/", snapshotMode: "compact" }),
-    ).rejects.toThrow("snapshotMode requires includeSnapshot: true");
+      tool.execute({
+        sessionId: "sess-1",
+        url: "https://example.com/",
+        includeSnapshot: false,
+        snapshotMode: "compact",
+      }),
+    ).rejects.toThrow("snapshotMode cannot be combined with includeSnapshot: false");
     await expect(
       tool.execute({
         sessionId: "sess-1",
@@ -726,19 +751,57 @@ describe("browser_act", () => {
     });
   });
 
-  test("0.9.2: rejects snapshotMode without includeSnapshot before any Hub call", async () => {
+  test("0.9.7: snapshotMode without includeSnapshot normalizes to includeSnapshot: true (single and batch)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e5",
+      snapshotMode: "full",
+    });
+    expect(api.calls[0]).toEqual({
+      method: "browserAct",
+      args: ["sess-1", { action: "click", ref: "e5", includeSnapshot: true, snapshotMode: "full" }],
+    });
+    await tool.execute({
+      sessionId: "sess-1",
+      actions: [{ action: "click", ref: "e5" }],
+      snapshotMode: "compact",
+    });
+    expect(api.calls[1]).toEqual({
+      method: "browserAct",
+      args: [
+        "sess-1",
+        {
+          actions: [{ action: "click", ref: "e5" }],
+          includeSnapshot: true,
+          snapshotMode: "compact",
+        },
+      ],
+    });
+  });
+
+  test("0.9.7: rejects snapshotMode with an explicit includeSnapshot: false before any Hub call", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserActTool(api);
     await expect(
-      tool.execute({ sessionId: "sess-1", action: "click", ref: "e5", snapshotMode: "full" }),
-    ).rejects.toThrow("snapshotMode requires includeSnapshot: true");
+      tool.execute({
+        sessionId: "sess-1",
+        action: "click",
+        ref: "e5",
+        includeSnapshot: false,
+        snapshotMode: "full",
+      }),
+    ).rejects.toThrow("snapshotMode cannot be combined with includeSnapshot: false");
     await expect(
       tool.execute({
         sessionId: "sess-1",
         actions: [{ action: "click", ref: "e5" }],
+        includeSnapshot: false,
         snapshotMode: "compact",
       }),
-    ).rejects.toThrow("snapshotMode requires includeSnapshot: true");
+    ).rejects.toThrow("snapshotMode cannot be combined with includeSnapshot: false");
     expect(api.calls).toEqual([]);
   });
 

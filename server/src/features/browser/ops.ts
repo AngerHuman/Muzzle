@@ -33,6 +33,7 @@ import {
   BrowserSnapshotFieldsDto,
   MAX_BATCH_ACTIONS,
   MAX_SNAPSHOT_DEPTH,
+  normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
@@ -712,8 +713,11 @@ function buildMethods(
     "browser.navigate": async (_db, ctx) => {
       const params = NavigateParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
+      // snapshot — normalize to includeSnapshot: true so the mode reaches
+      // the navigator capture (an explicit false + mode was rejected above).
       const { sessionId, url, waitUntil, includeSnapshot, snapshotMode, includeScreenshot } =
-        params.value;
+        normalizeSnapshotCompanion(params.value);
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       // Hub-side shape check BEFORE the navigator ever sees the URL: a
@@ -841,6 +845,9 @@ function buildMethods(
     "browser.act": async (_db, ctx) => {
       const params = ActParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
+      // snapshot — normalize to includeSnapshot: true so the mode reaches
+      // the navigator capture (an explicit false + mode was rejected above).
       const {
         sessionId,
         action,
@@ -853,7 +860,7 @@ function buildMethods(
         includeSnapshot,
         snapshotMode,
         includeScreenshot,
-      } = params.value;
+      } = normalizeSnapshotCompanion(params.value);
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       // Navigator file download support: same direct-media gate as navigate —

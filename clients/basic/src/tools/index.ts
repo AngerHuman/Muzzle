@@ -1,10 +1,32 @@
 import type { Api } from "../api";
 
+/**
+ * Standard MCP tool annotations (spec 2025-06-18). All hints are optional in
+ * the spec; every Muzzle tool sets them explicitly so clients never fall back
+ * to the spec defaults (readOnlyHint false, destructiveHint true,
+ * idempotentHint false, openWorldHint true).
+ */
+export interface ToolAnnotations {
+  /** Human-readable title for clients that display one. */
+  title?: string;
+  /** The tool does not modify its environment. */
+  readOnlyHint?: boolean;
+  /** The tool may perform destructive updates (only meaningful when not read-only). */
+  destructiveHint?: boolean;
+  /** Repeated calls with the same arguments have no additional effect. */
+  idempotentHint?: boolean;
+  /** The tool interacts with external entities outside the Muzzle session. */
+  openWorldHint?: boolean;
+}
+
 export abstract class Tool {
   abstract name: string;
   abstract description: string;
 
   abstract inputSchema: object;
+
+  /** MCP annotations advertised in tools/list; omitted when undefined. */
+  readonly annotations?: ToolAnnotations;
 
   // Input validation is NOT derived from inputSchema: each tool validates its
   // input with its own @muzzle/validator DTO (AGENTS.md) inside execute();
@@ -29,10 +51,16 @@ export abstract class Tool {
   }
 
   toJSON() {
+    // 0.9.7 decision: NO outputSchema. The result shapes are large,
+    // conditional (snapshot/screenshot/download fields ride only when
+    // requested) and versioned; advertising them would bloat tools/list —
+    // the exact budget this release cuts — while MCP clients rarely
+    // validate outputs. Deferred; revisit if a client needs it.
     return {
       name: this.name,
       description: this.description,
       inputSchema: this.inputSchema,
+      ...(this.annotations !== undefined ? { annotations: this.annotations } : {}),
     };
   }
 }

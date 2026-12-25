@@ -34,6 +34,13 @@ class ListPagingDto extends Validator {
  */
 export class ListSecretsTool extends Tool {
   name = "list_secrets";
+  override readonly annotations = {
+    title: "List secrets",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   description =
     "List available secrets with type, modes, field presence markers, the non-secret note (e.g. host URL) and login URIs (never values or sizes). " +
     `Returns {secrets, total, truncated}: page with limit (1-${MAX_LIST_ENTRIES}) / offset for large vaults, ` +
@@ -53,6 +60,7 @@ export class ListSecretsTool extends Tool {
         description: "Rows to skip, sorted by key; the server clamps negatives to 0",
       },
     },
+    additionalProperties: false,
   };
 
   async execute(input?: unknown) {

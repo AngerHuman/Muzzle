@@ -168,11 +168,13 @@ export const BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE =
 
 /**
  * The companion-rule failure message for `snapshotMode` on navigate/act:
- * the mode only means something when a snapshot is actually requested, so
- * the rule fails closed (consistent with the act companion rule).
+ * an explicit `includeSnapshot: false` together with `snapshotMode` is
+ * contradictory (the mode would have nothing to compact), so the rule fails
+ * closed on that combination. A mode with the flag OMITTED is accepted and
+ * normalized to `includeSnapshot: true` (see normalizeSnapshotCompanion).
  */
 export const BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE =
-  "snapshotMode requires includeSnapshot: true";
+  "snapshotMode cannot be combined with includeSnapshot: false (omit includeSnapshot or pass true)";
 
 /** Absolute cap for the optional snapshot `maxDepth` (bounded wire shape). */
 export const MAX_SNAPSHOT_DEPTH = 32;
@@ -180,13 +182,36 @@ export const BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE = `maxDepth must be an integer b
 
 /**
  * The `snapshotMode` companion rule (domain logic on top of the DTO shapes,
- * shared by every surface through the @ValidateBy below): `snapshotMode` is
- * only meaningful together with `includeSnapshot: true`. Raw values are
- * compared by presence only - type/shape errors are the field-level
- * decorators' job.
+ * shared by every surface through the @ValidateBy below). Policy:
+ * - `snapshotMode` with `includeSnapshot` OMITTED is accepted — the mode
+ *   implies the snapshot, and every surface normalizes the omission to
+ *   `includeSnapshot: true` via normalizeSnapshotCompanion below;
+ * - `snapshotMode` with an explicit `includeSnapshot: false` is
+ *   contradictory and rejected (fail-closed, consistent with the act
+ *   companion rule).
+ * Raw values are compared by presence only - type/shape errors are the
+ * field-level decorators' job.
  */
 export function snapshotModeCompanionOk(raw: Record<string, unknown>): boolean {
-  return raw.snapshotMode === undefined || raw.includeSnapshot === true;
+  return raw.snapshotMode === undefined || raw.includeSnapshot !== false;
+}
+
+/**
+ * Post-validation normalization shared by every surface (the exclave
+ * client's MCP tool input, the Hub's op params and the navigator's
+ * control-API body): a `snapshotMode` whose `includeSnapshot` was omitted
+ * implies the snapshot, so the normalized value carries
+ * `includeSnapshot: true` and the mode actually reaches the capture. An
+ * explicit `includeSnapshot: false` never reaches this helper (the
+ * companion rule rejected it); an explicit `true` passes through unchanged.
+ */
+export function normalizeSnapshotCompanion<
+  T extends { includeSnapshot?: boolean; snapshotMode?: BrowserSnapshotMode },
+>(value: T): T {
+  if (value.snapshotMode !== undefined && value.includeSnapshot === undefined) {
+    return { ...value, includeSnapshot: true } as T;
+  }
+  return value;
 }
 
 /**
@@ -235,7 +260,8 @@ export class BrowserSnapshotFieldsDto extends Validator {
  * snapshot failure never fails the navigation — the result carries a
  * structured omission reason instead) - plus the 0.9.2 optional
  * `snapshotMode` for that included capture ("full" default / "compact" /
- * "interactive", companion-ruled to require includeSnapshot: true) - plus
+ * "interactive"; the mode implies the snapshot — an omitted includeSnapshot
+ * is normalized to true, an explicit false with the mode is rejected) - plus
  * the 0.9.3 opt-in `includeScreenshot` (a bounded inline JPEG rides in the
  * result; a capture problem never fails the navigation). Every surface (the exclave client's
  * MCP tool input, the Hub's `browser.navigate` op params and the navigator's
@@ -271,13 +297,15 @@ export class BrowserNavigateFieldsDto extends Validator {
   includeScreenshot?: boolean;
 
   /**
-   * Optional snapshot mode for the opt-in includeSnapshot capture (0.9.2):
-   * "full" (default), "compact" or "interactive". Companion rule: only
-   * meaningful with includeSnapshot: true - enforced by the @ValidateBy
-   * predicate (top of the stack, runs last in the bottom-up order), so a
-   * mode without includeSnapshot fails closed with
-   * BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE. maxDepth is deliberately
-   * NOT offered here (agents needing depth limits call browser_snapshot).
+   * Optional snapshot mode for the includeSnapshot capture (0.9.2):
+   * "full" (default), "compact" or "interactive". Companion rule: the mode
+   * implies the snapshot — with includeSnapshot omitted every surface
+   * normalizes it to true (normalizeSnapshotCompanion); an explicit
+   * includeSnapshot: false together with the mode is contradictory and
+   * rejected by the @ValidateBy predicate (top of the stack, runs last in
+   * the bottom-up order) with BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE.
+   * maxDepth is deliberately NOT offered here (agents needing depth limits
+   * call browser_snapshot).
    */
   @ValidateBy({
     name: "snapshotModeCompanion",
@@ -525,7 +553,9 @@ export function actModeOk(raw: Record<string, unknown>): boolean {
  * or a BATCH (`actions[]`, mutually exclusive with the single-action fields),
  * plus the opt-in `includeSnapshot` (default false) that makes the post-op
  * snapshot ride in the result, plus the 0.9.2 optional `snapshotMode` for
- * that included capture (companion-ruled to require includeSnapshot: true),
+ * that included capture (the mode implies the snapshot — an omitted
+ * includeSnapshot is normalized to true, an explicit false with the mode is
+ * rejected),
  * plus the 0.9.3 opt-in `includeScreenshot` (one bounded inline JPEG capture
  * after the final action; a capture problem never fails the action). Every surface (the exclave client's MCP tool
  * input, the Hub's `browser.act` op params and the navigator's control-API
@@ -588,10 +618,12 @@ export class BrowserActInputDto extends BrowserActCompanionFieldsDto {
   includeScreenshot?: boolean;
 
   /**
-   * Optional snapshot mode for the opt-in includeSnapshot capture (0.9.2):
+   * Optional snapshot mode for the includeSnapshot capture (0.9.2):
    * "full" (default), "compact" or "interactive". Same companion rule as
-   * browser_navigate: only meaningful with includeSnapshot: true, enforced
-   * fail-closed by the @ValidateBy predicate. Works in both single-action
+   * browser_navigate: the mode implies the snapshot (omitted includeSnapshot
+   * is normalized to true by every surface via normalizeSnapshotCompanion;
+   * an explicit includeSnapshot: false with the mode is rejected
+   * fail-closed by the @ValidateBy predicate). Works in both single-action
    * and batched mode (snapshotMode is not one of the mutually-exclusive
    * single-action fields). maxDepth is deliberately NOT offered here.
    */

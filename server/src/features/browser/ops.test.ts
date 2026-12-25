@@ -173,13 +173,36 @@ describe("browser.navigate snapshotMode (0.9.2)", () => {
     ]);
   });
 
-  test("rejects snapshotMode without includeSnapshot (companion rule) with bad_request", async () => {
+  test("0.9.7: normalizes snapshotMode without includeSnapshot to includeSnapshot: true", async () => {
     const calls: NavigatorCall[] = [];
     const handler = makeHandler(calls);
     const peer = makePeer();
     await call(handler, peer, "browser.navigate", {
       sessionId: SESSION_ID,
       url: "https://example.com/",
+      snapshotMode: "interactive",
+    });
+    expect(lastFrame(peer).type).toBe("ok");
+    expect(calls).toEqual([
+      {
+        method: "navigate",
+        args: [
+          SESSION_ID,
+          "https://example.com/",
+          { includeSnapshot: true, snapshotMode: "interactive" },
+        ],
+      },
+    ]);
+  });
+
+  test("rejects snapshotMode with an explicit includeSnapshot: false with bad_request", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.navigate", {
+      sessionId: SESSION_ID,
+      url: "https://example.com/",
+      includeSnapshot: false,
       snapshotMode: "interactive",
     });
     const frame = lastFrame(peer);
@@ -213,7 +236,7 @@ describe("browser.act snapshotMode (0.9.2)", () => {
     ]);
   });
 
-  test("rejects snapshotMode without includeSnapshot with bad_request (navigator not called)", async () => {
+  test("0.9.7: normalizes snapshotMode without includeSnapshot to includeSnapshot: true", async () => {
     const calls: NavigatorCall[] = [];
     const handler = makeHandler(calls);
     const peer = makePeer();
@@ -221,6 +244,29 @@ describe("browser.act snapshotMode (0.9.2)", () => {
       sessionId: SESSION_ID,
       action: "click",
       ref: "e5",
+      snapshotMode: "compact",
+    });
+    expect(lastFrame(peer).type).toBe("ok");
+    expect(calls).toEqual([
+      {
+        method: "act",
+        args: [
+          SESSION_ID,
+          { action: "click", ref: "e5", includeSnapshot: true, snapshotMode: "compact" },
+        ],
+      },
+    ]);
+  });
+
+  test("rejects snapshotMode with an explicit includeSnapshot: false with bad_request (navigator not called)", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.act", {
+      sessionId: SESSION_ID,
+      action: "click",
+      ref: "e5",
+      includeSnapshot: false,
       snapshotMode: "compact",
     });
     const frame = lastFrame(peer);

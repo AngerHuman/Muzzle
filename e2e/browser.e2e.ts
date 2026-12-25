@@ -2397,10 +2397,24 @@ test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and red
     expect(bad.ok).toBe(false);
     expect(bad.code).toBe("bad_request");
 
-    // The snapshotMode companion rule is enforced on navigate.
+    // 0.9.7: the snapshotMode companion rule relaxed — a mode with
+    // includeSnapshot omitted implies the snapshot (normalized to true at
+    // every surface), so this navigate now SUCCEEDS and returns a snapshot.
+    const modeOnlyNav = await callOp(ctx.conn, "browser.navigate", {
+      sessionId: sid,
+      url: TARGET_URL,
+      snapshotMode: "compact",
+    });
+    ctx.opResponses.push(modeOnlyNav.raw);
+    expect(modeOnlyNav.ok).toBe(true);
+    expect(String(modeOnlyNav.result?.snapshot ?? "").length).toBeGreaterThan(0);
+
+    // An explicit includeSnapshot: false together with snapshotMode stays
+    // contradictory and is rejected at the Hub DTO (bad_request).
     const badNav = await callOp(ctx.conn, "browser.navigate", {
       sessionId: sid,
       url: TARGET_URL,
+      includeSnapshot: false,
       snapshotMode: "compact",
     });
     ctx.opResponses.push(badNav.raw);

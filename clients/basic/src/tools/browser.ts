@@ -31,13 +31,13 @@ import {
   BROWSER_PROFILE_NAME_MESSAGE,
   BROWSER_REF_MESSAGE,
   BROWSER_REF_RE,
-  BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE,
-  BROWSER_SNAPSHOT_MODE_MESSAGE,
   BrowserActInputDto,
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
   BrowserSnapshotFieldsDto,
+  MAX_SNAPSHOT_DEPTH,
+  normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
 import { isRecord } from "@muzzle/protocol/guards";
@@ -269,50 +269,53 @@ class BrowserOpenInputDto extends BrowserOpenProfileFieldsDto {
  * `browser_open` — launch a Hub/Navigator browser session bound to this
  * exclave and Hub tunnel session. Returns the `sessionId` every other
  * browser tool needs. Close the session with `browser_close` when done.
- * Optional `recordVideo: true` (Phase 1) records the session as a .webm
- * artifact finalized at close (bounded quota; discarded when a password was
- * filled into the session — a username-only fill does not suppress it). `browser_close` returns only its metadata-only
- * descriptor — the video bytes are never downloaded over MCP and are not
- * fetchable by the agent; retrieval is operator/admin-only via the Hub
- * artifact relay during the bounded post-close retention window.
- * Optional `profile` (persistent sessions, Phase 1) attaches the session to
- * a named profile whose cookies/storage survive `browser_close` and are
- * restored on the next open with the same name.
+ *
+ * Agent-facing contract (kept in the MCP description/schema): optional
+ * `recordVideo` records the session as a .webm artifact finalized at close
+ * (bounded quota; discarded when a password was filled into the session — a
+ * username-only fill does not suppress it); `browser_close` returns only its
+ * metadata-only descriptor — the video bytes are never downloaded over MCP
+ * and are not fetchable by the agent; retrieval is operator/admin-only via
+ * the Hub artifact relay during the bounded post-close retention window.
+ * Optional `profile` attaches the session to a named profile whose
+ * cookies/storage survive `browser_close` and are restored on the next open
+ * with the same name. Operator notes (plaintext profile storage on the
+ * navigator host volume, host-disk encryption, volume monitoring) live here
+ * in the source docs, not in the agent-facing description.
  */
 export class BrowserOpenTool extends Tool {
   name = "browser_open";
+  override readonly annotations = {
+    title: "Open browser session",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  } as const;
   description =
-    "Open a browser session on the Hub's navigator (isolated container; browser traffic egresses through THIS exclave over per-stream TLS to the navigator ingress — never through the Hub). " +
-    "Returns {sessionId} used by all other browser_* tools (plus profile/profileStatus when a profile is given). " +
-    "Optional recordVideo:true records the session to a .webm artifact; browser_close returns its metadata-only descriptor — " +
-    "the video bytes are NOT downloaded over MCP and not fetchable by the agent (operator/admin retrieval only, via the Hub artifact relay during the bounded post-close retention window). " +
-    "Optional profile: attaches the session to a named persistent browser profile (cookies/storage survive browser_close and are restored on the next open with the same profile name; " +
-    "the answer echoes profile and profileStatus created|restored). " +
-    'Optional autoScreenshot: "off" (default) or "on_change" — when "on_change", browser_navigate and browser_act attach a bounded inline JPEG ' +
-    "(<= 48 KiB base64) to their results, deduplicated by frame hash (screenshotUnchanged when the frame did not change) and suppressed with " +
-    'screenshotOmitted "sensitive_page" while a filled password is armed on the page. browser_fill_secret never captures. ' +
-    "Recommended: use one profile per credential set/site identity; profiles are stored plaintext on the navigator host volume — " +
-    "the host disk and its backups must be encrypted, and operators should monitor the volume's disk usage (no per-profile size cap). " +
-    "Close the session with browser_close when done — unnamed sessions hold cookies in RAM only; a profile session's state persists in the named profile.";
+    "Open an isolated browser session on the Hub's navigator; returns {sessionId} used by all other browser_* tools (plus profile/profileStatus when a profile is given). " +
+    "Use it once at the start of a browsing task and close the session with browser_close when done. " +
+    "Optional profile attaches a named persistent profile whose cookies/storage survive browser_close; optional recordVideo records the session to a .webm artifact whose bytes are never returned over MCP.";
   inputSchema = {
     type: "object",
     properties: {
       recordVideo: {
         type: "boolean",
         description:
-          "Opt-in (default off): record the session as a .webm video artifact (bounded 20 MiB cap within the 25 MiB session quota); browser_close returns a metadata-only descriptor — the bytes are not fetchable by the agent over MCP, retrieval is operator-only via the Hub artifact relay during the bounded post-close retention window. Suppressed (the recording is discarded at close) when a password was filled into the session via browser_fill_secret; a username-only fill does not suppress it.",
+          "Opt-in (default off): record the session as a .webm artifact; browser_close returns a metadata-only descriptor (bytes never fetchable by the agent over MCP). Discarded at close when a password was filled via browser_fill_secret",
       },
       profile: {
         type: "string",
-        description: `Optional persistent profile name (${BROWSER_PROFILE_NAME_MESSAGE}). Browsing data survives browser_close and is restored on the next open with the same name. Recommended: one profile per credential set/site identity; profiles are stored plaintext on the navigator host volume (host disk and backups must be encrypted; no per-profile size cap).`,
+        description: `Optional persistent profile name (${BROWSER_PROFILE_NAME_MESSAGE}). Browsing data survives browser_close and is restored on the next open with the same name. Recommended: one profile per credential set or site identity.`,
       },
       autoScreenshot: {
         type: "string",
         enum: ["off", "on_change"],
         description:
-          'Optional (default "off", or the Hub\'s MUZZLE_BROWSER_AUTO_SCREENSHOT default): "on_change" makes browser_navigate and browser_act attach a bounded inline JPEG (<= 48 KiB base64, quality ladder, password inputs masked) to their results — deduplicated by frame hash (screenshotUnchanged: true when the frame did not change, 0 image bytes re-sent) and suppressed with screenshotOmitted "sensitive_page" while a filled password is armed on the page. browser_fill_secret never captures. An explicit includeScreenshot on navigate/act always returns the image.',
+          'Optional (default "off"): "on_change" attaches a bounded inline JPEG (<= 48 KiB base64, password inputs masked) to navigate/act results — deduplicated by frame hash (screenshotUnchanged) and suppressed with screenshotOmitted "sensitive_page" while a filled password is armed',
       },
     },
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -336,14 +339,16 @@ export class BrowserOpenTool extends Tool {
  * every egress CONNECT (redirects and subresources included); a refused
  * CONNECT surfaces back as `not_allowed`.
  *
- * SpeedUp Phase 2 options: `waitUntil` ("load" default — backward-compatible;
- * "domcontentloaded" opt-in resolves as soon as the HTML is parsed, without
- * waiting for images/fonts/trackers — typically much faster on heavy pages)
- * and `includeSnapshot` (opt-in, default false: the post-navigation snapshot
+ * Options (source-doc detail; the agent-facing summary lives in the MCP
+ * description/schema): `waitUntil` ("load" default — backward-compatible;
+ * "domcontentloaded" opt-in resolves as soon as the HTML is parsed) and
+ * `includeSnapshot` (opt-in, default false: the post-navigation snapshot
  * rides in the result, bounded by the ops frame budget; a snapshot failure
  * never fails the navigation — the result carries a structured
- * `snapshotOmitted` reason instead). Keep includeSnapshot opt-in: large
- * snapshots bloat agent context.
+ * `snapshotOmitted` reason instead). 0.9.7: `snapshotMode` implies the
+ * snapshot — an omitted `includeSnapshot` is normalized to true at every
+ * surface, so interactive flows get refs in the same round-trip without
+ * remembering the flag.
  *
  * Navigator file download support: when the navigation triggers a file
  * download, the result carries a metadata-only `download` descriptor
@@ -353,31 +358,17 @@ export class BrowserOpenTool extends Tool {
  */
 export class BrowserNavigateTool extends Tool {
   name = "browser_navigate";
+  override readonly annotations = {
+    title: "Navigate browser session",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  } as const;
   description =
-    "Navigate a browser session to an https:// URL. Egress targets are enforced by the exclave policy dialer " +
-    "(HTTPS port 443, public IPs only); a refused CONNECT surfaces back as not_allowed. " +
-    "Returns {url, title} of the final page plus " +
-    "challenge state: {detected, kind} when an anti-bot interstitial is showing (cloudflare / anubis / " +
-    "generic; kind null with detected true means the scan could not verify the page). " +
-    "On a challenge page, take a browser_snapshot and complete the challenge with browser_act " +
-    "(e.g. click the Turnstile checkbox ref inside its iframe) instead of retrying the navigation. " +
-    'Optional waitUntil: "load" (default, waits for all subresources) or "domcontentloaded" ' +
-    "(faster on heavy pages — resolves when the HTML is parsed, without waiting for images/fonts/trackers). " +
-    "Optional includeSnapshot: true (default false) also returns the post-navigation aria snapshot in the " +
-    "result, bounded by the ops frame budget — keep it opt-in because large snapshots bloat context; " +
-    "if the snapshot cannot be captured the result carries snapshotOmitted with a reason code instead of failing. " +
-    'Optional snapshotMode ("full" default / "compact" / "interactive", requires includeSnapshot: true) ' +
-    "compacts the included snapshot navigator-side on the already-redacted tree (refs preserved verbatim); " +
-    '"interactive" keeps only actionable controls plus minimal named context - a page with zero interactive ' +
-    "elements returns an empty snapshot (fall back to a standalone browser_snapshot with mode compact/full). " +
-    "Optional includeScreenshot: true (default false) also attaches a bounded inline JPEG (<= 48 KiB base64, " +
-    "password inputs masked) as a native image content block alongside the JSON metadata — when the session was " +
-    'opened with autoScreenshot "on_change" the capture is automatic (screenshotUnchanged: true when the frame ' +
-    'did not change; screenshotOmitted "sensitive_page" while a filled password is armed). A capture problem ' +
-    "never fails the navigation — the result carries screenshotOmitted with a reason code instead. " +
-    "If the navigation triggers a file download, the result carries a metadata-only download descriptor " +
-    "({artifactId, filename, mimeType, byteLength, sha256, expiresAt} — never the bytes): list a session's " +
-    "downloads with browser_downloads and save the bytes to a local path with browser_download_save.";
+    "Navigate a browser session to an https:// URL. Returns {url, title, httpStatus} of the final page plus challenge state {detected, kind} when an anti-bot interstitial is showing — on a challenge page, take a browser_snapshot and complete the challenge with browser_act instead of retrying. " +
+    'For interactive flows prefer includeSnapshot: true with snapshotMode "interactive" or "compact" (snapshotMode alone implies includeSnapshot) — refs arrive in the same round-trip, no separate browser_snapshot or browser_screenshot call needed; a snapshot problem never fails the navigation (snapshotOmitted carries a reason code). ' +
+    "A navigation-triggered file download returns a metadata-only download descriptor (never the bytes) — save it with browser_download_save.";
   inputSchema = {
     type: "object",
     properties: {
@@ -390,33 +381,37 @@ export class BrowserNavigateTool extends Tool {
         type: "string",
         enum: ["load", "domcontentloaded"],
         description:
-          'Optional navigation wait condition: "load" (default — waits for images/fonts/trackers) or "domcontentloaded" (faster on heavy pages — resolves when the HTML is parsed)',
+          'Optional wait condition: "load" (default) or "domcontentloaded" (faster on heavy pages — resolves when the HTML is parsed)',
       },
       includeSnapshot: {
         type: "boolean",
         description:
-          "Optional (default false): also return the post-navigation aria snapshot in the result, bounded by the ops frame budget. Keep opt-in — large snapshots bloat agent context. If the snapshot cannot be captured, the result carries snapshotOmitted with a reason code instead of failing the navigation.",
+          'Optional (default false): also return the post-navigation aria snapshot in the result — pass true (or snapshotMode, which implies it) to get refs in the same round-trip; pair with snapshotMode "compact"/"interactive" on large pages to stay within the budget. If the capture fails, the result carries snapshotOmitted with a reason code (snapshot_too_large / snapshot_timeout / snapshot_blocked_sensitive / snapshot_unredactable / snapshot_not_settled / snapshot_capture_failed / snapshot_failed) instead of failing the navigation',
       },
       snapshotMode: {
         type: "string",
         enum: ["full", "compact", "interactive"],
         description:
-          'Optional mode for the included snapshot (requires includeSnapshot: true): "full" (default), "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty snapshot when the page has zero interactive elements).',
+          'Optional mode for the included snapshot: "full" (default), "compact" or "interactive" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). "compact"/"interactive" keep large pages within the result budget. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
       },
       includeScreenshot: {
         type: "boolean",
         description:
-          "Optional (default false): also attach a bounded inline JPEG screenshot (<= 48 KiB base64, password inputs masked) as a native image content block next to the JSON metadata. Independent of includeSnapshot. A capture problem never fails the navigation — the result carries screenshotOmitted with a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed).",
+          "Optional (default false): also attach a bounded inline JPEG (<= 48 KiB base64, password inputs masked) as an image content block. Never fails the navigation — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
       },
     },
     required: ["sessionId", "url"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
     const validated = NavigateDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
+    // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
+    // snapshot — normalize to includeSnapshot: true so the mode reaches the
+    // capture (an explicit false + mode was already rejected by the DTO).
     const { sessionId, url, waitUntil, includeSnapshot, snapshotMode, includeScreenshot } =
-      validated.value;
+      normalizeSnapshotCompanion(validated.value);
     const result = await this.api.browserNavigate(sessionId, url, {
       ...(waitUntil !== undefined ? { waitUntil } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
@@ -435,7 +430,7 @@ export class BrowserNavigateTool extends Tool {
  * `browser_fill_secret`. Input values are redacted by the
  * navigator before the snapshot is returned; cookies never appear.
  *
- * 0.9.2 optional `mode` compacts the REDACTED snapshot navigator-side
+ * Optional `mode` compacts the REDACTED snapshot navigator-side
  * (after every security gate; refs are preserved verbatim):
  * - "full" (default): the complete redacted aria tree - backward-compatible.
  * - "compact": prunes empty structural wrappers, collapses single-child
@@ -451,23 +446,19 @@ export class BrowserNavigateTool extends Tool {
  */
 export class BrowserSnapshotTool extends Tool {
   name = "browser_snapshot";
+  override readonly annotations = {
+    title: "Get page aria snapshot",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   description =
-    "Get the aria snapshot of the current page: roles, names and refs for browser_act/browser_fill_secret. " +
-    "Main-frame refs look like e12 and may carry a frame prefix (like f1e12) after navigations or reloads; " +
-    "refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2 — accept the f?eN shape everywhere. " +
-    "Input values are redacted by the navigator and editable (contenteditable) regions are captured " +
-    "empty and restored afterwards — typed values never appear; cookies and secret values never appear. " +
-    "While a filled password is visible in plain text on the page, the snapshot is refused with " +
-    "snapshot_blocked_sensitive (hide it or navigate away first). " +
-    "Also returns the challenge state of the page ({detected, kind}). " +
-    'Optional mode (default "full"): "compact" prunes empty wrappers, collapses single-child chains and ' +
-    'truncates long static text; "interactive" keeps only actionable controls plus minimal named ancestor ' +
-    "context (row/listitem/form/dialog/region/navigation/main) that disambiguates duplicate controls, " +
-    "dropping static text - a page with zero interactive elements returns an empty snapshot (fall back to " +
-    '"compact" or "full" to read static content). Compaction runs navigator-side on the already-redacted ' +
-    "snapshot after every security gate, and refs are preserved verbatim. A [modal] dialog scopes the " +
-    "snapshot only when explicitly reflected; non-modal dialogs never hide the page. " +
-    "Optional maxDepth (1..32) caps the tree depth; clipped children get a '- ... [truncated]' marker.";
+    "Get the aria snapshot of the current page: roles, names and refs for browser_act/browser_fill_secret, plus the challenge state {detected, kind}. " +
+    "Refs look like e12 and may carry a frame prefix (f1e12 after navigations; fNeN inside an iframe) — accept the f?eN shape everywhere. " +
+    "Prefer this over browser_screenshot for reading page content and finding actionable controls — use browser_screenshot only for visual layout or non-ARIA widgets. " +
+    'On large pages the default "full" mode can exceed the size budget and fail with snapshot_too_large — retry with mode "compact" or "interactive" (smaller, refs preserved) instead of falling back to browser_screenshot. ' +
+    "Input values are redacted and cookies never appear; while a filled password is visible in plain text the snapshot is refused with snapshot_blocked_sensitive (hide it or navigate away first).";
   inputSchema = {
     type: "object",
     properties: {
@@ -475,14 +466,19 @@ export class BrowserSnapshotTool extends Tool {
       mode: {
         type: "string",
         enum: ["full", "compact", "interactive"],
-        description: `Optional snapshot mode (default "full"): "compact" prunes empty wrappers/chains and truncates long static text; "interactive" keeps only actionable controls plus minimal named ancestor context (empty snapshot when the page has zero interactive elements - fall back to "compact" or "full" for static content). ${BROWSER_SNAPSHOT_MODE_MESSAGE}.`,
+        description:
+          'Optional snapshot mode (default "full"). "full" can exceed the size budget on large pages (fails with snapshot_too_large) — prefer "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty when the page has no interactive elements — fall back to "compact"/"full" for static content). Refs are preserved verbatim in every mode',
       },
       maxDepth: {
         type: "integer",
-        description: `Optional depth cap (top-level nodes are depth 1); clipped children are replaced by a '- ... [truncated]' marker. ${BROWSER_SNAPSHOT_MAX_DEPTH_MESSAGE}.`,
+        minimum: 1,
+        maximum: MAX_SNAPSHOT_DEPTH,
+        description:
+          "Optional depth cap (top-level nodes are depth 1); clipped children are replaced by a '- ... [truncated]' marker",
       },
     },
     required: ["sessionId"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -499,54 +495,38 @@ export class BrowserSnapshotTool extends Tool {
 /**
  * `browser_act` — one whitelisted action (click/fill/type/press on a snapshot
  * ref, or click_at at viewport pixel coordinates), or a BATCH of actions in
- * one call (SpeedUp Phase 2). No arbitrary selectors, no evaluate, no raw CDP.
+ * one call. No arbitrary selectors, no evaluate, no raw CDP.
  * When the action triggers a file download, the result carries a
  * metadata-only `download` descriptor (see `browser_downloads` /
  * `browser_download_save`).
+ *
+ * Source-doc detail behind the agent-facing summary: browser-chrome
+ * shortcuts (new/close tab or window, tab switching, zoom, address-bar
+ * focus) are refused fast with act_native_shortcut, and clicks on native
+ * picker controls (date/time/color/file inputs) with act_native_control —
+ * neither waits on the browser's native UI. A stale or missing ref fails
+ * fast with act_target_unresolvable instead of waiting out the full action
+ * timeout. click_at is the coordinate fallback for elements rendered but
+ * absent from the aria snapshot (shadow-DOM / unevaluable challenge
+ * widgets). A click-initiated navigation may still be in flight when
+ * urlChanged is read — take a browser_snapshot to observe the result.
  */
 export class BrowserActTool extends Tool {
   name = "browser_act";
+  override readonly annotations = {
+    title: "Perform browser action",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  } as const;
   description =
-    "Perform one whitelisted action on a browser session: " +
-    "click (ref), fill (ref+text), type (ref+text), press (ref+key) on a snapshot ref " +
-    "(eN from browser_snapshot, possibly with an fN prefix like f1e12 after navigations; fNeN inside an iframe), " +
-    "or click_at (x+y) at viewport " +
-    "pixel coordinates (top-left origin, within the current viewport). " +
-    "Action-only whitelist — no arbitrary selectors, no JavaScript evaluation. " +
-    "Browser-chrome shortcuts (new/close tab or window, tab switching, zoom, address-bar focus) are refused " +
-    "fast with act_native_shortcut, and clicks on native picker controls (date/time/color/file inputs) with " +
-    "act_native_control — neither waits on the browser's native UI. " +
-    "A stale or missing ref fails fast with act_target_unresolvable (take a fresh browser_snapshot and retry) " +
-    "instead of waiting out the full action timeout. " +
-    "Prefer ref clicks; use click_at as the fallback when an element is rendered " +
-    "(e.g. a challenge widget in a shadow DOM or an unevaluable iframe, like the " +
-    "Cloudflare Turnstile checkbox) but absent from the aria snapshot, so no ref exists — " +
-    "read its position from a browser_snapshot box or a browser_screenshot. " +
-    "Returns {ok, url, title, urlChanged}: the page state after the action. " +
-    "A click-initiated navigation may still be in flight when urlChanged is read — " +
-    "take a browser_snapshot to observe the result. " +
-    "Use this to complete anti-bot challenges yourself (e.g. click the Turnstile " +
-    '"Verify you are human" checkbox) — there is no human-takeover flow. ' +
-    "BATCHED MODE: pass actions[] (an array of 1-16 action objects, each shaped like a single action: " +
-    "{action, ref?, text?, key?, x?, y?}) instead of the single-action fields — the actions execute in order " +
-    "in ONE round-trip and stop at the first error, dialog or popup; the result carries per-action statuses " +
-    "(actions: [{action, ok, code?, message?}]) plus the final page state, with ok:false and stoppedReason " +
-    "when the batch stopped early. actions[] cannot be combined with action/ref/text/key/x/y. " +
-    "Optional includeSnapshot: true (default false) also returns the bounded post-op snapshot in the result " +
-    "(snapshotOmitted with a reason code when it cannot be captured) — keep it opt-in because large " +
-    "snapshots bloat agent context. " +
-    'Optional snapshotMode ("full" default / "compact" / "interactive", requires includeSnapshot: true) ' +
-    "compacts the included snapshot navigator-side on the already-redacted tree (refs preserved " +
-    'verbatim); "interactive" keeps only actionable controls plus minimal named context. ' +
-    "Optional includeScreenshot: true (default false) also attaches a bounded inline JPEG (<= 48 KiB base64, " +
-    "password inputs masked) as a native image content block alongside the JSON metadata — captured once " +
-    "after the final action (or early-stop) in both single and batch mode; when the session was opened " +
-    'with autoScreenshot "on_change" the capture is automatic (screenshotUnchanged: true when the frame ' +
-    'did not change; screenshotOmitted "sensitive_page" while a filled password is armed). A capture ' +
-    "problem never fails the action — the result carries screenshotOmitted with a reason code instead. " +
-    "If the action triggers a file download, the result carries a metadata-only download descriptor " +
-    "({artifactId, filename, mimeType, byteLength, sha256, expiresAt} — never the bytes): list a session's " +
-    "downloads with browser_downloads and save the bytes to a local path with browser_download_save.";
+    "Perform one whitelisted action on a browser session — click/fill/type/press on a snapshot ref from browser_snapshot, or click_at at viewport pixel coordinates — or a batch of 1-16 actions via actions[] in one round-trip. " +
+    'Example: {action: "click", ref: "e12"}; batch: {actions: [{action: "fill", ref: "e3", text: "alice"}, {action: "press", ref: "e3", key: "Enter"}]}. ' +
+    "No arbitrary selectors or JavaScript evaluation; complete anti-bot challenges yourself (e.g. click the Turnstile checkbox) — there is no human-takeover flow. " +
+    "Returns {ok, url, title, urlChanged} plus per-action statuses in batch mode; a stale ref fails fast with act_target_unresolvable (take a fresh browser_snapshot and retry). " +
+    "Prefer ref clicks; use click_at only for elements rendered but absent from the aria snapshot (e.g. shadow-DOM challenge widgets) — read its position from a browser_screenshot. " +
+    'For interactive flows prefer includeSnapshot: true with snapshotMode "interactive" or "compact" (snapshotMode alone implies includeSnapshot) — fresh refs arrive in the same round-trip instead of a separate browser_snapshot call.';
   inputSchema = {
     type: "object",
     properties: {
@@ -555,12 +535,12 @@ export class BrowserActTool extends Tool {
         type: "string",
         enum: ["click", "fill", "type", "press", "click_at"],
         description:
-          "The action to perform (single-action mode; mutually exclusive with actions[])",
+          "The action to perform (single-action mode; mutually exclusive with actions[]). Browser-chrome shortcuts are refused with act_native_shortcut, native picker controls with act_native_control",
       },
       ref: {
         type: "string",
         description:
-          "Snapshot ref from browser_snapshot; required for click/fill/type/press (not allowed for click_at). Main-frame refs look like e12 and may carry a frame prefix (like f1e12) after navigations or reloads; refs inside an iframe (e.g. a Cloudflare Turnstile checkbox) are frame-qualified, like f1e2 — accept the f?eN shape",
+          "Snapshot ref from browser_snapshot (e12, possibly frame-qualified like f1e2); required for click/fill/type/press, not allowed for click_at",
       },
       text: {
         type: "string",
@@ -572,58 +552,60 @@ export class BrowserActTool extends Tool {
       },
       x: {
         type: "integer",
-        description:
-          "Viewport pixel x coordinate for click_at (top-left origin); required for click_at only, must be inside the current viewport",
+        description: "Viewport pixel x for click_at (top-left origin); required for click_at only",
       },
       y: {
         type: "integer",
-        description:
-          "Viewport pixel y coordinate for click_at (top-left origin); required for click_at only, must be inside the current viewport",
+        description: "Viewport pixel y for click_at (top-left origin); required for click_at only",
       },
       actions: {
         type: "array",
         description:
-          "Batched mode (mutually exclusive with action/ref/text/key/x/y): 1-16 action objects executed in order in one round-trip, stopping at the first error, dialog or popup. Each item is shaped like a single action: {action, ref?, text?, key?, x?, y?} with the same companion rules (click needs ref; fill/type need ref+text; press needs ref+key; click_at needs x+y and no ref/text/key). The result carries per-action statuses plus the final page state.",
+          "Batched mode (mutually exclusive with the single-action fields): 1-16 actions executed in order in one round-trip, stopping at the first error, dialog or popup; the result carries per-action statuses plus the final page state. Items follow the single-action companion rules (click needs ref; fill/type need ref+text; press needs ref+key; click_at needs x+y only)",
         items: {
           type: "object",
           properties: {
             action: {
               type: "string",
               enum: ["click", "fill", "type", "press", "click_at"],
-              description: "The action to perform",
             },
-            ref: { type: "string", description: "Snapshot ref (click/fill/type/press)" },
-            text: { type: "string", description: "Text for fill/type" },
-            key: { type: "string", description: "Key name for press" },
-            x: { type: "integer", description: "Viewport x for click_at" },
-            y: { type: "integer", description: "Viewport y for click_at" },
+            ref: { type: "string" },
+            text: { type: "string" },
+            key: { type: "string" },
+            x: { type: "integer" },
+            y: { type: "integer" },
           },
           required: ["action"],
+          additionalProperties: false,
         },
       },
       includeSnapshot: {
         type: "boolean",
         description:
-          "Optional (default false): also return the bounded post-op aria snapshot in the result (snapshotOmitted with a reason code when it cannot be captured — never a failure of the action itself). Keep opt-in — large snapshots bloat agent context.",
+          'Optional (default false): also return the bounded post-op aria snapshot — pass true (or snapshotMode, which implies it) for fresh refs in the same round-trip; pair with snapshotMode "compact"/"interactive" on large pages to stay within the budget. A capture problem never fails the action; the result carries snapshotOmitted with a reason code (snapshot_too_large / snapshot_timeout / snapshot_blocked_sensitive / snapshot_unredactable / snapshot_not_settled / snapshot_capture_failed / snapshot_failed)',
       },
       snapshotMode: {
         type: "string",
         enum: ["full", "compact", "interactive"],
         description:
-          'Optional mode for the included snapshot (requires includeSnapshot: true): "full" (default), "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty snapshot when the page has zero interactive elements).',
+          'Optional mode for the included snapshot: "full" (default), "compact" or "interactive" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). "compact"/"interactive" keep large pages within the result budget. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
       },
       includeScreenshot: {
         type: "boolean",
         description:
-          "Optional (default false): also attach a bounded inline JPEG screenshot (<= 48 KiB base64, password inputs masked) as a native image content block next to the JSON metadata — captured once after the final action (or early-stop) in both single and batch mode. A capture problem never fails the action — the result carries screenshotOmitted with a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed).",
+          "Optional (default false): also attach a bounded inline JPEG (<= 48 KiB base64, password inputs masked) as an image content block after the final action. Never fails the action — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
       },
     },
     required: ["sessionId"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
+    // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
+    // snapshot — normalize to includeSnapshot: true so the mode reaches the
+    // capture (an explicit false + mode was already rejected by the DTO).
     const {
       sessionId,
       action,
@@ -636,7 +618,7 @@ export class BrowserActTool extends Tool {
       includeSnapshot,
       snapshotMode,
       includeScreenshot,
-    } = validated.value;
+    } = normalizeSnapshotCompanion(validated.value);
     const result = await this.api.browserAct(sessionId, {
       ...(action !== undefined ? { action } : {}),
       ...(ref !== undefined ? { ref } : {}),
@@ -667,17 +649,18 @@ export class BrowserActTool extends Tool {
  */
 export class BrowserFillSecretTool extends Tool {
   name = "browser_fill_secret";
+  override readonly annotations = {
+    title: "Fill login form from secret",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  } as const;
   description =
-    "Fill a login form from a secret addressed by its key name (secretKey). " +
-    "The Hub resolves the secret (local vault or external provider) and checks the secret's own " +
-    "allowed_domains policy against the session's live host, " +
-    "and fills matching username/password inputs — values are never returned. " +
-    'Returns {filled: [field names], status}: status is "filled", "no_form" (no matching input on ' +
-    'the page), or "challenge" (an anti-bot interstitial is showing — complete it with browser_act ' +
-    "on the snapshot refs, then retry the fill). " +
+    "Fill a login form from a vault secret addressed by its key name (secretKey); the Hub checks the secret's allowed_domains policy against the session's live host and fills matching username/password inputs — values are never returned. " +
+    'Returns {filled: [field names], status}: "filled", "no_form" (no matching input on the page), or "challenge" (an anti-bot interstitial is showing — complete it with browser_act on the snapshot refs, then retry the fill). ' +
     "Optionally target a specific snapshot input with ref+field. " +
-    "Secrets carrying MFA/TOTP material are refused with human_required; CAPTCHA/challenge pages are " +
-    "NOT handed to a human — the agent completes them itself via browser_act.";
+    "Secrets carrying MFA/TOTP material are refused with human_required; challenges are completed by the agent itself via browser_act, never handed to a human.";
   inputSchema = {
     type: "object",
     properties: {
@@ -688,8 +671,7 @@ export class BrowserFillSecretTool extends Tool {
       },
       ref: {
         type: "string",
-        description:
-          "Optional snapshot ref (eN, possibly with an fN prefix like f1e12 after navigations; fNeN inside an iframe) to target a specific input; requires field",
+        description: "Optional snapshot ref to target a specific input; requires field",
       },
       field: {
         type: "string",
@@ -698,6 +680,7 @@ export class BrowserFillSecretTool extends Tool {
       },
     },
     required: ["sessionId", "secretKey"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -730,20 +713,24 @@ export class BrowserFillSecretTool extends Tool {
  */
 export class BrowserScreenshotTool extends Tool {
   name = "browser_screenshot";
+  override readonly annotations = {
+    title: "Capture page screenshot",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   description =
-    "Capture a screenshot of the current page. Returns a native MCP image content block " +
-    "(JPEG). Password inputs are always masked (solid black boxes). " +
-    "After a fill_secret, if the filled password is visible in plain text (e.g. a Show-password " +
-    "toggle was clicked), the call fails with screenshot_blocked_sensitive — hide the password " +
-    "or navigate away, then retry. " +
-    "If the capture exceeds the 2 MiB media artifact limit, the call fails with artifact_too_large " +
-    "(inline fallback on an older Hub: screenshot_too_large).";
+    "Capture a screenshot of the current page as a native MCP image content block (JPEG). " +
+    "Use only for visual layout, images or non-ARIA widgets (e.g. canvas or shadow-DOM challenge widgets you need to click_at) — prefer browser_snapshot for reading page content and finding actionable refs. " +
+    "Password inputs are always masked; after a fill_secret, a filled password visible in plain text fails the call with screenshot_blocked_sensitive (hide it or navigate away, then retry), and an oversized capture fails with artifact_too_large.";
   inputSchema = {
     type: "object",
     properties: {
       sessionId: { type: "string", description: "Session id from browser_open" },
     },
     required: ["sessionId"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -778,14 +765,16 @@ export class BrowserScreenshotTool extends Tool {
  */
 export class BrowserDownloadsTool extends Tool {
   name = "browser_downloads";
+  override readonly annotations = {
+    title: "List session downloads",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   description =
-    "List a browser session's recent file downloads (metadata only): each entry is " +
-    "{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, chronological oldest first. " +
-    "Includes downloads that fired asynchronously after browser_navigate/browser_act returned " +
-    "(a bounded per-session ring buffer, so the oldest entries roll off). " +
-    "The bytes are NOT included and never ride the Hub ops plane: save a download to a local path " +
-    "with browser_download_save, which fetches the bytes over the direct media path " +
-    "(sha256-verified, 20 MiB per-download cap, 5-minute artifact TTL). " +
+    "List a browser session's recent file downloads (metadata only): {artifactId, filename, mimeType, byteLength, sha256, expiresAt} each, oldest first, including downloads that fired asynchronously after browser_navigate/browser_act returned. " +
+    "The bytes are never included — save a download to a local path with browser_download_save. " +
     "navigate/act results also carry a download descriptor directly when that call triggered the download.";
   inputSchema = {
     type: "object",
@@ -793,6 +782,7 @@ export class BrowserDownloadsTool extends Tool {
       sessionId: { type: "string", description: "Session id from browser_open" },
     },
     required: ["sessionId"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -817,14 +807,17 @@ export class BrowserDownloadsTool extends Tool {
  */
 export class BrowserDownloadSaveTool extends Tool {
   name = "browser_download_save";
+  override readonly annotations = {
+    title: "Save downloaded file",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  } as const;
   description =
-    "Save a downloaded file to a local path. artifactId comes from browser_downloads or the " +
-    "download descriptor in a browser_navigate/browser_act result. The bytes are fetched over the " +
-    "direct media path (sha256-verified against the descriptor, 20 MiB cap) and written atomically " +
-    "to destPath, which must be an absolute path without .. segments. Returns {path, byteLength, sha256}. " +
-    "Safety: a symbolic-link destination is always refused; an existing file is refused unless " +
-    "overwrite: true. Fails with download_not_found when the artifactId is not one of the session's " +
-    "cached downloads (list them with browser_downloads first).";
+    "Save a downloaded file to a local path; artifactId comes from browser_downloads or the download descriptor in a browser_navigate/browser_act result. " +
+    "The bytes are fetched over the direct media path (sha256-verified, 20 MiB cap) and written atomically to destPath (absolute, no .. segments). Returns {path, byteLength, sha256}. " +
+    "A symbolic-link destination is always refused; an existing file is refused unless overwrite: true; an unknown artifactId fails with download_not_found (list the session's downloads with browser_downloads first).";
   inputSchema = {
     type: "object",
     properties: {
@@ -832,12 +825,12 @@ export class BrowserDownloadSaveTool extends Tool {
       artifactId: {
         type: "string",
         description:
-          "Download artifact id (32 lowercase hex) from browser_downloads or a navigate/act download descriptor",
+          "Download artifact id (32 lowercase hex) from browser_downloads or a navigate/act result",
       },
       destPath: {
         type: "string",
         description:
-          "Absolute local destination path (no .. segments, no control characters); symlinks are always refused, an existing file needs overwrite: true",
+          "Absolute local destination path (no .. segments); symlinks refused, an existing file needs overwrite: true",
       },
       overwrite: {
         type: "boolean",
@@ -845,6 +838,7 @@ export class BrowserDownloadSaveTool extends Tool {
       },
     },
     required: ["sessionId", "artifactId", "destPath"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -872,20 +866,23 @@ export class BrowserDownloadSaveTool extends Tool {
  */
 export class BrowserCloseTool extends Tool {
   name = "browser_close";
+  override readonly annotations = {
+    title: "Close browser session",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   description =
-    "Close a browser session and destroy its context. Always close sessions when done. Returns {ok: true}; for a recordVideo session it also returns " +
-    "a metadata-only recording descriptor — the video bytes are NOT downloaded over MCP and not " +
-    "fetchable by the agent (operator/admin retrieval only, via the Hub artifact relay during the " +
-    "bounded post-close retention window). " +
-    "For a session opened with a profile, returns profileSaved: true when the session's cookies/storage " +
-    "were saved into that named profile (restored on the next browser_open with the same profile name); " +
-    "unnamed sessions keep cookies in RAM only, wiped at close.";
+    "Close a browser session and destroy its context — always close sessions when done. Returns {ok: true}; a recordVideo session also returns a metadata-only recording descriptor (the video bytes are never fetchable by the agent over MCP). " +
+    "A profile-bound session returns profileSaved: true when its cookies/storage were saved into the named profile (restored on the next browser_open with the same name); unnamed sessions keep cookies in RAM only, wiped at close.";
   inputSchema = {
     type: "object",
     properties: {
       sessionId: { type: "string", description: "Session id from browser_open" },
     },
     required: ["sessionId"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -917,15 +914,20 @@ class BrowserProfilesListInputDto extends Validator {
  */
 export class BrowserProfilesListTool extends Tool {
   name = "browser_profiles_list";
+  override readonly annotations = {
+    title: "List browser profiles",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   description =
-    "List this exclave's saved browser profiles (persistent sessions): each entry is " +
-    "{name, lastUsedAt, expiresAt, inUse} with lastUsedAt/expiresAt as epoch ms. " +
-    "inUse is true while a live session is bound to the profile (browser_profile_delete refuses it then). " +
-    "Profiles expire after 30 days idle and are limited to 10 per exclave. " +
-    "Use a profile name with browser_open's profile argument to restore that profile's cookies/storage.";
+    "List this exclave's saved browser profiles: {name, lastUsedAt, expiresAt, inUse} each (epoch ms); inUse is true while a live session is bound to the profile (browser_profile_delete refuses it then). " +
+    "Profiles expire after 30 days idle, limited to 10 per exclave. Pass a name to browser_open's profile argument to restore that profile's cookies/storage.";
   inputSchema = {
     type: "object",
     properties: {},
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {
@@ -955,12 +957,16 @@ class BrowserProfileDeleteInputDto extends BrowserProfileNameFieldsDto {
  */
 export class BrowserProfileDeleteTool extends Tool {
   name = "browser_profile_delete";
+  override readonly annotations = {
+    title: "Delete browser profile",
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   description =
-    "Delete a saved browser profile by name (persistent sessions). " +
-    "Fails with profile_in_use while a session is using the profile — close that session with browser_close first; " +
-    "fails with not_found when the name is unknown (see browser_profiles_list). " +
-    "Profiles expire after 30 days idle and are limited to 10 per exclave, so deletion is usually only needed " +
-    "to free a slot or drop a credential set's stored cookies/storage for good.";
+    "Delete a saved browser profile by name. Fails with profile_in_use while a session is using it (close that session with browser_close first) and not_found when the name is unknown (see browser_profiles_list). " +
+    "Usually only needed to free a slot (10 per exclave) or drop a credential set's stored cookies/storage for good.";
   inputSchema = {
     type: "object",
     properties: {
@@ -970,6 +976,7 @@ export class BrowserProfileDeleteTool extends Tool {
       },
     },
     required: ["profile"],
+    additionalProperties: false,
   };
 
   async execute(input: unknown) {

@@ -181,6 +181,13 @@ function validateInput(input: unknown): SudoExecInput {
 
 export class SudoExecTool extends Tool {
   name = "sudo_exec";
+  override readonly annotations = {
+    title: "Run privileged command",
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  } as const;
   description =
     "Run a command on this host through the Muzzle sudo gate (Linux only). " +
     "The Hub decides: the request is audited and may be denied. " +
@@ -213,12 +220,12 @@ export class SudoExecTool extends Tool {
         maximum: SUDO_REQUEST_LIMITS.maxTimeoutMs,
         // F16 wording: input validation REJECTS values outside the wire
         // bounds (the DTO's @Min/@Max); inside them the grant is clamped to
-        // the host's budget in execute(). The old text said only "clamped",
-        // which misdescribed the out-of-range rejection.
-        description: `Execution budget in ms; values outside ${SUDO_REQUEST_LIMITS.minTimeoutMs}..${SUDO_REQUEST_LIMITS.maxTimeoutMs} are rejected, and the grant is clamped to the host's maxTimeoutMs`,
+        // the host's budget in execute().
+        description: `Execution budget in ms; values outside ${SUDO_REQUEST_LIMITS.minTimeoutMs}..${SUDO_REQUEST_LIMITS.maxTimeoutMs} are rejected, the grant is clamped to the host's budget`,
       },
     },
     required: ["command", "reason"],
+    additionalProperties: false,
   };
 
   /**
