@@ -1342,6 +1342,19 @@ generic `navigator_error` — the download is captured, stored and described:
   the session-level listener and recorded in a bounded per-session ring
   buffer (last 16 descriptors, oldest overwritten), listed by
   `browser.downloads` / `browser_downloads`.
+- **Error attachments (4xx/5xx, 0.9.6).** A 4xx/5xx response that carries
+  `Content-Disposition: attachment` (e.g. a 404 with an empty body) is NEITHER
+  a download NOR a generic `navigator_error`: the browser rejects
+  `page.goto` (Firefox `NS_BINDING_ABORTED`) and no `download` event fires
+  (the browser never starts a download for an error attachment). The
+  navigator answers a SUCCESSFUL navigation carrying the captured
+  `httpStatus` and response URL with NO `download` descriptor - nothing is
+  ingested and the ring buffer stays unchanged. The 200 attachment flow
+  above is unchanged (descriptor + ring buffer), and plain empty-body 4xx/5xx
+  HTML pages keep resolving with `httpStatus`. Fail-closed: a captured >=400
+  response WITHOUT the attachment header plus an unrecognized goto error
+  still throws the generic `NavigatorError("navigation failed")` and never
+  leaks page content.
 - **Download directory (uid split).** Playwright's default download dir
   (`tmpdir()/playwright-artifacts-*`) is mkdtemp'ed by the DRIVER process
   (mode 0700) while the BROWSER process writes the files — under the

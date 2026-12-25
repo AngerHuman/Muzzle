@@ -957,7 +957,8 @@ test("media: browser_screenshot via the direct :9444 artifact path (browser_dire
 // Navigator file download support: an attachment navigation and a
 // click-triggered download answer metadata-only download descriptors; the
 // bytes are fetched over the direct :9444 media path (sha256-verified) and
-// die with the session.
+// die with the session. A 4xx attachment response (empty body) answers a
+// successful navigation with httpStatus and NO download descriptor (0.9.6).
 // ---------------------------------------------------------------------------
 
 test("downloads: attachment navigation + click download descriptors, :9444 byte fetch, close invalidation", async () => {
@@ -1023,7 +1024,31 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     expect(Array.isArray(downloads)).toBe(true);
     expect(downloads.some((d) => d.artifactId === download?.artifactId)).toBe(true);
 
-    // (4) Click-triggered download: the /download-page link attaches the
+    // (4) 0.9.6 regression (ticket
+    // bafyreidoxynl4k3yriyi35bm7e5uomkiky3x27tewjeicd3uume2hr64gu): a 404
+    // attachment response with an EMPTY body must answer a SUCCESSFUL
+    // navigation carrying httpStatus 404 and NO download descriptor - not
+    // the generic navigator_error - and nothing may be ingested.
+    const navMissing = await callOp(conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/missing-download",
+    });
+    ctx.opResponses.push(navMissing.raw);
+    expect(navMissing.ok).toBe(true);
+    expect(navMissing.result?.httpStatus).toBe(404);
+    expect(navMissing.result?.url).toBe("https://login.poc.test/missing-download");
+    expect(navMissing.result?.download).toBeUndefined();
+    const listAfterMissing = await callOp(conn, "browser.downloads", { sessionId: sid });
+    ctx.opResponses.push(listAfterMissing.raw);
+    expect(listAfterMissing.ok).toBe(true);
+    const downloadsAfterMissing = listAfterMissing.result
+      ?.downloads as DownloadArtifactDescriptor[];
+    // The ring buffer is unchanged: still exactly the earlier descriptor.
+    expect(downloadsAfterMissing).toHaveLength(downloads.length);
+    expect(downloadsAfterMissing.some((d) => d.artifactId === download?.artifactId)).toBe(true);
+    // The session stays usable - the next navigation (step 5) succeeds.
+
+    // (5) Click-triggered download: the /download-page link attaches the
     // descriptor DIRECTLY to the browser.act result (the attachment response
     // is observed during the action, so act waits event-driven for the
     // download event — no ring-buffer fallback needed for a direct click).
@@ -1053,7 +1078,7 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     expect(clickDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
     expect(clickDownload?.artifactId).not.toBe(download?.artifactId);
 
-    // (5) Async JS-triggered download: the /async-download button starts the
+    // (6) Async JS-triggered download: the /async-download button starts the
     // /download navigation 1.5 s AFTER the click, so the act result cannot
     // carry the descriptor — the session ring buffer records it and
     // browser.downloads lists it (the async download contract).
@@ -1095,7 +1120,7 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     expect(asyncDownload?.filename).toBe("e2e-download.bin");
     expect(asyncDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
 
-    // (6) After browser.close the session is revoked: the artifact fetch
+    // (7) After browser.close the session is revoked: the artifact fetch
     // dies with it (410 revoked tombstone).
     const close = await callOp(conn, "browser.close", { sessionId: sid });
     ctx.opResponses.push(close.raw);

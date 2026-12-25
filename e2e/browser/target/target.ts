@@ -64,6 +64,16 @@
  *                    deterministic DOWNLOAD_PAYLOAD bytes) — the file
  *                    download fixture: navigating to it must answer a
  *                    successful navigation carrying a download descriptor
+ *  - GET  /missing-download
+ *                    404 attachment response (Content-Disposition:
+ *                    attachment, EMPTY body) - the 0.9.6 regression
+ *                    fixture (ticket
+ *                    bafyreidoxynl4k3yriyi35bm7e5uomkiky3x27tewjeicd3uume2hr64gu):
+ *                    Firefox rejects page.goto with NS_BINDING_ABORTED and
+ *                    no download event fires, so the navigation must answer
+ *                    a SUCCESSFUL result carrying httpStatus 404 and NO
+ *                    download descriptor - not the generic navigator_error,
+ *                    and nothing ingested into the ring buffer
  *  - GET  /download-page  page with a download link to /download for the
  *                    click-triggered (browser_act) download path
  *  - GET  /async-download  page whose button starts the /download navigation
@@ -363,6 +373,21 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
           "content-disposition": 'attachment; filename="e2e-download.bin"',
         });
         res.end(DOWNLOAD_PAYLOAD);
+      } else if (req.method === "GET" && req.url === "/missing-download") {
+        // 0.9.6 regression fixture (ticket
+        // bafyreidoxynl4k3yriyi35bm7e5uomkiky3x27tewjeicd3uume2hr64gu): a
+        // 404 attachment response with an EMPTY body. Firefox rejects
+        // page.goto with NS_BINDING_ABORTED and NO download event fires
+        // (the browser never starts a download for an error attachment) -
+        // the navigation must answer a SUCCESSFUL result carrying
+        // httpStatus 404 and NO download descriptor, not the generic
+        // navigator_error, and nothing may be ingested.
+        res.writeHead(404, {
+          "content-type": "application/octet-stream",
+          "content-disposition": 'attachment; filename="missing.bin"',
+          "content-length": "0",
+        });
+        res.end();
       } else if (req.method === "GET" && req.url === "/download-page") {
         // Page carrying a download link for the click-triggered download
         // path (browser_act click -> download descriptor in the act result).
