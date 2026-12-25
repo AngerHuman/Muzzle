@@ -22,6 +22,11 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  E2E_API_PORT,
+  E2E_EXCLAVE_TCP_PORT,
+  E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT,
+} from "@muzzle/protocol/vocabulary";
 
 export const repoRoot = path.resolve(import.meta.dir, "../..");
 export const stateDir = path.join(repoRoot, "e2e/.browser-state");
@@ -41,12 +46,16 @@ export const dataDir = path.join(stateDir, "data");
  */
 export const targetCertDir = path.join(stateDir, "target-certs");
 
-export const HUB_PORT = Number(process.env.MUZZLE_HTTP_PORT ?? 18081);
-export const HUB_TCP_PORT = Number(process.env.MUZZLE_TCP_PORT ?? 18443);
+// F28: the e2e port overrides come from the shared constants in
+// @muzzle/protocol/vocabulary so the harness cannot drift from the compose
+// contract (scripts/check-compose.ts asserts the same values).
+export const HUB_PORT = Number(process.env.MUZZLE_HTTP_PORT ?? E2E_API_PORT);
+export const HUB_TCP_PORT = Number(process.env.MUZZLE_TCP_PORT ?? E2E_EXCLAVE_TCP_PORT);
 export const HUB = `http://127.0.0.1:${HUB_PORT}`;
 /** Host-published port of the navigator egress ingress (:9444 in-container). */
 export const INGRESS_PUBLISHED_PORT = Number(
-  process.env.MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT ?? 19444,
+  process.env.MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT ??
+    E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT,
 );
 export const WEB_PASSWORD = process.env.MUZZLE_WEB_PASSWORD ?? "browser-e2e-web-password";
 export const NAVIGATOR_TOKEN = process.env.MUZZLE_NAVIGATOR_TOKEN ?? "browser-e2e-navigator-token";
@@ -291,4 +300,43 @@ export function navigatorProxyPort(sessionId: string): number {
     if (match?.[1] !== undefined) return Number(match[1]);
   }
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// F28 contract assertions: the e2e port overrides must match the shared
+// constants in @muzzle/protocol/vocabulary (the same values
+// scripts/check-compose.ts asserts against the rendered compose config).
+// ---------------------------------------------------------------------------
+
+/**
+ * Asserts the e2e port constants match the shared vocabulary defaults.
+ * Called at module load so a drift fails the suite immediately with a clear
+ * message rather than a confusing connection error mid-run.
+ */
+export function assertPortContract(): void {
+  const problems: string[] = [];
+  if (HUB_PORT !== E2E_API_PORT && !process.env.MUZZLE_HTTP_PORT) {
+    problems.push(`HUB_PORT ${HUB_PORT} != E2E_API_PORT ${E2E_API_PORT}`);
+  }
+  if (HUB_TCP_PORT !== E2E_EXCLAVE_TCP_PORT && !process.env.MUZZLE_TCP_PORT) {
+    problems.push(`HUB_TCP_PORT ${HUB_TCP_PORT} != E2E_EXCLAVE_TCP_PORT ${E2E_EXCLAVE_TCP_PORT}`);
+  }
+  if (
+    INGRESS_PUBLISHED_PORT !== E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT &&
+    !process.env.MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT
+  ) {
+    problems.push(
+      `INGRESS_PUBLISHED_PORT ${INGRESS_PUBLISHED_PORT} != ` +
+        `E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT ${E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT}`,
+    );
+  }
+  if (problems.length > 0) {
+    throw new Error(`e2e port contract violated: ${problems.join("; ")}`);
+  }
+}
+
+// Run the contract check at module load (unless an explicit env override is
+// in play, which the operator owns).
+if (!process.env.MUZZLE_HTTP_PORT && !process.env.MUZZLE_TCP_PORT) {
+  assertPortContract();
 }

@@ -7,12 +7,14 @@
  * prints the same kind of code on startup and rotates it every five minutes.
  */
 
+import { DEFAULT_API_PORT } from "@muzzle/protocol/vocabulary";
 import { formatPairingCode } from "../server/src/features/auth/pairing";
 
 // `localhost` (not 127.0.0.1) matches the server banner and the Vite default:
 // the session cookie is host-only, so the printed URL must be the same host
-// the operator will open in the browser.
-const base = (process.env.MUZZLE_URL ?? "http://localhost:8081").replace(/\/+$/, "");
+// the operator will open in the browser. F28: the default port is the shared
+// DEFAULT_API_PORT so this script cannot drift from the server config.
+const base = (process.env.MUZZLE_URL ?? `http://localhost:${DEFAULT_API_PORT}`).replace(/\/+$/, "");
 const username = process.env.MUZZLE_WEB_USERNAME ?? process.env.MUZZLE_USERNAME ?? "operator";
 // Same precedence as the server config: MUZZLE_WEB_PASSWORD, then the legacy
 // MUZZLE_SERVER_PASSWORD, then MUZZLE_PASSWORD.
