@@ -1998,4 +1998,67 @@ describe("0.9.3 inline visual feedback (Hub contour)", () => {
       .find((s) => s.sessionId === opened.sessionId);
     expect(session?.currentHost).toBeNull();
   });
+
+  test("browser.act re-checks the host policy even when urlChanged=false (review fix)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // First act lands on a non-HTTPS URL: host cleared, screenshot stripped.
+    stack.navigator.actResult = {
+      urlChanged: true,
+      url: "http://insecure.test/",
+      screenshot: fakeShot(),
+    };
+    const first = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(first.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(first.result.screenshot).toBeUndefined();
+    expect(first.result.screenshotOmitted).toBe("screenshot_failed");
+    // Second act on the SAME non-HTTPS page reports urlChanged=false — the
+    // re-check must still strip the attached screenshot and keep the cached
+    // host cleared fail-closed (an earlier act or a between-acts redirect
+    // may have left the page there).
+    stack.navigator.actResult = {
+      urlChanged: false,
+      url: "http://insecure.test/",
+      screenshot: fakeShot(),
+    };
+    const second = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(second.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(second.result.ok).toBe(true);
+    expect(second.result.screenshot).toBeUndefined();
+    expect(second.result.screenshotOmitted).toBe("screenshot_failed");
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBeNull();
+    // A no-change act on a well-formed HTTPS URL still passes the screenshot
+    // through (the always-on re-check must not over-strip valid pages).
+    stack.navigator.actResult = {
+      urlChanged: false,
+      url: "https://login.test/",
+      screenshot: fakeShot(),
+    };
+    const third = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(third.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(third.result.screenshot).toMatchObject({ mimeType: "image/jpeg", bytes: 9 });
+    expect(third.result.screenshotOmitted).toBeUndefined();
+  });
 });

@@ -768,23 +768,28 @@ function buildMethods(
           ...(snapshotMode !== undefined ? { snapshotMode } : {}),
           ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
         });
-        // 0.9.3: URL-change navigation policy re-check. An act can navigate
-        // (a click-initiated navigation), so a changed URL goes through the
-        // SAME host policy as browser.navigate: a well-formed HTTPS host is
-        // recorded, a non-HTTPS/unparseable one clears the cached host
-        // fail-closed. The action itself already succeeded, so the op still
-        // answers ok (failing it would invite a retry of an action that
-        // landed) — but any attached screenshot is STRIPPED: pixels of a
-        // page whose URL failed the policy check never reach the agent.
+        // 0.9.3: post-action URL policy re-check (review fix: runs whenever
+        // the result carries a URL, not only when THIS act changed it). An
+        // act can navigate (a click-initiated navigation), and an earlier
+        // act — or a client-side redirect between acts — may have left the
+        // page on a non-HTTPS/unparseable URL while this act reports
+        // urlChanged=false. The live URL therefore goes through the SAME
+        // host policy as browser.navigate on every act: a non-HTTPS/
+        // unparseable URL clears the cached host fail-closed and any
+        // attached screenshot is STRIPPED (pixels of a page whose URL
+        // failed the policy check never reach the agent); a well-formed
+        // HTTPS host is recorded when the act changed the URL. The action
+        // itself already succeeded, so the op still answers ok (failing it
+        // would invite a retry of an action that landed). fill_secret
+        // re-fetches the live URL independently, so a stale cached host on
+        // the no-change path is audit-only.
         let stripScreenshot = false;
-        if (result.urlChanged === true) {
-          const finalHost = urlHost(result.url);
-          if (finalHost === null) {
-            service.touch(gate.session, null);
-            stripScreenshot = result.screenshot !== undefined;
-          } else {
-            service.recordNavigation(gate.session, finalHost);
-          }
+        const finalHost = urlHost(result.url);
+        if (finalHost === null) {
+          service.touch(gate.session, null);
+          stripScreenshot = result.screenshot !== undefined;
+        } else if (result.urlChanged === true) {
+          service.recordNavigation(gate.session, finalHost);
         } else {
           service.touch(gate.session);
         }
