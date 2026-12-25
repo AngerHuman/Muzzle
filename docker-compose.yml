@@ -154,27 +154,33 @@ services:
     security_opt:
       - no-new-privileges:true # no setuid/file-capability privilege gain, anywhere
     read_only: true # rootfs read-only; writable paths are the tmpfs mounts below
-    # P0-13/R4 container hardening:
-    # - shm_size 1gb: Firefox's default 64m /dev/shm causes tab crashes.
-    # - mem_limit 6g: bounds the browser's memory; a runaway page cannot
-    #   exhaust the host. Budget: 2 GB worst case per Camoucat+Firefox
-    #   session (1-1.5 GB typical) x the Hub's global session cap (default
-    #   2, MUZZLE_BROWSER_MAX_SESSIONS) + 2 GB runtime headroom = 6 g, so
-    #   the defaults cannot OOM. The per-exclave cap defaults to 1
-    #   (MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE). If you raise the caps,
-    #   raise mem_limit accordingly (~2 GB per session + headroom) or the
+    # P0-13/R4 container hardening (F28: limits are parameterized and derived
+    # from the shared contract in @muzzle/protocol/vocabulary — see
+    # scripts/check-compose.ts, which asserts these values in CI):
+    # - shm_size (default 1gb): Firefox's default 64m /dev/shm causes tab
+    #   crashes. Override with MUZZLE_NAVIGATOR_SHM_SIZE.
+    # - mem_limit (default 6g): bounds the browser's memory; a runaway page
+    #   cannot exhaust the host. Derived from the Hub's global session cap
+    #   (MUZZLE_BROWSER_MAX_SESSIONS, default 2) using the shared formula
+    #   navigatorMemoryBytes(cap) = cap x 2 GB worst case per Camoucat+Firefox
+    #   session + 2 GB runtime headroom: cap 2 => 6g, cap 3 => 8g. Override
+    #   directly with MUZZLE_NAVIGATOR_MEM_LIMIT, or raise the session cap and
+    #   set MUZZLE_NAVIGATOR_MEM_LIMIT to the computed value (the compose file
+    #   cannot evaluate the formula itself; scripts/check-compose.ts verifies
+    #   the alignment). If you raise the caps without raising mem_limit, the
     #   kernel OOM-kills the navigator and ALL sessions at once.
-    # - pids_limit 512: bounds process count (Firefox spawns many processes);
-    #   prevents fork bombs from a compromised page.
+    # - pids_limit (default 512): bounds process count (Firefox spawns many
+    #   processes); prevents fork bombs from a compromised page. Override with
+    #   MUZZLE_NAVIGATOR_PIDS_LIMIT.
     # - R4 read_only + cap_drop ALL + no-new-privileges: the supervisor runs
     #   as uid 1000 (bun) with only ambient CAP_SETUID/CAP_SETGID (for the
     #   browser uid-split wrapper) + CAP_DAC_OVERRIDE (so Playwright can
     #   delete the browser-uid-owned profile tree at close — Firefox umask
     #   077 makes its subdirs 0700); the browser child runs as uid 1001 with
     #   zero capabilities. /app is root-owned and read-only for both.
-    shm_size: "1gb"
-    mem_limit: "6g"
-    pids_limit: 512
+    shm_size: "${MUZZLE_NAVIGATOR_SHM_SIZE:-1gb}"
+    mem_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-6g}"
+    pids_limit: "${MUZZLE_NAVIGATOR_PIDS_LIMIT:-512}"
     volumes:
       # P1-20: TLS certs for the HTTPS control channel. Operator-provisioned:
       # set MUZZLE_NAVIGATOR_TLS_DIR to a directory containing navigator.key,
