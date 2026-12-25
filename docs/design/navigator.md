@@ -534,7 +534,7 @@ path, no hook needed.
 
 `browser.open` → `{sessionId}` (the egress grant rides only inside the
 internal op result — see "The grant and its lifecycle") ·
-`browser.navigate {sessionId, url, waitUntil?, includeSnapshot?}` →
+`browser.navigate {sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?}` ->
 `{url, title, challenge, httpStatus?, snapshot?, snapshotOmitted?}` —
 SpeedUp Phase 2 options: `waitUntil` is `"load"` (default, backward-compatible)
 or `"domcontentloaded"` (opt-in faster mode that resolves when the HTML is
@@ -544,10 +544,43 @@ deliberately not offered — it flakes on polling/WebSocket apps), and
 aria snapshot ride in the result — a snapshot failure or an over-budget
 capture NEVER fails the navigation, the result carries a structured
 `snapshotOmitted` reason code instead ·
-`browser.snapshot {sessionId}` → aria snapshot with `eN` refs (main-frame
+`browser.snapshot {sessionId, mode?, maxDepth?}` -> aria snapshot with `eN` refs (main-frame
 refs may carry an `fN` prefix like `f1e12` after navigations/reloads;
 frame-qualified `fNeN` inside iframes — consumers must accept the `f?eN`
-shape everywhere) + `challenge` ·
+shape everywhere) + `challenge`; 0.9.2 compact interactive-only snapshot
+mode: optional `mode` (`"full"` default - byte-identical to pre-0.9.2 -,
+`"compact"`, `"interactive"`) and optional `maxDepth` (1..32, top-level
+nodes are depth 1; clipped children are replaced by a `- ... [truncated]`
+marker line). Compaction runs NAVIGATOR-SIDE on the already-redacted aria
+tree, AFTER every security gate (editable-content clear/scan, reveal scan,
+value redaction, the string-level injected-password backstop on the FULL
+redacted tree), so no gate is skipped in any mode and no unredacted DOM
+channel exists; `eN`/`fNeN` refs are preserved verbatim (the transform only
+ever removes already-redacted content, and refs that survive are
+byte-identical - act resolves them live via `aria-ref` locators).
+`"compact"` prunes empty structural wrappers, collapses single-child
+unnamed chains (a wrapper may carry ref markers - real captures mark every
+node with a ref - but any state marker like `[expanded]` blocks collapsing)
+and truncates long static text (>200 chars, ASCII `...`; the `[ref=eN]`
+marker is re-emitted verbatim; headings and alert/status subtrees are never
+truncated). `"interactive"` keeps only actionable controls (interactive
+roles, plus `[cursor=pointer]` custom controls that also carry a ref - a
+bare `[ref]` does NOT make a node actionable, because live captures mark
+every node) plus minimal NAMED ancestor context
+(dialog/alertdialog/iframe/form/region/row/listitem/navigation/main) that
+disambiguates duplicate controls with zero DOM scraping; static text,
+decorative images and unnamed wrappers are dropped (kept children are
+flattened), including ref-carrying ones. A settled page with zero interactive elements returns an EMPTY
+snapshot in `interactive` mode - fall back to `compact`/`full` to read
+static content (the empty result does NOT retry `snapshot_not_settled`:
+`rawEmpty` is computed from the raw capture). Modal scoping applies ONLY
+when a dialog/alertdialog explicitly carries `[modal]` (the topmost one, last
+in document order); non-modal dialogs never hide the page, and ref-carrying
+iframe subtrees (Turnstile-style challenge widgets) are emitted verbatim and
+never pruned - including under modal scoping. The wire byte budget
+(`snapshotByteLimit`) is enforced on the COMPACTED output while an internal
+OOM guard (2 MiB) bounds the raw capture, so a large raw snapshot that
+compacts under the budget succeeds.
 `browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` →
 `{ok, url, title, urlChanged}` (post-action state) ·
 `browser.act {sessionId, action: click_at, x, y}` → `{ok, url, title, urlChanged}`
@@ -666,15 +699,15 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                  | Args                                                                          | Returns                                                                                                                                                  |
-| --------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser_open`        | `{recordVideo?}`                                                              | `{sessionId}`                                                                                                                                            |
-| `browser_navigate`    | `{sessionId, url, waitUntil?, includeSnapshot?}`                              | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?}`                                                                                     |
-| `browser_snapshot`    | `{sessionId}`                                                                 | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs — main-frame refs may carry an `fN` prefix after navigations)                                           |
-| `browser_act`         | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?}`                                                                 |
-| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`                                        | `{filled, status?, challenge?}`                                                                                                                          |
-| `browser_screenshot`  | `{sessionId}`                                                                 | MCP `image` content block (JPEG) — artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise |
-| `browser_close`       | `{sessionId}`                                                                 | `{ok, recording?}` — metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                 |
+| Tool                  | Args                                                                                         | Returns                                                                                                                                                             |
+| --------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_open`        | `{recordVideo?}`                                                                             | `{sessionId}`                                                                                                                                                       |
+| `browser_navigate`    | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?}`                              | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?}`                                                                                                |
+| `browser_snapshot`    | `{sessionId, mode?, maxDepth?}`                                                              | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, default full) |
+| `browser_act`         | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?, snapshotMode?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?}`                                                                            |
+| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`                                                       | `{filled, status?, challenge?}`                                                                                                                                     |
+| `browser_screenshot`  | `{sessionId}`                                                                                | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise            |
+| `browser_close`       | `{sessionId}`                                                                                | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                            |
 
 The `ref?`/`text?`/`key?`/`x?`/`y?` markers in the table above are conditional,
 not freely optional (the companion rule, enforced identically client-side and
@@ -691,6 +724,14 @@ form generically. `waitUntil` is `"load"` (default) or `"domcontentloaded"`;
 `browser_act` — keep it opt-in because large snapshots bloat agent context;
 when the capture fails or exceeds the ops frame budget the result carries
 `snapshotOmitted` with a structured reason code instead of failing the op.
+0.9.2: both also accept optional `snapshotMode` (`"full"` default /
+`"compact"` / `"interactive"`, companion-ruled at every DTO surface to
+require `includeSnapshot: true`) which compacts the included capture
+navigator-side - the whole-result budget check then measures the compacted
+text, so an included snapshot that would be omitted as `snapshot_too_large`
+in `full` mode can ride along in `interactive` mode. `maxDepth` is
+deliberately NOT offered on navigate/act (agents needing depth limits call
+`browser_snapshot`).
 
 `recordVideo` and the close-time recording descriptor are specified in
 "Binary streaming Phase 1" below; recording retrieval is operator/admin-only
