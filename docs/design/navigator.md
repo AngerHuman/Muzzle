@@ -742,6 +742,18 @@ in `full` mode can ride along in `interactive` mode. `maxDepth` is
 deliberately NOT offered on navigate/act (agents needing depth limits call
 `browser_snapshot`).
 
+**Audit (0.9.7).** Every settled `browser.act` / `browser.snapshot` op
+records exactly one metadata-only `ops_log` row (success or error) — the
+FACT of the call: `sessionId`, the action name (single-action mode) or the
+action-name list plus `actionCount` (batch mode), and safe option flags
+(`includeSnapshot` / `snapshotMode` / `includeScreenshot` on act; `mode` /
+`maxDepth` on snapshot). The row params are constructed explicitly from the
+raw request params, so `text`, `key`, `ref`, `x`/`y` coordinates, typed
+values, snapshot body/ARIA content and arbitrary extra keys never reach the
+log — even a rejected (`bad_request`) call records one sanitized row with
+its status/errorCode. Aggregated audit across calls remains out of scope
+(see Follow-ups).
+
 `recordVideo` and the close-time recording descriptor are specified in
 "Binary streaming Phase 1" below; recording retrieval is operator/admin-only
 via the Hub artifact relay. File downloads (see "File downloads" below) are
@@ -1084,8 +1096,8 @@ requests nothing gets byte-for-byte the pre-0.9.3 result shape.
 - Hub-side unit/integration tests (no docker): `bun test
   server/test/browser-ops.test.ts server/test/browser-fill.test.ts` — grant
   issuance shape, ops flow with fake navigator, session binding, fill_secret
-  no-leak (local and external paths, mock provider registry), audit
-  suppression, teardown, idle TTL, health loss.
+  no-leak (local and external paths, mock provider registry), metadata-only
+  act/snapshot audit rows, teardown, idle TTL, health loss.
 - Shared policy tests: `bun test packages/protocol/src/egress-policy.test.ts`
   — the full `isPublicIp` range table.
 
@@ -1585,8 +1597,9 @@ revoke it exactly like a live session:
 
 - Capability-gated MCP `tools/list` (tools are statically listed; calls are
   fail-closed at the API layer).
-- Aggregated audit of `browser.act`/`browser.snapshot` (currently suppressed
-  to avoid per-click spam).
+- Aggregated audit of `browser.act`/`browser.snapshot` (per-call
+  metadata-only fact rows are recorded since 0.9.7; aggregation across
+  calls remains out of scope).
 - Full `deadlineMs` cancellation propagation from client to Hub to navigator.
 - Grant renew/refresh flow for sessions longer than the grant TTL.
 - Full proxy/UDP/WebRTC/SOCKS5/MASQUE support.
