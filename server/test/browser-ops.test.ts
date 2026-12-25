@@ -257,6 +257,20 @@ function opsLogRows(
   }>;
 }
 
+/**
+ * Structural leak check: true when any nested value in parsed audit params
+ * equals one of the target numbers. Used instead of a substring match so a
+ * random session id that happens to contain the digits cannot flake the test.
+ */
+function paramsContainNumber(value: unknown, targets: readonly number[]): boolean {
+  if (typeof value === "number") return targets.includes(value);
+  if (Array.isArray(value)) return value.some((item) => paramsContainNumber(item, targets));
+  if (value !== null && typeof value === "object") {
+    return Object.values(value).some((item) => paramsContainNumber(item, targets));
+  }
+  return false;
+}
+
 describe("fail-closed defaults", () => {
   test("a default server advertises no browser.* capability and answers unknown_op", async () => {
     const ctx = await makeTestServer();
@@ -606,7 +620,7 @@ describe("browser.act click_at (viewport coordinate click)", () => {
     expect(stack.navigator.actBodies).toEqual([]);
   });
 
-  test("click_at records no audit row (coordinates are not sensitive, but act stays metadata-free)", async () => {
+  test("click_at records exactly one metadata-only audit row (coordinates never appear)", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
     await callOp(stack.conn, "browser.act", {
@@ -616,9 +630,22 @@ describe("browser.act click_at (viewport coordinate click)", () => {
       y: 175,
     });
     const rows = opsLogRows(stack, "browser.%");
-    expect(rows.filter((r) => r.method === "browser.act")).toEqual([]);
-    // No audit row anywhere echoes the coordinates.
-    expect(JSON.stringify(rows)).not.toContain("350");
+    const actRows = rows.filter((r) => r.method === "browser.act");
+    expect(actRows).toHaveLength(1);
+    expect(actRows[0]?.status).toBe("ok");
+    expect(actRows[0]?.error_code).toBeNull();
+    // Metadata only: sessionId + action name — no x/y, no arbitrary keys.
+    expect(JSON.parse(actRows[0]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "click_at",
+    });
+    // The coordinates appear nowhere in any audit row.
+    for (const row of rows) {
+      const params = JSON.parse(row.params) as Record<string, unknown>;
+      expect(params.x).toBeUndefined();
+      expect(params.y).toBeUndefined();
+      expect(paramsContainNumber(params, [350, 175])).toBe(false);
+    }
   });
 });
 
@@ -1105,7 +1132,7 @@ describe("browser.close and lifecycle", () => {
 });
 
 describe("audit policy", () => {
-  test("act and snapshot record no rows; lifecycle ops record exactly one each", async () => {
+  test("act and snapshot record one metadata-only row each; lifecycle ops record exactly one each", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
     const opened = await openSession(stack);
@@ -1132,8 +1159,202 @@ describe("audit policy", () => {
     expect(counts.get("browser.navigate")).toBe(1);
     expect(counts.get("browser.fill_secret")).toBe(1);
     expect(counts.get("browser.close")).toBe(1);
-    expect(counts.get("browser.snapshot") ?? 0).toBe(0);
-    expect(counts.get("browser.act") ?? 0).toBe(0);
+    expect(counts.get("browser.snapshot")).toBe(1);
+    expect(counts.get("browser.act")).toBe(1);
+    // Metadata-only params: safe fields only, never content. The snapshot
+    // body and the click's ref never reach the rows.
+    const snapshotRow = rows.find((r) => r.method === "browser.snapshot");
+    expect(snapshotRow?.status).toBe("ok");
+    expect(JSON.parse(snapshotRow?.params ?? "{}")).toEqual({ sessionId: opened.sessionId });
+    const actRow = rows.find((r) => r.method === "browser.act");
+    expect(actRow?.status).toBe("ok");
+    expect(JSON.parse(actRow?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "click",
+    });
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain("heading");
+    expect(serialized).not.toContain("textbox");
+  });
+});
+
+describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
+  test("browser.act text, key, ref, coordinates and batch payloads never appear in ops_log rows", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const typedText = "typed-s3cret-value";
+    const batchText = "batch-s3cret-value";
+    const single = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "type",
+      ref: "e7",
+      text: typedText,
+    });
+    expect(single.type).toBe(MESSAGE_TYPE.RESULT);
+    const press = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "press",
+      ref: "e8",
+      key: "Enter",
+    });
+    expect(press.type).toBe(MESSAGE_TYPE.RESULT);
+    const batch = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      actions: [
+        { action: "click", ref: "e1" },
+        { action: "fill", ref: "e2", text: batchText },
+        { action: "press", ref: "e3", key: "Tab" },
+      ],
+    });
+    expect(batch.type).toBe(MESSAGE_TYPE.RESULT);
+    const clickAt = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click_at",
+      x: 350,
+      y: 175,
+    });
+    expect(clickAt.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.act");
+    expect(rows).toHaveLength(4);
+    const safeKeys = [
+      "sessionId",
+      "action",
+      "actions",
+      "actionCount",
+      "includeSnapshot",
+      "snapshotMode",
+      "includeScreenshot",
+    ];
+    for (const row of rows) {
+      expect(row.status).toBe("ok");
+      expect(row.error_code).toBeNull();
+      const params = JSON.parse(row.params) as Record<string, unknown>;
+      // Only whitelisted metadata keys — never content-bearing fields.
+      for (const key of Object.keys(params)) {
+        expect(safeKeys).toContain(key);
+      }
+      expect(params.text).toBeUndefined();
+      expect(params.key).toBeUndefined();
+      expect(params.ref).toBeUndefined();
+      expect(params.x).toBeUndefined();
+      expect(params.y).toBeUndefined();
+      expect(paramsContainNumber(params, [350, 175])).toBe(false);
+    }
+    // Single-action rows carry the action name only.
+    expect(JSON.parse(rows[0]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "type",
+    });
+    expect(JSON.parse(rows[1]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "press",
+    });
+    // Batch mode carries action names + count, never item payloads.
+    expect(JSON.parse(rows[2]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      actions: ["click", "fill", "press"],
+      actionCount: 3,
+    });
+    expect(JSON.parse(rows[3]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "click_at",
+    });
+    // No typed/keyed content anywhere in the serialized rows (these strings
+    // cannot collide with the lowercase-hex session id).
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain(typedText);
+    expect(serialized).not.toContain(batchText);
+    expect(serialized).not.toContain("Enter");
+    expect(serialized).not.toContain("Tab");
+  });
+
+  test("browser.snapshot records mode/maxDepth metadata and never the snapshot content", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: opened.sessionId,
+      mode: "compact",
+      maxDepth: 4,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    // The op result carries the snapshot body...
+    expect(typeof res.result.snapshot).toBe("string");
+
+    const rows = opsLogRows(stack, "browser.snapshot");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("ok");
+    expect(rows[0]?.error_code).toBeNull();
+    expect(JSON.parse(rows[0]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      mode: "compact",
+      maxDepth: 4,
+    });
+    // ...but the audit row never carries snapshot text/body/ARIA content.
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain("heading");
+    expect(serialized).not.toContain("textbox");
+  });
+
+  test("failed browser.act and browser.snapshot still record one row with error status/code", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    // bad_request: invalid act params carrying an arbitrary content key —
+    // the row must exist but never echo the unknown key's content.
+    const badAct = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      bogus: "arbitrary-s3cret-payload",
+    });
+    expect(badAct.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(badAct.code).toBe("bad_request");
+    // session_not_found: a well-formed but unknown session id.
+    const unknownId = "bs_00000000-0000-0000-0000-000000000000";
+    const badSnapshot = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: unknownId,
+      mode: "full",
+    });
+    expect(badSnapshot.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(badSnapshot.code).toBe("session_not_found");
+    // navigator error: the act route answers a structured failure code.
+    stack.navigator.failActCode = "act_timeout";
+    const navAct = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+    });
+    expect(navAct.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(navAct.code).toBe("act_timeout");
+
+    const actRows = opsLogRows(stack, "browser.act");
+    expect(actRows).toHaveLength(2);
+    const badActRow = actRows[0];
+    expect(badActRow?.status).toBe("err");
+    expect(badActRow?.error_code).toBe("bad_request");
+    // Sanitized from the raw (invalid) params: sessionId + valid action
+    // name only — the arbitrary key and its content never appear.
+    expect(JSON.parse(badActRow?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "click",
+    });
+    expect(JSON.stringify(actRows)).not.toContain("arbitrary-s3cret-payload");
+    expect(JSON.stringify(actRows)).not.toContain("bogus");
+    const navActRow = actRows[1];
+    expect(navActRow?.status).toBe("err");
+    expect(navActRow?.error_code).toBe("act_timeout");
+    expect(JSON.parse(navActRow?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "click",
+    });
+
+    const snapshotRows = opsLogRows(stack, "browser.snapshot");
+    expect(snapshotRows).toHaveLength(1);
+    expect(snapshotRows[0]?.status).toBe("err");
+    expect(snapshotRows[0]?.error_code).toBe("session_not_found");
+    expect(JSON.parse(snapshotRows[0]?.params ?? "{}")).toEqual({
+      sessionId: unknownId,
+      mode: "full",
+    });
   });
 });
 

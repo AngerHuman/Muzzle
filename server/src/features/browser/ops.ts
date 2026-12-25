@@ -15,13 +15,17 @@
  * advertises NO capabilities (the methods do not exist on the wire) and
  * answers browser_disabled if called directly.
  *
- * Audit: one shared policy object suppresses the per-action spam
- * (browser.act / browser.snapshot record no rows) and tears down the
- * sessions bound to a Hub tunnel session when that tunnel ends.
+ * Audit: one shared policy object records one metadata-only row per
+ * browser.act / browser.snapshot call (the FACT of the op — sessionId,
+ * action name(s), safe option flags; never text/key/ref/coordinates or
+ * snapshot content) and tears down the sessions bound to a Hub tunnel
+ * session when that tunnel ends.
  */
 import type { Database } from "bun:sqlite";
 import {
+  BROWSER_ACT_ACTIONS,
   BROWSER_REF_RE,
+  BROWSER_SNAPSHOT_MODES,
   BrowserActInputDto,
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
@@ -395,8 +399,72 @@ class InlineScreenshotObservation {
 }
 
 /**
+ * 0.9.7: metadata-only audit params for browser.act / browser.snapshot —
+ * the FACT of the op (sessionId, action name(s), safe option flags), never
+ * content. Constructed explicitly from the RAW wire params, never copied
+ * wholesale: a rejected request never reached the DTO, so its params may
+ * carry arbitrary keys/content (text, key, ref, coordinates, typed values,
+ * secrets). This is audit-output sanitization, not structured-input
+ * validation (AGENTS.md documented exception): the op's own DTO already
+ * validated accepted input; here only whitelisted fields are re-derived
+ * from the raw params for the log row.
+ */
+function actSnapshotAuditParams(method: string, raw: unknown): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  if (!isRecord(raw)) return params;
+  if (typeof raw.sessionId === "string") params.sessionId = raw.sessionId;
+  if (method === "browser.snapshot") {
+    if (
+      typeof raw.mode === "string" &&
+      (BROWSER_SNAPSHOT_MODES as readonly string[]).includes(raw.mode)
+    ) {
+      params.mode = raw.mode;
+    }
+    if (typeof raw.maxDepth === "number" && Number.isInteger(raw.maxDepth)) {
+      params.maxDepth = raw.maxDepth;
+    }
+    return params;
+  }
+  // browser.act: single-action mode carries the action name; batch mode
+  // carries the action-name list plus the raw item count — never the
+  // items' text/key/ref/x/y payloads.
+  if (
+    typeof raw.action === "string" &&
+    (BROWSER_ACT_ACTIONS as readonly string[]).includes(raw.action)
+  ) {
+    params.action = raw.action;
+  }
+  if (Array.isArray(raw.actions)) {
+    const names: string[] = [];
+    for (const item of raw.actions) {
+      if (
+        isRecord(item) &&
+        typeof item.action === "string" &&
+        (BROWSER_ACT_ACTIONS as readonly string[]).includes(item.action)
+      ) {
+        names.push(item.action);
+      }
+    }
+    params.actions = names;
+    params.actionCount = raw.actions.length;
+  }
+  if (typeof raw.includeSnapshot === "boolean") params.includeSnapshot = raw.includeSnapshot;
+  if (typeof raw.includeScreenshot === "boolean") params.includeScreenshot = raw.includeScreenshot;
+  if (
+    typeof raw.snapshotMode === "string" &&
+    (BROWSER_SNAPSHOT_MODES as readonly string[]).includes(raw.snapshotMode)
+  ) {
+    params.snapshotMode = raw.snapshotMode;
+  }
+  return params;
+}
+
+/**
  * The one audit policy object shared by every browser.* method:
- * - browser.act / browser.snapshot record NO row (no per-click spam);
+ * - browser.act / browser.snapshot record exactly one metadata-only row
+ *   per settled op (success or error): the FACT of the call (sessionId,
+ *   action name(s), safe option flags via actSnapshotAuditParams) — never
+ *   text/key/ref/coordinates, typed values or snapshot content;
  * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
  *   the ordinary row — their params carry sessionId/secretKey/url only,
  *   never secret or cookie values;
@@ -407,8 +475,13 @@ class BrowserAuditPolicy implements OpAuditPolicy {
   constructor(private readonly service: BrowserService | null) {}
 
   onOp(ctx: OpAuditContext): OpAuditRow[] {
+    // 0.9.7: browser.act / browser.snapshot record exactly one metadata-only
+    // row per settled op (success or error) — the ordinary row shape with
+    // explicitly sanitized params (never the raw params: a rejected request
+    // may carry arbitrary keys/content).
     if (ctx.method === "browser.act" || ctx.method === "browser.snapshot") {
-      return [];
+      const row = ordinaryAuditRow(ctx);
+      return [{ ...row, params: actSnapshotAuditParams(ctx.method, ctx.params) }];
     }
     // Artifact-mode ops attach an ArtifactObservation: record the descriptor
     // metadata (never bytes) under the op's key — "artifact" for
@@ -773,9 +846,10 @@ function buildMethods(
         ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
       try {
         // click_at coordinates are viewport pixels, not sensitive content —
-        // they ride the op params to the navigator like ref/text/key do, and
-        // browser.act records no audit row (metadata-only audit conventions
-        // unchanged: coordinates are not secrets and never reach a log row).
+        // they ride the op params to the navigator like ref/text/key do.
+        // The audit row records metadata only (sessionId + action name via
+        // actSnapshotAuditParams): coordinates, text, key and ref never
+        // reach a log row.
         // SpeedUp Phase 2: a batched actions[] rides the same op (one
         // round-trip for many actions); includeSnapshot is opt-in; 0.9.3:
         // includeScreenshot requests the bounded inline JPEG.
