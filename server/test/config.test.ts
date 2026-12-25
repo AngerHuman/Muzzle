@@ -1,4 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_API_PORT,
+  DEFAULT_BROWSER_MAX_SESSIONS,
+  DEFAULT_EXCLAVE_TCP_PORT,
+  DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
+  formatDockerMemory,
+  navigatorMemoryBytes,
+} from "@muzzle/protocol/vocabulary";
 import { loadConfig } from "../src/core/config";
 
 describe("configuration", () => {
@@ -594,6 +602,36 @@ describe("configuration", () => {
     expect(loadConfig({ browserMaxSessionsPerExclave: 5 }, {}).browserMaxSessionsPerExclave).toBe(
       5,
     );
+  });
+
+  // F28: the derived navigator memory budget must track the global session cap
+  // via the shared formula (cap x 2 GB + 2 GB headroom), so the compose
+  // mem_limit default and the Hub config can never drift apart.
+  test("F28: navigatorMemoryBytes derives from the session cap (default 2 => 6g, raised 3 => 8g)", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.browserMaxSessions).toBe(DEFAULT_BROWSER_MAX_SESSIONS);
+    expect(defaults.navigatorMemoryBytes).toBe(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS));
+    expect(defaults.navigatorMemoryBytes).toBe(6 * 1024 * 1024 * 1024);
+    expect(formatDockerMemory(defaults.navigatorMemoryBytes)).toBe("6g");
+
+    const raised = loadConfig({}, { MUZZLE_BROWSER_MAX_SESSIONS: "3" });
+    expect(raised.browserMaxSessions).toBe(3);
+    expect(raised.navigatorMemoryBytes).toBe(navigatorMemoryBytes(3));
+    expect(raised.navigatorMemoryBytes).toBe(8 * 1024 * 1024 * 1024);
+    expect(formatDockerMemory(raised.navigatorMemoryBytes)).toBe("8g");
+
+    // Explicit override wins over env, and the derived budget follows it.
+    const override = loadConfig({ browserMaxSessions: 4 }, { MUZZLE_BROWSER_MAX_SESSIONS: "3" });
+    expect(override.browserMaxSessions).toBe(4);
+    expect(override.navigatorMemoryBytes).toBe(navigatorMemoryBytes(4));
+    expect(formatDockerMemory(override.navigatorMemoryBytes)).toBe("10g");
+  });
+
+  test("F28: shared port defaults match the config defaults", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.port).toBe(DEFAULT_API_PORT);
+    expect(defaults.exclaveTcpPort).toBe(DEFAULT_EXCLAVE_TCP_PORT);
+    expect(defaults.browserEgressIngressPort).toBe(DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT);
   });
 });
 

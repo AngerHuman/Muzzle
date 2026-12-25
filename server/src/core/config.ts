@@ -7,9 +7,13 @@ import {
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 import {
+  DEFAULT_API_PORT,
+  DEFAULT_BROWSER_MAX_SESSIONS,
   DEFAULT_EXCLAVE_TCP_PORT,
+  DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
   DEFAULT_OPS_MAX_CONCURRENT,
   MAX_PORT,
+  navigatorMemoryBytes,
 } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import {
@@ -146,7 +150,7 @@ export interface ServerConfig {
    * not by the Hub. Required when the feature is enabled.
    */
   browserEgressIngressHost?: string;
-  /** Port of the navigator egress ingress. Default 9444; env values must be integers in 1..65535 (junk/out-of-range falls back to the default). */
+  /** Port of the navigator egress ingress. Default DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT (9444); env values must be integers in 1..65535 (junk/out-of-range falls back to the default). */
   browserEgressIngressPort: number;
   /**
    * Accepted RFC 7469 SPKI pins (`sha256/<base64>`) of the navigator ingress
@@ -176,14 +180,25 @@ export interface ServerConfig {
   /** Navigator health-check interval; failures mark the navigator's sessions terminated. */
   browserHealthMs: number;
   /**
-   * Global cap on concurrent browser sessions across all exclaves. Default 2:
-   * sized to fit the compose navigator mem_limit (6 g) at the documented
-   * worst-case budget of 2 GB per Camoucat+Firefox session plus 2 GB runtime
-   * headroom. Operators raising this cap MUST raise the navigator mem_limit
-   * accordingly (~2 GB per session + headroom) or the container OOM-kills
-   * every session.
+   * Global cap on concurrent browser sessions across all exclaves. Default 2
+   * (DEFAULT_BROWSER_MAX_SESSIONS): sized to fit the compose navigator
+   * mem_limit (6 g) at the documented worst-case budget of 2 GB per
+   * Camoucat+Firefox session plus 2 GB runtime headroom — see
+   * navigatorMemoryBytes below. Operators raising this cap MUST raise the
+   * navigator mem_limit accordingly (MUZZLE_NAVIGATOR_MEM_LIMIT, or the
+   * computed navigatorMemoryBytes value) or the container OOM-kills every
+   * session.
    */
   browserMaxSessions: number;
+  /**
+   * Derived navigator container memory budget in bytes, computed from
+   * `browserMaxSessions` via the shared formula in
+   * `@muzzle/protocol/vocabulary`: cap x 2 GB per session + 2 GB headroom.
+   * Default cap 2 => 6 GB (matches the compose `mem_limit` default of 6g).
+   * Operators raising `browserMaxSessions` MUST set the compose
+   * `MUZZLE_NAVIGATOR_MEM_LIMIT` to at least this value.
+   */
+  navigatorMemoryBytes: number;
   /**
    * Per-exclave cap on concurrent browser sessions. Default 1: one browser
    * session per exclave. Hub policy or credential updates for an exclave
@@ -694,9 +709,14 @@ export function loadConfig(
       positiveInt(env.MUZZLE_SESSION_STALE_MS, heartbeatIntervalMs * 2),
       heartbeatIntervalMs + 1,
     );
+  // F28: compute the global browser session cap once so the derived navigator
+  // memory budget (navigatorMemoryBytes) always agrees with it.
+  const browserMaxSessions =
+    overrides.browserMaxSessions ??
+    positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS, DEFAULT_BROWSER_MAX_SESSIONS);
 
   return {
-    port: overrides.port ?? portEnv(env.API_PORT, 8081),
+    port: overrides.port ?? portEnv(env.API_PORT, DEFAULT_API_PORT),
     username: overrides.username ?? (trimmedEnv(env.MUZZLE_WEB_USERNAME) || "operator"),
     password,
     passwordSource,
@@ -799,7 +819,8 @@ export function loadConfig(
     browserEgressIngressHost:
       overrides.browserEgressIngressHost ?? trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_HOST),
     browserEgressIngressPort:
-      overrides.browserEgressIngressPort ?? portEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_PORT, 9444),
+      overrides.browserEgressIngressPort ??
+      portEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_PORT, DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT),
     browserEgressIngressSpkiPins:
       overrides.browserEgressIngressSpkiPins ??
       // Accepted-pin list for zero-downtime ingress cert rotation. The
@@ -819,8 +840,8 @@ export function loadConfig(
     browserSessionIdleMs:
       overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
     browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),
-    browserMaxSessions:
-      overrides.browserMaxSessions ?? positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS, 2),
+    browserMaxSessions,
+    navigatorMemoryBytes: navigatorMemoryBytes(browserMaxSessions),
     browserMaxSessionsPerExclave:
       overrides.browserMaxSessionsPerExclave ??
       positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 1),
