@@ -12,6 +12,9 @@
  * Hub, the navigator client and the exclave client.
  */
 import {
+  ArrayMinSize,
+  Custom,
+  IsArrayOf,
   IsIn,
   IsInt,
   IsOptional,
@@ -27,6 +30,9 @@ import {
   DOWNLOAD_FILENAME_MAX_LENGTH,
   DOWNLOAD_FILENAME_RE,
   type DownloadArtifactDescriptor,
+  type EgressGrant,
+  isEgressAllowedPorts,
+  isIngressHost,
   MEDIA_ARTIFACT_ID_RE,
   MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES,
@@ -35,6 +41,7 @@ import {
   MEDIA_SHA256_RE,
   type MediaArtifactDescriptor,
 } from "./egress-policy";
+import { ID_SEGMENT_RE, SHA256_HEX_RE, SPKI_PIN_RE, UUID_RE } from "./wire-shapes";
 
 /**
  * The media artifact descriptor (metadata ONLY — never bytes or base64) the
@@ -141,6 +148,114 @@ export class MediaRangeHeaderDto extends Validator {
   @IsString()
   @IsOptional()
   range?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// ---------------------------------------------------------------------------
+// The browser.open egress grant — ONE shared validation owner (SSOT F04)
+//
+// Every grant boundary validates with these DTOs instead of declaring a
+// local copy: the exclave client's internal browser.open result
+// (clients/basic TcpApi), the e2e exclave agent's grant file and the
+// navigator's control-API open body (which carries only the identity
+// fields — the navigator IS the ingress, so no ingressHost/port/pins/
+// allowedPorts ride its open body). EgressGrant remains the single
+// interface; the DTOs below are its only parsers.
+// ---------------------------------------------------------------------------
+
+/** Every pin must be a well-formed `sha256/<base64>` string (array shape owned by @IsArrayOf). */
+function grantPinsWellFormed(value: unknown): boolean | string {
+  if (!Array.isArray(value)) return true;
+  for (const pin of value) {
+    if (typeof pin !== "string" || !SPKI_PIN_RE.test(pin)) {
+      return "ingressSpkiPins items must be sha256/<base64> pins";
+    }
+  }
+  return true;
+}
+
+/**
+ * Every allowed port must be a member of the shared EGRESS_ALLOWED_PORTS
+ * (HTTPS-only) — the SSOT F03 invariant. The array/item-type shape is owned
+ * by @IsArrayOf below; this predicate enforces the protocol-level subset so
+ * a grant carrying [80], [443, 80] or [] fails the open CLOSED at the
+ * boundary instead of widening the dialer past HTTPS.
+ */
+function grantPortsAreEgressSubset(value: unknown): boolean | string {
+  if (!Array.isArray(value)) return true; // array shape owned by @IsArrayOf
+  return isEgressAllowedPorts(value)
+    ? true
+    : "allowedPorts must be a non-empty subset of EGRESS_ALLOWED_PORTS (HTTPS: [443])";
+}
+
+/** ingressHost must satisfy the shared isIngressHost predicate (DNS / IPv4 / bare IPv6). */
+function grantIngressHostWellFormed(value: unknown): boolean | string {
+  if (typeof value !== "string") return true; // type owned by @IsString
+  return isIngressHost(value)
+    ? true
+    : "ingressHost must be a DNS hostname, an IPv4 literal or a bare IPv6 literal (no brackets)";
+}
+
+/**
+ * The grant identity fields every grant/open boundary shares — the single
+ * owner of the sessionId/exclaveId/token/grantExpiresAt/hubBootId shapes.
+ * Base of EgressGrantDto (the full grant) and of the navigator's
+ * OpenSessionDto (the control-API open body). Wire shapes are the shared
+ * @muzzle/protocol/wire-shapes constants; decorator order is TC39
+ * bottom-up (@IsString sits below the @Matches it must precede).
+ */
+export class EgressGrantIdentityDto extends Validator {
+  @Matches(ID_SEGMENT_RE)
+  @IsString()
+  sessionId: string;
+
+  @Matches(ID_SEGMENT_RE)
+  @IsString()
+  exclaveId: string;
+
+  @Matches(SHA256_HEX_RE)
+  @IsString()
+  token: string;
+
+  @Min(0)
+  @IsInt()
+  grantExpiresAt: number;
+
+  @Matches(UUID_RE)
+  @IsString()
+  hubBootId: string;
+}
+
+/**
+ * The full per-session egress grant (the EgressGrant interface) — the ONE
+ * shared parser for every boundary that consumes a complete grant.
+ *
+ * STRICT options: unknown keys are rejected, not stripped — a grant
+ * carrying fields this version does not know is a malformed issuer answer,
+ * never a silently-partial one. Version-skew tolerance lives at the OUTER
+ * op-result level, never inside the grant. A grant that fails here fails
+ * the open CLOSED — the agent never receives a sessionId whose egress path
+ * cannot be dialed.
+ */
+export class EgressGrantDto extends EgressGrantIdentityDto implements EgressGrant {
+  @Custom(grantIngressHostWellFormed)
+  @IsString()
+  ingressHost: string;
+
+  @Max(65_535)
+  @Min(1)
+  @IsInt()
+  ingressPort: number;
+
+  @Custom(grantPinsWellFormed)
+  @ArrayMinSize(1)
+  @IsArrayOf("string")
+  ingressSpkiPins: string[];
+
+  @Custom(grantPortsAreEgressSubset)
+  @IsArrayOf("number")
+  allowedPorts: number[];
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
