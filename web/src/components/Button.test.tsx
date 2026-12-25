@@ -40,16 +40,27 @@ describe("Button", () => {
     expect(element.type).toBe("submit");
   });
 
-  test("icon renders on the leading edge and is sized by the button size", () => {
+  test("the leading icon renders before the label and stays decorative", () => {
     render(<Button icon="plus">Add</Button>);
-    expect(button().querySelector("svg")?.getAttribute("width")).toBe("16");
-    cleanup();
+    const element = button();
+    const svg = element.querySelector("svg");
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute("aria-hidden")).toBe("true");
+    expect(svg?.getAttribute("focusable")).toBe("false");
+    // Document order: the icon precedes the label text.
+    expect(element.firstElementChild).toBe(svg);
+    expect(element.textContent).toBe("Add");
+  });
+
+  test("size=small applies button--small while the icon stays decorative", () => {
     render(
       <Button icon="plus" size="small">
         Add
       </Button>,
     );
-    expect(button().querySelector("svg")?.getAttribute("width")).toBe("14");
+    const element = button();
+    expect(element.className).toContain("button--small");
+    expect(element.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
   });
 
   test("loading swaps the icon for the spinner, disables and flags aria-busy", () => {

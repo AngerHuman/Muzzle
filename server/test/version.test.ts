@@ -115,6 +115,39 @@ describe("version.txt", () => {
   });
 });
 
+describe("docs/versioning.md", () => {
+  const doc = repoFile("docs/versioning.md");
+
+  test("the version.txt pointer uses a placeholder or the live PRODUCT_VERSION", () => {
+    // A hardcoded version here goes stale on the next release-please bump
+    // (which touches only version.txt/CHANGELOG, never this doc); the
+    // placeholder never does.
+    const pointers = [...doc.matchAll(/version\.txt\s*->\s*(X\.Y\.Z|v?\d+\.\d+\.\d+)/g)];
+    expect(pointers.length).toBeGreaterThan(0);
+    for (const pointer of pointers) {
+      const named = pointer[1] ?? "";
+      expect(named === "X.Y.Z" || named === PRODUCT_VERSION).toBe(true);
+    }
+  });
+
+  test("current/latest-release claims name no SemVer behind PRODUCT_VERSION", () => {
+    for (const line of doc.split("\n")) {
+      // execd carries its own independent SemVer (clients/execd/version.txt,
+      // released on its own cadence), so its mentions are out of scope for
+      // the product-version guard.
+      if (!/current|latest/i.test(line) || /execd/i.test(line)) continue;
+      for (const match of line.matchAll(/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)) {
+        const named = match[1] ?? "";
+        const order = compareSemver(named, PRODUCT_VERSION);
+        expect(
+          order,
+          `stale current-version claim "${named}" in docs/versioning.md: ${line.trim()}`,
+        ).not.toBe(-1);
+      }
+    }
+  });
+});
+
 describe("buildCommit", () => {
   test("reads MUZZLE_COMMIT, trimmed", () => {
     expect(buildCommit({ MUZZLE_COMMIT: " abc1234 " })).toBe("abc1234");

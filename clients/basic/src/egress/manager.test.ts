@@ -22,6 +22,7 @@
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +46,7 @@ import {
   egressOptionsFromEnv,
   MAX_POOL_SIZE,
   READY_TIMEOUT_MS,
+  reasonPhrase,
 } from "./manager";
 
 const hasOpenssl = Bun.which("openssl") !== null;
@@ -53,14 +55,6 @@ const SESSION_ID = "bs_mgr-1";
 const EXCLAVE_ID = "ex_mgr-1";
 const TOKEN = "a".repeat(64);
 const HUB_BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
-
-const STATUS_TEXT: Record<number, string> = {
-  400: "Bad Request",
-  401: "Unauthorized",
-  409: "Conflict",
-  410: "Gone",
-  429: "Too Many Requests",
-};
 
 interface Phase1Request {
   method: string;
@@ -254,7 +248,8 @@ class FakeIngress {
       this.parked.push({ sock, sessionId: req.headers[EGRESS_HEADER_SESSION_ID] ?? "" });
       return;
     }
-    const text = STATUS_TEXT[answer.status] ?? "Error";
+    // Mirror the real ingress: the standard http.STATUS_CODES reason phrase.
+    const text = http.STATUS_CODES[answer.status] ?? "Unknown Status";
     sock.end(
       `HTTP/1.1 ${answer.status} ${text}\r\n` +
         `${EGRESS_HEADER_ERROR}: ${answer.code}\r\n` +
@@ -279,13 +274,13 @@ class FakeIngress {
   async claimConnect(
     sessionId: string,
     authority: string,
-  ): Promise<{ status: number; code: string | null; sock: tls.TLSSocket }> {
+  ): Promise<{ status: number; code: string | null; line: string; sock: tls.TLSSocket }> {
     const sock = this.takeParked(sessionId);
     sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
     const head = await readHead(sock, "CONNECT response");
     const { line, headers } = parseHead(head);
     const status = Number(line.split(" ")[1] ?? 0);
-    return { status, code: headers[EGRESS_HEADER_ERROR] ?? null, sock };
+    return { status, code: headers[EGRESS_HEADER_ERROR] ?? null, line, sock };
   }
 
   destroyAll(): void {
@@ -609,9 +604,10 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
     // Port 1 is not in the grant's allowedPorts: the check-only gate denies
     // before any DNS resolution or dial, and the wire maps bad_port to
     // 403 policy_denied.
-    const { status, code, sock } = await ctx.ingress.claimConnect(sessionId, "example.com:1");
+    const { status, code, line, sock } = await ctx.ingress.claimConnect(sessionId, "example.com:1");
     expect(status).toBe(403);
     expect(code).toBe("policy_denied");
+    expect(line).toBe("HTTP/1.1 403 Forbidden");
     sock.destroy();
     manager.stop("test done");
   });
@@ -650,9 +646,39 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
     expect(await manager.waitReady(5_000)).toBe(true);
     await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
 
-    const { status, code, sock } = await ctx.ingress.claimConnect(sessionId, "no-port-here");
+    const { status, code, line, sock } = await ctx.ingress.claimConnect(sessionId, "no-port-here");
     expect(status).toBe(400);
     expect(code).toBe("bad_authority");
+    expect(line).toBe("HTTP/1.1 400 Bad Request");
+    sock.destroy();
+    manager.stop("test done");
+  });
+
+  test("a CONNECT to a dead target answers 502 dial_failed with the exact status line", async () => {
+    // A port that just stopped listening: the policy dial fails, which the
+    // wire maps to 502 dial_failed.
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const address = probe.address();
+    const deadPort = typeof address === "object" && address !== null ? address.port : 0;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const sessionId = "bs_dialfail";
+    const manager = makeManager({
+      grant: { ...ctx.grant, sessionId, allowedPorts: [deadPort] },
+      poolSize: 1,
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
+
+    const { status, code, line, sock } = await ctx.ingress.claimConnect(
+      sessionId,
+      `example.com:${deadPort}`,
+    );
+    expect(status).toBe(502);
+    expect(code).toBe("dial_failed");
+    expect(line).toBe("HTTP/1.1 502 Bad Gateway");
     sock.destroy();
     manager.stop("test done");
   });
@@ -776,7 +802,7 @@ describe.skipIf(!hasOpenssl)("EgressManager phase-2 HTTP hardening", () => {
     sock.write("GET /egress/ready HTTP/1.1\r\nHost: example.com\r\n\r\n");
     const head = await readHead(sock, "non-CONNECT response");
     const { line, headers } = parseHead(head);
-    expect(Number(line.split(" ")[1])).toBe(405);
+    expect(line).toBe("HTTP/1.1 405 Method Not Allowed");
     expect(headers.connection?.toLowerCase()).toBe("close");
     await waitFor(() => sock.destroyed, 5_000, "socket close after 405");
     manager.stop("test done");
@@ -794,7 +820,7 @@ describe.skipIf(!hasOpenssl)("EgressManager phase-2 HTTP hardening", () => {
     sock.write(`GET / HTTP/1.1\r\nHost: x\r\nX-Big: ${"a".repeat(9000)}\r\n\r\n`);
     const head = await readHead(sock, "oversized-head response");
     const { line, headers } = parseHead(head);
-    expect(Number(line.split(" ")[1])).toBe(431);
+    expect(line).toBe("HTTP/1.1 431 Request Header Fields Too Large");
     expect(headers.connection?.toLowerCase()).toBe("close");
     await waitFor(() => sock.destroyed, 5_000, "socket close after 431");
     manager.stop("test done");
@@ -977,5 +1003,20 @@ describe.skipIf(!hasOpenssl)("EgressManager teardown robustness (crash defense)"
     expect(() => manager.stop("test")).not.toThrow();
     expect(() => manager.stop("again")).not.toThrow();
     expect(manager.isStopped).toBe(true);
+  });
+});
+
+describe("reasonPhrase", () => {
+  test("maps the wired statuses to their standard http.STATUS_CODES phrases", () => {
+    expect(reasonPhrase(400)).toBe("Bad Request");
+    expect(reasonPhrase(403)).toBe("Forbidden");
+    expect(reasonPhrase(405)).toBe("Method Not Allowed");
+    expect(reasonPhrase(431)).toBe("Request Header Fields Too Large");
+    expect(reasonPhrase(502)).toBe("Bad Gateway");
+  });
+
+  test("a status without a standard phrase falls back to Unknown Status", () => {
+    expect(reasonPhrase(999)).toBe("Unknown Status");
+    expect(reasonPhrase(799)).toBe("Unknown Status");
   });
 });

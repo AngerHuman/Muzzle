@@ -19,6 +19,7 @@
  */
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +43,7 @@ import {
   type IngressSessionConfig,
   MAX_STALE_RETRIES,
   PHASE1_MAX_HEADER_BYTES,
+  reasonPhrase,
 } from "./egress-ingress";
 
 const hasOpenssl = Bun.which("openssl") !== null;
@@ -313,10 +315,10 @@ function connect200(coalesced = ""): string {
   return `HTTP/1.1 200 Connection Established\r\n\r\n${coalesced}`;
 }
 
-/** Standard exclave CONNECT error answer. */
+/** Standard exclave CONNECT error answer (mirrors the real manager's phrase). */
 function connectError(status: number, code: string): string {
   return (
-    `HTTP/1.1 ${status} Error\r\n${EGRESS_HEADER_ERROR}: ${code}\r\n` +
+    `HTTP/1.1 ${status} ${http.STATUS_CODES[status] ?? "Unknown Status"}\r\n${EGRESS_HEADER_ERROR}: ${code}\r\n` +
     "Connection: close\r\nContent-Length: 0\r\n\r\n"
   );
 }
@@ -345,6 +347,7 @@ describe.skipIf(!hasOpenssl)("phase 1: POST /egress/ready upgrade", () => {
     const res = await readyPhase1(ctx.port, { Authorization: `Bearer ${"c".repeat(64)}` });
     expect(res.status).toBe(401);
     expect(res.code).toBe("auth");
+    expect(res.head.startsWith("HTTP/1.1 401 Unauthorized\r\n")).toBe(true);
     res.sock.destroy();
   });
 
@@ -375,6 +378,7 @@ describe.skipIf(!hasOpenssl)("phase 1: POST /egress/ready upgrade", () => {
     const res = await readyPhase1(ctx.port, { [EGRESS_HEADER_HUB_BOOT_ID]: OTHER_BOOT_ID });
     expect(res.status).toBe(409);
     expect(res.code).toBe("boot_id_mismatch");
+    expect(res.head.startsWith("HTTP/1.1 409 Conflict\r\n")).toBe(true);
     res.sock.destroy();
   });
 
@@ -384,6 +388,7 @@ describe.skipIf(!hasOpenssl)("phase 1: POST /egress/ready upgrade", () => {
     const res = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_revoked" });
     expect(res.status).toBe(410);
     expect(res.code).toBe("revoked");
+    expect(res.head.startsWith("HTTP/1.1 410 Gone\r\n")).toBe(true);
     res.sock.destroy();
   });
 
@@ -496,6 +501,7 @@ describe.skipIf(!hasOpenssl)("phase 1: POST /egress/ready upgrade", () => {
     const res = await phase1(ctx.port, "GET /egress/ready HTTP/1.1\r\nHost: ingress.test\r\n\r\n");
     expect(res.status).toBe(400);
     expect(res.code).toBe("bad_request");
+    expect(res.head.startsWith("HTTP/1.1 400 Bad Request\r\n")).toBe(true);
     res.sock.destroy();
   });
 
@@ -521,6 +527,7 @@ describe.skipIf(!hasOpenssl)("phase 1: POST /egress/ready upgrade", () => {
       const second = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_capped" });
       expect(second.status).toBe(429);
       expect(second.code).toBe("pool_full");
+      expect(second.head.startsWith("HTTP/1.1 429 Too Many Requests\r\n")).toBe(true);
       second.sock.destroy();
 
       // Once a slot frees up, a new READY is accepted again.
@@ -1036,4 +1043,21 @@ describe.skipIf(!hasOpenssl)("session lifecycle: revoke, expiry, boot ids, stop"
     });
     expect(refused).toBe(true);
   }, 10_000);
+});
+
+describe("reasonPhrase", () => {
+  test("maps the rejection statuses to their standard http.STATUS_CODES phrases", () => {
+    expect(reasonPhrase(400)).toBe("Bad Request");
+    expect(reasonPhrase(401)).toBe("Unauthorized");
+    expect(reasonPhrase(404)).toBe("Not Found");
+    expect(reasonPhrase(409)).toBe("Conflict");
+    expect(reasonPhrase(410)).toBe("Gone");
+    expect(reasonPhrase(416)).toBe("Range Not Satisfiable");
+    expect(reasonPhrase(429)).toBe("Too Many Requests");
+  });
+
+  test("a status without a standard phrase falls back to Unknown Status", () => {
+    expect(reasonPhrase(999)).toBe("Unknown Status");
+    expect(reasonPhrase(799)).toBe("Unknown Status");
+  });
 });
