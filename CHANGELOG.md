@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [0.9.4](https://github.com/AngerHuman/Muzzle/compare/v0.9.3...v0.9.4) (2026-12-25)
+
+
+### Features
+
+* add browser file download support ([219fa67](https://github.com/AngerHuman/Muzzle/commit/219fa6769685d80ed8bdef818deef61bb228a1c4))
+* add browser file download support ([7834e43](https://github.com/AngerHuman/Muzzle/commit/7834e43e39e42a3e2045f6fab6f5b529b27a7235))
+
+
+### Bug Fixes
+
+* address navigator download review findings ([085328f](https://github.com/AngerHuman/Muzzle/commit/085328f30dc91c00be4a03da82ee66cc944f2452))
+
 ## [0.9.3](https://github.com/AngerHuman/Muzzle/compare/v0.9.2...v0.9.3) (2026-12-25)
 
 
