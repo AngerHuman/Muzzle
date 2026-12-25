@@ -4,7 +4,7 @@ Deterministic benchmark of the navigator-side snapshot compaction engine
 (`navigator/src/snapshot-compact.ts`). Run it with:
 
 ```sh
-bun navigator/src/snapshot-compact.bench.ts
+bun scripts/bench-compact-snapshot.ts
 ```
 
 The benchmark runs the PURE transform over synthetic representative aria

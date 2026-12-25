@@ -29,6 +29,7 @@
     "smoke:execd-root": "sudo ./scripts/smoke-execd-root.sh",
     "smoke:execd-client": "bun scripts/smoke-execd-client.ts",
     "bench:server": "bun scripts/contract-bench.ts",
+    "bench:compact-snapshot": "bun scripts/bench-compact-snapshot.ts",
     "check": "biome check .",
     "check:fix": "biome check --write .",
     "typecheck": "bun --filter '*' typecheck",

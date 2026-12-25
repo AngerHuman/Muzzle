@@ -15,7 +15,7 @@
  * - ref preservation: every [ref=...] of the full output must appear in the
  *   compacted outputs (0 ref-resolution regressions)
  *
- * Usage: bun navigator/src/snapshot-compact.bench.ts
+ * Usage: bun scripts/bench-compact-snapshot.ts
  *
  * Acceptance thresholds (plan section 4):
  * - compact:    >= 40% byte reduction on the content-heavy article
@@ -23,7 +23,7 @@
  * - CPU:        < 5 ms p95 on a 1 MiB snapshot
  * - refs:       0 regressions
  */
-import { compactSnapshot } from "./snapshot-compact";
+import { compactSnapshot } from "../navigator/src/snapshot-compact";
 
 /** The ops frame cap (packages/wire/src/messages/ops.ts OP_FRAME_MAX_BYTES). */
 const OP_FRAME_MAX_BYTES = 128 * 1024;
