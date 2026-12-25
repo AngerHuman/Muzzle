@@ -1153,6 +1153,12 @@ requests nothing gets byte-for-byte the pre-0.9.3 result shape.
   generic; `detected: true, kind: null` means the scan could not verify the
   page, fail-closed) produced by an in-page marker scan (only the matched
   kind leaves the browser — page text never reaches the navigator process).
+  Detection requires a challenge-wall shape for both text markers AND vendor
+  script matches (0.9.5: normal full-content pages such as the Reddit
+  homepage load reCAPTCHA/hCaptcha for their own login/signup modals without
+  being challenge walls — sparse visible text plus an interactive element
+  distinguishes real interstitials); strong title markers ("just a moment",
+  "attention required") remain unconditional.
   `browser.act` returns the post-action `{ok, url, title, urlChanged}` so the
   agent gets feedback instead of a bare `{ok:true}`, and `fill_secret`
   distinguishes `no_form` from `challenge` instead of answering a blind
