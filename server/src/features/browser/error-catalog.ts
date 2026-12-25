@@ -16,9 +16,12 @@ import { COMPOSE_ERROR_MESSAGES } from "../../core/ops";
  * trigger a client restart. server/test/browser-error-messages.test.ts scans
  * every text here against that marker list.
  *
- * Contextual refinements (rate-limit counts, "Profile not found.", a
- * disabled-feature reason) deliberately stay at their construction sites in
- * service.ts: they ride `details.reason`, never the frame `message`.
+ * Contextual refinements ("Profile not found.", a disabled-feature reason)
+ * deliberately stay at their construction sites in service.ts: they ride
+ * `details.reason`, never the frame `message` — EXCEPT the session-cap
+ * `rate_limited` texts below, which the ops layer deliberately surfaces as
+ * the frame `message` (0.9.8) so an agent can tell a busy session slot from
+ * ops-window throttling.
  */
 export const BROWSER_ERROR_MESSAGES = {
   ...COMPOSE_ERROR_MESSAGES,
@@ -100,3 +103,27 @@ export const BROWSER_ERROR_MESSAGES = {
     "Session artifact quota (25 MiB) exceeded; close the session or wait for artifacts to expire.",
   download_unsupported: "File downloads require a client that supports direct media artifacts.",
 } as const;
+
+/**
+ * 0.9.8: the three browser session-cap `rate_limited` texts. The wire code
+ * stays `rate_limited` (client compatibility), but the frame `message` carries
+ * the cap-specific, Hub-controlled text so the agent can distinguish a busy
+ * session slot from ops-window throttling — which keeps the generic
+ * `COMPOSE_ERROR_MESSAGES.rate_limited` text and its `retryAfterMs`. Built
+ * here, the single owned catalog, so the wording cannot drift between
+ * construction sites; server/test/browser-error-messages.test.ts scans every
+ * variant against the dead-transport marker list. The texts never name
+ * another session's id, profile, page or content — only the cap kind and the
+ * configured limit number.
+ */
+export const BROWSER_SESSION_CAP_MESSAGES = {
+  global: (limit: number): string =>
+    `Global browser session limit reached (${limit}); close an active browser session or retry later.`,
+  perExclave: (limit: number): string =>
+    `Per-exclave browser session limit reached (${limit}); another browser session is active on this exclave. Close it or retry after it finishes.`,
+  recording: (limit: number): string =>
+    `Recording session limit reached (${limit}); close an active recording session or retry later.`,
+} as const;
+
+/** The structured `details.cap` values the session-cap errors carry. */
+export type BrowserSessionCapKind = "global" | "per_exclave" | "recording";

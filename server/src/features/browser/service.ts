@@ -36,7 +36,11 @@ import type { ServerConfig } from "../../core/config";
 // secret_bindings table); the browser feature already reads external views
 // (fill-policy.ts), so the import is acyclic.
 import { secretKeysForSource } from "../external";
-import { BROWSER_ERROR_MESSAGES } from "./error-catalog";
+import {
+  BROWSER_ERROR_MESSAGES,
+  BROWSER_SESSION_CAP_MESSAGES,
+  type BrowserSessionCapKind,
+} from "./error-catalog";
 import { type NavigatorChallengeState, NavigatorClient, NavigatorError } from "./navigator-client";
 import {
   allProfileIds,
@@ -435,13 +439,15 @@ export class BrowserService {
     if (active.length + this.openingCount >= c.browserMaxSessions) {
       throw new BrowserServiceError(
         "rate_limited",
-        `Global browser session limit reached (${c.browserMaxSessions}).`,
+        BROWSER_SESSION_CAP_MESSAGES.global(c.browserMaxSessions),
+        sessionCapDetails("global", c.browserMaxSessions),
       );
     }
     if (exclaveActive + exclaveOpening >= c.browserMaxSessionsPerExclave) {
       throw new BrowserServiceError(
         "rate_limited",
-        `Per-exclave browser session limit reached (${c.browserMaxSessionsPerExclave}).`,
+        BROWSER_SESSION_CAP_MESSAGES.perExclave(c.browserMaxSessionsPerExclave),
+        sessionCapDetails("per_exclave", c.browserMaxSessionsPerExclave),
       );
     }
     if (recordVideo) {
@@ -450,7 +456,8 @@ export class BrowserService {
       if (recordingActive + recordingOpening >= c.browserMaxRecordingSessions) {
         throw new BrowserServiceError(
           "rate_limited",
-          `Recording session limit reached (${c.browserMaxRecordingSessions}).`,
+          BROWSER_SESSION_CAP_MESSAGES.recording(c.browserMaxRecordingSessions),
+          sessionCapDetails("recording", c.browserMaxRecordingSessions),
         );
       }
     }
@@ -1521,10 +1528,28 @@ export type BrowserServiceErrorCode =
   | "artifact_quota_exceeded"
   | "server_error";
 
+/**
+ * 0.9.8: the structured details a session-cap `rate_limited` error carries —
+ * the cap kind and the configured limit number only. Never another session's
+ * id, profile, page or content.
+ */
+function sessionCapDetails(
+  cap: BrowserSessionCapKind,
+  limit: number,
+): { cap: BrowserSessionCapKind; limit: number } {
+  return { cap, limit };
+}
+
 export class BrowserServiceError extends Error {
   constructor(
     readonly code: BrowserServiceErrorCode,
     message: string,
+    /**
+     * Optional structured details the ops layer merges into the error frame's
+     * `details` when the service message is surfaced as the frame `message`
+     * (0.9.8 session caps). Hub-controlled, metadata only.
+     */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "BrowserServiceError";

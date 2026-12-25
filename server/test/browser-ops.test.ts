@@ -65,13 +65,14 @@ afterEach(async () => {
 
 let opIdCounter = 1;
 
-/** A settled op frame; error frames carry code/message, result frames carry result. */
+/** A settled op frame; error frames carry code/message/details, result frames carry result. */
 interface OpReply {
   type: number;
   opId: number | null;
   result: Record<string, unknown>;
   code?: string;
   message?: string;
+  details?: Record<string, unknown>;
 }
 
 async function callOp(
@@ -385,24 +386,86 @@ describe("browser.open", () => {
     }
   });
 
-  test("session caps: global and per-exclave limits fail closed with rate_limited", async () => {
+  test("session caps: global limit fails closed with rate_limited and the global cap message", async () => {
     // Global cap of 1: the second open must be refused.
     const stack = await setupBrowserStack({ browserMaxSessions: 1 });
-    await openSession(stack);
+    const opened = await openSession(stack);
     const second = await callOp(stack.conn, "browser.open", {});
     expect(second.type).toBe(MESSAGE_TYPE.ERROR);
     expect(second.code).toBe("rate_limited");
+    // 0.9.8: the agent-visible frame message names the cap kind and limit,
+    // not the generic ops-window text.
+    expect(second.message).toBe(
+      "Global browser session limit reached (1); close an active browser session or retry later.",
+    );
+    expect(second.details).toMatchObject({ cap: "global", limit: 1 });
+    // No other session's identifiers leak into the message or details.
+    expect(second.message).not.toContain(opened.sessionId);
+    expect(JSON.stringify(second.details)).not.toContain(opened.sessionId);
   });
 
-  test("session caps: per-exclave limit fails closed with rate_limited", async () => {
+  test("session caps: per-exclave limit fails closed with rate_limited and the per-exclave cap message", async () => {
     const stack = await setupBrowserStack({
       browserMaxSessions: 10,
       browserMaxSessionsPerExclave: 1,
     });
-    await openSession(stack);
+    const opened = await openSession(stack);
     const second = await callOp(stack.conn, "browser.open", {});
     expect(second.type).toBe(MESSAGE_TYPE.ERROR);
     expect(second.code).toBe("rate_limited");
+    expect(second.message).toBe(
+      "Per-exclave browser session limit reached (1); another browser session is active on this exclave. Close it or retry after it finishes.",
+    );
+    expect(second.details).toMatchObject({ cap: "per_exclave", limit: 1 });
+    expect(second.message).not.toContain(opened.sessionId);
+    expect(JSON.stringify(second.details)).not.toContain(opened.sessionId);
+  });
+
+  test("session caps: recording limit fails closed with rate_limited and the recording cap message", async () => {
+    const stack = await setupBrowserStack({
+      browserMaxSessions: 4,
+      browserMaxSessionsPerExclave: 2,
+      browserMaxRecordingSessions: 1,
+    });
+    const opened = await callOp(stack.conn, "browser.open", { recordVideo: true });
+    expect(opened.type).toBe(MESSAGE_TYPE.RESULT);
+    const second = await callOp(stack.conn, "browser.open", { recordVideo: true });
+    expect(second.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(second.code).toBe("rate_limited");
+    expect(second.message).toBe(
+      "Recording session limit reached (1); close an active recording session or retry later.",
+    );
+    expect(second.details).toMatchObject({ cap: "recording", limit: 1 });
+    // A non-recording open still works under the same caps.
+    const third = await callOp(stack.conn, "browser.open", {});
+    expect(third.type).toBe(MESSAGE_TYPE.RESULT);
+  });
+
+  test("session caps: a busy per-exclave slot answers the distinct cap message and open succeeds after close", async () => {
+    // Regression (0.9.8): browser_open on an occupied per-exclave slot must
+    // return the per-exclave cap message (not the generic ops-window text),
+    // and a successful open must still work once the slot is closed.
+    const stack = await setupBrowserStack({
+      browserMaxSessions: 10,
+      browserMaxSessionsPerExclave: 1,
+    });
+    const opened = await openSession(stack);
+    const busy = await callOp(stack.conn, "browser.open", {});
+    expect(busy.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(busy.code).toBe("rate_limited");
+    expect(busy.message).toBe(
+      "Per-exclave browser session limit reached (1); another browser session is active on this exclave. Close it or retry after it finishes.",
+    );
+    expect(busy.message).not.toBe("Operation rate limit exceeded.");
+
+    // Close the occupying session: the slot frees and the next open succeeds.
+    const closed = await callOp(stack.conn, "browser.close", {
+      sessionId: opened.sessionId,
+    });
+    expect(closed.type).toBe(MESSAGE_TYPE.RESULT);
+    const reopened = await callOp(stack.conn, "browser.open", {});
+    expect(reopened.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(reopened.result.sessionId).toMatch(/^bs_/);
   });
 });
 

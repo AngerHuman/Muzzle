@@ -63,6 +63,7 @@ interface OpReply {
   result: Record<string, unknown>;
   code?: string;
   message?: string;
+  details?: Record<string, unknown>;
 }
 
 async function callOp(
@@ -153,7 +154,7 @@ describe("browser.open recordVideo opt-in (Phase 1)", () => {
     expect(res.code).toBe("record_video_disabled");
   });
 
-  test("a second recording session beyond the cap answers rate_limited", async () => {
+  test("a second recording session beyond the cap answers rate_limited with the recording cap message", async () => {
     const stack = await setupBrowserStack({
       browserMaxSessions: 4,
       browserMaxSessionsPerExclave: 2,
@@ -163,6 +164,11 @@ describe("browser.open recordVideo opt-in (Phase 1)", () => {
     const second = await callOp(stack.conn, "browser.open", { recordVideo: true });
     expect(second.type).toBe(MESSAGE_TYPE.ERROR);
     expect(second.code).toBe("rate_limited");
+    // 0.9.8: the agent-visible message names the recording cap and its limit.
+    expect(second.message).toBe(
+      "Recording session limit reached (1); close an active recording session or retry later.",
+    );
+    expect(second.details).toMatchObject({ cap: "recording", limit: 1 });
     // A non-recording open still works under the same caps.
     await openSessionId(stack, {});
   });

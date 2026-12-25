@@ -9,7 +9,10 @@
  * marker list.
  */
 import { describe, expect, test } from "bun:test";
-import { BROWSER_ERROR_MESSAGES } from "../src/features/browser/error-catalog";
+import {
+  BROWSER_ERROR_MESSAGES,
+  BROWSER_SESSION_CAP_MESSAGES,
+} from "../src/features/browser/error-catalog";
 import { NavigatorError } from "../src/features/browser/navigator-client";
 import { CODE_MESSAGES } from "../src/features/browser/ops";
 import { asBrowserServiceError, BrowserServiceError } from "../src/features/browser/service";
@@ -48,6 +51,35 @@ function markerViolations(texts: Record<string, string>): string[] {
 describe("browser error messages avoid dead-transport marker substrings", () => {
   test("every ops CODE_MESSAGES text is free of marker phrases", () => {
     expect(markerViolations(CODE_MESSAGES)).toEqual([]);
+  });
+
+  test("the session-cap rate_limited messages are free of marker phrases (0.9.8)", () => {
+    // The three cap texts ride the frame message, so they are scanned like
+    // every other agent-facing text — across a range of limit values so the
+    // interpolated number cannot introduce a marker substring.
+    const caps: Record<string, string> = {};
+    for (const limit of [1, 2, 10, 100]) {
+      caps[`global(${limit})`] = BROWSER_SESSION_CAP_MESSAGES.global(limit);
+      caps[`perExclave(${limit})`] = BROWSER_SESSION_CAP_MESSAGES.perExclave(limit);
+      caps[`recording(${limit})`] = BROWSER_SESSION_CAP_MESSAGES.recording(limit);
+    }
+    expect(markerViolations(caps)).toEqual([]);
+    // Each text names its cap kind, includes the limit number and gives
+    // actionable close/retry guidance — and never another session's identifiers.
+    expect(BROWSER_SESSION_CAP_MESSAGES.global(2)).toContain("Global browser session limit");
+    expect(BROWSER_SESSION_CAP_MESSAGES.global(2)).toContain("(2)");
+    expect(BROWSER_SESSION_CAP_MESSAGES.perExclave(1)).toContain(
+      "Per-exclave browser session limit",
+    );
+    expect(BROWSER_SESSION_CAP_MESSAGES.perExclave(1)).toContain("(1)");
+    expect(BROWSER_SESSION_CAP_MESSAGES.recording(1)).toContain("Recording session limit");
+    expect(BROWSER_SESSION_CAP_MESSAGES.recording(1)).toContain("(1)");
+    for (const text of Object.values(caps)) {
+      expect(text).toMatch(/close|retry/i);
+      expect(text.endsWith(".")).toBe(true);
+      expect(text).not.toMatch(/bs_[0-9a-f-]{8,}/);
+      expect(text).not.toMatch(/bp_[0-9a-f-]{8,}/);
+    }
   });
 
   test("service-mapped navigator errors are free of marker phrases", () => {
