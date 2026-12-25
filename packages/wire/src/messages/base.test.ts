@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  Attest,
+  DrainAck,
   ErrorMessage,
   EventAck,
   encodeWireMessage,
   getMessageEntry,
   Hello,
   MESSAGE_TYPE,
+  Op,
   Welcome,
   WireFrameReader,
   type WireMessage,
@@ -104,6 +107,12 @@ describe("WireMessageBase.build", () => {
       ],
       [ErrorMessage.build({ opId: 0, code: "c", message: "m", retryable: true }), ErrorMessage],
       [EventAck.build({ eventId: 7 }), EventAck],
+      // F27: the exact builders the e2e wire client (e2e/browser/wire.ts)
+      // uses on its positive path — each must round-trip into its own class.
+      [Hello.build(helloFields()), Hello],
+      [Attest.build({ pins: [], posture: {}, binaryVersion: "0.9.8" }), Attest],
+      [Op.build({ opId: 1, method: "browser.open", params: {}, deadlineMs: 60_000 }), Op],
+      [DrainAck.build({ inFlight: 0 }), DrainAck],
     ];
     for (const [message, Ctor] of cases) {
       expect(message).toBeInstanceOf(Ctor);

@@ -4,15 +4,36 @@
  * The wire client speaks the exclave mTLS TCP wire protocol (muzzle-tcp-v2) —
  * the same handshake and OP/RESULT contour the compiled exclave client uses —
  * so the suite drives the real agent->Hub ops path, not a shortcut.
+ *
+ * Every message this client sends is built with the PRODUCTION wire message
+ * classes (Hello.build / Attest.build / Op.build / DrainAck.build /
+ * EventAck.build from @muzzle/wire, F27) and every received message is
+ * discriminated with typed `instanceof` guards — decodeFrame returns real
+ * instances of the production classes, so no `(m as { ... })` casts and no
+ * hand-rolled object literals ride the wire path. Deliberate negative wire
+ * fixtures (e.g. the raw CONNECT probes in browser.e2e.ts) stay separate
+ * and never weaken this encoding/decoding path.
  */
 import fs from "node:fs";
 import path from "node:path";
+import { isRecord } from "@muzzle/protocol/guards";
 import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import {
+  Attest,
+  Bye,
+  Drain,
+  DrainAck,
   decodeFrame,
+  ErrorMessage,
+  Event,
+  EventAck,
   encodeWireMessage,
+  Hello,
   isWireError,
-  MESSAGE_TYPE,
+  Op,
+  OpResult,
+  Ready,
+  Welcome,
   WireFrameReader,
   type WireMessage,
 } from "@muzzle/wire";
@@ -99,7 +120,7 @@ export async function createWrongLoginSecret(): Promise<void> {
 
 export interface WireConn {
   send(message: WireMessage): void;
-  waitFor<T>(predicate: (m: unknown) => boolean, timeoutMs?: number): Promise<T>;
+  waitFor<T extends WireMessage>(guard: (m: unknown) => m is T, timeoutMs?: number): Promise<T>;
   close(): void;
   closed: Promise<unknown>;
 }
@@ -108,6 +129,17 @@ export interface ExclaveConn {
   conn: WireConn;
   capabilities: string[];
 }
+
+/**
+ * Typed wire guards for received messages (F27): decodeFrame returns real
+ * instances of the production message classes, so `instanceof` IS the
+ * guard — no `(m as { type?: number })` casts. Exported for the focused
+ * contract test (wire.test.ts).
+ */
+export const isWelcome = (m: unknown): m is Welcome => m instanceof Welcome;
+export const isReady = (m: unknown): m is Ready => m instanceof Ready;
+export const isOpAnswer = (m: unknown): m is OpResult | ErrorMessage =>
+  m instanceof OpResult || m instanceof ErrorMessage;
 
 /** The exclave mTLS TCP wire client (same handshake the exclave client uses). */
 export async function connectExclave(
@@ -163,16 +195,16 @@ export async function connectExclave(
         }
         for (const frame of frames) {
           const message = decodeFrame(frame);
-          if (message.type === MESSAGE_TYPE.BYE) {
+          if (message instanceof Bye) {
             closedResolve(message);
             continue;
           }
           messages.push(message);
-          if (message.type === MESSAGE_TYPE.DRAIN) {
-            s.write(encodeWireMessage({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 }));
+          if (message instanceof Drain) {
+            s.write(encodeWireMessage(DrainAck.build({ inFlight: 0 })));
           }
-          if (message.type === MESSAGE_TYPE.EVENT) {
-            s.write(encodeWireMessage({ type: MESSAGE_TYPE.EVENT_ACK, eventId: message.eventId }));
+          if (message instanceof Event) {
+            s.write(encodeWireMessage(EventAck.build({ eventId: message.eventId })));
           }
         }
       },
@@ -190,11 +222,14 @@ export async function connectExclave(
 
   const conn: WireConn = {
     send: (message) => socket.write(encodeWireMessage(message)),
-    async waitFor<T>(predicate: (m: unknown) => boolean, timeoutMs = 10_000): Promise<T> {
+    async waitFor<T extends WireMessage>(
+      guard: (m: unknown) => m is T,
+      timeoutMs = 10_000,
+    ): Promise<T> {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
-        const found = messages.find(predicate);
-        if (found !== undefined) return found as T;
+        const found = messages.find((m): m is T => guard(m));
+        if (found !== undefined) return found;
         if (Date.now() > deadline) {
           throw new Error(
             `timed out waiting for wire message; got ${JSON.stringify(messages).slice(0, 400)}`,
@@ -207,27 +242,21 @@ export async function connectExclave(
     closed,
   };
 
-  conn.send({
-    type: MESSAGE_TYPE.HELLO,
-    tenant: "browser-e2e",
-    agentId: "browser-e2e-driver",
-    instanceId: crypto.randomUUID(),
-    bootId: crypto.randomUUID(),
-    nonce: crypto.randomUUID(),
-    resume: null,
-    capabilities: [...(opts.capabilities ?? [])],
-    clientTime: new Date().toISOString(),
-  } as WireMessage);
-  const welcome = await conn.waitFor<{ capabilities: string[]; sessionId: string }>(
-    (m) => (m as { type?: number }).type === MESSAGE_TYPE.WELCOME,
+  conn.send(
+    Hello.build({
+      tenant: "browser-e2e",
+      agentId: "browser-e2e-driver",
+      instanceId: crypto.randomUUID(),
+      bootId: crypto.randomUUID(),
+      nonce: crypto.randomUUID(),
+      resume: null,
+      capabilities: [...(opts.capabilities ?? [])],
+      clientTime: new Date().toISOString(),
+    }),
   );
-  conn.send({
-    type: MESSAGE_TYPE.ATTEST,
-    pins: [],
-    posture: {},
-    binaryVersion: version,
-  } as WireMessage);
-  await conn.waitFor((m) => (m as { type?: number }).type === MESSAGE_TYPE.READY);
+  const welcome = await conn.waitFor(isWelcome);
+  conn.send(Attest.build({ pins: [], posture: {}, binaryVersion: version }));
+  await conn.waitFor(isReady);
   return { conn, capabilities: welcome.capabilities };
 }
 
@@ -247,28 +276,21 @@ export async function callOp(
   params: Record<string, unknown> = {},
 ): Promise<OpReply> {
   const opId = opIdCounter++;
-  conn.send({
-    type: MESSAGE_TYPE.OP,
-    opId,
-    method,
-    params,
-    deadlineMs: 60_000,
-  } as WireMessage);
-  const frame = await conn.waitFor<Record<string, unknown>>(
-    (m) =>
-      ((m as { type?: number }).type === MESSAGE_TYPE.RESULT ||
-        (m as { type?: number }).type === MESSAGE_TYPE.ERROR) &&
-      (m as { opId?: number }).opId === opId,
+  conn.send(Op.build({ opId, method, params, deadlineMs: 60_000 }));
+  const frame = await conn.waitFor(
+    (m): m is OpResult | ErrorMessage => isOpAnswer(m) && m.opId === opId,
     60_000,
   );
   const raw = JSON.stringify(frame);
-  if (frame.type === MESSAGE_TYPE.RESULT) {
-    return { ok: true, result: frame.result as Record<string, unknown>, raw };
+  if (frame instanceof OpResult) {
+    // The op result payload is opaque JSON on the wire; the production
+    // TcpApi reads it through isRecord too (non-record answers read as {}).
+    return { ok: true, result: isRecord(frame.result) ? frame.result : {}, raw };
   }
   return {
     ok: false,
-    code: frame.code as string,
-    message: frame.message as string,
+    code: frame.code,
+    message: frame.message,
     raw,
   };
 }
