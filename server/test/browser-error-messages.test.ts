@@ -80,6 +80,11 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
       ["unreachable", new NavigatorError("boom", 0, "unreachable")],
       ["launch_failed", new NavigatorError("boom", 500, "launch_failed")],
       ["setup_failed", new NavigatorError("boom", 500, "setup_failed")],
+      // Navigator file download support: structured download failure codes.
+      ["download_too_large", new NavigatorError("boom", 500, "download_too_large")],
+      ["download_timeout", new NavigatorError("boom", 500, "download_timeout")],
+      ["download_failed", new NavigatorError("boom", 500, "download_failed")],
+      ["artifact_quota_exceeded", new NavigatorError("boom", 500, "artifact_quota_exceeded")],
     ];
     for (const [label, error] of cases) {
       const serviceError = asBrowserServiceError(error);
@@ -146,6 +151,31 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
     expect(profileUnrestorable.message).toBe(CODE_MESSAGES.profile_unrestorable);
   });
 
+  test("download codes map through asBrowserServiceError with the catalog texts", () => {
+    // Navigator file download support: the navigator-thrown download codes
+    // keep their structured meaning (never flatten to navigator_error) and
+    // answer the single owned catalog text.
+    const cases = [
+      ["download_too_large", "download_too_large"],
+      ["download_timeout", "download_timeout"],
+      ["download_failed", "download_failed"],
+      ["artifact_quota_exceeded", "artifact_quota_exceeded"],
+    ] as const;
+    for (const [navigatorCode, catalogCode] of cases) {
+      const mapped = asBrowserServiceError(
+        new NavigatorError("raw navigator text", 500, navigatorCode),
+      );
+      expect(mapped.code).toBe(catalogCode);
+      expect(mapped.message).toBe(BROWSER_ERROR_MESSAGES[catalogCode]);
+      // The navigator's raw message is never echoed to the agent.
+      expect(mapped.message).not.toContain("raw navigator text");
+    }
+    // The Hub-side gate code exists in the ops catalog with its own text.
+    expect(CODE_MESSAGES.download_unsupported).toBe(
+      "File downloads require a client that supports direct media artifacts.",
+    );
+  });
+
   test("the profile delete not_found message is profile-appropriate (round-4 finding 6)", () => {
     const mapped = asBrowserServiceError(
       new BrowserServiceError("not_found", "Profile not found."),
@@ -189,6 +219,10 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
       "unreachable",
       "launch_failed",
       "setup_failed",
+      "download_too_large",
+      "download_timeout",
+      "download_failed",
+      "artifact_quota_exceeded",
       "some_unknown_code",
     ];
     for (const navCode of navigatorCodes) {

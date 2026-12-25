@@ -2,8 +2,10 @@
  * Browser tools — the MCP face of the action-only `browser.*` ops plane
  * (`docs/design/navigator.md`).
  *
- * Nine tools wrap the nine Hub ops one-to-one. The Hub owns the session
- * lifecycle, target URL shape (HTTPS scheme) and the secret
+ * Eleven tools: ten wrap the ten Hub ops one-to-one, and
+ * `browser_download_save` is client-local (no Hub op — the downloaded bytes
+ * move over the direct :9444 media path, never through the Hub). The Hub owns
+ * the session lifecycle, target URL shape (HTTPS scheme) and the secret
  * resolution (local vault or external provider); the exclave policy dialer
  * is the single owner of port 443 + SSRF/public-IP enforcement on every
  * CONNECT; the navigator only ever
@@ -37,16 +39,20 @@ import {
   BrowserProfileNameFieldsDto,
   BrowserSnapshotFieldsDto,
 } from "@muzzle/protocol/browser-dto";
+import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
 import { isRecord } from "@muzzle/protocol/guards";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
   type CompileOptions,
+  Custom,
   IsBoolean,
   IsIn,
   IsOptional,
   IsString,
+  isAbsolutePath,
   Matches,
+  MaxLength,
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
@@ -161,6 +167,49 @@ class FillSecretDto extends Validator {
 }
 
 /**
+ * `browser_download_save` input (navigator file download support):
+ * sessionId + artifactId wire shapes, and `destPath` — absolute and
+ * `..`-free via the shared `isAbsolutePath` predicate (@muzzle/validator),
+ * composed with a control-character ban and a length cap. The live
+ * filesystem checks (symlink / existing-file refusal) are domain logic in
+ * TcpApi's atomic write, not DTO shape validation.
+ */
+const ARTIFACT_ID_MESSAGE = "artifactId must be 32 lowercase hex characters";
+const DEST_PATH_MAX_LENGTH = 4096;
+const DEST_PATH_MESSAGE =
+  "destPath must be an absolute path without .. segments or control characters " +
+  `(at most ${DEST_PATH_MAX_LENGTH} chars)`;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+const DEST_PATH_NO_CONTROL_RE = /^[^\x00-\x1f\x7f]+$/;
+
+class BrowserDownloadSaveDto extends Validator {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  @Matches(MEDIA_ARTIFACT_ID_RE, ARTIFACT_ID_MESSAGE)
+  @IsString(ARTIFACT_ID_MESSAGE)
+  artifactId: string;
+
+  // TC39 bottom-up: @IsString runs first, then the length cap, the
+  // control-char ban and finally the absolute/`..`-free predicate.
+  @Custom(isAbsolutePath, DEST_PATH_MESSAGE)
+  @Matches(DEST_PATH_NO_CONTROL_RE, DEST_PATH_MESSAGE)
+  @MaxLength(DEST_PATH_MAX_LENGTH, DEST_PATH_MESSAGE)
+  @IsString(DEST_PATH_MESSAGE)
+  destPath: string;
+
+  @IsBoolean()
+  @IsOptional()
+  overwrite?: boolean;
+
+  static override readonly validateOptions: CompileOptions = {
+    ...STRICT_VALIDATE_OPTIONS,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+/**
  * Domain logic note: the act companion rule (which of ref/text/key/x/y must
  * be present or absent per action) is NOT re-checked here — it lives in the
  * shared BrowserActFieldsDto this tool's ActDto extends (one contract across
@@ -174,16 +223,6 @@ function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Er
   return new Error(result.issues?.[0]?.message ?? "Invalid input.");
 }
 
-/**
- * 0.9.3: assemble the MCP content for a navigate/act result. When an inline
- * screenshot is attached, the JSON text block carries the metadata WITHOUT
- * imageBase64 (the payload is stripped and replaced by screenshotAttached /
- * screenshotBytes markers) and the image rides as a native MCP image block;
- * when no screenshot is attached the plain JSON result is returned unchanged
- * (byte-for-byte backward compatible, including screenshotOmitted /
- * screenshotUnchanged markers). The base64 never appears in the text block
- * and is never logged.
- */
 function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
   const shot = result.screenshot;
   if (!isRecord(shot) || typeof shot.imageBase64 !== "string") return result;
@@ -211,7 +250,7 @@ function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
   };
 }
 
-// --- the nine tools ----------------------------------------------------------
+// --- the eleven tools --------------------------------------------------------
 
 /**
  * `browser_open` input: the SHARED optional `profile` field
@@ -305,6 +344,12 @@ export class BrowserOpenTool extends Tool {
  * never fails the navigation — the result carries a structured
  * `snapshotOmitted` reason instead). Keep includeSnapshot opt-in: large
  * snapshots bloat agent context.
+ *
+ * Navigator file download support: when the navigation triggers a file
+ * download, the result carries a metadata-only `download` descriptor
+ * ({artifactId, filename, mimeType, byteLength, sha256, expiresAt} — never
+ * the bytes). List a session's downloads with `browser_downloads` and save
+ * the bytes to a local path with `browser_download_save`.
  */
 export class BrowserNavigateTool extends Tool {
   name = "browser_navigate";
@@ -329,7 +374,10 @@ export class BrowserNavigateTool extends Tool {
     "password inputs masked) as a native image content block alongside the JSON metadata — when the session was " +
     'opened with autoScreenshot "on_change" the capture is automatic (screenshotUnchanged: true when the frame ' +
     'did not change; screenshotOmitted "sensitive_page" while a filled password is armed). A capture problem ' +
-    "never fails the navigation — the result carries screenshotOmitted with a reason code instead.";
+    "never fails the navigation — the result carries screenshotOmitted with a reason code instead. " +
+    "If the navigation triggers a file download, the result carries a metadata-only download descriptor " +
+    "({artifactId, filename, mimeType, byteLength, sha256, expiresAt} — never the bytes): list a session's " +
+    "downloads with browser_downloads and save the bytes to a local path with browser_download_save.";
   inputSchema = {
     type: "object",
     properties: {
@@ -452,6 +500,9 @@ export class BrowserSnapshotTool extends Tool {
  * `browser_act` — one whitelisted action (click/fill/type/press on a snapshot
  * ref, or click_at at viewport pixel coordinates), or a BATCH of actions in
  * one call (SpeedUp Phase 2). No arbitrary selectors, no evaluate, no raw CDP.
+ * When the action triggers a file download, the result carries a
+ * metadata-only `download` descriptor (see `browser_downloads` /
+ * `browser_download_save`).
  */
 export class BrowserActTool extends Tool {
   name = "browser_act";
@@ -492,7 +543,10 @@ export class BrowserActTool extends Tool {
     "after the final action (or early-stop) in both single and batch mode; when the session was opened " +
     'with autoScreenshot "on_change" the capture is automatic (screenshotUnchanged: true when the frame ' +
     'did not change; screenshotOmitted "sensitive_page" while a filled password is armed). A capture ' +
-    "problem never fails the action — the result carries screenshotOmitted with a reason code instead.";
+    "problem never fails the action — the result carries screenshotOmitted with a reason code instead. " +
+    "If the action triggers a file download, the result carries a metadata-only download descriptor " +
+    "({artifactId, filename, mimeType, byteLength, sha256, expiresAt} — never the bytes): list a session's " +
+    "downloads with browser_downloads and save the bytes to a local path with browser_download_save.";
   inputSchema = {
     type: "object",
     properties: {
@@ -713,6 +767,100 @@ export class BrowserScreenshotTool extends Tool {
 }
 
 /**
+ * `browser_downloads` — list a session's recent file-download descriptors
+ * (navigator file download support). Metadata ONLY: {artifactId, filename,
+ * mimeType: "application/octet-stream", byteLength, sha256, expiresAt} per
+ * download, chronological oldest first, from the Hub's bounded per-session
+ * ring buffer (async JS-triggered downloads that fired after browser_act
+ * returned are included). The bytes are never relayed over MCP or the Hub —
+ * save them with `browser_download_save`, which fetches them over the
+ * direct :9444 media path (sha256-verified, 20 MiB per-download cap).
+ */
+export class BrowserDownloadsTool extends Tool {
+  name = "browser_downloads";
+  description =
+    "List a browser session's recent file downloads (metadata only): each entry is " +
+    "{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, chronological oldest first. " +
+    "Includes downloads that fired asynchronously after browser_navigate/browser_act returned " +
+    "(a bounded per-session ring buffer, so the oldest entries roll off). " +
+    "The bytes are NOT included and never ride the Hub ops plane: save a download to a local path " +
+    "with browser_download_save, which fetches the bytes over the direct media path " +
+    "(sha256-verified, 20 MiB per-download cap, 5-minute artifact TTL). " +
+    "navigate/act results also carry a download descriptor directly when that call triggered the download.";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+    },
+    required: ["sessionId"],
+  };
+
+  async execute(input: unknown) {
+    const validated = SessionIdDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    return await this.api.browserDownloads(validated.value.sessionId);
+  }
+}
+
+/**
+ * `browser_download_save` — save one downloaded file to a local path
+ * (navigator file download support; CLIENT-LOCAL, no Hub op). The descriptor
+ * comes from `browser_downloads` or a navigate/act result; the bytes are
+ * fetched over the direct :9444 media path via the session's egress tunnel
+ * (sha256-verified against the descriptor, 20 MiB per-download cap) and
+ * written atomically: a unique temp file in the same directory is renamed
+ * over the destination.
+ *
+ * Path safety: destPath must be absolute and `..`-free (validated here); a
+ * symbolic-link destination is ALWAYS refused (even with overwrite: true);
+ * an existing regular file is refused unless overwrite: true.
+ */
+export class BrowserDownloadSaveTool extends Tool {
+  name = "browser_download_save";
+  description =
+    "Save a downloaded file to a local path. artifactId comes from browser_downloads or the " +
+    "download descriptor in a browser_navigate/browser_act result. The bytes are fetched over the " +
+    "direct media path (sha256-verified against the descriptor, 20 MiB cap) and written atomically " +
+    "to destPath, which must be an absolute path without .. segments. Returns {path, byteLength, sha256}. " +
+    "Safety: a symbolic-link destination is always refused; an existing file is refused unless " +
+    "overwrite: true. Fails with download_not_found when the artifactId is not one of the session's " +
+    "cached downloads (list them with browser_downloads first).";
+  inputSchema = {
+    type: "object",
+    properties: {
+      sessionId: { type: "string", description: "Session id from browser_open" },
+      artifactId: {
+        type: "string",
+        description:
+          "Download artifact id (32 lowercase hex) from browser_downloads or a navigate/act download descriptor",
+      },
+      destPath: {
+        type: "string",
+        description:
+          "Absolute local destination path (no .. segments, no control characters); symlinks are always refused, an existing file needs overwrite: true",
+      },
+      overwrite: {
+        type: "boolean",
+        description: "Optional (default false): replace an existing regular file at destPath",
+      },
+    },
+    required: ["sessionId", "artifactId", "destPath"],
+  };
+
+  async execute(input: unknown) {
+    const validated = BrowserDownloadSaveDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    const { sessionId, artifactId, destPath, overwrite } = validated.value;
+    return await this.api.browserDownloadSave({
+      sessionId,
+      artifactId,
+      destPath,
+      ...(overwrite !== undefined ? { overwrite } : {}),
+    });
+  }
+}
+
+/**
  * `browser_close` — destroy the browser context. Also accepts
  * already-terminated sessions so local state can always be torn down. For a
  * recordVideo session the answer carries a metadata-only recording descriptor
@@ -831,7 +979,7 @@ export class BrowserProfileDeleteTool extends Tool {
   }
 }
 
-/** All nine browser tools, in wire order. */
+/** All eleven browser tools, in wire order (browser_download_save is client-local). */
 export const BROWSER_TOOLS = [
   BrowserOpenTool,
   BrowserNavigateTool,
@@ -839,6 +987,8 @@ export const BROWSER_TOOLS = [
   BrowserActTool,
   BrowserFillSecretTool,
   BrowserScreenshotTool,
+  BrowserDownloadsTool,
+  BrowserDownloadSaveTool,
   BrowserCloseTool,
   BrowserProfilesListTool,
   BrowserProfileDeleteTool,

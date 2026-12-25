@@ -248,3 +248,91 @@ describe("ArtifactStore Phase 1: video/webm per-MIME caps and wiped-except", () 
     expect(store.usageOf(SESSION)).toBe(recording.byteLength);
   });
 });
+
+describe("ArtifactStore downloads: filename and the application/octet-stream cap", () => {
+  test("put with a filename stores it and get exposes it on the StoredArtifact", () => {
+    const store = makeStore({ sessionQuotaBytes: 1024 * 1024 });
+    const data = Buffer.from("downloaded-bytes");
+    const descriptor = put(store, data, {
+      mimeType: "application/octet-stream",
+      filename: "report.pdf",
+    });
+    expect(descriptor.mimeType).toBe("application/octet-stream");
+    expect(descriptor.filename).toBe("report.pdf");
+    const stored = store.get(SESSION, descriptor.artifactId, EXCLAVE, BOOT);
+    expect(stored).not.toBeNull();
+    expect(stored?.filename).toBe("report.pdf");
+    expect(stored?.data.equals(data)).toBe(true);
+    // An artifact put WITHOUT a filename keeps the field absent.
+    const plain = put(store, Buffer.from("screenshot"));
+    expect(plain.filename).toBeUndefined();
+    expect(store.get(SESSION, plain.artifactId, EXCLAVE, BOOT)?.filename).toBeUndefined();
+  });
+
+  test("the filename is DTO-validated (already-sanitized wire shape only)", () => {
+    const store = makeStore();
+    // Traversal, quotes, semicolons, control chars and leading dots are all
+    // refused — producers must run sanitizeDownloadFilename first.
+    for (const filename of ["../etc/passwd", 'a"b"c.txt', "a;b.txt", ".hidden", "a\tb.txt"]) {
+      expect(() =>
+        put(store, Buffer.from("x"), { mimeType: "application/octet-stream", filename }),
+      ).toThrow(ArtifactStoreError);
+    }
+    expect(store.artifactCount(SESSION)).toBe(0);
+  });
+
+  test("application/octet-stream is accepted up to the 20 MiB download cap", () => {
+    const store = makeStore({ sessionQuotaBytes: 64 * 1024 * 1024 });
+    const atCap = Buffer.alloc(20 * 1024 * 1024, 5);
+    const descriptor = put(store, atCap, {
+      mimeType: "application/octet-stream",
+      filename: "at-cap.bin",
+    });
+    expect(descriptor.byteLength).toBe(20 * 1024 * 1024);
+    expect(store.get(SESSION, descriptor.artifactId, EXCLAVE, BOOT)?.data.equals(atCap)).toBe(true);
+  });
+
+  test("a download over the 20 MiB cap is refused, never truncated", () => {
+    const store = makeStore({ sessionQuotaBytes: 64 * 1024 * 1024 });
+    const tooBig = Buffer.alloc(20 * 1024 * 1024 + 1, 6);
+    expect(() =>
+      put(store, tooBig, { mimeType: "application/octet-stream", filename: "too-big.bin" }),
+    ).toThrow(ArtifactStoreError);
+    try {
+      put(store, tooBig, { mimeType: "application/octet-stream", filename: "too-big.bin" });
+    } catch (err) {
+      expect((err as ArtifactStoreError).code).toBe("artifact_too_large");
+    }
+    expect(store.artifactCount(SESSION)).toBe(0);
+  });
+
+  test("the per-session quota refuses a download that would exceed it", () => {
+    const store = makeStore({ sessionQuotaBytes: 100, maxArtifactBytes: 1000 });
+    put(store, Buffer.alloc(60, 1), { mimeType: "application/octet-stream", filename: "a.bin" });
+    expect(() =>
+      put(store, Buffer.alloc(60, 2), { mimeType: "application/octet-stream", filename: "b.bin" }),
+    ).toThrow(ArtifactStoreError);
+    try {
+      put(store, Buffer.alloc(60, 2), {
+        mimeType: "application/octet-stream",
+        filename: "b.bin",
+      });
+    } catch (err) {
+      expect((err as ArtifactStoreError).code).toBe("artifact_quota_exceeded");
+    }
+    expect(store.usageOf(SESSION)).toBe(60);
+  });
+
+  test("wipeSession clears stored downloads synchronously", () => {
+    const store = makeStore({ sessionQuotaBytes: 1024 * 1024 });
+    const descriptor = put(store, Buffer.from("download-bytes"), {
+      mimeType: "application/octet-stream",
+      filename: "wipe-me.bin",
+    });
+    expect(store.artifactCount(SESSION)).toBe(1);
+    expect(store.wipeSession(SESSION)).toBe(1);
+    expect(store.get(SESSION, descriptor.artifactId, EXCLAVE, BOOT)).toBeNull();
+    expect(store.artifactCount(SESSION)).toBe(0);
+    expect(store.usageOf(SESSION)).toBe(0);
+  });
+});

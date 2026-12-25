@@ -6,6 +6,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
+  type DownloadArtifactDescriptor,
   type MediaArtifactDescriptor,
   mediaContentRange,
   mediaUnsatisfiableContentRange,
@@ -155,6 +156,17 @@ export interface FakeNavigator {
    * instead of the well-formed default (malformed answer tests).
    */
   navigateAnswer: Record<string, unknown> | null;
+  /**
+   * Navigator file download support: the descriptors the downloads route
+   * answers (default: an empty list).
+   */
+  downloadsList: DownloadArtifactDescriptor[];
+  /**
+   * Navigator file download support: when set, the downloads route answers
+   * 500 {error: <code>} instead of succeeding (structured navigator
+   * error-code mapping tests, e.g. download_failed).
+   */
+  failDownloadsCode: string | null;
   stop: () => Promise<void>;
 }
 
@@ -189,6 +201,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     fillFilled: null as string[] | null,
     healthAnswer: null as Record<string, unknown> | null,
     navigateAnswer: null as Record<string, unknown> | null,
+    downloadsList: [] as DownloadArtifactDescriptor[],
+    failDownloadsCode: null as string | null,
     artifactStatusOverride: null as number | null,
     artifactStall: false,
     artifactStreamCancelled: false,
@@ -344,7 +358,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         );
       }
       const m =
-        /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|screenshot-artifact|close|url)$/.exec(
+        /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|screenshot-artifact|downloads|close|url)$/.exec(
           url.pathname,
         );
       if (m) {
@@ -472,6 +486,14 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
                 expiresAt: Date.now() + 300_000,
               },
             });
+          case "downloads":
+            if (state.failDownloadsCode !== null) {
+              return Response.json(
+                { error: state.failDownloadsCode, message: "downloads failed" },
+                { status: 500 },
+              );
+            }
+            return Response.json({ ok: true, downloads: state.downloadsList });
           case "close":
             if (state.failClose) return Response.json({ error: "down" }, { status: 500 });
             closeCalls.push(sessionId);
@@ -550,6 +572,18 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set navigateAnswer(v: Record<string, unknown> | null) {
       state.navigateAnswer = v;
+    },
+    get downloadsList() {
+      return state.downloadsList;
+    },
+    set downloadsList(v: DownloadArtifactDescriptor[]) {
+      state.downloadsList = v;
+    },
+    get failDownloadsCode() {
+      return state.failDownloadsCode;
+    },
+    set failDownloadsCode(v: string | null) {
+      state.failDownloadsCode = v;
     },
     get closeRecording() {
       return state.closeRecording;

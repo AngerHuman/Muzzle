@@ -1,4 +1,16 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   SudoReportParams,
   SudoRequestParams,
@@ -2241,5 +2253,366 @@ describe("0.9.3 inline screenshot op param forwarding and result parsing", () =>
     const omitted = api.browserAct("sess-1", { action: "click", ref: "e5" });
     answerResult(session, { ok: true, screenshotOmitted: "too_large" });
     await expect(omitted).resolves.toEqual({ ok: true, screenshotOmitted: "too_large" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Navigator file download support: the browser.downloads op, the per-session
+// descriptor cache (populated from navigate/act results and downloads
+// answers, cleared on close) and the client-local save flow (bytes fetched
+// over the egress manager, then written atomically to a local path).
+// ---------------------------------------------------------------------------
+
+describe("TcpApi browser downloads (navigator file download support)", () => {
+  const GRANT = {
+    sessionId: "bs_dl-1",
+    exclaveId: "ex_test",
+    token: "a".repeat(64),
+    grantExpiresAt: 1_800_000_000_000,
+    hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+    ingressHost: "navigator.example",
+    ingressPort: 9444,
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+    allowedPorts: [443],
+  };
+
+  const PAYLOAD = Buffer.from("hello download");
+  const DESCRIPTOR = {
+    artifactId: "c".repeat(32),
+    filename: "report.pdf",
+    mimeType: "application/octet-stream",
+    byteLength: PAYLOAD.length,
+    sha256: createHash("sha256").update(PAYLOAD).digest("hex"),
+    expiresAt: 1_800_000_000_000,
+  };
+
+  class FetchManager {
+    started = false;
+    stoppedWith: string | null = null;
+    readonly fetchCalls: Array<{ artifact: unknown; maxBytes?: number }> = [];
+    constructor(private readonly payload: Buffer | Error) {}
+    start(): void {
+      this.started = true;
+    }
+    waitReady(): Promise<boolean> {
+      return Promise.resolve(true);
+    }
+    stop(reason?: string): void {
+      this.stoppedWith = reason ?? "stopped";
+    }
+    fetchArtifact(artifact: unknown, opts?: { maxBytes?: number }): Promise<Buffer> {
+      this.fetchCalls.push({ artifact, maxBytes: opts?.maxBytes });
+      if (this.payload instanceof Error) return Promise.reject(this.payload);
+      return Promise.resolve(this.payload);
+    }
+  }
+
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "muzzle-dl-"));
+  });
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function dlSession(ops: string[]): FakeExclaveSession {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [...session.advertisedCapabilities, ...ops];
+    return session;
+  }
+
+  function answerResult(session: FakeExclaveSession, result: Record<string, unknown>): void {
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+  }
+
+  function makeApi(session: FakeExclaveSession, manager: FetchManager): TcpApi {
+    return new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+  }
+
+  /** Open a browser session so the egress manager is registered. */
+  async function openSession(session: FakeExclaveSession, api: TcpApi): Promise<void> {
+    const open = api.browserOpen();
+    answerResult(session, { sessionId: GRANT.sessionId, grant: GRANT });
+    await open;
+  }
+
+  /** Open a session and cache DESCRIPTOR via a browser.downloads answer. */
+  async function openWithCachedDownload(
+    manager: FetchManager,
+  ): Promise<{ session: FakeExclaveSession; api: TcpApi }> {
+    const session = dlSession(["browser.open", "browser.downloads"]);
+    const api = makeApi(session, manager);
+    await openSession(session, api);
+    const listed = api.browserDownloads(GRANT.sessionId);
+    answerResult(session, { downloads: [DESCRIPTOR] });
+    await listed;
+    return { session, api };
+  }
+
+  test("browserDownloads calls the browser.downloads op, returns and caches the descriptors", async () => {
+    const session = dlSession(["browser.open", "browser.downloads"]);
+    const manager = new FetchManager(PAYLOAD);
+    const api = makeApi(session, manager);
+    await openSession(session, api);
+
+    const pending = api.browserDownloads(GRANT.sessionId);
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.downloads");
+    expect(op.params).toEqual({ sessionId: GRANT.sessionId });
+    answerResult(session, { downloads: [DESCRIPTOR] });
+    await expect(pending).resolves.toEqual([DESCRIPTOR]);
+
+    // The answered descriptors are cached: a save needs no re-list.
+    const destPath = join(dir, "listed.bin");
+    const saved = await api.browserDownloadSave({
+      sessionId: GRANT.sessionId,
+      artifactId: DESCRIPTOR.artifactId,
+      destPath,
+    });
+    expect(saved).toEqual({
+      path: destPath,
+      byteLength: PAYLOAD.length,
+      sha256: DESCRIPTOR.sha256,
+    });
+    expect(readFileSync(destPath).equals(PAYLOAD)).toBe(true);
+    // The fetch rode the egress manager with the media descriptor rebuilt
+    // field-by-field (the download-only filename key is not passed to the
+    // strict media descriptor DTO) and the default per-MIME cap.
+    expect(manager.fetchCalls).toEqual([
+      {
+        artifact: {
+          artifactId: DESCRIPTOR.artifactId,
+          mimeType: DESCRIPTOR.mimeType,
+          byteLength: DESCRIPTOR.byteLength,
+          sha256: DESCRIPTOR.sha256,
+          expiresAt: DESCRIPTOR.expiresAt,
+        },
+        maxBytes: undefined,
+      },
+    ]);
+  });
+
+  test("browserDownloads fails closed on malformed descriptor items (strict item DTO)", async () => {
+    const session = dlSession(["browser.downloads"]);
+    const api = new TcpApi(CONFIG, session);
+
+    const badSha = api.browserDownloads("sess-1");
+    answerResult(session, { downloads: [{ ...DESCRIPTOR, sha256: "not-hex" }] });
+    await expect(badSha).rejects.toThrow(
+      "muzzle: browser.downloads returned a malformed download descriptor",
+    );
+
+    const badFilename = api.browserDownloads("sess-1");
+    answerResult(session, { downloads: [{ ...DESCRIPTOR, filename: "../evil.sh" }] });
+    await expect(badFilename).rejects.toThrow("malformed download descriptor");
+
+    const extraKey = api.browserDownloads("sess-1");
+    answerResult(session, { downloads: [{ ...DESCRIPTOR, bogus: 1 }] });
+    await expect(extraKey).rejects.toThrow("malformed download descriptor");
+
+    const notArray = api.browserDownloads("sess-1");
+    answerResult(session, { downloads: "nope" });
+    await expect(notArray).rejects.toThrow("malformed");
+  });
+
+  test("browserNavigate/browserAct results expose the download descriptor and cache it", async () => {
+    const session = dlSession(["browser.open", "browser.navigate", "browser.act"]);
+    const manager = new FetchManager(PAYLOAD);
+    const api = makeApi(session, manager);
+    await openSession(session, api);
+
+    const nav = api.browserNavigate(GRANT.sessionId, "https://example.com/report");
+    answerResult(session, {
+      url: "https://example.com/report",
+      title: "Report",
+      download: DESCRIPTOR,
+    });
+    const navResult = await nav;
+    expect(navResult.download).toEqual(DESCRIPTOR);
+
+    const act = api.browserAct(GRANT.sessionId, { action: "click", ref: "e5" });
+    answerResult(session, { ok: true, download: DESCRIPTOR });
+    const actResult = await act;
+    expect(actResult.download).toEqual(DESCRIPTOR);
+
+    // Cached from the navigate/act results: save without any downloads call.
+    const destPath = join(dir, "from-act.bin");
+    const saved = await api.browserDownloadSave({
+      sessionId: GRANT.sessionId,
+      artifactId: DESCRIPTOR.artifactId,
+      destPath,
+    });
+    expect(saved.sha256).toBe(DESCRIPTOR.sha256);
+    expect(readFileSync(destPath).equals(PAYLOAD)).toBe(true);
+  });
+
+  test("a navigate answer without a download field stays clean (version skew)", async () => {
+    const session = dlSession(["browser.navigate"]);
+    const api = new TcpApi(CONFIG, session);
+    const pending = api.browserNavigate("sess-1", "https://example.com/");
+    answerResult(session, { url: "https://example.com/", title: "T" });
+    const result = await pending;
+    expect(Object.hasOwn(result, "download")).toBe(false);
+  });
+
+  test("a malformed download descriptor on navigate/act fails closed", async () => {
+    const session = dlSession(["browser.navigate", "browser.act"]);
+    const api = new TcpApi(CONFIG, session);
+
+    const nav = api.browserNavigate("sess-1", "https://example.com/");
+    answerResult(session, {
+      url: "https://example.com/",
+      title: "T",
+      download: { ...DESCRIPTOR, filename: "../evil.sh" },
+    });
+    await expect(nav).rejects.toThrow(
+      "muzzle: browser.navigate returned a malformed download descriptor",
+    );
+
+    const act = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: true, download: { ...DESCRIPTOR, byteLength: -1 } });
+    await expect(act).rejects.toThrow(
+      "muzzle: browser.act returned a malformed download descriptor",
+    );
+  });
+
+  test("browserClose clears the session's cached download descriptors", async () => {
+    const session = dlSession(["browser.open", "browser.downloads", "browser.close"]);
+    const manager = new FetchManager(PAYLOAD);
+    const api = makeApi(session, manager);
+    await openSession(session, api);
+
+    const listed = api.browserDownloads(GRANT.sessionId);
+    answerResult(session, { downloads: [DESCRIPTOR] });
+    await listed;
+
+    const closed = api.browserClose(GRANT.sessionId);
+    answerResult(session, { ok: true });
+    await closed;
+
+    await expect(
+      api.browserDownloadSave({
+        sessionId: GRANT.sessionId,
+        artifactId: DESCRIPTOR.artifactId,
+        destPath: join(dir, "after-close.bin"),
+      }),
+    ).rejects.toThrow("download_not_found");
+  });
+
+  test("browserDownloadSave writes the fetched bytes atomically, leaving no temp file", async () => {
+    const manager = new FetchManager(PAYLOAD);
+    const { api } = await openWithCachedDownload(manager);
+    const destPath = join(dir, "atomic.bin");
+    const saved = await api.browserDownloadSave({
+      sessionId: GRANT.sessionId,
+      artifactId: DESCRIPTOR.artifactId,
+      destPath,
+    });
+    expect(saved).toEqual({
+      path: destPath,
+      byteLength: PAYLOAD.length,
+      sha256: DESCRIPTOR.sha256,
+    });
+    expect(readFileSync(destPath).equals(PAYLOAD)).toBe(true);
+    expect(readdirSync(dir).filter((name) => name.startsWith(".muzzle-download-"))).toEqual([]);
+  });
+
+  test("browserDownloadSave refuses an existing destination without overwrite", async () => {
+    const manager = new FetchManager(PAYLOAD);
+    const { api } = await openWithCachedDownload(manager);
+    const destPath = join(dir, "existing.bin");
+    writeFileSync(destPath, "original-content");
+    await expect(
+      api.browserDownloadSave({
+        sessionId: GRANT.sessionId,
+        artifactId: DESCRIPTOR.artifactId,
+        destPath,
+      }),
+    ).rejects.toThrow("download_exists");
+    // The existing file is untouched.
+    expect(readFileSync(destPath).toString()).toBe("original-content");
+  });
+
+  test("browserDownloadSave with overwrite: true replaces an existing regular file", async () => {
+    const manager = new FetchManager(PAYLOAD);
+    const { api } = await openWithCachedDownload(manager);
+    const destPath = join(dir, "overwrite.bin");
+    writeFileSync(destPath, "original-content");
+    const saved = await api.browserDownloadSave({
+      sessionId: GRANT.sessionId,
+      artifactId: DESCRIPTOR.artifactId,
+      destPath,
+      overwrite: true,
+    });
+    expect(saved.path).toBe(destPath);
+    expect(readFileSync(destPath).equals(PAYLOAD)).toBe(true);
+  });
+
+  test("browserDownloadSave refuses a symbolic-link destination even with overwrite: true", async () => {
+    const manager = new FetchManager(PAYLOAD);
+    const { api } = await openWithCachedDownload(manager);
+    const targetPath = join(dir, "target.bin");
+    writeFileSync(targetPath, "target-content");
+    const linkPath = join(dir, "link.bin");
+    symlinkSync(targetPath, linkPath);
+    await expect(
+      api.browserDownloadSave({
+        sessionId: GRANT.sessionId,
+        artifactId: DESCRIPTOR.artifactId,
+        destPath: linkPath,
+        overwrite: true,
+      }),
+    ).rejects.toThrow("symbolic link");
+    // Neither the link target nor the link itself was touched.
+    expect(readFileSync(targetPath).toString()).toBe("target-content");
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+  });
+
+  test("browserDownloadSave fails structured on an unknown artifactId, before any fetch", async () => {
+    const manager = new FetchManager(PAYLOAD);
+    const { api } = await openWithCachedDownload(manager);
+    await expect(
+      api.browserDownloadSave({
+        sessionId: GRANT.sessionId,
+        artifactId: "d".repeat(32),
+        destPath: join(dir, "unknown.bin"),
+      }),
+    ).rejects.toThrow("download_not_found");
+    expect(manager.fetchCalls).toEqual([]);
+  });
+
+  test("browserDownloadSave fails closed when no egress tunnel is available", async () => {
+    // No browser.open: the descriptor is cached via the op answer, but no
+    // egress manager is registered for the session.
+    const session = dlSession(["browser.downloads"]);
+    const api = new TcpApi(CONFIG, session);
+    const listed = api.browserDownloads(GRANT.sessionId);
+    answerResult(session, { downloads: [DESCRIPTOR] });
+    await listed;
+    await expect(
+      api.browserDownloadSave({
+        sessionId: GRANT.sessionId,
+        artifactId: DESCRIPTOR.artifactId,
+        destPath: join(dir, "no-tunnel.bin"),
+      }),
+    ).rejects.toThrow("no egress tunnel available");
+  });
+
+  test("a fetch failure surfaces structured and writes nothing", async () => {
+    const manager = new FetchManager(new Error("artifact fetch failed: sha_mismatch"));
+    const { api } = await openWithCachedDownload(manager);
+    const destPath = join(dir, "fail.bin");
+    await expect(
+      api.browserDownloadSave({
+        sessionId: GRANT.sessionId,
+        artifactId: DESCRIPTOR.artifactId,
+        destPath,
+      }),
+    ).rejects.toThrow("sha_mismatch");
+    expect(readdirSync(dir)).not.toContain("fail.bin");
+    expect(readdirSync(dir).filter((name) => name.startsWith(".muzzle-download-"))).toEqual([]);
   });
 });

@@ -7,7 +7,12 @@
  * the optional behavior that the replaced local copies disagreed on.
  */
 import { describe, expect, test } from "bun:test";
-import { MEDIA_RANGE_HEADER_MAX_LENGTH, MediaRangeHeaderDto } from "./egress-dto";
+import {
+  DownloadArtifactDescriptorDto,
+  MEDIA_RANGE_HEADER_MAX_LENGTH,
+  MediaRangeHeaderDto,
+} from "./egress-dto";
+import { DOWNLOAD_FILENAME_MAX_LENGTH, MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES } from "./egress-policy";
 
 describe("MediaRangeHeaderDto", () => {
   test("accepts an absent Range header (optional)", () => {
@@ -83,6 +88,58 @@ describe("MediaRangeHeaderDto", () => {
 
   test("rejects unknown keys (STRICT)", () => {
     const r = MediaRangeHeaderDto.validate({ range: "bytes=0-1", extra: 1 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+  });
+});
+
+describe("DownloadArtifactDescriptorDto", () => {
+  const valid = {
+    artifactId: "0123456789abcdef0123456789abcdef",
+    filename: "report.pdf",
+    mimeType: "application/octet-stream",
+    byteLength: 1024,
+    sha256: "a".repeat(64),
+    expiresAt: 1_700_000_000_000,
+  };
+
+  test("accepts a well-formed download descriptor", () => {
+    const r = DownloadArtifactDescriptorDto.validate(valid);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.filename).toBe("report.pdf");
+  });
+
+  test("rejects an unsanitized filename (traversal, controls, quotes, leading dot)", () => {
+    for (const filename of [
+      "../etc/passwd",
+      "a/b.txt",
+      "a\\b.txt",
+      'evil";.txt',
+      ".hidden",
+      "with\u0000nul.txt",
+      "",
+      "x".repeat(DOWNLOAD_FILENAME_MAX_LENGTH + 1),
+    ]) {
+      expect(DownloadArtifactDescriptorDto.validate({ ...valid, filename }).ok).toBe(false);
+    }
+  });
+
+  test("rejects an over-cap byteLength and a malformed sha256/artifactId", () => {
+    expect(
+      DownloadArtifactDescriptorDto.validate({
+        ...valid,
+        byteLength: MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES + 1,
+      }).ok,
+    ).toBe(false);
+    expect(DownloadArtifactDescriptorDto.validate({ ...valid, byteLength: 0 }).ok).toBe(false);
+    expect(DownloadArtifactDescriptorDto.validate({ ...valid, sha256: "xyz" }).ok).toBe(false);
+    expect(DownloadArtifactDescriptorDto.validate({ ...valid, artifactId: "short" }).ok).toBe(
+      false,
+    );
+  });
+
+  test("rejects unknown keys (STRICT)", () => {
+    const r = DownloadArtifactDescriptorDto.validate({ ...valid, extra: 1 });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
   });

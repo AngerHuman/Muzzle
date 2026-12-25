@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import net from "node:net";
 import {
+  DOWNLOAD_FILENAME_FALLBACK,
+  DOWNLOAD_FILENAME_MAX_LENGTH,
+  DOWNLOAD_FILENAME_RE,
+  downloadContentDisposition,
   EGRESS_ALLOWED_PORTS,
   EGRESS_CONNECT_ERROR_CODES,
   EGRESS_CONNECT_ERROR_STATUS,
@@ -19,13 +23,16 @@ import {
   MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_ERROR_STATUS,
   MEDIA_MAX_ARTIFACT_BYTES,
+  MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES,
   MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_RANGE_HEADER_RE,
+  MEDIA_SESSION_QUOTA_BYTES,
   mediaContentRange,
   mediaMaxArtifactBytes,
   mediaUnsatisfiableContentRange,
   parseConnectAuthority,
   resolveMediaRange,
+  sanitizeDownloadFilename,
 } from "./egress-policy";
 
 describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
@@ -522,5 +529,65 @@ describe("resolveMediaRange (RFC 9110 single ranges, Phase 1)", () => {
       start: 90,
       end: 99,
     });
+  });
+});
+
+describe("download artifacts: MIME, cap, filename sanitization", () => {
+  test("application/octet-stream is an accepted artifact MIME with the 20 MiB download cap", () => {
+    expect(MEDIA_ARTIFACT_MIME_TYPES).toContain("application/octet-stream");
+    expect(mediaMaxArtifactBytes("application/octet-stream")).toBe(
+      MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES,
+    );
+    // The download cap stays within the per-session quota and above the
+    // image cap, exactly like the video cap.
+    expect(MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES).toBeLessThanOrEqual(MEDIA_SESSION_QUOTA_BYTES);
+    expect(MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES).toBeGreaterThan(MEDIA_MAX_ARTIFACT_BYTES);
+    // Images keep their 2 MiB cap.
+    expect(mediaMaxArtifactBytes("image/jpeg")).toBe(MEDIA_MAX_ARTIFACT_BYTES);
+  });
+
+  test("sanitizeDownloadFilename reduces traversal to a basename", () => {
+    expect(sanitizeDownloadFilename("../../etc/passwd")).toBe("passwd");
+    expect(sanitizeDownloadFilename("..\\..\\windows\\system32\\evil.exe")).toBe("evil.exe");
+    expect(sanitizeDownloadFilename("/abs/path/report.pdf")).toBe("report.pdf");
+    expect(sanitizeDownloadFilename("C:\\Users\\x\\file.zip")).toBe("file.zip");
+  });
+
+  test("sanitizeDownloadFilename strips controls, quotes and separators", () => {
+    expect(sanitizeDownloadFilename('evil";\u0000\u0007.json')).toBe("evil.json");
+    expect(sanitizeDownloadFilename("a/b\\c.txt")).toBe("c.txt");
+    expect(sanitizeDownloadFilename("semi;colon.txt")).toBe("semicolon.txt");
+    expect(sanitizeDownloadFilename('quote"file.txt')).toBe("quotefile.txt");
+  });
+
+  test("sanitizeDownloadFilename strips leading dots and falls back when empty", () => {
+    expect(sanitizeDownloadFilename("..")).toBe(DOWNLOAD_FILENAME_FALLBACK);
+    expect(sanitizeDownloadFilename(".")).toBe(DOWNLOAD_FILENAME_FALLBACK);
+    expect(sanitizeDownloadFilename(".hidden")).toBe("hidden");
+    expect(sanitizeDownloadFilename("...")).toBe(DOWNLOAD_FILENAME_FALLBACK);
+    expect(sanitizeDownloadFilename("")).toBe(DOWNLOAD_FILENAME_FALLBACK);
+    expect(sanitizeDownloadFilename("/")).toBe(DOWNLOAD_FILENAME_FALLBACK);
+    expect(sanitizeDownloadFilename("\u0000\u0001")).toBe(DOWNLOAD_FILENAME_FALLBACK);
+  });
+
+  test("sanitizeDownloadFilename caps at 128 chars and always matches the wire RE", () => {
+    const long = `a${"b".repeat(200)}.txt`;
+    const sanitized = sanitizeDownloadFilename(long);
+    expect(sanitized.length).toBe(DOWNLOAD_FILENAME_MAX_LENGTH);
+    expect(DOWNLOAD_FILENAME_RE.test(sanitized)).toBe(true);
+    for (const name of [
+      "report.pdf",
+      "passwd",
+      "evil.json",
+      DOWNLOAD_FILENAME_FALLBACK,
+      "with space.txt",
+      "unicode-f\u00f6le.txt",
+    ]) {
+      expect(DOWNLOAD_FILENAME_RE.test(sanitizeDownloadFilename(name))).toBe(true);
+    }
+  });
+
+  test("downloadContentDisposition quotes the sanitized filename", () => {
+    expect(downloadContentDisposition("report.pdf")).toBe('attachment; filename="report.pdf"');
   });
 });

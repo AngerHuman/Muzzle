@@ -1,11 +1,18 @@
+import { randomUUID } from "node:crypto";
+import { linkSync, lstatSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   BROWSER_PROFILE_NAME_RE,
   BROWSER_PROFILE_STATUSES,
   type BrowserProfileStatus,
   type BrowserSnapshotMode,
 } from "@muzzle/protocol/browser-dto";
-import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
 import {
+  DownloadArtifactDescriptorDto,
+  MediaArtifactDescriptorDto,
+} from "@muzzle/protocol/egress-dto";
+import {
+  type DownloadArtifactDescriptor,
   type EgressGrant,
   isEgressAllowedPorts,
   MEDIA_MAX_ARTIFACT_BYTES,
@@ -59,6 +66,8 @@ import {
   type BrowserActResult,
   type BrowserChallengeState,
   type BrowserCloseResult,
+  type BrowserDownloadSaveParams,
+  type BrowserDownloadSaveResult,
   type BrowserFillSecretResult,
   type BrowserFillStatus,
   type BrowserInlineScreenshot,
@@ -164,6 +173,15 @@ export class TcpApi extends Api implements UpdateTransport {
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
   /** Live egress tunnel managers, one per open browser session. */
   private readonly egressManagers = new Map<string, EgressManagerLike>();
+  /**
+   * Per-session cache of download descriptors (navigator file download
+   * support): sessionId -> (artifactId -> descriptor). Populated from the
+   * `download` field of browser.navigate/browser.act results and from
+   * browser.downloads answers; cleared on browser.close and when every
+   * tunnel stops. Metadata only — the bytes are fetched over the direct
+   * :9444 media path at save time.
+   */
+  private readonly downloadDescriptors = new Map<string, Map<string, DownloadArtifactDescriptor>>();
   private readonly egressPoolSize: number;
   private readonly egressReadyTimeoutMs: number;
   private readonly egressAllowPrivateTargets: boolean;
@@ -391,7 +409,13 @@ export class TcpApi extends Api implements UpdateTransport {
       },
       { timeoutMs: BROWSER_OP_TIMEOUT_MS },
     );
-    return readBrowserNavigateResult(result);
+    const parsed = readBrowserNavigateResult(result);
+    // Navigator file download support: cache the metadata-only descriptor so
+    // a later browser.download_save can fetch the bytes without a re-list.
+    if (parsed.download !== undefined) {
+      this.cacheDownloadDescriptor(sessionId, parsed.download);
+    }
+    return parsed;
   }
 
   async browserSnapshot(
@@ -430,7 +454,12 @@ export class TcpApi extends Api implements UpdateTransport {
     const result = await this.request("browser.act", opParams, {
       timeoutMs: BROWSER_OP_TIMEOUT_MS,
     });
-    return readBrowserActResult(result);
+    const parsed = readBrowserActResult(result);
+    // Navigator file download support: same descriptor caching as navigate.
+    if (parsed.download !== undefined) {
+      this.cacheDownloadDescriptor(sessionId, parsed.download);
+    }
+    return parsed;
   }
 
   async browserFillSecret(
@@ -478,6 +507,73 @@ export class TcpApi extends Api implements UpdateTransport {
     return { imageBase64: parsed.imageBase64, mimeType: parsed.mimeType };
   }
 
+  /**
+   * `browser.downloads` (navigator file download support): the session's
+   * recent download descriptors, chronological oldest first (the Hub's
+   * bounded per-session ring buffer). Metadata only — every descriptor is
+   * cached locally so a later browser.download_save can fetch the bytes over
+   * the direct :9444 media path without a re-list.
+   */
+  async browserDownloads(sessionId: string): Promise<DownloadArtifactDescriptor[]> {
+    const result = await this.request(
+      "browser.downloads",
+      { sessionId },
+      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
+    );
+    const parsed = BrowserDownloadsResultDto.validate(result);
+    if (!parsed.ok) throw malformedBrowserResult("downloads", parsed.issues);
+    const downloads = parsed.value.downloads;
+    for (const descriptor of downloads) {
+      this.cacheDownloadDescriptor(sessionId, descriptor);
+    }
+    return downloads;
+  }
+
+  /**
+   * `browser.download_save` (navigator file download support; client-local,
+   * no Hub op): look up the cached descriptor, fetch the bytes over the
+   * direct :9444 media path via the session's egress manager (sha256-
+   * verified, per-MIME 20 MiB cap enforced inside fetchArtifact) and write
+   * them atomically to the validated absolute destination path.
+   */
+  async browserDownloadSave(params: BrowserDownloadSaveParams): Promise<BrowserDownloadSaveResult> {
+    const descriptor = this.downloadDescriptors.get(params.sessionId)?.get(params.artifactId);
+    if (descriptor === undefined) {
+      throw new Error(
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.notFound}: no download descriptor cached for artifactId "${params.artifactId}" ` +
+          `in session "${params.sessionId}" (list them with browser_downloads first)`,
+      );
+    }
+    const manager = this.egressManagers.get(params.sessionId);
+    if (manager === undefined || manager.fetchArtifact === undefined) {
+      throw new Error(
+        "muzzle: browser.download_save: no egress tunnel available for the download artifact",
+      );
+    }
+    // The strict MediaArtifactDescriptorDto behind fetchArtifact does not
+    // carry the download-only `filename` key, so the media descriptor is
+    // rebuilt field-by-field (the same pattern as readBrowserOpenResult).
+    const bytes = await manager.fetchArtifact({
+      artifactId: descriptor.artifactId,
+      mimeType: descriptor.mimeType,
+      byteLength: descriptor.byteLength,
+      sha256: descriptor.sha256,
+      expiresAt: descriptor.expiresAt,
+    });
+    const path = writeDownloadFile(params.destPath, bytes, params.overwrite === true);
+    return { path, byteLength: bytes.length, sha256: descriptor.sha256 };
+  }
+
+  /** Cache one download descriptor under its session (metadata only). */
+  private cacheDownloadDescriptor(sessionId: string, descriptor: DownloadArtifactDescriptor): void {
+    let perSession = this.downloadDescriptors.get(sessionId);
+    if (perSession === undefined) {
+      perSession = new Map<string, DownloadArtifactDescriptor>();
+      this.downloadDescriptors.set(sessionId, perSession);
+    }
+    perSession.set(descriptor.artifactId, descriptor);
+  }
+
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
     // The local tunnel stops only once the close op actually left this
     // client: a pre-send local rejection (concurrency cap, capability deny,
@@ -503,6 +599,9 @@ export class TcpApi extends Api implements UpdateTransport {
       if (sent) {
         // The Hub revoked the navigator session; the local tunnel dies with it.
         this.stopEgress(sessionId, "browser.close");
+        // The session's download descriptors die with it too (the artifact
+        // store is wiped Hub-side), so the cache must not outlive the session.
+        this.downloadDescriptors.delete(sessionId);
       }
     }
   }
@@ -546,6 +645,9 @@ export class TcpApi extends Api implements UpdateTransport {
       this.egressManagers.delete(sessionId);
       manager.stop(reason);
     }
+    // Every browser session bound to the tunnel is gone, so no cached
+    // download descriptor can ever be fetched again — drop them all.
+    this.downloadDescriptors.clear();
   }
 
   // --- sudo gate ----------------------------------------------------------------
@@ -1017,6 +1119,12 @@ function malformedBrowserResult(op: string, issues: readonly ValidationIssue[]):
   if (path === "artifact" || path.startsWith("artifact.")) {
     return new Error(`muzzle: browser.${op} returned a malformed artifact descriptor`);
   }
+  if (path === "download" || path.startsWith("download.")) {
+    return new Error(`muzzle: browser.${op} returned a malformed download descriptor`);
+  }
+  if (path === "downloads" || path.startsWith("downloads")) {
+    return new Error("muzzle: browser.downloads returned a malformed download descriptor");
+  }
   return new Error(`muzzle: browser.${op} returned a malformed result`);
 }
 
@@ -1140,6 +1248,14 @@ class BrowserNavigateResultDto extends Validator {
   @IsBoolean()
   @IsOptional()
   screenshotUnchanged?: boolean;
+  // Navigator file download support: optional metadata-only download
+  // descriptor. Optional for version skew (an older Hub never sends it);
+  // when present it keeps the shared STRICT descriptor DTO — a malformed
+  // descriptor fails the call closed.
+  @ValidateNested({ unknownKeys: "reject" })
+  @Type(() => DownloadArtifactDescriptorDto)
+  @IsOptional()
+  download?: DownloadArtifactDescriptor;
 }
 
 function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
@@ -1155,6 +1271,7 @@ function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavi
     screenshot,
     screenshotOmitted,
     screenshotUnchanged,
+    download,
   } = parsed.value;
   return {
     url,
@@ -1166,6 +1283,7 @@ function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavi
     ...(screenshot !== undefined ? { screenshot } : {}),
     ...(screenshotOmitted !== undefined ? { screenshotOmitted } : {}),
     ...(screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+    ...(download !== undefined ? { download } : {}),
   };
 }
 
@@ -1261,6 +1379,12 @@ class BrowserActResultDto extends Validator {
   @IsBoolean()
   @IsOptional()
   screenshotUnchanged?: boolean;
+  // Navigator file download support: optional metadata-only download
+  // descriptor (same contract as the navigate result).
+  @ValidateNested({ unknownKeys: "reject" })
+  @Type(() => DownloadArtifactDescriptorDto)
+  @IsOptional()
+  download?: DownloadArtifactDescriptor;
 }
 
 function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
@@ -1278,6 +1402,7 @@ function readBrowserActResult(result: Record<string, unknown>): BrowserActResult
     screenshot,
     screenshotOmitted,
     screenshotUnchanged,
+    download,
   } = parsed.value;
   const out: BrowserActResult = { ok };
   if (url !== undefined) out.url = url;
@@ -1290,7 +1415,19 @@ function readBrowserActResult(result: Record<string, unknown>): BrowserActResult
   if (screenshot !== undefined) out.screenshot = screenshot;
   if (screenshotOmitted !== undefined) out.screenshotOmitted = screenshotOmitted;
   if (screenshotUnchanged === true) out.screenshotUnchanged = true;
+  if (download !== undefined) out.download = download;
   return out;
+}
+
+/**
+ * The `browser.downloads` answer: `{ downloads: [...] }`, chronological
+ * oldest first. The outer shape keeps the DEFAULT tolerant options (version
+ * skew); every descriptor item keeps the shared STRICT download-descriptor
+ * DTO — a malformed item fails the call closed.
+ */
+class BrowserDownloadsResultDto extends Validator {
+  @IsArrayOf(() => DownloadArtifactDescriptorDto, { unknownKeys: "reject" })
+  downloads: DownloadArtifactDescriptor[];
 }
 
 class BrowserFillSecretResultDto extends Validator {
@@ -1450,6 +1587,96 @@ function readBrowserProfileDeleteResult(result: Record<string, unknown>): { ok: 
   const parsed = BrowserProfileDeleteResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("profile.delete", parsed.issues);
   return { ok: parsed.value.ok };
+}
+
+/**
+ * Client-local error codes for browser_download_save (the save is purely
+ * exclave-local — no Hub op exists for it). Exported so callers can match on
+ * the code instead of parsing message strings.
+ */
+export const DOWNLOAD_SAVE_ERROR_CODES = {
+  notFound: "download_not_found",
+  exists: "download_exists",
+  saveRefused: "download_save_refused",
+} as const;
+
+/**
+ * Atomic local write of one downloaded file (navigator file download
+ * support). This is filesystem-state domain logic, not DTO shape validation
+ * (AGENTS.md documented exception: live filesystem state cannot be declared
+ * in a DTO) — the destPath SHAPE (absolute, `..`-free, no control chars) is
+ * validated by the tool's params DTO before this runs.
+ *
+ * - a symbolic-link destination is refused ALWAYS, even with overwrite
+ *   (lstat, never stat, so a link is seen as a link; the temp+rename below
+ *   would replace the link itself rather than follow it, and this check
+ *   makes the refusal explicit);
+ * - an existing destination is refused unless overwrite is true, and must
+ *   be a regular file;
+ * - the bytes go to a unique temp file in the SAME directory (same
+ *   filesystem, so the rename is atomic) which is then renamed over the
+ *   destination; the temp file is removed on any failure.
+ */
+function writeDownloadFile(destPath: string, bytes: Buffer, overwrite: boolean): string {
+  let existing: Stats | undefined;
+  try {
+    existing = lstatSync(destPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.saveRefused}: destination "${destPath}" is a symbolic link`,
+      );
+    }
+    if (!existing.isFile()) {
+      throw new Error(
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.saveRefused}: destination "${destPath}" is not a regular file`,
+      );
+    }
+    if (!overwrite) {
+      throw new Error(
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.exists}: destination "${destPath}" already exists ` +
+          "(pass overwrite: true to replace it)",
+      );
+    }
+  }
+  const tempPath = join(dirname(destPath), `.muzzle-download-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tempPath, bytes, { mode: 0o600, flag: "wx" });
+    if (overwrite) {
+      // Atomic replace. rename(2) over a symlink replaces the LINK itself
+      // (never the target), so the symlink refusal above cannot be bypassed
+      // by a link planted between the lstat and the rename.
+      renameSync(tempPath, destPath);
+    } else {
+      // Atomic no-clobber: link(2) fails with EEXIST if destPath appeared
+      // between the lstat above and now — as a file OR a symlink — so the
+      // OS enforces the refusal and the check-then-act race is closed. The
+      // temp file is the same inode, so the mode (0600) is preserved.
+      try {
+        linkSync(tempPath, destPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          throw new Error(
+            `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.exists}: destination "${destPath}" already exists ` +
+              "(pass overwrite: true to replace it)",
+          );
+        }
+        throw error;
+      }
+      rmSync(tempPath, { force: true });
+    }
+  } catch (error) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort: the temp file may never have been created.
+    }
+    throw error;
+  }
+  return destPath;
 }
 
 function isSecretSummary(value: unknown): value is SecretSummary {

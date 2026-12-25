@@ -135,7 +135,12 @@ type BrowserErrorCode =
   | "profile_quota_exceeded"
   | "profile_storage_disabled"
   | "profile_io"
-  | "navigator_timeout";
+  | "navigator_timeout"
+  | "download_too_large"
+  | "download_timeout"
+  | "download_failed"
+  | "artifact_quota_exceeded"
+  | "download_unsupported";
 
 // Agent-facing error texts: the single owned catalog (error-catalog.ts) both
 // browser surfaces read from, so the wording cannot drift between copies.
@@ -537,6 +542,7 @@ function buildDisabledMethods(service: BrowserService | null): Record<BrowserMet
     "browser.act": disabled,
     "browser.fill_secret": disabled,
     "browser.screenshot": disabled,
+    "browser.downloads": disabled,
     "browser.close": disabled,
     "browser.profiles.list": disabled,
     "browser.profile.delete": disabled,
@@ -629,6 +635,12 @@ function buildMethods(
       if (urlHost(url) === null) {
         return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "url" });
       }
+      // Navigator file download support: a download descriptor rides the
+      // answer ONLY for direct-media clients — a client without the
+      // capability cannot fetch the bytes over the direct :9444 media path,
+      // so the op fails explicitly instead of silently dropping it.
+      const directMedia =
+        ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
       try {
         // SpeedUp Phase 2: optional waitUntil (default "load" navigator-side,
         // backward-compatible) and opt-in includeSnapshot ride the request;
@@ -655,6 +667,9 @@ function buildMethods(
           });
         }
         service.recordNavigation(gate.session, finalHost);
+        if (result.download !== undefined && !directMedia) {
+          return sendErr(ctx.conn, ctx.opId, "download_unsupported");
+        }
         const outcome = sendOk(ctx.conn, ctx.opId, {
           url: result.url,
           title: result.title,
@@ -677,6 +692,9 @@ function buildMethods(
             ? { screenshotOmitted: result.screenshotOmitted }
             : {}),
           ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+          // Navigator file download support: metadata-only descriptor (never
+          // bytes) for direct-media clients.
+          ...(result.download !== undefined ? { download: result.download } : {}),
         });
         // 0.9.3: when a capture was requested, attach the metadata-only
         // observation so the audit row records what rode the result.
@@ -748,6 +766,11 @@ function buildMethods(
       } = params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
+      // Navigator file download support: same direct-media gate as navigate —
+      // a client without the capability cannot fetch the bytes, so a download
+      // descriptor in the answer fails the op explicitly.
+      const directMedia =
+        ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
       try {
         // click_at coordinates are viewport pixels, not sensitive content —
         // they ride the op params to the navigator like ref/text/key do, and
@@ -793,6 +816,9 @@ function buildMethods(
         } else {
           service.touch(gate.session);
         }
+        if (result.download !== undefined && !directMedia) {
+          return sendErr(ctx.conn, ctx.opId, "download_unsupported");
+        }
         // Post-action page state (Phase 0 feedback) instead of a bare
         // {ok:true}: the agent can see whether the action navigated.
         // SpeedUp Phase 2 batch mode: the navigator answers a well-formed
@@ -822,6 +848,9 @@ function buildMethods(
               ? { screenshotOmitted: result.screenshotOmitted }
               : {}),
           ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+          // Navigator file download support: metadata-only descriptor (never
+          // bytes) for direct-media clients.
+          ...(result.download !== undefined ? { download: result.download } : {}),
         });
       } catch (error) {
         return failOp(ctx, gate.session, error);
@@ -1005,6 +1034,29 @@ function buildMethods(
           // the agent sees the refusal, not a generic failure.
           return sendErr(ctx.conn, ctx.opId, "screenshot_unmaskable");
         }
+        return failOp(ctx, gate.session, error);
+      }
+    },
+
+    "browser.downloads": async (_db, ctx) => {
+      const params = SessionParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
+      if (!gate.ok) return gate.outcome;
+      // Navigator file download support: the answer carries metadata-only
+      // descriptors whose bytes the exclave fetches over the direct :9444
+      // media path — a client without the direct-media capability cannot
+      // fetch them, so the op fails explicitly (never silently empty).
+      const directMedia =
+        ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
+      if (!directMedia) {
+        return sendErr(ctx.conn, ctx.opId, "download_unsupported");
+      }
+      try {
+        const result = await service.navigator.downloads(params.value.sessionId);
+        service.touch(gate.session);
+        return sendOk(ctx.conn, ctx.opId, { downloads: result.downloads });
+      } catch (error) {
         return failOp(ctx, gate.session, error);
       }
     },

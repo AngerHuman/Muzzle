@@ -25,8 +25,16 @@ import {
   type BrowserAutoScreenshotMode,
   type BrowserSnapshotMode,
 } from "@muzzle/protocol/browser-dto";
-import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
-import { MEDIA_ARTIFACT_ID_RE, type MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
+import {
+  DownloadArtifactDescriptorDto,
+  MediaArtifactDescriptorDto,
+  MediaRangeHeaderDto,
+} from "@muzzle/protocol/egress-dto";
+import {
+  type DownloadArtifactDescriptor,
+  MEDIA_ARTIFACT_ID_RE,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
   IsArrayOf,
@@ -139,6 +147,12 @@ export interface NavigatorNavigateResult extends NavigatorInlineScreenshotFields
    * when the requested snapshot was skipped (never a navigation failure).
    */
   snapshotOmitted?: string;
+  /**
+   * Navigator file download support: when the navigation triggered a file
+   * download, its metadata-only descriptor (never bytes). The exclave
+   * fetches the bytes separately over the direct :9444 media path.
+   */
+  download?: DownloadArtifactDescriptor;
 }
 
 /**
@@ -166,6 +180,11 @@ export interface NavigatorActResult extends NavigatorInlineScreenshotFields {
   snapshot?: string;
   /** SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason. */
   snapshotOmitted?: string;
+  /**
+   * Navigator file download support: when the action triggered a file
+   * download, its metadata-only descriptor (never bytes).
+   */
+  download?: DownloadArtifactDescriptor;
 }
 
 /** One executed item of a batched browser_act call (SpeedUp Phase 2). */
@@ -409,6 +428,17 @@ class NavigatorNavigateAnswerDto extends Validator {
   @IsBoolean()
   @IsOptional()
   screenshotUnchanged?: boolean;
+  /**
+   * Navigator file download support: optional for version skew — an older
+   * navigator never sends it; when present it must be a well-formed
+   * descriptor (validated with the shared @muzzle/protocol/egress-dto DTO).
+   * @IsOptional sits at the bottom so an absent field short-circuits before
+   * the nested validation runs.
+   */
+  @ValidateNested()
+  @Type(() => DownloadArtifactDescriptorDto)
+  @IsOptional()
+  download?: DownloadArtifactDescriptor;
 }
 
 class NavigatorSnapshotAnswerDto extends Validator {
@@ -492,6 +522,15 @@ class NavigatorActAnswerDto extends Validator {
   @IsBoolean()
   @IsOptional()
   screenshotUnchanged?: boolean;
+  /**
+   * Navigator file download support: optional for version skew; when
+   * present it must be a well-formed descriptor (the shared
+   * @muzzle/protocol/egress-dto DTO).
+   */
+  @ValidateNested()
+  @Type(() => DownloadArtifactDescriptorDto)
+  @IsOptional()
+  download?: DownloadArtifactDescriptor;
 }
 
 class NavigatorFillSecretAnswerDto extends Validator {
@@ -522,6 +561,20 @@ class NavigatorDeletedAnswerDto extends Validator {
 
   @IsBoolean()
   deleted: boolean;
+}
+
+/**
+ * Navigator file download support: the POST /sessions/:id/downloads answer —
+ * the session's completed download descriptors (metadata only, chronological
+ * order, oldest first). Each item is validated with the shared
+ * @muzzle/protocol/egress-dto DownloadArtifactDescriptorDto.
+ */
+class NavigatorDownloadsAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsArrayOf(() => DownloadArtifactDescriptorDto)
+  downloads: DownloadArtifactDescriptor[];
 }
 
 class NavigatorRemovedAnswerDto extends Validator {
@@ -770,6 +823,8 @@ export class NavigatorClient {
         ? { screenshotOmitted: parsed.value.screenshotOmitted }
         : {}),
       ...(parsed.value.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+      // Navigator file download support: metadata-only descriptor pass-through.
+      ...(parsed.value.download !== undefined ? { download: parsed.value.download } : {}),
     };
   }
 
@@ -864,6 +919,23 @@ export class NavigatorClient {
       `/sessions/${encodeURIComponent(sessionId)}/screenshot`,
       {},
     );
+  }
+
+  /**
+   * Navigator file download support: list the session's completed download
+   * descriptors (POST /sessions/:id/downloads, empty JSON body). Metadata
+   * ONLY — never bytes; the exclave fetches the bytes over the direct :9444
+   * media path. The answer is DTO-validated — a malformed descriptor fails
+   * closed (malformed_response).
+   */
+  async downloads(sessionId: string): Promise<{ downloads: DownloadArtifactDescriptor[] }> {
+    const answer = await this.callDto(
+      NavigatorDownloadsAnswerDto,
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/downloads`,
+      {},
+    );
+    return { downloads: answer.downloads };
   }
 
   /**

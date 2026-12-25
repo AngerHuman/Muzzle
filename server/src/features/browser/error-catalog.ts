@@ -91,4 +91,12 @@ export const BROWSER_ERROR_MESSAGES = {
   profile_io:
     "Persistent browser profile storage failed; retry the open, or delete the profile with browser_profile_delete if it keeps failing.",
   navigator_timeout: "Navigator request timed out; retry.",
+  // Navigator file download support: structured download failure codes plus
+  // the Hub-side gate for clients that cannot fetch artifact bytes.
+  download_too_large: "Downloaded file exceeds the 20 MiB artifact limit.",
+  download_timeout: "File download timed out.",
+  download_failed: "File download failed.",
+  artifact_quota_exceeded:
+    "Session artifact quota (25 MiB) exceeded; close the session or wait for artifacts to expire.",
+  download_unsupported: "File downloads require a client that supports direct media artifacts.",
 } as const;

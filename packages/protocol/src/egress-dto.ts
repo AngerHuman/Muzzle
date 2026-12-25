@@ -24,8 +24,12 @@ import {
   Validator,
 } from "@muzzle/validator";
 import {
+  DOWNLOAD_FILENAME_MAX_LENGTH,
+  DOWNLOAD_FILENAME_RE,
+  type DownloadArtifactDescriptor,
   MEDIA_ARTIFACT_ID_RE,
   MEDIA_ARTIFACT_MIME_TYPES,
+  MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES,
   MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_RANGE_HEADER_RE,
   MEDIA_SHA256_RE,
@@ -55,6 +59,50 @@ export class MediaArtifactDescriptorDto extends Validator implements MediaArtifa
   mimeType: string;
 
   @Max(MEDIA_MAX_VIDEO_ARTIFACT_BYTES)
+  @Min(1)
+  @IsInt()
+  byteLength: number;
+
+  @Matches(MEDIA_SHA256_RE)
+  @IsString()
+  sha256: string;
+
+  @Min(0)
+  @IsInt()
+  expiresAt: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The browser file download descriptor (metadata ONLY — never bytes): the
+ * shape navigate/act return under `download`, the `browser.downloads` op
+ * lists, and the exclave client validates before fetching bytes over the
+ * direct :9444 media path (sha256-verified) and writing them to a local
+ * destination.
+ *
+ * STRICT options: unknown keys are rejected. `filename` must already be
+ * sanitized (DOWNLOAD_FILENAME_RE — basename only, no separators/controls/
+ * quotes/leading dots, 128 char cap); producers run
+ * sanitizeDownloadFilename() before storing. byteLength is bounded by the
+ * download cap (20 MiB); each consumer still enforces its own per-MIME cap
+ * as domain logic on top, exactly like MediaArtifactDescriptorDto.
+ */
+export class DownloadArtifactDescriptorDto extends Validator implements DownloadArtifactDescriptor {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+
+  @MaxLength(DOWNLOAD_FILENAME_MAX_LENGTH)
+  @Matches(DOWNLOAD_FILENAME_RE)
+  @IsString()
+  filename: string;
+
+  @IsIn([...MEDIA_ARTIFACT_MIME_TYPES])
+  @IsString()
+  mimeType: string;
+
+  @Max(MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES)
   @Min(1)
   @IsInt()
   byteLength: number;

@@ -39,10 +39,12 @@
  * processes are left behind.
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
+  type DownloadArtifactDescriptor,
   type EgressGrant,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
@@ -75,6 +77,7 @@ import {
   waitForTunnelReady,
   writeGrant,
 } from "./browser/stack";
+import { DOWNLOAD_PAYLOAD } from "./browser/target/target";
 import {
   callOp,
   connectExclave,
@@ -951,6 +954,163 @@ test("media: browser_screenshot via the direct :9444 artifact path (browser_dire
 });
 
 // ---------------------------------------------------------------------------
+// Navigator file download support: an attachment navigation and a
+// click-triggered download answer metadata-only download descriptors; the
+// bytes are fetched over the direct :9444 media path (sha256-verified) and
+// die with the session.
+// ---------------------------------------------------------------------------
+
+test("downloads: attachment navigation + click download descriptors, :9444 byte fetch, close invalidation", async () => {
+  const creds = await mintExclave("browser-e2e-driver-download");
+  const { conn } = await connectExclave(creds, {
+    capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
+  });
+  try {
+    const open = await callOp(conn, "browser.open", {});
+    ctx.opResponses.push(open.raw);
+    expect(open.ok).toBe(true);
+    const sid = open.result?.sessionId as string;
+    const grant = open.result?.grant as unknown as EgressGrant;
+    expect(grant?.sessionId).toBe(sid);
+    writeGrant(sid, grant);
+    await waitForTunnelReady(sid, 90_000);
+
+    // (1) Navigate straight to the attachment route: page.goto rejects with
+    // "Download is starting" navigator-side, treated as a SUCCESSFUL
+    // navigation carrying the metadata-only download descriptor.
+    const nav = await callOp(conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/download",
+    });
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+    const download = nav.result?.download as DownloadArtifactDescriptor | undefined;
+    expect(download).toBeDefined();
+    expect(download?.filename).toBe("e2e-download.bin");
+    expect(download?.mimeType).toBe("application/octet-stream");
+    expect(download?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
+    expect(download?.sha256).toBe(createHash("sha256").update(DOWNLOAD_PAYLOAD).digest("hex"));
+    expect(download?.expiresAt).toBeGreaterThan(Date.now());
+    // The result URL is the attachment response URL (HTTPS), not the
+    // previous about:blank page.
+    expect(nav.result?.url).toBe("https://login.poc.test/download");
+
+    // The strict media descriptor DTO does not carry the download-only
+    // `filename` key, so the media descriptor is rebuilt field-by-field
+    // (the same pattern as the exclave client's browser_download_save).
+    const mediaDescriptor: MediaArtifactDescriptor = {
+      artifactId: download?.artifactId as string,
+      mimeType: download?.mimeType as string,
+      byteLength: download?.byteLength as number,
+      sha256: download?.sha256 as string,
+      expiresAt: download?.expiresAt as number,
+    };
+    const hostGrant: EgressGrant = {
+      ...grant,
+      ingressHost: "127.0.0.1",
+      ingressPort: INGRESS_PUBLISHED_PORT,
+    };
+    // (2) The bytes fetch over the direct :9444 path (fetchArtifactBytes
+    // verifies the sha256 against the descriptor) and match the fixture.
+    const bytes = await fetchArtifactBytes(hostGrant, mediaDescriptor);
+    expect(bytes.equals(DOWNLOAD_PAYLOAD)).toBe(true);
+
+    // (3) browser.downloads lists the session's recent download descriptors.
+    const list = await callOp(conn, "browser.downloads", { sessionId: sid });
+    ctx.opResponses.push(list.raw);
+    expect(list.ok).toBe(true);
+    const downloads = list.result?.downloads as DownloadArtifactDescriptor[];
+    expect(Array.isArray(downloads)).toBe(true);
+    expect(downloads.some((d) => d.artifactId === download?.artifactId)).toBe(true);
+
+    // (4) Click-triggered download: the /download-page link attaches the
+    // descriptor DIRECTLY to the browser.act result (the attachment response
+    // is observed during the action, so act waits event-driven for the
+    // download event — no ring-buffer fallback needed for a direct click).
+    const navPage = await callOp(conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/download-page",
+    });
+    ctx.opResponses.push(navPage.raw);
+    expect(navPage.ok).toBe(true);
+    const snap = await callOp(conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snap.raw);
+    expect(snap.ok).toBe(true);
+    // Refs may carry a frame prefix (fNeN) — the suite's established shape.
+    const linkRef = /link[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snap.result?.snapshot ?? ""),
+    )?.[1];
+    expect(linkRef).toBeDefined();
+    const click = await callOp(conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: linkRef,
+    });
+    ctx.opResponses.push(click.raw);
+    expect(click.ok).toBe(true);
+    const clickDownload = click.result?.download as DownloadArtifactDescriptor | undefined;
+    expect(clickDownload?.filename).toBe("e2e-download.bin");
+    expect(clickDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
+    expect(clickDownload?.artifactId).not.toBe(download?.artifactId);
+
+    // (5) Async JS-triggered download: the /async-download button starts the
+    // /download navigation 1.5 s AFTER the click, so the act result cannot
+    // carry the descriptor — the session ring buffer records it and
+    // browser.downloads lists it (the async download contract).
+    const navAsync = await callOp(conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/async-download",
+    });
+    ctx.opResponses.push(navAsync.raw);
+    expect(navAsync.ok).toBe(true);
+    const snapAsync = await callOp(conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snapAsync.raw);
+    expect(snapAsync.ok).toBe(true);
+    const buttonRef = /button[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snapAsync.result?.snapshot ?? ""),
+    )?.[1];
+    expect(buttonRef).toBeDefined();
+    const asyncClick = await callOp(conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: buttonRef,
+    });
+    ctx.opResponses.push(asyncClick.raw);
+    expect(asyncClick.ok).toBe(true);
+    // The download fires 1.5 s after the click — after act returned.
+    expect(asyncClick.result?.download).toBeUndefined();
+    let asyncDownload: DownloadArtifactDescriptor | undefined;
+    for (let i = 0; i < 20 && asyncDownload === undefined; i++) {
+      await sleep(500);
+      const later = await callOp(conn, "browser.downloads", { sessionId: sid });
+      ctx.opResponses.push(later.raw);
+      const downloads = (later.result?.downloads ?? []) as DownloadArtifactDescriptor[];
+      asyncDownload = downloads.find(
+        (d) =>
+          d.filename === "e2e-download.bin" &&
+          d.artifactId !== download?.artifactId &&
+          d.artifactId !== clickDownload?.artifactId,
+      );
+    }
+    expect(asyncDownload?.filename).toBe("e2e-download.bin");
+    expect(asyncDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
+
+    // (6) After browser.close the session is revoked: the artifact fetch
+    // dies with it (410 revoked tombstone).
+    const close = await callOp(conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    expect(close.ok).toBe(true);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+    await expect(fetchArtifactBytes(hostGrant, mediaDescriptor)).rejects.toMatchObject({
+      code: "revoked",
+    });
+  } finally {
+    conn.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Binary streaming Phase 1 (ticket
 // bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq): HTTP Range
 // (RFC 9110) on the direct :9444 artifact path, opt-in recordVideo .webm
@@ -1429,7 +1589,7 @@ test("isolation: navigator OUTPUT policy is default-drop with only the allowed r
   // match them (the old unguarded --sport rules allowed any outbound TCP
   // bound to the service ports). iptables-nft normalizes "! --syn" in
   // listings to "! --tcp-flags FIN,SYN,RST,ACK SYN" — match both forms.
-  const synGuard = String.raw`! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
+  const synGuard = `! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
   // The control reply rule is destination-scoped to the control CIDR.
   // iptables-nft listings print -d/-s BEFORE -p tcp, so the scope match
   // must lead the protocol match.
