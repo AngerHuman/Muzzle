@@ -2373,7 +2373,10 @@ export async function navigate(
         let attachment = false;
         try {
           const cd = response.headers()["content-disposition"];
-          attachment = typeof cd === "string" && /attachment/i.test(cd);
+          // Anchored disposition-type match: a filename merely CONTAINING
+          // "attachment" (e.g. inline; filename="myattachment.txt") must not
+          // flag the response as an attachment.
+          attachment = typeof cd === "string" && /^\s*attachment\b/i.test(cd);
         } catch {
           // Best-effort header read - never let it fail navigation.
         }
@@ -2428,6 +2431,17 @@ export async function navigate(
         );
       }
     } catch (err) {
+      // Structured failures are NEVER swallowed by the captured-response
+      // handling below: a NavigatorError (timeout, taint, download failure)
+      // keeps its own code and the proxy-forbidden egress refusal keeps its
+      // structured not_allowed mapping, even when a main-frame response was
+      // captured before the rejection.
+      if (err instanceof NavigatorError) throw err;
+      if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
+        // Structured code: the Hub maps "not_allowed" onto its own
+        // not_allowed error instead of the generic navigator_error.
+        throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
+      }
       // Follow-up: empty-body 4xx/5xx responses reject goto in Firefox
       // (NS_ERROR_NET_EMPTY_RESPONSE) / Chromium
       // (ERR_HTTP_RESPONSE_CODE_FAILURE) after the response event delivered
@@ -2445,22 +2459,21 @@ export async function navigate(
       // 0.9.6: a 4xx/5xx response that IS an attachment (e.g. a 404 with
       // Content-Disposition: attachment and an empty body) rejects goto with
       // NS_BINDING_ABORTED and NO download event fires (the browser never
-      // starts a download for an error attachment). Treat that captured
-      // shape as a successful error-page navigation with the real status/URL
-      // and NO download descriptor (nothing was ingested, the ring buffer
-      // stays unchanged) instead of flattening it to generic navigator_error.
+      // starts a download for an error attachment). Treat ONLY that exact
+      // captured shape AND an expected browser abort rejection as a
+      // successful error-page navigation with the real status/URL and NO
+      // download descriptor (nothing was ingested, the ring buffer stays
+      // unchanged) instead of flattening it to generic navigator_error.
+      // Timeouts, target-closed and arbitrary errors after a captured 404
+      // attachment are NOT converted into fake successes.
       const attachmentErrorResponse =
-        capturedErrorResponse && capturedNavigation?.attachment === true;
+        capturedErrorResponse &&
+        capturedNavigation?.attachment === true &&
+        (message.includes("NS_BINDING_ABORTED") || message.includes("ERR_ABORTED"));
       if (emptyHttpError || attachmentErrorResponse) {
         httpStatus = capturedNavigation?.status;
         effectiveUrl = capturedNavigation?.url;
       } else {
-        if (err instanceof NavigatorError) throw err;
-        if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
-          // Structured code: the Hub maps "not_allowed" onto its own
-          // not_allowed error instead of the generic navigator_error.
-          throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
-        }
         // A navigation that triggers a file download rejects goto with
         // "Download is starting" (the response is an attachment, not a
         // document) — or the download event already fired during the goto.

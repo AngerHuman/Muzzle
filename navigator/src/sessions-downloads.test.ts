@@ -406,6 +406,10 @@ describe("navigate with a download-triggering response", () => {
 // the browser never starts a download for an error attachment (goto rejects
 // with NS_BINDING_ABORTED and no download event fires), so the result must
 // not flatten to the generic navigator_error and nothing is ingested.
+// Structured errors (NavigatorError, proxy-forbidden) and unrecognized
+// rejections (native timeouts, target-closed) are NEVER swallowed by this
+// path - they keep their own failure, and only the expected browser abort
+// shapes convert a captured 4xx attachment into a success.
 // ---------------------------------------------------------------------------
 
 describe("navigate with a 4xx/5xx attachment response", () => {
@@ -503,6 +507,93 @@ describe("navigate with a 4xx/5xx attachment response", () => {
     expect(result.url).toBe("https://example.com/empty-att.bin");
     expect(result.download).toBeUndefined();
     expect(listDownloads("bs_dl-err-att-empty")).toEqual([]);
+  });
+
+  test("a NavigatorError after a captured 404 attachment is rethrown, not swallowed", async () => {
+    // Review follow-up: structured failures (timeout, taint, download
+    // failure) keep their own code even when a 404 attachment response was
+    // captured before the rejection - they must never be converted into a
+    // fake success by the captured-response handling.
+    const pageControls = makeFakePageControls();
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-err-att-naverr" }));
+    pageControls.gotoError = new NavigatorError("navigation timed out", "navigate_timeout");
+    pageControls.onGoto = () =>
+      fireNavigationResponse(pageControls, {
+        status: 404,
+        url: "https://example.com/missing.bin",
+        headers: { "content-disposition": 'attachment; filename="missing.bin"' },
+      });
+
+    let caught: unknown = null;
+    try {
+      await navigate("bs_dl-err-att-naverr", "https://example.com/missing.bin");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(NavigatorError);
+    expect((caught as NavigatorError).code).toBe("navigate_timeout");
+    expect((caught as NavigatorError).message).toBe("navigation timed out");
+    expect(listDownloads("bs_dl-err-att-naverr")).toEqual([]);
+  });
+
+  for (const { label, gotoMessage } of [
+    { label: "native timeout", gotoMessage: "page.goto: Timeout 30000ms exceeded." },
+    {
+      label: "target closed",
+      gotoMessage: "page.goto: Target page, context or browser has been closed",
+    },
+  ]) {
+    test(`a ${label} rejection after a captured 404 attachment still throws navigation failed`, async () => {
+      // Review follow-up: only the expected browser abort shapes
+      // (NS_BINDING_ABORTED / ERR_ABORTED) convert a captured 4xx attachment
+      // into a success - native timeouts, target-closed and arbitrary errors
+      // keep the fail-closed generic NavigatorError.
+      const pageControls = makeFakePageControls();
+      configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+      const sessionId = `bs_dl-err-att-${label.replace(" ", "-")}`;
+      await openSession(openInput({ sessionId }));
+      pageControls.gotoError = new Error(gotoMessage);
+      pageControls.onGoto = () =>
+        fireNavigationResponse(pageControls, {
+          status: 404,
+          url: "https://example.com/missing.bin",
+          headers: { "content-disposition": 'attachment; filename="missing.bin"' },
+        });
+
+      await expect(navigate(sessionId, "https://example.com/missing.bin")).rejects.toThrow(
+        "navigation failed",
+      );
+      expect(listDownloads(sessionId)).toEqual([]);
+    });
+  }
+
+  test("a redirect chain ending in a 404 attachment returns the final status and post-redirect URL", async () => {
+    // The listener keeps the LAST main-frame navigation response, so a 302
+    // hop followed by the 404 attachment captures the final hop: the result
+    // carries the final status and the post-redirect URL, no descriptor.
+    const pageControls = makeFakePageControls();
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-err-att-redirect" }));
+    pageControls.gotoError = new Error("goto: NS_BINDING_ABORTED");
+    pageControls.onGoto = () => {
+      fireNavigationResponse(pageControls, {
+        status: 302,
+        url: "https://example.com/start",
+        headers: { location: "https://example.com/missing.bin" },
+      });
+      fireNavigationResponse(pageControls, {
+        status: 404,
+        url: "https://example.com/missing.bin",
+        headers: { "content-disposition": 'attachment; filename="missing.bin"' },
+      });
+    };
+
+    const result = await navigate("bs_dl-err-att-redirect", "https://example.com/start");
+    expect(result.httpStatus).toBe(404);
+    expect(result.url).toBe("https://example.com/missing.bin");
+    expect(result.download).toBeUndefined();
+    expect(listDownloads("bs_dl-err-att-redirect")).toEqual([]);
   });
 });
 
