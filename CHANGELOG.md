@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [0.9.7](https://github.com/AngerHuman/Muzzle/compare/v0.9.6...v0.9.7) (2026-12-25)
+
+
+### Bug Fixes
+
+* **client:** trim agent tool descriptions, clarify snapshot workflow, and imply snapshot from snapshotMode ([3562989](https://github.com/AngerHuman/Muzzle/commit/3562989d1bd3f613c6cb1ce2ac5e687c098246fb))
+* **client:** trim agent tool descriptions, clarify snapshot workflow, imply snapshot from snapshotMode (0.9.7) ([139d09d](https://github.com/AngerHuman/Muzzle/commit/139d09d1a58c75250fa1f084d78fc5b8ebf32761))
+* **protocol:** RFC 5987-encode non-ASCII download filenames (0.9.7) ([c094c85](https://github.com/AngerHuman/Muzzle/commit/c094c852af7160baa67434fa1c608a9f311905e7))
+* **protocol:** RFC 5987-encode non-ASCII download filenames in Content-Disposition ([c437287](https://github.com/AngerHuman/Muzzle/commit/c43728767924dc9a93dcabed57673d9702ddd07a))
+* **server:** audit browser.act and browser.snapshot metadata-only ([9763a0a](https://github.com/AngerHuman/Muzzle/commit/9763a0a267856f15af63fa4addd181833cbbbfbf))
+* **server:** audit browser.act and browser.snapshot metadata-only (0.9.7) ([a534aa0](https://github.com/AngerHuman/Muzzle/commit/a534aa09181fcc9e8afb43449bd97422d3a9e03f))
+* **server:** harden act/snapshot audit param sanitization ([fef4169](https://github.com/AngerHuman/Muzzle/commit/fef4169fe52572fe630ef6b547d159c27a09d481))
+
 ## [0.9.6](https://github.com/AngerHuman/Muzzle/compare/v0.9.5...v0.9.6) (2026-12-25)
 
 
