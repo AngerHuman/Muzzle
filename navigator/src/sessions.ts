@@ -135,31 +135,38 @@ function videoDirBase(): string {
 }
 
 /**
- * Widen Playwright's per-launch download artifacts dir so the uid-split
- * browser child can write downloaded files into it (see the call site in
- * openSession for the full reasoning). Best-effort: any failure leaves the
- * download path degraded (downloads hang until the goto timeout) but never
- * breaks session open. Only dirs owned by this process are touched, and only
- * inside the OS temp dir.
+ * Create the per-session download directory passed to Playwright as
+ * `downloadsPath` (Camoucat forwards the option through to
+ * playwright-core's launch, which honors it — verified against the pinned
+ * camoucore 0.8.3 / playwright-core 1.62: buildLaunchOptions spreads unknown
+ * options via `...passthrough` into the launch options, and browserType.launch
+ * uses `options.downloadsPath || artifactsDir`).
+ *
+ * Why a supervisor-created dir instead of Playwright's default
+ * `tmpdir()/playwright-artifacts-*`: Playwright mkdtemp's that default dir as
+ * the DRIVER process (mode 0700), then has the BROWSER process write downloaded
+ * files into it. Under the container's uid split the driver is the supervisor
+ * (uid 1000) and the browser child is uid 1001, so the browser cannot write
+ * into the 0700 driver-owned dir — the download never starts, no "download"
+ * event fires and page.goto hangs until its timeout. A per-session dir we
+ * create and widen ourselves avoids that, and avoids scanning /tmp (which
+ * would follow symlinks planted by the browser uid and chmod arbitrary
+ * supervisor-owned directories — a uid-split privilege escalation).
+ *
+ * The dir is created with mkdtemp (unique, fails if the name exists — no
+ * pre-planting) and chmod'ed BEFORE the browser is launched, so no other
+ * process can race the permission change. Mode 01777 mirrors the /tmp tmpfs
+ * semantics the entrypoint already establishes: the browser uid can create
+ * its download files, the sticky bit stops it from deleting or renaming
+ * files owned by others, and the dir owner (this supervisor) retains full
+ * control for teardown. The dir lives on the container's single-tenant /tmp
+ * tmpfs (bounded, lost on restart, never the read-only rootfs) and is removed
+ * at session teardown like the recordVideo dir.
  */
-function ensureDownloadArtifactsWritable(): void {
-  try {
-    const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    for (const entry of fs.readdirSync(tmpdir())) {
-      if (!entry.startsWith("playwright-artifacts-")) continue;
-      const full = join(tmpdir(), entry);
-      try {
-        const st = fs.statSync(full);
-        if (!st.isDirectory()) continue;
-        if (uid !== null && st.uid !== uid) continue;
-        fs.chmodSync(full, 0o777);
-      } catch {
-        // Best-effort per entry.
-      }
-    }
-  } catch {
-    // Best-effort overall.
-  }
+function createDownloadsDir(): string {
+  const dir = fs.mkdtempSync(join(tmpdir(), "muzzle-downloads-"));
+  fs.chmodSync(dir, 0o1777);
+  return dir;
 }
 
 /**
@@ -242,6 +249,15 @@ export const CONTEXT_CREATE_TIMEOUT_MS = 30_000;
 export const PAGE_META_TIMEOUT_MS = 10_000;
 /** Max time to read one browser download stream (bounded with withTimeout). */
 export const DOWNLOAD_STREAM_TIMEOUT_MS = 30_000;
+let downloadStreamTimeoutMs = DOWNLOAD_STREAM_TIMEOUT_MS;
+/**
+ * Test seam (pattern: setFillEnabledWaitMsForTests): shrink the download
+ * stream bound so timeout behavior is unit-testable. Null restores the
+ * production value.
+ */
+export function setDownloadStreamTimeoutMsForTest(ms: number | null): void {
+  downloadStreamTimeoutMs = ms ?? DOWNLOAD_STREAM_TIMEOUT_MS;
+}
 /** Max time navigate/act wait for a captured download's ingestion to settle. */
 export const DOWNLOAD_SETTLE_TIMEOUT_MS = 30_000;
 /** Max concurrent download ingestions per session (excess is cancelled). */
@@ -481,6 +497,13 @@ export interface CamoucatLaunchOptions {
    * not apply. Ephemeral sessions keep passing it to newContext.
    */
   ignoreHTTPSErrors?: boolean;
+  /**
+   * Playwright launch option (camoucore forwards it via ...passthrough):
+   * the directory the browser writes downloaded files into. Set to the
+   * per-session dir from createDownloadsDir() — see there for why
+   * Playwright's default artifacts dir does not work under the uid split.
+   */
+  downloadsPath?: string;
 }
 
 /**
@@ -757,6 +780,11 @@ interface Session {
   profileStagingDir: string | null;
   /** The fingerprint object passed at launch (persisted on commit). */
   profileFingerprint: Record<string, unknown> | null;
+  /**
+   * Per-session downloadsPath dir the browser writes downloaded files into
+   * (createDownloadsDir). Removed at teardown like the video dir.
+   */
+  downloadsDir: string | null;
 }
 
 /**
@@ -772,6 +800,12 @@ interface DownloadWaiter {
   pending: number;
   latest: DownloadArtifactDescriptor | null;
   failure: NavigatorError | null;
+  /**
+   * The URL of the captured download (Playwright Download.url()), set at
+   * event time — navigate() falls back to it when the response listener did
+   * not capture the attachment URL (fresh about:blank sessions).
+   */
+  downloadUrl: string | null;
   wake: Set<() => void>;
 }
 
@@ -1547,6 +1581,19 @@ async function teardownSession(
     }
     session.videoDir = null;
   }
+  // The per-session downloadsPath dir must not outlive the session either:
+  // downloaded files are removed with it on every teardown path (the browser
+  // is already closed above, so nothing can still be writing into it).
+  // fs.rmSync does not follow a symlink at the final path component, so even
+  // a browser-planted symlink there cannot make this delete outside the dir.
+  if (session.downloadsDir !== null) {
+    try {
+      fs.rmSync(session.downloadsDir, { recursive: true, force: true });
+    } catch {
+      // best-effort; the tmpfs is wiped on container teardown regardless
+    }
+    session.downloadsDir = null;
+  }
   return { recording, profileSaved };
 }
 
@@ -1742,6 +1789,23 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       }
       videoDir = fs.mkdtempSync(join(videoDirBase(), "muzzle-video-"));
     }
+    // File downloads: a per-session downloadsPath dir (see
+    // createDownloadsDir for why Playwright's default artifacts dir does not
+    // work under the uid split). Created BEFORE the launch (it is a launch
+    // option for both ephemeral and persistent contexts); every failure path
+    // drops it, and teardownSession removes it once the session owns it.
+    let downloadsDir: string | null = null;
+    const dropDownloadsDir = (): void => {
+      if (downloadsDir === null) return;
+      try {
+        fs.rmSync(downloadsDir, { recursive: true, force: true });
+      } catch {
+        // best-effort; tmpfs is wiped on teardown regardless
+      }
+      downloadsDir = null;
+    };
+    const downloadsPath = createDownloadsDir();
+    downloadsDir = downloadsPath;
     // Phase 1 persistent profile staging state. Prepared below before the
     // launch (the staging dir is the persistent context's user_data_dir);
     // every failure path discards it, and ownership moves into the session
@@ -1915,6 +1979,10 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         disable_coop: true,
         i_know_what_im_doing: true,
         env: buildBrowserEnv(),
+        // File downloads: the per-session downloadsPath dir (see
+        // createDownloadsDir). Camoucat forwards it through to
+        // playwright-core's launch options, which honor downloadsPath.
+        downloadsPath,
         ...(browserLaunch.executablePath !== undefined
           ? { executable_path: browserLaunch.executablePath }
           : {}),
@@ -1954,21 +2022,10 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
           launchTimedOut = true;
         },
       );
-      // File downloads (navigator file download support): Playwright creates
-      // its download artifacts dir (tmpdir()/playwright-artifacts-*) as the
-      // DRIVER process with mkdtemp mode 0700, then has the BROWSER process
-      // write downloaded files into it. Under the uid split the driver is the
-      // supervisor (uid 1000) and the browser child is uid 1001, so the
-      // browser cannot write into the 0700 driver-owned dir: the download
-      // never starts, no "download" event fires and page.goto hangs until
-      // its timeout. Widen the per-launch artifacts dir so the browser uid
-      // can write (best-effort; the dir lives on the container's single-tenant
-      // /tmp tmpfs, which the entrypoint already chmods 1777). Without the
-      // uid split (same-uid local runs) this is a no-op semantically.
-      ensureDownloadArtifactsWritable();
     } catch (err) {
       tearDownEgress();
       dropVideoDir();
+      dropDownloadsDir();
       dropStaging();
       // Launch errors can echo proxy and host details; never surface them raw.
       if (err instanceof NavigatorError) throw err;
@@ -1993,6 +2050,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       tearDownEgress();
       await launched.close().catch(() => {});
       dropVideoDir();
+      dropDownloadsDir();
       dropStaging();
       throw new NavigatorError("session cancelled during open");
     }
@@ -2002,6 +2060,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       tearDownEgress();
       await launched.close().catch(() => {});
       dropVideoDir();
+      dropDownloadsDir();
       dropStaging();
       throw new NavigatorError("session grant expired", "grant_expired");
     }
@@ -2053,6 +2112,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         tearDownEgress();
         await closeBrowserObjects();
         dropVideoDir();
+        dropDownloadsDir();
         dropStaging();
         throw new NavigatorError("session cancelled during open");
       }
@@ -2060,6 +2120,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         tearDownEgress();
         await closeBrowserObjects();
         dropVideoDir();
+        dropDownloadsDir();
         dropStaging();
         throw new NavigatorError("session grant expired", "grant_expired");
       }
@@ -2096,6 +2157,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         downloadWaiters: new Set<DownloadWaiter>(),
         recordVideo,
         videoDir,
+        downloadsDir,
         recordingSuppressed: false,
         profileId: preparedProfile !== null ? (input.profileId as string) : null,
         profileStagingDir: preparedProfile !== null ? preparedProfile.stagingDir : null,
@@ -2146,6 +2208,7 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
       // the cancellation/expiry checkpoints above are absorbed here.
       await closeBrowserObjects();
       dropVideoDir();
+      dropDownloadsDir();
       dropStaging();
       if (err instanceof NavigatorError) throw err;
       // Round-5 finding 3: same classification as the launch catch — a
@@ -2341,6 +2404,18 @@ export async function navigate(
           // Best-effort: a status read failure must not fail the navigation.
         }
       }
+      // A download can fire while goto still RESOLVES (e.g. a meta refresh
+      // or JS-triggered download during the load wait): attach its descriptor
+      // instead of silently omitting it. Downloads firing after this point
+      // are the async case — the session ring buffer records them.
+      if (downloadWaiter.captured) {
+        download = await withTimeout(
+          waitForDownload(downloadWaiter),
+          DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+          "download timed out",
+          "download_timeout",
+        );
+      }
     } catch (err) {
       // Follow-up: empty-body 4xx/5xx responses reject goto in Firefox
       // (NS_ERROR_NET_EMPTY_RESPONSE) / Chromium
@@ -2373,22 +2448,27 @@ export async function navigate(
         // navigator_error for attachment navigation); a failed ingestion
         // surfaces its own structured download error instead.
         if (message.includes("Download is starting") || downloadWaiter.captured) {
-          // Surface the attachment response itself (status + URL) when the
-          // response listener captured it: the page stays on its previous
-          // URL, but the result must describe the URL that was actually
-          // requested (post-redirect) — the Hub re-validates it as HTTPS
-          // before passing the descriptor through, and a fresh session would
-          // otherwise report the previous about:blank page.
-          if (capturedNavigation !== undefined) {
-            httpStatus = capturedNavigation.status;
-            effectiveUrl = capturedNavigation.url;
-          }
           download = await withTimeout(
             waitForDownload(downloadWaiter),
             DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
             "download timed out",
             "download_timeout",
           );
+          // Surface the URL that was actually requested (post-redirect): the
+          // page stays on its previous URL, but the result must describe the
+          // attachment URL — the Hub re-validates it as HTTPS before passing
+          // the descriptor through, and a fresh session would otherwise
+          // report the previous about:blank page and fail final_url_not_https.
+          // Prefer the captured response URL, then the Download's own URL
+          // (set at event time), then the requested URL as last resort.
+          if (capturedNavigation !== undefined) {
+            httpStatus = capturedNavigation.status;
+            effectiveUrl = capturedNavigation.url;
+          } else if (downloadWaiter.downloadUrl !== null) {
+            effectiveUrl = downloadWaiter.downloadUrl;
+          } else {
+            effectiveUrl = url;
+          }
         } else {
           throw new NavigatorError("navigation failed");
         }
@@ -3973,12 +4053,15 @@ function actTargetUnresolvableMessage(action: string): string {
  * ref (a stale/missing ref or a detached frame), and the click fails fast
  * with act_target_unresolvable instead of falling through to the full
  * actionability wait.
+ * `downloadLink` (normal path only) reports explicit download intent — an
+ * anchor carrying the `download` attribute — which arms act()'s bounded
+ * post-click download wait (see DOWNLOAD_ACT_GRACE_MS).
  */
 type ClickTargetInspection =
   | { kind: "native_control" }
   | { kind: "synthetic_checkbox" }
   | { kind: "unresolvable" }
-  | { kind: "normal" };
+  | { kind: "normal"; downloadLink: boolean };
 
 /**
  * The merged click pre-check (SpeedUp Phase 1): ONE elementHandle resolution
@@ -4071,6 +4154,13 @@ async function inspectClickTarget(page: Page, ref: string): Promise<ClickTargetI
         };
         const tag = (node.tagName ?? "").toLowerCase();
         const type = tag === "input" ? (node.type ?? "").toLowerCase() : "";
+        // Explicit download intent: an anchor carrying the `download`
+        // attribute declares that activating it saves a file. act() arms its
+        // bounded post-click download wait only for such clicks (see
+        // DOWNLOAD_ACT_GRACE_MS) — every other click pays nothing. Defensive
+        // property access: a missing getAttribute degrades to false.
+        const downloadAttr = node.getAttribute?.("download");
+        const downloadLink = tag === "a" && downloadAttr !== null && downloadAttr !== undefined;
         // The hidden-checkbox analysis runs only for checkbox/radio inputs;
         // every other element answers syntheticCheckbox: false.
         let syntheticCheckbox = false;
@@ -4153,19 +4243,19 @@ async function inspectClickTarget(page: Page, ref: string): Promise<ClickTargetI
             }
           }
         }
-        return { tag, type, syntheticCheckbox };
+        return { tag, type, syntheticCheckbox, downloadLink };
       }),
       PAGE_META_TIMEOUT_MS,
       "click precheck timed out",
       "act_timeout",
     ).catch(() => null);
-    if (info === null) return { kind: "normal" };
+    if (info === null) return { kind: "normal", downloadLink: false };
     // Native-picker refusal first (the order the two separate checks ran in).
     if (info.tag === "input" && isNativePickerInputType(info.type)) {
       return { kind: "native_control" };
     }
     if (info.syntheticCheckbox === true) return { kind: "synthetic_checkbox" };
-    return { kind: "normal" };
+    return { kind: "normal", downloadLink: info.downloadLink === true };
   } finally {
     await handle?.dispose().catch(() => {});
   }
@@ -4388,13 +4478,35 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
       session.actInProgress = true;
       // Arm the per-op download waiter BEFORE the action: a click that
       // triggers a file download attaches the descriptor to the result; a
-      // failed ingestion surfaces its structured download error.
+      // failed ingestion surfaces its structured download error. The
+      // attachment-response flag plus the post-action grace (armed ONLY for
+      // clicks on explicit download links) let act() wait event-driven for a
+      // download that is starting — every other click pays nothing.
       const downloadWaiter = armDownloadWaiter(session);
+      const attachment = armAttachmentResponseFlag(session.page, downloadWaiter);
       let download: DownloadArtifactDescriptor | undefined;
       try {
-        await executeActAction(session, input, target, run);
-        if (isPopupCapableAction(action) && !downloadWaiter.captured) {
-          await settleDownloadCapture(downloadWaiter, DOWNLOAD_ACT_SETTLE_MS);
+        const downloadLinkClick = await executeActAction(session, input, target, run);
+        // Event-driven grace, armed only when the click target declared
+        // download intent (<a download>): such a click can resolve before
+        // Playwright delivers the attachment response / "download" event
+        // under load, so watch briefly for either signal. Either signal ends
+        // the wait early; all other clicks skip the wait entirely.
+        if (!downloadWaiter.captured && downloadLinkClick) {
+          await waitForDownloadSignal(
+            downloadWaiter,
+            () => downloadWaiter.captured || attachment.saw(),
+            DOWNLOAD_ACT_GRACE_MS,
+          );
+        }
+        // An attachment response without a capture yet means the download
+        // event is still in flight — wait for it (bounded).
+        if (!downloadWaiter.captured && attachment.saw()) {
+          await waitForDownloadSignal(
+            downloadWaiter,
+            () => downloadWaiter.captured,
+            DOWNLOAD_EVENT_WAIT_MS,
+          );
         }
         if (downloadWaiter.captured) {
           download = await withTimeout(
@@ -4415,6 +4527,7 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           session.popupGraceUntil = Date.now() + POPUP_SETTLE_GRACE_MS;
         }
         session.actInProgress = false;
+        attachment.disarm();
         disarmDownloadWaiter(session, downloadWaiter);
       }
       // A JS dialog appeared during the action (auto-dismissed by the page
@@ -4465,7 +4578,11 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
     // One per-op download waiter across the whole batch: the LAST download
     // captured during the batch is attached to the result.
     const downloadWaiter = armDownloadWaiter(session);
+    const attachment = armAttachmentResponseFlag(session.page, downloadWaiter);
     let download: DownloadArtifactDescriptor | undefined;
+    // Any batch item that clicked an explicit download link arms the same
+    // bounded post-batch grace as single-action mode.
+    let anyDownloadLinkClick = false;
     try {
       for (const item of batch) {
         const itemAction = item.action as ActAction;
@@ -4473,7 +4590,7 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         session.actInProgress = true;
         let failure: NavigatorError | null = null;
         try {
-          await executeActAction(session, item, target, run);
+          if (await executeActAction(session, item, target, run)) anyDownloadLinkClick = true;
         } catch (err) {
           // A dead session MUST fail the whole op; every other failure is
           // recorded as this item's structured status and stops the batch.
@@ -4518,11 +4635,21 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           break;
         }
       }
-      if (
-        !downloadWaiter.captured &&
-        batch.some((item) => isPopupCapableAction(item.action as ActAction))
-      ) {
-        await settleDownloadCapture(downloadWaiter, DOWNLOAD_ACT_SETTLE_MS);
+      // Same event-driven grace + extended wait as single-action mode, armed
+      // only when a batch item clicked an explicit download link.
+      if (!downloadWaiter.captured && anyDownloadLinkClick) {
+        await waitForDownloadSignal(
+          downloadWaiter,
+          () => downloadWaiter.captured || attachment.saw(),
+          DOWNLOAD_ACT_GRACE_MS,
+        );
+      }
+      if (!downloadWaiter.captured && attachment.saw()) {
+        await waitForDownloadSignal(
+          downloadWaiter,
+          () => downloadWaiter.captured,
+          DOWNLOAD_EVENT_WAIT_MS,
+        );
       }
       if (downloadWaiter.captured) {
         download = await withTimeout(
@@ -4533,6 +4660,7 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         );
       }
     } finally {
+      attachment.disarm();
       disarmDownloadWaiter(session, downloadWaiter);
     }
     // Follow any popup the batch opened (ticket T12).
@@ -4586,7 +4714,9 @@ function isPopupCapableAction(action: ActAction): boolean {
  * (E02/E04), the click_at live-viewport bounds, humanized input and the run
  * wrapper's timeout mapping. Throws NavigatorError on refusal/failure;
  * returns normally on success. The caller owns actInProgress, the popup
- * grace and the dialog check.
+ * grace and the dialog check. Resolves true only for a click on an explicit
+ * download link (<a download>) — act() arms its bounded post-action download
+ * wait exclusively for those clicks (see DOWNLOAD_ACT_GRACE_MS).
  */
 async function executeActAction(
   session: Session,
@@ -4597,7 +4727,7 @@ async function executeActAction(
     fn: () => Promise<void>,
     classify?: () => Promise<ActBlockage | null>,
   ) => Promise<void>,
-): Promise<void> {
+): Promise<boolean> {
   switch (input.action) {
     case "click": {
       const ref = input.ref;
@@ -4637,14 +4767,14 @@ async function executeActAction(
             node.click?.();
           }),
         );
-        return;
+        return false;
       }
       await run(
         "click",
         () => target(ref).click({ timeout: ACT_TIMEOUT_MS }),
         () => classifyClickBlockage(session.page, ref),
       );
-      return;
+      return inspection.downloadLink;
     }
     case "fill": {
       const ref = input.ref;
@@ -4653,7 +4783,7 @@ async function executeActAction(
         throw new NavigatorError("fill requires ref and text");
       }
       await run("fill", () => fillActTarget(target(ref), text));
-      return;
+      return false;
     }
     case "type": {
       const ref = input.ref;
@@ -4669,7 +4799,7 @@ async function executeActAction(
       }
       await handle.dispose().catch(() => {});
       await run("type", () => typeTextBounded(target(ref), text, activeTypeBudget));
-      return;
+      return false;
     }
     case "press": {
       const ref = input.ref;
@@ -4698,7 +4828,7 @@ async function executeActAction(
       }
       await handle.dispose().catch(() => {});
       await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
-      return;
+      return false;
     }
     case "click_at": {
       const { x, y } = input;
@@ -4732,7 +4862,7 @@ async function executeActAction(
       // timeout option; the shared `run` wrapper bounds it with
       // ACT_TIMEOUT_MS + the backstop taint like every other action.
       await run("click_at", () => session.page.mouse.click(x, y));
-      return;
+      return false;
     }
     default:
       throw new NavigatorError("act requires a whitelisted action");
@@ -4995,6 +5125,7 @@ function armDownloadWaiter(session: Session): DownloadWaiter {
     pending: 0,
     latest: null,
     failure: null,
+    downloadUrl: null,
     wake: new Set<() => void>(),
   };
   session.downloadWaiters.add(waiter);
@@ -5031,24 +5162,86 @@ function waitForDownload(waiter: DownloadWaiter): Promise<DownloadArtifactDescri
 }
 
 /**
- * Short bounded settle window for an action-triggered download: the
- * "download" event can be delivered just AFTER the click promise resolves,
- * so act() gives popup-capable actions (click/click_at/press — the only
- * actions that can trigger a download) this grace to capture the descriptor
- * into THIS act result. Downloads that still arrive later are recorded in
- * the session ring buffer either way (browser.downloads). fill/type never
- * wait. The grace is the latency cost every download-free click pays; it is
- * kept short and bounded.
+ * Event-driven bounded wait on a download-related predicate: resolves true as
+ * soon as the predicate holds (the page "download" listener and the armed
+ * attachment-response listener invoke the waiter's wake callbacks at event
+ * time), false when the window expires. Single timer, no polling.
  */
-const DOWNLOAD_ACT_SETTLE_MS = 300;
+function waitForDownloadSignal(
+  waiter: DownloadWaiter,
+  signalled: () => boolean,
+  ms: number,
+): Promise<boolean> {
+  if (signalled()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const wake = (): void => {
+      if (!signalled()) return;
+      clearTimeout(timer);
+      waiter.wake.delete(wake);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      waiter.wake.delete(wake);
+      resolve(signalled());
+    }, ms);
+    timer.unref?.();
+    waiter.wake.add(wake);
+  });
+}
 
-/** Poll a per-op waiter for a download capture within a bounded window. */
-async function settleDownloadCapture(waiter: DownloadWaiter, ms: number): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  while (!waiter.captured && Date.now() < deadline) {
-    await delay(25);
-  }
-  return waiter.captured;
+/**
+ * Grace window after a click on an EXPLICIT download link (<a download>)
+ * during which act() watches (event-driven) for a download capture or an
+ * attachment response. Such a click can resolve BEFORE Playwright delivers
+ * the attachment response and the "download" event under load (observed in
+ * the browser e2e container), so act() cannot rely on signals observed during
+ * the action alone. The wait is armed ONLY for clicks whose target declared
+ * download intent (detected by the merged click pre-check, no extra round
+ * trip) — every other action pays nothing, preserving the SpeedUp Phase 1
+ * no-per-click-wait contract. Either signal ends the wait early. Downloads
+ * still uncaptured after the grace plus the extended wait below are the
+ * async case: the session ring buffer records them (browser.downloads).
+ */
+const DOWNLOAD_ACT_GRACE_MS = 500;
+
+/**
+ * Bounded event-driven wait for the download event that follows an observed
+ * attachment response. The response precedes the download event (verified
+ * against the pinned camoucat), so once an attachment response is observed
+ * act() waits for the capture instead of returning without the descriptor.
+ * Downloads with no network response (blob: URLs) or firing after this
+ * window are the async case: the session ring buffer records them
+ * (browser.downloads).
+ */
+const DOWNLOAD_EVENT_WAIT_MS = 10_000;
+
+/**
+ * Arm a response listener that flags attachment responses observed on the
+ * page while an action runs and wakes the op's download waiter, so act() can
+ * wait event-driven on "capture or attachment response". Best-effort: header
+ * reads never fail the action. Returns the flag reader and a disarm function.
+ */
+function armAttachmentResponseFlag(
+  page: Page,
+  waiter: DownloadWaiter,
+): { saw: () => boolean; disarm: () => void } {
+  let saw = false;
+  const onResponse = (response: Response): void => {
+    try {
+      const cd = response.headers()["content-disposition"];
+      if (typeof cd === "string" && /attachment/i.test(cd)) {
+        saw = true;
+        for (const wake of [...waiter.wake]) wake();
+      }
+    } catch {
+      // Best-effort listener — never let a header read fail the action.
+    }
+  };
+  page.on?.("response", onResponse);
+  return {
+    saw: () => saw,
+    disarm: () => page.off?.("response", onResponse),
+  };
 }
 
 /** Push a completed descriptor onto the session's bounded ring buffer. */
@@ -5098,7 +5291,7 @@ async function ingestDownload(
     // finally below still deletes the temp file.
     const stream = await withTimeout(
       download.createReadStream(),
-      DOWNLOAD_STREAM_TIMEOUT_MS,
+      downloadStreamTimeoutMs,
       "download timed out",
       "download_timeout",
       () => {
@@ -5132,18 +5325,36 @@ async function ingestDownload(
             reject(new NavigatorError("download failed", "download_failed"));
           });
         }),
-        DOWNLOAD_STREAM_TIMEOUT_MS,
+        downloadStreamTimeoutMs,
         "download timed out",
         "download_timeout",
-        () => stream.destroy(),
+        () => {
+          // A stalled/slow remote response must not keep downloading to
+          // tmpfs in the background: destroy the stream AND cancel the
+          // Playwright download (the finally below still deletes the temp
+          // file).
+          stream.destroy();
+          void download.cancel().catch(() => {});
+        },
       );
     } catch (err) {
-      if (exceeded) await download.cancel().catch(() => {});
+      // Any stream failure (over-cap, read timeout, read error) cancels the
+      // Playwright download — cancel is idempotent, so the over-cap path is
+      // covered here as well.
+      await download.cancel().catch(() => {});
       throw err;
     }
     const failure = await download.failure();
     if (failure !== null) {
       throw new NavigatorError("download failed", "download_failed");
+    }
+    // Teardown race guard: teardownSession may have wiped the session's
+    // ArtifactStore while this ingestion was reading the stream. Never
+    // re-populate a dead session (that would leak up to 20 MiB until the
+    // artifact TTL); fail closed instead — the finally below still deletes
+    // the Playwright temp file.
+    if (sessions.get(sessionId) !== session) {
+      throw new NavigatorError("session closed", "download_failed");
     }
     const filename = sanitizeDownloadFilename(download.suggestedFilename());
     let stored: MediaArtifactDescriptor;
@@ -5215,18 +5426,47 @@ function attachPageGuards(session: Session, page: Page): void {
   // so a waiter armed mid-ingestion is never decremented below zero.
   page.on("download", (download: Download) => {
     const armed = [...session.downloadWaiters];
+    let downloadUrl: string | null = null;
+    try {
+      const u = download.url();
+      // Empty/missing URLs degrade to null so navigate() falls through to
+      // the requested-URL fallback instead of surfacing an empty result URL.
+      if (typeof u === "string" && u !== "") downloadUrl = u;
+    } catch {
+      // Best-effort — the URL fallback in navigate() degrades gracefully.
+    }
     for (const waiter of armed) {
       waiter.captured = true;
       waiter.pending += 1;
+      waiter.downloadUrl = downloadUrl;
+      // Wake at capture time too: event-driven settle waits (act's
+      // attachment-response wait) subscribe via waiter.wake and must observe
+      // the capture immediately, not only at ingestion settle.
+      for (const wake of [...waiter.wake]) wake();
     }
     void ingestDownload(session, session.sessionId, download).then(
       (descriptor) => {
+        // Teardown race guard: teardownSession may have wiped the session
+        // (store + ring buffer) while this ingestion was in flight. A dead
+        // session must not be re-populated — skip the ring buffer and settle
+        // armed waiters with a structured failure instead (their ops are
+        // aborting anyway; this just unblocks them promptly).
+        if (sessions.get(session.sessionId) !== session) {
+          const failure = new NavigatorError("session closed", "download_failed");
+          for (const waiter of armed) {
+            waiter.pending -= 1;
+            waiter.latest = null;
+            waiter.failure = failure;
+            for (const wake of [...waiter.wake]) wake();
+          }
+          return;
+        }
         pushDownloadDescriptor(session, descriptor);
         for (const waiter of armed) {
           waiter.pending -= 1;
           waiter.latest = descriptor;
           waiter.failure = null;
-          for (const wake of waiter.wake) wake();
+          for (const wake of [...waiter.wake]) wake();
         }
       },
       (err: unknown) => {
@@ -5244,7 +5484,7 @@ function attachPageGuards(session: Session, page: Page): void {
           waiter.pending -= 1;
           waiter.latest = null;
           waiter.failure = failure;
-          for (const wake of waiter.wake) wake();
+          for (const wake of [...waiter.wake]) wake();
         }
       },
     );

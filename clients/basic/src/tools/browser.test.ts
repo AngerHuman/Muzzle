@@ -102,9 +102,7 @@ class MockBrowserApi extends Api {
       this.navigateResult ?? {
         url,
         title: "Login page",
-        ...(this.downloadDescriptor !== undefined
-          ? { download: this.downloadDescriptor }
-          : {}),
+        ...(this.downloadDescriptor !== undefined ? { download: this.downloadDescriptor } : {}),
       }
     );
   }
@@ -125,9 +123,7 @@ class MockBrowserApi extends Api {
     return (
       this.actResult ?? {
         ok: true,
-        ...(this.downloadDescriptor !== undefined
-          ? { download: this.downloadDescriptor }
-          : {}),
+        ...(this.downloadDescriptor !== undefined ? { download: this.downloadDescriptor } : {}),
       }
     );
   }

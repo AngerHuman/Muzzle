@@ -46,6 +46,7 @@ import {
   openSession,
   sessionCount,
   setArtifactStore,
+  setDownloadStreamTimeoutMsForTest,
   setEgressIngress,
   UnknownSessionError,
 } from "./sessions";
@@ -127,6 +128,8 @@ interface FakeDownloadControls {
   data: Buffer;
   /** download.failure() answer (null = success). */
   failure?: string | null;
+  /** download.url() answer; when absent the fake throws (no URL available). */
+  url?: string;
   /** When true, createReadStream returns a stream that never ends until cancel() ends it. */
   hang?: boolean;
   cancelled: boolean;
@@ -139,6 +142,10 @@ interface FakeDownloadControls {
 function makeFakeDownload(controls: FakeDownloadControls): Download {
   return {
     suggestedFilename: () => controls.suggestedFilename,
+    url: () => {
+      if (controls.url === undefined) throw new Error("fake download has no url");
+      return controls.url;
+    },
     createReadStream: async () => {
       controls.readStreamRequested = true;
       if (controls.hang === true) {
@@ -175,6 +182,15 @@ interface FakePageControls {
   onGoto?: () => void;
   /** Hook run INSIDE page.mouse.click. */
   onClickAt?: () => void;
+  /**
+   * Fake aria-ref click target: the tag/attributes the click pre-check reads
+   * plus the hook run inside locator.click().
+   */
+  refTarget?: {
+    tagName: string;
+    attributes?: Record<string, string>;
+    onClick?: () => void;
+  };
   handlers: Record<string, Array<(arg: unknown) => void>>;
 }
 
@@ -196,8 +212,27 @@ function makeFakeBrowser(controls: FakePageControls): Browser {
   };
   const page = {
     frames: () => [frame],
-    locator: () => ({
+    locator: (selector: string) => ({
       ariaSnapshot: async () => '- heading "Fake"',
+      // aria-ref resolution for the click pre-check (inspectClickTarget) and
+      // the ref-click action path: a fake element carrying the configured
+      // tag/attributes, plus the click hook. Unconfigured refs resolve to
+      // null exactly like an unresolvable aria-ref.
+      elementHandle: async () => {
+        const t = controls.refTarget;
+        if (t === undefined || !selector.startsWith("aria-ref=")) return null;
+        const el = {
+          tagName: t.tagName,
+          getAttribute: (name: string) => t.attributes?.[name] ?? null,
+        };
+        return {
+          evaluate: async (fn: (el: unknown) => unknown) => fn(el),
+          dispose: async () => {},
+        };
+      },
+      click: async () => {
+        controls.refTarget?.onClick?.();
+      },
     }),
     evaluate: async () => true,
     url: () => controls.url,
@@ -243,6 +278,15 @@ function fireDownload(controls: FakePageControls, download: Download): void {
   for (const cb of controls.handlers.download ?? []) cb(download);
 }
 
+/** Fire a Playwright-style "response" event carrying an attachment header. */
+function fireAttachmentResponse(controls: FakePageControls, url: string): void {
+  const response = {
+    url: () => url,
+    headers: () => ({ "content-disposition": 'attachment; filename="report.pdf"' }),
+  };
+  for (const cb of controls.handlers.response ?? []) cb(response);
+}
+
 function openInput(overrides: Record<string, unknown> = {}) {
   return {
     sessionId: "bs_dl-1",
@@ -278,6 +322,7 @@ describe("navigate with a download-triggering response", () => {
     const dl: FakeDownloadControls = {
       suggestedFilename: "../../etc/passwd",
       data: Buffer.from("file-bytes-0123"),
+      url: "https://example.com/report.pdf",
       cancelled: false,
       deleted: false,
       readStreamRequested: false,
@@ -296,8 +341,10 @@ describe("navigate with a download-triggering response", () => {
     expect(result.download?.artifactId).toMatch(/^[0-9a-f]{32}$/);
     // sanitizeDownloadFilename applied to the traversal suggestedFilename.
     expect(result.download?.filename).toBe("passwd");
-    // The page stays on its previous URL (the attachment never rendered).
-    expect(result.url).toBe("https://example.com/");
+    // The page stays on its previous URL, but the result URL describes the
+    // attachment request (the Download's URL fallback) so the Hub's
+    // final-URL HTTPS check passes even on a fresh about:blank session.
+    expect(result.url).toBe("https://example.com/report.pdf");
     expect(result.title).toBe("Fake");
     // The temp file is always deleted; the descriptor also reached the ring.
     expect(dl.deleted).toBe(true);
@@ -599,7 +646,10 @@ describe("control API downloads surface", () => {
       download?: Record<string, unknown>;
     };
     expect(body.ok).toBe(true);
-    expect(body.url).toBe("https://example.com/");
+    // No Download.url() on this fake and no captured response: the result
+    // URL falls back to the REQUESTED url (last-resort fallback), which the
+    // Hub can re-validate as HTTPS.
+    expect(body.url).toBe("https://example.com/archive.zip");
     expect(body.download).toBeDefined();
     expect(body.download?.filename).toBe("via-api.zip");
     expect(body.download?.mimeType).toBe("application/octet-stream");
@@ -629,5 +679,184 @@ describe("control API downloads surface", () => {
     expect(body.ok).toBe(true);
     expect(body.download?.filename).toBe("via-act.csv");
     expect(body.download?.byteLength).toBe("csv-bytes".length);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review follow-ups: normal-path capture, teardown race guard, stream timeout
+// ---------------------------------------------------------------------------
+
+describe("download review follow-ups", () => {
+  test("goto RESOLVING while a download fires during the load still attaches the descriptor", async () => {
+    // SHOULD-FIX: a meta-refresh / JS-on-load download can fire while
+    // page.goto() resolves normally — the descriptor must not be omitted.
+    const pageControls = makeFakePageControls();
+    const dl: FakeDownloadControls = {
+      suggestedFilename: "onload.bin",
+      data: Buffer.from("onload-bytes"),
+      url: "https://example.com/onload.bin",
+      cancelled: false,
+      deleted: false,
+      readStreamRequested: false,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-fix-1" }));
+    // No gotoError: goto resolves; the download event fires during the load.
+    pageControls.onGoto = () => fireDownload(pageControls, makeFakeDownload(dl));
+
+    const result = await navigate("bs_dl-fix-1", "https://example.com/page");
+    expect(result.download?.filename).toBe("onload.bin");
+    expect(result.download?.byteLength).toBe("onload-bytes".length);
+    expect(dl.deleted).toBe(true);
+    await closeSession("bs_dl-fix-1");
+  });
+
+  test("a download event after session close never re-populates the wiped store", async () => {
+    // MUST-FIX (teardown race): teardownSession wipes the ArtifactStore; a
+    // late download event must fail closed (download_failed) instead of
+    // re-inserting bytes into the dead session's store.
+    const pageControls = makeFakePageControls();
+    const dl: FakeDownloadControls = {
+      suggestedFilename: "late.bin",
+      data: Buffer.from("late-bytes"),
+      cancelled: false,
+      deleted: false,
+      readStreamRequested: false,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-fix-2" }));
+    await closeSession("bs_dl-fix-2");
+    expect(store.artifactCount("bs_dl-fix-2")).toBe(0);
+
+    // The page's download listener is still attached (the fake browser close
+    // is a no-op): the event reaches ingestDownload on a dead session.
+    fireDownload(pageControls, makeFakeDownload(dl));
+    await waitFor(() => dl.deleted);
+
+    expect(store.artifactCount("bs_dl-fix-2")).toBe(0);
+    expect(store.usageOf("bs_dl-fix-2")).toBe(0);
+    // The Playwright temp file is still deleted in the finally.
+    expect(dl.deleted).toBe(true);
+  });
+
+  test("a stream-read timeout cancels the Playwright download and deletes the temp file", async () => {
+    // SHOULD-FIX: the stream-read timeout must cancel() the download, not
+    // only destroy the stream — a stalled remote response must not keep
+    // downloading to tmpfs in the background.
+    const pageControls = makeFakePageControls();
+    const dl: FakeDownloadControls = {
+      suggestedFilename: "hung.bin",
+      data: Buffer.from("hung-bytes"),
+      hang: true,
+      cancelled: false,
+      deleted: false,
+      readStreamRequested: false,
+    };
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-fix-3" }));
+    setDownloadStreamTimeoutMsForTest(100);
+    try {
+      pageControls.gotoError = new Error("Page.navigate failed: Download is starting");
+      pageControls.onGoto = () => fireDownload(pageControls, makeFakeDownload(dl));
+
+      await expect(navigate("bs_dl-fix-3", "https://example.com/hung.bin")).rejects.toMatchObject({
+        code: "download_timeout",
+      });
+      expect(dl.cancelled).toBe(true);
+      expect(dl.deleted).toBe(true);
+      expect(store.artifactCount("bs_dl-fix-3")).toBe(0);
+    } finally {
+      setDownloadStreamTimeoutMsForTest(null);
+      await closeSession("bs_dl-fix-3").catch(() => {});
+    }
+  });
+
+  test("a click on an explicit download link attaches the descriptor even when the download event fires after the click resolves", async () => {
+    // SHOULD-FIX (direct-click reliability): in the e2e container the click
+    // promise can resolve BEFORE Playwright delivers the "download" event.
+    // The click pre-check detects the <a download> target and arms the
+    // event-driven grace, which catches the late capture.
+    const dl: FakeDownloadControls = {
+      suggestedFilename: "report.pdf",
+      data: Buffer.from("pdf-bytes"),
+      cancelled: false,
+      deleted: false,
+      readStreamRequested: false,
+    };
+    const pageControls = makeFakePageControls({
+      refTarget: {
+        tagName: "A",
+        attributes: { download: "", href: "/report.pdf" },
+        onClick: () => {
+          // Late event: fires ~50 ms AFTER locator.click() resolves.
+          setTimeout(() => fireDownload(pageControls, makeFakeDownload(dl)), 50);
+        },
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-fix-4" }));
+    try {
+      const result = await act("bs_dl-fix-4", { action: "click", ref: "e1" });
+      expect(result.ok).toBe(true);
+      expect(result.download?.filename).toBe("report.pdf");
+      expect(result.download?.byteLength).toBe("pdf-bytes".length);
+      expect(dl.deleted).toBe(true);
+      expect(listDownloads("bs_dl-fix-4")).toHaveLength(1);
+    } finally {
+      await closeSession("bs_dl-fix-4").catch(() => {});
+    }
+  });
+
+  test("a click on a non-download target pays no download grace", async () => {
+    // SpeedUp Phase 1 contract: only clicks whose target declared download
+    // intent (<a download>) arm the post-action wait — every other click
+    // returns immediately (the 500 ms grace would show up as elapsed time).
+    const pageControls = makeFakePageControls({ refTarget: { tagName: "BUTTON" } });
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-fix-5" }));
+    try {
+      const started = Date.now();
+      const result = await act("bs_dl-fix-5", { action: "click", ref: "e1" });
+      const elapsed = Date.now() - started;
+      expect(result.ok).toBe(true);
+      expect(result.download).toBeUndefined();
+      expect(elapsed).toBeLessThan(400);
+    } finally {
+      await closeSession("bs_dl-fix-5").catch(() => {});
+    }
+  });
+
+  test("an attachment response observed during a click makes act wait for the late download event", async () => {
+    // The attachment-response signal is unconditional (zero tax when no
+    // attachment is seen): a server-driven attachment download triggered by a
+    // plain button click still attaches the descriptor when the response
+    // arrived during the action, even though the target declared no download
+    // intent and the download event fires late.
+    const dl: FakeDownloadControls = {
+      suggestedFilename: "report.pdf",
+      data: Buffer.from("pdf-bytes"),
+      cancelled: false,
+      deleted: false,
+      readStreamRequested: false,
+    };
+    const pageControls = makeFakePageControls({
+      refTarget: {
+        tagName: "BUTTON",
+        onClick: () => {
+          fireAttachmentResponse(pageControls, "https://example.com/report.pdf");
+          setTimeout(() => fireDownload(pageControls, makeFakeDownload(dl)), 100);
+        },
+      },
+    });
+    configureBrowserLaunch({ launcher: async () => makeFakeBrowser(pageControls) });
+    await openSession(openInput({ sessionId: "bs_dl-fix-6" }));
+    try {
+      const result = await act("bs_dl-fix-6", { action: "click", ref: "e1" });
+      expect(result.ok).toBe(true);
+      expect(result.download?.filename).toBe("report.pdf");
+      expect(dl.deleted).toBe(true);
+    } finally {
+      await closeSession("bs_dl-fix-6").catch(() => {});
+    }
   });
 });

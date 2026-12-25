@@ -66,6 +66,10 @@
  *                    successful navigation carrying a download descriptor
  *  - GET  /download-page  page with a download link to /download for the
  *                    click-triggered (browser_act) download path
+ *  - GET  /async-download  page whose button starts the /download navigation
+ *                    1.5 s AFTER the click (setTimeout) — the async download
+ *                    case: the act result cannot carry the descriptor, the
+ *                    session ring buffer / browser.downloads must
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
@@ -367,6 +371,23 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
           `<!doctype html><html><body>` +
             `<h1>Download page</h1>` +
             `<a id="dl" href="/download" download>Get the file</a>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/async-download") {
+        // Page whose button triggers the download ASYNCHRONOUSLY (1.5 s
+        // after the click, via setTimeout + location change): the act result
+        // cannot carry the descriptor — the session ring buffer records it
+        // and browser.downloads lists it (the async download contract).
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><body>` +
+            `<h1>Async download</h1>` +
+            `<button id="go">Start delayed download</button>` +
+            `<script>` +
+            `document.getElementById("go").addEventListener("click", function () {` +
+            `  setTimeout(function () { window.location.href = "/download"; }, 1500);` +
+            `});` +
+            `</script>` +
             `</body></html>`,
         );
       } else if (req.method === "POST" && req.url === "/api/login") {

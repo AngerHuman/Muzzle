@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   BROWSER_PROFILE_NAME_RE,
@@ -540,7 +540,7 @@ export class TcpApi extends Api implements UpdateTransport {
     const descriptor = this.downloadDescriptors.get(params.sessionId)?.get(params.artifactId);
     if (descriptor === undefined) {
       throw new Error(
-        `muzzle: download_not_found: no download descriptor cached for artifactId "${params.artifactId}" ` +
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.notFound}: no download descriptor cached for artifactId "${params.artifactId}" ` +
           `in session "${params.sessionId}" (list them with browser_downloads first)`,
       );
     }
@@ -1590,6 +1590,17 @@ function readBrowserProfileDeleteResult(result: Record<string, unknown>): { ok: 
 }
 
 /**
+ * Client-local error codes for browser_download_save (the save is purely
+ * exclave-local — no Hub op exists for it). Exported so callers can match on
+ * the code instead of parsing message strings.
+ */
+export const DOWNLOAD_SAVE_ERROR_CODES = {
+  notFound: "download_not_found",
+  exists: "download_exists",
+  saveRefused: "download_save_refused",
+} as const;
+
+/**
  * Atomic local write of one downloaded file (navigator file download
  * support). This is filesystem-state domain logic, not DTO shape validation
  * (AGENTS.md documented exception: live filesystem state cannot be declared
@@ -1616,17 +1627,17 @@ function writeDownloadFile(destPath: string, bytes: Buffer, overwrite: boolean):
   if (existing !== undefined) {
     if (existing.isSymbolicLink()) {
       throw new Error(
-        `muzzle: download_save_refused: destination "${destPath}" is a symbolic link`,
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.saveRefused}: destination "${destPath}" is a symbolic link`,
       );
     }
     if (!existing.isFile()) {
       throw new Error(
-        `muzzle: download_save_refused: destination "${destPath}" is not a regular file`,
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.saveRefused}: destination "${destPath}" is not a regular file`,
       );
     }
     if (!overwrite) {
       throw new Error(
-        `muzzle: download_exists: destination "${destPath}" already exists ` +
+        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.exists}: destination "${destPath}" already exists ` +
           "(pass overwrite: true to replace it)",
       );
     }
@@ -1634,7 +1645,29 @@ function writeDownloadFile(destPath: string, bytes: Buffer, overwrite: boolean):
   const tempPath = join(dirname(destPath), `.muzzle-download-${randomUUID()}.tmp`);
   try {
     writeFileSync(tempPath, bytes, { mode: 0o600, flag: "wx" });
-    renameSync(tempPath, destPath);
+    if (overwrite) {
+      // Atomic replace. rename(2) over a symlink replaces the LINK itself
+      // (never the target), so the symlink refusal above cannot be bypassed
+      // by a link planted between the lstat and the rename.
+      renameSync(tempPath, destPath);
+    } else {
+      // Atomic no-clobber: link(2) fails with EEXIST if destPath appeared
+      // between the lstat above and now — as a file OR a symlink — so the
+      // OS enforces the refusal and the check-then-act race is closed. The
+      // temp file is the same inode, so the mode (0600) is preserved.
+      try {
+        linkSync(tempPath, destPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          throw new Error(
+            `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.exists}: destination "${destPath}" already exists ` +
+              "(pass overwrite: true to replace it)",
+          );
+        }
+        throw error;
+      }
+      rmSync(tempPath, { force: true });
+    }
   } catch (error) {
     try {
       rmSync(tempPath, { force: true });

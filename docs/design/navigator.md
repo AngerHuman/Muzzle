@@ -706,17 +706,17 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                    | Args                                                                                         | Returns                                                                                                                                                                                        |
-| ----------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser_open`          | `{recordVideo?}`                                                                             | `{sessionId}`                                                                                                                                                                                  |
-| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`           | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                          |
-| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                              | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, default full)                          |
-| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                     |
-| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                       | `{filled, status?, challenge?}`                                                                                                                                                                |
-| `browser_screenshot`    | `{sessionId}`                                                                                | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                       |
-| `browser_downloads`     | `{sessionId}`                                                                                | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                |
-| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                              | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                         |
-| `browser_close`         | `{sessionId}`                                                                                | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                       |
+| Tool                    | Args                                                                                                             | Returns                                                                                                                                                             |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_open`          | `{recordVideo?}`                                                                                                 | `{sessionId}`                                                                                                                                                       |
+| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                              | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                              |
+| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                  | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, default full) |
+| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`          |
+| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                           | `{filled, status?, challenge?}`                                                                                                                                     |
+| `browser_screenshot`    | `{sessionId}`                                                                                                    | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise            |
+| `browser_downloads`     | `{sessionId}`                                                                                                    | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                     |
+| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                  | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                              |
+| `browser_close`         | `{sessionId}`                                                                                                    | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                            |
 
 The `ref?`/`text?`/`key?`/`x?`/`y?` markers in the table above are conditional,
 not freely optional (the companion rule, enforced identically client-side and
@@ -1321,19 +1321,44 @@ generic `navigator_error` — the download is captured, stored and described:
   session page (Playwright 1.62 defaults `acceptDownloads` to true — the
   default is relied on and pinned by tests, no explicit flag is set).
   `page.goto()` rejecting with "Download is starting" is treated as a
-  SUCCESSFUL navigation whose result carries `download`; a click/press that
-  triggers a download attaches `download` to the `browser_act` result.
-  Downloads that fire asynchronously AFTER an op returns are still ingested
-  by the session-level listener and recorded in a bounded per-session ring
+  SUCCESSFUL navigation whose result carries `download` (a download firing
+  while goto still resolves — meta refresh / JS on load — is attached too);
+  a click that triggers a download attaches `download` to the `browser_act`
+  result: the merged click pre-check detects an explicit download link
+  (`<a download>`, no extra round trip) and arms an event-driven grace
+  (bounded, ends early on capture or an attachment `Content-Disposition`
+  response) because such a click can resolve BEFORE Playwright delivers the
+  download event under load; an attachment response observed during ANY
+  action additionally arms a bounded event-driven wait for the download
+  event. Every other click pays nothing (the SpeedUp Phase 1 no-per-click-wait
+  contract is pinned by tests). Downloads that fire asynchronously AFTER an op
+  returns (e.g. a `setTimeout`-delayed JS navigation) are still ingested by
+  the session-level listener and recorded in a bounded per-session ring
   buffer (last 16 descriptors, oldest overwritten), listed by
   `browser.downloads` / `browser_downloads`.
+- **Download directory (uid split).** Playwright's default download dir
+  (`tmpdir()/playwright-artifacts-*`) is mkdtemp'ed by the DRIVER process
+  (mode 0700) while the BROWSER process writes the files — under the
+  container's uid split (supervisor uid 1000, browser uid 1001) the browser
+  cannot write there, so the download never starts. The navigator therefore
+  creates a per-session dir (`muzzle-downloads-*`, mkdtemp — no pre-planting)
+  and passes it as the `downloadsPath` launch option (camoucore forwards it
+  via `...passthrough` to playwright-core, which honors it), chmod'ed 01777
+  BEFORE the browser launches (sticky world-writable, mirroring the /tmp
+  tmpfs semantics; no /tmp scanning, no symlink following). The dir is
+  removed at session teardown on every path.
 - **Ingestion bounds** (`ingestDownload` in `navigator/src/sessions.ts`):
   at most 2 concurrent ingestions per session (excess is cancelled,
   `download_failed`); the stream read is bounded (30 s, `download_timeout`);
   past 20 MiB (`MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES`) the stream is destroyed
   mid-read and the download cancelled (`download_too_large`, never
-  truncated); a non-null `download.failure()` is `download_failed`; the
-  Playwright temp file is ALWAYS deleted in a `finally`. In-flight downloads
+  truncated); ANY stream failure (over-cap, read timeout, read error) cancels
+  the Playwright download so a stalled remote response is not downloaded to
+  tmpfs in the background; a non-null `download.failure()` is
+  `download_failed`; the Playwright temp file is ALWAYS deleted in a
+  `finally`. A teardown race guard refuses `store.put`/ring-buffer pushes for
+  a session that was torn down mid-ingestion (`download_failed`), so a closed
+  session's wiped ArtifactStore is never re-populated. In-flight downloads
   are cancelled and the ring buffer cleared at session close; the
   ArtifactStore's synchronous `wipeSession` destroys the bytes on
   close/revoke/expiry exactly like screenshots and recordings.
@@ -1358,9 +1383,13 @@ generic `navigator_error` — the download is captured, stored and described:
   per session (cleared on `browser_close`).
 - **Saving.** `browser_download_save {sessionId, artifactId, destPath,
   overwrite?}` fetches the bytes over :9444 (sha256-verified) and writes them
-  atomically (unique temp file in the same directory + rename, mode 0600) to
-  an absolute, `..`-free `destPath`; symbolic links are always refused and an
-  existing destination requires `overwrite: true`. Client-local refusal codes:
+  atomically (unique temp file in the same directory, mode 0600) to an
+  absolute, `..`-free `destPath`; symbolic links are always refused and an
+  existing destination requires `overwrite: true` — enforced atomically by
+  the OS via `link(2)` (EEXIST) when overwrite is false, closing the
+  check-then-act race, and via `rename(2)` (which replaces a symlink itself,
+  never its target) when overwrite is true. Client-local refusal codes
+  (`DOWNLOAD_SAVE_ERROR_CODES` in `clients/basic/src/api/tcp.ts`):
   `download_not_found` (unknown artifactId), `download_exists`,
   `download_save_refused`.
 - **Errors.** `download_too_large`, `download_timeout`, `download_failed`,

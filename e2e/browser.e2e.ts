@@ -1024,7 +1024,9 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     expect(downloads.some((d) => d.artifactId === download?.artifactId)).toBe(true);
 
     // (4) Click-triggered download: the /download-page link attaches the
-    // descriptor to the browser.act result.
+    // descriptor DIRECTLY to the browser.act result (the attachment response
+    // is observed during the action, so act waits event-driven for the
+    // download event — no ring-buffer fallback needed for a direct click).
     const navPage = await callOp(conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/download-page",
@@ -1034,7 +1036,10 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     const snap = await callOp(conn, "browser.snapshot", { sessionId: sid });
     ctx.opResponses.push(snap.raw);
     expect(snap.ok).toBe(true);
-    const linkRef = /link[^\n]*\[ref=(e\d+)\]/.exec(String(snap.result?.snapshot ?? ""))?.[1];
+    // Refs may carry a frame prefix (fNeN) — the suite's established shape.
+    const linkRef = /link[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snap.result?.snapshot ?? ""),
+    )?.[1];
     expect(linkRef).toBeDefined();
     const click = await callOp(conn, "browser.act", {
       sessionId: sid,
@@ -1044,24 +1049,53 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     ctx.opResponses.push(click.raw);
     expect(click.ok).toBe(true);
     const clickDownload = click.result?.download as DownloadArtifactDescriptor | undefined;
-    // The click-triggered download event can be delivered just after the
-    // click promise resolves: the act result carries the descriptor when it
-    // was captured within the action's settle window, otherwise the session
-    // ring buffer records it and browser.downloads lists it (the async
-    // download contract). Accept either, bounded.
-    let listedClickDownload: DownloadArtifactDescriptor | undefined = clickDownload;
-    for (let i = 0; i < 20 && listedClickDownload === undefined; i++) {
+    expect(clickDownload?.filename).toBe("e2e-download.bin");
+    expect(clickDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
+    expect(clickDownload?.artifactId).not.toBe(download?.artifactId);
+
+    // (5) Async JS-triggered download: the /async-download button starts the
+    // /download navigation 1.5 s AFTER the click, so the act result cannot
+    // carry the descriptor — the session ring buffer records it and
+    // browser.downloads lists it (the async download contract).
+    const navAsync = await callOp(conn, "browser.navigate", {
+      sessionId: sid,
+      url: "https://login.poc.test/async-download",
+    });
+    ctx.opResponses.push(navAsync.raw);
+    expect(navAsync.ok).toBe(true);
+    const snapAsync = await callOp(conn, "browser.snapshot", { sessionId: sid });
+    ctx.opResponses.push(snapAsync.raw);
+    expect(snapAsync.ok).toBe(true);
+    const buttonRef = /button[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
+      String(snapAsync.result?.snapshot ?? ""),
+    )?.[1];
+    expect(buttonRef).toBeDefined();
+    const asyncClick = await callOp(conn, "browser.act", {
+      sessionId: sid,
+      action: "click",
+      ref: buttonRef,
+    });
+    ctx.opResponses.push(asyncClick.raw);
+    expect(asyncClick.ok).toBe(true);
+    // The download fires 1.5 s after the click — after act returned.
+    expect(asyncClick.result?.download).toBeUndefined();
+    let asyncDownload: DownloadArtifactDescriptor | undefined;
+    for (let i = 0; i < 20 && asyncDownload === undefined; i++) {
       await sleep(500);
       const later = await callOp(conn, "browser.downloads", { sessionId: sid });
+      ctx.opResponses.push(later.raw);
       const downloads = (later.result?.downloads ?? []) as DownloadArtifactDescriptor[];
-      listedClickDownload = downloads.find(
-        (d) => d.filename === "e2e-download.bin" && d.artifactId !== download?.artifactId,
+      asyncDownload = downloads.find(
+        (d) =>
+          d.filename === "e2e-download.bin" &&
+          d.artifactId !== download?.artifactId &&
+          d.artifactId !== clickDownload?.artifactId,
       );
     }
-    expect(listedClickDownload?.filename).toBe("e2e-download.bin");
-    expect(listedClickDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
+    expect(asyncDownload?.filename).toBe("e2e-download.bin");
+    expect(asyncDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
 
-    // (5) After browser.close the session is revoked: the artifact fetch
+    // (6) After browser.close the session is revoked: the artifact fetch
     // dies with it (410 revoked tombstone).
     const close = await callOp(conn, "browser.close", { sessionId: sid });
     ctx.opResponses.push(close.raw);
@@ -1555,7 +1589,7 @@ test("isolation: navigator OUTPUT policy is default-drop with only the allowed r
   // match them (the old unguarded --sport rules allowed any outbound TCP
   // bound to the service ports). iptables-nft normalizes "! --syn" in
   // listings to "! --tcp-flags FIN,SYN,RST,ACK SYN" — match both forms.
-  const synGuard = String.raw`! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
+  const synGuard = `! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
   // The control reply rule is destination-scoped to the control CIDR.
   // iptables-nft listings print -d/-s BEFORE -p tcp, so the scope match
   // must lead the protocol match.
