@@ -62,6 +62,7 @@ import {
   sessionCount,
   setActTargetResolutionTimeoutMsForTests,
   setEgressIngress,
+  setInlineScreenshotTimeoutMsForTests,
   setSnapshotOverallTimeoutMsForTests,
   snapshot,
 } from "./sessions";
@@ -196,6 +197,13 @@ interface TicketPageSpec {
    * and degrade to a structured omission).
    */
   ariaSnapshotDelayMs?: number;
+  /**
+   * 0.9.3 inline-screenshot tests: custom capture bytes per call (receives
+   * the page.screenshot options, so tests can vary the body by quality or
+   * by call count for the dedup/ladder scenarios). Absent keeps the default
+   * fixed 100-byte body.
+   */
+  screenshotBody?: (options: Record<string, unknown>) => Buffer | Promise<Buffer>;
 }
 
 interface FrameRuntime {
@@ -541,6 +549,9 @@ function makeHarness(spec: TicketPageSpec): Harness {
       title: async () => pageSpec.title ?? "Fake",
       screenshot: async (options: Record<string, unknown>) => {
         state.screenshotOptions.push(options);
+        if (pageSpec.screenshotBody !== undefined) {
+          return await pageSpec.screenshotBody(options);
+        }
         return Buffer.alloc(100, 0xab);
       },
       viewportSize: () => ({ width: 1280, height: 720 }),
@@ -2464,6 +2475,311 @@ describe("0.9.2 compact snapshot mode", () => {
       expect(result.snapshot).toContain('- heading "Fake"');
       expect(result.snapshot).toContain("[ref=e1]");
       expect(result.snapshot).toContain("[ref=e2]");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.3 inline visual feedback: opt-in inline screenshots on navigate/act
+// (explicit includeScreenshot, or the session's autoScreenshot "on_change"
+// mode with sha256 frame dedup and the sensitive_page suppression gate).
+// ---------------------------------------------------------------------------
+
+describe("0.9.3 inline visual feedback", () => {
+  const inlineSpec = (): TicketPageSpec => ({
+    url: "https://example.com/",
+    title: "Fake",
+    snapshotText: '- heading "Fake"\n- textbox "User" [ref=e1]\n- button "Go" [ref=e2]',
+    frames: [
+      {
+        url: "https://example.com/",
+        fields: [
+          { id: "txt", matches: [], tag: "input", type: "text", ref: "e1" },
+          { id: "btn", matches: [], tag: "button", ref: "e2" },
+        ],
+      },
+    ],
+  });
+
+  const makeInlineSession = async (
+    spec: TicketPageSpec,
+    openOverrides: Record<string, unknown> = {},
+  ) => {
+    const harness = makeHarness(spec);
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput(openOverrides));
+    return harness;
+  };
+
+  const loginSpec = (mirrorPassword: boolean): TicketPageSpec => ({
+    url: "https://example.com/login",
+    title: "Login",
+    snapshotText: mirrorPassword
+      ? `- textbox "Password" [ref=e1]: ${PASSWORD}\n- text: "${PASSWORD}"\n- button "Log in" [ref=e2]`
+      : '- textbox "Password" [ref=e1]\n- button "Log in" [ref=e2]',
+    frames: [
+      {
+        url: "https://example.com/login",
+        fields: [
+          passwordField("pw", { ref: "e1" }),
+          { id: "btn", matches: [], tag: "button", ref: "e2" },
+        ],
+        dom: mirrorPassword
+          ? [
+              domEl("input", [], { type: "password", value: PASSWORD }),
+              domEl("span", [domText(PASSWORD)]),
+            ]
+          : [domEl("input", [], { type: "password", value: PASSWORD })],
+      },
+    ],
+  });
+
+  const fillLoginPassword = async () => {
+    const fill = await fillSecret(SESSION, {
+      password: PASSWORD,
+      ref: "e1",
+      field: "password",
+      expectedHost: "example.com",
+    });
+    expect(fill.status).toBe("filled");
+  };
+
+  test("navigate without a screenshot request attaches no screenshot fields and captures nothing", async () => {
+    const harness = await makeInlineSession(inlineSpec());
+    try {
+      const result = await navigate(SESSION, "https://example.com/");
+      expect(result.screenshot).toBeUndefined();
+      expect(result.screenshotOmitted).toBeUndefined();
+      expect(result.screenshotUnchanged).toBeUndefined();
+      expect(harness.state.screenshotOptions).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate includeScreenshot returns a bounded, disclosure-protected inline JPEG", async () => {
+    const harness = await makeInlineSession(inlineSpec());
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeScreenshot: true,
+      });
+      expect(result.screenshot?.mimeType).toBe("image/jpeg");
+      expect(result.screenshot?.bytes).toBe(100);
+      expect(result.screenshot?.imageBase64).toBe(Buffer.alloc(100, 0xab).toString("base64"));
+      expect(result.screenshotOmitted).toBeUndefined();
+      expect(result.screenshotUnchanged).toBeUndefined();
+      // The capture ran under the disclosure protection (password-input
+      // masking) at the top of the inline quality ladder.
+      expect(harness.state.screenshotOptions[0]).toMatchObject({
+        type: "jpeg",
+        quality: 40,
+        maskColor: "#000000",
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("act includeScreenshot returns a bounded inline JPEG in single and batch mode", async () => {
+    const harness = await makeInlineSession(inlineSpec());
+    try {
+      const single = await act(SESSION, { action: "click", ref: "e2", includeScreenshot: true });
+      expect(single.ok).toBe(true);
+      expect(single.screenshot?.bytes).toBe(100);
+      expect(harness.state.screenshotOptions.length).toBe(1);
+      // Batch mode captures ONCE after the final action.
+      const batch = await act(SESSION, {
+        actions: [
+          { action: "fill", ref: "e1", text: "alice" },
+          { action: "click", ref: "e2" },
+        ],
+        includeScreenshot: true,
+      });
+      expect(batch.ok).toBe(true);
+      expect(batch.screenshot?.bytes).toBe(100);
+      expect(harness.state.screenshotOptions.length).toBe(2);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("autoScreenshot on_change attaches on navigate and dedups an identical frame", async () => {
+    const harness = await makeInlineSession(inlineSpec(), { autoScreenshot: "on_change" });
+    try {
+      const first = await navigate(SESSION, "https://example.com/");
+      expect(first.screenshot?.bytes).toBe(100);
+      const capturesAfterFirst = harness.state.screenshotOptions.length;
+      // A no-op act on the unchanged page: the capture RUNS (hash-based
+      // dedup, not capture-skipping) but 0 image bytes are re-sent.
+      const second = await act(SESSION, { action: "click", ref: "e2" });
+      expect(second.ok).toBe(true);
+      expect(second.screenshot).toBeUndefined();
+      expect(second.screenshotOmitted).toBeUndefined();
+      expect(second.screenshotUnchanged).toBe(true);
+      expect(harness.state.screenshotOptions.length).toBe(capturesAfterFirst + 1);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("autoScreenshot on_change re-attaches when the frame hash changes", async () => {
+    let calls = 0;
+    const spec = inlineSpec();
+    spec.screenshotBody = () => Buffer.alloc(100, ++calls);
+    await makeInlineSession(spec, { autoScreenshot: "on_change" });
+    try {
+      const first = await navigate(SESSION, "https://example.com/");
+      expect(first.screenshot).toBeDefined();
+      const second = await act(SESSION, { action: "click", ref: "e2" });
+      expect(second.screenshot).toBeDefined();
+      expect(second.screenshotUnchanged).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an explicit includeScreenshot always returns the image, even on an unchanged frame", async () => {
+    await makeInlineSession(inlineSpec(), { autoScreenshot: "on_change" });
+    try {
+      await navigate(SESSION, "https://example.com/"); // auto attach (hash stored)
+      const explicit = await act(SESSION, {
+        action: "click",
+        ref: "e2",
+        includeScreenshot: true,
+      });
+      expect(explicit.screenshot?.bytes).toBe(100);
+      expect(explicit.screenshotUnchanged).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("autoScreenshot is suppressed with sensitive_page while a password is armed and resumes after a real navigation", async () => {
+    const harness = await makeInlineSession(loginSpec(false), {
+      autoScreenshot: "on_change",
+    });
+    try {
+      await fillLoginPassword();
+      // fill_secret NEVER captures, even with autoScreenshot on_change.
+      expect(harness.state.screenshotOptions).toEqual([]);
+      // An act on the password page: suppressed WITHOUT touching pixels.
+      const onPasswordPage = await act(SESSION, { action: "click", ref: "e2" });
+      expect(onPasswordPage.ok).toBe(true);
+      expect(onPasswordPage.screenshot).toBeUndefined();
+      expect(onPasswordPage.screenshotOmitted).toBe("sensitive_page");
+      expect(harness.state.screenshotOptions).toEqual([]);
+      // A real navigation clears the armed set (marker lost) — the automatic
+      // capture resumes.
+      harness.simulateNavigation();
+      const away = await navigate(SESSION, "https://example.com/other");
+      expect(away.screenshot?.bytes).toBe(100);
+      expect(away.screenshotOmitted).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an explicit includeScreenshot on an armed page runs the disclosure gate (a plain-text reveal blocks)", async () => {
+    await makeInlineSession(loginSpec(true));
+    try {
+      await fillLoginPassword();
+      const result = await act(SESSION, { action: "click", ref: "e2", includeScreenshot: true });
+      // The host action still succeeds; the capture is refused closed.
+      expect(result.ok).toBe(true);
+      expect(result.screenshot).toBeUndefined();
+      expect(result.screenshotOmitted).toBe("screenshot_blocked_sensitive");
+      expect(JSON.stringify(result)).not.toContain(PASSWORD);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an inline capture that fits neither quality is omitted with too_large (48 KiB cap)", async () => {
+    const spec = inlineSpec();
+    spec.screenshotBody = () => Buffer.alloc(40_000, 0xcd); // ~53 KiB base64 at any quality
+    const harness = await makeInlineSession(spec);
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeScreenshot: true,
+      });
+      expect(result.url).toBe("https://example.com/");
+      expect(result.screenshot).toBeUndefined();
+      expect(result.screenshotOmitted).toBe("too_large");
+      // Both ladder steps were attempted.
+      expect(harness.state.screenshotOptions.map((o) => o.quality)).toEqual([40, 20]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("the remaining wire budget bounds the inline capture (snapshot budgeted first)", async () => {
+    // A tiny per-result budget leaves no room next to the result wrapper.
+    await makeInlineSession(inlineSpec(), { maxResultBytes: 100 });
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeSnapshot: true,
+        includeScreenshot: true,
+      });
+      expect(result.url).toBe("https://example.com/");
+      expect(result.screenshot).toBeUndefined();
+      expect(result.screenshotOmitted).toBe("too_large");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("the quality ladder steps down from 40 to 20 until the base64 fits", async () => {
+    const spec = inlineSpec();
+    spec.screenshotBody = (options) =>
+      options.quality === 40 ? Buffer.alloc(40_000, 0xcd) : Buffer.alloc(100, 0xab);
+    const harness = await makeInlineSession(spec);
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeScreenshot: true,
+      });
+      expect(result.screenshot?.bytes).toBe(100);
+      expect(harness.state.screenshotOptions.map((o) => o.quality)).toEqual([40, 20]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a wedged inline capture degrades to screenshot_timeout WITHOUT tainting the session", async () => {
+    setInlineScreenshotTimeoutMsForTests(50);
+    const spec = inlineSpec();
+    spec.screenshotBody = () => new Promise<Buffer>(() => {}); // never resolves
+    await makeInlineSession(spec);
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeScreenshot: true,
+      });
+      expect(result.url).toBe("https://example.com/");
+      expect(result.screenshot).toBeUndefined();
+      expect(result.screenshotOmitted).toBe("screenshot_timeout");
+      // Not tainted: the session still serves the next op.
+      expect(sessionCount()).toBe(1);
+      const after = await navigate(SESSION, "https://example.com/after");
+      expect(after.url).toBe("https://example.com/after");
+    } finally {
+      setInlineScreenshotTimeoutMsForTests(null);
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a capture failure never fails the host action and never leaks the raw error", async () => {
+    const spec = inlineSpec();
+    spec.screenshotBody = () => {
+      throw new Error("raw playwright error echoing page content");
+    };
+    await makeInlineSession(spec);
+    try {
+      const result = await act(SESSION, { action: "click", ref: "e2", includeScreenshot: true });
+      expect(result.ok).toBe(true);
+      expect(result.screenshot).toBeUndefined();
+      expect(result.screenshotOmitted).toBe("screenshot_unmaskable");
+      expect(JSON.stringify(result)).not.toContain("raw playwright error");
     } finally {
       await closeSession(SESSION);
     }

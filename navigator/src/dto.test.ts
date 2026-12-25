@@ -36,6 +36,14 @@ describe("OpenSessionDto", () => {
     expect(r.ok).toBe(true);
   });
 
+  test("0.9.3: accepts autoScreenshot off/on_change and rejects other values", () => {
+    expect(OpenSessionDto.validate({ ...validBody, autoScreenshot: "off" }).ok).toBe(true);
+    expect(OpenSessionDto.validate({ ...validBody, autoScreenshot: "on_change" }).ok).toBe(true);
+    for (const bad of ["always", "ON_CHANGE", "", true, 1, null]) {
+      expect(OpenSessionDto.validate({ ...validBody, autoScreenshot: bad }).ok).toBe(false);
+    }
+  });
+
   test("accepts a valid maxResultBytes budget and rejects invalid ones", () => {
     expect(OpenSessionDto.validate({ ...validBody, maxResultBytes: 120_000 }).ok).toBe(true);
     expect(OpenSessionDto.validate({ ...validBody, maxResultBytes: 1 }).ok).toBe(true);

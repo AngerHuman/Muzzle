@@ -1,6 +1,9 @@
 import {
+  BROWSER_AUTO_SCREENSHOT_MESSAGE,
+  BROWSER_AUTO_SCREENSHOT_MODES,
   BROWSER_REF_RE,
   BrowserActInputDto,
+  type BrowserAutoScreenshotMode,
   BrowserNavigateFieldsDto,
   BrowserSnapshotFieldsDto,
 } from "@muzzle/protocol/browser-dto";
@@ -94,6 +97,17 @@ export class OpenSessionDto extends Validator {
   @IsBoolean()
   @IsOptional()
   ignoreHTTPSErrors?: boolean;
+
+  /**
+   * 0.9.3: per-session automatic inline-screenshot mode for navigate/act
+   * ("off" default / "on_change"). The Hub resolves its configured default
+   * (MUZZLE_BROWSER_AUTO_SCREENSHOT) when the agent's browser_open omits
+   * the field; absent here means "off". fill_secret never captures.
+   */
+  @IsIn(BROWSER_AUTO_SCREENSHOT_MODES, BROWSER_AUTO_SCREENSHOT_MESSAGE)
+  @IsString(BROWSER_AUTO_SCREENSHOT_MESSAGE)
+  @IsOptional()
+  autoScreenshot?: BrowserAutoScreenshotMode;
 
   /**
    * Per-result size budget in bytes (Hub-derived from the ops frame cap

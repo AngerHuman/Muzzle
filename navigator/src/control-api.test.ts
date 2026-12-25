@@ -226,6 +226,64 @@ describe("DTO validation", () => {
     }
   });
 
+  test("0.9.3: includeScreenshot/autoScreenshot violations return 422 (never reach the session)", async () => {
+    const badNavigateBodies = [
+      { url: "https://example.com/", includeScreenshot: "yes" },
+      { url: "https://example.com/", includeScreenshot: 1 },
+    ];
+    for (const body of badNavigateBodies) {
+      const res = await fetch(`${baseUrl}/sessions/s1/navigate`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(422);
+    }
+    const badActBodies = [
+      { action: "click", ref: "e1", includeScreenshot: "yes" },
+      { actions: [{ action: "click", ref: "e1" }], includeScreenshot: 1 },
+    ];
+    for (const body of badActBodies) {
+      const res = await fetch(`${baseUrl}/sessions/s1/act`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(422);
+    }
+    // fill_secret is STRICT: includeScreenshot is an unknown key there.
+    const fillRes = await fetch(`${baseUrl}/sessions/s1/fill-secret`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({
+        password: "x",
+        expectedHost: "example.com",
+        includeScreenshot: true,
+      }),
+    });
+    expect(fillRes.status).toBe(422);
+  });
+
+  test("0.9.3: openSession autoScreenshot violations return 422", async () => {
+    const base = {
+      sessionId: "bs_s1",
+      exclaveId: "ex_s1",
+      token: "a".repeat(64),
+      grantExpiresAt: Date.now() + 60_000,
+      hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+    };
+    for (const autoScreenshot of ["always", "ON_CHANGE", true, 1]) {
+      const res = await fetch(`${baseUrl}/sessions`, {
+        method: "POST",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify({ ...base, autoScreenshot }),
+      });
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
   test("act with missing action companions returns 422 (DTO-level, not a late runtime error)", async () => {
     // The shared browser-act contract enforces the companion rule in the DTO:
     // fill/type without text and press without key used to pass the DTO and
