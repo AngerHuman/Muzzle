@@ -1,12 +1,7 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, updateSource } from "../api";
-import { Icon } from "../icons";
-import {
-  SECRET_MODE_OPTIONS,
-  type SecretModes,
-  type SourceSummary,
-  sourceDefaultModes,
-} from "../shared/types";
+import { type SecretModes, type SourceSummary, sourceDefaultModes } from "../shared/types";
+import { ModesFieldset, SOURCE_PLAIN_WARNING } from "./ModesFieldset";
 import { DialogShell } from "./Ui";
 
 interface Props {
@@ -131,41 +126,12 @@ export function EditSourceDialog({ open, source, onClose, onSaved }: Props) {
         </span>
       </div>
 
-      <fieldset className="field field--modes">
-        <legend className="field__label">Default access modes</legend>
-        <div className="mode-picker">
-          {SECRET_MODE_OPTIONS.map((option) => (
-            <button
-              className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
-              type="button"
-              key={option.key}
-              onClick={() => toggleMode(option.key)}
-              aria-pressed={modes[option.key]}
-            >
-              <span className="mode-picker__mark">
-                {modes[option.key] ? <Icon name="check" size={12} /> : null}
-              </span>
-              <span className="mode-picker__copy">
-                <strong>{option.label}</strong>
-                <span>{option.description}</span>
-              </span>
-            </button>
-          ))}
-        </div>
-        <span className="field__hint">
-          Applied to newly imported items only. Existing secrets keep their current modes.
-        </span>
-      </fieldset>
-
-      {modes.plain ? (
-        <div className="callout">
-          <Icon name="alert" size={17} />
-          <p>
-            <strong>Plain access is dangerous.</strong> Items imported from this source will be
-            readable in the clear by any agent holding their key. Prefer <code>inject</code>.
-          </p>
-        </div>
-      ) : null}
+      <ModesFieldset
+        modes={modes}
+        onToggleMode={toggleMode}
+        hint="Applied to newly imported items only. Existing secrets keep their current modes."
+        plainWarning={SOURCE_PLAIN_WARNING}
+      />
     </DialogShell>
   );
 }

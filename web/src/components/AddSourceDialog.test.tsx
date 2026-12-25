@@ -122,6 +122,25 @@ function fillValid(): void {
   type("#source-config-masterPassword", "pw");
 }
 
+function modeButton(label: string): HTMLButtonElement {
+  const button = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+  ).find((entry) => entry.textContent?.includes(label));
+  if (!button) throw new Error(`no mode button "${label}"`);
+  return button;
+}
+
+async function clickMode(label: string): Promise<void> {
+  await act(async () => {
+    modeButton(label).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function postCalls(calls: Call[]): Call[] {
+  return calls.filter((call) => call.method === "POST");
+}
+
 function Harness() {
   const [open, setOpen] = useState(true);
   return (
@@ -338,5 +357,62 @@ describe("AddSourceDialog", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect((document.body.querySelector("#source-name") as HTMLInputElement).value).toBe("");
+  });
+});
+
+describe("AddSourceDialog mode picker (shared ModesFieldset)", () => {
+  test("toggling each mode flips aria-pressed and rides in the create payload", async () => {
+    const calls = stubFetch();
+    renderDialog();
+    fillValid();
+
+    // Defaults: plain off, inject on, rest off.
+    expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("false");
+    expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("true");
+    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("false");
+
+    await clickMode("Plain");
+    await clickMode("Inject");
+    await clickMode("REST");
+
+    expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("true");
+    expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("false");
+    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("true");
+
+    await submit();
+    const post = postCalls(calls).find((call) => call.url.endsWith("/api/sources"));
+    expect(post?.body).toMatchObject({
+      defaultModes: { plain: true, inject: false, rest: true },
+    });
+  });
+
+  test("toggling a mode clears a shown validation error", async () => {
+    stubFetch();
+    renderDialog();
+    await submit();
+    expect(errorText()).toContain("A name is required.");
+
+    await clickMode("REST");
+    expect(errorText()).toBe("");
+  });
+
+  test("enabling plain shows the warning callout; disabling hides it", async () => {
+    stubFetch();
+    renderDialog();
+    expect(document.querySelector(".callout")).toBeNull();
+
+    await clickMode("Plain");
+    expect(document.querySelector(".callout")?.textContent).toContain("Plain access is dangerous");
+
+    await clickMode("Plain");
+    expect(document.querySelector(".callout")).toBeNull();
+  });
+
+  test("renders the create-flow hint text under the picker", () => {
+    stubFetch();
+    renderDialog();
+    expect(document.querySelector(".field--modes .field__hint")?.textContent).toContain(
+      "Applied to the items imported from this source. Set before the first import runs.",
+    );
   });
 });

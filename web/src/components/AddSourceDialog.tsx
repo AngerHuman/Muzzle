@@ -1,13 +1,8 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, createSource, syncSource } from "../api";
-import { Icon } from "../icons";
-import {
-  DEFAULT_SOURCE_MODES,
-  SECRET_MODE_OPTIONS,
-  type SecretModes,
-  type SourceKindDescriptor,
-} from "../shared/types";
+import { DEFAULT_SOURCE_MODES, type SecretModes, type SourceKindDescriptor } from "../shared/types";
 import { Button } from "./Button";
+import { ModesFieldset, SOURCE_PLAIN_WARNING } from "./ModesFieldset";
 import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
 
@@ -99,6 +94,11 @@ export function AddSourceDialog({
 
   const setField = (field: string, value: string) => {
     setValues((previous) => ({ ...previous, [field]: value }));
+    if (error) setError(null);
+  };
+
+  const toggleMode = (mode: keyof SecretModes) => {
+    setModes((current) => ({ ...current, [mode]: !current[mode] }));
     if (error) setError(null);
   };
 
@@ -397,44 +397,12 @@ export function AddSourceDialog({
 
           {hint ? <span className="field__hint">{hint}</span> : null}
 
-          <fieldset className="field field--modes">
-            <legend className="field__label">Default access modes</legend>
-            <div className="mode-picker">
-              {SECRET_MODE_OPTIONS.map((option) => (
-                <button
-                  className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
-                  type="button"
-                  key={option.key}
-                  onClick={() => {
-                    setModes((current) => ({ ...current, [option.key]: !current[option.key] }));
-                    if (error) setError(null);
-                  }}
-                  aria-pressed={modes[option.key]}
-                >
-                  <span className="mode-picker__mark">
-                    {modes[option.key] ? <Icon name="check" size={12} /> : null}
-                  </span>
-                  <span className="mode-picker__copy">
-                    <strong>{option.label}</strong>
-                    <span>{option.description}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
-            <span className="field__hint">
-              Applied to the items imported from this source. Set before the first import runs.
-            </span>
-          </fieldset>
-
-          {modes.plain ? (
-            <div className="callout">
-              <Icon name="alert" size={17} />
-              <p>
-                <strong>Plain access is dangerous.</strong> Items imported from this source will be
-                readable in the clear by any agent holding their key. Prefer <code>inject</code>.
-              </p>
-            </div>
-          ) : null}
+          <ModesFieldset
+            modes={modes}
+            onToggleMode={toggleMode}
+            hint="Applied to the items imported from this source. Set before the first import runs."
+            plainWarning={SOURCE_PLAIN_WARNING}
+          />
         </>
       )}
     </DialogShell>
