@@ -409,6 +409,20 @@ export function formatConnectAuthority(host: string, port: number): string {
 }
 
 /**
+ * Hostname/IPv4-literal shape of an UNBRACKETED host — letters, digits,
+ * dot, hyphen, underscore, and no empty labels ("a..b", ".example.com",
+ * "example.com."). Shared by parseConnectAuthority (unbracketed authority
+ * host) and isIngressHost (port-less grant host) so the two boundaries
+ * cannot drift.
+ */
+function isHostnameOrIPv4Literal(host: string): boolean {
+  // Hostname/IPv4 charset — letters, digits, dot, hyphen, underscore.
+  if (!/^[A-Za-z0-9._-]+$/.test(host)) return false;
+  // No empty labels ("a..b", ".example.com", "example.com.").
+  return !host.split(".").some((label) => label === "");
+}
+
+/**
  * Parse a CONNECT authority ("host:port" or "[v6]:port") into host + port.
  * Returns null on any malformed shape — callers fail closed. Bracketed IPv6
  * literals are unbracketed and validated with the strict IPv6 parser above
@@ -447,16 +461,43 @@ export function parseConnectAuthority(authority: string): { host: string; port: 
     // require brackets in an authority ("2001:4860::8888:443" must not
     // parse as host "2001:4860::8888" port 443).
     if (host.includes(":")) return null;
-    // Hostname/IPv4 charset — letters, digits, dot, hyphen, underscore.
-    if (!/^[A-Za-z0-9._-]+$/.test(host)) return null;
-    // No empty labels ("a..b", ".example.com", "example.com.").
-    if (host.split(".").some((label) => label === "")) return null;
+    if (!isHostnameOrIPv4Literal(host)) return null;
   }
   if (!/^[0-9]{1,5}$/.test(portText)) return null;
   const port = Number(portText);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   if (host.length === 0 || host.length > 253) return null;
   return { host, port };
+}
+
+/**
+ * Port-less ingress-host validation for the grant boundaries (the exclave
+ * client's browser.open grant DTO and the e2e grant file) — factored out of
+ * parseConnectAuthority so a port-less host is NEVER run through the
+ * authority parser (which would demand a port).
+ *
+ * Accepts DNS hostnames and IPv4 literals (the isHostnameOrIPv4Literal
+ * shape parseConnectAuthority applies to an unbracketed authority host) and
+ * BARE IPv6 literals validated with the strict IPv6 parser above. Rejects
+ * control characters/whitespace/DEL, empty labels, malformed IPv6 (triple
+ * colons, zone IDs, bad groups, bad embedded IPv4) and BRACKETED IPv6:
+ * "[::1]" is authority syntax — here the port is a separate integer field,
+ * so brackets are meaningless and would break the dialer (net.isIP would
+ * not recognize the literal and a wrong TLS servername would be sent).
+ */
+export function isIngressHost(host: string): boolean {
+  if (host.length === 0 || host.length > 253) return false;
+  // No control characters, DEL, or whitespace anywhere.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+  if (/[\x00-\x20\x7f]/.test(host)) return false;
+  // Brackets are authority syntax, never part of a port-less host.
+  if (host.includes("[") || host.includes("]")) return false;
+  if (host.includes(":")) {
+    // Bare IPv6 literal — the strict parser (rejects zone IDs, triple
+    // colons, empty groups, malformed hex and bad embedded IPv4 octets).
+    return parseIPv6(host) !== null;
+  }
+  return isHostnameOrIPv4Literal(host);
 }
 
 // ---------------------------------------------------------------------------

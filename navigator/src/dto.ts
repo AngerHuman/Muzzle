@@ -7,6 +7,7 @@ import {
   BrowserNavigateFieldsDto,
   BrowserSnapshotFieldsDto,
 } from "@muzzle/protocol/browser-dto";
+import { EgressGrantIdentityDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
 import {
   ID_SEGMENT_RE,
@@ -73,27 +74,19 @@ export type { BrowserActAction as ActAction } from "@muzzle/protocol/browser-dto
 export const SECRET_FIELDS = ["username", "password"] as const;
 export type SecretField = (typeof SECRET_FIELDS)[number];
 
-export class OpenSessionDto extends Validator {
-  @Matches(SESSION_ID_RE)
-  @IsString()
-  sessionId: string;
-
-  @Matches(SESSION_ID_RE)
-  @IsString()
-  exclaveId: string;
-
-  @Matches(EGRESS_TOKEN_RE)
-  @IsString()
-  token: string;
-
-  @Min(0)
-  @IsInt()
-  grantExpiresAt: number;
-
-  @Matches(HUB_BOOT_ID_RE)
-  @IsString()
-  hubBootId: string;
-
+/**
+ * The control-API open-session body. The grant identity fields
+ * (sessionId/exclaveId/token/grantExpiresAt/hubBootId) are INHERITED from
+ * the shared @muzzle/protocol/egress-dto EgressGrantIdentityDto (SSOT F04)
+ * — the same shapes the exclave client's grant parser enforces, so the
+ * navigator cannot drift from the Hub's open call. The navigator IS the
+ * egress ingress, so no ingressHost/ingressPort/ingressSpkiPins/
+ * allowedPorts ride this body (they would be rejected as unknown keys).
+ * Only the navigator transport-specific optional open fields stay local.
+ * sessionId keeps its exact current contract: it arrives in this body,
+ * supplied by the caller (the Hub's openSession POST /sessions).
+ */
+export class OpenSessionDto extends EgressGrantIdentityDto {
   @IsBoolean()
   @IsOptional()
   ignoreHTTPSErrors?: boolean;

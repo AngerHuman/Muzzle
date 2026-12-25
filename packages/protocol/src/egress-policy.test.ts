@@ -17,8 +17,10 @@ import {
   EGRESS_READY_PATH,
   EGRESS_UPGRADE_TOKEN,
   EgressOpenError,
+  formatConnectAuthority,
   formatMediaRangeHeader,
   isEgressAllowedPorts,
+  isIngressHost,
   isPublicIp,
   MEDIA_ARTIFACT_MIME_TYPES,
   MEDIA_ERROR_STATUS,
@@ -405,6 +407,97 @@ describe("parseConnectAuthority", () => {
       host: "::ffff:8.8.8.8",
       port: 8443,
     });
+  });
+});
+
+describe("isIngressHost (port-less grant host, F04)", () => {
+  test("accepts DNS hostnames and IPv4 literals", () => {
+    for (const host of [
+      "navigator.example",
+      "example.com",
+      "my_host-example.com",
+      "127.0.0.1",
+      "192.168.0.1",
+      "a",
+    ]) {
+      expect(isIngressHost(host)).toBe(true);
+    }
+  });
+
+  test("accepts bare IPv6 literals (no brackets — the port is a separate field)", () => {
+    for (const host of [
+      "::1",
+      "2001:4860:4860::8888",
+      "::ffff:8.8.8.8",
+      "2001:db8::1",
+      "fe80::1",
+    ]) {
+      expect(isIngressHost(host)).toBe(true);
+    }
+  });
+
+  test("rejects bracketed IPv6 (authority syntax, not a port-less host)", () => {
+    for (const host of ["[::1]", "[2001:4860::8888]", "[::1", "::1]"]) {
+      expect(isIngressHost(host)).toBe(false);
+    }
+  });
+
+  test("rejects control characters and whitespace", () => {
+    for (const host of [
+      "exa mple.com",
+      " example.com",
+      "example.com ",
+      "exam\tple.com",
+      "evil\r\nhost",
+      "host\u0000",
+      "host\u007f",
+    ]) {
+      expect(isIngressHost(host)).toBe(false);
+    }
+  });
+
+  test("rejects empty labels and bad charset", () => {
+    for (const host of [
+      "",
+      "a..b",
+      ".example.com",
+      "example.com.",
+      "exa%mple.com",
+      "exa/mple.com",
+      "user@example.com",
+      "host:9444",
+      "x".repeat(254),
+    ]) {
+      expect(isIngressHost(host)).toBe(false);
+    }
+  });
+
+  test("rejects malformed IPv6", () => {
+    for (const host of [
+      "2001:4860:::8888",
+      "2001:4860::8888:",
+      ":2001:4860::8888",
+      "1::2::3",
+      "fe80::1%eth0",
+      "12345::1",
+      "gg::1",
+      "::ffff:999.1.1.1",
+    ]) {
+      expect(isIngressHost(host)).toBe(false);
+    }
+  });
+
+  test("every accepted host round-trips through the CONNECT authority wire", () => {
+    // The navigator formats the dial target with formatConnectAuthority and
+    // the exclave parses it with parseConnectAuthority — a host the grant
+    // DTO accepts must survive that round-trip exactly.
+    for (const host of ["navigator.example", "127.0.0.1", "2001:4860:4860::8888", "::1"]) {
+      expect(isIngressHost(host)).toBe(true);
+      expect(parseConnectAuthority(formatConnectAuthority(host, 9444))).toEqual({
+        host,
+        port: 9444,
+      });
+    }
   });
 });
 

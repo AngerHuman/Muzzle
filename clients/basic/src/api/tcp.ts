@@ -9,12 +9,12 @@ import {
 } from "@muzzle/protocol/browser-dto";
 import {
   DownloadArtifactDescriptorDto,
+  EgressGrantDto,
   MediaArtifactDescriptorDto,
 } from "@muzzle/protocol/egress-dto";
 import {
   type DownloadArtifactDescriptor,
   type EgressGrant,
-  isEgressAllowedPorts,
   MEDIA_MAX_ARTIFACT_BYTES,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
@@ -29,15 +29,12 @@ import type {
 } from "@muzzle/protocol/sudo";
 import { SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
 import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
-import { ID_SEGMENT_RE, SHA256_HEX_RE, SPKI_PIN_RE, UUID_RE } from "@muzzle/protocol/wire-shapes";
+import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
-  ArrayMinSize,
-  Custom,
   IsArrayOf,
   IsBoolean,
   IsIn,
   IsInt,
-  IsNotEmpty,
   IsNullable,
   IsOptional,
   IsString,
@@ -320,7 +317,10 @@ export class TcpApi extends Api implements UpdateTransport {
     const result = await this.request("browser.open", opParams, {
       timeoutMs: BROWSER_OPEN_OP_TIMEOUT_MS,
     });
-    const { sessionId, grant, profile, profileStatus } = readBrowserOpenResult(result);
+    const { sessionId, grant, profile, profileStatus } = readBrowserOpenResult(
+      result,
+      this.config.exclaveId,
+    );
 
     // The grant arrives ONLY inside this internal op result — never in MCP
     // tool results, audit rows or logs. Start the egress tunnel and wait for
@@ -990,107 +990,31 @@ function readRetryAfterMs(details: unknown): number {
 // client does not know, and tolerating them is the version-skew contract.
 // Optional fields stay optional for the same reason. The media artifact
 // descriptor keeps its own STRICT DTO (shared, @muzzle/protocol/egress-dto) —
-// a malformed descriptor fails the call closed.
+// a malformed descriptor fails the call closed. The egress GRANT keeps the
+// shared STRICT @muzzle/protocol/egress-dto EgressGrantDto (SSOT F04) — the
+// one grant parser every boundary uses; unknown keys inside the grant are
+// rejected (version-skew tolerance lives at the outer result level only).
 
-/**
- * Session/exclave id shape — the shared @muzzle/protocol/wire-shapes
- * ID_SEGMENT_RE (the navigator's SESSION_ID_RE, the Hub ops DTOs and the
- * profile store all import the same constant). Alnum-first: a leading dot
- * would make "."/".." valid ids. Minted ids (bs_<uuid>, ex_<hex>) start
- * alphanumeric.
- */
+/** Session id shape of the outer open result — the shared ID_SEGMENT_RE. */
 const GRANT_ID_RE = ID_SEGMENT_RE;
-/** Per-session egress token: 256 bits, hex-encoded (the shared SHA256_HEX_RE). */
-const GRANT_TOKEN_RE = SHA256_HEX_RE;
-/** Hub boot id: randomUUID() minted once per Hub process (the shared UUID_RE). */
-const GRANT_HUB_BOOT_ID_RE = UUID_RE;
-/** RFC 7469 SPKI pin: `sha256/<base64>` — the shared SPKI_PIN_RE, the same shape app.ts enforces at Hub startup. */
-const GRANT_PIN_RE = SPKI_PIN_RE;
-
-/** Every pin must be a well-formed `sha256/<base64>` string (array shape owns non-arrays). */
-function grantPinsWellFormed(value: unknown): boolean | string {
-  if (!Array.isArray(value)) return true;
-  for (const pin of value) {
-    if (typeof pin !== "string" || !GRANT_PIN_RE.test(pin)) {
-      return "ingressSpkiPins items must be sha256/<base64> pins";
-    }
-  }
-  return true;
-}
-
-/**
- * Every allowed port must be a member of the shared EGRESS_ALLOWED_PORTS
- * (HTTPS-only) — the SSOT F03 invariant. The array/item-type shape is owned
- * by @IsArrayOf below; this predicate enforces the protocol-level subset so
- * a grant carrying [80], [443, 80] or [] fails the open CLOSED at the client
- * boundary instead of widening the dialer past HTTPS.
- */
-function grantPortsAreEgressSubset(value: unknown): boolean | string {
-  if (!Array.isArray(value)) return true; // array shape owned by @IsArrayOf
-  return isEgressAllowedPorts(value)
-    ? true
-    : "allowedPorts must be a non-empty subset of EGRESS_ALLOWED_PORTS (HTTPS: [443])";
-}
-
-/**
- * The egress grant inside the internal `browser.open` result. Strict shapes:
- * a grant that fails here fails the open CLOSED — the agent never receives a
- * sessionId whose egress path cannot be dialed. Decorator order is TC39
- * bottom-up: the array/type checks sit BELOW the constraint decorators.
- */
-class EgressGrantDto extends Validator {
-  @Matches(GRANT_ID_RE)
-  @IsString()
-  sessionId: string;
-
-  @Matches(GRANT_ID_RE)
-  @IsString()
-  exclaveId: string;
-
-  @Matches(GRANT_TOKEN_RE)
-  @IsString()
-  token: string;
-
-  @Min(0)
-  @IsInt()
-  grantExpiresAt: number;
-
-  @Matches(GRANT_HUB_BOOT_ID_RE)
-  @IsString()
-  hubBootId: string;
-
-  @IsNotEmpty()
-  @IsString()
-  ingressHost: string;
-
-  @Max(65_535)
-  @Min(1)
-  @IsInt()
-  ingressPort: number;
-
-  @Custom(grantPinsWellFormed)
-  @ArrayMinSize(1)
-  @IsArrayOf("string")
-  ingressSpkiPins: string[];
-
-  @Custom(grantPortsAreEgressSubset)
-  @IsArrayOf("number")
-  allowedPorts: number[];
-}
 
 /**
  * The outer `browser.open` result: the sessionId plus the nested egress
  * grant. The grant rides only inside this internal result — never in MCP
  * tool results, audit rows or logs. `profile`/`profileStatus` (persistent
  * sessions, Phase 1) are optional for version skew: an older Hub answers
- * {sessionId, grant} only.
+ * {sessionId, grant} only. The nested grant is the SHARED
+ * @muzzle/protocol/egress-dto EgressGrantDto with unknown keys REJECTED —
+ * identical accept/reject to calling EgressGrantDto.validate directly (the
+ * e2e agent's grant-file parser), so the production client and the e2e
+ * agent cannot drift (F04/F27 contract).
  */
 class BrowserOpenResultDto extends Validator {
   @Matches(GRANT_ID_RE)
   @IsString()
   sessionId: string;
 
-  @ValidateNested()
+  @ValidateNested({ unknownKeys: "reject" })
   @Type(() => EgressGrantDto)
   grant: EgressGrant;
 
@@ -1129,7 +1053,10 @@ function malformedBrowserResult(op: string, issues: readonly ValidationIssue[]):
   return new Error(`muzzle: browser.${op} returned a malformed result`);
 }
 
-function readBrowserOpenResult(result: Record<string, unknown>): {
+function readBrowserOpenResult(
+  result: Record<string, unknown>,
+  configuredExclaveId: string,
+): {
   sessionId: string;
   grant: EgressGrant;
   profile?: string;
@@ -1142,6 +1069,15 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
   // The grant must bind the session the outer result names — a mismatched
   // grant is a malformed answer, never a session to dial.
   if (grant.sessionId !== sessionId) throw malformed;
+  // Exclave binding (F04): when the client config names an exclave id, the
+  // grant must be minted for THAT exclave — a grant bound to a different
+  // exclave fails the open closed. An EMPTY configured id keeps the
+  // certificate-only compatibility rule: deployments that never set
+  // MUZZLE_EMBED_EXCLAVE_ID/EXCLAVE_ID authenticate by mTLS client
+  // certificate alone, so the exclave-id binding check is skipped. The
+  // sessionId binding above is ALWAYS enforced, and the navigator ingress
+  // re-checks the exclave id on every phase-1 READY (defense in depth).
+  if (configuredExclaveId !== "" && grant.exclaveId !== configuredExclaveId) throw malformed;
   // Rebuild the grant field-by-field: nothing beyond the validated shape
   // rides into the EgressManager.
   return {

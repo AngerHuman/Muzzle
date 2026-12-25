@@ -9,6 +9,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   DownloadArtifactDescriptorDto,
+  EgressGrantDto,
+  EgressGrantIdentityDto,
   MEDIA_RANGE_HEADER_MAX_LENGTH,
   MediaRangeHeaderDto,
 } from "./egress-dto";
@@ -142,5 +144,136 @@ describe("DownloadArtifactDescriptorDto", () => {
     const r = DownloadArtifactDescriptorDto.validate({ ...valid, extra: 1 });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// EgressGrantDto / EgressGrantIdentityDto — the ONE shared grant parser
+// (SSOT F04). These tests pin the contract every consumer inherits: the
+// exclave client's browser.open grant, the e2e agent's grant file and the
+// navigator's open body (identity fields only). Consumer-side parity tests
+// live beside each consumer (clients/basic/src/api/tcp.test.ts,
+// e2e/browser/grant-file.test.ts, navigator/src/dto.test.ts).
+// ---------------------------------------------------------------------------
+
+const VALID_GRANT = {
+  sessionId: "bs_abc-123",
+  exclaveId: "ex_1",
+  token: "a".repeat(64),
+  grantExpiresAt: 1_800_000_000_000,
+  hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+  ingressHost: "navigator.example",
+  ingressPort: 9444,
+  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+  allowedPorts: [443],
+};
+
+describe("EgressGrantIdentityDto", () => {
+  test("accepts a well-formed identity field set", () => {
+    const {
+      ingressHost: _h,
+      ingressPort: _p,
+      ingressSpkiPins: _s,
+      allowedPorts: _a,
+      ...identity
+    } = VALID_GRANT;
+    expect(EgressGrantIdentityDto.validate(identity).ok).toBe(true);
+  });
+
+  test("rejects malformed identity fields", () => {
+    const {
+      ingressHost: _h,
+      ingressPort: _p,
+      ingressSpkiPins: _s,
+      allowedPorts: _a,
+      ...identity
+    } = VALID_GRANT;
+    for (const bad of [
+      { ...identity, sessionId: "has space" },
+      { ...identity, sessionId: "x".repeat(65) },
+      { ...identity, exclaveId: "" },
+      { ...identity, token: "short" },
+      { ...identity, token: "A".repeat(64) },
+      { ...identity, grantExpiresAt: -1 },
+      { ...identity, grantExpiresAt: 1.5 },
+      { ...identity, hubBootId: "not-a-uuid" },
+    ]) {
+      expect(EgressGrantIdentityDto.validate(bad).ok).toBe(false);
+    }
+  });
+});
+
+describe("EgressGrantDto (shared grant contract, F04)", () => {
+  test("accepts a valid grant", () => {
+    const r = EgressGrantDto.validate(VALID_GRANT);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.sessionId).toBe(VALID_GRANT.sessionId);
+      expect(r.value.allowedPorts).toEqual([443]);
+    }
+  });
+
+  test("accepts DNS, IPv4 and bare-IPv6 ingress hosts", () => {
+    for (const ingressHost of [
+      "navigator.example",
+      "127.0.0.1",
+      "2001:4860:4860::8888",
+      "::1",
+      "::ffff:8.8.8.8",
+    ]) {
+      expect(EgressGrantDto.validate({ ...VALID_GRANT, ingressHost }).ok).toBe(true);
+    }
+  });
+
+  test("rejects invalid ingress hosts (controls, empty labels, malformed, bracketed IPv6)", () => {
+    for (const ingressHost of [
+      "",
+      "a..b",
+      ".example.com",
+      "example.com.",
+      "exa mple.com",
+      "evil\r\nhost",
+      "host\u0000",
+      "[::1]",
+      "[2001:4860::8888]",
+      "2001:4860:::8888",
+      "fe80::1%eth0",
+      "host:9444",
+      42,
+      null,
+    ]) {
+      expect(EgressGrantDto.validate({ ...VALID_GRANT, ingressHost }).ok).toBe(false);
+    }
+  });
+
+  test("rejects unknown keys (STRICT — a malformed issuer answer fails closed)", () => {
+    const r = EgressGrantDto.validate({ ...VALID_GRANT, futureField: 1 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.code).toBe("unknownKey");
+  });
+
+  test("rejects malformed nested grant fields", () => {
+    for (const bad of [
+      { ...VALID_GRANT, ingressPort: 0 },
+      { ...VALID_GRANT, ingressPort: 65_536 },
+      { ...VALID_GRANT, ingressPort: "9444" },
+      { ...VALID_GRANT, ingressSpkiPins: [] },
+      { ...VALID_GRANT, ingressSpkiPins: ["not-a-pin"] },
+      { ...VALID_GRANT, ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=" },
+      { ...VALID_GRANT, allowedPorts: [] },
+      { ...VALID_GRANT, allowedPorts: [80] },
+      { ...VALID_GRANT, allowedPorts: [443, 80] },
+      { ...VALID_GRANT, allowedPorts: ["443"] },
+      { ...VALID_GRANT, token: "short" },
+      { ...VALID_GRANT, hubBootId: "not-a-uuid" },
+    ]) {
+      expect(EgressGrantDto.validate(bad).ok).toBe(false);
+    }
+  });
+
+  test("rejects a non-object grant", () => {
+    for (const bad of [null, "grant", 42, []]) {
+      expect(EgressGrantDto.validate(bad).ok).toBe(false);
+    }
   });
 });
