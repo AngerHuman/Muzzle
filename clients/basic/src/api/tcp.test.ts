@@ -2125,3 +2125,121 @@ describe("0.9.2 snapshot mode op param forwarding", () => {
     await expect(pending).resolves.toMatchObject({ ok: true });
   });
 });
+
+describe("0.9.3 inline screenshot op param forwarding and result parsing", () => {
+  function apiWithBrowserOps() {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [
+      ...session.advertisedCapabilities,
+      "browser.navigate",
+      "browser.act",
+    ];
+    const api = new TcpApi(CONFIG, session);
+    return { session, api };
+  }
+
+  function answerResult(session: FakeExclaveSession, result: Record<string, unknown>): void {
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+  }
+
+  const shot = { imageBase64: "aGVsbG8=", mimeType: "image/jpeg" as const, bytes: 5 };
+
+  test("browserNavigate forwards includeScreenshot and parses the inline screenshot", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserNavigate("sess-1", "https://example.com/", {
+      includeScreenshot: true,
+    });
+    expect(session.lastOp().method).toBe("browser.navigate");
+    expect(session.lastOp().params).toEqual({
+      sessionId: "sess-1",
+      url: "https://example.com/",
+      includeScreenshot: true,
+    });
+    answerResult(session, { url: "https://example.com/", title: "T", screenshot: shot });
+    await expect(pending).resolves.toEqual({
+      url: "https://example.com/",
+      title: "T",
+      screenshot: shot,
+    });
+  });
+
+  test("browserNavigate parses screenshotOmitted and screenshotUnchanged", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const omitted = api.browserNavigate("sess-1", "https://example.com/");
+    answerResult(session, {
+      url: "https://example.com/",
+      title: "T",
+      screenshotOmitted: "sensitive_page",
+    });
+    await expect(omitted).resolves.toEqual({
+      url: "https://example.com/",
+      title: "T",
+      screenshotOmitted: "sensitive_page",
+    });
+    const unchanged = api.browserNavigate("sess-1", "https://example.com/");
+    answerResult(session, {
+      url: "https://example.com/",
+      title: "T",
+      screenshotUnchanged: true,
+    });
+    await expect(unchanged).resolves.toEqual({
+      url: "https://example.com/",
+      title: "T",
+      screenshotUnchanged: true,
+    });
+  });
+
+  test("browserNavigate rejects a malformed inline screenshot (fail closed)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserNavigate("sess-1", "https://example.com/", {
+      includeScreenshot: true,
+    });
+    answerResult(session, {
+      url: "https://example.com/",
+      title: "T",
+      screenshot: { imageBase64: 42, mimeType: "image/png", bytes: -1 },
+    });
+    await expect(pending).rejects.toThrow(/malformed/);
+    const badReason = api.browserNavigate("sess-1", "https://example.com/");
+    answerResult(session, {
+      url: "https://example.com/",
+      title: "T",
+      screenshotOmitted: "not_a_reason",
+    });
+    await expect(badReason).rejects.toThrow(/malformed/);
+  });
+
+  test("browserAct forwards includeScreenshot and parses the inline screenshot fields", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", {
+      action: "click",
+      ref: "e5",
+      includeScreenshot: true,
+    });
+    expect(session.lastOp().method).toBe("browser.act");
+    expect(session.lastOp().params).toEqual({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e5",
+      includeScreenshot: true,
+    });
+    answerResult(session, {
+      ok: true,
+      url: "https://example.com/",
+      title: "T",
+      urlChanged: false,
+      screenshot: shot,
+    });
+    await expect(pending).resolves.toEqual({
+      ok: true,
+      url: "https://example.com/",
+      title: "T",
+      urlChanged: false,
+      screenshot: shot,
+    });
+    const omitted = api.browserAct("sess-1", { action: "click", ref: "e5" });
+    answerResult(session, { ok: true, screenshotOmitted: "too_large" });
+    await expect(omitted).resolves.toEqual({ ok: true, screenshotOmitted: "too_large" });
+  });
+});

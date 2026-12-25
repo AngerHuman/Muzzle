@@ -1,8 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import type { BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
+import type { BrowserAutoScreenshotMode, BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import {
   MAX_ACTIVE_MEDIA_STREAMS_PER_SESSION,
   MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
@@ -220,6 +220,41 @@ export const MAX_RAW_SNAPSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB
 /** Absolute cap for a screenshot base64 payload (96 KiB ≈ 72 KiB binary). */
 const MAX_SCREENSHOT_BASE64 = 96 * 1024;
 
+// ---------------------------------------------------------------------------
+// 0.9.3 inline visual feedback: bounded inline JPEG captures that ride in
+// navigate/act results (opt-in includeScreenshot, or the session's
+// autoScreenshot "on_change" mode). One fast preset only — agents needing
+// high-res captures use the standalone browser_screenshot artifact path.
+// ---------------------------------------------------------------------------
+
+/** Inline base64 ceiling: 48 KiB base64 ≈ 36 KiB raw JPEG. */
+export const INLINE_SCREENSHOT_MAX_BASE64_BYTES = 48 * 1024;
+/** Inline quality ladder: start at 40, fall back to 20 (at most 2 captures). */
+const INLINE_VISUAL_QUALITIES = [40, 20];
+/**
+ * Bounded visual settle before an inline capture: resolves on two painted
+ * frames (requestAnimationFrame x 2, typically ~32 ms) and never waits
+ * longer than this cap. Advisory only — a timeout never fails or taints
+ * the host operation.
+ */
+export const INLINE_SCREENSHOT_SETTLE_MAX_MS = 350;
+/**
+ * Per-capture bound for the inline ladder — deliberately shorter than the
+ * standalone SCREENSHOT_TIMEOUT_MS so inline feedback never stalls an
+ * action. A breach degrades to screenshotOmitted "screenshot_timeout"
+ * WITHOUT tainting the session (the host op already succeeded).
+ */
+export const INLINE_SCREENSHOT_TIMEOUT_MS = 3_000;
+/**
+ * Reserve (bytes) below the per-result budget when measuring an inline
+ * screenshot, covering the JSON wrapper delta between the result object
+ * measured here and the frame the Hub finally encodes (the "screenshot"
+ * key with its nested payload keys). Deliberately generous — an omitted
+ * screenshot costs one extra browser_screenshot call, an overflowing
+ * frame hard-closes the tunnel.
+ */
+const INLINE_SCREENSHOT_RESERVE_BYTES = 128;
+
 /**
  * Effective snapshot budget: the session's per-result budget clamped to the
  * absolute cap. Compared against the UTF-8 byte length of the JSON-encoded
@@ -298,6 +333,21 @@ export function remainingFlushGraceMs(
  * operation is wedged beyond it, and then taints the session (fail-closed).
  */
 const BACKSTOP_MARGIN_MS = 5_000;
+
+/** Effective inline capture bounds (test-seam override, see below). */
+let inlineScreenshotTimeoutMs = INLINE_SCREENSHOT_TIMEOUT_MS;
+let inlineScreenshotBackstopMarginMs = BACKSTOP_MARGIN_MS;
+
+/**
+ * Test seam: override the inline capture bounds (null restores the
+ * production defaults). Unit tests shrink BOTH the native timeout and the
+ * backstop margin instead of sleeping out the real 3 s + 5 s; production
+ * behavior is unchanged.
+ */
+export function setInlineScreenshotTimeoutMsForTests(ms: number | null): void {
+  inlineScreenshotTimeoutMs = ms ?? INLINE_SCREENSHOT_TIMEOUT_MS;
+  inlineScreenshotBackstopMarginMs = ms ?? BACKSTOP_MARGIN_MS;
+}
 
 /**
  * Race a promise against a deadline. On timeout, rejects with a sanitized
@@ -530,6 +580,19 @@ interface Session {
   grantExpiresAt: number;
   /** Effective per-result size budget (see OpenSessionInput.maxResultBytes). */
   maxResultBytes: number;
+  /**
+   * 0.9.3: per-session automatic inline-screenshot mode for navigate/act
+   * ("off" default / "on_change"). Set once at open from the Hub-resolved
+   * browser_open value; never changes for the session's lifetime.
+   */
+  autoScreenshot: BrowserAutoScreenshotMode;
+  /**
+   * 0.9.3: sha256 of the last inline JPEG frame captured for this session —
+   * the autoScreenshot "on_change" dedup baseline (an unchanged frame
+   * answers screenshotUnchanged instead of re-sending ~48 KiB). Null until
+   * the first inline capture.
+   */
+  lastScreenshotSha256: string | null;
   /**
    * Grant-expiry close timer. At expiry the navigator session is closed
    * (ingress revoke + browser teardown).
@@ -1473,6 +1536,12 @@ export interface OpenSessionInput {
    */
   maxResultBytes?: number;
   /**
+   * 0.9.3: per-session automatic inline-screenshot mode for navigate/act
+   * ("off" default / "on_change"). The Hub resolves its configured default
+   * when the agent's browser_open omits the field; absent here means "off".
+   */
+  autoScreenshot?: BrowserAutoScreenshotMode;
+  /**
    * Per-session opt-in Playwright `recordVideo` (.webm) capture (Phase 1).
    * Absent/false keeps the existing behavior unchanged: no recording, no
    * video dir, close wipes everything immediately as before.
@@ -1913,6 +1982,8 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
         hubBootId: input.hubBootId,
         grantExpiresAt: input.grantExpiresAt,
         maxResultBytes: input.maxResultBytes ?? MAX_SNAPSHOT_BYTES,
+        autoScreenshot: input.autoScreenshot ?? "off",
+        lastScreenshotSha256: null,
         grantExpiryTimer: null,
         lock: Promise.resolve(),
         closed: false,
@@ -2005,7 +2076,43 @@ export async function openSession(input: OpenSessionInput): Promise<OpenSessionR
   }
 }
 
-export interface NavigateResult {
+/**
+ * 0.9.3: one bounded inline JPEG attached to a navigate/act result.
+ * `bytes` is the raw JPEG byte length (audit/telemetry metadata only — the
+ * base64 itself never reaches logs or audit rows).
+ */
+export interface InlineScreenshotPayload {
+  imageBase64: string;
+  mimeType: "image/jpeg";
+  bytes: number;
+}
+
+/** 0.9.3: the structured reasons an inline screenshot can be omitted. */
+export type InlineScreenshotOmittedReason =
+  | "too_large"
+  | "sensitive_page"
+  | "screenshot_blocked_sensitive"
+  | "screenshot_unmaskable"
+  | "screenshot_timeout"
+  | "screenshot_failed";
+
+/**
+ * 0.9.3: the inline-screenshot result fields shared by NavigateResult and
+ * ActResult. `screenshot`, `screenshotOmitted` and `screenshotUnchanged`
+ * are mutually exclusive, and ALL are absent when no capture was requested
+ * (autoScreenshot "off" and no explicit includeScreenshot) — byte-for-byte
+ * backward compatible.
+ */
+export interface InlineScreenshotResultFields {
+  /** The captured inline JPEG, present only when the capture succeeded. */
+  screenshot?: InlineScreenshotPayload;
+  /** Structured reason when a requested capture was omitted (never a host-op failure). */
+  screenshotOmitted?: InlineScreenshotOmittedReason;
+  /** autoScreenshot "on_change" only: the frame hash matched the previous capture. */
+  screenshotUnchanged?: boolean;
+}
+
+export interface NavigateResult extends InlineScreenshotResultFields {
   url: string;
   title: string;
   /** Challenge/interstitial state of the final page (see challenge.ts). */
@@ -2055,6 +2162,13 @@ export interface NavigateOptions {
    * on navigate - agents needing depth limits call browser_snapshot.
    */
   snapshotMode?: BrowserSnapshotMode;
+  /**
+   * 0.9.3: opt-in inline screenshot in the result (default false). When
+   * true, one bounded inline JPEG capture runs after the (optional)
+   * included snapshot; a capture problem never fails the navigation — the
+   * result carries a structured screenshotOmitted reason instead.
+   */
+  includeScreenshot?: boolean;
 }
 
 export async function navigate(
@@ -2182,6 +2296,14 @@ export async function navigate(
         result.snapshotOmitted = included.omitted;
       }
     }
+    // 0.9.3: opt-in inline screenshot (explicit includeScreenshot, or the
+    // session's autoScreenshot "on_change" mode) — captured AFTER the
+    // included snapshot so the snapshot is budgeted first; a capture
+    // problem never fails the navigation.
+    applyInlineScreenshot(
+      result,
+      await captureInlineScreenshot(session, sessionId, result, options.includeScreenshot === true),
+    );
     return result;
   });
 }
@@ -2635,6 +2757,204 @@ async function captureIncludedSnapshot(
     return { omitted: "snapshot_too_large" };
   }
   return { snapshot: text };
+}
+
+// ---------------------------------------------------------------------------
+// 0.9.3 inline visual feedback: the navigate/act inline screenshot pipeline.
+// ---------------------------------------------------------------------------
+
+/**
+ * Bounded visual settle before an inline capture: waits for two painted
+ * frames (requestAnimationFrame x 2, typically ~32 ms) raced against
+ * INLINE_SCREENSHOT_SETTLE_MAX_MS. ADVISORY ONLY — a timeout or an
+ * evaluation failure never fails, taints or delays the host operation
+ * beyond the cap; the capture proceeds on whatever frame is current.
+ */
+async function settleInlineScreenshot(page: Page): Promise<void> {
+  try {
+    await withTimeout(
+      page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            // In-page function: read requestAnimationFrame off globalThis
+            // (the navigator compiles without the DOM lib).
+            const g = globalThis as unknown as {
+              requestAnimationFrame?: (cb: () => void) => number;
+            };
+            const raf = g.requestAnimationFrame;
+            if (typeof raf !== "function") {
+              resolve();
+              return;
+            }
+            raf(() => raf(() => resolve()));
+          }),
+      ),
+      INLINE_SCREENSHOT_SETTLE_MAX_MS,
+      "inline screenshot settle timed out",
+      "screenshot_timeout",
+      // no onTimeout: the settle is advisory and must never taint
+    );
+  } catch {
+    // Advisory: proceed to the capture on the current frame.
+  }
+}
+
+/**
+ * The NavigatorError codes an inline capture can surface as a structured
+ * screenshotOmitted reason; anything else maps to "screenshot_failed".
+ */
+const INLINE_SCREENSHOT_OMISSION_CODES: ReadonlySet<string> = new Set([
+  "screenshot_blocked_sensitive",
+  "screenshot_unmaskable",
+  "screenshot_timeout",
+]);
+
+/**
+ * 0.9.3: capture the post-op inline screenshot for navigate/act, bounded by
+ * the session's per-result budget and the inline base64 ceiling.
+ *
+ * Trigger: an explicit `includeScreenshot: true` (always returns the image
+ * when the capture succeeds) or the session's `autoScreenshot: "on_change"`
+ * mode (deduplicated by frame hash, suppressed on sensitive pages). When
+ * neither applies the function returns immediately with 0 ms overhead.
+ *
+ * Sensitive-page gate (auto mode only): while `session.injectedPasswords`
+ * is non-empty after the reconcile that navigate/act already ran, the
+ * automatic capture is suppressed with "sensitive_page" WITHOUT touching
+ * pixels — the set inherits the non-forgeable document marker and the
+ * fail-closed SPA prove-it-is-gone scan. An EXPLICIT includeScreenshot on
+ * such a page still runs the full withScreenshotProtection disclosure
+ * gate (reveal scan + cross-frame masking + fail-closed wrap).
+ *
+ * Budget rule: the result WITHOUT the screenshot (the included snapshot,
+ * if any, is already inside it and budgeted FIRST) must leave enough of
+ * session.maxResultBytes for the base64 payload plus the JSON wrapper
+ * reserve — so a valid result can never blow the Hub->exclave frame cap.
+ * The budget is computed BEFORE any settle/scan/capture: when nothing can
+ * fit, the capture is omitted with "too_large" immediately, without
+ * touching pixels. The quality ladder [40, 20] steps down until the
+ * base64 fits; when neither quality fits, the capture is omitted with
+ * "too_large".
+ *
+ * Dedup (auto mode only): the sha256 of the JPEG buffer is compared against
+ * session.lastScreenshotSha256; an unchanged frame answers
+ * { unchanged: true } and sends 0 image bytes. An explicit capture always
+ * returns the image and refreshes the hash.
+ *
+ * Never fails the host operation: UnknownSessionError propagates (a dead
+ * session MUST fail the op); every other failure maps to a structured
+ * omission reason. A screenshot timeout does NOT taint the session (the
+ * host op already succeeded — see the captureIncludedSnapshot taint
+ * decision). Metadata only is logged — never imageBase64.
+ */
+async function captureInlineScreenshot(
+  session: Session,
+  sessionId: string,
+  resultWithoutScreenshot: unknown,
+  explicit: boolean,
+): Promise<{
+  screenshot?: InlineScreenshotPayload;
+  omitted?: InlineScreenshotOmittedReason;
+  unchanged?: boolean;
+}> {
+  const auto = !explicit && session.autoScreenshot === "on_change";
+  if (!explicit && !auto) return {};
+  // Sensitive-page fast gate (auto mode): no capture, no extra RPC.
+  if (auto && session.injectedPasswords.size > 0) {
+    logLine({ event: "screenshot.inline_omitted", sessionId, reason: "sensitive_page" });
+    return { omitted: "sensitive_page" };
+  }
+  // Budget FIRST (review fix): the snapshot (if any) is already inside
+  // resultWithoutScreenshot and was budgeted first; the screenshot fits
+  // into the REMAINING wire budget, capped at the inline base64 ceiling.
+  // When nothing can fit, omit immediately — no settle, no disclosure
+  // scan, no capture (an includeSnapshot that already exhausted
+  // session.maxResultBytes must not spend a capture to learn "too_large").
+  const restBytes = utf8ByteLength(JSON.stringify(resultWithoutScreenshot));
+  const wireRemaining = Math.max(
+    0,
+    session.maxResultBytes - restBytes - INLINE_SCREENSHOT_RESERVE_BYTES,
+  );
+  const base64Limit = Math.min(INLINE_SCREENSHOT_MAX_BASE64_BYTES, wireRemaining);
+  if (base64Limit <= 0) {
+    logLine({ event: "screenshot.inline_omitted", sessionId, reason: "too_large" });
+    return { omitted: "too_large" };
+  }
+  try {
+    // Bounded visual settle (advisory; never fails or taints the host op).
+    await settleInlineScreenshot(session.page);
+    const captured = await withScreenshotProtection(
+      session,
+      sessionId,
+      async (capture) => {
+        // Quality ladder: step down until the base64 result fits. Each step
+        // is a real capture (Playwright re-encodes), bounded by the short
+        // inline timeout (no session taint on breach).
+        for (const quality of INLINE_VISUAL_QUALITIES) {
+          const buf = await capture(quality);
+          const base64 = buf.toString("base64");
+          if (base64.length <= base64Limit) {
+            return { buf, base64 };
+          }
+        }
+        return null;
+      },
+      {
+        timeoutMs: inlineScreenshotTimeoutMs,
+        backstopMarginMs: inlineScreenshotBackstopMarginMs,
+        taintOnTimeout: false,
+      },
+    );
+    if (captured === null) {
+      logLine({ event: "screenshot.inline_omitted", sessionId, reason: "too_large" });
+      return { omitted: "too_large" };
+    }
+    const hash = createHash("sha256").update(captured.buf).digest("hex");
+    if (auto && session.lastScreenshotSha256 === hash) {
+      // Unchanged frame: drop the bytes, send 0 image bytes.
+      return { unchanged: true };
+    }
+    session.lastScreenshotSha256 = hash;
+    return {
+      screenshot: {
+        imageBase64: captured.base64,
+        mimeType: "image/jpeg",
+        bytes: captured.buf.length,
+      },
+    };
+  } catch (err) {
+    if (err instanceof UnknownSessionError) throw err;
+    const reason: InlineScreenshotOmittedReason =
+      err instanceof NavigatorError &&
+      err.code !== undefined &&
+      INLINE_SCREENSHOT_OMISSION_CODES.has(err.code)
+        ? (err.code as InlineScreenshotOmittedReason)
+        : "screenshot_failed";
+    logLine({ event: "screenshot.inline_omitted", sessionId, reason });
+    return { omitted: reason };
+  }
+}
+
+/**
+ * Apply a captureInlineScreenshot outcome to a navigate/act result. The
+ * three fields are mutually exclusive by construction; when the outcome is
+ * empty (no capture requested) the result is untouched.
+ */
+function applyInlineScreenshot(
+  result: InlineScreenshotResultFields,
+  inline: {
+    screenshot?: InlineScreenshotPayload;
+    omitted?: InlineScreenshotOmittedReason;
+    unchanged?: boolean;
+  },
+): void {
+  if (inline.screenshot !== undefined) {
+    result.screenshot = inline.screenshot;
+  } else if (inline.omitted !== undefined) {
+    result.screenshotOmitted = inline.omitted;
+  } else if (inline.unchanged === true) {
+    result.screenshotUnchanged = true;
+  }
 }
 
 /**
@@ -3295,6 +3615,13 @@ export interface ActInput {
    * mode alike. maxDepth is deliberately not offered on act.
    */
   snapshotMode?: BrowserSnapshotMode;
+  /**
+   * 0.9.3: opt-in inline screenshot in the result (default false). When
+   * true, one bounded inline JPEG capture runs after the final action (or
+   * early-stop) in both single-action and batched mode — same placement as
+   * includeSnapshot. A capture problem never fails the action.
+   */
+  includeScreenshot?: boolean;
 }
 
 /**
@@ -3348,7 +3675,7 @@ export interface ActActionStatus {
   message?: string;
 }
 
-export interface ActResult {
+export interface ActResult extends InlineScreenshotResultFields {
   /** The live page URL after the action. */
   url: string;
   /**
@@ -3948,6 +4275,12 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
           result.snapshotOmitted = included.omitted;
         }
       }
+      // 0.9.3: opt-in inline screenshot after the included snapshot (same
+      // placement and never-fails-host-op contract as navigate).
+      applyInlineScreenshot(
+        result,
+        await captureInlineScreenshot(session, sessionId, result, input.includeScreenshot === true),
+      );
       return result;
     }
     // ---- batch mode (SpeedUp Phase 2): fail-fast, per-action statuses ----
@@ -4026,6 +4359,12 @@ export async function act(sessionId: string, input: ActInput): Promise<ActResult
         result.snapshotOmitted = included.omitted;
       }
     }
+    // 0.9.3: opt-in inline screenshot after the included snapshot (batch
+    // mode captures ONCE after the final action / early-stop).
+    applyInlineScreenshot(
+      result,
+      await captureInlineScreenshot(session, sessionId, result, input.includeScreenshot === true),
+    );
     return result;
   });
 }
@@ -5331,11 +5670,18 @@ async function buildScreenshotMask(page: Page): Promise<Locator[]> {
  * echo page content, URLs or input values and must never reach logs, the
  * control API or an unhandled internal error. The capture ran without a
  * verifiable mask, so it fails closed with screenshot_unmaskable.
+ *
+ * `options` (0.9.3): the inline navigate/act pipeline passes a shorter
+ * `timeoutMs` and `taintOnTimeout: false` — an inline capture breach
+ * degrades to a structured omission instead of tainting a healthy session
+ * whose host op already succeeded. The standalone screenshot paths keep
+ * the defaults (SCREENSHOT_TIMEOUT_MS, taint on wedged capture).
  */
 async function withScreenshotProtection<T>(
   session: Session,
   sessionId: string,
   body: (capture: (quality: number) => Promise<Buffer>) => Promise<T>,
+  options: { timeoutMs?: number; backstopMarginMs?: number; taintOnTimeout?: boolean } = {},
 ): Promise<T> {
   if (session.closed) throw new UnknownSessionError();
 
@@ -5362,21 +5708,27 @@ async function withScreenshotProtection<T>(
     // Native Playwright timeout plus a backstop that taints the session
     // when a capture is wedged past both. Every capture masks password
     // inputs with a solid black box — across every frame that can render
-    // them (see buildScreenshotMask).
+    // them (see buildScreenshotMask). The 0.9.3 inline pipeline passes a
+    // shorter timeoutMs and taintOnTimeout:false — an inline capture breach
+    // degrades to a structured omission on an already-succeeded host op and
+    // must never destroy a healthy session.
     const mask = await buildScreenshotMask(page);
+    const timeoutMs = options.timeoutMs ?? SCREENSHOT_TIMEOUT_MS;
+    const backstopMarginMs = options.backstopMarginMs ?? BACKSTOP_MARGIN_MS;
+    const taintOnTimeout = options.taintOnTimeout ?? true;
     const capture = (quality: number): Promise<Buffer> =>
       withTimeout(
         page.screenshot({
           type: "jpeg",
           quality,
-          timeout: SCREENSHOT_TIMEOUT_MS,
+          timeout: timeoutMs,
           mask,
           maskColor: "#000000",
         }),
-        SCREENSHOT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+        timeoutMs + backstopMarginMs,
         "screenshot timed out",
         "screenshot_timeout",
-        () => taintSession(sessionId, "screenshot timeout"),
+        taintOnTimeout ? () => taintSession(sessionId, "screenshot timeout") : undefined,
       );
 
     const result = await body(capture);

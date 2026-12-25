@@ -365,6 +365,31 @@ class ArtifactObservation {
 }
 
 /**
+ * 0.9.3: sanitized observation a browser.navigate outcome attaches when an
+ * inline screenshot was requested — METADATA ONLY (attached flag, byte
+ * count, omission reason, dedup marker), never imageBase64, so the audit
+ * row records what rode the op result without ever persisting pixels.
+ */
+class InlineScreenshotObservation {
+  constructor(
+    readonly attached: boolean,
+    readonly bytes?: number,
+    readonly omitted?: string,
+    readonly unchanged?: boolean,
+  ) {}
+
+  /** The metadata-only shape merged into the audit row's params. */
+  metadata(): Record<string, unknown> {
+    return {
+      screenshotAttached: this.attached,
+      ...(this.bytes !== undefined ? { screenshotBytes: this.bytes } : {}),
+      ...(this.omitted !== undefined ? { screenshotOmitted: this.omitted } : {}),
+      ...(this.unchanged === true ? { screenshotUnchanged: true } : {}),
+    };
+  }
+}
+
+/**
  * The one audit policy object shared by every browser.* method:
  * - browser.act / browser.snapshot record NO row (no per-click spam);
  * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
@@ -387,6 +412,19 @@ class BrowserAuditPolicy implements OpAuditPolicy {
     // fetches the artifact. The method must match the observation's key so a
     // stray observation can never leak into another op's row.
     const observation = ctx.outcome.audit;
+    // 0.9.3: browser.navigate with a requested inline screenshot attaches an
+    // InlineScreenshotObservation — merge its METADATA ONLY into the
+    // ordinary row (never imageBase64).
+    if (ctx.method === "browser.navigate" && observation instanceof InlineScreenshotObservation) {
+      const row = ordinaryAuditRow(ctx);
+      const baseParams = isRecord(row.params) ? row.params : {};
+      return [
+        {
+          ...row,
+          params: { ...baseParams, screenshot: observation.metadata() },
+        },
+      ];
+    }
     if (observation instanceof ArtifactObservation) {
       const methodKey =
         ctx.method === "browser.screenshot"
@@ -548,6 +586,11 @@ function buildMethods(
             ...(openParams.value.profile !== undefined
               ? { profile: openParams.value.profile }
               : {}),
+            // 0.9.3: explicit autoScreenshot wins; absent lets the service
+            // resolve the Hub default (MUZZLE_BROWSER_AUTO_SCREENSHOT).
+            ...(openParams.value.autoScreenshot !== undefined
+              ? { autoScreenshot: openParams.value.autoScreenshot }
+              : {}),
           },
         );
         // The grant rides ONLY inside this internal op result, consumed by
@@ -573,7 +616,8 @@ function buildMethods(
     "browser.navigate": async (_db, ctx) => {
       const params = NavigateParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
-      const { sessionId, url, waitUntil, includeSnapshot, snapshotMode } = params.value;
+      const { sessionId, url, waitUntil, includeSnapshot, snapshotMode, includeScreenshot } =
+        params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       // Hub-side shape check BEFORE the navigator ever sees the URL: a
@@ -588,11 +632,13 @@ function buildMethods(
       try {
         // SpeedUp Phase 2: optional waitUntil (default "load" navigator-side,
         // backward-compatible) and opt-in includeSnapshot ride the request;
-        // 0.9.2: snapshotMode compacts the included capture.
+        // 0.9.2: snapshotMode compacts the included capture; 0.9.3:
+        // includeScreenshot requests the bounded inline JPEG.
         const result = await service.navigator.navigate(sessionId, url, {
           ...(waitUntil !== undefined ? { waitUntil } : {}),
           ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
           ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+          ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
         });
         // The final URL after redirects must be a well-formed HTTPS URL. No
         // host allowlist and no port check is enforced on redirect targets —
@@ -609,7 +655,7 @@ function buildMethods(
           });
         }
         service.recordNavigation(gate.session, finalHost);
-        return sendOk(ctx.conn, ctx.opId, {
+        const outcome = sendOk(ctx.conn, ctx.opId, {
           url: result.url,
           title: result.title,
           challenge: result.challenge,
@@ -622,7 +668,31 @@ function buildMethods(
           ...(result.snapshotOmitted !== undefined
             ? { snapshotOmitted: result.snapshotOmitted }
             : {}),
+          // 0.9.3: opt-in inline screenshot pass-through — the bounded
+          // inline JPEG, its structured omission reason, or the auto-mode
+          // dedup marker. The base64 rides the op result to the exclave;
+          // it NEVER reaches logs or audit rows (metadata only below).
+          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
+          ...(result.screenshotOmitted !== undefined
+            ? { screenshotOmitted: result.screenshotOmitted }
+            : {}),
+          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
         });
+        // 0.9.3: when a capture was requested, attach the metadata-only
+        // observation so the audit row records what rode the result.
+        if (
+          result.screenshot !== undefined ||
+          result.screenshotOmitted !== undefined ||
+          result.screenshotUnchanged === true
+        ) {
+          outcome.audit = new InlineScreenshotObservation(
+            result.screenshot !== undefined,
+            result.screenshot?.bytes,
+            result.screenshotOmitted,
+            result.screenshotUnchanged,
+          );
+        }
+        return outcome;
       } catch (error) {
         return failOp(ctx, gate.session, error);
       }
@@ -663,8 +733,19 @@ function buildMethods(
     "browser.act": async (_db, ctx) => {
       const params = ActParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
-      const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot, snapshotMode } =
-        params.value;
+      const {
+        sessionId,
+        action,
+        ref,
+        text,
+        key,
+        x,
+        y,
+        actions,
+        includeSnapshot,
+        snapshotMode,
+        includeScreenshot,
+      } = params.value;
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       try {
@@ -673,7 +754,8 @@ function buildMethods(
         // browser.act records no audit row (metadata-only audit conventions
         // unchanged: coordinates are not secrets and never reach a log row).
         // SpeedUp Phase 2: a batched actions[] rides the same op (one
-        // round-trip for many actions); includeSnapshot is opt-in.
+        // round-trip for many actions); includeSnapshot is opt-in; 0.9.3:
+        // includeScreenshot requests the bounded inline JPEG.
         const result = await service.navigator.act(sessionId, {
           ...(action !== undefined ? { action } : {}),
           ...(ref !== undefined ? { ref } : {}),
@@ -684,8 +766,33 @@ function buildMethods(
           ...(actions !== undefined ? { actions } : {}),
           ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
           ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+          ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
         });
-        service.touch(gate.session);
+        // 0.9.3: post-action URL policy re-check (review fix: runs whenever
+        // the result carries a URL, not only when THIS act changed it). An
+        // act can navigate (a click-initiated navigation), and an earlier
+        // act — or a client-side redirect between acts — may have left the
+        // page on a non-HTTPS/unparseable URL while this act reports
+        // urlChanged=false. The live URL therefore goes through the SAME
+        // host policy as browser.navigate on every act: a non-HTTPS/
+        // unparseable URL clears the cached host fail-closed and any
+        // attached screenshot is STRIPPED (pixels of a page whose URL
+        // failed the policy check never reach the agent); a well-formed
+        // HTTPS host is recorded when the act changed the URL. The action
+        // itself already succeeded, so the op still answers ok (failing it
+        // would invite a retry of an action that landed). fill_secret
+        // re-fetches the live URL independently, so a stale cached host on
+        // the no-change path is audit-only.
+        let stripScreenshot = false;
+        const finalHost = urlHost(result.url);
+        if (finalHost === null) {
+          service.touch(gate.session, null);
+          stripScreenshot = result.screenshot !== undefined;
+        } else if (result.urlChanged === true) {
+          service.recordNavigation(gate.session, finalHost);
+        } else {
+          service.touch(gate.session);
+        }
         // Post-action page state (Phase 0 feedback) instead of a bare
         // {ok:true}: the agent can see whether the action navigated.
         // SpeedUp Phase 2 batch mode: the navigator answers a well-formed
@@ -704,6 +811,17 @@ function buildMethods(
           ...(result.snapshotOmitted !== undefined
             ? { snapshotOmitted: result.snapshotOmitted }
             : {}),
+          // 0.9.3: inline screenshot pass-through (stripped fail-closed when
+          // the post-action URL failed the host policy check).
+          ...(result.screenshot !== undefined && !stripScreenshot
+            ? { screenshot: result.screenshot }
+            : {}),
+          ...(stripScreenshot
+            ? { screenshotOmitted: "screenshot_failed" }
+            : result.screenshotOmitted !== undefined
+              ? { screenshotOmitted: result.screenshotOmitted }
+              : {}),
+          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
         });
       } catch (error) {
         return failOp(ctx, gate.session, error);

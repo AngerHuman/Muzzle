@@ -254,6 +254,9 @@ async function handle(
           ...(body.value.snapshotMode !== undefined
             ? { snapshotMode: body.value.snapshotMode }
             : {}),
+          ...(body.value.includeScreenshot !== undefined
+            ? { includeScreenshot: body.value.includeScreenshot }
+            : {}),
         });
         return json(200, {
           ok: true,
@@ -270,6 +273,13 @@ async function handle(
           ...(result.snapshotOmitted !== undefined
             ? { snapshotOmitted: result.snapshotOmitted }
             : {}),
+          // 0.9.3: opt-in inline screenshot — the bounded inline JPEG, its
+          // structured omission reason, or the auto-mode dedup marker.
+          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
+          ...(result.screenshotOmitted !== undefined
+            ? { screenshotOmitted: result.screenshotOmitted }
+            : {}),
+          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
         });
       }
       case "snapshot": {
@@ -308,6 +318,13 @@ async function handle(
           ...(result.snapshotOmitted !== undefined
             ? { snapshotOmitted: result.snapshotOmitted }
             : {}),
+          // 0.9.3: opt-in inline screenshot pass-through (the request
+          // fields ride inside the shared ActDto body automatically).
+          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
+          ...(result.screenshotOmitted !== undefined
+            ? { screenshotOmitted: result.screenshotOmitted }
+            : {}),
+          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
         });
       }
       case "fillSecret": {

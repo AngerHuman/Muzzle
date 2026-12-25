@@ -15,6 +15,9 @@ import {
   actModeOk,
   BROWSER_ACT_ACTIONS,
   BROWSER_ACT_ACTIONS_MESSAGE,
+  BROWSER_AUTO_SCREENSHOT_MESSAGE,
+  BROWSER_AUTO_SCREENSHOT_MODES,
+  BROWSER_INCLUDE_SCREENSHOT_MESSAGE,
   BROWSER_INCLUDE_SNAPSHOT_MESSAGE,
   BROWSER_NAVIGATE_URL_MESSAGE,
   BROWSER_PROFILE_NAME_MESSAGE,
@@ -626,5 +629,91 @@ describe("snapshotMode on browser_act (0.9.2)", () => {
     expect(
       BrowserActInputDto.validate({ action: "click", ref: "e1", includeSnapshot: true }).ok,
     ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.3 inline visual feedback: autoScreenshot (browser_open) and
+// includeScreenshot (browser_navigate / browser_act)
+// ---------------------------------------------------------------------------
+
+describe("0.9.3 inline visual feedback fields", () => {
+  test("the autoScreenshot vocabulary is exactly off/on_change", () => {
+    expect([...BROWSER_AUTO_SCREENSHOT_MODES]).toEqual(["off", "on_change"]);
+  });
+
+  test("BrowserOpenProfileFieldsDto: absent autoScreenshot stays valid (Hub resolves the default)", () => {
+    const r = BrowserOpenProfileFieldsDto.validate({});
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.autoScreenshot).toBeUndefined();
+  });
+
+  test("BrowserOpenProfileFieldsDto accepts off/on_change and rejects other values", () => {
+    expect(BrowserOpenProfileFieldsDto.validate({ autoScreenshot: "off" }).ok).toBe(true);
+    expect(BrowserOpenProfileFieldsDto.validate({ autoScreenshot: "on_change" }).ok).toBe(true);
+    for (const autoScreenshot of ["onchange", "always", "ON_CHANGE", ""]) {
+      const r = BrowserOpenProfileFieldsDto.validate({ autoScreenshot });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_AUTO_SCREENSHOT_MESSAGE);
+    }
+    const wrongType = BrowserOpenProfileFieldsDto.validate({ autoScreenshot: true });
+    expect(wrongType.ok).toBe(false);
+    if (!wrongType.ok) expect(wrongType.issues[0]?.message).toBe(BROWSER_AUTO_SCREENSHOT_MESSAGE);
+  });
+
+  test("BrowserOpenProfileFieldsDto still rejects unknown keys (STRICT)", () => {
+    expect(BrowserOpenProfileFieldsDto.validate({ autoScreenshot: "off", bogus: 1 }).ok).toBe(
+      false,
+    );
+  });
+
+  test("BrowserNavigateFieldsDto accepts includeScreenshot and rejects non-booleans", () => {
+    const absent = BrowserNavigateFieldsDto.validate({ url: "https://example.com/" });
+    expect(absent.ok).toBe(true);
+    if (absent.ok) expect(absent.value.includeScreenshot).toBeUndefined();
+    expect(
+      BrowserNavigateFieldsDto.validate({
+        url: "https://example.com/",
+        includeScreenshot: true,
+      }).ok,
+    ).toBe(true);
+    expect(
+      BrowserNavigateFieldsDto.validate({
+        url: "https://example.com/",
+        includeSnapshot: true,
+        includeScreenshot: true,
+      }).ok,
+    ).toBe(true);
+    const r = BrowserNavigateFieldsDto.validate({
+      url: "https://example.com/",
+      includeScreenshot: "yes",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_INCLUDE_SCREENSHOT_MESSAGE);
+  });
+
+  test("BrowserActInputDto accepts includeScreenshot in single and batch mode", () => {
+    expect(
+      BrowserActInputDto.validate({ action: "click", ref: "e1", includeScreenshot: true }).ok,
+    ).toBe(true);
+    expect(
+      BrowserActInputDto.validate({
+        actions: [{ action: "click", ref: "e1" }],
+        includeScreenshot: true,
+      }).ok,
+    ).toBe(true);
+    // includeScreenshot is not one of the mutually-exclusive single-action
+    // fields: it never disturbs the single-or-batch mode rule.
+    expect(
+      BrowserActInputDto.validate({
+        action: "click",
+        ref: "e1",
+        actions: [{ action: "click", ref: "e1" }],
+        includeScreenshot: true,
+      }).ok,
+    ).toBe(false);
+    const r = BrowserActInputDto.validate({ action: "click", ref: "e1", includeScreenshot: 1 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_INCLUDE_SCREENSHOT_MESSAGE);
   });
 });

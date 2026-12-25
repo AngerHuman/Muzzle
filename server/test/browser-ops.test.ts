@@ -1829,3 +1829,236 @@ describe("challenge state and post-action feedback pass-through", () => {
     expect(res.result.challenge).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.3 inline visual feedback (Hub contour): autoScreenshot/includeScreenshot
+// forwarding, response pass-through, the act URL-change policy re-check and
+// metadata-only audit rows (never imageBase64).
+// ---------------------------------------------------------------------------
+
+describe("0.9.3 inline visual feedback (Hub contour)", () => {
+  const fakeShot = () => ({
+    imageBase64: Buffer.from("fake-jpeg").toString("base64"),
+    mimeType: "image/jpeg",
+    bytes: 9,
+  });
+
+  test("browser.open forwards an explicit autoScreenshot and omits the default", async () => {
+    const stack = await setupBrowserStack();
+    // Default config ("off"): the open body carries NO autoScreenshot key —
+    // version-skew safe against an older navigator's STRICT open DTO.
+    const opened = await openSession(stack);
+    const defaultBody = stack.navigator.openBodies.at(-1) as Record<string, unknown>;
+    expect(defaultBody.autoScreenshot).toBeUndefined();
+    await callOp(stack.conn, "browser.close", { sessionId: opened.sessionId });
+    // An explicit browser_open value rides the open body.
+    const res = await callOp(stack.conn, "browser.open", { autoScreenshot: "on_change" });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    const explicitBody = stack.navigator.openBodies.at(-1) as Record<string, unknown>;
+    expect(explicitBody.autoScreenshot).toBe("on_change");
+    // Invalid values are refused Hub-side by the shared DTO.
+    const bad = await callOp(stack.conn, "browser.open", { autoScreenshot: "always" });
+    expect(bad.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(bad.code).toBe("bad_request");
+  });
+
+  test("the Hub config default applies when browser.open omits autoScreenshot", async () => {
+    const stack = await setupBrowserStack({ browserAutoScreenshot: "on_change" });
+    await openSession(stack);
+    const body = stack.navigator.openBodies.at(-1) as Record<string, unknown>;
+    expect(body.autoScreenshot).toBe("on_change");
+  });
+
+  test("browser.navigate forwards includeScreenshot and passes the inline screenshot through", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      screenshot: fakeShot(),
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeScreenshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.screenshot).toMatchObject({ mimeType: "image/jpeg", bytes: 9 });
+    const body = stack.navigator.navigateBodies.at(-1) as Record<string, unknown>;
+    expect(body.includeScreenshot).toBe(true);
+    // The audit row carries METADATA ONLY — never imageBase64.
+    const rows = opsLogRows(stack, "browser.navigate");
+    const rowParams = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    const shot = rowParams.screenshot as Record<string, unknown>;
+    expect(shot.screenshotAttached).toBe(true);
+    expect(shot.screenshotBytes).toBe(9);
+    expect(JSON.stringify(rowParams)).not.toContain(Buffer.from("fake-jpeg").toString("base64"));
+    // A non-boolean includeScreenshot is refused Hub-side.
+    const bad = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeScreenshot: "yes",
+    });
+    expect(bad.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(bad.code).toBe("bad_request");
+  });
+
+  test("browser.navigate passes through screenshotOmitted and screenshotUnchanged", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      screenshotOmitted: "sensitive_page",
+    };
+    const omitted = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    expect(omitted.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(omitted.result.screenshotOmitted).toBe("sensitive_page");
+    expect(omitted.result.screenshot).toBeUndefined();
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      screenshotUnchanged: true,
+    };
+    const unchanged = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    expect(unchanged.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(unchanged.result.screenshotUnchanged).toBe(true);
+    expect(unchanged.result.screenshot).toBeUndefined();
+  });
+
+  test("browser.act forwards includeScreenshot and records a click-initiated navigation host", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // A click-initiated navigation to another HTTPS host: recorded like a
+    // browser.navigate, screenshot passed through.
+    stack.navigator.actResult = {
+      urlChanged: true,
+      url: "https://after.test/",
+      screenshot: fakeShot(),
+    };
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.screenshot).toMatchObject({ mimeType: "image/jpeg", bytes: 9 });
+    const body = stack.navigator.actBodies.at(-1) as Record<string, unknown>;
+    expect(body.includeScreenshot).toBe(true);
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBe("after.test");
+  });
+
+  test("browser.act strips an attached screenshot when the post-action URL fails the host policy", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    stack.navigator.actResult = {
+      urlChanged: true,
+      url: "http://insecure.test/", // non-HTTPS final URL
+      screenshot: fakeShot(),
+    };
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    // The action itself succeeded — the op still answers ok (failing it
+    // would invite a retry of an action that landed)...
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.ok).toBe(true);
+    // ...but the pixels are stripped fail-closed and the cached host cleared.
+    expect(res.result.screenshot).toBeUndefined();
+    expect(res.result.screenshotOmitted).toBe("screenshot_failed");
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBeNull();
+  });
+
+  test("browser.act re-checks the host policy even when urlChanged=false (review fix)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // First act lands on a non-HTTPS URL: host cleared, screenshot stripped.
+    stack.navigator.actResult = {
+      urlChanged: true,
+      url: "http://insecure.test/",
+      screenshot: fakeShot(),
+    };
+    const first = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(first.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(first.result.screenshot).toBeUndefined();
+    expect(first.result.screenshotOmitted).toBe("screenshot_failed");
+    // Second act on the SAME non-HTTPS page reports urlChanged=false — the
+    // re-check must still strip the attached screenshot and keep the cached
+    // host cleared fail-closed (an earlier act or a between-acts redirect
+    // may have left the page there).
+    stack.navigator.actResult = {
+      urlChanged: false,
+      url: "http://insecure.test/",
+      screenshot: fakeShot(),
+    };
+    const second = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(second.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(second.result.ok).toBe(true);
+    expect(second.result.screenshot).toBeUndefined();
+    expect(second.result.screenshotOmitted).toBe("screenshot_failed");
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBeNull();
+    // A no-change act on a well-formed HTTPS URL still passes the screenshot
+    // through (the always-on re-check must not over-strip valid pages).
+    stack.navigator.actResult = {
+      urlChanged: false,
+      url: "https://login.test/",
+      screenshot: fakeShot(),
+    };
+    const third = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(third.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(third.result.screenshot).toMatchObject({ mimeType: "image/jpeg", bytes: 9 });
+    expect(third.result.screenshotOmitted).toBeUndefined();
+  });
+});

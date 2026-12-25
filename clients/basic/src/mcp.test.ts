@@ -853,3 +853,74 @@ describe("error-path robustness (the stdio process must never die on a tool fail
     expect(await call).toBeUndefined();
   });
 });
+
+describe("0.9.3 native content block sanitization ($mcpContent)", () => {
+  async function callTool(result: unknown, modern = false) {
+    const handler = createMcpHandler({
+      tools: [new StubTool("shot", result)],
+      log: () => {},
+    });
+    if (modern) {
+      await handler.handle({ id: 1, method: "server/discover", params: {} });
+    } else {
+      await handler.handle({ id: 1, method: "initialize", params: {} });
+      await handler.handle({ method: "notifications/initialized" });
+    }
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: { name: "shot", arguments: {} },
+    });
+    return resultOf(call).content as {
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }[];
+  }
+
+  test("keeps well-formed text and image blocks, stripping extra keys", async () => {
+    const content = await callTool({
+      $mcpContent: [
+        { type: "text", text: "{}", extra: "dropped" },
+        { type: "image", data: "aGVsbG8=", mimeType: "image/jpeg", rogue: true },
+      ],
+    });
+    expect(content).toEqual([
+      { type: "text", text: "{}" },
+      { type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" },
+    ]);
+  });
+
+  test("drops malformed blocks and never serializes raw base64 into a text block", async () => {
+    const content = await callTool({
+      $mcpContent: [
+        { type: "image", data: 42 },
+        { type: "video", data: "aGVsbG8=" },
+        "not-a-block",
+      ],
+    });
+    // No well-formed block survives: a fixed safe text answers instead of
+    // JSON-serializing the raw result (which would leak the base64).
+    expect(content).toEqual([
+      { type: "text", text: "muzzle: tool returned no valid content blocks" },
+    ]);
+    expect(JSON.stringify(content)).not.toContain("aGVsbG8=");
+  });
+
+  test("mixed [text, image] content works on the modern 2026-07-28 revision too", async () => {
+    const content = await callTool(
+      {
+        $mcpContent: [
+          { type: "text", text: '{"screenshotAttached":true}' },
+          { type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" },
+        ],
+      },
+      true,
+    );
+    expect(content).toEqual([
+      { type: "text", text: '{"screenshotAttached":true}' },
+      { type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" },
+    ]);
+  });
+});

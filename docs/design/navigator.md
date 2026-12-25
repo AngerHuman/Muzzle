@@ -967,6 +967,79 @@ anti-bot stealth contracts:
   in ONE MCP → Hub → Navigator round-trip (see "Agent-facing ops" above for
   the semantics). Collapses multi-field form flows from N turns to 1.
 
+## Inline visual feedback (0.9.3)
+
+Opt-in inline JPEG captures that ride in `browser_navigate` / `browser_act`
+results, so an agent gets visual confirmation of a page state without a
+separate `browser_screenshot` round-trip. DEFAULT OFF everywhere:
+`MUZZLE_BROWSER_AUTO_SCREENSHOT` defaults to `"off"`, `autoScreenshot`
+defaults to `"off"`, `includeScreenshot` defaults to false — a session that
+requests nothing gets byte-for-byte the pre-0.9.3 result shape.
+
+- **Two triggers.** `browser_open({ autoScreenshot: "on_change" })` makes
+  every navigate/act attach a capture automatically (the Hub resolves its
+  `MUZZLE_BROWSER_AUTO_SCREENSHOT` default when the open omits the field; an
+  explicit open value wins per session). `includeScreenshot: true` on a
+  single navigate/act requests one capture explicitly and always returns the
+  image (it also refreshes the dedup baseline). `browser_fill_secret` has NO
+  `includeScreenshot` field (strict DTO) and never captures, even on an
+  `on_change` session.
+- **Pipeline** (navigator, inside the session lock, after the optional
+  included snapshot so the snapshot is budgeted first): bounded visual
+  settle (two `requestAnimationFrame` ticks, capped at 350 ms, advisory —
+  a timeout never fails or taints the host op) → `withScreenshotProtection`
+  (pre/post reveal scan + cross-frame `#000000` password-input masking +
+  fail-closed `screenshot_unmaskable` wrap — the same disclosure gate as a
+  standalone screenshot) → quality ladder `[40, 20]` under a 3 s per-capture
+  bound (shorter than the standalone 60 s so inline feedback never stalls an
+  action; a breach degrades to an omission WITHOUT tainting the session) →
+  budget check → sha256 frame dedup.
+- **Budget.** The base64 payload must fit
+  `min(48 KiB, maxResultBytes - resultWithoutScreenshot - 128 B reserve)` —
+  the included snapshot (if any) is already inside the measured result and
+  budgeted first. Neither quality fitting answers `screenshotOmitted:
+  "too_large"`. The whole result stays within `session.maxResultBytes`
+  (ops frame cap minus envelope headroom), so a valid result can never
+  hard-close the tunnel.
+- **Dedup (auto mode).** The sha256 of the JPEG buffer is compared against
+  `session.lastScreenshotSha256`; an unchanged frame answers
+  `screenshotUnchanged: true` and sends 0 image bytes. No DOM-diff heuristic
+  and no background polling — visual changes (CSS modals, canvas, validation
+  errors) often occur without URL/title changes, so every auto trigger
+  captures at q=40 and dedups by hash.
+- **Sensitive-page suppression (auto mode).** While
+  `session.injectedPasswords` is non-empty after the reconcile that
+  navigate/act already ran, the automatic capture is suppressed with
+  `screenshotOmitted: "sensitive_page"` WITHOUT touching pixels. The set
+  inherits the non-forgeable document marker (non-configurable/non-writable
+  `globalThis` property under a random key) and the fail-closed SPA
+  prove-it-is-gone scan — there is no separate boolean to drift. An EXPLICIT
+  `includeScreenshot` on such a page still runs the full disclosure gate
+  (a plain-text reveal blocks with `screenshot_blocked_sensitive`).
+- **Omission shape.** `screenshot`, `screenshotOmitted` and
+  `screenshotUnchanged` are mutually exclusive and absent when no capture
+  was requested. Reasons: `too_large`, `sensitive_page`,
+  `screenshot_blocked_sensitive`, `screenshot_unmaskable`,
+  `screenshot_timeout`, `screenshot_failed`. A capture problem NEVER fails
+  the host navigate/act (except `UnknownSessionError` for a dead session).
+- **Hub policy re-check on act.** A click can navigate, so `browser.act`
+  re-checks the post-action URL like `browser.navigate` does: a well-formed
+  HTTPS host is recorded (`recordNavigation`); a non-HTTPS/unparseable one
+  clears the cached host fail-closed and any attached screenshot is STRIPPED
+  (`screenshotOmitted: "screenshot_failed"`) — the action already succeeded,
+  so the op still answers ok rather than inviting a retry of an action that
+  landed.
+- **MCP mixed content.** When a screenshot is attached, the exclave client
+  answers `$mcpContent` mixed blocks: a JSON text block with the metadata
+  WITHOUT `imageBase64` (`screenshotAttached: true`, `screenshotBytes`)
+  plus a native `{ type: "image", data, mimeType }` block. With no screenshot
+  attached the plain JSON result is returned unchanged. `mcp.ts` sanitizes
+  native blocks to the permitted shapes and never logs base64.
+- **Audit.** `browser.navigate` audit rows carry metadata only
+  (`screenshotAttached` / `screenshotBytes` / `screenshotOmitted` /
+  `screenshotUnchanged`) — `imageBase64` never reaches ops_log, navigator
+  log lines, Hub logs or stdout/stderr.
+
 ## Verification
 
 - Compose e2e suite: `bun run test:e2e:browser` — covers the full login flow

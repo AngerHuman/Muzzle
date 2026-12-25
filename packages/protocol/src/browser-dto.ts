@@ -65,6 +65,21 @@ export const BROWSER_PROFILE_NAME_RE = ID_SEGMENT_RE;
 export const BROWSER_PROFILE_NAME_MESSAGE =
   "profile must be 1-64 chars of letters, numbers, dots, dashes or underscores, starting with a letter or number";
 
+// --- 0.9.3 inline visual feedback (opt-in inline screenshots) ------------------
+
+/**
+ * The whitelisted `autoScreenshot` modes for `browser_open` (0.9.3).
+ * `"off"` is the backward-compatible default (no automatic capture);
+ * `"on_change"` attaches a bounded inline JPEG to navigate/act results
+ * (deduplicated by frame hash, suppressed on sensitive pages).
+ */
+export const BROWSER_AUTO_SCREENSHOT_MODES = ["off", "on_change"] as const;
+export type BrowserAutoScreenshotMode = (typeof BROWSER_AUTO_SCREENSHOT_MODES)[number];
+export const BROWSER_AUTO_SCREENSHOT_MESSAGE = 'autoScreenshot must be one of "off", "on_change"';
+
+/** The message every surface uses for a malformed `includeScreenshot`. */
+export const BROWSER_INCLUDE_SCREENSHOT_MESSAGE = "includeScreenshot must be a boolean";
+
 /** The `profileStatus` values a profile-bound browser.open answer carries. */
 export const BROWSER_PROFILE_STATUSES = ["created", "restored"] as const;
 export type BrowserProfileStatus = (typeof BROWSER_PROFILE_STATUSES)[number];
@@ -81,6 +96,21 @@ export class BrowserOpenProfileFieldsDto extends Validator {
   @IsString(BROWSER_PROFILE_NAME_MESSAGE)
   @IsOptional()
   profile?: string;
+
+  /**
+   * 0.9.3 inline visual feedback: the per-session automatic screenshot mode
+   * for navigate/act ("off" default / "on_change"). "on_change" attaches a
+   * bounded inline JPEG to navigate/act results unless the page is sensitive
+   * (an injected password is armed — the navigator suppresses the capture
+   * with screenshotOmitted "sensitive_page"). Absent lets the Hub resolve
+   * the session default from its own configuration. Declared on the shared
+   * base so the Hub's open params and the exclave client's tool input
+   * cannot drift.
+   */
+  @IsIn(BROWSER_AUTO_SCREENSHOT_MODES, BROWSER_AUTO_SCREENSHOT_MESSAGE)
+  @IsString(BROWSER_AUTO_SCREENSHOT_MESSAGE)
+  @IsOptional()
+  autoScreenshot?: BrowserAutoScreenshotMode;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
@@ -205,7 +235,9 @@ export class BrowserSnapshotFieldsDto extends Validator {
  * snapshot failure never fails the navigation — the result carries a
  * structured omission reason instead) - plus the 0.9.2 optional
  * `snapshotMode` for that included capture ("full" default / "compact" /
- * "interactive", companion-ruled to require includeSnapshot: true). Every surface (the exclave client's
+ * "interactive", companion-ruled to require includeSnapshot: true) - plus
+ * the 0.9.3 opt-in `includeScreenshot` (a bounded inline JPEG rides in the
+ * result; a capture problem never fails the navigation). Every surface (the exclave client's
  * MCP tool input, the Hub's `browser.navigate` op params and the navigator's
  * control-API navigate body) extends this class, adding only its own
  * transport fields, so the three surfaces cannot drift. STRICT options:
@@ -225,6 +257,18 @@ export class BrowserNavigateFieldsDto extends Validator {
   @IsBoolean(BROWSER_INCLUDE_SNAPSHOT_MESSAGE)
   @IsOptional()
   includeSnapshot?: boolean;
+
+  /**
+   * 0.9.3: opt-in inline screenshot in the result (default false). When
+   * true, the post-navigation capture rides in the result as a bounded
+   * inline JPEG (<= 48 KiB base64, quality ladder, disclosure-protected);
+   * a capture problem never fails the navigation — the result carries a
+   * structured `screenshotOmitted` reason instead. Independent of
+   * includeSnapshot (both may be true; the snapshot is budgeted first).
+   */
+  @IsBoolean(BROWSER_INCLUDE_SCREENSHOT_MESSAGE)
+  @IsOptional()
+  includeScreenshot?: boolean;
 
   /**
    * Optional snapshot mode for the opt-in includeSnapshot capture (0.9.2):
@@ -481,7 +525,9 @@ export function actModeOk(raw: Record<string, unknown>): boolean {
  * or a BATCH (`actions[]`, mutually exclusive with the single-action fields),
  * plus the opt-in `includeSnapshot` (default false) that makes the post-op
  * snapshot ride in the result, plus the 0.9.2 optional `snapshotMode` for
- * that included capture (companion-ruled to require includeSnapshot: true). Every surface (the exclave client's MCP tool
+ * that included capture (companion-ruled to require includeSnapshot: true),
+ * plus the 0.9.3 opt-in `includeScreenshot` (one bounded inline JPEG capture
+ * after the final action; a capture problem never fails the action). Every surface (the exclave client's MCP tool
  * input, the Hub's `browser.act` op params and the navigator's control-API
  * act body) extends this class, adding only its own transport fields.
  *
@@ -528,6 +574,18 @@ export class BrowserActInputDto extends BrowserActCompanionFieldsDto {
   @IsBoolean(BROWSER_INCLUDE_SNAPSHOT_MESSAGE)
   @IsOptional()
   includeSnapshot?: boolean;
+
+  /**
+   * 0.9.3: opt-in inline screenshot in the result (default false). When
+   * true, one bounded inline JPEG capture runs after the final action (or
+   * early-stop) in both single-action and batched mode — same placement as
+   * includeSnapshot. A capture problem never fails the action — the result
+   * carries a structured `screenshotOmitted` reason instead. Not one of the
+   * mutually-exclusive single-action fields (like includeSnapshot).
+   */
+  @IsBoolean(BROWSER_INCLUDE_SCREENSHOT_MESSAGE)
+  @IsOptional()
+  includeScreenshot?: boolean;
 
   /**
    * Optional snapshot mode for the opt-in includeSnapshot capture (0.9.2):

@@ -61,11 +61,13 @@ import {
   type BrowserCloseResult,
   type BrowserFillSecretResult,
   type BrowserFillStatus,
+  type BrowserInlineScreenshot,
   type BrowserNavigateResult,
   type BrowserOpenParams,
   type BrowserOpenResult,
   type BrowserProfileSummary,
   type BrowserProfilesListResult,
+  type BrowserScreenshotOmittedReason,
   type BrowserScreenshotResult,
   type BrowserSnapshotOptions,
   type BrowserSnapshotResult,
@@ -293,6 +295,9 @@ export class TcpApi extends Api implements UpdateTransport {
     const opParams: Record<string, unknown> = {};
     if (params.recordVideo === true) opParams.recordVideo = true;
     if (params.profile !== undefined) opParams.profile = params.profile;
+    // 0.9.3: explicit autoScreenshot rides the open op; absent lets the Hub
+    // resolve its configured default.
+    if (params.autoScreenshot !== undefined) opParams.autoScreenshot = params.autoScreenshot;
     const result = await this.request("browser.open", opParams, {
       timeoutMs: BROWSER_OPEN_OP_TIMEOUT_MS,
     });
@@ -367,6 +372,7 @@ export class TcpApi extends Api implements UpdateTransport {
       waitUntil?: "load" | "domcontentloaded";
       includeSnapshot?: boolean;
       snapshotMode?: BrowserSnapshotMode;
+      includeScreenshot?: boolean;
     } = {},
   ): Promise<BrowserNavigateResult> {
     const result = await this.request(
@@ -379,6 +385,9 @@ export class TcpApi extends Api implements UpdateTransport {
           ? { includeSnapshot: options.includeSnapshot }
           : {}),
         ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+        ...(options.includeScreenshot !== undefined
+          ? { includeScreenshot: options.includeScreenshot }
+          : {}),
       },
       { timeoutMs: BROWSER_OP_TIMEOUT_MS },
     );
@@ -415,6 +424,9 @@ export class TcpApi extends Api implements UpdateTransport {
     if (params.actions !== undefined) opParams.actions = params.actions;
     if (params.includeSnapshot !== undefined) opParams.includeSnapshot = params.includeSnapshot;
     if (params.snapshotMode !== undefined) opParams.snapshotMode = params.snapshotMode;
+    // 0.9.3: opt-in inline screenshot rides the same op.
+    if (params.includeScreenshot !== undefined)
+      opParams.includeScreenshot = params.includeScreenshot;
     const result = await this.request("browser.act", opParams, {
       timeoutMs: BROWSER_OP_TIMEOUT_MS,
     });
@@ -1057,6 +1069,34 @@ class BrowserChallengeStateDto extends Validator {
   kind: "cloudflare" | "anubis" | "generic" | null;
 }
 
+/**
+ * 0.9.3: the nested inline screenshot payload of a navigate/act result.
+ * Optional for version skew — an older Hub never sends it; when present it
+ * must be well-formed.
+ */
+class BrowserInlineScreenshotDto extends Validator {
+  @IsString()
+  imageBase64: string;
+
+  @IsIn(["image/jpeg"])
+  @IsString()
+  mimeType: "image/jpeg";
+
+  @Min(0)
+  @IsInt()
+  bytes: number;
+}
+
+/** The 0.9.3 screenshotOmitted reason vocabulary (shared wire shape). */
+const BROWSER_SCREENSHOT_OMITTED_REASONS = [
+  "too_large",
+  "sensitive_page",
+  "screenshot_blocked_sensitive",
+  "screenshot_unmaskable",
+  "screenshot_timeout",
+  "screenshot_failed",
+] as const;
+
 class BrowserNavigateResultDto extends Validator {
   @IsString()
   url: string;
@@ -1085,12 +1125,37 @@ class BrowserNavigateResultDto extends Validator {
   @IsString()
   @IsOptional()
   snapshotOmitted?: string;
+
+  // 0.9.3 inline screenshot: optional for version skew.
+  @ValidateNested()
+  @Type(() => BrowserInlineScreenshotDto)
+  @IsOptional()
+  screenshot?: BrowserInlineScreenshot;
+
+  @IsIn(BROWSER_SCREENSHOT_OMITTED_REASONS)
+  @IsString()
+  @IsOptional()
+  screenshotOmitted?: BrowserScreenshotOmittedReason;
+
+  @IsBoolean()
+  @IsOptional()
+  screenshotUnchanged?: boolean;
 }
 
 function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
   const parsed = BrowserNavigateResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("navigate", parsed.issues);
-  const { url, title, challenge, httpStatus, snapshot, snapshotOmitted } = parsed.value;
+  const {
+    url,
+    title,
+    challenge,
+    httpStatus,
+    snapshot,
+    snapshotOmitted,
+    screenshot,
+    screenshotOmitted,
+    screenshotUnchanged,
+  } = parsed.value;
   return {
     url,
     title,
@@ -1098,6 +1163,9 @@ function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavi
     ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(snapshot !== undefined ? { snapshot } : {}),
     ...(snapshotOmitted !== undefined ? { snapshotOmitted } : {}),
+    ...(screenshot !== undefined ? { screenshot } : {}),
+    ...(screenshotOmitted !== undefined ? { screenshotOmitted } : {}),
+    ...(screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
   };
 }
 
@@ -1178,13 +1246,39 @@ class BrowserActResultDto extends Validator {
   @IsString()
   @IsOptional()
   snapshotOmitted?: string;
+
+  // 0.9.3 inline screenshot: optional for version skew.
+  @ValidateNested()
+  @Type(() => BrowserInlineScreenshotDto)
+  @IsOptional()
+  screenshot?: BrowserInlineScreenshot;
+
+  @IsIn(BROWSER_SCREENSHOT_OMITTED_REASONS)
+  @IsString()
+  @IsOptional()
+  screenshotOmitted?: BrowserScreenshotOmittedReason;
+
+  @IsBoolean()
+  @IsOptional()
+  screenshotUnchanged?: boolean;
 }
 
 function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
   const parsed = BrowserActResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("act", parsed.issues);
-  const { ok, url, title, urlChanged, actions, stoppedReason, snapshot, snapshotOmitted } =
-    parsed.value;
+  const {
+    ok,
+    url,
+    title,
+    urlChanged,
+    actions,
+    stoppedReason,
+    snapshot,
+    snapshotOmitted,
+    screenshot,
+    screenshotOmitted,
+    screenshotUnchanged,
+  } = parsed.value;
   const out: BrowserActResult = { ok };
   if (url !== undefined) out.url = url;
   if (title !== undefined) out.title = title;
@@ -1193,6 +1287,9 @@ function readBrowserActResult(result: Record<string, unknown>): BrowserActResult
   if (stoppedReason !== undefined) out.stoppedReason = stoppedReason;
   if (snapshot !== undefined) out.snapshot = snapshot;
   if (snapshotOmitted !== undefined) out.snapshotOmitted = snapshotOmitted;
+  if (screenshot !== undefined) out.screenshot = screenshot;
+  if (screenshotOmitted !== undefined) out.screenshotOmitted = screenshotOmitted;
+  if (screenshotUnchanged === true) out.screenshotUnchanged = true;
   return out;
 }
 
