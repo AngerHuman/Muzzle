@@ -1,9 +1,9 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase } from "../src/core/db";
+import { isSqliteConstraintError, openDatabase } from "../src/core/db";
 import {
   getExclaveRowByCertFingerprint,
   resolveExclaveByCertFingerprint,
@@ -922,5 +922,118 @@ describe("legacy update.fetch ops_log purge", () => {
     expect(countWhere(db, "")).toBe(4);
     expect(countWhere(db, "WHERE method = 'update.fetch' AND op_id IS NOT NULL")).toBe(1);
     db.close();
+  });
+});
+
+describe("isSqliteConstraintError — typed SQLiteError classification", () => {
+  test("UNIQUE constraint errors classify by SQLiteError.code, not message text", () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t (id TEXT PRIMARY KEY, name TEXT UNIQUE)");
+    db.exec("INSERT INTO t VALUES ('1', 'a')");
+
+    // UNIQUE column constraint → SQLITE_CONSTRAINT_UNIQUE (errno 2067)
+    try {
+      db.exec("INSERT INTO t VALUES ('2', 'a')");
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SQLiteError);
+      expect((error as SQLiteError).code).toBe("SQLITE_CONSTRAINT_UNIQUE");
+      expect(isSqliteConstraintError(error, "UNIQUE")).toBe(true);
+      expect(isSqliteConstraintError(error, "FOREIGN KEY")).toBe(false);
+      expect(isSqliteConstraintError(error, "CHECK")).toBe(false);
+    }
+
+    // PRIMARY KEY constraint → SQLITE_CONSTRAINT_PRIMARYKEY (errno 1555),
+    // also classified as UNIQUE (a primary key is a uniqueness constraint).
+    try {
+      db.exec("INSERT INTO t VALUES ('1', 'b')");
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SQLiteError);
+      expect((error as SQLiteError).code).toBe("SQLITE_CONSTRAINT_PRIMARYKEY");
+      expect(isSqliteConstraintError(error, "UNIQUE")).toBe(true);
+    }
+    db.close();
+  });
+
+  test("FOREIGN KEY constraint errors classify by SQLiteError.code", () => {
+    const db = new Database(":memory:");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("CREATE TABLE parent (id TEXT PRIMARY KEY)");
+    db.exec("CREATE TABLE child (id TEXT PRIMARY KEY, pid TEXT REFERENCES parent(id))");
+
+    // FK violation on INSERT → SQLITE_CONSTRAINT_FOREIGNKEY (errno 787)
+    try {
+      db.exec("INSERT INTO child VALUES ('c1', 'nonexistent')");
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SQLiteError);
+      expect((error as SQLiteError).code).toBe("SQLITE_CONSTRAINT_FOREIGNKEY");
+      expect(isSqliteConstraintError(error, "FOREIGN KEY")).toBe(true);
+      expect(isSqliteConstraintError(error, "UNIQUE")).toBe(false);
+      expect(isSqliteConstraintError(error, "CHECK")).toBe(false);
+    }
+
+    // FK violation on DELETE with ON DELETE RESTRICT → SQLITE_CONSTRAINT_TRIGGER
+    // (errno 1811): SQLite implements RESTRICT via an internal trigger.
+    db.exec("CREATE TABLE parent2 (id TEXT PRIMARY KEY)");
+    db.exec(
+      "CREATE TABLE child2 (id TEXT PRIMARY KEY, pid TEXT REFERENCES parent2(id) ON DELETE RESTRICT)",
+    );
+    db.exec("INSERT INTO parent2 VALUES ('p1')");
+    db.exec("INSERT INTO child2 VALUES ('c1', 'p1')");
+    try {
+      db.exec("DELETE FROM parent2 WHERE id = 'p1'");
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SQLiteError);
+      expect((error as SQLiteError).code).toBe("SQLITE_CONSTRAINT_TRIGGER");
+      expect(isSqliteConstraintError(error, "FOREIGN KEY")).toBe(true);
+      expect(isSqliteConstraintError(error, "UNIQUE")).toBe(false);
+      expect(isSqliteConstraintError(error, "CHECK")).toBe(false);
+    }
+    db.close();
+  });
+
+  test("CHECK constraint errors classify by SQLiteError.code", () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER CHECK (v > 0))");
+
+    try {
+      db.exec("INSERT INTO t VALUES ('1', -1)");
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SQLiteError);
+      expect((error as SQLiteError).code).toBe("SQLITE_CONSTRAINT_CHECK");
+      expect(isSqliteConstraintError(error, "CHECK")).toBe(true);
+      expect(isSqliteConstraintError(error, "UNIQUE")).toBe(false);
+      expect(isSqliteConstraintError(error, "FOREIGN KEY")).toBe(false);
+    }
+    db.close();
+  });
+
+  test("a plain Error with a misleading constraint message does NOT classify", () => {
+    // The old message-matching implementation would have matched these.
+    const misleading = new Error("UNIQUE constraint failed: t.name");
+    expect(isSqliteConstraintError(misleading, "UNIQUE")).toBe(false);
+    expect(isSqliteConstraintError(misleading, "FOREIGN KEY")).toBe(false);
+    expect(isSqliteConstraintError(misleading, "CHECK")).toBe(false);
+
+    const misleadingFk = new Error("FOREIGN KEY constraint failed");
+    expect(isSqliteConstraintError(misleadingFk, "FOREIGN KEY")).toBe(false);
+
+    const misleadingCheck = new Error("CHECK constraint failed: v > 0");
+    expect(isSqliteConstraintError(misleadingCheck, "CHECK")).toBe(false);
+  });
+
+  test("non-error values and non-SQLite errors do NOT classify", () => {
+    expect(isSqliteConstraintError(undefined, "UNIQUE")).toBe(false);
+    expect(isSqliteConstraintError(null, "UNIQUE")).toBe(false);
+    expect(isSqliteConstraintError(42, "UNIQUE")).toBe(false);
+    expect(isSqliteConstraintError("UNIQUE constraint failed", "UNIQUE")).toBe(false);
+    expect(isSqliteConstraintError(new TypeError("UNIQUE constraint failed"), "UNIQUE")).toBe(
+      false,
+    );
+    expect(isSqliteConstraintError(new Error("some other error"), "UNIQUE")).toBe(false);
   });
 });
