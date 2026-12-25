@@ -36,6 +36,10 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run typecheck
+      # F28: enforce the shared compose memory/port contract (docker compose
+      # config only — no image builds or container starts; the runner ships
+      # Docker Compose v2).
+      - run: bun run check:compose
       - run: bun run test:coverage
       - run: bun run coverage:check
       - run: bun run bench:server

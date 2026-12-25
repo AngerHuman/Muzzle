@@ -33,6 +33,7 @@
     "bench:inline-visual": "bun scripts/bench-inline-visual.ts",
     "check": "biome check .",
     "check:fix": "biome check --write .",
+    "check:compose": "bun scripts/check-compose.ts",
     "typecheck": "bun --filter '*' typecheck",
     "build:web": "bun --cwd web build",
     "pair": "bun scripts/pair.ts",
