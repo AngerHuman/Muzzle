@@ -38,10 +38,12 @@ import {
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
   BrowserSnapshotFieldsDto,
+  type BrowserSnapshotMode,
   CLICK_COORD_MESSAGE,
   MAX_BATCH_ACTIONS,
   MAX_CLICK_COORD,
   MAX_SNAPSHOT_DEPTH,
+  normalizeSnapshotCompanion,
   snapshotModeCompanionOk,
 } from "./browser-dto";
 
@@ -516,8 +518,37 @@ describe("browser-snapshot shared fields (0.9.2 compact interactive-only snapsho
     expect(snapshotModeCompanionOk({})).toBe(true);
     expect(snapshotModeCompanionOk({ includeSnapshot: true })).toBe(true);
     expect(snapshotModeCompanionOk({ snapshotMode: "compact", includeSnapshot: true })).toBe(true);
-    expect(snapshotModeCompanionOk({ snapshotMode: "interactive" })).toBe(false);
+    // 0.9.7: a mode with includeSnapshot omitted is accepted (normalized to
+    // true by every surface); only an explicit false + mode is rejected.
+    expect(snapshotModeCompanionOk({ snapshotMode: "interactive" })).toBe(true);
     expect(snapshotModeCompanionOk({ snapshotMode: "full", includeSnapshot: false })).toBe(false);
+  });
+
+  test("normalizeSnapshotCompanion implies includeSnapshot from snapshotMode", () => {
+    // The input type is widened so the normalized includeSnapshot is visible
+    // on the return type (the generic preserves the caller's field set).
+    type SnapFields = { includeSnapshot?: boolean; snapshotMode?: BrowserSnapshotMode };
+    const modeOnly: SnapFields = { snapshotMode: "compact" };
+    expect(normalizeSnapshotCompanion(modeOnly)).toEqual({
+      snapshotMode: "compact",
+      includeSnapshot: true,
+    });
+    const explicitTrue: SnapFields = { snapshotMode: "interactive", includeSnapshot: true };
+    expect(normalizeSnapshotCompanion(explicitTrue)).toEqual({
+      snapshotMode: "interactive",
+      includeSnapshot: true,
+    });
+    expect(normalizeSnapshotCompanion({} as SnapFields)).toEqual({});
+    expect(normalizeSnapshotCompanion({ includeSnapshot: false } as SnapFields)).toEqual({
+      includeSnapshot: false,
+    });
+    // An explicit false is never normalized (the companion rule rejects it
+    // before this helper runs); the helper leaves it untouched.
+    const explicitFalse: SnapFields = { snapshotMode: "full", includeSnapshot: false };
+    expect(normalizeSnapshotCompanion(explicitFalse)).toEqual({
+      snapshotMode: "full",
+      includeSnapshot: false,
+    });
   });
 });
 
@@ -532,12 +563,13 @@ describe("snapshotMode on browser_navigate (0.9.2)", () => {
     }
   });
 
-  test("rejects snapshotMode without includeSnapshot (fail-closed companion rule)", () => {
+  test("accepts snapshotMode with includeSnapshot omitted (0.9.7: the mode implies the snapshot)", () => {
     const r = BrowserNavigateFieldsDto.validate({ url, snapshotMode: "compact" });
-    expect(r.ok).toBe(false);
-    if (!r.ok) {
-      expect(r.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE);
-    }
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.snapshotMode).toBe("compact");
+  });
+
+  test("rejects snapshotMode with an explicit includeSnapshot: false (contradictory)", () => {
     const rFalse = BrowserNavigateFieldsDto.validate({
       url,
       includeSnapshot: false,
@@ -593,10 +625,25 @@ describe("snapshotMode on browser_act (0.9.2)", () => {
     expect(r.ok).toBe(true);
   });
 
-  test("rejects snapshotMode without includeSnapshot in both modes", () => {
+  test("accepts snapshotMode with includeSnapshot omitted in both modes (0.9.7)", () => {
     const single = BrowserActInputDto.validate({
       action: "click",
       ref: "e1",
+      snapshotMode: "full",
+    });
+    expect(single.ok).toBe(true);
+    const batch = BrowserActInputDto.validate({
+      actions: [{ action: "click", ref: "e1" }],
+      snapshotMode: "compact",
+    });
+    expect(batch.ok).toBe(true);
+  });
+
+  test("rejects snapshotMode with an explicit includeSnapshot: false in both modes", () => {
+    const single = BrowserActInputDto.validate({
+      action: "click",
+      ref: "e1",
+      includeSnapshot: false,
       snapshotMode: "full",
     });
     expect(single.ok).toBe(false);
@@ -605,6 +652,7 @@ describe("snapshotMode on browser_act (0.9.2)", () => {
     }
     const batch = BrowserActInputDto.validate({
       actions: [{ action: "click", ref: "e1" }],
+      includeSnapshot: false,
       snapshotMode: "compact",
     });
     expect(batch.ok).toBe(false);

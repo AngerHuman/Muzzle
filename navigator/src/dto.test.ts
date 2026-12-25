@@ -504,8 +504,8 @@ describe("SnapshotDto (0.9.2 shared browser_snapshot fields)", () => {
   });
 });
 
-describe("NavigateDto/ActDto snapshotMode companion rule (0.9.2)", () => {
-  test("navigate accepts snapshotMode only with includeSnapshot: true", () => {
+describe("NavigateDto/ActDto snapshotMode companion rule (0.9.2, relaxed 0.9.7)", () => {
+  test("navigate accepts snapshotMode with includeSnapshot true or omitted", () => {
     expect(
       NavigateDto.validate({
         url: "https://example.com/",
@@ -513,9 +513,12 @@ describe("NavigateDto/ActDto snapshotMode companion rule (0.9.2)", () => {
         snapshotMode: "interactive",
       }).ok,
     ).toBe(true);
+    // 0.9.7: the mode implies the snapshot — omitted includeSnapshot is
+    // accepted (every surface normalizes it to true).
     expect(NavigateDto.validate({ url: "https://example.com/", snapshotMode: "compact" }).ok).toBe(
-      false,
+      true,
     );
+    // An explicit includeSnapshot: false with the mode stays contradictory.
     expect(
       NavigateDto.validate({
         url: "https://example.com/",
@@ -532,7 +535,7 @@ describe("NavigateDto/ActDto snapshotMode companion rule (0.9.2)", () => {
     ).toBe(false);
   });
 
-  test("act accepts snapshotMode only with includeSnapshot: true (single and batch)", () => {
+  test("act accepts snapshotMode with includeSnapshot true or omitted (single and batch)", () => {
     expect(
       ActDto.validate({
         action: "click",
@@ -548,9 +551,19 @@ describe("NavigateDto/ActDto snapshotMode companion rule (0.9.2)", () => {
         snapshotMode: "interactive",
       }).ok,
     ).toBe(true);
-    expect(ActDto.validate({ action: "click", ref: "e1", snapshotMode: "full" }).ok).toBe(false);
+    // 0.9.7: omitted includeSnapshot is accepted in both modes.
+    expect(ActDto.validate({ action: "click", ref: "e1", snapshotMode: "full" }).ok).toBe(true);
     expect(
       ActDto.validate({ actions: [{ action: "click", ref: "e1" }], snapshotMode: "full" }).ok,
+    ).toBe(true);
+    // An explicit includeSnapshot: false with the mode stays rejected.
+    expect(
+      ActDto.validate({
+        action: "click",
+        ref: "e1",
+        includeSnapshot: false,
+        snapshotMode: "full",
+      }).ok,
     ).toBe(false);
   });
 });

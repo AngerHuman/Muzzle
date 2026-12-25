@@ -698,6 +698,47 @@ describe("SpeedUp Phase 2: navigate options and batched act pass-through", () =>
     expect(res.result.snapshot).toBeUndefined();
   });
 
+  test("browser.navigate normalizes snapshotMode without includeSnapshot to includeSnapshot: true (0.9.7)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      snapshot: '- heading "Fake"',
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      snapshotMode: "compact",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshot).toBe('- heading "Fake"');
+    // The normalized includeSnapshot: true reaches the navigator request.
+    expect(stack.navigator.navigateBodies).toEqual([
+      {
+        url: "https://login.test/",
+        includeSnapshot: true,
+        snapshotMode: "compact",
+      },
+    ]);
+  });
+
+  test("browser.navigate rejects snapshotMode with an explicit includeSnapshot: false (0.9.7)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: false,
+      snapshotMode: "compact",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("bad_request");
+    expect(stack.navigator.navigateBodies).toEqual([]);
+  });
+
   test("browser.navigate rejects invalid waitUntil/includeSnapshot with bad_request before any navigator call", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
@@ -738,6 +779,42 @@ describe("SpeedUp Phase 2: navigate options and batched act pass-through", () =>
         includeSnapshot: true,
       },
     ]);
+  });
+
+  test("browser.act normalizes snapshotMode without includeSnapshot to includeSnapshot: true (0.9.7)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      snapshotMode: "interactive",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    // The normalized includeSnapshot: true reaches the navigator request.
+    expect(stack.navigator.actBodies).toEqual([
+      {
+        action: "click",
+        ref: "e1",
+        includeSnapshot: true,
+        snapshotMode: "interactive",
+      },
+    ]);
+  });
+
+  test("browser.act rejects snapshotMode with an explicit includeSnapshot: false (0.9.7)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeSnapshot: false,
+      snapshotMode: "interactive",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("bad_request");
+    expect(stack.navigator.actBodies).toEqual([]);
   });
 
   test("browser.act passes a fail-fast batch answer through as a structured result", async () => {

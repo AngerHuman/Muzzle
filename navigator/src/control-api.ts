@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { normalizeSnapshotCompanion } from "@muzzle/protocol/browser-dto";
 import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
   mediaContentRange,
@@ -250,16 +251,20 @@ async function handle(
       case "navigate": {
         const body = await readValidatedBody(req, NavigateDto);
         if (!body.ok) return body.response;
-        const result = await navigate(route.sessionId, body.value.url, {
-          ...(body.value.waitUntil !== undefined ? { waitUntil: body.value.waitUntil } : {}),
-          ...(body.value.includeSnapshot !== undefined
-            ? { includeSnapshot: body.value.includeSnapshot }
+        // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
+        // snapshot — normalize to includeSnapshot: true so the mode reaches
+        // the capture (an explicit false + mode was rejected by the DTO).
+        const navigateInput = normalizeSnapshotCompanion(body.value);
+        const result = await navigate(route.sessionId, navigateInput.url, {
+          ...(navigateInput.waitUntil !== undefined ? { waitUntil: navigateInput.waitUntil } : {}),
+          ...(navigateInput.includeSnapshot !== undefined
+            ? { includeSnapshot: navigateInput.includeSnapshot }
             : {}),
-          ...(body.value.snapshotMode !== undefined
-            ? { snapshotMode: body.value.snapshotMode }
+          ...(navigateInput.snapshotMode !== undefined
+            ? { snapshotMode: navigateInput.snapshotMode }
             : {}),
-          ...(body.value.includeScreenshot !== undefined
-            ? { includeScreenshot: body.value.includeScreenshot }
+          ...(navigateInput.includeScreenshot !== undefined
+            ? { includeScreenshot: navigateInput.includeScreenshot }
             : {}),
         });
         return json(200, {
@@ -312,8 +317,11 @@ async function handle(
         // pre-SpeedUp shape — failures throw and answer a coded 500, exactly
         // as before) or a batched actions[] (fail-fast with per-action
         // statuses in a well-formed ok:false result), plus the opt-in
-        // includeSnapshot.
-        const result = await act(route.sessionId, body.value);
+        // includeSnapshot. 0.9.7: a snapshotMode with includeSnapshot omitted
+        // implies the snapshot — normalize to includeSnapshot: true so the
+        // mode reaches the capture (an explicit false + mode was rejected by
+        // the DTO).
+        const result = await act(route.sessionId, normalizeSnapshotCompanion(body.value));
         return json(200, {
           ok: result.ok,
           url: result.url,

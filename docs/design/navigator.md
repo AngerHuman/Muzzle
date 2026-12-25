@@ -730,13 +730,18 @@ optional at the schema level and the mode rule runs in the shared DTO.
 requires `field` when present; without `ref` the fill targets the page's login
 form generically. `waitUntil` is `"load"` (default) or `"domcontentloaded"`;
 `includeSnapshot` is opt-in (default false) on `browser_navigate` and
-`browser_act` — keep it opt-in because large snapshots bloat agent context;
-when the capture fails or exceeds the ops frame budget the result carries
-`snapshotOmitted` with a structured reason code instead of failing the op.
-0.9.2: both also accept optional `snapshotMode` (`"full"` default /
-`"compact"` / `"interactive"`, companion-ruled at every DTO surface to
-require `includeSnapshot: true`) which compacts the included capture
-navigator-side - the whole-result budget check then measures the compacted
+`browser_act` (flipping the default to true was evaluated for 0.9.7 and
+deferred); when the capture fails or exceeds the ops frame budget the result
+carries `snapshotOmitted` with a structured reason code instead of failing
+the op. 0.9.2: both also accept optional `snapshotMode` (`"full"` default /
+`"compact"` / `"interactive"`) which compacts the included capture
+navigator-side; 0.9.7 relaxed the companion rule — a `snapshotMode` with
+`includeSnapshot` OMITTED implies the snapshot (every DTO surface normalizes
+the omission to `includeSnapshot: true` through the shared
+`normalizeSnapshotCompanion` helper in `@muzzle/protocol/browser-dto`), while
+an explicit `includeSnapshot: false` together with `snapshotMode` stays
+contradictory and is rejected with `bad_request` -
+the whole-result budget check then measures the compacted
 text, so an included snapshot that would be omitted as `snapshot_too_large`
 in `full` mode can ride along in `interactive` mode. `maxDepth` is
 deliberately NOT offered on navigate/act (agents needing depth limits call
@@ -975,6 +980,12 @@ anti-bot stealth contracts:
   accept `includeSnapshot: true` (default false) — the post-op snapshot rides
   in the result, saving a full MCP round-trip and LLM turn. It stays opt-in
   because large snapshots bloat agent context (Playwright MCP issue #1304).
+  0.9.7: passing `snapshotMode` without `includeSnapshot` implies the
+  snapshot — the exclave client tool, the Hub op params and the navigator
+  control API each normalize the omission to `includeSnapshot: true` (shared
+  `normalizeSnapshotCompanion`), so the mode actually reaches the capture;
+  an explicit `includeSnapshot: false` with `snapshotMode` remains rejected
+  as contradictory.
   Bounded: the whole result object must fit the session's per-result budget
   (derived from the ops frame cap), with a reserve for the wrapper delta — an
   over-budget capture is omitted. The capture also runs under the SAME overall
