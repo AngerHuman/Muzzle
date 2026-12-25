@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## [0.9.3](https://github.com/AngerHuman/Muzzle/compare/v0.9.2...v0.9.3) (2026-12-25)
+
+
+### Features
+
+* **client:** exclave forwarding and MCP mixed [text, image] content for inline screenshots (0.9.3) ([c29376e](https://github.com/AngerHuman/Muzzle/commit/c29376e0907c31fd8e470c8748601dc5f28ab471))
+* **navigator:** inline screenshot pipeline for navigate/act (0.9.3) ([7f7dfd5](https://github.com/AngerHuman/Muzzle/commit/7f7dfd5899dcaf8e37e17f91fa4ae52572b972f7))
+* **protocol:** add autoScreenshot and includeScreenshot to the shared browser DTOs (0.9.3) ([1242dd5](https://github.com/AngerHuman/Muzzle/commit/1242dd53112d7b889e2b2194145ec23c2d093ce3))
+* release 0.9.3 seamless visual feedback ([dd50c64](https://github.com/AngerHuman/Muzzle/commit/dd50c642085b13ab5231f6cac7b966bed2650ea0))
+* **server:** Hub config, forwarding and act URL-policy re-check for inline screenshots (0.9.3) ([8170eae](https://github.com/AngerHuman/Muzzle/commit/8170eaee5fa3d98b0d7b55a9c5a36a211e8b7df5))
+
+
+### Bug Fixes
+
+* **navigator:** short-circuit the inline capture when the wire budget is exhausted (review finding) ([3a57f00](https://github.com/AngerHuman/Muzzle/commit/3a57f00cde5204b8706cd021ad557b4acd88b257))
+* **server:** re-check the act URL policy whenever the result carries a URL (review finding) ([243f8c6](https://github.com/AngerHuman/Muzzle/commit/243f8c6de164c9da71bf44d73d9ca49f0fcc534c))
+
 ## [0.9.2](https://github.com/AngerHuman/Muzzle/compare/v0.9.1...v0.9.2) (2026-12-25)
 
 
