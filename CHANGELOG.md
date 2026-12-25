@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## [0.9.9](https://github.com/AngerHuman/Muzzle/compare/v0.9.8...v0.9.9) (2026-12-25)
+
+
+### Bug Fixes
+
+* **compose:** address PR4 review — env isolation, hardening asserts, remove tautologies ([d145a3a](https://github.com/AngerHuman/Muzzle/commit/d145a3ac87bac3968527f6667d6e4d954a99d8b0))
+* **e2e:** copy grant-file.ts into browser e2e image ([be68c69](https://github.com/AngerHuman/Muzzle/commit/be68c699cc10f1160321f3558698cc97fc4a1ef4))
+* **e2e:** copy grant-file.ts into the browser e2e image ([b36918e](https://github.com/AngerHuman/Muzzle/commit/b36918e629e44cf18972f5b565bf6476e7906abc))
+* **e2e:** retry 0.9.3 autoScreenshot navigate on structured too_large omission ([d36c800](https://github.com/AngerHuman/Muzzle/commit/d36c800bf8ee698fb13b1dcf364894b139517990))
+* **e2e:** use interactive snapshot ref before navigation ([ded187f](https://github.com/AngerHuman/Muzzle/commit/ded187f56a7402bddac12d617304d3ef2796b6cd))
+* **e2e:** use interactive-snapshot ref before navigation in snapshot modes test ([ebfc9ff](https://github.com/AngerHuman/Muzzle/commit/ebfc9ffabe19638d87d437592c6f0f43e5c86df9))
+* **protocol:** share the source-config env name rule via @muzzle/protocol ([a1b0f18](https://github.com/AngerHuman/Muzzle/commit/a1b0f183d19fe64747fccfa3595e72b473be751f))
+* **web:** enforce descriptor env, enum and maxLength rules on AddSourceDialog submit ([4385449](https://github.com/AngerHuman/Muzzle/commit/4385449db22c44cd28cb69db624293f55fef12ff))
+* **web:** share source config validation and extract ModesFieldset (DRY [#6](https://github.com/AngerHuman/Muzzle/issues/6)/F17) ([2596dcc](https://github.com/AngerHuman/Muzzle/commit/2596dccdbc98ab5b30a43ead8bea2951765056aa))
+
 ## [0.9.8](https://github.com/AngerHuman/Muzzle/compare/v0.9.7...v0.9.8) (2026-12-25)
 
 
