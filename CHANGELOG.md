@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [0.9.8](https://github.com/AngerHuman/Muzzle/compare/v0.9.7...v0.9.8) (2026-12-25)
+
+
+### Bug Fixes
+
+* 0.9.8 small fixes — versioning docs, HTTP status texts, web behavioral tests ([0791e9d](https://github.com/AngerHuman/Muzzle/commit/0791e9dbc6b37c6509d4bd2d5c9378f187cafe1c))
+* **browser:** clarify session-cap rate_limited errors ([16e5d57](https://github.com/AngerHuman/Muzzle/commit/16e5d57578f16d1399fcbda50474448bd0f9fed8))
+* **browser:** clarify session-cap rate_limited errors (0.9.8) ([d6bfdad](https://github.com/AngerHuman/Muzzle/commit/d6bfdada13cf822394d9d4c98a5fb56276a6ef58))
+* **docs:** make current-version claims in versioning.md version-agnostic ([edd5d12](https://github.com/AngerHuman/Muzzle/commit/edd5d12caa269b66206c09ecaf0a3e3667b5740f))
+* **sources:** fail closed when redacting no_driver config ([8f7e4c7](https://github.com/AngerHuman/Muzzle/commit/8f7e4c7dfc65925e4fc0815aa2382a8e47c8c985))
+* **sources:** fail closed when redacting no_driver config (0.9.8) ([93492cf](https://github.com/AngerHuman/Muzzle/commit/93492cfdcd36e872effd6bfc29d84b1770352233))
+
 ## [0.9.7](https://github.com/AngerHuman/Muzzle/compare/v0.9.6...v0.9.7) (2026-12-25)
 
 
