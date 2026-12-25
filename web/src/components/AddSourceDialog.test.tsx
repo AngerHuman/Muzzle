@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { act, useState } from "react";
 import { json, settle } from "../../test/fixtures";
-import { cleanup, render, submitFormAsync, type } from "../../test/render";
+import { cleanup, interact, render, submitFormAsync, type } from "../../test/render";
 import type { SourceKindDescriptor } from "../shared/types";
 import { AddSourceDialog } from "./AddSourceDialog";
 
@@ -45,6 +45,33 @@ const AT_LEAST_ONE: SourceKindDescriptor = {
     ],
     together: [],
     atLeastOneOf: ["a", "b"],
+  },
+};
+
+/**
+ * A descriptor exercising the field types the submit validation newly enforces:
+ * env (shared 128-char rule), enum membership, and maxLength on
+ * string/secret/email (email falls back to the server default 255).
+ */
+const F17_KIND: SourceKindDescriptor = {
+  kind: "f17",
+  requiresBaseUrl: false,
+  config: {
+    fields: [
+      { name: "tokenEnv", type: "env", required: true, label: "Token env" },
+      {
+        name: "format",
+        type: "enum",
+        required: false,
+        values: ["kv", "cli"],
+        label: "Format",
+      },
+      { name: "note", type: "string", required: false, maxLength: 8, label: "Note" },
+      { name: "apiSecret", type: "secret", required: false, maxLength: 8, label: "API secret" },
+      { name: "contact", type: "email", required: false, label: "Contact email" },
+    ],
+    together: [],
+    atLeastOneOf: [],
   },
 };
 
@@ -120,6 +147,24 @@ function fillValid(): void {
   type("#source-base-url", "https://vault.example.com");
   type("#source-config-email", "ops@example.com");
   type("#source-config-masterPassword", "pw");
+}
+
+/** Fills the minimum valid set for F17_KIND. */
+function fillF17Valid(): void {
+  type("#source-name", "f17-source");
+  type("#source-config-tokenEnv", "MY_TOKEN");
+}
+
+/** Sets a controlled select via the native setter (bypasses value tracking). */
+function setSelect(selector: string, value: string): void {
+  const el = document.querySelector(selector) as HTMLSelectElement | null;
+  if (!el) throw new Error(`no element matches ${selector}`);
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+  if (!setter) throw new Error("no value setter");
+  interact(() => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
 }
 
 function modeButton(label: string): HTMLButtonElement {
@@ -357,6 +402,134 @@ describe("AddSourceDialog", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect((document.body.querySelector("#source-name") as HTMLInputElement).value).toBe("");
+  });
+});
+
+describe("AddSourceDialog descriptor-driven submit validation", () => {
+  test("rejects an env name that violates the shared source-env rule, with no POST", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    type("#source-config-tokenEnv", "1BAD");
+    await submit();
+    expect(errorText()).toContain("Token env must be an environment variable name.");
+    expect(postCalls(calls)).toEqual([]);
+  });
+
+  test("rejects an env name with surrounding spaces — the server stores env verbatim", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    type("#source-config-tokenEnv", " MY_TOKEN");
+    await submit();
+    expect(errorText()).toContain("must be an environment variable name");
+    expect(postCalls(calls)).toEqual([]);
+  });
+
+  test("accepts a 128-char env name and rejects 129, matching the server cap", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    type("#source-config-tokenEnv", "A".repeat(128));
+    await submit();
+    const post = postCalls(calls).find((call) => call.url.endsWith("/api/sources"));
+    expect(post?.body).toMatchObject({ config: { tokenEnv: "A".repeat(128) } });
+
+    cleanup();
+    const calls2 = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    type("#source-config-tokenEnv", "A".repeat(129));
+    await submit();
+    expect(errorText()).toContain("must be an environment variable name");
+    expect(postCalls(calls2)).toEqual([]);
+  });
+
+  test("rejects a crafted enum value injected into the DOM, with no POST", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+
+    // A crafted value the descriptor does not declare: inject a rogue option
+    // (a real select clamps .value to "" without a matching option, so the
+    // attack injects the option itself), then pick it.
+    const select = document.querySelector("#source-config-format") as HTMLSelectElement;
+    const rogue = document.createElement("option");
+    rogue.value = "json";
+    rogue.textContent = "json";
+    select.appendChild(rogue);
+    setSelect("#source-config-format", "json");
+
+    await submit();
+    expect(errorText()).toContain("Format must be one of: kv, cli.");
+    expect(postCalls(calls)).toEqual([]);
+  });
+
+  test("accepts an enum value the descriptor lists", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    setSelect("#source-config-format", "cli");
+    await submit();
+    const post = postCalls(calls).find((call) => call.url.endsWith("/api/sources"));
+    expect(post?.body).toMatchObject({ config: { tokenEnv: "MY_TOKEN", format: "cli" } });
+  });
+
+  test("rejects an over-length string and secret, with no POST", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    type("#source-config-note", "123456789");
+    await submit();
+    expect(errorText()).toContain("Note must be at most 8 characters.");
+    expect(postCalls(calls)).toEqual([]);
+
+    cleanup();
+    const calls2 = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    type("#source-config-apiSecret", "123456789");
+    await submit();
+    expect(errorText()).toContain("API secret must be at most 8 characters.");
+    expect(postCalls(calls2)).toEqual([]);
+  });
+
+  test("accepts string and secret values at exactly maxLength, stored verbatim", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    // Exactly 8 chars each, spaces included: at the cap, never trimmed.
+    type("#source-config-note", " 123456 ");
+    type("#source-config-apiSecret", " 123456 ");
+    await submit();
+    const post = postCalls(calls).find((call) => call.url.endsWith("/api/sources"));
+    expect(post?.body).toMatchObject({
+      config: { tokenEnv: "MY_TOKEN", note: " 123456 ", apiSecret: " 123456 " },
+    });
+  });
+
+  test("rejects an over-length email using the server default of 255", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    // 251 + "@b.co" (5) = 256 chars: over the default cap.
+    type("#source-config-contact", `${"a".repeat(251)}@b.co`);
+    await submit();
+    expect(errorText()).toContain("Contact email must be at most 255 characters.");
+    expect(postCalls(calls)).toEqual([]);
+  });
+
+  test("accepts an email at exactly the 255 default", async () => {
+    const calls = stubFetch();
+    renderDialog({ kinds: [F17_KIND] });
+    fillF17Valid();
+    // 250 + "@b.co" (5) = 255 chars: exactly at the cap.
+    type("#source-config-contact", `${"a".repeat(250)}@b.co`);
+    await submit();
+    const post = postCalls(calls).find((call) => call.url.endsWith("/api/sources"));
+    expect(post?.body).toMatchObject({
+      config: { tokenEnv: "MY_TOKEN", contact: `${"a".repeat(250)}@b.co` },
+    });
   });
 });
 
