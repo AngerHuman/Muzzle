@@ -30,6 +30,7 @@
     "smoke:execd-client": "bun scripts/smoke-execd-client.ts",
     "bench:server": "bun scripts/contract-bench.ts",
     "bench:compact-snapshot": "bun scripts/bench-compact-snapshot.ts",
+    "bench:inline-visual": "bun scripts/bench-inline-visual.ts",
     "check": "biome check .",
     "check:fix": "biome check --write .",
     "typecheck": "bun --filter '*' typecheck",

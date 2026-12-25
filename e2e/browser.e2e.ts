@@ -1276,6 +1276,119 @@ test("auth: a phase-1 ready request with a wrong token is rejected (401 auth)", 
 });
 
 // ---------------------------------------------------------------------------
+// 0.9.3 inline visual feedback: autoScreenshot "on_change" end-to-end
+// (own session — the stack allows 2 concurrent sessions per exclave; the
+// main flow session stays open alongside). Scenario: navigate attaches an
+// image -> no-op act dedups (screenshotUnchanged) -> fill_secret never
+// captures -> act on the password page is suppressed (sensitive_page) ->
+// navigate away resumes the image.
+// ---------------------------------------------------------------------------
+
+test("0.9.3: autoScreenshot on_change attaches, dedups, suppresses on sensitive pages and resumes", async () => {
+  const open = await callOp(ctx.conn, "browser.open", { autoScreenshot: "on_change" });
+  ctx.opResponses.push(open.raw);
+  expect(open.ok).toBe(true);
+  const sessionId = open.result?.sessionId as string;
+  const grant = open.result?.grant as Record<string, unknown>;
+  writeGrant(sessionId, grant);
+  await waitForTunnelReady(sessionId, 90_000);
+
+  const inlineUrl = `${new URL(TARGET_URL).origin}/inline`;
+  // 0.9.3 benchmark instrumentation: wall-clock ms of each op (printed for
+  // docs/benchmarks/inline-visual-0.9.3.md; single-sample, compose stack).
+  const timings: Record<string, number> = {};
+  const timed = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    const start = performance.now();
+    const value = await fn();
+    timings[label] = Math.round(performance.now() - start);
+    return value;
+  };
+  try {
+    // 1. navigate: the inline JPEG rides in the op result.
+    const nav = await timed("navigate_with_capture_ms", () =>
+      callOp(ctx.conn, "browser.navigate", { sessionId, url: inlineUrl }),
+    );
+    ctx.opResponses.push(nav.raw);
+    expect(nav.ok).toBe(true);
+    const shot1 = nav.result?.screenshot as Record<string, unknown> | undefined;
+    expect(shot1?.mimeType).toBe("image/jpeg");
+    expect(typeof shot1?.imageBase64).toBe("string");
+    const shot1Base64 = shot1?.imageBase64 as string;
+    expect(shot1Base64.length).toBeGreaterThan(0);
+    expect(typeof shot1?.bytes).toBe("number");
+    expect(nav.result?.screenshotOmitted).toBeUndefined();
+    expect(nav.result?.screenshotUnchanged).toBeUndefined();
+
+    // 2. no-op act (click on empty page space): the frame hash is unchanged
+    // — 0 image bytes re-sent, screenshotUnchanged instead.
+    const noop = await timed("noop_act_with_dedup_ms", () =>
+      callOp(ctx.conn, "browser.act", {
+        sessionId,
+        action: "click_at",
+        x: 1000,
+        y: 600,
+      }),
+    );
+    ctx.opResponses.push(noop.raw);
+    expect(noop.ok).toBe(true);
+    expect(noop.result?.screenshot).toBeUndefined();
+    expect(noop.result?.screenshotOmitted).toBeUndefined();
+    expect(noop.result?.screenshotUnchanged).toBe(true);
+
+    // 3. fill_secret: NEVER captures, even with autoScreenshot on_change.
+    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+      sessionId,
+      secretKey: "poc-login",
+    });
+    ctx.opResponses.push(fill.raw);
+    expect(fill.ok).toBe(true);
+    expect(JSON.stringify(fill.result?.filled)).toContain("password");
+    expect(fill.result?.screenshot).toBeUndefined();
+    expect(fill.result?.screenshotOmitted).toBeUndefined();
+    expect(fill.result?.screenshotUnchanged).toBeUndefined();
+
+    // 4. act on the password page (password now armed): the automatic
+    // capture is suppressed WITHOUT touching pixels.
+    const onPasswordPage = await callOp(ctx.conn, "browser.act", {
+      sessionId,
+      action: "click_at",
+      x: 1000,
+      y: 600,
+    });
+    ctx.opResponses.push(onPasswordPage.raw);
+    expect(onPasswordPage.ok).toBe(true);
+    expect(onPasswordPage.result?.screenshot).toBeUndefined();
+    expect(onPasswordPage.result?.screenshotOmitted).toBe("sensitive_page");
+    expect(onPasswordPage.result?.screenshotUnchanged).toBeUndefined();
+
+    // 5. navigate away (real navigation clears the armed set): the image
+    // resumes. /echo-peer is a static text page on the same target.
+    const away = await timed("navigate_away_with_capture_ms", () =>
+      callOp(ctx.conn, "browser.navigate", {
+        sessionId,
+        url: `${new URL(TARGET_URL).origin}/echo-peer`,
+      }),
+    );
+    ctx.opResponses.push(away.raw);
+    expect(away.ok).toBe(true);
+    const shot2 = away.result?.screenshot as Record<string, unknown> | undefined;
+    expect(shot2?.mimeType).toBe("image/jpeg");
+    expect(typeof shot2?.imageBase64).toBe("string");
+    expect(away.result?.screenshotOmitted).toBeUndefined();
+    // Benchmark evidence for docs/benchmarks/inline-visual-0.9.3.md.
+    console.log(`0.9.3 inline timings: ${JSON.stringify(timings)}`);
+    console.log(
+      `0.9.3 inline wire bytes: navigate screenshot base64 length=${shot1Base64.length}, bytes=${shot1?.bytes}`,
+    );
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId });
+    ctx.opResponses.push(close.raw);
+    removeGrant(sessionId);
+    await waitForTunnelDown(sessionId, 60_000).catch(() => {});
+  }
+});
+
+// ---------------------------------------------------------------------------
 // No secret/cookie/grant material in logs or MCP-facing responses
 // ---------------------------------------------------------------------------
 
