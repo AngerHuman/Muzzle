@@ -1,4 +1,8 @@
-import type { BrowserProfileStatus, BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
+import type {
+  BrowserAutoScreenshotMode,
+  BrowserProfileStatus,
+  BrowserSnapshotMode,
+} from "@muzzle/protocol/browser-dto";
 import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import type { SecretSummaryList } from "@muzzle/protocol/secrets";
 import type {
@@ -96,6 +100,8 @@ export interface BrowserActParams {
    * require includeSnapshot: true).
    */
   snapshotMode?: BrowserSnapshotMode;
+  /** 0.9.3: opt-in inline screenshot in the result (default false). */
+  includeScreenshot?: boolean;
 }
 
 /**
@@ -121,6 +127,12 @@ export interface BrowserOpenParams {
   recordVideo?: boolean;
   /** Persistent profile name (shape: BROWSER_PROFILE_NAME_RE, shared DTO). */
   profile?: string;
+  /**
+   * 0.9.3: per-session automatic inline-screenshot mode for navigate/act
+   * ("off" default / "on_change"). Absent lets the Hub resolve its
+   * configured default (MUZZLE_BROWSER_AUTO_SCREENSHOT).
+   */
+  autoScreenshot?: BrowserAutoScreenshotMode;
 }
 
 export interface BrowserOpenResult {
@@ -137,7 +149,33 @@ export interface BrowserOpenResult {
   profileStatus?: BrowserProfileStatus;
 }
 
-export interface BrowserNavigateResult {
+/**
+ * 0.9.3: one bounded inline JPEG attached to a navigate/act result.
+ * `bytes` is the raw JPEG byte length (metadata only).
+ */
+export interface BrowserInlineScreenshot {
+  imageBase64: string;
+  mimeType: "image/jpeg";
+  bytes: number;
+}
+
+/** 0.9.3: the structured reasons an inline screenshot can be omitted. */
+export type BrowserScreenshotOmittedReason =
+  | "too_large"
+  | "sensitive_page"
+  | "screenshot_blocked_sensitive"
+  | "screenshot_unmaskable"
+  | "screenshot_timeout"
+  | "screenshot_failed";
+
+/** 0.9.3: the inline-screenshot result fields shared by navigate/act. */
+export interface BrowserInlineScreenshotFields {
+  screenshot?: BrowserInlineScreenshot;
+  screenshotOmitted?: BrowserScreenshotOmittedReason;
+  screenshotUnchanged?: boolean;
+}
+
+export interface BrowserNavigateResult extends BrowserInlineScreenshotFields {
   url: string;
   title: string;
   /** Challenge state of the final page; absent on older Hubs. */
@@ -183,7 +221,7 @@ export interface BrowserActActionStatus {
   message?: string;
 }
 
-export interface BrowserActResult {
+export interface BrowserActResult extends BrowserInlineScreenshotFields {
   ok: boolean;
   /** Post-action page state (Phase 0 feedback); absent on older Hubs. */
   url?: string;
@@ -343,6 +381,7 @@ export abstract class Api {
       waitUntil?: "load" | "domcontentloaded";
       includeSnapshot?: boolean;
       snapshotMode?: BrowserSnapshotMode;
+      includeScreenshot?: boolean;
     },
   ): Promise<BrowserNavigateResult>;
 

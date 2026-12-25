@@ -37,6 +37,7 @@ import {
   BrowserProfileNameFieldsDto,
   BrowserSnapshotFieldsDto,
 } from "@muzzle/protocol/browser-dto";
+import { isRecord } from "@muzzle/protocol/guards";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
@@ -173,6 +174,43 @@ function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Er
   return new Error(result.issues?.[0]?.message ?? "Invalid input.");
 }
 
+/**
+ * 0.9.3: assemble the MCP content for a navigate/act result. When an inline
+ * screenshot is attached, the JSON text block carries the metadata WITHOUT
+ * imageBase64 (the payload is stripped and replaced by screenshotAttached /
+ * screenshotBytes markers) and the image rides as a native MCP image block;
+ * when no screenshot is attached the plain JSON result is returned unchanged
+ * (byte-for-byte backward compatible, including screenshotOmitted /
+ * screenshotUnchanged markers). The base64 never appears in the text block
+ * and is never logged.
+ */
+function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
+  const shot = result.screenshot;
+  if (!isRecord(shot) || typeof shot.imageBase64 !== "string") return result;
+  const { screenshot: _stripped, ...metadata } = result;
+  return {
+    [MCP_CONTENT_KEY]: [
+      {
+        type: "text",
+        text: JSON.stringify(
+          {
+            ...metadata,
+            screenshotAttached: true,
+            ...(typeof shot.bytes === "number" ? { screenshotBytes: shot.bytes } : {}),
+          },
+          null,
+          2,
+        ),
+      },
+      {
+        type: "image",
+        data: shot.imageBase64,
+        ...(typeof shot.mimeType === "string" ? { mimeType: shot.mimeType } : {}),
+      },
+    ],
+  };
+}
+
 // --- the nine tools ----------------------------------------------------------
 
 /**
@@ -211,6 +249,9 @@ export class BrowserOpenTool extends Tool {
     "the video bytes are NOT downloaded over MCP and not fetchable by the agent (operator/admin retrieval only, via the Hub artifact relay during the bounded post-close retention window). " +
     "Optional profile: attaches the session to a named persistent browser profile (cookies/storage survive browser_close and are restored on the next open with the same profile name; " +
     "the answer echoes profile and profileStatus created|restored). " +
+    'Optional autoScreenshot: "off" (default) or "on_change" — when "on_change", browser_navigate and browser_act attach a bounded inline JPEG ' +
+    "(<= 48 KiB base64) to their results, deduplicated by frame hash (screenshotUnchanged when the frame did not change) and suppressed with " +
+    'screenshotOmitted "sensitive_page" while a filled password is armed on the page. browser_fill_secret never captures. ' +
     "Recommended: use one profile per credential set/site identity; profiles are stored plaintext on the navigator host volume — " +
     "the host disk and its backups must be encrypted, and operators should monitor the volume's disk usage (no per-profile size cap). " +
     "Close the session with browser_close when done — unnamed sessions hold cookies in RAM only; a profile session's state persists in the named profile.";
@@ -226,6 +267,12 @@ export class BrowserOpenTool extends Tool {
         type: "string",
         description: `Optional persistent profile name (${BROWSER_PROFILE_NAME_MESSAGE}). Browsing data survives browser_close and is restored on the next open with the same name. Recommended: one profile per credential set/site identity; profiles are stored plaintext on the navigator host volume (host disk and backups must be encrypted; no per-profile size cap).`,
       },
+      autoScreenshot: {
+        type: "string",
+        enum: ["off", "on_change"],
+        description:
+          'Optional (default "off", or the Hub\'s MUZZLE_BROWSER_AUTO_SCREENSHOT default): "on_change" makes browser_navigate and browser_act attach a bounded inline JPEG (<= 48 KiB base64, quality ladder, password inputs masked) to their results — deduplicated by frame hash (screenshotUnchanged: true when the frame did not change, 0 image bytes re-sent) and suppressed with screenshotOmitted "sensitive_page" while a filled password is armed on the page. browser_fill_secret never captures. An explicit includeScreenshot on navigate/act always returns the image.',
+      },
     },
   };
 
@@ -233,10 +280,11 @@ export class BrowserOpenTool extends Tool {
     // Default behavior unchanged: no arguments → no recording, no profile.
     const validated = BrowserOpenInputDto.validate(input ?? {});
     if (!validated.ok) throw firstIssue(validated);
-    const { recordVideo, profile } = validated.value;
+    const { recordVideo, profile, autoScreenshot } = validated.value;
     return await this.api.browserOpen({
       ...(recordVideo === true ? { recordVideo: true } : {}),
       ...(profile !== undefined ? { profile } : {}),
+      ...(autoScreenshot !== undefined ? { autoScreenshot } : {}),
     });
   }
 }
@@ -276,7 +324,12 @@ export class BrowserNavigateTool extends Tool {
     'Optional snapshotMode ("full" default / "compact" / "interactive", requires includeSnapshot: true) ' +
     "compacts the included snapshot navigator-side on the already-redacted tree (refs preserved verbatim); " +
     '"interactive" keeps only actionable controls plus minimal named context - a page with zero interactive ' +
-    "elements returns an empty snapshot (fall back to a standalone browser_snapshot with mode compact/full).";
+    "elements returns an empty snapshot (fall back to a standalone browser_snapshot with mode compact/full). " +
+    "Optional includeScreenshot: true (default false) also attaches a bounded inline JPEG (<= 48 KiB base64, " +
+    "password inputs masked) as a native image content block alongside the JSON metadata — when the session was " +
+    'opened with autoScreenshot "on_change" the capture is automatic (screenshotUnchanged: true when the frame ' +
+    'did not change; screenshotOmitted "sensitive_page" while a filled password is armed). A capture problem ' +
+    "never fails the navigation — the result carries screenshotOmitted with a reason code instead.";
   inputSchema = {
     type: "object",
     properties: {
@@ -302,6 +355,11 @@ export class BrowserNavigateTool extends Tool {
         description:
           'Optional mode for the included snapshot (requires includeSnapshot: true): "full" (default), "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty snapshot when the page has zero interactive elements).',
       },
+      includeScreenshot: {
+        type: "boolean",
+        description:
+          "Optional (default false): also attach a bounded inline JPEG screenshot (<= 48 KiB base64, password inputs masked) as a native image content block next to the JSON metadata. Independent of includeSnapshot. A capture problem never fails the navigation — the result carries screenshotOmitted with a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed).",
+      },
     },
     required: ["sessionId", "url"],
   };
@@ -309,12 +367,16 @@ export class BrowserNavigateTool extends Tool {
   async execute(input: unknown) {
     const validated = NavigateDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, url, waitUntil, includeSnapshot, snapshotMode } = validated.value;
-    return await this.api.browserNavigate(sessionId, url, {
+    const { sessionId, url, waitUntil, includeSnapshot, snapshotMode, includeScreenshot } =
+      validated.value;
+    const result = await this.api.browserNavigate(sessionId, url, {
       ...(waitUntil !== undefined ? { waitUntil } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
       ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+      ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
     });
+    // 0.9.3: mixed [text, image] content when an inline screenshot rode along.
+    return withInlineScreenshotContent(result as unknown as Record<string, unknown>);
   }
 }
 
@@ -424,7 +486,13 @@ export class BrowserActTool extends Tool {
     "snapshots bloat agent context. " +
     'Optional snapshotMode ("full" default / "compact" / "interactive", requires includeSnapshot: true) ' +
     "compacts the included snapshot navigator-side on the already-redacted tree (refs preserved " +
-    'verbatim); "interactive" keeps only actionable controls plus minimal named context.';
+    'verbatim); "interactive" keeps only actionable controls plus minimal named context. ' +
+    "Optional includeScreenshot: true (default false) also attaches a bounded inline JPEG (<= 48 KiB base64, " +
+    "password inputs masked) as a native image content block alongside the JSON metadata — captured once " +
+    "after the final action (or early-stop) in both single and batch mode; when the session was opened " +
+    'with autoScreenshot "on_change" the capture is automatic (screenshotUnchanged: true when the frame ' +
+    'did not change; screenshotOmitted "sensitive_page" while a filled password is armed). A capture ' +
+    "problem never fails the action — the result carries screenshotOmitted with a reason code instead.";
   inputSchema = {
     type: "object",
     properties: {
@@ -490,6 +558,11 @@ export class BrowserActTool extends Tool {
         description:
           'Optional mode for the included snapshot (requires includeSnapshot: true): "full" (default), "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty snapshot when the page has zero interactive elements).',
       },
+      includeScreenshot: {
+        type: "boolean",
+        description:
+          "Optional (default false): also attach a bounded inline JPEG screenshot (<= 48 KiB base64, password inputs masked) as a native image content block next to the JSON metadata — captured once after the final action (or early-stop) in both single and batch mode. A capture problem never fails the action — the result carries screenshotOmitted with a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed).",
+      },
     },
     required: ["sessionId"],
   };
@@ -497,9 +570,20 @@ export class BrowserActTool extends Tool {
   async execute(input: unknown) {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, action, ref, text, key, x, y, actions, includeSnapshot, snapshotMode } =
-      validated.value;
-    return await this.api.browserAct(sessionId, {
+    const {
+      sessionId,
+      action,
+      ref,
+      text,
+      key,
+      x,
+      y,
+      actions,
+      includeSnapshot,
+      snapshotMode,
+      includeScreenshot,
+    } = validated.value;
+    const result = await this.api.browserAct(sessionId, {
       ...(action !== undefined ? { action } : {}),
       ...(ref !== undefined ? { ref } : {}),
       ...(text !== undefined ? { text } : {}),
@@ -509,7 +593,10 @@ export class BrowserActTool extends Tool {
       ...(actions !== undefined ? { actions } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
       ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+      ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
     });
+    // 0.9.3: mixed [text, image] content when an inline screenshot rode along.
+    return withInlineScreenshotContent(result as unknown as Record<string, unknown>);
   }
 }
 

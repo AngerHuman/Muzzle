@@ -34,6 +34,10 @@ class MockBrowserApi extends Api {
   readonly calls: { method: string; args: unknown[] }[] = [];
   /** When set, every browser method throws this instead of returning. */
   browserError?: Error;
+  /** 0.9.3: when set, browserNavigate answers this instead of the default. */
+  navigateResult?: BrowserNavigateResult;
+  /** 0.9.3: when set, browserAct answers this instead of { ok: true }. */
+  actResult?: BrowserActResult;
 
   constructor() {
     super({
@@ -73,10 +77,11 @@ class MockBrowserApi extends Api {
       waitUntil?: "load" | "domcontentloaded";
       includeSnapshot?: boolean;
       snapshotMode?: "full" | "compact" | "interactive";
+      includeScreenshot?: boolean;
     },
   ): Promise<BrowserNavigateResult> {
     this.record("browserNavigate", [sessionId, url, options ?? {}]);
-    return { url, title: "Login page" };
+    return this.navigateResult ?? { url, title: "Login page" };
   }
 
   async browserSnapshot(
@@ -92,7 +97,7 @@ class MockBrowserApi extends Api {
 
   async browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult> {
     this.record("browserAct", [sessionId, params]);
-    return { ok: true };
+    return this.actResult ?? { ok: true };
   }
 
   async browserFillSecret(
@@ -1062,8 +1067,9 @@ describe("tool metadata", () => {
       }
       // The only string enums are action (click/fill/type/press/click_at),
       // field (username/password), the navigation waitUntil condition
-      // (load/domcontentloaded) and the 0.9.2 snapshot modes
-      // (full/compact/interactive) - no arbitrary command vocabulary.
+      // (load/domcontentloaded), the 0.9.2 snapshot modes
+      // (full/compact/interactive) and the 0.9.3 autoScreenshot modes
+      // (off/on_change) - no arbitrary command vocabulary.
       const schema = tool.inputSchema as {
         properties?: Record<string, { enum?: string[] }>;
       };
@@ -1083,6 +1089,8 @@ describe("tool metadata", () => {
               "full",
               "compact",
               "interactive",
+              "off",
+              "on_change",
             ]).toContain(value);
           }
         }
@@ -1412,5 +1420,190 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
       name.startsWith("browser."),
     );
     expect(catalogBrowser.sort()).toEqual(EXPECTED.map(([, method]) => method).sort());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.3 inline visual feedback (client tools): autoScreenshot/includeScreenshot
+// forwarding and the mixed [text, image] MCP content assembly (metadata text
+// WITHOUT base64 + a native image block; plain JSON when no image attached).
+// ---------------------------------------------------------------------------
+
+describe("0.9.3 inline visual feedback (client tools)", () => {
+  const shot = { imageBase64: "aGVsbG8=", mimeType: "image/jpeg" as const, bytes: 5 };
+
+  test("browser_open forwards autoScreenshot and rejects invalid values", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    await tool.execute({ autoScreenshot: "on_change" });
+    expect(api.calls).toEqual([{ method: "browserOpen", args: [{ autoScreenshot: "on_change" }] }]);
+    await expect(tool.execute({ autoScreenshot: "always" })).rejects.toThrow(
+      "autoScreenshot must be one of",
+    );
+    await expect(tool.execute({ autoScreenshot: true })).rejects.toThrow(
+      "autoScreenshot must be one of",
+    );
+  });
+
+  test("browser_navigate forwards includeScreenshot and rejects non-booleans", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/",
+      includeScreenshot: true,
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserNavigate",
+        args: ["sess-1", "https://example.com/", { includeScreenshot: true }],
+      },
+    ]);
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://example.com/", includeScreenshot: "yes" }),
+    ).rejects.toThrow("includeScreenshot must be a boolean");
+    expect(api.calls).toHaveLength(1);
+  });
+
+  test("browser_navigate returns plain JSON when no screenshot is attached", async () => {
+    const api = new MockBrowserApi();
+    api.navigateResult = {
+      url: "https://example.com/",
+      title: "Login page",
+      screenshotOmitted: "sensitive_page",
+    };
+    const tool = new BrowserNavigateTool(api);
+    const result = await tool.execute({ sessionId: "sess-1", url: "https://example.com/" });
+    // No $mcpContent: the plain JSON result (omission markers included).
+    expect(result).toEqual({
+      url: "https://example.com/",
+      title: "Login page",
+      screenshotOmitted: "sensitive_page",
+    });
+  });
+
+  test("browser_navigate assembles mixed [text, image] content when a screenshot is attached", async () => {
+    const api = new MockBrowserApi();
+    api.navigateResult = {
+      url: "https://example.com/",
+      title: "Login page",
+      screenshot: shot,
+    };
+    const tool = new BrowserNavigateTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/",
+      includeScreenshot: true,
+    })) as Record<string, unknown>;
+    const blocks = result.$mcpContent as {
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }[];
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]?.type).toBe("text");
+    // The metadata text carries NO base64 — only the attached markers.
+    const text = blocks[0]?.text ?? "";
+    expect(text).not.toContain("aGVsbG8=");
+    const metadata = JSON.parse(text) as Record<string, unknown>;
+    expect(metadata.screenshotAttached).toBe(true);
+    expect(metadata.screenshotBytes).toBe(5);
+    expect(metadata.screenshot).toBeUndefined();
+    expect(metadata.url).toBe("https://example.com/");
+    expect(metadata.title).toBe("Login page");
+    expect(blocks[1]).toEqual({ type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" });
+  });
+
+  test("browser_act forwards includeScreenshot and assembles mixed content", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserAct",
+        args: ["sess-1", { action: "click", ref: "e1", includeScreenshot: true }],
+      },
+    ]);
+    api.actResult = {
+      ok: true,
+      url: "https://example.com/",
+      title: "Login page",
+      urlChanged: false,
+      screenshot: shot,
+    };
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    })) as Record<string, unknown>;
+    const blocks = result.$mcpContent as {
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }[];
+    expect(blocks).toHaveLength(2);
+    const text = blocks[0]?.text ?? "";
+    expect(text).not.toContain("aGVsbG8=");
+    const metadata = JSON.parse(text) as Record<string, unknown>;
+    expect(metadata.screenshotAttached).toBe(true);
+    expect(metadata.ok).toBe(true);
+    expect(blocks[1]).toEqual({ type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" });
+    // A non-boolean includeScreenshot is refused before any Hub call.
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "e1", includeScreenshot: 1 }),
+    ).rejects.toThrow("includeScreenshot must be a boolean");
+  });
+
+  test("browser_act returns plain JSON when the capture was omitted or unchanged", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    api.actResult = { ok: true, screenshotOmitted: "too_large" };
+    expect(await tool.execute({ sessionId: "sess-1", action: "click", ref: "e1" })).toEqual({
+      ok: true,
+      screenshotOmitted: "too_large",
+    });
+    api.actResult = { ok: true, screenshotUnchanged: true };
+    expect(await tool.execute({ sessionId: "sess-1", action: "click", ref: "e1" })).toEqual({
+      ok: true,
+      screenshotUnchanged: true,
+    });
+  });
+
+  test("MCP wire: a navigate with an attached screenshot answers mixed content blocks", async () => {
+    const api = new MockBrowserApi();
+    api.navigateResult = {
+      url: "https://example.com/",
+      title: "Login page",
+      screenshot: shot,
+    };
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "browser_navigate",
+        arguments: { sessionId: "sess-1", url: "https://example.com/", includeScreenshot: true },
+      },
+    });
+    const content = resultOf(call).content as {
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }[];
+    expect(content).toHaveLength(2);
+    expect(content[0]?.type).toBe("text");
+    expect(content[0]?.text ?? "").not.toContain("aGVsbG8=");
+    expect(content[1]).toEqual({ type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" });
   });
 });

@@ -138,9 +138,34 @@ export interface McpContentBlock {
 export const MCP_CONTENT_KEY = "$mcpContent";
 
 /**
+ * Sanitize one native content block: rebuild it with ONLY the permitted
+ * keys for its type — a text block keeps { type, text }, an image block
+ * keeps { type, data, mimeType }. Anything else (extra keys, wrong types)
+ * is dropped. The image `data` (base64) is passed through to the wire but
+ * NEVER logged. Returns null for a block that is not a well-formed
+ * text/image block.
+ */
+function sanitizeContentBlock(block: unknown): McpContentBlock | null {
+  if (typeof block !== "object" || block === null || Array.isArray(block)) return null;
+  const record = block as Record<string, unknown>;
+  if (record.type === "text" && typeof record.text === "string") {
+    return { type: "text", text: record.text };
+  }
+  if (
+    record.type === "image" &&
+    typeof record.data === "string" &&
+    typeof record.mimeType === "string"
+  ) {
+    return { type: "image", data: record.data, mimeType: record.mimeType };
+  }
+  return null;
+}
+
+/**
  * Resolves a tool's return value into MCP content blocks. A result object
- * with a `$mcpContent` array is used directly (native content); anything else
- * is JSON-serialized as a single text block — the historical behavior.
+ * with a `$mcpContent` array is used directly (native content, sanitized to
+ * the permitted block shapes); anything else is JSON-serialized as a single
+ * text block — the historical behavior.
  */
 function resolveContent(result: unknown): McpContentBlock[] {
   if (
@@ -151,7 +176,14 @@ function resolveContent(result: unknown): McpContentBlock[] {
   ) {
     const blocks = (result as Record<string, unknown>)[MCP_CONTENT_KEY];
     if (Array.isArray(blocks)) {
-      return blocks as McpContentBlock[];
+      const sanitized = blocks
+        .map(sanitizeContentBlock)
+        .filter((block): block is McpContentBlock => block !== null);
+      if (sanitized.length > 0) return sanitized;
+      // A $mcpContent array with no well-formed block: answer a fixed safe
+      // text instead of serializing the raw result (which could carry
+      // base64 image data into a text block).
+      return [{ type: "text", text: "muzzle: tool returned no valid content blocks" }];
     }
   }
   const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
