@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.9.6](https://github.com/AngerHuman/Muzzle/compare/v0.9.5...v0.9.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* **navigator:** fail closed on structured errors after 4xx attachment capture ([2d14abf](https://github.com/AngerHuman/Muzzle/commit/2d14abfca0ff5c2fe18e78ef118e41740c7e4284))
+* **navigator:** return HTTP status for 4xx attachment navigations ([bbb14cc](https://github.com/AngerHuman/Muzzle/commit/bbb14cc72b93466349ee2bf361318ae0d9f2d304))
+* release 0.9.6 4xx attachment navigate HTTP status ([7c381d9](https://github.com/AngerHuman/Muzzle/commit/7c381d9d6678c4f01ac2e73934d82456d50bf3ce))
+
 ## [0.9.5](https://github.com/AngerHuman/Muzzle/compare/v0.9.4...v0.9.5) (2026-12-25)
 
 
