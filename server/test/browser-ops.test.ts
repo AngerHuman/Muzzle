@@ -9,6 +9,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { MAX_BATCH_ACTIONS } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
   type DownloadArtifactDescriptor,
@@ -1294,6 +1295,20 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     const serialized = JSON.stringify(rows);
     expect(serialized).not.toContain("heading");
     expect(serialized).not.toContain("textbox");
+
+    // Invalid mode/maxDepth are rejected Hub-side and omitted from the row.
+    const bad = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: opened.sessionId,
+      mode: "huge",
+      maxDepth: 99,
+    });
+    expect(bad.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(bad.code).toBe("bad_request");
+    const allRows = opsLogRows(stack, "browser.snapshot");
+    expect(allRows).toHaveLength(2);
+    expect(allRows[1]?.status).toBe("err");
+    expect(allRows[1]?.error_code).toBe("bad_request");
+    expect(JSON.parse(allRows[1]?.params ?? "{}")).toEqual({ sessionId: opened.sessionId });
   });
 
   test("failed browser.act and browser.snapshot still record one row with error status/code", async () => {
@@ -1354,6 +1369,111 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     expect(JSON.parse(snapshotRows[0]?.params ?? "{}")).toEqual({
       sessionId: unknownId,
       mode: "full",
+    });
+  });
+
+  test("a rejected call with a malformed sessionId records one sanitized row that omits it", async () => {
+    const stack = await setupBrowserStack();
+    await openSession(stack);
+    // Fails the session-id wire shape AND carries secret-bearing content:
+    // the sanitized row must omit it entirely, never echo it into ops_log.
+    const maliciousId = "not a valid id: secret-value";
+    const badAct = await callOp(stack.conn, "browser.act", {
+      sessionId: maliciousId,
+      action: "click",
+      ref: "e1",
+    });
+    expect(badAct.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(badAct.code).toBe("bad_request");
+    const badSnapshot = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: maliciousId,
+    });
+    expect(badSnapshot.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(badSnapshot.code).toBe("bad_request");
+
+    const actRows = opsLogRows(stack, "browser.act");
+    expect(actRows).toHaveLength(1);
+    expect(actRows[0]?.status).toBe("err");
+    expect(actRows[0]?.error_code).toBe("bad_request");
+    // Field-wise sanitization: the valid action name is kept, the malformed
+    // sessionId is dropped.
+    expect(JSON.parse(actRows[0]?.params ?? "{}")).toEqual({ action: "click" });
+    const snapshotRows = opsLogRows(stack, "browser.snapshot");
+    expect(snapshotRows).toHaveLength(1);
+    expect(snapshotRows[0]?.status).toBe("err");
+    expect(snapshotRows[0]?.error_code).toBe("bad_request");
+    expect(JSON.parse(snapshotRows[0]?.params ?? "{}")).toEqual({});
+    // The malformed id never appears in any audit row.
+    expect(JSON.stringify(actRows)).not.toContain(maliciousId);
+    expect(JSON.stringify(snapshotRows)).not.toContain(maliciousId);
+    expect(JSON.stringify(actRows)).not.toContain("secret-value");
+    expect(JSON.stringify(snapshotRows)).not.toContain("secret-value");
+  });
+
+  test("a rejected oversized batch caps the recorded action names at the protocol limit", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    // 100 items: over the protocol batch limit (rejected Hub-side) but well
+    // within the ops frame budget, so the op settles through the normal path.
+    const oversized = Array.from({ length: 100 }, () => ({ action: "click", ref: "e1" }));
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      actions: oversized,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("bad_request");
+
+    const rows = opsLogRows(stack, "browser.act");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("err");
+    expect(rows[0]?.error_code).toBe("bad_request");
+    const params = JSON.parse(rows[0]?.params ?? "{}") as Record<string, unknown>;
+    // actionCount keeps the raw item count; the name list is capped at the
+    // protocol batch limit so a huge rejected array cannot bloat ops_log.
+    expect(params.actionCount).toBe(100);
+    expect(params.actions).toEqual(Array.from({ length: MAX_BATCH_ACTIONS }, () => "click"));
+    expect(params.sessionId).toBe(opened.sessionId);
+  });
+
+  test("browser.act records valid option flags and omits invalid ones", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const ok = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: true,
+    });
+    expect(ok.type).toBe(MESSAGE_TYPE.RESULT);
+    // Invalid flag values are rejected Hub-side and omitted from the row.
+    const bad = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeSnapshot: "yes",
+      snapshotMode: "huge",
+      includeScreenshot: 1,
+    });
+    expect(bad.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(bad.code).toBe("bad_request");
+
+    const rows = opsLogRows(stack, "browser.act");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.status).toBe("ok");
+    expect(JSON.parse(rows[0]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "click",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: true,
+    });
+    expect(rows[1]?.status).toBe("err");
+    expect(rows[1]?.error_code).toBe("bad_request");
+    expect(JSON.parse(rows[1]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "click",
     });
   });
 });

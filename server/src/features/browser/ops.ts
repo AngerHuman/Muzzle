@@ -31,6 +31,8 @@ import {
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
   BrowserSnapshotFieldsDto,
+  MAX_BATCH_ACTIONS,
+  MAX_SNAPSHOT_DEPTH,
 } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
@@ -406,13 +408,19 @@ class InlineScreenshotObservation {
  * carry arbitrary keys/content (text, key, ref, coordinates, typed values,
  * secrets). This is audit-output sanitization, not structured-input
  * validation (AGENTS.md documented exception): the op's own DTO already
- * validated accepted input; here only whitelisted fields are re-derived
+ * validated accepted input; here only whitelisted, shape-gated fields
+ * (session id wire shape, enum/range checks, the batch cap) are re-derived
  * from the raw params for the log row.
  */
 function actSnapshotAuditParams(method: string, raw: unknown): Record<string, unknown> {
   const params: Record<string, unknown> = {};
   if (!isRecord(raw)) return params;
-  if (typeof raw.sessionId === "string") params.sessionId = raw.sessionId;
+  // The session id is gated on the wire shape (SESSION_ID_RE): a rejected
+  // call may carry an arbitrary string here (up to the frame limit), and it
+  // must never be echoed into ops_log.
+  if (typeof raw.sessionId === "string" && SESSION_ID_RE.test(raw.sessionId)) {
+    params.sessionId = raw.sessionId;
+  }
   if (method === "browser.snapshot") {
     if (
       typeof raw.mode === "string" &&
@@ -420,7 +428,12 @@ function actSnapshotAuditParams(method: string, raw: unknown): Record<string, un
     ) {
       params.mode = raw.mode;
     }
-    if (typeof raw.maxDepth === "number" && Number.isInteger(raw.maxDepth)) {
+    if (
+      typeof raw.maxDepth === "number" &&
+      Number.isInteger(raw.maxDepth) &&
+      raw.maxDepth >= 1 &&
+      raw.maxDepth <= MAX_SNAPSHOT_DEPTH
+    ) {
       params.maxDepth = raw.maxDepth;
     }
     return params;
@@ -435,8 +448,12 @@ function actSnapshotAuditParams(method: string, raw: unknown): Record<string, un
     params.action = raw.action;
   }
   if (Array.isArray(raw.actions)) {
+    // Cap the collected names at the protocol batch limit: a rejected
+    // oversized actions array must not bloat ops_log with thousands of
+    // names (actionCount keeps the raw item count).
     const names: string[] = [];
     for (const item of raw.actions) {
+      if (names.length >= MAX_BATCH_ACTIONS) break;
       if (
         isRecord(item) &&
         typeof item.action === "string" &&
