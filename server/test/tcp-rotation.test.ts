@@ -55,6 +55,19 @@ function newSession(
   return session;
 }
 
+/**
+ * Test-only view of the transport's canonical accepted-peer set: the derived
+ * open counts have no public getter (`capRefusals` covers refusals only), so
+ * the reservation tests read the private set directly (same cast as
+ * transport-tcp-exclave-v2.test.ts).
+ */
+function acceptedPeerCount(ctx: TestContext): number {
+  const transport = ctx.instance.exclaveTransport as unknown as {
+    acceptedPeers: Set<unknown>;
+  };
+  return transport.acceptedPeers.size;
+}
+
 describe("rotation gate: /api/exclaves/rotation-status", () => {
   test("a connected exclave is not stale and the fleet is safe to rotate; an unseen one blocks", async () => {
     const ctx = await makeTestServer();
@@ -288,6 +301,68 @@ describe("pre-auth connection caps", () => {
       await connection.closed;
       const { connection: again } = await openExclave(ctx, built.credentials);
       trackConnection(again);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  test("a cap refusal never leaks a peer into the canonical accepted-peer set", async () => {
+    const ctx = await makeTestServer({ exclaveMaxConnections: 1 });
+    try {
+      await ctx.login();
+      const built = await ctx.buildMockExclave();
+      const { connection } = await openExclave(ctx, built.credentials);
+      trackConnection(connection);
+      // The held socket is the single canonical entry; the open count is
+      // derived from the set's size.
+      await waitFor(() => acceptedPeerCount(ctx) === 1, 5_000);
+
+      // A socket refused at the pre-auth gate never joins the set: the
+      // reservation and the derived counts stay exact across the refusal.
+      const refused = await closeCodeForExclave(ctx, built.credentials);
+      expect(refused.code).toBe(1006);
+      expect(acceptedPeerCount(ctx)).toBe(1);
+      expect(ctx.instance.exclaveTransport.capRefusals).toEqual({
+        maxConnections: 1,
+        maxPerIp: 0,
+      });
+
+      // The held socket still owns the slot: closing it drops the count to
+      // zero, and the next connection is admitted into exactly one entry.
+      connection.close();
+      await connection.closed;
+      await waitFor(() => acceptedPeerCount(ctx) === 0, 5_000);
+      const { connection: again } = await openExclave(ctx, built.credentials);
+      trackConnection(again);
+      await waitFor(() => acceptedPeerCount(ctx) === 1, 5_000);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  test("an auth rate-limit refusal never joins the canonical accepted-peer set", async () => {
+    const ctx = await makeTestServer();
+    try {
+      await ctx.login();
+      const built = await ctx.buildMockExclave();
+
+      // Burn the per-IP credential budget (8 failures / 60 s); each failed
+      // handshake was admitted at the gate and released on close.
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const closed = await closeCodeForExclave(ctx, built.credentials, { noClientCert: true });
+        expect(closed.code).toBe(4401);
+      }
+      await waitFor(() => acceptedPeerCount(ctx) === 0, 5_000);
+
+      // Once limited, even a valid certificate is dropped at accept — before
+      // joining the set — and the refusal is not counted as a cap refusal.
+      const limited = await closeCodeForExclave(ctx, built.credentials);
+      expect(limited.code).toBe(1006);
+      expect(acceptedPeerCount(ctx)).toBe(0);
+      expect(ctx.instance.exclaveTransport.capRefusals).toEqual({
+        maxConnections: 0,
+        maxPerIp: 0,
+      });
     } finally {
       await ctx.cleanup();
     }
