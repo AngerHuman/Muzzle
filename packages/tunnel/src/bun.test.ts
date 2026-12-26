@@ -218,4 +218,42 @@ describe("Bun adapters", () => {
     await waitFor("the accepted peer is counted out", () => closed === 1);
     await handle.close();
   });
+
+  test("onAccept and onClosed share one peer reference per socket, reported exactly once", async () => {
+    const acceptedPeers: Array<{ remoteAddress: string }> = [];
+    const closedPeers: Array<{ remoteAddress: string }> = [];
+    const listener = createBunListener({
+      port: 0,
+      onAccept: (peer) => {
+        acceptedPeers.push(peer);
+        return true;
+      },
+      onClosed: (peer) => {
+        closedPeers.push(peer);
+      },
+    });
+    const handle = await listener.listen(() => {});
+    const dialer = createBunDialer({ port: listener.port as number });
+
+    const first = await dialer.dial(new AbortController().signal);
+    first.attach(recorder().hooks);
+    const second = await dialer.dial(new AbortController().signal);
+    second.attach(recorder().hooks);
+    await waitFor("both peers are accepted", () => acceptedPeers.length === 2);
+
+    first.socket.end();
+    await waitFor("the first peer close is reported", () => closedPeers.length === 1);
+    // The exact reference admitted at accept is the one reported at close —
+    // a host keying a Set on peer identity can delete on close.
+    expect(closedPeers[0]).toBe(acceptedPeers[0]);
+
+    second.socket.end();
+    await waitFor("the second peer close is reported", () => closedPeers.length === 2);
+    expect(closedPeers[1]).toBe(acceptedPeers[1]);
+
+    // Exactly once per admitted socket: no duplicate close reports.
+    await sleep(50);
+    expect(closedPeers).toHaveLength(2);
+    await handle.close();
+  });
 });
