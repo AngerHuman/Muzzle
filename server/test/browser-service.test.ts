@@ -917,3 +917,68 @@ describe("BrowserService opening reservations (derived from inFlightOpens)", () 
     }
   });
 });
+
+describe("BrowserService profile lock exclusivity (Phase 1)", () => {
+  test("concurrent opens on the same profile name: exactly one acquires the lock and the loser fails profile_in_use without calling the navigator", async () => {
+    const db = openDatabase(":memory:");
+    const calls = newCalls();
+    const controls = newControls();
+    let releaseOpen: () => void = () => {};
+    controls.openGate = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls, controls),
+      db,
+      log: () => {},
+    });
+    try {
+      // The first open resolves the profile name and claims the lock
+      // synchronously (before its first await), then parks on the held
+      // navigator answer.
+      const first = service.open("ex1", "hub1", { profile: "work" });
+      await waitFor(() => calls.open.length === 1);
+      // The second open names the same profile while the first navigator
+      // call is still in flight: the lock is already held, so it fails
+      // closed with profile_in_use before any cap reservation or navigator
+      // call — lock exclusivity holds across the await window.
+      await expect(service.open("ex1", "hub1", { profile: "work" })).rejects.toMatchObject({
+        code: "profile_in_use",
+        message: BROWSER_ERROR_MESSAGES.profile_in_use,
+      });
+      await expect(service.open("ex1", "hub2", { profile: "work" })).rejects.toMatchObject({
+        code: "profile_in_use",
+      });
+      // The losers never reached the navigator: exactly one openSession call
+      // and exactly one profile registry row.
+      expect(calls.open).toHaveLength(1);
+      expect(profileRows(db)).toHaveLength(1);
+
+      // The winner completes and registers exactly one session.
+      releaseOpen();
+      const { session } = await first;
+      expect(session.status).toBe("active");
+      expect(service.listSessions()).toHaveLength(1);
+      expect(calls.open).toHaveLength(1);
+
+      // The winner keeps the lock after registering: a later duplicate open
+      // of the same profile still fails profile_in_use with no navigator call.
+      await expect(service.open("ex1", "hub1", { profile: "work" })).rejects.toMatchObject({
+        code: "profile_in_use",
+      });
+      expect(calls.open).toHaveLength(1);
+
+      // Closing the winner releases the lock: the same profile name opens
+      // again and reuses the live registry row.
+      await service.close(session.sessionId, "done");
+      const reopened = await service.open("ex1", "hub1", { profile: "work" });
+      expect(reopened.session.profileId).toBe(session.profileId);
+      await service.close(reopened.session.sessionId, "done");
+    } finally {
+      releaseOpen();
+      await service.stop();
+      db.close();
+    }
+  });
+});

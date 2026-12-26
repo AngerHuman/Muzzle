@@ -273,4 +273,142 @@ describe("NavigatorClient response validation (F06 health + F14 response DTOs)",
       await fake.stop();
     }
   });
+
+  test("open refuses a malformed sessionId in the answer (fail-closed, no cast)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      fake.openAnswer = { ok: true, sessionId: 42 };
+      await expectNavError(client.openSession(OPEN_INPUT), "malformed_response");
+      fake.openAnswer = { ok: true };
+      await expectNavError(client.openSession(OPEN_INPUT), "malformed_response");
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("open tolerates version skew: unknown extra keys are stripped, not rejected", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      fake.openAnswer = {
+        ok: true,
+        sessionId: "bs_f14-1",
+        futureField: { nested: ["anything"] },
+      };
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      const opened = await client.openSession(OPEN_INPUT);
+      // The exact known shape — the unknown key did not ride through.
+      expect(opened).toEqual({ ok: true, sessionId: "bs_f14-1" });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("act refuses a malformed ok in the answer (fail-closed, no cast)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.actAnswer = { ok: "yes", url: "about:blank", title: "Fake Title", urlChanged: false };
+      await expectNavError(
+        client.act("bs_f14-1", { action: "click", ref: "e1" }),
+        "malformed_response",
+      );
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("act tolerates version skew: unknown extra keys are stripped from the parsed answer", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.actAnswer = {
+        ok: true,
+        url: "about:blank",
+        title: "Fake Title",
+        urlChanged: false,
+        futureField: { nested: ["anything"] },
+      };
+      const res = await client.act("bs_f14-1", { action: "click", ref: "e1" });
+      // act() returns the DTO-parsed value directly, so the stripped key is
+      // directly observable: the exact known shape, nothing extra.
+      expect(res).toEqual({
+        ok: true,
+        url: "about:blank",
+        title: "Fake Title",
+        urlChanged: false,
+      });
+      expect("futureField" in res).toBe(false);
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("snapshot refuses a non-string snapshot in the answer (fail-closed, no cast)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.snapshotAnswer = { ok: true, snapshot: 42, challenge: { detected: false, kind: null } };
+      await expectNavError(client.snapshot("bs_f14-1"), "malformed_response");
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("snapshot tolerates version skew: unknown extra keys are stripped, not rejected", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.snapshotAnswer = {
+        ok: true,
+        snapshot: '- heading "Fake"',
+        challenge: { detected: false, kind: null },
+        futureField: { nested: ["anything"] },
+      };
+      const res = await client.snapshot("bs_f14-1");
+      expect(res).toEqual({
+        ok: true,
+        snapshot: '- heading "Fake"',
+        challenge: { detected: false, kind: null },
+      });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("close refuses a malformed profileSaved in the answer (fail-closed, no cast)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.closeAnswer = { ok: true, profileSaved: "yes" };
+      await expectNavError(
+        client.closeSession("bs_f14-1", { saveProfile: true }),
+        "malformed_response",
+      );
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("close tolerates version skew: unknown extra keys are stripped, not rejected", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.closeAnswer = {
+        ok: true,
+        profileSaved: true,
+        futureField: { nested: ["anything"] },
+      };
+      const res = await client.closeSession("bs_f14-1", { saveProfile: true });
+      expect(res).toEqual({ ok: true, profileSaved: true });
+    } finally {
+      await fake.stop();
+    }
+  });
 });
