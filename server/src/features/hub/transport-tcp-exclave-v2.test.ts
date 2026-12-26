@@ -305,6 +305,22 @@ async function waitForCondition(check: () => boolean, timeoutMs = 2_000): Promis
   throw new Error("Timed out waiting for a condition");
 }
 
+/**
+ * Test-only view of the transport's private admission gate and its canonical
+ * accepted-peer set: the derived open counts have no public getter
+ * (`capRefusals` covers refusals only), so the reservation tests read the
+ * set directly.
+ */
+interface TransportGateInternals {
+  onAccept(peer: { remoteAddress: string }): boolean;
+  onClosed(peer: { remoteAddress: string }): void;
+  acceptedPeers: Set<{ remoteAddress: string }>;
+}
+
+function gateInternals(transport: ExclaveTcpTransport): TransportGateInternals {
+  return transport as unknown as TransportGateInternals;
+}
+
 /** Completes the v2 handshake (HELLO → WELCOME → ATTEST → READY) on a live connection. */
 async function handshaken(conn: WireConnection): Promise<void> {
   conn.send(makeHello());
@@ -369,6 +385,93 @@ describe("ExclaveTcpTransport (v2, @muzzle/tunnel)", () => {
 
       first.close();
       await first.closed;
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test("onClosed releases an accepted peer exactly once; the derived caps stay exact", async () => {
+    const h = makeHarness({ exclaveMaxConnections: 3, exclaveMaxPerIp: 2 });
+    try {
+      const gate = gateInternals(h.transport);
+      const peerA = { remoteAddress: "203.0.113.7" };
+      const peerB = { remoteAddress: "203.0.113.7" };
+      expect(gate.onAccept(peerA)).toBe(true);
+      expect(gate.onAccept(peerB)).toBe(true);
+      // The per-IP cap (2) refuses a third socket from the same IP.
+      expect(gate.onAccept({ remoteAddress: "203.0.113.7" })).toBe(false);
+      expect(h.transport.capRefusals).toEqual({ maxConnections: 0, maxPerIp: 1 });
+
+      // A duplicate close report is idempotent: the set still holds exactly
+      // one peer, so the derived counts stay exact.
+      gate.onClosed(peerA);
+      gate.onClosed(peerA);
+      expect(gate.acceptedPeers.size).toBe(1);
+
+      // The freed slot admits new peers again…
+      expect(gate.onAccept({ remoteAddress: "203.0.113.7" })).toBe(true);
+      expect(gate.onAccept({ remoteAddress: "198.51.100.9" })).toBe(true);
+      expect(gate.acceptedPeers.size).toBe(3);
+      // …and the global cap (3) refuses a further concurrent peer.
+      expect(gate.onAccept({ remoteAddress: "198.51.100.10" })).toBe(false);
+      expect(h.transport.capRefusals).toEqual({ maxConnections: 1, maxPerIp: 1 });
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test("shutdown() clears the accepted-peer set and the gate refuses new peers", async () => {
+    const h = makeHarness();
+    try {
+      const gate = gateInternals(h.transport);
+      expect(gate.onAccept({ remoteAddress: "203.0.113.7" })).toBe(true);
+      expect(gate.acceptedPeers.size).toBe(1);
+
+      await h.transport.shutdown();
+      // Every derived count drops with the set, and the drain-window gate
+      // refuses anything new.
+      expect(gate.acceptedPeers.size).toBe(0);
+      expect(gate.onAccept({ remoteAddress: "203.0.113.8" })).toBe(false);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test("cap slots release exactly once through the listener's stable peer reference", async () => {
+    // Two global slots; every loopback socket shares one IP, so the global
+    // cap binds at two concurrent sockets.
+    const h = makeHarness({ exclaveMaxConnections: 2, exclaveMaxPerIp: 100 });
+    try {
+      const port = await h.transport.start();
+      const gate = gateInternals(h.transport);
+
+      const first = await rawConnect(port);
+      await waitForCondition(() => gate.acceptedPeers.size === 1);
+      const second = await rawConnect(port);
+      await waitForCondition(() => gate.acceptedPeers.size === 2);
+
+      // Both slots taken: a third socket is refused at accept.
+      const refused = await rawConnect(port);
+      await refused.closed;
+      expect(h.transport.capRefusals).toEqual({ maxConnections: 1, maxPerIp: 0 });
+
+      // Closing the first socket reports the SAME peer reference the
+      // listener passed to onAccept, so the set delete lands exactly once.
+      first.close();
+      await first.closed;
+      await waitForCondition(() => gate.acceptedPeers.size === 1);
+
+      // Exactly one slot freed: one new socket is admitted…
+      const third = await rawConnect(port);
+      await waitForCondition(() => gate.acceptedPeers.size === 2);
+      // …and the global cap refuses the next one (no double-decrement).
+      const refusedAgain = await rawConnect(port);
+      await refusedAgain.closed;
+      expect(h.transport.capRefusals).toEqual({ maxConnections: 2, maxPerIp: 0 });
+
+      second.close();
+      third.close();
+      await Promise.all([second.closed, third.closed]);
     } finally {
       await h.stop();
     }
