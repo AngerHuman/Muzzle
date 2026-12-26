@@ -364,6 +364,53 @@ mints a new `hubBootId` and invalidates every outstanding grant (startup
 `revoke-stale` + per-request boot-id check) — the static-config invalidation
 path, no hook needed.
 
+## Hub close / tombstone / reconciliation policy
+
+The Hub deliberately keeps **no persistent "closing" state and no deferred-delete
+queue**: `BrowserService.close()` removes the registry entry **synchronously,
+before awaiting** the navigator `closeSession` call. That synchronous delete is
+the fail-closed tombstone — no op, no second close and no policy cascade can
+touch a session that is mid-close, because every lookup misses the map:
+
+- A concurrent/duplicate `close()` is a safe no-op answered `false`; the
+  navigator `closeSession` runs exactly once (proven in
+  `server/test/browser-service.test.ts`).
+- The `activeProfileIds` ownership lock is released **only in `finally`, after
+  the navigator `closeSession` settles** (success or failure), so a concurrent
+  open of the same profile cannot restore the saved tree mid-commit. The
+  release is ownership-aware: a stale close of a dead session cannot release a
+  newer session's lock on the same profile.
+- A navigator `closeSession` **failure** never blocks the local teardown: the
+  entry is already gone, the lock is released in `finally`, a structured
+  `session.close_navigator_failed` log entry is emitted, and a later `close()`
+  answers `false` without a second navigator call. Reopening the profile is not
+  blocked by an orphan lock.
+- **Profile-save / revocation race**: `revokedProfileIds` (marked synchronously
+  at revocation time, before any await) is a defense-in-depth override — a
+  close that was mid-flight when its profile was revoked/deleted reports
+  `profileSaved: false` (log: `profile.save_refused_revoked`) and never
+  re-touches the deleted registry row or its lock, even if the navigator
+  answers `profileSaved: true`. The navigator-side tombstone
+  (`ProfileStore.revokeProfile`) is the authoritative refusal of the commit.
+- Best-effort `markTerminated` / forced closes (idle, grant expiry, policy
+  cascade, Hub-session teardown, shutdown, navigator-health loss) **never save
+  a profile** — `saveProfile` defaults to false and a terminated session never
+  saves, even on the agent's explicit close.
+
+Reconciliation covers what the synchronous tombstone cannot reach:
+
+- **Navigator side**: a revoked/closed session id leaves an id-only
+  `revokedTombstones` entry (bounded TTL) answered `410 revoked` on both
+  re-READY and CONNECT (`openStream`) — no resurrection through either phase;
+  `grantExpiresAt` bounds every session lifetime and the expiry timer revokes
+  and tombstones the session at that bound.
+- **Hub restart**: a new `BrowserService` mints a fresh `hubBootId`; `start()`
+  calls `revokeStale(newBootId)` (the navigator closes every session
+  registered under an older boot) and runs the startup profile GC (expired-row
+  sweep + `gc-profiles` with the live id list), so navigator close failures
+  and Hub restarts leave no orphan sessions or profile bytes that could be
+  resurrected. Per-request boot-id checks fail closed regardless.
+
 ## Security hardening
 
 - **TOCTOU host policy** (fill_secret): the Hub fetches the live page URL from
