@@ -1,4 +1,3 @@
-import { MAX_INJECT_ENV_FIELDS } from "@muzzle/protocol/vocabulary";
 import {
   type CompileOptions,
   IsArrayOf,
@@ -10,6 +9,7 @@ import {
   Validator,
 } from "@muzzle/validator";
 import { Tool } from ".";
+import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 interface InjectInput {
   key: string;
@@ -30,9 +30,10 @@ const CWD_MESSAGE = "cwd must be a string";
  * The `inject_secret` tool input (AGENTS.md: tool input validation goes through
  * @muzzle/validator). Field order is the historical check order (key, command,
  * env); presence only — the Hub owns the env-name policy, the field names and
- * the map limit, and nothing is spawned until it answers.
+ * the map limit, and nothing is spawned until it answers. Exported for the
+ * catalog parity tests (catalog.test.ts).
  */
-class InjectInputDto extends Validator implements InjectInput {
+export class InjectInputDto extends Validator implements InjectInput {
   @IsNotEmpty(KEY_REQUIRED_MESSAGE)
   @IsString(KEY_REQUIRED_MESSAGE)
   key: string;
@@ -97,37 +98,10 @@ export class InjectSecretTool extends Tool {
     "Execute a command with fields of ONE secret injected into environment variables, redacting the sensitive fields from stdout/stderr. " +
     "Args are passed to the process directly — no shell, so $VAR does not expand; " +
     'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (env names must be identifiers; loader, shell, interpreter and proxy names such as LD_*, PATH or NODE_OPTIONS are refused)';
-  inputSchema = {
-    type: "object",
-    properties: {
-      key: {
-        type: "string",
-        description: "Key of the secret to inject",
-      },
-      env: {
-        type: "object",
-        additionalProperties: { type: "string" },
-        description:
-          'Map of environment variable name to secret field, e.g. {USER: "username", PASS: "password"}. ' +
-          `All entries are revealed from the same secret in one atomic call; at most ${MAX_INJECT_ENV_FIELDS} entries.`,
-      },
-      command: {
-        type: "string",
-        description: "Executable or command name to run",
-      },
-      args: {
-        type: "array",
-        items: { type: "string" },
-        description: "Arguments to pass to the command",
-      },
-      cwd: {
-        type: "string",
-        description: "Optional working directory",
-      },
-    },
-    required: ["key", "env", "command"],
-    additionalProperties: false,
-  };
+  // The advertised schema is owned by the contract registry (F16); the DTO
+  // above remains the validation boundary. The env map stays an open string
+  // map by design (see the contract note in schema-contract.ts).
+  inputSchema = TOOL_SCHEMA_CONTRACTS.inject_secret.inputSchema;
 
   async execute(input: unknown) {
     const validated = InjectInputDto.validate(input);

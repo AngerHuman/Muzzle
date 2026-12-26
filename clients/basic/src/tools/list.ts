@@ -1,6 +1,7 @@
 import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
 import { IsOptional, OmitWhen, Validator } from "@muzzle/validator";
 import { Tool } from ".";
+import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 /**
  * The `list_secrets` paging params (AGENTS.md). Invalid values are dropped
@@ -9,11 +10,13 @@ import { Tool } from ".";
  * listing. Integers pass through deliberately — the SERVER owns the bounds
  * (it clamps limit into 1..MAX_LIST_ENTRIES and offset to >= 0, see
  * listSecretSummaries), so the client DTO and the inputSchema bounds cannot
- * drift into a rejection the server would never produce. The inputSchema
- * below DERIVES its bounds from the same shared MAX_LIST_ENTRIES constant and
- * says so in the field descriptions (F16: one owner, consistent wording).
+ * drift into a rejection the server would never produce. The advertised
+ * inputSchema lives in TOOL_SCHEMA_CONTRACTS (schema-contract.ts, F16: one
+ * owner) and DERIVES its bounds from the same shared MAX_LIST_ENTRIES
+ * constant; the intentional leniency vs the advertised
+ * `additionalProperties: false` is documented in that contract's note.
  */
-class ListPagingDto extends Validator {
+export class ListPagingDto extends Validator {
   @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
   @IsOptional()
   limit?: number;
@@ -45,23 +48,10 @@ export class ListSecretsTool extends Tool {
     "List available secrets with type, modes, field presence markers, the non-secret note (e.g. host URL) and login URIs (never values or sizes). " +
     `Returns {secrets, total, truncated}: page with limit (1-${MAX_LIST_ENTRIES}) / offset for large vaults, ` +
     "truncated=true means more rows exist beyond this page - keep paging with offset";
-  inputSchema = {
-    type: "object",
-    properties: {
-      limit: {
-        type: "integer",
-        minimum: 1,
-        maximum: MAX_LIST_ENTRIES,
-        description: `Page size (1..${MAX_LIST_ENTRIES}); the server clamps out-of-range values`,
-      },
-      offset: {
-        type: "integer",
-        minimum: 0,
-        description: "Rows to skip, sorted by key; the server clamps negatives to 0",
-      },
-    },
-    additionalProperties: false,
-  };
+  // The advertised schema is owned by the contract registry (F16); the DTO
+  // above remains the validation boundary and is intentionally more lenient
+  // (see the contract note in schema-contract.ts).
+  inputSchema = TOOL_SCHEMA_CONTRACTS.list_secrets.inputSchema;
 
   async execute(input?: unknown) {
     const result = ListPagingDto.validate(input ?? {});

@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MAX_LIST_ENTRIES } from "@muzzle/protocol";
 import { isSqliteConstraintError, openDatabase } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import {
@@ -950,5 +951,41 @@ describe("secret service — typed SQLite UNIQUE constraint classification", () 
     // with the matching code classify.
     const fakeError = new Error("UNIQUE constraint failed: secrets.key");
     expect(isSqliteConstraintError(fakeError, "UNIQUE")).toBe(false);
+  });
+});
+
+describe("list paging clamp (F16 semantics matrix)", () => {
+  // The client tool (clients/basic/src/tools/list.ts) deliberately passes
+  // integers through unclamped; THIS clamp is the server half of the
+  // list_secrets policy: limit into 1..MAX_LIST_ENTRIES, offset to >= 0.
+  test("limit is clamped into 1..MAX_LIST_ENTRIES and offset to >= 0", () => {
+    const db = openDatabase(":memory:");
+    try {
+      for (const key of ["alpha", "beta", "gamma"]) {
+        createSecret(db, validateSecretCreate({ key, value: `value-of-${key}` }));
+      }
+
+      // Below the floor: limit 0 clamps to 1 row, and the page says truncated.
+      const floored = listSecretSummaries(db, { limit: 0 });
+      expect(floored.secrets.map((entry) => entry.key)).toEqual(["alpha"]);
+      expect(floored.total).toBe(3);
+      expect(floored.truncated).toBe(true);
+
+      // Above the ceiling: clamped to MAX_LIST_ENTRIES, so everything fits.
+      const ceiled = listSecretSummaries(db, { limit: MAX_LIST_ENTRIES + 1000 });
+      expect(ceiled.secrets).toHaveLength(3);
+      expect(ceiled.truncated).toBe(false);
+
+      // Negative offset clamps to 0 (the first page).
+      const negativeOffset = listSecretSummaries(db, { offset: -5 });
+      expect(negativeOffset.secrets.map((entry) => entry.key)).toEqual(["alpha", "beta", "gamma"]);
+
+      // In-range paging is honored exactly (sorted by key).
+      const page = listSecretSummaries(db, { limit: 2, offset: 1 });
+      expect(page.secrets.map((entry) => entry.key)).toEqual(["beta", "gamma"]);
+      expect(page.truncated).toBe(false);
+    } finally {
+      db.close();
+    }
   });
 });

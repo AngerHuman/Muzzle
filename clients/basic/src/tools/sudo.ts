@@ -52,6 +52,7 @@ import {
 import { type Api, ApiTransportError } from "../api";
 import type { ExecdClient } from "../execd/client";
 import { Tool } from ".";
+import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 /** How long the recovery path waits for the session to come back. */
 const RECOVERY_WAIT_MS = 10_000;
@@ -91,9 +92,10 @@ const TIMEOUT_RANGE_MESSAGE = `timeoutMs must be between ${MIN_TIMEOUT_MS} and $
  * tests assert. `@Matches(/\S/)` runs before `@MaxLength` so a whitespace-only
  * oversized value answers "required", not "too long". The `args` item messages
  * render `$property` as the item path (`args[1]`), keeping the exact per-index
- * texts the tests assert.
+ * texts the tests assert. Exported for the catalog parity tests
+ * (catalog.test.ts).
  */
-class SudoExecInputDto extends Validator implements SudoExecInput {
+export class SudoExecInputDto extends Validator implements SudoExecInput {
   @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MAX_MESSAGE)
   @Matches(/\S/, COMMAND_REQUIRED_MESSAGE)
   @IsString(COMMAND_REQUIRED_MESSAGE)
@@ -194,39 +196,11 @@ export class SudoExecTool extends Tool {
     "No shell — args go to the process directly, so pipes/;/$VAR do not expand. " +
     "Explain why in `reason` (it is audited). " +
     "Output is capped at 1 MiB per stream.";
-  inputSchema = {
-    type: "object",
-    properties: {
-      command: {
-        type: "string",
-        description: "Executable or command name to run (no shell, no path traversal)",
-      },
-      args: {
-        type: "array",
-        items: { type: "string" },
-        description: "Arguments passed to the command directly (no shell)",
-      },
-      cwd: {
-        type: "string",
-        description: "Optional working directory",
-      },
-      reason: {
-        type: "string",
-        description: "Why this command must run; recorded in the audit log",
-      },
-      timeoutMs: {
-        type: "integer",
-        minimum: SUDO_REQUEST_LIMITS.minTimeoutMs,
-        maximum: SUDO_REQUEST_LIMITS.maxTimeoutMs,
-        // F16 wording: input validation REJECTS values outside the wire
-        // bounds (the DTO's @Min/@Max); inside them the grant is clamped to
-        // the host's budget in execute().
-        description: `Execution budget in ms; values outside ${SUDO_REQUEST_LIMITS.minTimeoutMs}..${SUDO_REQUEST_LIMITS.maxTimeoutMs} are rejected, the grant is clamped to the host's budget`,
-      },
-    },
-    required: ["command", "reason"],
-    additionalProperties: false,
-  };
+  // The advertised schema is owned by the contract registry (F16); the DTO
+  // above remains the validation boundary. The two-stage timeout policy
+  // (wire bounds rejected at the DTO, host budget clamped here in execute())
+  // is documented in the contract note in schema-contract.ts.
+  inputSchema = TOOL_SCHEMA_CONTRACTS.sudo_exec.inputSchema;
 
   /**
    * Monotonic epoch bumped by every `sudo.revoke`. Captured before the Hub

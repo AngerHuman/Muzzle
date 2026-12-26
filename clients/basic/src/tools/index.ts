@@ -30,7 +30,11 @@ export abstract class Tool {
 
   // Input validation is NOT derived from inputSchema: each tool validates its
   // input with its own @muzzle/validator DTO (AGENTS.md) inside execute();
-  // the inputSchema above is only the MCP-advertised shape.
+  // the inputSchema above is only the MCP-advertised shape. The advertised
+  // schemas for all 15 tools are owned by ONE contract registry —
+  // ./schema-contract.ts (TOOL_SCHEMA_CONTRACTS, F16), which also declares
+  // each tool's unknown-key and clamp/reject policy; catalog.test.ts proves
+  // schema/DTO parity across the whole catalog.
   abstract execute(input: unknown, signal?: AbortSignal): Promise<unknown>;
 
   constructor(protected readonly api: Api) {}

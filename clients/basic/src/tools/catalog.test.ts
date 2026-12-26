@@ -1,15 +1,40 @@
 /**
- * Catalog-wide serialization tests (0.9.7): every agent-facing tool advertises
- * standard MCP annotations and an inputSchema whose object schemas carry
- * "additionalProperties": false, matching the strict DTO validation.
+ * Catalog-wide serialization tests (0.9.7) plus the F16 schema-contract
+ * parity suite: every agent-facing tool advertises standard MCP annotations
+ * and the inputSchema owned by the single contract registry
+ * (./schema-contract.ts, TOOL_SCHEMA_CONTRACTS), and the advertised schema
+ * agrees with the tool's @muzzle/validator DTO — required keys, accepted
+ * properties, unknown-key policy, numeric bounds and the documented
+ * clamp/reject leniencies (ticket 92c42).
  */
 import { describe, expect, test } from "bun:test";
-import { BROWSER_TOOLS } from "./browser";
+import { MAX_SNAPSHOT_DEPTH } from "@muzzle/protocol/browser-dto";
+import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
+import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
+import type { ValidatorClass } from "@muzzle/validator";
+import {
+  ActDto,
+  BROWSER_TOOLS,
+  BrowserDownloadSaveDto,
+  BrowserOpenInputDto,
+  BrowserProfileDeleteInputDto,
+  BrowserProfilesListInputDto,
+  FillSecretDto,
+  NavigateDto,
+  SessionIdDto,
+  SnapshotDto,
+} from "./browser";
 import { Tool } from "./index";
-import { InjectSecretTool } from "./inject";
-import { ListSecretsTool } from "./list";
-import { GetPlainSecretTool } from "./plain";
-import { SudoExecTool } from "./sudo";
+import { InjectInputDto, InjectSecretTool } from "./inject";
+import { ListPagingDto, ListSecretsTool } from "./list";
+import { GetPlainSecretInputDto, GetPlainSecretTool } from "./plain";
+import {
+  CATALOG_TOOL_NAMES,
+  type CatalogToolName,
+  TOOL_SCHEMA_CONTRACTS,
+  type ToolSchemaContract,
+} from "./schema-contract";
+import { SudoExecInputDto, SudoExecTool } from "./sudo";
 
 // Constructors only store the api (SudoExecTool additionally registers the
 // revoke handler), so a minimal stub is enough to serialize the catalog.
@@ -34,6 +59,155 @@ function objectSchemas(schema: unknown): Record<string, unknown>[] {
   }
   return out;
 }
+
+// --- F16 parity fixtures -------------------------------------------------------
+//
+// One fixture per tool: the validation-boundary DTO (exported from the tool
+// file) plus valid inputs that TOGETHER exercise every documented property.
+// The DTO classes stay the validation boundary (AGENTS.md); the fixtures only
+// let the parity tests probe them.
+
+interface ToolParityFixture {
+  dto: ValidatorClass<unknown>;
+  validInputs: Record<string, unknown>[];
+}
+
+const PARITY: Record<CatalogToolName, ToolParityFixture> = {
+  get_plain_secret: {
+    dto: GetPlainSecretInputDto,
+    validInputs: [{ key: "my_token" }, { key: "site_login", field: "username" }],
+  },
+  list_secrets: {
+    dto: ListPagingDto,
+    validInputs: [{}, { limit: 10, offset: 5 }],
+  },
+  inject_secret: {
+    dto: InjectInputDto,
+    validInputs: [
+      { key: "my_token", env: { TOKEN: "value" }, command: "sh" },
+      {
+        key: "my_token",
+        env: { TOKEN: "value" },
+        command: "sh",
+        args: ["-c", "true"],
+        cwd: "/tmp",
+      },
+    ],
+  },
+  sudo_exec: {
+    dto: SudoExecInputDto,
+    validInputs: [
+      { command: "id", reason: "check" },
+      { command: "id", reason: "check", args: ["-u"], cwd: "/tmp", timeoutMs: 5000 },
+    ],
+  },
+  browser_open: {
+    dto: BrowserOpenInputDto,
+    validInputs: [{}, { recordVideo: true, profile: "work", autoScreenshot: "on_change" }],
+  },
+  browser_navigate: {
+    dto: NavigateDto,
+    validInputs: [
+      { sessionId: "s1", url: "https://example.com/" },
+      {
+        sessionId: "s1",
+        url: "https://example.com/",
+        waitUntil: "domcontentloaded",
+        includeSnapshot: true,
+        snapshotMode: "compact",
+        includeScreenshot: true,
+      },
+    ],
+  },
+  browser_snapshot: {
+    dto: SnapshotDto,
+    validInputs: [{ sessionId: "s1" }, { sessionId: "s1", mode: "compact", maxDepth: 8 }],
+  },
+  browser_act: {
+    dto: ActDto,
+    validInputs: [
+      { sessionId: "s1", action: "click", ref: "e12" },
+      { sessionId: "s1", action: "fill", ref: "e3", text: "alice" },
+      { sessionId: "s1", action: "press", ref: "e3", key: "Enter" },
+      { sessionId: "s1", action: "click_at", x: 10, y: 20 },
+      { sessionId: "s1", actions: [{ action: "click", ref: "e12" }] },
+      {
+        sessionId: "s1",
+        action: "click",
+        ref: "e12",
+        includeSnapshot: true,
+        snapshotMode: "interactive",
+        includeScreenshot: true,
+      },
+    ],
+  },
+  browser_fill_secret: {
+    dto: FillSecretDto,
+    validInputs: [
+      { sessionId: "s1", secretKey: "site_login" },
+      { sessionId: "s1", secretKey: "site_login", ref: "e3", field: "username" },
+    ],
+  },
+  browser_screenshot: {
+    dto: SessionIdDto,
+    validInputs: [{ sessionId: "s1" }],
+  },
+  browser_downloads: {
+    dto: SessionIdDto,
+    validInputs: [{ sessionId: "s1" }],
+  },
+  browser_download_save: {
+    dto: BrowserDownloadSaveDto,
+    validInputs: [
+      { sessionId: "s1", artifactId: "a".repeat(32), destPath: "/tmp/out.bin" },
+      {
+        sessionId: "s1",
+        artifactId: "a".repeat(32),
+        destPath: "/tmp/out.bin",
+        overwrite: true,
+      },
+    ],
+  },
+  browser_close: {
+    dto: SessionIdDto,
+    validInputs: [{ sessionId: "s1" }],
+  },
+  browser_profiles_list: {
+    dto: BrowserProfilesListInputDto,
+    validInputs: [{}],
+  },
+  browser_profile_delete: {
+    dto: BrowserProfileDeleteInputDto,
+    validInputs: [{ profile: "work" }],
+  },
+};
+
+/**
+ * The contract for one tool, widened to the ToolSchemaContract interface:
+ * the registry entries keep their literal types (per-entry precision), but
+ * generic access over CatalogToolName needs the interface view (some entries
+ * have no `required` key at all).
+ */
+function contractFor(name: CatalogToolName): ToolSchemaContract {
+  return TOOL_SCHEMA_CONTRACTS[name];
+}
+
+/** The documented property names of one tool's advertised inputSchema. */
+function documentedKeys(name: CatalogToolName): string[] {
+  const schema = contractFor(name).inputSchema;
+  return Object.keys(schema.properties ?? {});
+}
+
+/**
+ * The probe universe for the unknown-key tests: every property name any tool
+ * documents, plus a key nothing documents. A strict DTO that accepted a key
+ * outside its own schema would have to declare it under one of these names to
+ * escape detection (a brand-new undeclared-anywhere name is covered by the
+ * validInputs coverage test below).
+ */
+const PROBE_UNIVERSE = [
+  ...new Set([...CATALOG_TOOL_NAMES.flatMap((name) => documentedKeys(name)), "zzzUnknownProbe"]),
+];
 
 describe("tool catalog serialization (0.9.7)", () => {
   test("the catalog is the 15 agent-facing tools", () => {
@@ -121,5 +295,213 @@ describe("tool catalog serialization (0.9.7)", () => {
     }
     const json = new BareTool(stubApi).toJSON() as Record<string, unknown>;
     expect("annotations" in json).toBe(false);
+  });
+
+  test("outputSchema stays omitted from toJSON for every tool (0.9.7 decision)", () => {
+    for (const tool of ALL_TOOLS) {
+      const json = tool.toJSON() as Record<string, unknown>;
+      expect("outputSchema" in json, tool.name).toBe(false);
+      expect(json.outputSchema, tool.name).toBeUndefined();
+    }
+  });
+});
+
+describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
+  test("the registry covers exactly the 15 catalog tools and each tool advertises its entry", () => {
+    expect(Object.keys(TOOL_SCHEMA_CONTRACTS).sort()).toEqual([...CATALOG_TOOL_NAMES].sort());
+    const byName = new Map(ALL_TOOLS.map((tool) => [tool.name, tool]));
+    for (const name of CATALOG_TOOL_NAMES) {
+      const tool = byName.get(name);
+      expect(tool, name).toBeDefined();
+      // Reference equality: the tool class reads its schema from the registry,
+      // so the advertised shape has exactly one author.
+      expect(tool?.inputSchema, name).toBe(TOOL_SCHEMA_CONTRACTS[name].inputSchema);
+    }
+  });
+
+  test("every fixture valid input is accepted by its DTO", () => {
+    for (const name of CATALOG_TOOL_NAMES) {
+      const { dto, validInputs } = PARITY[name];
+      for (const input of validInputs) {
+        const result = dto.validate(input);
+        expect(result.ok, `${name} ${JSON.stringify(input)}`).toBe(true);
+      }
+    }
+  });
+
+  test("required keys match DTO rejection when omitted", () => {
+    for (const name of CATALOG_TOOL_NAMES) {
+      const { dto, validInputs } = PARITY[name];
+      const required = contractFor(name).inputSchema.required ?? [];
+      for (const key of required) {
+        // Some valid input must exercise the required key...
+        const carrier = validInputs.find((input) => key in input);
+        expect(carrier, `${name}.${key} is required but no valid input carries it`).toBeDefined();
+        // ...and omitting it must make the DTO reject.
+        const omitted = { ...carrier };
+        delete omitted[key];
+        const result = dto.validate(omitted);
+        expect(result.ok, `${name} without required "${key}"`).toBe(false);
+      }
+    }
+  });
+
+  test("every schema property is accepted by its DTO and no exercised key is undocumented", () => {
+    for (const name of CATALOG_TOOL_NAMES) {
+      const { validInputs } = PARITY[name];
+      const exercised = new Set(validInputs.flatMap((input) => Object.keys(input)));
+      const documented = new Set(documentedKeys(name));
+      // Every documented property is exercised (and therefore accepted) by a
+      // valid input...
+      for (const key of documented) {
+        expect(exercised.has(key), `${name}.${key} documented but never accepted`).toBe(true);
+      }
+      // ...and no valid input relies on a key the schema does not document.
+      for (const key of exercised) {
+        expect(documented.has(key), `${name}.${key} accepted but undocumented`).toBe(true);
+      }
+    }
+  });
+
+  test("unknown keys are rejected on strict tools and stripped on list_secrets, matching the registry policy", () => {
+    for (const name of CATALOG_TOOL_NAMES) {
+      const { dto, validInputs } = PARITY[name];
+      const contract = contractFor(name);
+      const probe = { ...validInputs[0], zzzUnknownProbe: 1 };
+      const result = dto.validate(probe);
+      if (contract.unknownKeys === "reject") {
+        expect(result.ok, `${name} must reject unknown keys`).toBe(false);
+        if (!result.ok) {
+          expect(result.issues[0]?.code, name).toBe("unknownKey");
+        }
+      } else {
+        // list_secrets: the documented lenient stripping policy.
+        expect(result.ok, `${name} must strip unknown keys`).toBe(true);
+        if (result.ok) {
+          expect("zzzUnknownProbe" in (result.value as Record<string, unknown>), name).toBe(false);
+        }
+      }
+    }
+    // The matrix itself: exactly one lenient tool, everything else strict.
+    const lenient = CATALOG_TOOL_NAMES.filter((name) => contractFor(name).unknownKeys !== "reject");
+    expect(lenient).toEqual(["list_secrets"]);
+  });
+
+  test("strict DTOs accept no key outside their own schema (cross-catalog probe)", () => {
+    for (const name of CATALOG_TOOL_NAMES) {
+      const contract = contractFor(name);
+      if (contract.unknownKeys !== "reject") continue; // list_secrets strips; probed above
+      const { dto, validInputs } = PARITY[name];
+      const documented = new Set(documentedKeys(name));
+      for (const key of PROBE_UNIVERSE) {
+        if (documented.has(key)) continue;
+        const result = dto.validate({ ...validInputs[0], [key]: "probe" });
+        expect(result.ok, `${name} must reject the foreign key "${key}"`).toBe(false);
+        if (!result.ok) {
+          expect(
+            result.issues.some((issue) => issue.code === "unknownKey" && issue.path === key),
+            `${name} must reject "${key}" as an unknown key`,
+          ).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("list_secrets keeps its documented leniency: integers pass through, non-integers drop, server owns the clamp", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.list_secrets;
+    // The schema still ADVERTISES the strict shape (additionalProperties:
+    // false, 1..MAX bounds) — the leniency is intentional and documented in
+    // the contract note, not enforced by tightening the DTO.
+    expect(contract.inputSchema.additionalProperties).toBe(false);
+    expect(contract.unknownKeys).toBe("strip");
+    expect(contract.outOfRange).toBe("passthrough");
+    expect(contract.note).toContain("Intentional leniency");
+
+    const limit = contract.inputSchema.properties?.limit as Record<string, unknown>;
+    const offset = contract.inputSchema.properties?.offset as Record<string, unknown>;
+    expect(limit.minimum).toBe(1);
+    expect(limit.maximum).toBe(MAX_LIST_ENTRIES);
+    expect(offset.minimum).toBe(0);
+
+    // Integers — including out-of-range ones — pass through untouched (the
+    // SERVER clamps limit into 1..MAX_LIST_ENTRIES and offset to >= 0).
+    for (const input of [{ limit: 0 }, { limit: MAX_LIST_ENTRIES + 1000 }, { offset: -5 }]) {
+      const result = ListPagingDto.validate(input);
+      expect(result.ok, JSON.stringify(input)).toBe(true);
+      if (result.ok) expect(result.value).toEqual(input);
+    }
+    // Non-integers are dropped (@OmitWhen), never an error.
+    for (const input of [{ limit: 1.5 }, { limit: "5" }, { offset: Number.NaN }]) {
+      const result = ListPagingDto.validate(input);
+      expect(result.ok, JSON.stringify(input)).toBe(true);
+      if (result.ok) expect(result.value).toEqual({});
+    }
+  });
+
+  test("sudo_exec wire bounds in the schema match SUDO_REQUEST_LIMITS and the DTO rejects outside them", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.sudo_exec;
+    const timeoutMs = contract.inputSchema.properties?.timeoutMs as Record<string, unknown>;
+    expect(timeoutMs.minimum).toBe(SUDO_REQUEST_LIMITS.minTimeoutMs);
+    expect(timeoutMs.maximum).toBe(SUDO_REQUEST_LIMITS.maxTimeoutMs);
+    expect(contract.unknownKeys).toBe("reject");
+    expect(contract.outOfRange).toBe("reject");
+
+    const valid = { command: "id", reason: "check" };
+    // Wire out-of-range: rejected at the DTO (the host-budget clamp inside
+    // the wire bounds is covered in sudo.test.ts).
+    for (const timeoutMs of [
+      SUDO_REQUEST_LIMITS.minTimeoutMs - 1,
+      SUDO_REQUEST_LIMITS.maxTimeoutMs + 1,
+      1500.5,
+    ]) {
+      const result = SudoExecInputDto.validate({ ...valid, timeoutMs });
+      expect(result.ok, `timeoutMs ${timeoutMs}`).toBe(false);
+    }
+    // The wire bounds themselves are accepted.
+    for (const timeoutMs of [SUDO_REQUEST_LIMITS.minTimeoutMs, SUDO_REQUEST_LIMITS.maxTimeoutMs]) {
+      const result = SudoExecInputDto.validate({ ...valid, timeoutMs });
+      expect(result.ok, `timeoutMs ${timeoutMs}`).toBe(true);
+    }
+  });
+
+  test("browser_snapshot maxDepth bounds in the schema match MAX_SNAPSHOT_DEPTH and the DTO policy", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.browser_snapshot;
+    const maxDepth = contract.inputSchema.properties?.maxDepth as Record<string, unknown>;
+    expect(maxDepth.minimum).toBe(1);
+    expect(maxDepth.maximum).toBe(MAX_SNAPSHOT_DEPTH);
+
+    for (const value of [0, MAX_SNAPSHOT_DEPTH + 1, 1.5]) {
+      const result = SnapshotDto.validate({ sessionId: "s1", maxDepth: value });
+      expect(result.ok, `maxDepth ${value}`).toBe(false);
+    }
+    for (const value of [1, MAX_SNAPSHOT_DEPTH]) {
+      const result = SnapshotDto.validate({ sessionId: "s1", maxDepth: value });
+      expect(result.ok, `maxDepth ${value}`).toBe(true);
+    }
+  });
+
+  test("inject_secret env stays an open string map while the tool itself stays strict", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.inject_secret;
+    const env = contract.inputSchema.properties?.env as Record<string, unknown>;
+    // The env map is the one intentionally open object in the catalog.
+    expect(env.additionalProperties).toEqual({ type: "string" });
+    expect(contract.inputSchema.additionalProperties).toBe(false);
+
+    // Arbitrary env var names and field values are accepted by the DTO (the
+    // Hub owns the env-name policy and the map limit).
+    const result = InjectInputDto.validate({
+      key: "my_token",
+      env: { WEIRD_name_9: "anything", X: "y" },
+      command: "sh",
+    });
+    expect(result.ok).toBe(true);
+    // ...but an unknown TOP-LEVEL key is still rejected.
+    const strict = InjectInputDto.validate({
+      key: "my_token",
+      env: { A: "value" },
+      command: "sh",
+      zzzUnknownProbe: 1,
+    });
+    expect(strict.ok).toBe(false);
   });
 });
