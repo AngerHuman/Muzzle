@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [0.9.13](https://github.com/AngerHuman/Muzzle/compare/v0.9.12...v0.9.13) (2026-12-26)
+
+
+### Bug Fixes
+
+* **browser:** log safe snapshot, screenshot and batch telemetry in ops_log ([fba1ffa](https://github.com/AngerHuman/Muzzle/commit/fba1ffa86b814b7ca343ec3955192f90b00f9496))
+* **browser:** log safe snapshot, screenshot and batch telemetry in ops_log ([1ad5148](https://github.com/AngerHuman/Muzzle/commit/1ad5148d0a7fb7a82a3806d8f9c743b7677b0117))
+* **logs:** tag harness and test traffic on ops_log via traffic_tag ([05dfb99](https://github.com/AngerHuman/Muzzle/commit/05dfb9952261ebec4abe12c59cf3347f115f435f))
+* **logs:** tag harness and test traffic on ops_log via traffic_tag ([75c9763](https://github.com/AngerHuman/Muzzle/commit/75c97632d75cc8e174bc9d38934a87dfc0c89d0b))
+* **tools:** refine browser tool descriptions and default navigate to compact snapshot ([5095488](https://github.com/AngerHuman/Muzzle/commit/5095488130334cb8e12abfeb0b77f7b3e528c9ca))
+* **tools:** refine browser tool descriptions and default navigate to compact snapshot ([c26e03e](https://github.com/AngerHuman/Muzzle/commit/c26e03e56d9c7c57e8ef2126f291692273a4038e))
+
 ## [0.9.12](https://github.com/AngerHuman/Muzzle/compare/v0.9.11...v0.9.12) (2026-12-26)
 
 
