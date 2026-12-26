@@ -9,6 +9,7 @@ import {
 } from "@muzzle/validator";
 import { FIELD_MESSAGE } from "../api";
 import { Tool } from ".";
+import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 const KEY_MESSAGE = `muzzle: key must be 1–${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
@@ -19,9 +20,9 @@ const KEY_MESSAGE = `muzzle: key must be 1–${MAX_KEY_LENGTH} chars of letters,
  * `field` must fail loudly rather than silently changing which secret field
  * is revealed. `field` stays optional (text/note secrets reveal their single
  * `value` field without it); the Hub owns which fields a typed secret
- * actually has.
+ * actually has. Exported for the catalog parity tests (catalog.test.ts).
  */
-class GetPlainSecretInputDto extends Validator {
+export class GetPlainSecretInputDto extends Validator {
   @Matches(KEY_RE, KEY_MESSAGE)
   @IsString(KEY_MESSAGE)
   key: string;
@@ -51,22 +52,9 @@ export class GetPlainSecretTool extends Tool {
     "login and card secrets require an explicit `field` (see list_secrets for the field names). " +
     "To use a value in a command without passing it as an argument, prefer inject_secret, which " +
     "injects fields into environment variables and redacts them from the command output.";
-  inputSchema = {
-    type: "object",
-    properties: {
-      key: {
-        type: "string",
-        description: "Key of the secret to get",
-      },
-      field: {
-        type: "string",
-        description:
-          'Field of a typed secret (e.g. "username", "password" for a login; "number" for a card); required for login/card secrets, omit for text/note',
-      },
-    },
-    required: ["key"],
-    additionalProperties: false,
-  };
+  // The advertised schema is owned by the contract registry (F16); the DTO
+  // above remains the validation boundary (strict unknown-key rejection).
+  inputSchema = TOOL_SCHEMA_CONTRACTS.get_plain_secret.inputSchema;
 
   async execute(input: unknown) {
     const validated = GetPlainSecretInputDto.validate(input);

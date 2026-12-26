@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
+import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
 import { Api, type InjectResult, type SecretSummaryList } from "../api";
 import { InjectSecretTool } from "./inject";
 import { ListSecretsTool } from "./list";
@@ -305,6 +306,8 @@ describe("client tools", () => {
         "args must be an array of strings",
       ],
       [{ key: "my_token", env: { A: "value" }, command: "sh", cwd: 42 }, "cwd must be a string"],
+      // Strict unknown-key policy (F16 matrix): a typo'd key fails loudly.
+      [{ key: "my_token", env: { A: "value" }, command: "sh", extra: 1 }, 'Unknown key "extra"'],
       ["not-an-object", "arguments must be an object"],
     ] as const;
     for (const [input, message] of bad) {
@@ -346,6 +349,30 @@ describe("client tools", () => {
     // 0 and negatives are integers: they pass through (the server owns the bounds).
     await tool.execute({ limit: 0, offset: -1 });
     expect(recording.lastPaging).toEqual({ limit: 0, offset: -1 });
+
+    // Out-of-range integers also pass through untouched (F16 matrix): the
+    // SERVER clamps limit into 1..MAX_LIST_ENTRIES and offset to >= 0 — the
+    // server half of that policy is tested in
+    // server/src/features/secrets/service.test.ts ("list paging clamp").
+    await tool.execute({ limit: MAX_LIST_ENTRIES + 1000, offset: -3 });
+    expect(recording.lastPaging).toEqual({ limit: MAX_LIST_ENTRIES + 1000, offset: -3 });
+  });
+
+  test("inject_secret leaves the env-name policy to the Hub (open map exception, F16 matrix)", async () => {
+    // The client DTO accepts arbitrary env var names and values; the Hub owns
+    // the env-name policy, the field names and the map limit. A weird but
+    // harmless name reaches getForInject untouched and still gets redacted.
+    const tool = new InjectSecretTool(api);
+    const result = await tool.execute({
+      key: "my_token",
+      env: { WEIRD_name_9: "value" },
+      command: "sh",
+      args: ["-c", 'printf %s "$WEIRD_name_9"'],
+    });
+
+    expect(api.lastInjectEnv).toEqual({ WEIRD_name_9: "value" });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("[REDACTED]");
   });
 
   test("inject_secret redacts the longest sensitive value first", async () => {

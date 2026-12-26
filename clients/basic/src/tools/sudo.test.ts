@@ -658,6 +658,8 @@ describe("SudoExecTool", () => {
       ],
       [{ ...VALID_INPUT, args: ["ok", "nu\0l"] }, "args[1] must not contain NUL"],
       [{ ...VALID_INPUT, cwd: null }, "cwd must be a string"],
+      // Strict unknown-key policy (F16 matrix): a typo'd key fails loudly.
+      [{ ...VALID_INPUT, extra: 1 }, 'Unknown key "extra"'],
       ["not-an-object", "arguments must be an object"],
       [["id"], "arguments must be an object"],
       [null, "arguments must be an object"],
