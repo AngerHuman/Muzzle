@@ -123,8 +123,12 @@ describe("exclave WebSocket", () => {
   });
 
   test("idle exclaves are closed with 4408 and heartbeat_timeout", async () => {
+    // The matrix must be coherent: the session timeout has to stay above the
+    // heartbeat (the config floors it at heartbeat + 1 and the tunnel kernel
+    // rejects deadWindowMs <= heartbeatMs), so the old 30 s/200 ms pairing —
+    // timeout far below the heartbeat — is no longer constructible.
     const short = await makeTestServer({
-      heartbeatIntervalMs: 30_000,
+      heartbeatIntervalMs: 50,
       sessionTimeoutMs: 200,
     });
 

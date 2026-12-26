@@ -198,6 +198,41 @@ describe("configuration", () => {
     expect(equal.sessionStaleMs).toBe(5_001);
   });
 
+  test("sessionTimeoutMs defaults to 90 s and never drops below heartbeat + 1", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.heartbeatIntervalMs).toBe(30_000);
+    expect(defaults.sessionTimeoutMs).toBe(90_000);
+
+    const below = loadConfig(
+      {},
+      { MUZZLE_SESSION_HEARTBEAT_MS: "5000", MUZZLE_SESSION_TIMEOUT_MS: "1000" },
+    );
+    expect(below.sessionTimeoutMs).toBe(5_001);
+
+    const equal = loadConfig(
+      {},
+      { MUZZLE_SESSION_HEARTBEAT_MS: "5000", MUZZLE_SESSION_TIMEOUT_MS: "5000" },
+    );
+    expect(equal.sessionTimeoutMs).toBe(5_001);
+
+    const above = loadConfig(
+      {},
+      { MUZZLE_SESSION_HEARTBEAT_MS: "5000", MUZZLE_SESSION_TIMEOUT_MS: "7000" },
+    );
+    expect(above.sessionTimeoutMs).toBe(7000);
+
+    // A raised heartbeat floors even the default timeout.
+    const raisedHeartbeat = loadConfig({}, { MUZZLE_SESSION_HEARTBEAT_MS: "120000" });
+    expect(raisedHeartbeat.sessionTimeoutMs).toBe(120_001);
+
+    const invalid = loadConfig({}, { MUZZLE_SESSION_TIMEOUT_MS: "nope" });
+    expect(invalid.sessionTimeoutMs).toBe(90_000);
+
+    // Overrides keep winning verbatim, exactly like the stale window.
+    const override = loadConfig({ sessionTimeoutMs: 123 }, { MUZZLE_SESSION_TIMEOUT_MS: "9000" });
+    expect(override.sessionTimeoutMs).toBe(123);
+  });
+
   test("opsMaxConcurrent defaults to 4 and reads MUZZLE_OPS_MAX_CONCURRENT", () => {
     expect(loadConfig({}, {}).opsMaxConcurrent).toBe(4);
 
@@ -355,9 +390,16 @@ describe("configuration", () => {
 
     // Number() quirks the DTO coercion keeps: surrounding whitespace and
     // exponent notation still parse, exactly like the old handwritten parser.
+    // The heartbeat is pinned low so the session-timeout floor (heartbeat + 1)
+    // does not clamp the hex value under test.
     const quirky = loadConfig(
       {},
-      { API_PORT: " 9090 ", MUZZLE_OPS_LIMIT: "1e1", MUZZLE_SESSION_TIMEOUT_MS: "0x10" },
+      {
+        API_PORT: " 9090 ",
+        MUZZLE_OPS_LIMIT: "1e1",
+        MUZZLE_SESSION_HEARTBEAT_MS: "5",
+        MUZZLE_SESSION_TIMEOUT_MS: "0x10",
+      },
     );
     expect(quirky.port).toBe(9090);
     expect(quirky.opsLimit).toBe(10);

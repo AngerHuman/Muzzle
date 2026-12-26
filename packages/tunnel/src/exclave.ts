@@ -37,7 +37,7 @@ import type {
   Welcome,
   WriterOptions,
 } from "./types";
-import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from "./types";
+import { DEFAULT_HANDSHAKE_TIMEOUT_MS, deriveDeadWindowMs } from "./types";
 
 /** One dialed transport connection plus the host-side way to attach kernel hooks. */
 export interface ConnectedSocket {
@@ -387,6 +387,16 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
               break readLoop;
             }
             quietly(() => handlers.onWelcome?.(msg, gen));
+            // The kernel ran on the initial fallback timing until now; the
+            // negotiated heartbeat re-arms the keepalive/dead-window timers.
+            // This cannot throw: `msg` is schema-validated at decode
+            // (heartbeatMs is a positive int) and the session options were
+            // validated when the tunnel was created, while
+            // `deriveDeadWindowMs` floors the window above the heartbeat.
+            tunnel.reconfigureTiming({
+              heartbeatMs: msg.heartbeatMs,
+              deadWindowMs: deriveDeadWindowMs(msg.heartbeatMs, options.deadWindowMs),
+            });
             let attest: Attest;
             try {
               attest = await options.buildAttest(msg);

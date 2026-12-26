@@ -65,6 +65,10 @@ class FakeTunnel implements Tunnel {
     return emptyMessages();
   }
 
+  reconfigureTiming(_timing: { heartbeatMs?: number; deadWindowMs?: number }): void {
+    // The fake kernel records sends only; timing reconfiguration is a no-op.
+  }
+
   close(code: TunnelCloseCode, reason: string): void {
     if (this.state === "closed") return;
     this.state = "closed";

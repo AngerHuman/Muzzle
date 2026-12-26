@@ -1023,4 +1023,156 @@ describe("createExclaveSession", () => {
 
     await session.stop();
   });
+
+  test("30. the fallback runs until the welcome, then the negotiated heartbeat re-arms the kernel", async () => {
+    // Fallback heartbeat 60 s: no keepalive inbound may arrive before the
+    // welcome. The welcome negotiates 20 ms, so pongs (and thus
+    // lastActivityAt advances) must start right after it.
+    const { session, dialer } = makeRig({ heartbeatMs: 60_000 });
+    session.start();
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+    const attempt = attemptAt(dialer, 0);
+    await waitFor("hello sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.HELLO));
+    const tunnel = session.currentTunnel;
+    if (tunnel === null) throw new Error("no current tunnel");
+
+    const beforeWelcome = tunnel.lastActivityAt;
+    await sleep(80);
+    expect(tunnel.lastActivityAt).toBe(beforeWelcome); // the 60 s fallback never fired
+
+    const reconfigureCalls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
+    const original = tunnel.reconfigureTiming.bind(tunnel);
+    tunnel.reconfigureTiming = (timing) => {
+      reconfigureCalls.push(timing);
+      original(timing);
+    };
+
+    attempt.hub.send({ ...makeWelcome(), heartbeatMs: 20 });
+    await waitFor("attest sent", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.ATTEST),
+    );
+
+    // No explicit deadWindowMs option: the window derives as 3x the heartbeat.
+    expect(reconfigureCalls).toEqual([{ heartbeatMs: 20, deadWindowMs: 60 }]);
+
+    // The re-armed 20 ms heartbeat now produces inbound pongs.
+    const afterWelcome = tunnel.lastActivityAt;
+    await waitFor(
+      "pongs flow at the negotiated cadence",
+      () => tunnel.lastActivityAt > afterWelcome,
+      500,
+    );
+
+    await session.stop();
+  });
+
+  test("31. an explicit deadWindowMs is preserved and floored above the negotiated heartbeat", async () => {
+    const { session, dialer } = makeRig({ heartbeatMs: 60_000, deadWindowMs: 120_000 });
+    session.start();
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+    const attempt = attemptAt(dialer, 0);
+    await waitFor("hello sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.HELLO));
+    const tunnel = session.currentTunnel;
+    if (tunnel === null) throw new Error("no current tunnel");
+
+    const reconfigureCalls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
+    const original = tunnel.reconfigureTiming.bind(tunnel);
+    tunnel.reconfigureTiming = (timing) => {
+      reconfigureCalls.push(timing);
+      original(timing);
+    };
+
+    // The explicit 120 s window wins over the 3x derivation (60 ms).
+    attempt.hub.send({ ...makeWelcome(), heartbeatMs: 20 });
+    await waitFor("attest sent", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.ATTEST),
+    );
+    expect(reconfigureCalls).toEqual([{ heartbeatMs: 20, deadWindowMs: 120_000 }]);
+
+    await session.stop();
+
+    // A negotiated heartbeat above the explicit window floors the window at
+    // heartbeat + 1 instead of dropping healthy peers between pings.
+    const rig2 = makeRig({ heartbeatMs: 60_000, deadWindowMs: 120_000 });
+    rig2.session.start();
+    await waitFor("second dial attempt", () => rig2.dialer.attempts.length === 1);
+    const attempt2 = attemptAt(rig2.dialer, 0);
+    await waitFor("second hello sent", () =>
+      attempt2.received.some((m) => m.type === MESSAGE_TYPE.HELLO),
+    );
+    const tunnel2 = rig2.session.currentTunnel;
+    if (tunnel2 === null) throw new Error("no current tunnel");
+    const calls2: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
+    const original2 = tunnel2.reconfigureTiming.bind(tunnel2);
+    tunnel2.reconfigureTiming = (timing) => {
+      calls2.push(timing);
+      original2(timing);
+    };
+    attempt2.hub.send({ ...makeWelcome(), heartbeatMs: 200_000 });
+    await waitFor("second attest sent", () =>
+      attempt2.received.some((m) => m.type === MESSAGE_TYPE.ATTEST),
+    );
+    expect(calls2).toEqual([{ heartbeatMs: 200_000, deadWindowMs: 200_001 }]);
+
+    await rig2.session.stop();
+  });
+
+  test("32. a reconnect starts from the fallback and applies the new negotiated value", async () => {
+    const { session, dialer } = makeRig({
+      heartbeatMs: 60_000,
+      reconnect: { nextDelayMs: () => 0 },
+    });
+    session.start();
+    const first = await connectToReady(session, dialer);
+    const tunnel1 = session.currentTunnel;
+    if (tunnel1 === null) throw new Error("no current tunnel");
+
+    first.hub.close(1000, "hub shutdown");
+
+    await waitFor("second attempt", () => dialer.attempts.length === 2);
+    await waitFor(
+      "second tunnel",
+      () => session.currentTunnel !== null && session.currentTunnel !== tunnel1,
+    );
+    const tunnel2 = session.currentTunnel;
+    if (tunnel2 === null) throw new Error("no current tunnel on attempt 2");
+
+    const calls2: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
+    const original2 = tunnel2.reconfigureTiming.bind(tunnel2);
+    tunnel2.reconfigureTiming = (timing) => {
+      calls2.push(timing);
+      original2(timing);
+    };
+
+    const attempt2 = attemptAt(dialer, 1);
+    await waitFor("second hello sent", () =>
+      attempt2.received.some((m) => m.type === MESSAGE_TYPE.HELLO),
+    );
+    // Before the welcome the fresh tunnel runs on the fallback: no call yet.
+    expect(calls2).toHaveLength(0);
+
+    attempt2.hub.send({ ...makeWelcome(), heartbeatMs: 25_000 });
+    await waitFor("second attest sent", () =>
+      attempt2.received.some((m) => m.type === MESSAGE_TYPE.ATTEST),
+    );
+    expect(calls2).toEqual([{ heartbeatMs: 25_000, deadWindowMs: 75_000 }]);
+
+    await session.stop();
+  });
+
+  test("33. an invalid timing option fails the attempt instead of arming a broken window", async () => {
+    const { session, calls } = makeRig({
+      heartbeatMs: 100,
+      deadWindowMs: 50,
+      reconnect: { nextDelayMs: () => null },
+    });
+    session.start();
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(1006);
+    expect(calls.disconnected[0]?.info.reason).toContain("deadWindowMs");
+
+    await session.stop();
+  });
 });
