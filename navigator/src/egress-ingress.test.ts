@@ -14,8 +14,9 @@
  * 409, revoked/grant_expired 410, pool_full 429, bad_request 400), body
  * framing / method / path rejections, CONNECT negotiation success + error
  * mapping, stale-socket retry (bounded), pre-TLS / pre-auth / header-timeout
- * fail-closed caps, grant expiry timer, revoke + tombstone semantics, boot-id
- * staleness and stop() teardown.
+ * fail-closed caps derived from the canonical connection registry
+ * (egress/conn-registry.ts), grant expiry timer, revoke + tombstone semantics,
+ * boot-id staleness and stop() teardown.
  */
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -40,6 +41,7 @@ import {
   isIngressHost,
   parseConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
+import { IngressConnRegistry } from "./egress/conn-registry";
 import {
   EgressIngress,
   type EgressIngressOptions,
@@ -614,6 +616,75 @@ describe.skipIf(!hasOpenssl)("fail-closed connection caps and timeouts", () => {
       await ing.stop();
     }
   }, 10_000);
+
+  test("a TLS handshake moves a connection from the pre-TLS count to the pre-auth count", async () => {
+    const ing = makeIngress({ phase1HeadersTimeoutMs: 10_000 });
+    const port = await ing.start();
+    try {
+      // Hold one raw connection pre-TLS (no handshake bytes are sent).
+      const held = rawConnect(port);
+      await waitFor(() => ing.preTlsCount === 1, "preTlsCount 1");
+      expect(ing.preAuthCount).toBe(0);
+
+      // A second connection completes the handshake: it leaves the pre-TLS
+      // count and enters the pre-auth count; the held raw connection stays.
+      const sock = await dial(port);
+      await waitFor(
+        () => ing.preTlsCount === 1 && ing.preAuthCount === 1,
+        "one pre-TLS + one pre-auth",
+      );
+
+      // Phase-1 auth moves the dialed connection out of pre-auth (READY pool).
+      ing.registerSession(sessionConfig({ sessionId: "bs_tls_transition" }));
+      const reader = new SockReader(sock);
+      const res = await readPhase1Response(
+        sock,
+        reader,
+        readyRequest({ headers: { [EGRESS_HEADER_SESSION_ID]: "bs_tls_transition" } }),
+      );
+      expect(res.status).toBe(101);
+      await waitFor(() => ing.preAuthCount === 0, "preAuthCount 0 after READY auth");
+      expect(ing.preTlsCount).toBe(1);
+
+      // Closing both sockets leaves every derived count at 0.
+      sock.destroy();
+      held.destroy();
+      await waitFor(
+        () => ing.preTlsCount === 0 && ing.preAuthCount === 0,
+        "all counts 0 after close",
+      );
+    } finally {
+      await ing.stop();
+    }
+  }, 10_000);
+
+  test("a raw socket closed during the TLS handshake releases its pre-TLS slot exactly once", async () => {
+    const ing = makeIngress({ maxPreTlsConnsGlobal: 1, tlsHandshakeTimeoutMs: 10_000 });
+    const port = await ing.start();
+    try {
+      // The client connects, sends a partial TLS record and destroys
+      // mid-handshake: the server-side book is still in the pre-TLS phase.
+      const first = rawConnect(port);
+      await waitFor(() => ing.preTlsCount === 1, "preTlsCount 1");
+      first.write(Buffer.from([0x16, 0x03, 0x01, 0x00, 0x2f]));
+      first.destroy();
+      await waitFor(() => ing.preTlsCount === 0, "preTlsCount back to 0");
+      expect(ing.preAuthCount).toBe(0);
+
+      // The slot was released exactly once (no double-decrement, no stuck
+      // count): under a cap of 1 a new raw connection is accepted again...
+      const second = rawConnect(port);
+      await waitFor(() => ing.preTlsCount === 1, "pre-TLS slot reusable");
+      // ...and a third is still refused while the second holds the slot.
+      const third = rawConnect(port);
+      await waitClose(third);
+      expect(ing.preTlsCount).toBe(1);
+      second.destroy();
+      await waitFor(() => ing.preTlsCount === 0, "preTlsCount 0 again");
+    } finally {
+      await ing.stop();
+    }
+  }, 10_000);
 });
 
 describe.skipIf(!hasOpenssl)("phase 2: CONNECT negotiation", () => {
@@ -1097,6 +1168,83 @@ describe.skipIf(!hasOpenssl)("session lifecycle: revoke, expiry, boot ids, stop"
     });
     expect(refused).toBe(true);
   }, 10_000);
+});
+
+describe("IngressConnRegistry (canonical iterable connection books)", () => {
+  test("derives the pre-TLS/pre-auth counts by iterating the canonical book set", () => {
+    const registry = new IngressConnRegistry();
+    const bookA = registry.trackRaw(new net.Socket());
+    const bookB = registry.trackRaw(new net.Socket());
+    expect(registry.preTlsCount).toBe(2);
+    expect(registry.preAuthCount).toBe(0);
+
+    registry.transition(bookA, "pre-auth");
+    expect(registry.preTlsCount).toBe(1);
+    expect(registry.preAuthCount).toBe(1);
+
+    registry.transition(bookA, "ready");
+    registry.transition(bookB, "stream");
+    expect(registry.preTlsCount).toBe(0);
+    expect(registry.preAuthCount).toBe(0);
+    expect(registry.size).toBe(2);
+  });
+
+  test("maps the raw and wrapped TLS sockets to the same book and finishes on the last release", () => {
+    const registry = new IngressConnRegistry();
+    const raw = new net.Socket();
+    const wrapped = new net.Socket();
+    const book = registry.trackRaw(raw);
+    registry.attachTls(book, wrapped);
+    expect(registry.lookup(raw)).toBe(book);
+    expect(registry.lookup(wrapped)).toBe(book);
+
+    registry.releaseSocket(raw);
+    // One socket still live: the book stays canonical and counted.
+    expect(registry.preTlsCount).toBe(1);
+    expect(registry.lookup(wrapped)).toBe(book);
+
+    registry.releaseSocket(wrapped);
+    expect(registry.preTlsCount).toBe(0);
+    expect(registry.lookup(wrapped)).toBeUndefined();
+    expect(registry.size).toBe(0);
+
+    // Idempotent: repeated releases/finishes are no-ops (no double decrement).
+    registry.releaseSocket(raw);
+    registry.releaseSocket(wrapped);
+    registry.finishBook(book);
+    expect(registry.preTlsCount).toBe(0);
+    expect(registry.size).toBe(0);
+  });
+
+  test("finishBook clears the phase-1 timer and drops the book from the counts", async () => {
+    const registry = new IngressConnRegistry();
+    const book = registry.trackRaw(new net.Socket());
+    registry.transition(book, "pre-auth");
+    let fired = false;
+    book.phase1Timer = setTimeout(() => {
+      fired = true;
+    }, 10);
+    registry.finishBook(book);
+    expect(book.phase1Timer).toBeNull();
+    expect(registry.preAuthCount).toBe(0);
+    // The cleared timer never fires.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fired).toBe(false);
+  });
+
+  test("destroyAll destroys every live socket (the stop() allConns cleanup)", () => {
+    const registry = new IngressConnRegistry();
+    const rawA = new net.Socket();
+    const rawB = new net.Socket();
+    const wrappedB = new net.Socket();
+    registry.trackRaw(rawA);
+    const bookB = registry.trackRaw(rawB);
+    registry.attachTls(bookB, wrappedB);
+    registry.destroyAll();
+    expect(rawA.destroyed).toBe(true);
+    expect(rawB.destroyed).toBe(true);
+    expect(wrappedB.destroyed).toBe(true);
+  });
 });
 
 describe("reasonPhrase", () => {
