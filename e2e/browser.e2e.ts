@@ -2536,3 +2536,85 @@ test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and red
     await waitForTunnelDown(sid, 60_000);
   }
 });
+
+// ---------------------------------------------------------------------------
+// F05: per-method op deadlines, structured op_timeout and the retry contract
+// ---------------------------------------------------------------------------
+
+test("F05a: a long browser.open succeeds under its matrix deadline", async () => {
+  // callOp now carries the per-method matrix client deadline (180 s for
+  // browser.open; the Hub clamps it to its enforced 170 s cap) instead of
+  // the old fixed 60 s — a cold Camoucat launch is never cut off by a
+  // deadline shorter than the Hub's own open wait.
+  const open = await callOp(ctx.conn, "browser.open", {});
+  ctx.opResponses.push(open.raw);
+  expect(open.ok).toBe(true);
+  const sessionId = open.result?.sessionId as string;
+  expect(typeof sessionId).toBe("string");
+
+  const close = await callOp(ctx.conn, "browser.close", { sessionId });
+  ctx.opResponses.push(close.raw);
+  expect(close.ok).toBe(true);
+});
+
+test("F05b: an explicit short-deadline op answers one structured op_timeout without hanging", async () => {
+  const open = await callOp(ctx.conn, "browser.open", {});
+  ctx.opResponses.push(open.raw);
+  expect(open.ok).toBe(true);
+  const sessionId = open.result?.sessionId as string;
+  try {
+    // A navigator round-trip (TLS + Playwright capture) cannot complete
+    // inside 10 ms, and the Hub arms its deadline timer BEFORE dispatching
+    // the handler — so the enforced deadline is guaranteed to fire first.
+    // The Hub aborts the in-flight work and answers ONE structured
+    // op_timeout error; the wait derives from the deadline (+ a small
+    // transport allowance), so the call cannot hang.
+    const startedAt = Date.now();
+    const slow = await callOp(ctx.conn, "browser.screenshot", { sessionId }, { deadlineMs: 10 });
+    ctx.opResponses.push(slow.raw);
+    expect(slow.ok).toBe(false);
+    expect(slow.code).toBe("op_timeout");
+    expect(Date.now() - startedAt).toBeLessThan(20_000);
+
+    // The aborted in-flight capture did not poison the session: a follow-up
+    // read-only op on the same session still succeeds. (The no-double-response
+    // guarantee itself is unit-tested in server ports-v2.test.ts.)
+    const late = await callOp(ctx.conn, "browser.snapshot", { sessionId });
+    ctx.opResponses.push(late.raw);
+    expect(late.ok).toBe(true);
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId });
+    ctx.opResponses.push(close.raw);
+  }
+});
+
+test("F05c: a safe read-only op retried with the same idempotencyKey after a short-deadline timeout succeeds", async () => {
+  const open = await callOp(ctx.conn, "browser.open", {});
+  ctx.opResponses.push(open.raw);
+  expect(open.ok).toBe(true);
+  const sessionId = open.result?.sessionId as string;
+  try {
+    const idempotencyKey = "f05-retry-1";
+    // First attempt: short deadline → structured op_timeout (browser.snapshot
+    // is read-only and retryable per the matrix).
+    const first = await callOp(
+      ctx.conn,
+      "browser.snapshot",
+      { sessionId },
+      { deadlineMs: 10, idempotencyKey },
+    );
+    ctx.opResponses.push(first.raw);
+    expect(first.ok).toBe(false);
+    expect(first.code).toBe("op_timeout");
+
+    // Explicit retry with the SAME idempotencyKey and the matrix default
+    // deadline: the read-only op is safe to re-run and succeeds.
+    const retry = await callOp(ctx.conn, "browser.snapshot", { sessionId }, { idempotencyKey });
+    ctx.opResponses.push(retry.raw);
+    expect(retry.ok).toBe(true);
+    expect(typeof retry.result?.snapshot).toBe("string");
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId });
+    ctx.opResponses.push(close.raw);
+  }
+});

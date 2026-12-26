@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isRecord } from "@muzzle/protocol/guards";
+import { opClientDeadlineMs } from "@muzzle/protocol/op-deadlines";
 import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import {
   Attest,
@@ -38,6 +39,9 @@ import {
   type WireMessage,
 } from "@muzzle/wire";
 import { HUB, HUB_PORT, HUB_TCP_PORT, repoRoot, sleep, TARGET_PASSWORD } from "./stack";
+
+/** F05: re-exported so e2e cases classify retries without a second import. */
+export { isRetryableOp, opClientDeadlineMs, opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
 
 let token = "";
 
@@ -270,16 +274,55 @@ export interface OpReply {
   raw: string;
 }
 
+/**
+ * F05: small transport allowance added on top of an op's deadline when
+ * waiting for its answer frame — the wire round-trip itself (encode, TLS,
+ * Hub dispatch) must not eat into the op's own budget.
+ */
+const WIRE_TRANSPORT_ALLOWANCE_MS = 5_000;
+
+export interface CallOpOptions {
+  /**
+   * F05: explicit op deadline override (ms). Absent → the per-method matrix
+   * client deadline (`opClientDeadlineMs`). The Hub clamps it to its own
+   * enforced cap server-side and answers one structured `op_timeout` error
+   * when the deadline fires.
+   */
+  deadlineMs?: number;
+  /**
+   * F05: idempotency key riding the op — makes a safe retry of a read-only
+   * op EXPLICIT (the Hub can dedupe it). Never makes a non-idempotent op
+   * safe to retry.
+   */
+  idempotencyKey?: string;
+}
+
+/**
+ * One op round-trip on the wire. F05: the op carries the per-method matrix
+ * deadline (or the explicit override) and the wait for its answer derives
+ * from that same deadline plus a small transport allowance — never a fixed
+ * timeout that could cut off a long browser.open or hang on a short one.
+ */
 export async function callOp(
   conn: WireConn,
   method: string,
   params: Record<string, unknown> = {},
+  options: CallOpOptions = {},
 ): Promise<OpReply> {
   const opId = opIdCounter++;
-  conn.send(Op.build({ opId, method, params, deadlineMs: 60_000 }));
+  const deadlineMs = options.deadlineMs ?? opClientDeadlineMs(method);
+  conn.send(
+    Op.build({
+      opId,
+      method,
+      params,
+      deadlineMs,
+      ...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
+    }),
+  );
   const frame = await conn.waitFor(
     (m): m is OpResult | ErrorMessage => isOpAnswer(m) && m.opId === opId,
-    60_000,
+    deadlineMs + WIRE_TRANSPORT_ALLOWANCE_MS,
   );
   const raw = JSON.stringify(frame);
   if (frame instanceof OpResult) {
