@@ -44,6 +44,10 @@ const INGRESS_HOST = "navigator.test";
 const INGRESS_PORT = 9444;
 const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw=="];
 
+/** The fake navigator's default snapshot body (browser-helpers.ts) and its UTF-8 byte length. */
+const FAKE_SNAPSHOT_TEXT = '- heading "Fake"\n- textbox "user" [ref=e1]';
+const FAKE_SNAPSHOT_BYTES = Buffer.byteLength(FAKE_SNAPSHOT_TEXT, "utf8");
+
 interface BrowserStack {
   ctx: TestContext;
   navigator: FakeNavigator;
@@ -698,10 +702,13 @@ describe("browser.act click_at (viewport coordinate click)", () => {
     expect(actRows).toHaveLength(1);
     expect(actRows[0]?.status).toBe("ok");
     expect(actRows[0]?.error_code).toBeNull();
-    // Metadata only: sessionId + action name — no x/y, no arbitrary keys.
+    // Metadata only: sessionId + action name + 0.9.13 batch telemetry — no
+    // x/y, no arbitrary keys.
     expect(JSON.parse(actRows[0]?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "click_at",
+      isBatched: false,
+      batchLen: 1,
     });
     // The coordinates appear nowhere in any audit row.
     for (const row of rows) {
@@ -1306,12 +1313,22 @@ describe("audit policy", () => {
     // body and the click's ref never reach the rows.
     const snapshotRow = rows.find((r) => r.method === "browser.snapshot");
     expect(snapshotRow?.status).toBe("ok");
-    expect(JSON.parse(snapshotRow?.params ?? "{}")).toEqual({ sessionId: opened.sessionId });
+    expect(JSON.parse(snapshotRow?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      snapshot: {
+        attached: true,
+        bytes: FAKE_SNAPSHOT_BYTES,
+        modeEffective: "full",
+        delivery: "standalone",
+      },
+    });
     const actRow = rows.find((r) => r.method === "browser.act");
     expect(actRow?.status).toBe("ok");
     expect(JSON.parse(actRow?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "click",
+      isBatched: false,
+      batchLen: 1,
     });
     const serialized = JSON.stringify(rows);
     expect(serialized).not.toContain("heading");
@@ -1366,6 +1383,10 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
       "includeSnapshot",
       "snapshotMode",
       "includeScreenshot",
+      "isBatched",
+      "batchLen",
+      "snapshot",
+      "screenshot",
     ];
     for (const row of rows) {
       expect(row.status).toBe("ok");
@@ -1386,20 +1407,28 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     expect(JSON.parse(rows[0]?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "type",
+      isBatched: false,
+      batchLen: 1,
     });
     expect(JSON.parse(rows[1]?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "press",
+      isBatched: false,
+      batchLen: 1,
     });
     // Batch mode carries action names + count, never item payloads.
     expect(JSON.parse(rows[2]?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       actions: ["click", "fill", "press"],
       actionCount: 3,
+      isBatched: true,
+      batchLen: 3,
     });
     expect(JSON.parse(rows[3]?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "click_at",
+      isBatched: false,
+      batchLen: 1,
     });
     // No typed/keyed content anywhere in the serialized rows (these strings
     // cannot collide with the lowercase-hex session id).
@@ -1430,6 +1459,12 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
       sessionId: opened.sessionId,
       mode: "compact",
       maxDepth: 4,
+      snapshot: {
+        attached: true,
+        bytes: FAKE_SNAPSHOT_BYTES,
+        modeEffective: "compact",
+        delivery: "standalone",
+      },
     });
     // ...but the audit row never carries snapshot text/body/ARIA content.
     const serialized = JSON.stringify(rows);
@@ -1448,7 +1483,12 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     expect(allRows).toHaveLength(2);
     expect(allRows[1]?.status).toBe("err");
     expect(allRows[1]?.error_code).toBe("bad_request");
-    expect(JSON.parse(allRows[1]?.params ?? "{}")).toEqual({ sessionId: opened.sessionId });
+    // The invalid mode is omitted; the error row still carries the safe
+    // standalone snapshot telemetry (no modeEffective is derivable).
+    expect(JSON.parse(allRows[1]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      snapshot: { attached: false, delivery: "standalone" },
+    });
   });
 
   test("failed browser.act and browser.snapshot still record one row with error status/code", async () => {
@@ -1491,6 +1531,8 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     expect(JSON.parse(badActRow?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "click",
+      isBatched: false,
+      batchLen: 1,
     });
     expect(JSON.stringify(actRows)).not.toContain("arbitrary-s3cret-payload");
     expect(JSON.stringify(actRows)).not.toContain("bogus");
@@ -1500,15 +1542,19 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     expect(JSON.parse(navActRow?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "click",
+      isBatched: false,
+      batchLen: 1,
     });
 
     const snapshotRows = opsLogRows(stack, "browser.snapshot");
     expect(snapshotRows).toHaveLength(1);
     expect(snapshotRows[0]?.status).toBe("err");
     expect(snapshotRows[0]?.error_code).toBe("session_not_found");
+    // The error row still carries the safe modeEffective from the raw params.
     expect(JSON.parse(snapshotRows[0]?.params ?? "{}")).toEqual({
       sessionId: unknownId,
       mode: "full",
+      snapshot: { attached: false, modeEffective: "full", delivery: "standalone" },
     });
   });
 
@@ -1537,12 +1583,18 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     expect(actRows[0]?.error_code).toBe("bad_request");
     // Field-wise sanitization: the valid action name is kept, the malformed
     // sessionId is dropped.
-    expect(JSON.parse(actRows[0]?.params ?? "{}")).toEqual({ action: "click" });
+    expect(JSON.parse(actRows[0]?.params ?? "{}")).toEqual({
+      action: "click",
+      isBatched: false,
+      batchLen: 1,
+    });
     const snapshotRows = opsLogRows(stack, "browser.snapshot");
     expect(snapshotRows).toHaveLength(1);
     expect(snapshotRows[0]?.status).toBe("err");
     expect(snapshotRows[0]?.error_code).toBe("bad_request");
-    expect(JSON.parse(snapshotRows[0]?.params ?? "{}")).toEqual({});
+    expect(JSON.parse(snapshotRows[0]?.params ?? "{}")).toEqual({
+      snapshot: { attached: false, modeEffective: "full", delivery: "standalone" },
+    });
     // The malformed id never appears in any audit row.
     expect(JSON.stringify(actRows)).not.toContain(maliciousId);
     expect(JSON.stringify(snapshotRows)).not.toContain(maliciousId);
@@ -1573,6 +1625,9 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     expect(params.actionCount).toBe(100);
     expect(params.actions).toEqual(Array.from({ length: MAX_BATCH_ACTIONS }, () => "click"));
     expect(params.sessionId).toBe(opened.sessionId);
+    // 0.9.13: the batch telemetry caps batchLen at the same protocol limit.
+    expect(params.isBatched).toBe(true);
+    expect(params.batchLen).toBe(MAX_BATCH_ACTIONS);
   });
 
   test("browser.act records valid option flags and omits invalid ones", async () => {
@@ -1602,18 +1657,27 @@ describe("metadata-only act/snapshot audit rows (0.9.7)", () => {
     const rows = opsLogRows(stack, "browser.act");
     expect(rows).toHaveLength(2);
     expect(rows[0]?.status).toBe("ok");
+    // 0.9.13: the requested captures are recorded as metadata-only result
+    // telemetry (the fake navigator returned no capture fields, so both
+    // read attached=false with no omission reason).
     expect(JSON.parse(rows[0]?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "click",
       includeSnapshot: true,
       snapshotMode: "compact",
       includeScreenshot: true,
+      isBatched: false,
+      batchLen: 1,
+      snapshot: { attached: false, modeEffective: "compact", delivery: "inline" },
+      screenshot: { screenshotAttached: false, delivery: "inline" },
     });
     expect(rows[1]?.status).toBe("err");
     expect(rows[1]?.error_code).toBe("bad_request");
     expect(JSON.parse(rows[1]?.params ?? "{}")).toEqual({
       sessionId: opened.sessionId,
       action: "click",
+      isBatched: false,
+      batchLen: 1,
     });
   });
 });
@@ -2745,5 +2809,291 @@ describe("0.9.3 inline visual feedback (Hub contour)", () => {
     expect(third.type).toBe(MESSAGE_TYPE.RESULT);
     expect(third.result.screenshot).toMatchObject({ mimeType: "image/jpeg", bytes: 9 });
     expect(third.result.screenshotOmitted).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.13: safe browser result telemetry in the ops_log audit rows.
+// ---------------------------------------------------------------------------
+
+describe("0.9.13 browser result telemetry (ops_log audit rows)", () => {
+  const fakeShot = () => ({
+    imageBase64: Buffer.from("fake-jpeg").toString("base64"),
+    mimeType: "image/jpeg",
+    bytes: 9,
+  });
+
+  function lastParamsTruncated(stack: BrowserStack, method: string): number {
+    const row = stack.ctx.instance.db
+      .query("SELECT params_truncated FROM ops_log WHERE method = ? ORDER BY id DESC LIMIT 1")
+      .get(method) as { params_truncated: number } | null;
+    return row?.params_truncated ?? -1;
+  }
+
+  test("browser.navigate records inline snapshot telemetry and never the snapshot text", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const sentinelText = '- heading "S3cret-Sentinel"\n- textbox "user" [ref=e99]';
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      snapshot: sentinelText,
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshot).toBe(sentinelText);
+
+    const rows = opsLogRows(stack, "browser.navigate");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: true,
+      bytes: Buffer.byteLength(sentinelText, "utf8"),
+      modeEffective: "compact",
+      delivery: "inline",
+    });
+    // Zero leakage: the snapshot text and its sentinels never reach the row.
+    const serialized = JSON.stringify(params);
+    expect(serialized).not.toContain("S3cret-Sentinel");
+    expect(serialized).not.toContain("heading");
+    expect(serialized).not.toContain("textbox");
+    expect(serialized).not.toContain("e99");
+    expect(lastParamsTruncated(stack, "browser.navigate")).toBe(0);
+  });
+
+  test("browser.navigate records the snapshot omission reason and the full default mode", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      snapshotOmitted: "snapshot_too_large",
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshotOmitted).toBe("snapshot_too_large");
+
+    const rows = opsLogRows(stack, "browser.navigate");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: false,
+      omitted: "snapshot_too_large",
+      modeEffective: "full",
+      delivery: "inline",
+    });
+  });
+
+  test("browser.navigate records inline screenshot telemetry with delivery, never base64", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      screenshot: fakeShot(),
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: true,
+      includeScreenshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.navigate");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    // Both captures rode the result: the snapshot object (the fake answer
+    // carries no snapshot fields, so attached=false) and the screenshot
+    // object with the 0.9.3 key names plus the 0.9.13 delivery key.
+    expect(params.snapshot).toEqual({
+      attached: false,
+      modeEffective: "full",
+      delivery: "inline",
+    });
+    expect(params.screenshot).toEqual({
+      screenshotAttached: true,
+      screenshotBytes: 9,
+      delivery: "inline",
+    });
+    expect(JSON.stringify(params)).not.toContain(fakeShot().imageBase64);
+    expect(JSON.stringify(params)).not.toContain("imageBase64");
+    expect(lastParamsTruncated(stack, "browser.navigate")).toBe(0);
+  });
+
+  test("browser.act records single vs batch telemetry with inline snapshot fields", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    const sentinelText = '- heading "S3cret-Sentinel"';
+    stack.navigator.actResult = { snapshot: sentinelText };
+    const single = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeSnapshot: true,
+    });
+    expect(single.type).toBe(MESSAGE_TYPE.RESULT);
+    const batch = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      actions: [
+        { action: "click", ref: "e1" },
+        { action: "press", ref: "e2", key: "Enter" },
+      ],
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    expect(batch.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.act");
+    expect(rows).toHaveLength(2);
+    const singleParams = JSON.parse(rows[0]?.params ?? "{}") as Record<string, unknown>;
+    expect(singleParams.isBatched).toBe(false);
+    expect(singleParams.batchLen).toBe(1);
+    expect(singleParams.snapshot).toEqual({
+      attached: true,
+      bytes: Buffer.byteLength(sentinelText, "utf8"),
+      modeEffective: "full",
+      delivery: "inline",
+    });
+    const batchParams = JSON.parse(rows[1]?.params ?? "{}") as Record<string, unknown>;
+    expect(batchParams.isBatched).toBe(true);
+    expect(batchParams.batchLen).toBe(2);
+    expect(batchParams.snapshot).toEqual({
+      attached: true,
+      bytes: Buffer.byteLength(sentinelText, "utf8"),
+      modeEffective: "compact",
+      delivery: "inline",
+    });
+    // Zero leakage: snapshot text, refs and keys never reach the rows.
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain("S3cret-Sentinel");
+    expect(serialized).not.toContain("Enter");
+    expect(lastParamsTruncated(stack, "browser.act")).toBe(0);
+  });
+
+  test("browser.act records inline screenshot telemetry for a batch, never base64", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    stack.navigator.actResult = { screenshot: fakeShot() };
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      actions: [
+        { action: "click", ref: "e1" },
+        { action: "click", ref: "e2" },
+      ],
+      includeScreenshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.screenshot).toMatchObject({ mimeType: "image/jpeg", bytes: 9 });
+
+    const rows = opsLogRows(stack, "browser.act");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.isBatched).toBe(true);
+    expect(params.batchLen).toBe(2);
+    expect(params.screenshot).toEqual({
+      screenshotAttached: true,
+      screenshotBytes: 9,
+      delivery: "inline",
+    });
+    expect(JSON.stringify(params)).not.toContain(fakeShot().imageBase64);
+    expect(lastParamsTruncated(stack, "browser.act")).toBe(0);
+  });
+
+  test("browser.act records the fail-closed screenshot strip as screenshot_failed", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    stack.navigator.actResult = {
+      urlChanged: true,
+      url: "http://insecure.test/",
+      screenshot: fakeShot(),
+    };
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeScreenshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.screenshot).toBeUndefined();
+    expect(res.result.screenshotOmitted).toBe("screenshot_failed");
+
+    const rows = opsLogRows(stack, "browser.act");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.screenshot).toEqual({
+      screenshotAttached: false,
+      screenshotOmitted: "screenshot_failed",
+      delivery: "inline",
+    });
+    expect(JSON.stringify(params)).not.toContain(fakeShot().imageBase64);
+  });
+
+  test("browser.snapshot records standalone telemetry and never the snapshot text", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: opened.sessionId,
+      mode: "compact",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshot).toBe(FAKE_SNAPSHOT_TEXT);
+
+    const rows = opsLogRows(stack, "browser.snapshot");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "compact",
+      delivery: "standalone",
+    });
+    const serialized = JSON.stringify(params);
+    expect(serialized).not.toContain("heading");
+    expect(serialized).not.toContain("textbox");
+    expect(lastParamsTruncated(stack, "browser.snapshot")).toBe(0);
+  });
+
+  test("browser.snapshot error rows keep a safe modeEffective", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failSnapshotCode = "snapshot_too_large";
+    const res = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: opened.sessionId,
+      mode: "compact",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("snapshot_too_large");
+
+    const rows = opsLogRows(stack, "browser.snapshot");
+    expect(rows.at(-1)?.status).toBe("err");
+    expect(rows.at(-1)?.error_code).toBe("snapshot_too_large");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: false,
+      modeEffective: "compact",
+      delivery: "standalone",
+    });
   });
 });
