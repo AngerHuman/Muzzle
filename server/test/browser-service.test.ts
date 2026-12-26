@@ -57,6 +57,10 @@ interface NavigatorStubControls {
   failClose: boolean;
   closeGate: Promise<void> | null;
   closeProfileSaved: boolean;
+  /** Hold the navigator openSession call in flight (reservation tests). */
+  openGate: Promise<void> | null;
+  /** Fail every navigator openSession call (reservation release tests). */
+  failOpen: boolean;
 }
 
 function newControls(): NavigatorStubControls {
@@ -66,6 +70,8 @@ function newControls(): NavigatorStubControls {
     failClose: false,
     closeGate: null,
     closeProfileSaved: false,
+    openGate: null,
+    failOpen: false,
   };
 }
 
@@ -76,6 +82,9 @@ function makeNavigatorStub(
   return {
     openSession: async (input: Record<string, unknown>) => {
       calls.open.push(input);
+      const gate = controls.openGate;
+      if (gate !== null) await gate;
+      if (controls.failOpen) throw new Error("stub navigator open failed");
       return { ok: true, sessionId: input.sessionId };
     },
     closeSession: async (sessionId: string) => {
@@ -691,6 +700,220 @@ describe("BrowserService close / tombstone / reconciliation policy (F06)", () =>
       releaseClose();
       await service.stop();
       db.close();
+    }
+  });
+});
+
+describe("BrowserService opening reservations (derived from inFlightOpens)", () => {
+  test("concurrent opens hit the global cap atomically", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    let releaseOpen: () => void = () => {};
+    controls.openGate = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const service = new BrowserService({
+      config: makeConfig({ browserMaxSessions: 2, browserMaxSessionsPerExclave: 10 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      // Each open() runs its cap check + reservation synchronously before
+      // the first await, so the third concurrent open already sees both
+      // slots reserved — no await window lets all three pass the check.
+      const first = service.open("ex1", "hub1");
+      const second = service.open("ex2", "hub1");
+      await expect(service.open("ex3", "hub1")).rejects.toMatchObject({
+        code: "rate_limited",
+        details: { cap: "global", limit: 2 },
+      });
+      // The refused open never reached the navigator.
+      expect(calls.open).toHaveLength(2);
+
+      releaseOpen();
+      const [a, b] = await Promise.all([first, second]);
+      expect(service.listSessions()).toHaveLength(2);
+
+      // No drift after success: closing both frees both slots exactly.
+      await service.close(a.session.sessionId, "done");
+      await service.close(b.session.sessionId, "done");
+      const again = await service.open("ex1", "hub1");
+      expect(again.session.status).toBe("active");
+      await service.close(again.session.sessionId, "done");
+    } finally {
+      releaseOpen();
+      await service.stop();
+    }
+  });
+
+  test("concurrent opens hit the per-exclave cap atomically", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    let releaseOpen: () => void = () => {};
+    controls.openGate = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const service = new BrowserService({
+      config: makeConfig({ browserMaxSessions: 10, browserMaxSessionsPerExclave: 1 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      const first = service.open("ex1", "hub1");
+      // The in-flight reservation counts toward ex1's cap immediately.
+      await expect(service.open("ex1", "hub1")).rejects.toMatchObject({
+        code: "rate_limited",
+        details: { cap: "per_exclave", limit: 1 },
+      });
+      // A different exclave still has its own slot.
+      const other = service.open("ex2", "hub1");
+      releaseOpen();
+      await Promise.all([first, other]);
+      expect(service.listSessions()).toHaveLength(2);
+    } finally {
+      releaseOpen();
+      await service.stop();
+    }
+  });
+
+  test("concurrent recording opens hit the recording cap atomically", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    let releaseOpen: () => void = () => {};
+    controls.openGate = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const service = new BrowserService({
+      config: makeConfig({
+        browserMaxSessions: 10,
+        browserMaxSessionsPerExclave: 10,
+        browserMaxRecordingSessions: 1,
+      }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      const recording = service.open("ex1", "hub1", { recordVideo: true });
+      await expect(service.open("ex1", "hub1", { recordVideo: true })).rejects.toMatchObject({
+        code: "rate_limited",
+        details: { cap: "recording", limit: 1 },
+      });
+      // A non-recording open still fits under the session caps.
+      const plain = service.open("ex1", "hub1");
+      releaseOpen();
+      await Promise.all([recording, plain]);
+      expect(service.listSessions()).toHaveLength(2);
+    } finally {
+      releaseOpen();
+      await service.stop();
+    }
+  });
+
+  test("a navigator open failure releases the reservation so later opens succeed", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    controls.failOpen = true;
+    const service = new BrowserService({
+      // One slot: a leaked reservation would answer rate_limited below.
+      config: makeConfig({ browserMaxSessions: 1, browserMaxSessionsPerExclave: 1 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      for (let i = 0; i < 3; i++) {
+        await expect(service.open("ex1", "hub1")).rejects.toThrow("stub navigator open failed");
+      }
+      // No reservation leaked across the failures: the single slot is free.
+      controls.failOpen = false;
+      const { session } = await service.open("ex1", "hub1");
+      expect(session.status).toBe("active");
+      await service.close(session.sessionId, "done");
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("a profile resolution failure releases the reservation", async () => {
+    const calls = newCalls();
+    const service = new BrowserService({
+      // No db: profile opens fail closed with profile_storage_disabled.
+      config: makeConfig({ browserMaxSessions: 1, browserMaxSessionsPerExclave: 1 }),
+      navigator: makeNavigatorStub(calls),
+      log: () => {},
+    });
+    try {
+      await expect(service.open("ex1", "hub1", { profile: "work" })).rejects.toMatchObject({
+        code: "profile_storage_disabled",
+      });
+      // The failed profile open never reached the navigator and leaked no
+      // slot: a plain open succeeds immediately.
+      expect(calls.open).toHaveLength(0);
+      const { session } = await service.open("ex1", "hub1");
+      expect(session.status).toBe("active");
+      await service.close(session.sessionId, "done");
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("teardownHubSession cancels an in-flight open and releases its reservation exactly once", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    let releaseOpen: () => void = () => {};
+    controls.openGate = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const service = new BrowserService({
+      config: makeConfig({ browserMaxSessions: 1, browserMaxSessionsPerExclave: 1 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      const pending = service.open("ex1", "hub1");
+      await waitFor(() => calls.open.length === 1);
+      // The hub session ends mid-open: the in-flight open is cancelled.
+      await service.teardownHubSession("ex1", "hub1", "test teardown");
+      releaseOpen();
+      await expect(pending).rejects.toMatchObject({ code: "session_terminated" });
+      expect(service.listSessions()).toHaveLength(0);
+
+      // The reservation was released exactly once: the single slot is free
+      // for a new hub session (a leak or drift would answer rate_limited).
+      const { session } = await service.open("ex1", "hub2");
+      expect(session.status).toBe("active");
+      await service.close(session.sessionId, "done");
+    } finally {
+      releaseOpen();
+      await service.stop();
+    }
+  });
+
+  test("repeated failure/success cycles leave no reservation drift", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    const service = new BrowserService({
+      config: makeConfig({ browserMaxSessions: 1, browserMaxSessionsPerExclave: 1 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      controls.failOpen = true;
+      for (let i = 0; i < 3; i++) {
+        await expect(service.open("ex1", "hub1")).rejects.toThrow("stub navigator open failed");
+      }
+      controls.failOpen = false;
+      for (let i = 0; i < 3; i++) {
+        const { session } = await service.open("ex1", "hub1");
+        expect(session.status).toBe("active");
+        await service.close(session.sessionId, "cycle");
+      }
+      // After all cycles the single slot is still exactly free.
+      const { session } = await service.open("ex1", "hub1");
+      expect(service.listSessions()).toHaveLength(1);
+      await service.close(session.sessionId, "done");
+      expect(service.listSessions()).toHaveLength(0);
+    } finally {
+      await service.stop();
     }
   });
 });

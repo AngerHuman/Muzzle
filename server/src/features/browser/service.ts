@@ -189,14 +189,6 @@ export class BrowserService {
    */
   private readonly hubBootId = crypto.randomUUID();
   /**
-   * Synchronous in-flight open reservations, counted toward the session
-   * caps. The cap check and the reservation increment happen in the same
-   * synchronous block (before any await), so concurrent opens cannot all pass
-   * the check before any of them registers. Cleaned on failure/teardown.
-   */
-  private openingCount = 0;
-  private openingByExclave = new Map<string, number>();
-  /**
    * Phase 1 persistent profiles: ids of profiles currently bound to an open
    * (or opening) session, mapped to the OWNING sessionId. Checked
    * synchronously in open() — a second open naming the same profile fails
@@ -223,9 +215,17 @@ export class BrowserService {
   /** Bound on the revocation tombstone set (see revokedProfileIds). */
   private static readonly MAX_REVOKED_PROFILE_IDS = 1024;
   /**
-   * In-flight opens tracked by sessionId with their hubSessionId and a
-   * cancellation flag. teardownHubSession/set stop can cancel an in-flight
-   * open so a hub session that ends mid-open never leaves an orphan session.
+   * Canonical in-flight open reservations, tracked by sessionId with their
+   * exclaveId, hubSessionId, a cancellation flag and the recordVideo
+   * opt-in. The opening counts toward the session caps are DERIVED from
+   * this map (global = size, per-exclave/recording = filtered scans) —
+   * there are no parallel manual counters to drift. The cap check and the
+   * reservation insert happen in the same synchronous block (before any
+   * await), so concurrent opens cannot all pass the check before any of
+   * them registers. teardownHubSession/stop can cancel an in-flight open
+   * so a hub session that ends mid-open never leaves an orphan session.
+   * Entries are removed exactly once on failure/success (idempotent
+   * delete guarded by the reservation flag in open()).
    */
   private inFlightOpens = new Map<
     string,
@@ -464,15 +464,18 @@ export class BrowserService {
       this.assertProfileNotInUse(exclaveId, opts.profile);
     }
 
-    // Cap check + reservation increment in one synchronous block (before
-    // any await). Concurrent opens cannot all pass the check — each one
-    // atomically reserves a slot that counts toward both caps. The reservation
-    // is released on failure (catch below) or converted to a real session on
+    // Cap check + reservation in one synchronous block (before any await).
+    // The opening counts are derived from the canonical inFlightOpens map.
+    // Concurrent opens cannot all pass the check — each one atomically
+    // reserves a slot that counts toward both caps. The reservation is
+    // released on failure (catch below) or converted to a real session on
     // success (the session itself then counts toward the caps).
     const active = [...this.sessions.values()].filter((s) => s.status === "active");
     const exclaveActive = active.filter((s) => s.exclaveId === exclaveId).length;
-    const exclaveOpening = this.openingByExclave.get(exclaveId) ?? 0;
-    if (active.length + this.openingCount >= c.browserMaxSessions) {
+    const exclaveOpening = [...this.inFlightOpens.values()].filter(
+      (f) => f.exclaveId === exclaveId,
+    ).length;
+    if (active.length + this.inFlightOpens.size >= c.browserMaxSessions) {
       throw new BrowserServiceError(
         "rate_limited",
         BROWSER_SESSION_CAP_MESSAGES.global(c.browserMaxSessions),
@@ -497,8 +500,14 @@ export class BrowserService {
         );
       }
     }
-    this.openingCount++;
-    this.openingByExclave.set(exclaveId, exclaveOpening + 1);
+    // Reserve the slot atomically with the cap checks: the sessionId is
+    // allocated and the in-flight reservation inserted into the canonical
+    // inFlightOpens map in this same synchronous turn (where the manual
+    // counters previously incremented), still before any await.
+    const sessionId = `bs_${crypto.randomUUID()}`;
+    // Track this in-flight open so teardownHubSession/stop can cancel it.
+    const inFlight = { exclaveId, hubSessionId, cancelled: false, recordVideo };
+    this.inFlightOpens.set(sessionId, inFlight);
 
     // Phase 1 persistent profile: the profile lock is resolved INSIDE the
     // try below (its first synchronous statement, still before any await),
@@ -511,19 +520,10 @@ export class BrowserService {
     // error path, so the catch's profileLock cleanup is correct).
     let profileLock: { id: string; name: string; createdHere: boolean } | null = null;
 
-    const sessionId = `bs_${crypto.randomUUID()}`;
-    // Track this in-flight open so teardownHubSession/stop can cancel it.
-    const inFlight = { exclaveId, hubSessionId, cancelled: false, recordVideo };
-    this.inFlightOpens.set(sessionId, inFlight);
-
     let reserved = true;
     const releaseReservation = () => {
       if (!reserved) return;
       reserved = false;
-      this.openingCount--;
-      const current = this.openingByExclave.get(exclaveId) ?? 1;
-      if (current <= 1) this.openingByExclave.delete(exclaveId);
-      else this.openingByExclave.set(exclaveId, current - 1);
       this.inFlightOpens.delete(sessionId);
     };
 
