@@ -1,10 +1,14 @@
 /**
  * BrowserService unit tests: grant-expiry lifecycle at the service level
- * (idle sweep termination, fail-closed open when the grant expires mid-flight)
- * with a stubbed navigator client.
+ * (idle sweep termination, fail-closed open when the grant expires mid-flight),
+ * the F06 navigator-health open gate and the Hub close/tombstone/reconciliation
+ * policy, all with a stubbed navigator client.
  */
+import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config";
+import { openDatabase } from "../src/core/db";
+import { BROWSER_ERROR_MESSAGES } from "../src/features/browser/error-catalog";
 import type { NavigatorClient } from "../src/features/browser/navigator-client";
 import { BrowserService, RESULT_ENVELOPE_HEADROOM_BYTES } from "../src/features/browser/service";
 
@@ -30,9 +34,45 @@ interface NavigatorStubCalls {
   open: Array<Record<string, unknown>>;
   close: string[];
   revokeStale: string[];
+  /** Number of health() probes the stub received. */
+  health: number;
+  /** keepProfileIds lists the gcProfiles() calls received. */
+  gcProfiles: string[][];
+  /** Profile ids the deleteProfile() calls received. */
+  deleteProfile: string[];
 }
 
-function makeNavigatorStub(calls: NavigatorStubCalls): NavigatorClient {
+function newCalls(): NavigatorStubCalls {
+  return { open: [], close: [], revokeStale: [], health: 0, gcProfiles: [], deleteProfile: [] };
+}
+
+/**
+ * Mutable seams the tests flip while the service runs: failed health probes,
+ * probes/closes held in flight on a gate promise, failed closes and
+ * profileSaved close answers.
+ */
+interface NavigatorStubControls {
+  failHealth: boolean;
+  healthGate: Promise<void> | null;
+  failClose: boolean;
+  closeGate: Promise<void> | null;
+  closeProfileSaved: boolean;
+}
+
+function newControls(): NavigatorStubControls {
+  return {
+    failHealth: false,
+    healthGate: null,
+    failClose: false,
+    closeGate: null,
+    closeProfileSaved: false,
+  };
+}
+
+function makeNavigatorStub(
+  calls: NavigatorStubCalls,
+  controls: NavigatorStubControls = newControls(),
+): NavigatorClient {
   return {
     openSession: async (input: Record<string, unknown>) => {
       calls.open.push(input);
@@ -40,21 +80,88 @@ function makeNavigatorStub(calls: NavigatorStubCalls): NavigatorClient {
     },
     closeSession: async (sessionId: string) => {
       calls.close.push(sessionId);
-      return { ok: true };
+      const gate = controls.closeGate;
+      if (gate !== null) await gate;
+      if (controls.failClose) throw new Error("stub navigator close failed");
+      return { ok: true, ...(controls.closeProfileSaved ? { profileSaved: true } : {}) };
     },
-    health: async () => ({ ok: true, sessions: 0, version: "stub" }),
+    health: async () => {
+      calls.health += 1;
+      const gate = controls.healthGate;
+      if (gate !== null) await gate;
+      if (controls.failHealth) throw new Error("stub navigator unhealthy");
+      return { ok: true, sessions: 0, version: "stub" };
+    },
     revokeStale: async (hubBootId: string) => {
       calls.revokeStale.push(hubBootId);
       return { ok: true, revoked: 0 };
     },
+    gcProfiles: async (keepProfileIds: readonly string[]) => {
+      calls.gcProfiles.push([...keepProfileIds]);
+      return { ok: true, removed: 0 };
+    },
+    deleteProfile: async (profileId: string) => {
+      calls.deleteProfile.push(profileId);
+      return { ok: true, deleted: true };
+    },
   } as unknown as NavigatorClient;
+}
+
+/** Polls cond() every 25ms until it holds or the deadline passes. */
+async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/**
+ * Polls open() until it rejects with navigator_unavailable. A probe open that
+ * still succeeds (the state has not flipped yet) is closed again immediately
+ * so the poll leaves no session behind.
+ */
+async function waitForOpenRejected(service: BrowserService, timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const { session } = await service.open("ex1", "hub1");
+      await service.close(session.sessionId, "health poll");
+    } catch (err) {
+      if ((err as { code?: string }).code === "navigator_unavailable") return true;
+      throw err;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return false;
+}
+
+/** Polls open() until it succeeds; returns the new session id or null. */
+async function waitForOpenAccepted(
+  service: BrowserService,
+  timeoutMs = 5000,
+): Promise<string | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const { session } = await service.open("ex1", "hub1");
+      return session.sessionId;
+    } catch (err) {
+      if ((err as { code?: string }).code !== "navigator_unavailable") throw err;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return null;
+}
+
+function profileRows(db: Database): Array<Record<string, unknown>> {
+  return db.query("SELECT * FROM browser_profiles").all() as Array<Record<string, unknown>>;
 }
 
 describe("BrowserService readiness", () => {
   test("no navigator URL reads as disabled (the URL is the enable signal)", () => {
     const service = new BrowserService({
       config: makeConfig({ navigatorUrl: undefined }),
-      navigator: makeNavigatorStub({ open: [], close: [], revokeStale: [] }),
+      navigator: makeNavigatorStub(newCalls()),
       log: () => {},
     });
     expect(service.ready()).toEqual({ ok: false, reason: "disabled" });
@@ -63,7 +170,7 @@ describe("BrowserService readiness", () => {
   test("a navigator URL without a token reads as navigator_not_configured", () => {
     const service = new BrowserService({
       config: makeConfig({ navigatorToken: undefined }),
-      navigator: makeNavigatorStub({ open: [], close: [], revokeStale: [] }),
+      navigator: makeNavigatorStub(newCalls()),
       log: () => {},
     });
     expect(service.ready()).toEqual({ ok: false, reason: "navigator_not_configured" });
@@ -72,7 +179,7 @@ describe("BrowserService readiness", () => {
   test("a fully configured navigator reads as ready", () => {
     const service = new BrowserService({
       config: makeConfig(),
-      navigator: makeNavigatorStub({ open: [], close: [], revokeStale: [] }),
+      navigator: makeNavigatorStub(newCalls()),
       log: () => {},
     });
     expect(service.ready()).toEqual({ ok: true });
@@ -81,7 +188,7 @@ describe("BrowserService readiness", () => {
 
 describe("BrowserService grant expiry", () => {
   test("the idle sweep closes a grant-expired session with reason grant_expired", async () => {
-    const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
+    const calls = newCalls();
     const lifecycle: Array<{ event: string; detail?: Record<string, unknown> }> = [];
     const service = new BrowserService({
       // Grant expires at 150ms; the sweep runs every 500ms (min(idleMs, 30s))
@@ -114,7 +221,7 @@ describe("BrowserService grant expiry", () => {
   });
 
   test("open fails closed when the grant expires while the navigator open is in flight", async () => {
-    const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
+    const calls = newCalls();
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => {
       release = r;
@@ -154,7 +261,7 @@ describe("BrowserService grant expiry", () => {
   });
 
   test("start() refuses to arm timers or send the token when the transport is insecure", async () => {
-    const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
+    const calls = newCalls();
     const service = new BrowserService({
       config: makeConfig({
         browserAllowInsecureNavigator: false,
@@ -174,7 +281,7 @@ describe("BrowserService grant expiry", () => {
   });
 
   test("open passes a per-result budget derived from the ops frame cap", async () => {
-    const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
+    const calls = newCalls();
     const service = new BrowserService({
       config: makeConfig({ opsFrameBytes: 131_072 }),
       navigator: makeNavigatorStub(calls),
@@ -191,7 +298,7 @@ describe("BrowserService grant expiry", () => {
   });
 
   test("the per-result budget is clamped to the wire cap when opsFrameBytes exceeds it", async () => {
-    const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
+    const calls = newCalls();
     const service = new BrowserService({
       config: makeConfig({ opsFrameBytes: 999_999 }),
       navigator: makeNavigatorStub(calls),
@@ -209,7 +316,7 @@ describe("BrowserService grant expiry", () => {
 
 describe("BrowserService screenshot-blocked audit event", () => {
   test("recordScreenshotBlocked emits session.screenshot_blocked with session id only", async () => {
-    const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
+    const calls = newCalls();
     const lifecycle: Array<{
       event: string;
       session: { sessionId: string };
@@ -241,6 +348,349 @@ describe("BrowserService screenshot-blocked audit event", () => {
       expect(JSON.stringify(logEntry)).not.toContain("s3cret");
     } finally {
       await service.stop();
+    }
+  });
+});
+
+describe("BrowserService navigator health gating (F06)", () => {
+  test("open is allowed before the first probe (optimistic initial state)", async () => {
+    const calls = newCalls();
+    // Even a navigator that would fail every probe cannot block opens before
+    // the first probe has run: no start(), no probe, optimistic state.
+    const controls = newControls();
+    controls.failHealth = true;
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      const { session } = await service.open("ex1", "hub1");
+      expect(session.status).toBe("active");
+      expect(calls.health).toBe(0);
+      expect(calls.open).toHaveLength(1);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("a probe in flight preserves the last known healthy state", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    const service = new BrowserService({
+      config: makeConfig({ browserHealthMs: 25 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    service.start();
+    try {
+      // Let the first periodic probe complete (healthy).
+      await waitFor(() => calls.health >= 1);
+      // Hold the NEXT periodic probe in flight. While it is parked on the
+      // gate, the last known state — healthy — still governs open().
+      const marked = calls.health;
+      let releaseProbe: () => void = () => {};
+      controls.healthGate = new Promise<void>((r) => {
+        releaseProbe = r;
+      });
+      await waitFor(() => calls.health > marked);
+      const { session } = await service.open("ex1", "hub1");
+      expect(session.status).toBe("active");
+      releaseProbe();
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("a probe in flight preserves the last known unhealthy state", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    controls.failHealth = true;
+    const service = new BrowserService({
+      config: makeConfig({ browserHealthMs: 25 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    service.start();
+    try {
+      // The recurring failed probes flip the state to unhealthy.
+      expect(await waitForOpenRejected(service)).toBe(true);
+
+      // Hold the next probe in flight (the gate is sticky: every probe that
+      // starts from now on waits on it). While it is in flight the last known
+      // state — unhealthy — still governs open().
+      const marked = calls.health;
+      let releaseProbe: () => void = () => {};
+      controls.healthGate = new Promise<void>((r) => {
+        releaseProbe = r;
+      });
+      await waitFor(() => calls.health > marked);
+      await expect(service.open("ex1", "hub1")).rejects.toMatchObject({
+        code: "navigator_unavailable",
+        message: BROWSER_ERROR_MESSAGES.navigator_unavailable,
+      });
+      releaseProbe();
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("a failed probe terminates existing sessions and rejects new opens without consuming caps, locks or navigator calls", async () => {
+    const db = openDatabase(":memory:");
+    const calls = newCalls();
+    const controls = newControls();
+    const logEntries: Array<Record<string, unknown>> = [];
+    const service = new BrowserService({
+      // One global slot: a leaked cap reservation would answer rate_limited
+      // on the recovery open below instead of succeeding.
+      config: makeConfig({ browserHealthMs: 25, browserMaxSessions: 1 }),
+      navigator: makeNavigatorStub(calls, controls),
+      db,
+      log: (entry) => {
+        logEntries.push(entry);
+      },
+    });
+    service.start();
+    try {
+      // Healthy first: open a profile-bound session (takes the single slot).
+      const { session } = await service.open("ex1", "hub1", { profile: "work" });
+      expect(session.profileId).toMatch(/^bp_/);
+      expect(profileRows(db)).toHaveLength(1);
+
+      // The navigator goes down: the next probe fails.
+      controls.failHealth = true;
+      await waitFor(() =>
+        service
+          .listSessions()
+          .some((s) => s.sessionId === session.sessionId && s.status === "terminated"),
+      );
+      expect(service.listSessions().find((s) => s.sessionId === session.sessionId)?.status).toBe(
+        "terminated",
+      );
+      expect(logEntries.some((e) => e.event === "navigator.unhealthy")).toBe(true);
+
+      // New opens reject with the structured catalog error — before any cap
+      // reservation, profile lock or navigator openSession call.
+      const openCallsBefore = calls.open.length;
+      await expect(service.open("ex1", "hub1")).rejects.toMatchObject({
+        code: "navigator_unavailable",
+        message: BROWSER_ERROR_MESSAGES.navigator_unavailable,
+      });
+      await expect(service.open("ex1", "hub1", { profile: "other" })).rejects.toMatchObject({
+        code: "navigator_unavailable",
+      });
+      expect(calls.open).toHaveLength(openCallsBefore);
+      // The rejected profile open created no registry row and took no lock.
+      expect(profileRows(db)).toHaveLength(1);
+
+      // No cap slot leaked either: once a later probe succeeds, the single
+      // slot is immediately usable again.
+      controls.failHealth = false;
+      expect(await waitForOpenAccepted(service)).not.toBeNull();
+    } finally {
+      await service.stop();
+      db.close();
+    }
+  });
+
+  test("a later healthy probe permits new opens again", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    controls.failHealth = true;
+    const service = new BrowserService({
+      config: makeConfig({ browserHealthMs: 25 }),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    service.start();
+    try {
+      expect(await waitForOpenRejected(service)).toBe(true);
+      // The navigator recovers: the next successful probe flips the state
+      // back and opens succeed again.
+      controls.failHealth = false;
+      const sessionId = await waitForOpenAccepted(service);
+      expect(sessionId).not.toBeNull();
+      expect(
+        service.listSessions().some((s) => s.sessionId === sessionId && s.status === "active"),
+      ).toBe(true);
+    } finally {
+      await service.stop();
+    }
+  });
+});
+
+describe("BrowserService close / tombstone / reconciliation policy (F06)", () => {
+  test("a navigator close failure still removes the session, releases the profile lock and logs close_navigator_failed", async () => {
+    const db = openDatabase(":memory:");
+    const calls = newCalls();
+    const controls = newControls();
+    controls.failClose = true;
+    const logEntries: Array<Record<string, unknown>> = [];
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls, controls),
+      db,
+      log: (entry) => {
+        logEntries.push(entry);
+      },
+    });
+    try {
+      const { session } = await service.open("ex1", "hub1", { profile: "work" });
+      const profileId = session.profileId as string;
+      const result = await service.close(session.sessionId, "agent close", { saveProfile: true });
+      // The navigator close failed, but the local teardown is fail-closed:
+      // the registry entry is gone and nothing reports a saved profile.
+      expect(result).toEqual({ recording: null, profileSaved: false });
+      expect(service.listSessions()).toHaveLength(0);
+      expect(
+        logEntries.some(
+          (e) => e.event === "session.close_navigator_failed" && e.sessionId === session.sessionId,
+        ),
+      ).toBe(true);
+      // A later close is a safe no-op: unknown session, no second navigator
+      // close call.
+      expect(await service.close(session.sessionId, "again")).toBe(false);
+      expect(calls.close).toHaveLength(1);
+      // The profile lock was released in the finally: reopening the same
+      // profile is not blocked by an orphan lock and reuses the live row.
+      controls.failClose = false;
+      const again = await service.open("ex1", "hub2", { profile: "work" });
+      expect(again.session.profileId).toBe(profileId);
+      expect(profileRows(db)).toHaveLength(1);
+      await service.close(again.session.sessionId, "done");
+    } finally {
+      await service.stop();
+      db.close();
+    }
+  });
+
+  test("a concurrent duplicate close returns false and closes the navigator session once", async () => {
+    const calls = newCalls();
+    const controls = newControls();
+    let releaseClose: () => void = () => {};
+    controls.closeGate = new Promise<void>((r) => {
+      releaseClose = r;
+    });
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls, controls),
+      log: () => {},
+    });
+    try {
+      const { session } = await service.open("ex1", "hub1");
+      // The first close deletes the registry entry synchronously, then holds
+      // on the navigator call.
+      const first = service.close(session.sessionId, "first");
+      await waitFor(() => calls.close.length >= 1);
+      // The duplicate close finds no registry entry: a safe no-op that never
+      // reaches the navigator.
+      expect(await service.close(session.sessionId, "second")).toBe(false);
+      expect(calls.close).toHaveLength(1);
+      releaseClose();
+      const firstResult = await first;
+      expect(firstResult).not.toBe(false);
+      expect(calls.close).toHaveLength(1);
+      expect(service.listSessions()).toHaveLength(0);
+    } finally {
+      releaseClose();
+      await service.stop();
+    }
+  });
+
+  test("a Hub restart mints a new boot id, revokes stale sessions and runs startup profile GC", async () => {
+    const db = openDatabase(":memory:");
+    const config = makeConfig();
+    // The previous Hub process: opens and closes a profile-bound session,
+    // leaving a live profile row in the shared registry.
+    const oldService = new BrowserService({
+      config,
+      navigator: makeNavigatorStub(newCalls()),
+      db,
+      log: () => {},
+    });
+    const { session } = await oldService.open("ex1", "hub1", { profile: "work" });
+    const profileId = session.profileId as string;
+    await oldService.close(session.sessionId, "process exit");
+    await oldService.stop();
+
+    // The restarted Hub process: a fresh instance over the same registry.
+    const after = newCalls();
+    const newService = new BrowserService({
+      config,
+      navigator: makeNavigatorStub(after),
+      db,
+      log: () => {},
+    });
+    try {
+      expect(newService.bootId).not.toBe(oldService.bootId);
+      newService.start();
+      await waitFor(() => after.revokeStale.length >= 1 && after.gcProfiles.length >= 1);
+      // The stale-session revoke carries the NEW boot id.
+      expect(after.revokeStale).toEqual([newService.bootId]);
+      // Startup profile GC sends the live profile id list so the navigator
+      // purges orphans (the row survived the restart).
+      expect(after.gcProfiles).toEqual([[profileId]]);
+    } finally {
+      await newService.stop();
+      db.close();
+    }
+  });
+
+  test("a profile revoked while close({saveProfile:true}) is in flight reports profileSaved false and leaves no row or lock behind", async () => {
+    const db = openDatabase(":memory:");
+    const calls = newCalls();
+    const controls = newControls();
+    controls.closeProfileSaved = true;
+    let releaseClose: () => void = () => {};
+    controls.closeGate = new Promise<void>((r) => {
+      releaseClose = r;
+    });
+    const logEntries: Array<Record<string, unknown>> = [];
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls, controls),
+      db,
+      log: (entry) => {
+        logEntries.push(entry);
+      },
+    });
+    try {
+      const { session } = await service.open("ex1", "hub1", { profile: "work" });
+      const profileId = session.profileId as string;
+      // The agent close commits the profile navigator-side; hold the answer.
+      const closePromise = service.close(session.sessionId, "agent close", { saveProfile: true });
+      await waitFor(() => calls.close.length >= 1);
+      // The profile is revoked mid-close (policy cascade path): the row is
+      // deleted and the revocation tombstone is marked synchronously, while
+      // the close continuation is still parked on the navigator answer.
+      await service.terminateForPolicyChange({ exclaveId: "ex1" }, "test revoke");
+      expect(profileRows(db)).toHaveLength(0);
+      // The navigator now answers profileSaved: true — the Hub's
+      // defense-in-depth override must refuse the report.
+      releaseClose();
+      const result = await closePromise;
+      expect(result).toEqual({ recording: null, profileSaved: false });
+      expect(
+        logEntries.some(
+          (e) =>
+            e.event === "profile.save_refused_revoked" &&
+            e.sessionId === session.sessionId &&
+            e.profileId === profileId,
+        ),
+      ).toBe(true);
+      // The deleted row was not re-touched, and no orphan lock blocks a
+      // fresh open of the same profile name (new row, new id).
+      expect(profileRows(db)).toHaveLength(0);
+      controls.closeGate = null;
+      controls.closeProfileSaved = false;
+      const reopened = await service.open("ex1", "hub2", { profile: "work" });
+      expect(reopened.session.profileId).not.toBe(profileId);
+      expect(profileRows(db)).toHaveLength(1);
+      await service.close(reopened.session.sessionId, "done");
+    } finally {
+      releaseClose();
+      await service.stop();
+      db.close();
     }
   });
 });

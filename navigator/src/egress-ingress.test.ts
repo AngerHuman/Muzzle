@@ -962,6 +962,14 @@ describe.skipIf(!hasOpenssl)("session lifecycle: revoke, expiry, boot ids, stop"
     expect(again.code).toBe("revoked");
     again.sock.destroy();
 
+    // Tombstone on the CONNECT side too: openStream on the revoked id
+    // refuses revoked 410 — no resurrection through either phase.
+    const connectErr = await captureErr(ctx.ingress.openStream("bs_revoke", "example.com", 443));
+    expect(connectErr).toBeInstanceOf(EgressOpenError);
+    const connectOpenErr = connectErr as EgressOpenError;
+    expect(connectOpenErr.code).toBe("revoked");
+    expect(connectOpenErr.httpStatus).toBe(EGRESS_READY_ERROR_STATUS.revoked);
+
     // Idempotent: revoking a removed or unknown session is a no-op.
     expect(ctx.ingress.revokeSession("bs_revoke", "again")).toBe(false);
     expect(ctx.ingress.revokeSession("bs_never", "test")).toBe(false);
