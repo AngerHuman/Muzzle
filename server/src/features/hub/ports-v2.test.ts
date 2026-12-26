@@ -1033,6 +1033,61 @@ describe("opsPort deadline enforcement (F05)", () => {
     expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "op_timeout" });
   });
 
+  test("a reused opId after a timeout is not dropped by the prior op's stale mute", async () => {
+    // Review nit: noteOpStart clears any stale timedOutOps entry. The
+    // first call with opId 30 hangs FOREVER (never settles, never sends),
+    // so its mute entry is never consumed by a late frame; the second
+    // call REUSES opId 30 and answers immediately — its RESULT must not
+    // be dropped by the leftover mute.
+    let calls = 0;
+    const handler: ExclaveOpsHandler = {
+      describe: () => ({
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: (conn, payload) => {
+        calls += 1;
+        if (calls === 1) {
+          // The prior late handler that never settles.
+          return new Promise<OpOutcome>(() => {});
+        }
+        conn.send({ type: "ok", opId: payload.opId, result: {} });
+        return Promise.resolve({ status: "ok", errorCode: null });
+      },
+    };
+    const rig = makeRig({}, { ops: handler });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(30, "secrets.list", {}),
+      deadlineMs: 50,
+    });
+    // First op: exactly one op_timeout error, no result.
+    expect(tunnel.sent).toHaveLength(1);
+    expect(tunnel.sent[0]).toMatchObject({
+      type: MESSAGE_TYPE.ERROR,
+      opId: 30,
+      code: "op_timeout",
+    });
+
+    // Reuse the same opId: the new op answers immediately and its RESULT
+    // must leave the tunnel (not be swallowed by the stale mute).
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(30, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+    expect(tunnel.sent).toHaveLength(2);
+    const results = tunnel.results();
+    expect(results).toHaveLength(1);
+    expect(results[0]?.opId).toBe(30);
+  });
+
   test("the caller deadline is clamped to the method's Hub cap", async () => {
     const seen: Array<Record<string, unknown>> = [];
     const rig = makeRig({}, { ops: instantOps(seen) });

@@ -211,6 +211,10 @@ class TunnelExclaveConnection implements ExclaveConnection {
 
   /** Called before dispatching one op; the RESULT frame times itself from it. */
   noteOpStart(opId: number): void {
+    // Review nit: clear any stale mute entry first — a REUSED opId whose
+    // prior late handler never settled must not have its new response
+    // dropped by the leftover mute.
+    this.timedOutOps.delete(opId);
     this.opStartedAt.set(opId, performance.now());
   }
 
@@ -803,9 +807,10 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // Claim first: an op that already settled (answered or aborted) is
       // not claimable and gets no second answer.
       if (!connection.claimOpForTimeout(op.opId)) return;
-      controller.abort();
       // The one structured answer. Sent BEFORE the mute so this frame
-      // itself is not dropped by the late-frame guard in `send`.
+      // itself is not dropped by the late-frame guard in `send`, and
+      // BEFORE the abort so no synchronous abort listener can race a
+      // second response out ahead of the mute (review nit).
       connection.send({
         type: "err",
         opId: op.opId,
@@ -813,6 +818,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         message: opTimeoutMessage(effectiveDeadlineMs),
       });
       connection.muteLateOp(op.opId);
+      controller.abort();
       resolveDeadline();
     }, effectiveDeadlineMs);
     // Never keep the process alive just to time an op.
