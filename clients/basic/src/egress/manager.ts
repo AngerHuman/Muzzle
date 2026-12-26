@@ -37,6 +37,13 @@
  * A connection claimed by a CONNECT stops being available immediately — its
  * replacement is dialed after a small debounce, not when the stream ends.
  *
+ * The canonical connection state lives in EgressPoolRegistry
+ * (./pool-registry.ts): ONE iterable entry per connection from dial start to
+ * close, and the pool counters are DERIVED by iterating those entries. The
+ * old hand-mutated availableCount/pendingCount plus a socket Set and a
+ * non-iterable WeakMap could drift from the real connection set and could
+ * not enumerate pending dials at all.
+ *
  * Failure semantics:
  * - network loss (dial failure, dropped connection) → exponential backoff
  *   refill (500ms → cap 5s, with jitter) — bounded reconnect storm;
@@ -97,6 +104,7 @@ import {
   Validator,
 } from "@muzzle/validator";
 import { checkHostPort, dialTarget, type PolicyDialerOptions, PolicyError } from "./policy-dialer";
+import { type EgressPoolEntry, EgressPoolRegistry } from "./pool-registry";
 import { messageOf } from "./utils";
 
 export const DEFAULT_POOL_SIZE = 4;
@@ -612,12 +620,6 @@ export interface EgressManagerOptions {
   onStop?: (reason: string) => void;
 }
 
-type Counted = "pending" | "available" | "stream" | "none";
-
-interface ConnState {
-  counted: Counted;
-}
-
 /**
  * Default ingress dial: TLS with the grant's SPKI pin as the identity.
  * Exported for tests. `timeoutMs` bounds the whole connect + TLS handshake:
@@ -688,13 +690,11 @@ export class EgressManager {
   private readonly dialIngress: (grant: EgressGrant) => Promise<tls.TLSSocket>;
   private readonly onStop: ((reason: string) => void) | undefined;
   private stopped = false;
-  private availableCount = 0;
-  private pendingCount = 0;
   private consecutiveFailures = 0;
   private everReady = false;
-  private readonly conns = new Set<tls.TLSSocket>();
+  /** Canonical iterable pool state; every pool counter is derived from it. */
+  private readonly registry = new EgressPoolRegistry();
   private readonly targets = new Set<net.Socket>();
-  private readonly connStates = new WeakMap<tls.TLSSocket, ConnState>();
   private readonly readyWaiters = new Set<(ready: boolean) => void>();
   private refillTimer: ReturnType<typeof setTimeout> | null = null;
   /** Grant-expiry timer (see armExpiryTimer); cleared in stop(). */
@@ -788,7 +788,7 @@ export class EgressManager {
 
   /** Current number of READY (available) connections. */
   get readyCount(): number {
-    return this.availableCount;
+    return this.registry.availableCount;
   }
 
   /** Whether any connection ever reached READY. */
@@ -920,17 +920,13 @@ export class EgressManager {
     // callbacks (grant expiry, phase-1 responses, browser.close), and a
     // throwing destroy/close/callback must not escape into those contexts
     // as an uncaught exception that kills the stdio process.
-    for (const sock of [...this.conns]) {
-      try {
-        sock.destroy();
-      } catch (error) {
-        this.log({
-          event: "egress.manager.stop_socket_error",
-          sessionId: this.grant.sessionId,
-          error: messageOf(error),
-        });
-      }
-    }
+    this.registry.clearAndDestroyAll((error) => {
+      this.log({
+        event: "egress.manager.stop_socket_error",
+        sessionId: this.grant.sessionId,
+        error: messageOf(error),
+      });
+    });
     for (const target of [...this.targets]) {
       try {
         target.destroy();
@@ -942,10 +938,7 @@ export class EgressManager {
         });
       }
     }
-    this.conns.clear();
     this.targets.clear();
-    this.availableCount = 0;
-    this.pendingCount = 0;
     for (const waiter of [...this.readyWaiters]) {
       try {
         waiter(false);
@@ -991,22 +984,28 @@ export class EgressManager {
       this.stop("grant_expired");
       return;
     }
-    while (this.availableCount + this.pendingCount < this.poolSize) {
-      this.pendingCount += 1;
-      const state: ConnState = { counted: "pending" };
+    while (this.registry.availableCount + this.registry.pendingCount < this.poolSize) {
+      const entry = this.registry.addPending();
       // Fire-and-forget WITH a caught rejection: openConnection awaits the
       // dial and then runs http.request setup synchronously in a microtask;
       // a throw there (Bun's node:http compat is the least battle-tested
       // surface) would otherwise reject into the void and kill the process.
-      void this.openConnection(state).catch((error) => {
+      void this.openConnection(entry).catch((error) => {
         this.log({
           event: "egress.manager.open_connection_error",
           sessionId: this.grant.sessionId,
           error: messageOf(error),
         });
-        if (state.counted === "pending") {
-          this.pendingCount = Math.max(0, this.pendingCount - 1);
-          state.counted = "none";
+        if (entry.phase === "pending") {
+          this.registry.remove(entry);
+          // A throw after the dial resolved leaves an attached socket that
+          // is no longer counted; destroy it here so it cannot escape the
+          // stop() teardown (the old conns set used to sweep it up).
+          try {
+            entry.socket?.destroy();
+          } catch {
+            // Best-effort: the socket is already broken.
+          }
         }
         this.noteFailure();
       });
@@ -1060,13 +1059,10 @@ export class EgressManager {
     this.expiryTimer.unref?.();
   }
 
-  private noteReady(state: ConnState): void {
+  private noteReady(entry: EgressPoolEntry): void {
     if (this.stopped) return;
-    if (state.counted === "pending") {
-      this.pendingCount = Math.max(0, this.pendingCount - 1);
-      this.availableCount += 1;
-      state.counted = "available";
-    }
+    // pending -> available (a no-op unless the entry is still pending).
+    this.registry.markAvailable(entry);
     this.consecutiveFailures = 0;
     if (!this.everReady) {
       this.everReady = true;
@@ -1086,14 +1082,13 @@ export class EgressManager {
     this.scheduleRefill();
   }
 
-  private async openConnection(state: ConnState): Promise<void> {
+  private async openConnection(entry: EgressPoolEntry): Promise<void> {
     let sock: tls.TLSSocket;
     try {
       sock = await this.dialIngress(this.grant);
     } catch (err) {
-      if (state.counted === "pending") {
-        this.pendingCount = Math.max(0, this.pendingCount - 1);
-        state.counted = "none";
+      if (entry.phase === "pending") {
+        this.registry.remove(entry);
       }
       if (err instanceof PinMismatchError) {
         // Wrong server identity — fatal, never retry.
@@ -1115,27 +1110,23 @@ export class EgressManager {
     // A dial that completes after stop() must not resurrect a connection.
     if (this.stopped) {
       sock.destroy();
-      if (state.counted === "pending") {
-        this.pendingCount = Math.max(0, this.pendingCount - 1);
-        state.counted = "none";
+      if (entry.phase === "pending") {
+        this.registry.remove(entry);
       }
       return;
     }
-    this.conns.add(sock);
-    this.connStates.set(sock, state);
+    this.registry.attachSocket(entry, sock);
 
     let lost = false;
     const onLoss = (): void => {
       if (lost) return;
       lost = true;
-      this.conns.delete(sock);
-      if (state.counted === "pending") {
-        this.pendingCount = Math.max(0, this.pendingCount - 1);
-        state.counted = "none";
-        this.noteFailure();
-      } else if (state.counted === "available") {
-        this.availableCount = Math.max(0, this.availableCount - 1);
-        state.counted = "none";
+      const phase = entry.phase;
+      // remove() reports whether the entry was still tracked: an entry
+      // already dropped (dial failure, stop() teardown, the openConnection
+      // catch) must not schedule a second backoff refill.
+      const tracked = this.registry.remove(entry);
+      if (tracked && (phase === "pending" || phase === "available")) {
         this.noteFailure();
       }
       // "stream": the replacement was already dialed at CONNECT claim time.
@@ -1182,7 +1173,7 @@ export class EgressManager {
       // CONNECT parser to the SAME TLSSocket. Coalesced bytes after the 101
       // headers (head) are pushed back before the parser attaches.
       if (head.length > 0) sock.unshift(head);
-      this.noteReady(state);
+      this.noteReady(entry);
       // A listener that throws inside emit() would propagate out of this
       // event handler as an uncaught exception — guard it.
       try {
@@ -1199,7 +1190,7 @@ export class EgressManager {
       this.log({
         event: "egress.conn.ready",
         sessionId: this.grant.sessionId,
-        pool: this.availableCount,
+        pool: this.registry.availableCount,
       });
     });
     req.on("response", (res) => {
@@ -1217,8 +1208,8 @@ export class EgressManager {
       sock.destroy();
       if (status === 429 || code === "pool_full") {
         // NONFATAL: the navigator's READY pool is full (cap mismatch or
-        // stale navigator-side connections). The close handler does the
-        // pending-count bookkeeping and schedules a backoff refill.
+        // stale navigator-side connections). The close handler (onLoss)
+        // drops the registry entry and schedules a backoff refill.
         return;
       }
       // Auth/session/revoke/boot-id/grant errors are fatal: stop the pool
@@ -1235,7 +1226,7 @@ export class EgressManager {
         error: err instanceof Error ? err.message : String(err),
       });
       sock.destroy();
-      // onLoss (close) does the pending-count bookkeeping + backoff refill.
+      // onLoss (close) drops the registry entry + schedules the backoff refill.
     });
     req.end();
   }
@@ -1245,8 +1236,8 @@ export class EgressManager {
   // -------------------------------------------------------------------------
 
   private onConnect(req: http.IncomingMessage, sock: tls.TLSSocket, head: Buffer): void {
-    const state = this.connStates.get(sock);
-    if (state === undefined || this.stopped) {
+    const entry = this.registry.findBySocket(sock);
+    if (entry === undefined || this.stopped) {
       sock.destroy();
       return;
     }
@@ -1276,11 +1267,9 @@ export class EgressManager {
       return;
     }
     // This connection is no longer available for the pool; refill now
-    // (debounced), not when the stream ends.
-    if (state.counted === "available") {
-      this.availableCount = Math.max(0, this.availableCount - 1);
-      state.counted = "stream";
-    }
+    // (debounced), not when the stream ends. claimForStream is a no-op
+    // unless the entry is currently available.
+    this.registry.claimForStream(entry);
     this.scheduleRefill(REFILL_DEBOUNCE_MS);
     // Fire-and-forget WITH a caught rejection — same rationale as
     // openConnection above: a throw past the first await must not become

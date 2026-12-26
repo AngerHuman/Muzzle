@@ -9,7 +9,9 @@
  * reads the manager's 200/error answer. A loopback echo server plays the
  * target. Covers pool fill, waitReady, pin mismatch, phase-1 error
  * fatality (401/410) vs 429 pool_full nonfatality, CONNECT serving through
- * the policy dialer, refill after loss, stop propagation and the env parsing.
+ * the policy dialer, refill after loss, stop propagation, the pool-registry
+ * transition gates (pending -> ready / dial-failure / lost, ready -> lost /
+ * stream, stop-during-dial, no counter drift) and the env parsing.
  *
  * Bun 1.4.5 note (found while rewriting this file, since fixed in the
  * ingress): the node:http client automatically appends `Content-Length: 0`
@@ -48,6 +50,7 @@ import {
   READY_TIMEOUT_MS,
   reasonPhrase,
 } from "./manager";
+import { EgressPoolRegistry } from "./pool-registry";
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -156,6 +159,8 @@ function readPayload(sock: tls.TLSSocket, n: number, timeoutMs = 5_000): Promise
  */
 class FakeIngress {
   readonly conns = new Set<tls.TLSSocket>();
+  /** Monotonic count of accepted TLS connections (survives socket closes). */
+  acceptedCount = 0;
   readonly parked: Array<{ sock: tls.TLSSocket; sessionId: string }> = [];
   readonly phase1Requests: Phase1Request[] = [];
   /** Override per test; undefined return falls through to the default answer. */
@@ -188,6 +193,7 @@ class FakeIngress {
   }
 
   private onConnection(sock: tls.TLSSocket): void {
+    this.acceptedCount += 1;
     this.conns.add(sock);
     const cleanup = (): void => {
       this.conns.delete(sock);
@@ -1057,6 +1063,314 @@ describe.skipIf(!hasOpenssl)("EgressManager teardown robustness (crash defense)"
     expect(() => manager.stop("again")).not.toThrow();
     expect(manager.isStopped).toBe(true);
   });
+});
+
+describe("EgressPoolRegistry (canonical pool state)", () => {
+  test("pending -> ready: markAvailable moves an entry from pending to available", () => {
+    const registry = new EgressPoolRegistry();
+    const first = registry.addPending();
+    const second = registry.addPending();
+    expect(registry.counts()).toEqual({ pending: 2, available: 0, stream: 0, total: 2 });
+    registry.markAvailable(first);
+    expect(registry.counts()).toEqual({ pending: 1, available: 1, stream: 0, total: 2 });
+    registry.markAvailable(second);
+    expect(registry.counts()).toEqual({ pending: 0, available: 2, stream: 0, total: 2 });
+    // Off-phase transitions are guarded no-ops: no double counting.
+    registry.markAvailable(first);
+    expect(registry.counts()).toEqual({ pending: 0, available: 2, stream: 0, total: 2 });
+  });
+
+  test("pending -> dial failure/lost: remove() drops a pending entry exactly once", () => {
+    const registry = new EgressPoolRegistry();
+    const failedDial = registry.addPending();
+    const lostConn = registry.addPending();
+    const survivor = registry.addPending();
+    // Dial failure and connection loss both drop the pending entry; the
+    // tracked flag lets the loss handler avoid a second backoff refill.
+    expect(registry.remove(failedDial)).toBe(true);
+    expect(registry.remove(failedDial)).toBe(false);
+    expect(registry.remove(lostConn)).toBe(true);
+    expect(registry.counts()).toEqual({ pending: 1, available: 0, stream: 0, total: 1 });
+    expect(registry.remove(survivor)).toBe(true);
+    expect(registry.counts()).toEqual({ pending: 0, available: 0, stream: 0, total: 0 });
+  });
+
+  test("ready -> lost: remove() drops an available entry", () => {
+    const registry = new EgressPoolRegistry();
+    const entry = registry.addPending();
+    registry.markAvailable(entry);
+    expect(registry.counts().available).toBe(1);
+    expect(registry.remove(entry)).toBe(true);
+    expect(registry.counts()).toEqual({ pending: 0, available: 0, stream: 0, total: 0 });
+  });
+
+  test("ready -> stream: claimForStream moves an available entry out of the pool", () => {
+    const registry = new EgressPoolRegistry();
+    const claimed = registry.addPending();
+    const parked = registry.addPending();
+    registry.markAvailable(claimed);
+    registry.markAvailable(parked);
+    registry.claimForStream(claimed);
+    expect(registry.counts()).toEqual({ pending: 0, available: 1, stream: 1, total: 2 });
+    // Guarded no-ops: a stream entry is not claimed twice, and a pending
+    // entry (phase-1 still in flight) cannot be claimed at all.
+    registry.claimForStream(claimed);
+    const pending = registry.addPending();
+    registry.claimForStream(pending);
+    expect(registry.counts()).toEqual({ pending: 1, available: 1, stream: 1, total: 3 });
+  });
+
+  test("attachSocket + findBySocket: the iterable socket lookup replaces the WeakMap", () => {
+    const registry = new EgressPoolRegistry();
+    const entry = registry.addPending();
+    const socket = {} as unknown as tls.TLSSocket;
+    const other = {} as unknown as tls.TLSSocket;
+    expect(registry.findBySocket(socket)).toBeUndefined();
+    registry.attachSocket(entry, socket);
+    // The phase is unchanged: the connection is still pending until the 101.
+    expect(entry.phase).toBe("pending");
+    expect(registry.findBySocket(socket)).toBe(entry);
+    expect(registry.findBySocket(other)).toBeUndefined();
+    registry.remove(entry);
+    expect(registry.findBySocket(socket)).toBeUndefined();
+  });
+
+  test("stop-during-dial: clearAndDestroyAll destroys attached sockets and zeroes the counts", () => {
+    const registry = new EgressPoolRegistry();
+    const midDial = registry.addPending(); // dial still in flight: no socket yet
+    const ready = registry.addPending();
+    registry.markAvailable(ready);
+    let destroyed = 0;
+    const socket = {
+      destroy: () => {
+        destroyed += 1;
+      },
+    } as unknown as tls.TLSSocket;
+    registry.attachSocket(ready, socket);
+    const errors: unknown[] = [];
+    registry.clearAndDestroyAll((error) => errors.push(error));
+    expect(destroyed).toBe(1);
+    expect(errors).toEqual([]);
+    expect(registry.counts()).toEqual({ pending: 0, available: 0, stream: 0, total: 0 });
+    expect(registry.size).toBe(0);
+    // The mid-dial entry had no socket: nothing to destroy here — the
+    // manager destroys that socket when its dial resolves after stop().
+    expect(midDial.socket).toBeNull();
+  });
+
+  test("clearAndDestroyAll survives a throwing destroy (stop() crash defense)", () => {
+    const registry = new EgressPoolRegistry();
+    const entry = registry.addPending();
+    const socket = {
+      destroy: () => {
+        throw new Error("boom");
+      },
+    } as unknown as tls.TLSSocket;
+    registry.attachSocket(entry, socket);
+    const errors: unknown[] = [];
+    expect(() => registry.clearAndDestroyAll((error) => errors.push(error))).not.toThrow();
+    expect(errors).toHaveLength(1);
+    expect(registry.size).toBe(0);
+  });
+
+  test("no counter drift: a mixed transition sequence keeps the derived counts exact", () => {
+    const registry = new EgressPoolRegistry();
+    const streamBound = registry.addPending();
+    const lostReady = registry.addPending();
+    const failedDial = registry.addPending();
+    const parked = registry.addPending();
+    registry.markAvailable(streamBound);
+    registry.markAvailable(lostReady);
+    registry.markAvailable(parked);
+    registry.claimForStream(streamBound); // ready -> stream
+    registry.remove(lostReady); // ready -> lost
+    registry.remove(failedDial); // pending -> dial failure
+    const replacement = registry.addPending(); // refill dial
+    registry.markAvailable(replacement); // pending -> ready
+    expect(registry.counts()).toEqual({ pending: 0, available: 2, stream: 1, total: 3 });
+    // Iterating the canonical entries agrees with the derived counts.
+    let pending = 0;
+    let available = 0;
+    let stream = 0;
+    for (const entry of registry) {
+      if (entry.phase === "pending") pending += 1;
+      else if (entry.phase === "available") available += 1;
+      else stream += 1;
+    }
+    expect({ pending, available, stream }).toEqual({ pending: 0, available: 2, stream: 1 });
+    expect(registry.pendingCount).toBe(0);
+    expect(registry.availableCount).toBe(2);
+    registry.clearAndDestroyAll();
+    expect(registry.counts().total).toBe(0);
+  });
+});
+
+describe.skipIf(!hasOpenssl)("EgressManager pool registry transitions (behavioral)", () => {
+  test("pending -> dial failure: backoff refill recovers to exactly poolSize (no drift)", async () => {
+    const sessionId = "bs_dialfail_recover";
+    let attempts = 0;
+    const manager = new EgressManager({
+      grant: { ...ctx.grant, sessionId },
+      poolSize: 2,
+      allowPrivateTargets: true, // test-only: target is loopback
+      allowNonEgressPorts: true, // test-only: target is an ephemeral loopback port
+      resolveAll: async () => ["127.0.0.1"],
+      dialTimeoutMs: 2_000,
+      dialIngress: async (grant) => {
+        attempts += 1;
+        if (attempts <= 2) throw new Error("dial refused");
+        return defaultDialIngress(grant, 2_000);
+      },
+    });
+    manager.start();
+    // The first two pending dials fail: no READY, no stop, backoff refill.
+    await waitFor(() => attempts >= 2, 5_000, "initial dial failures");
+    expect(manager.isStopped).toBe(false);
+    expect(manager.readyCount).toBe(0);
+    // The backoff refill re-dials; the pool recovers to EXACTLY poolSize —
+    // a drifted pending counter would overshoot or stall the refill.
+    expect(await manager.waitReady(15_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool recovery");
+    await new Promise((r) => setTimeout(r, 400));
+    expect(manager.readyCount).toBe(2);
+    expect(manager.isStopped).toBe(false);
+    manager.stop("test done");
+  }, 25_000);
+
+  test("pending -> lost during phase 1: the dropped dial is re-dialed without counter drift", async () => {
+    const sessionId = "bs_pending_lost";
+    const acceptedBefore = ctx.ingress.acceptedCount;
+    ctx.ingress.silent = true;
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
+    try {
+      manager.start();
+      // The dials complete TLS but phase 1 is never answered: the
+      // connections sit PENDING (readyCount stays 0 while dials are held).
+      await waitFor(
+        () => ctx.ingress.acceptedCount >= acceptedBefore + 2,
+        5_000,
+        "pending dials held",
+      );
+      expect(manager.readyCount).toBe(0);
+      expect(manager.isStopped).toBe(false);
+      // The ingress drops the pending connections: onLoss fires while pending.
+      ctx.ingress.destroyAll();
+      // Answer phase 1 from now on; the backoff refill re-dials and the pool
+      // fills to EXACTLY poolSize (a drifted counter would overshoot or stall).
+      ctx.ingress.silent = false;
+      expect(await manager.waitReady(15_000)).toBe(true);
+      await waitFor(() => manager.readyCount === 2, 5_000, "pool fill after pending loss");
+      const parkedFor = () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length;
+      await waitFor(() => parkedFor() === 2, 5_000, "parked pool fill");
+      await new Promise((r) => setTimeout(r, 400));
+      expect(manager.readyCount).toBe(2);
+      expect(parkedFor()).toBe(2);
+    } finally {
+      ctx.ingress.silent = false;
+      manager.stop("test done");
+    }
+  }, 25_000);
+
+  test("ready -> lost: a dropped READY conn leaves the pool and the refill restores exactly poolSize", async () => {
+    const sessionId = "bs_ready_lost";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    const parkedFor = () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length;
+    await waitFor(() => parkedFor() === 2, 5_000, "parked pool fill");
+    // Drop one parked READY conn ingress-side; onLoss fires while available.
+    const victim = ctx.ingress.parked.find((p) => p.sessionId === sessionId);
+    expect(victim).toBeDefined();
+    victim?.sock.destroy();
+    await waitFor(() => manager.readyCount === 1, 5_000, "ready count drops");
+    // The backoff refill re-dials; the pool returns to EXACTLY poolSize.
+    await waitFor(() => manager.readyCount === 2 && parkedFor() === 2, 8_000, "pool refill");
+    await new Promise((r) => setTimeout(r, 400));
+    expect(manager.readyCount).toBe(2);
+    expect(parkedFor()).toBe(2);
+    manager.stop("test done");
+  }, 20_000);
+
+  test("ready -> stream: the CONNECT claim frees a pool slot and the debounce refill restores it", async () => {
+    const sessionId = "bs_ready_stream";
+    let dials = 0;
+    const manager = new EgressManager({
+      grant: { ...ctx.grant, sessionId },
+      poolSize: 2,
+      allowPrivateTargets: true, // test-only: target is loopback
+      allowNonEgressPorts: true, // test-only: target is an ephemeral loopback port
+      resolveAll: async () => ["127.0.0.1"],
+      dialTimeoutMs: 2_000,
+      // Slow replacement dials keep the post-claim count observable.
+      dialIngress: async (grant) => {
+        dials += 1;
+        if (dials > 2) await new Promise((r) => setTimeout(r, 300));
+        return defaultDialIngress(grant, 2_000);
+      },
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    const { status, sock } = await ctx.ingress.claimConnect(
+      sessionId,
+      `example.com:${ctx.targetPort}`,
+    );
+    expect(status).toBe(200);
+    // The claim moved the conn out of the available pool at CONNECT time;
+    // the slow replacement dial keeps the count at 1 long enough to observe.
+    await waitFor(() => manager.readyCount === 1, 5_000, "claim drops the ready count");
+    // The debounced refill (REFILL_DEBOUNCE_MS) restores exactly poolSize.
+    await waitFor(() => manager.readyCount === 2, 5_000, "debounce refill");
+    // Stream teardown must not disturb the pool: the replacement was already
+    // dialed at claim time, so closing the stream changes no counter.
+    sock.destroy();
+    await new Promise((r) => setTimeout(r, 400));
+    expect(manager.readyCount).toBe(2);
+    expect(manager.isStopped).toBe(false);
+    manager.stop("test done");
+  }, 20_000);
+
+  test("stop-during-dial: a dial resolving after stop() is destroyed and never resurrected", async () => {
+    const sessionId = "bs_stop_during_dial";
+    const held: Array<(sock: tls.TLSSocket) => void> = [];
+    const manager = new EgressManager({
+      grant: { ...ctx.grant, sessionId },
+      poolSize: 2,
+      allowPrivateTargets: true, // test-only: target is loopback
+      allowNonEgressPorts: true, // test-only: target is an ephemeral loopback port
+      resolveAll: async () => ["127.0.0.1"],
+      dialTimeoutMs: 2_000,
+      dialIngress: () =>
+        new Promise<tls.TLSSocket>((resolve) => {
+          held.push(resolve);
+        }),
+    });
+    manager.start();
+    // Both pool slots are stuck mid-dial: pending entries with no socket yet.
+    await waitFor(() => held.length === 2, 5_000, "dials in flight");
+    expect(manager.readyCount).toBe(0);
+    expect(manager.isStopped).toBe(false);
+    manager.stop("session terminal");
+    expect(manager.isStopped).toBe(true);
+    // The dials resolve AFTER stop(): each late socket must be destroyed
+    // immediately and must not resurrect the pool or move any counter.
+    const lateSocks: tls.TLSSocket[] = [];
+    for (const resolve of held) {
+      const sock = await defaultDialIngress(ctx.grant, 2_000);
+      lateSocks.push(sock);
+      resolve(sock);
+    }
+    await waitFor(() => lateSocks.every((s) => s.destroyed), 5_000, "late dials destroyed");
+    expect(manager.readyCount).toBe(0);
+    // No refill after stop: no new dial starts and no phase-1 request is sent.
+    await new Promise((r) => setTimeout(r, 400));
+    expect(held.length).toBe(2);
+    expect(
+      ctx.ingress.phase1Requests.filter((r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId),
+    ).toEqual([]);
+    manager.stop("again");
+  }, 20_000);
 });
 
 describe("reasonPhrase", () => {
