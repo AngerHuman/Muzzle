@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS, type TunnelCloseInfo } from "@muzzle/tunnel";
-import { DUPLICATE_MESSAGE } from "./close";
+import { DUPLICATE_MESSAGE, TERMINAL_MESSAGE, UNTRUSTED_SERVER_MESSAGE } from "./close";
 import { createReconnectPolicy, DEFAULT_STALE_WINDOW_MS, duplicateDelay } from "./reconnect";
 
 function closeInfo(overrides: Partial<TunnelCloseInfo> = {}): TunnelCloseInfo {
@@ -99,6 +99,45 @@ describe("createReconnectPolicy", () => {
       [1000, 7],
       [1001, 7],
     ]);
+  });
+
+  test("terminal close codes 4401/4402/4403 return terminal immediately without backoff", () => {
+    // The non-4409 terminal codes (bad/revoked client certificate, untrusted
+    // server identity) never retry: no backoff call, no onRetry, one
+    // onTerminal per close with the code's own message — on the first
+    // attempt and on any later one alike.
+    for (const [code, message, reason] of [
+      [4401, TERMINAL_MESSAGE, "invalid certificate"],
+      [4402, UNTRUSTED_SERVER_MESSAGE, "pin mismatch"],
+      [4403, TERMINAL_MESSAGE, "revoked"],
+    ] as const) {
+      const retries: Array<[number, number]> = [];
+      const terminals: Array<[number, string]> = [];
+      let backoffCalls = 0;
+      const policy = createReconnectPolicy({
+        backoff: () => {
+          backoffCalls += 1;
+          return 5;
+        },
+        onRetry: (retryCode, delayMs) => retries.push([retryCode, delayMs]),
+        onTerminal: (terminalCode, terminalMessage) =>
+          terminals.push([terminalCode, terminalMessage]),
+      });
+
+      expect(policy.nextDelayMs(1, closeInfo({ code, reason }))).toBeNull();
+      expect(policy.nextDelayMs(2, closeInfo({ code, reason }))).toBeNull();
+      expect(backoffCalls).toBe(0);
+      expect(retries).toEqual([]);
+      expect(terminals).toEqual([
+        [code, message],
+        [code, message],
+      ]);
+
+      // A terminal verdict never touches the 4409 duplicate counter: a
+      // conflict afterwards is still stale-paced, not terminal.
+      expect(policy.nextDelayMs(3, closeInfo())).not.toBeNull();
+      expect(terminals).toHaveLength(2);
+    }
   });
 
   test("a 4408 kernel dead-window close stays transient and backoff-paced", () => {

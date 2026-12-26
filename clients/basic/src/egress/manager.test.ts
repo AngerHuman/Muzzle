@@ -570,6 +570,59 @@ describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
     await waitFor(() => manager.readyCount === 2, 8_000, "pool refill");
     manager.stop("test done");
   }, 15_000);
+
+  test("stop() answers a pending waitReady waiter false (the terminal-close release)", async () => {
+    // browserOpen waits on waitReady; when the Hub tunnel goes terminal the
+    // TcpApi stops the manager, and a still-pending waiter must be released
+    // false instead of hanging out its full timeout.
+    ctx.ingress.silent = true;
+    try {
+      const manager = makeManager({ grant: { ...ctx.grant, sessionId: "bs_stop_waiter" } });
+      manager.start();
+      // The silent ingress never answers phase 1, so this waiter stays
+      // pending until stop() releases it — left unresolved it would hang
+      // out the full 60 s and blow the test timeout.
+      const pending = manager.waitReady(60_000);
+      manager.stop("session terminal");
+      expect(await pending).toBe(false);
+      expect(manager.isStopped).toBe(true);
+    } finally {
+      ctx.ingress.silent = false;
+    }
+  });
+
+  test("stop() destroys the parked READY pool sockets and never refills", async () => {
+    // Egress cleanup on terminal close: every parked pool connection is
+    // torn down (the ingress observes the closes) and the stopped manager
+    // dials nothing further.
+    const sessionId = "bs_stop_cleanup";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
+    await waitFor(
+      () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length === 2,
+      5_000,
+      "parked pool fill",
+    );
+
+    manager.stop("session terminal");
+    expect(manager.isStopped).toBe(true);
+    expect(manager.readyCount).toBe(0);
+    // The ingress side observes both parked sockets close.
+    await waitFor(
+      () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length === 0,
+      5_000,
+      "parked pool teardown",
+    );
+    // No refill after stop: the phase-1 request count for the session stays put.
+    const phase1ForSession = (): number =>
+      ctx.ingress.phase1Requests.filter((r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId)
+        .length;
+    const requestsAfterStop = phase1ForSession();
+    await new Promise((r) => setTimeout(r, 500));
+    expect(phase1ForSession()).toBe(requestsAfterStop);
+  });
 });
 
 describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
