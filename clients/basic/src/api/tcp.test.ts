@@ -1209,6 +1209,88 @@ describe("TcpApi browser egress", () => {
     expect(manager.stoppedWith).toBe("session closed");
   });
 
+  test("a transient drop rejects in-flight ops as recoverable, keeps the egress managers, and READY resumes the op lifecycle", async () => {
+    const session = browserSession();
+    session.advertisedCapabilities.push("secrets.get");
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    await openWith(session, api);
+    let revokes = 0;
+    api.onSudoRevoke(() => {
+      revokes += 1;
+    });
+
+    // An in-flight op when the tunnel drops transiently (4408 dead-window
+    // close -> backoff): the op dies fail-closed but RECOVERABLE, because a
+    // reconnect follows.
+    const inFlight = api.get("my_token");
+    session.emitState({ state: "backoff", closeCode: 4408 });
+
+    let error: unknown;
+    try {
+      await inFlight;
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(ApiTransportError);
+    expect((error as ApiTransportError).recoverable).toBe(true);
+    expect((error as Error).message).toBe("muzzle: exclave session lost (close 4408)");
+    // A transient drop is NOT a stop: the egress TLS connections to the
+    // navigator are independent of the Hub tunnel, and it is not a revoke.
+    expect(manager.stoppedWith).toBeNull();
+    expect(revokes).toBe(0);
+
+    // While the session is down, new ops fail fast instead of queueing.
+    await expect(api.get("my_token")).rejects.toThrow(
+      "muzzle: exclave session down (state=backoff)",
+    );
+
+    // The reconnect preserves the op lifecycle: after READY, new ops
+    // round-trip on the same TcpApi and the egress manager is still live.
+    session.emitState({ state: "ready" });
+    const afterReconnect = api.get("my_token");
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({ opId: op.opId, durationMs: 1, result: { value: "s3cr3t" } }),
+    );
+    await expect(afterReconnect).resolves.toBe("s3cr3t");
+    expect(manager.stoppedWith).toBeNull();
+  });
+
+  test("a terminal close rejects in-flight ops as non-recoverable and stops every egress manager", async () => {
+    const session = browserSession();
+    session.advertisedCapabilities.push("secrets.get");
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    await openWith(session, api);
+
+    const inFlight = api.get("my_token");
+    session.emitState({ state: "terminal", closeCode: 4403 });
+
+    let error: unknown;
+    try {
+      await inFlight;
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(ApiTransportError);
+    expect((error as ApiTransportError).recoverable).toBe(false);
+    expect((error as Error).message).toBe("muzzle: exclave session lost (close 4403)");
+    // Terminal close tears down every egress manager bound to the tunnel:
+    // the Hub-side browser sessions are gone with it.
+    expect(manager.stoppedWith).toBe("session terminal");
+
+    // The dead session fails new ops fast and never comes back (F30).
+    await expect(api.get("my_token")).rejects.toThrow(
+      "muzzle: exclave session down (state=terminal)",
+    );
+    await expect(api.waitForReady(60_000)).resolves.toBe(false);
+  });
+
   test("stopAllEgress stops every manager (exit / self-update path)", async () => {
     const session = browserSession();
     const manager = new FakeManager(true);
