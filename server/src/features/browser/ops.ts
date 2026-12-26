@@ -42,7 +42,7 @@ import type { SingleFlight } from "../../core/providers/singleflight";
 import { BROWSER_ERROR_MESSAGES } from "./error-catalog";
 import { resolveBrowserFill } from "./fill-policy";
 import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
-import { ArtifactObservation, BrowserAuditPolicy, InlineScreenshotObservation } from "./ops-audit";
+import { ArtifactObservation, BrowserAuditPolicy, BrowserResultObservation } from "./ops-audit";
 import {
   ActParamsDto,
   FillSecretParamsDto,
@@ -468,18 +468,43 @@ function buildMethods(
           // bytes) for direct-media clients.
           ...(result.download !== undefined ? { download: result.download } : {}),
         });
-        // 0.9.3: when a capture was requested, attach the metadata-only
-        // observation so the audit row records what rode the result.
-        if (
+        // 0.9.13: when a snapshot/screenshot capture was requested or rode
+        // the result, attach the metadata-only observation so the audit row
+        // records safe result telemetry — never snapshot text or imageBase64.
+        const snapshotRequested = includeSnapshot === true;
+        const screenshotRequested = includeScreenshot === true;
+        const hasSnapshotResult =
+          result.snapshot !== undefined || result.snapshotOmitted !== undefined;
+        const hasScreenshotResult =
           result.screenshot !== undefined ||
           result.screenshotOmitted !== undefined ||
-          result.screenshotUnchanged === true
-        ) {
-          outcome.audit = new InlineScreenshotObservation(
-            result.screenshot !== undefined,
-            result.screenshot?.bytes,
-            result.screenshotOmitted,
-            result.screenshotUnchanged,
+          result.screenshotUnchanged === true;
+        if (snapshotRequested || screenshotRequested || hasSnapshotResult || hasScreenshotResult) {
+          outcome.audit = new BrowserResultObservation(
+            snapshotRequested || hasSnapshotResult
+              ? {
+                  attached: result.snapshot !== undefined,
+                  ...(result.snapshot !== undefined
+                    ? { bytes: Buffer.byteLength(result.snapshot, "utf8") }
+                    : {}),
+                  ...(result.snapshotOmitted !== undefined
+                    ? { omitted: result.snapshotOmitted }
+                    : {}),
+                  ...(snapshotRequested ? { modeEffective: snapshotMode ?? "full" } : {}),
+                  delivery: "inline",
+                }
+              : undefined,
+            screenshotRequested || hasScreenshotResult
+              ? {
+                  attached: result.screenshot !== undefined,
+                  ...(result.screenshot !== undefined ? { bytes: result.screenshot.bytes } : {}),
+                  ...(result.screenshotOmitted !== undefined
+                    ? { omitted: result.screenshotOmitted }
+                    : {}),
+                  ...(result.screenshotUnchanged === true ? { unchanged: true } : {}),
+                  delivery: "inline",
+                }
+              : undefined,
           );
         }
         return outcome;
@@ -505,10 +530,20 @@ function buildMethods(
         // The navigator returns an aria snapshot with input values redacted
         // (raw aria snapshots include form control values) plus the
         // challenge state of the page.
-        return sendOk(ctx.conn, ctx.opId, {
+        const outcome = sendOk(ctx.conn, ctx.opId, {
           snapshot: result.snapshot,
           challenge: result.challenge,
         });
+        // 0.9.13: attach the metadata-only observation so the audit row
+        // records safe result telemetry (attached flag, UTF-8 byte length,
+        // effective mode, standalone delivery) — never the snapshot text.
+        outcome.audit = new BrowserResultObservation({
+          attached: true,
+          bytes: Buffer.byteLength(result.snapshot, "utf8"),
+          modeEffective: params.value.mode ?? "full",
+          delivery: "standalone",
+        });
+        return outcome;
       } catch (error) {
         // Fail-closed: the navigator refuses snapshots it cannot safely
         // capture (editable content that could not be cleared/verified) —
@@ -607,7 +642,7 @@ function buildMethods(
         // early) — passed through as a successful op result so the agent
         // sees exactly which item failed and why; single-action failures
         // still throw navigator-side and answer a coded op error below.
-        return sendOk(ctx.conn, ctx.opId, {
+        const outcome = sendOk(ctx.conn, ctx.opId, {
           ok: result.ok,
           url: result.url,
           title: result.title,
@@ -633,6 +668,53 @@ function buildMethods(
           // bytes) for direct-media clients.
           ...(result.download !== undefined ? { download: result.download } : {}),
         });
+        // 0.9.13: when a snapshot/screenshot capture was requested or rode
+        // the result, attach the metadata-only observation so the audit row
+        // records safe result telemetry — never snapshot text or imageBase64.
+        // The fail-closed stripScreenshot path is recorded as the
+        // "screenshot_failed" omission reason.
+        const snapshotRequested = includeSnapshot === true;
+        const screenshotRequested = includeScreenshot === true;
+        const hasSnapshotResult =
+          result.snapshot !== undefined || result.snapshotOmitted !== undefined;
+        const hasScreenshotResult =
+          result.screenshot !== undefined ||
+          result.screenshotOmitted !== undefined ||
+          result.screenshotUnchanged === true ||
+          stripScreenshot;
+        if (snapshotRequested || screenshotRequested || hasSnapshotResult || hasScreenshotResult) {
+          outcome.audit = new BrowserResultObservation(
+            snapshotRequested || hasSnapshotResult
+              ? {
+                  attached: result.snapshot !== undefined,
+                  ...(result.snapshot !== undefined
+                    ? { bytes: Buffer.byteLength(result.snapshot, "utf8") }
+                    : {}),
+                  ...(result.snapshotOmitted !== undefined
+                    ? { omitted: result.snapshotOmitted }
+                    : {}),
+                  ...(snapshotRequested ? { modeEffective: snapshotMode ?? "full" } : {}),
+                  delivery: "inline",
+                }
+              : undefined,
+            screenshotRequested || hasScreenshotResult
+              ? {
+                  attached: result.screenshot !== undefined && !stripScreenshot,
+                  ...(result.screenshot !== undefined && !stripScreenshot
+                    ? { bytes: result.screenshot.bytes }
+                    : {}),
+                  ...(stripScreenshot
+                    ? { omitted: "screenshot_failed" }
+                    : result.screenshotOmitted !== undefined
+                      ? { omitted: result.screenshotOmitted }
+                      : {}),
+                  ...(result.screenshotUnchanged === true ? { unchanged: true } : {}),
+                  delivery: "inline",
+                }
+              : undefined,
+          );
+        }
+        return outcome;
       } catch (error) {
         return failOp(ctx, gate.session, error);
       }

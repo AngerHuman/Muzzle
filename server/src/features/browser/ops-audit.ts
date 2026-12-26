@@ -1,8 +1,9 @@
 /**
  * Browser ops audit support: the sanitized outcome observations that
- * artifact-mode and inline-screenshot ops attach to their results, the
- * metadata-only audit detail builder for browser.act / browser.snapshot, and
- * the one audit policy object shared by every browser.* method.
+ * artifact-mode and snapshot/screenshot-capture ops attach to their
+ * results, the metadata-only audit detail builder for browser.act /
+ * browser.snapshot, and the one audit policy object shared by every
+ * browser.* method.
  *
  * Extracted from ops.ts (ticket 8e4e5). This is audit-output sanitization,
  * not structured-input validation (AGENTS.md documented exception): the op's
@@ -15,6 +16,7 @@
 import {
   BROWSER_ACT_ACTIONS,
   BROWSER_SNAPSHOT_MODES,
+  type BrowserSnapshotMode,
   MAX_BATCH_ACTIONS,
   MAX_SNAPSHOT_DEPTH,
 } from "@muzzle/protocol/browser-dto";
@@ -58,27 +60,79 @@ export class ArtifactObservation {
 }
 
 /**
- * 0.9.3: sanitized observation a browser.navigate outcome attaches when an
- * inline screenshot was requested — METADATA ONLY (attached flag, byte
- * count, omission reason, dedup marker), never imageBase64, so the audit
- * row records what rode the op result without ever persisting pixels.
+ * 0.9.13: metadata-only snapshot telemetry carried by a
+ * BrowserResultObservation — the attached flag, the UTF-8 byte length of
+ * the snapshot text, the structured omission reason, the effective capture
+ * mode and the delivery path. Never the snapshot text itself.
  */
-export class InlineScreenshotObservation {
+export interface BrowserSnapshotObservation {
+  attached: boolean;
+  bytes?: number;
+  omitted?: string;
+  modeEffective?: BrowserSnapshotMode;
+  delivery: "inline" | "standalone";
+}
+
+/**
+ * 0.9.13: metadata-only inline-screenshot telemetry carried by a
+ * BrowserResultObservation — the attached flag, the JPEG byte count, the
+ * structured omission reason, the auto-mode dedup marker and the delivery
+ * path. Never imageBase64 or pixels.
+ */
+export interface BrowserScreenshotObservation {
+  attached: boolean;
+  bytes?: number;
+  omitted?: string;
+  unchanged?: boolean;
+  delivery: "inline";
+}
+
+/**
+ * 0.9.13: unified sanitized observation a browser.navigate / browser.act /
+ * browser.snapshot outcome attaches when a snapshot or inline-screenshot
+ * capture was requested or rode the result — METADATA ONLY, so the audit
+ * row records safe result telemetry (attached flags, byte counts, omission
+ * reasons, effective modes, inline/standalone delivery) without ever
+ * persisting snapshot text, imageBase64, URLs, refs, coordinates, keys or
+ * secrets. metadata() merges into the audit row's params as a nested
+ * `snapshot` object ({attached, bytes?, omitted?, modeEffective?,
+ * delivery}) and a nested `screenshot` object that keeps the 0.9.3 key
+ * names (screenshotAttached/screenshotBytes/screenshotOmitted/
+ * screenshotUnchanged, so existing ops_log queries keep working) plus the
+ * 0.9.13 `delivery` key. Replaces the 0.9.3 InlineScreenshotObservation.
+ */
+export class BrowserResultObservation {
   constructor(
-    readonly attached: boolean,
-    readonly bytes?: number,
-    readonly omitted?: string,
-    readonly unchanged?: boolean,
+    readonly snapshot?: BrowserSnapshotObservation,
+    readonly screenshot?: BrowserScreenshotObservation,
   ) {}
 
   /** The metadata-only shape merged into the audit row's params. */
   metadata(): Record<string, unknown> {
-    return {
-      screenshotAttached: this.attached,
-      ...(this.bytes !== undefined ? { screenshotBytes: this.bytes } : {}),
-      ...(this.omitted !== undefined ? { screenshotOmitted: this.omitted } : {}),
-      ...(this.unchanged === true ? { screenshotUnchanged: true } : {}),
-    };
+    const params: Record<string, unknown> = {};
+    if (this.snapshot !== undefined) {
+      params.snapshot = {
+        attached: this.snapshot.attached,
+        ...(this.snapshot.bytes !== undefined ? { bytes: this.snapshot.bytes } : {}),
+        ...(this.snapshot.omitted !== undefined ? { omitted: this.snapshot.omitted } : {}),
+        ...(this.snapshot.modeEffective !== undefined
+          ? { modeEffective: this.snapshot.modeEffective }
+          : {}),
+        delivery: this.snapshot.delivery,
+      };
+    }
+    if (this.screenshot !== undefined) {
+      params.screenshot = {
+        screenshotAttached: this.screenshot.attached,
+        ...(this.screenshot.bytes !== undefined ? { screenshotBytes: this.screenshot.bytes } : {}),
+        ...(this.screenshot.omitted !== undefined
+          ? { screenshotOmitted: this.screenshot.omitted }
+          : {}),
+        ...(this.screenshot.unchanged === true ? { screenshotUnchanged: true } : {}),
+        delivery: this.screenshot.delivery,
+      };
+    }
+    return params;
   }
 }
 
@@ -159,11 +213,40 @@ function actSnapshotAuditParams(method: string, raw: unknown): Record<string, un
 }
 
 /**
+ * 0.9.13: the safe snapshot telemetry a browser.snapshot ERROR row carries
+ * when no result observation was attached (the op settled before a capture
+ * rode the result): `attached: false` plus the standalone delivery path,
+ * and the effective mode derived from the RAW params — a whitelisted mode
+ * string, else the "full" default ONLY when the mode key is entirely
+ * absent. A present but malformed mode (a non-string value or a string
+ * outside the whitelist) means the call was rejected before any capture,
+ * so no modeEffective is derivable and the key stays absent. Never
+ * snapshot text.
+ */
+function snapshotErrorAuditParams(raw: unknown): Record<string, unknown> {
+  const snapshot: Record<string, unknown> = { attached: false, delivery: "standalone" };
+  if (!isRecord(raw)) return snapshot;
+  if (raw.mode === undefined) {
+    // No mode key passed: the "full" default would have applied.
+    snapshot.modeEffective = "full";
+  } else if (
+    typeof raw.mode === "string" &&
+    (BROWSER_SNAPSHOT_MODES as readonly string[]).includes(raw.mode)
+  ) {
+    snapshot.modeEffective = raw.mode;
+  }
+  return snapshot;
+}
+
+/**
  * The one audit policy object shared by every browser.* method:
  * - browser.act / browser.snapshot record exactly one metadata-only row
  *   per settled op (success or error): the FACT of the call (sessionId,
- *   action name(s), safe option flags via actSnapshotAuditParams) — never
- *   text/key/ref/coordinates, typed values or snapshot content;
+ *   action name(s), safe option flags via actSnapshotAuditParams) plus the
+ *   0.9.13 result telemetry — act isBatched/batchLen on every row, and the
+ *   BrowserResultObservation metadata (nested snapshot/screenshot objects)
+ *   when the handler attached one — never text/key/ref/coordinates, typed
+ *   values or snapshot content;
  * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
  *   the ordinary row — their params carry sessionId/secretKey/url only,
  *   never secret or cookie values;
@@ -174,13 +257,37 @@ export class BrowserAuditPolicy implements OpAuditPolicy {
   constructor(private readonly service: BrowserService | null) {}
 
   onOp(ctx: OpAuditContext): OpAuditRow[] {
+    const observation = ctx.outcome.audit;
     // 0.9.7: browser.act / browser.snapshot record exactly one metadata-only
     // row per settled op (success or error) — the ordinary row shape with
     // explicitly sanitized params (never the raw params: a rejected request
     // may carry arbitrary keys/content).
     if (ctx.method === "browser.act" || ctx.method === "browser.snapshot") {
       const row = ordinaryAuditRow(ctx);
-      return [{ ...row, params: actSnapshotAuditParams(ctx.method, ctx.params) }];
+      const params = actSnapshotAuditParams(ctx.method, ctx.params);
+      // 0.9.13: act batch telemetry re-derived from the RAW params (a
+      // boolean and a capped integer only — never item payloads):
+      // isBatched/batchLen ride every browser.act row, success or error.
+      if (ctx.method === "browser.act" && isRecord(ctx.params)) {
+        const actions = ctx.params.actions;
+        if (Array.isArray(actions)) {
+          params.isBatched = true;
+          params.batchLen = Math.min(actions.length, MAX_BATCH_ACTIONS);
+        } else {
+          params.isBatched = false;
+          params.batchLen = 1;
+        }
+      }
+      if (observation instanceof BrowserResultObservation) {
+        // 0.9.13: merge the result telemetry (metadata only) into the row.
+        Object.assign(params, observation.metadata());
+      } else if (ctx.method === "browser.snapshot") {
+        // Error path (no observation attached): error_code already carries
+        // the reason; the row still records the safe modeEffective when the
+        // raw params allow deriving it — never snapshot text.
+        params.snapshot = snapshotErrorAuditParams(ctx.params);
+      }
+      return [{ ...row, params }];
     }
     // Artifact-mode ops attach an ArtifactObservation: record the descriptor
     // metadata (never bytes) under the op's key — "artifact" for
@@ -188,19 +295,13 @@ export class BrowserAuditPolicy implements OpAuditPolicy {
     // recording — alongside the sessionId params, before the exclave
     // fetches the artifact. The method must match the observation's key so a
     // stray observation can never leak into another op's row.
-    const observation = ctx.outcome.audit;
-    // 0.9.3: browser.navigate with a requested inline screenshot attaches an
-    // InlineScreenshotObservation — merge its METADATA ONLY into the
-    // ordinary row (never imageBase64).
-    if (ctx.method === "browser.navigate" && observation instanceof InlineScreenshotObservation) {
+    // 0.9.13: browser.navigate with a requested snapshot/inline screenshot
+    // attaches a BrowserResultObservation — merge its METADATA ONLY into
+    // the ordinary row (never snapshot text or imageBase64).
+    if (ctx.method === "browser.navigate" && observation instanceof BrowserResultObservation) {
       const row = ordinaryAuditRow(ctx);
       const baseParams = isRecord(row.params) ? row.params : {};
-      return [
-        {
-          ...row,
-          params: { ...baseParams, screenshot: observation.metadata() },
-        },
-      ];
+      return [{ ...row, params: { ...baseParams, ...observation.metadata() } }];
     }
     if (observation instanceof ArtifactObservation) {
       const methodKey =
