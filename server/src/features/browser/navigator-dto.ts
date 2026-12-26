@@ -1,0 +1,581 @@
+/**
+ * Navigator control-API wire contract: the request/response shapes the Hub
+ * exchanges with the navigator, plus the @muzzle/validator DTO classes and
+ * type guards that validate them (AGENTS.md: structured wire input goes
+ * through Validator DTOs, never handwritten checks).
+ *
+ * Extracted from navigator-client.ts (ticket 8e4e5) so the transport client
+ * depends on this module one-way — nothing here imports the client. Response
+ * DTOs use the DEFAULT (tolerant) validate options: a newer navigator may
+ * add fields this client does not know — they are stripped, not rejected,
+ * so version skew stays compatible — while a malformed KNOWN field fails
+ * the parse closed (malformed_response) instead of flowing on as an
+ * unchecked `as T` cast. Path-segment DTOs (SessionIdPathDto,
+ * ArtifactIdPathDto) use STRICT options. Decorator order and error
+ * semantics are unchanged from the original definitions; navigator-client.ts
+ * re-exports the public shapes so its existing import paths keep working.
+ */
+
+import {
+  BROWSER_ACT_ACTIONS,
+  type BrowserActAction,
+  type BrowserAutoScreenshotMode,
+  type BrowserSnapshotMode,
+} from "@muzzle/protocol/browser-dto";
+import { DownloadArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
+import {
+  type DownloadArtifactDescriptor,
+  MEDIA_ARTIFACT_ID_RE,
+  type MediaArtifactDescriptor,
+} from "@muzzle/protocol/egress-policy";
+import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
+import {
+  IsArrayOf,
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsNullable,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Matches,
+  Min,
+  STRICT_VALIDATE_OPTIONS,
+  Type,
+  ValidateNested,
+  Validator,
+} from "@muzzle/validator";
+import { isRecord } from "../../core/validation";
+
+export interface NavigatorSessionOpen {
+  sessionId: string;
+  exclaveId: string;
+  /** Per-session 256-bit egress token (hex) from the grant. */
+  token: string;
+  grantExpiresAt: number;
+  hubBootId: string;
+  ignoreHTTPSErrors?: boolean;
+  /**
+   * Per-result size budget in bytes (ops frame cap minus envelope headroom)
+   * the navigator enforces for snapshot/screenshot results.
+   */
+  maxResultBytes?: number;
+  /**
+   * Phase 1 opt-in: record the session with Playwright recordVideo (.webm).
+   * The navigator finalizes the video on context close and returns its
+   * descriptor in the close answer.
+   */
+  recordVideo?: boolean;
+  /**
+   * Phase 1 persistent profile: the Hub-minted opaque profile id. The
+   * navigator stages the saved profile and launches a persistent context;
+   * the agent-facing profile NAME never leaves the Hub.
+   */
+  profileId?: string;
+  /**
+   * 0.9.3: per-session automatic inline-screenshot mode for navigate/act
+   * ("off" / "on_change"). Only sent when non-default (version-skew safe
+   * against an older navigator's STRICT open DTO).
+   */
+  autoScreenshot?: BrowserAutoScreenshotMode;
+}
+
+/**
+ * 0.9.3: one bounded inline JPEG attached to a navigate/act answer.
+ * `bytes` is the raw JPEG byte length (metadata only — the base64 itself
+ * never reaches Hub logs or audit rows).
+ */
+export interface NavigatorInlineScreenshot {
+  imageBase64: string;
+  mimeType: "image/jpeg";
+  bytes: number;
+}
+
+/** 0.9.3: the structured reasons an inline screenshot can be omitted. */
+export type NavigatorScreenshotOmittedReason =
+  | "too_large"
+  | "sensitive_page"
+  | "screenshot_blocked_sensitive"
+  | "screenshot_unmaskable"
+  | "screenshot_timeout"
+  | "screenshot_failed";
+
+/** 0.9.3: the inline-screenshot answer fields shared by navigate/act. */
+export interface NavigatorInlineScreenshotFields {
+  screenshot?: NavigatorInlineScreenshot;
+  screenshotOmitted?: NavigatorScreenshotOmittedReason;
+  screenshotUnchanged?: boolean;
+}
+
+export interface NavigatorNavigateResult extends NavigatorInlineScreenshotFields {
+  url: string;
+  title: string;
+  /** Challenge/interstitial state of the final page (see the navigator). */
+  challenge: NavigatorChallengeState;
+  /**
+   * Round-5 finding 9: the HTTP status of the main-frame response, when
+   * available. A 4xx/5xx error page is a successful navigation (the page
+   * rendered); the status lets the agent distinguish it from a normal page.
+   */
+  httpStatus?: number;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): the bounded post-navigation
+   * snapshot, present only when requested and captured within budget.
+   */
+  snapshot?: string;
+  /**
+   * SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason
+   * when the requested snapshot was skipped (never a navigation failure).
+   */
+  snapshotOmitted?: string;
+  /**
+   * Navigator file download support: when the navigation triggered a file
+   * download, its metadata-only descriptor (never bytes). The exclave
+   * fetches the bytes separately over the direct :9444 media path.
+   */
+  download?: DownloadArtifactDescriptor;
+}
+
+/**
+ * Challenge/interstitial recognition state, produced by the navigator's
+ * in-page scan. `detected: true, kind: null` means UNVERIFIABLE (the scan
+ * could not run) — fail-closed, never a false "clean".
+ */
+export interface NavigatorChallengeState {
+  detected: boolean;
+  kind: "cloudflare" | "anubis" | "generic" | null;
+}
+
+export interface NavigatorActResult extends NavigatorInlineScreenshotFields {
+  url: string;
+  title: string | null;
+  urlChanged: boolean;
+  /**
+   * SpeedUp Phase 2 batch mode: per-action statuses of the executed items.
+   * Absent in single-action mode (which keeps the throw-on-failure contract).
+   */
+  actions?: NavigatorActActionStatus[];
+  /** SpeedUp Phase 2 batch mode: why the batch stopped early, when it did. */
+  stoppedReason?: "error" | "dialog" | "popup";
+  /** SpeedUp Phase 2 (includeSnapshot opt-in): the bounded post-op snapshot. */
+  snapshot?: string;
+  /** SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason. */
+  snapshotOmitted?: string;
+  /**
+   * Navigator file download support: when the action triggered a file
+   * download, its metadata-only descriptor (never bytes).
+   */
+  download?: DownloadArtifactDescriptor;
+}
+
+/** One executed item of a batched browser_act call (SpeedUp Phase 2). */
+export interface NavigatorActActionStatus {
+  action: BrowserActAction;
+  ok: boolean;
+  code?: string;
+  message?: string;
+}
+
+/** One item of a batched browser_act actions[] array (SpeedUp Phase 2). */
+export interface NavigatorActItem {
+  action: BrowserActAction;
+  ref?: string;
+  text?: string;
+  key?: string;
+  /** Viewport pixel x coordinate (click_at only; the navigator bounds-checks it against the live viewport). */
+  x?: number;
+  /** Viewport pixel y coordinate (click_at only). */
+  y?: number;
+}
+
+export type NavigatorFillStatus = "filled" | "no_form" | "challenge";
+
+export interface NavigatorFillSecretResult {
+  filled: string[];
+  status: NavigatorFillStatus;
+  challenge?: NavigatorChallengeState;
+}
+
+export interface NavigatorAct {
+  /**
+   * The single action. Optional at the type level because a batched call
+   * carries `actions` instead — the shared DTO (BrowserActInputDto) enforces
+   * exactly-one-of on the wire.
+   */
+  action?: BrowserActAction;
+  ref?: string;
+  text?: string;
+  key?: string;
+  /** Viewport pixel x coordinate (click_at only; the navigator bounds-checks it against the live viewport). */
+  x?: number;
+  /** Viewport pixel y coordinate (click_at only). */
+  y?: number;
+  /**
+   * SpeedUp Phase 2: batched actions — mutually exclusive with the
+   * single-action fields; executed in order, fail-fast on the first
+   * error/dialog/popup.
+   */
+  actions?: NavigatorActItem[];
+  /** SpeedUp Phase 2: opt-in post-op snapshot in the result (default false). */
+  includeSnapshot?: boolean;
+  /**
+   * 0.9.2: optional mode for the included snapshot ("full" default /
+   * "compact" / "interactive"; companion-ruled at the DTO surfaces to
+   * require includeSnapshot: true).
+   */
+  snapshotMode?: BrowserSnapshotMode;
+  /** 0.9.3: opt-in inline screenshot in the result (default false). */
+  includeScreenshot?: boolean;
+}
+
+export interface NavigatorFillSecret {
+  username?: string;
+  password?: string;
+  ref?: string;
+  field?: "username" | "password";
+  /**
+   * The live page host the Hub validated at fill time (HTTPS, and the
+   * secret's own `allowed_domains` policy in the Hub fill policy). REQUIRED:
+   * the navigator re-checks the live page URL against this host immediately
+   * before filling (TOCTOU protection). The navigator DTO rejects requests
+   * without it.
+   */
+  expectedHost: string;
+}
+
+export interface NavigatorScreenshot {
+  imageBase64: string;
+  mimeType: string;
+}
+
+/**
+ * The media artifact descriptor the navigator returns from
+ * `POST /sessions/:id/screenshot-artifact` (Phase 0 binary streaming).
+ * Metadata ONLY — never bytes/base64. Validated with the SHARED DTO
+ * (@muzzle/protocol/egress-dto, AGENTS.md): a malformed descriptor fails the
+ * op closed instead of reaching the exclave.
+ */
+export interface NavigatorScreenshotArtifact {
+  ok: true;
+  artifact: MediaArtifactDescriptor;
+}
+
+/**
+ * Session id path-segment shape — the shared @muzzle/protocol/wire-shapes
+ * ID_SEGMENT_RE (the navigator's SessionPathDto imports the same constant).
+ * Alnum-first: a leading dot would make "."/".." valid path segments.
+ * Minted session ids (bs_<uuid>) start alphanumeric.
+ */
+const SESSION_ID_RE = ID_SEGMENT_RE;
+
+export class SessionIdPathDto extends Validator {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+export class ArtifactIdPathDto extends Validator {
+  @Matches(MEDIA_ARTIFACT_ID_RE)
+  @IsString()
+  artifactId: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The close answer's Phase 1 profile flag. Tolerant (default) options: a
+ * newer navigator may add fields this client does not know; a malformed
+ * profileSaved fails the parse closed.
+ */
+export class NavigatorCloseAnswerDto extends Validator {
+  @IsBoolean()
+  @IsOptional()
+  profileSaved?: boolean;
+}
+
+/**
+ * F14: shared guard for the nested `challenge` object — the validator has no
+ * nested-DTO decorator, so challenge-bearing answers check it after the
+ * enclosing DTO parse. Fail-closed: anything outside the documented shape
+ * (including `detected: true, kind: null` UNVERIFIABLE, which IS valid) is
+ * rejected rather than cast.
+ */
+export function isNavigatorChallengeState(value: unknown): value is NavigatorChallengeState {
+  if (!isRecord(value)) return false;
+  if (typeof value.detected !== "boolean") return false;
+  const kind = value.kind;
+  return kind === null || kind === "cloudflare" || kind === "anubis" || kind === "generic";
+}
+
+/**
+ * F14 response DTOs for the navigator control API. All use the DEFAULT
+ * (tolerant) validate options: a newer navigator may add fields this client
+ * does not know — they are stripped, not rejected, so version skew stays
+ * compatible — while a malformed KNOWN field fails the parse closed
+ * (malformed_response) instead of flowing on as an unchecked `as T` cast.
+ */
+export class NavigatorHealthDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsNumber()
+  @IsOptional()
+  sessions?: number;
+
+  @IsString()
+  @IsOptional()
+  version?: string;
+}
+
+export class NavigatorOpenAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  sessionId: string;
+
+  @IsIn(["created", "restored"])
+  @IsOptional()
+  profileStatus?: "created" | "restored";
+}
+
+/**
+ * 0.9.3: the nested inline screenshot payload of a navigate/act answer.
+ * Optional for version skew — an older navigator never sends it; when
+ * present it must be well-formed. Tolerant (default) options like the
+ * other answer DTOs.
+ */
+class NavigatorInlineScreenshotDto extends Validator {
+  @IsString()
+  imageBase64: string;
+
+  @IsIn(["image/jpeg"])
+  @IsString()
+  mimeType: "image/jpeg";
+
+  @Min(0)
+  @IsInt()
+  bytes: number;
+}
+
+/** The 0.9.3 screenshotOmitted reason vocabulary (shared wire shape). */
+const NAVIGATOR_SCREENSHOT_OMITTED_REASONS = [
+  "too_large",
+  "sensitive_page",
+  "screenshot_blocked_sensitive",
+  "screenshot_unmaskable",
+  "screenshot_timeout",
+  "screenshot_failed",
+] as const;
+
+export class NavigatorNavigateAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  url: string;
+
+  @IsString()
+  title: string;
+
+  @IsNumber()
+  @IsOptional()
+  httpStatus?: number;
+
+  // SpeedUp Phase 2 (includeSnapshot opt-in): optional for version skew — an
+  // older navigator never sends these; when present they must be well-formed.
+  @IsString()
+  @IsOptional()
+  snapshot?: string;
+
+  @IsString()
+  @IsOptional()
+  snapshotOmitted?: string;
+
+  // 0.9.3 inline screenshot: optional for version skew; mutually exclusive
+  // with screenshotOmitted/screenshotUnchanged by the navigator's contract.
+  @ValidateNested()
+  @Type(() => NavigatorInlineScreenshotDto)
+  @IsOptional()
+  screenshot?: NavigatorInlineScreenshot;
+
+  @IsIn(NAVIGATOR_SCREENSHOT_OMITTED_REASONS)
+  @IsString()
+  @IsOptional()
+  screenshotOmitted?: NavigatorScreenshotOmittedReason;
+
+  @IsBoolean()
+  @IsOptional()
+  screenshotUnchanged?: boolean;
+  /**
+   * Navigator file download support: optional for version skew — an older
+   * navigator never sends it; when present it must be a well-formed
+   * descriptor (validated with the shared @muzzle/protocol/egress-dto DTO).
+   * @IsOptional sits at the bottom so an absent field short-circuits before
+   * the nested validation runs.
+   */
+  @ValidateNested()
+  @Type(() => DownloadArtifactDescriptorDto)
+  @IsOptional()
+  download?: DownloadArtifactDescriptor;
+}
+
+export class NavigatorSnapshotAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  snapshot: string;
+}
+
+export class NavigatorUrlAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  url: string;
+}
+
+/** One executed item of a batched act answer (SpeedUp Phase 2). */
+class NavigatorActActionStatusDto extends Validator {
+  @IsIn(BROWSER_ACT_ACTIONS)
+  @IsString()
+  action: BrowserActAction;
+
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  @IsOptional()
+  code?: string;
+
+  @IsString()
+  @IsOptional()
+  message?: string;
+}
+
+export class NavigatorActAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  url: string;
+
+  @IsString()
+  @IsNullable()
+  title: string | null;
+
+  @IsBoolean()
+  urlChanged: boolean;
+
+  // SpeedUp Phase 2 batch mode: optional for version skew (single-action
+  // answers never carry these); when present they must be well-formed.
+  @IsArrayOf(() => NavigatorActActionStatusDto)
+  @IsOptional()
+  actions?: NavigatorActActionStatus[];
+
+  @IsIn(["error", "dialog", "popup"])
+  @IsString()
+  @IsOptional()
+  stoppedReason?: "error" | "dialog" | "popup";
+
+  @IsString()
+  @IsOptional()
+  snapshot?: string;
+
+  @IsString()
+  @IsOptional()
+  snapshotOmitted?: string;
+
+  // 0.9.3 inline screenshot: optional for version skew.
+  @ValidateNested()
+  @Type(() => NavigatorInlineScreenshotDto)
+  @IsOptional()
+  screenshot?: NavigatorInlineScreenshot;
+
+  @IsIn(NAVIGATOR_SCREENSHOT_OMITTED_REASONS)
+  @IsString()
+  @IsOptional()
+  screenshotOmitted?: NavigatorScreenshotOmittedReason;
+
+  @IsBoolean()
+  @IsOptional()
+  screenshotUnchanged?: boolean;
+  /**
+   * Navigator file download support: optional for version skew; when
+   * present it must be a well-formed descriptor (the shared
+   * @muzzle/protocol/egress-dto DTO).
+   */
+  @ValidateNested()
+  @Type(() => DownloadArtifactDescriptorDto)
+  @IsOptional()
+  download?: DownloadArtifactDescriptor;
+}
+
+export class NavigatorFillSecretAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsArrayOf("string")
+  filled: string[];
+
+  @IsIn(["filled", "no_form", "challenge"])
+  status: NavigatorFillStatus;
+}
+
+export class NavigatorScreenshotAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsString()
+  imageBase64: string;
+
+  @IsString()
+  mimeType: string;
+}
+
+export class NavigatorDeletedAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsBoolean()
+  deleted: boolean;
+}
+
+/**
+ * Navigator file download support: the POST /sessions/:id/downloads answer —
+ * the session's completed download descriptors (metadata only, chronological
+ * order, oldest first). Each item is validated with the shared
+ * @muzzle/protocol/egress-dto DownloadArtifactDescriptorDto.
+ */
+export class NavigatorDownloadsAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsArrayOf(() => DownloadArtifactDescriptorDto)
+  downloads: DownloadArtifactDescriptor[];
+}
+
+export class NavigatorRemovedAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsNumber()
+  removed: number;
+}
+
+export class NavigatorRevokedAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsNumber()
+  revoked: number;
+}
+
+export interface NavigatorHealth {
+  ok: boolean;
+  sessions: number;
+  version: string;
+}
