@@ -58,6 +58,7 @@ import {
 } from "@muzzle/protocol/wire-shapes";
 import { CoerceNumber, IsInt, IsString, Matches, Min, Validator } from "@muzzle/validator";
 import type { StoredArtifact } from "./artifact-store";
+import { type IngressConnBook, IngressConnRegistry } from "./egress/conn-registry";
 
 /** Max time a raw pre-TLS connection has to complete the TLS handshake. */
 export const TLS_HANDSHAKE_TIMEOUT_MS = 5_000;
@@ -303,14 +304,13 @@ interface SessionState {
   mediaRetentionTimer: ReturnType<typeof setTimeout> | null;
 }
 
-/** Per-connection bookkeeping shared between the raw handler and phase 1. */
-interface ConnBook {
-  phase: "pre-tls" | "pre-auth" | "ready" | "stream" | "media";
-  session: SessionState | null;
-  authed: boolean;
-  counted: boolean;
-  phase1Timer: ReturnType<typeof setTimeout> | null;
-}
+/**
+ * Per-connection bookkeeping shared between the raw handler and phase 1 —
+ * the canonical registry book (navigator/src/egress/conn-registry.ts)
+ * instantiated with this module's SessionState. Phase counts derive from
+ * the registry's iterable book set; there are no manual counters.
+ */
+type ConnBook = IngressConnBook<SessionState>;
 
 /**
  * A READY socket died before the CONNECT completed — claim may retry. It is
@@ -358,12 +358,12 @@ export class EgressIngress {
   private readonly phase1Server: http.Server;
   private readonly secureContext: tls.SecureContext;
   private boundPort = 0;
-  private preTlsConns = 0;
-  private preAuthConns = 0;
-  /** Every live ingress socket (raw, pre-auth, pooled, active) — destroyed at stop. */
-  private readonly allConns = new Set<net.Socket>();
-  /** Per-socket bookkeeping shared with the phase-1 server handlers. */
-  private readonly books = new WeakMap<net.Socket, ConnBook>();
+  /**
+   * Canonical iterable connection-book registry: owns the live books, the
+   * socket -> book map (raw + wrapped TLS sockets share one book) and the
+   * allConns socket set. preTlsCount/preAuthCount derive from it.
+   */
+  private readonly registry = new IngressConnRegistry<SessionState>();
   private readonly tlsHandshakeTimeoutMs: number;
   private readonly phase1HeadersTimeoutMs: number;
   private readonly openTimeoutMs: number;
@@ -700,14 +700,14 @@ export class EgressIngress {
     this.artifacts = artifacts;
   }
 
-  /** Pre-TLS raw connection count (tests + health introspection). */
+  /** Pre-TLS raw connection count, derived from the canonical registry (tests + health introspection). */
   get preTlsCount(): number {
-    return this.preTlsConns;
+    return this.registry.preTlsCount;
   }
 
-  /** Pre-auth (post-handshake, pre-phase-1-auth) connection count. */
+  /** Pre-auth (post-handshake, pre-phase-1-auth) connection count, derived from the registry. */
   get preAuthCount(): number {
-    return this.preAuthConns;
+    return this.registry.preAuthCount;
   }
 
   async stop(): Promise<void> {
@@ -717,9 +717,7 @@ export class EgressIngress {
     this.revokedTombstones.clear();
     // Pre-auth connections belong to no session yet; destroy every live
     // socket so server.close() cannot hang on them.
-    for (const sock of [...this.allConns]) {
-      sock.destroy();
-    }
+    this.registry.destroyAll();
     const server = this.rawServer;
     this.rawServer = null;
     if (server !== null) {
@@ -830,22 +828,13 @@ export class EgressIngress {
 
   private onRawConnection(rawSock: net.Socket): void {
     this.sweepTombstones();
-    if (this.preTlsConns >= this.maxPreTlsConnsGlobal) {
+    if (this.registry.preTlsCount >= this.maxPreTlsConnsGlobal) {
       this.log({ event: "egress.ingress.pre_tls_cap" });
       rawSock.destroy();
       return;
     }
-    this.preTlsConns += 1;
-    this.allConns.add(rawSock);
+    const book = this.registry.trackRaw(rawSock);
     rawSock.setKeepAlive(true, KEEPALIVE_MS);
-    const book: ConnBook = {
-      phase: "pre-tls",
-      session: null,
-      authed: false,
-      counted: true,
-      phase1Timer: null,
-    };
-    this.books.set(rawSock, book);
 
     let tlsSock: tls.TLSSocket | null = null;
     const handshakeTimer = setTimeout(() => {
@@ -857,13 +846,11 @@ export class EgressIngress {
 
     const onRawClose = (): void => {
       clearTimeout(handshakeTimer);
-      this.allConns.delete(rawSock);
-      if (book.counted && book.phase === "pre-tls") {
-        book.counted = false;
-        this.preTlsConns -= 1;
-      }
-      if (tlsSock !== null) this.allConns.delete(tlsSock);
-      this.finishBook(book, rawSock);
+      // The raw close ends the connection's counting life: release both
+      // sockets (the wrapped TLS socket dies with its raw socket), which
+      // finishes the book and drops the derived counts exactly once.
+      this.registry.releaseSocket(rawSock);
+      if (tlsSock !== null) this.registry.releaseSocket(tlsSock);
     };
     rawSock.once("close", onRawClose);
     rawSock.once("error", () => rawSock.destroy());
@@ -877,21 +864,20 @@ export class EgressIngress {
       secureContext: this.secureContext,
       allowHalfOpen: true,
     } as tls.TLSSocketOptions);
-    this.allConns.add(tlsSock);
-    this.books.set(tlsSock, book);
+    this.registry.attachTls(book, tlsSock);
     tlsSock.on("secure", () => {
       clearTimeout(handshakeTimer);
       if (book.phase !== "pre-tls") return; // destroyed while handshaking
-      book.phase = "pre-auth";
-      this.preTlsConns -= 1;
-      book.counted = false;
-      if (this.preAuthConns >= this.maxPreAuthConnsGlobal) {
+      if (this.registry.preAuthCount >= this.maxPreAuthConnsGlobal) {
         this.log({ event: "egress.ingress.pre_auth_cap" });
+        // Over the cap: leave the pre-TLS count WITHOUT entering pre-auth.
+        // Finish the book now (not at close) so the derived counts move
+        // synchronously, exactly like the old manual decrement did.
+        this.registry.finishBook(book);
         tlsSock.destroy();
         return;
       }
-      this.preAuthConns += 1;
-      book.counted = true;
+      this.registry.transition(book, "pre-auth");
       // Explicit phase-1 header deadline — Bun ignores
       // server.headersTimeout, so the slowloris bound is
       // this timer: from TLS-secure to phase-1 auth completion.
@@ -908,22 +894,8 @@ export class EgressIngress {
     });
     tlsSock.on("error", () => tlsSock.destroy());
     tlsSock.once("close", () => {
-      this.allConns.delete(tlsSock as tls.TLSSocket);
-      this.finishBook(book, tlsSock as tls.TLSSocket);
+      this.registry.releaseSocket(tlsSock as tls.TLSSocket);
     });
-  }
-
-  /** Decrement the pre-auth counter exactly once when a book leaves pre-auth. */
-  private finishBook(book: ConnBook, sock: net.Socket): void {
-    if (book.phase1Timer !== null) {
-      clearTimeout(book.phase1Timer);
-      book.phase1Timer = null;
-    }
-    if (book.counted && book.phase === "pre-auth") {
-      book.counted = false;
-      this.preAuthConns -= 1;
-    }
-    this.books.delete(sock);
   }
 
   // ---------------------------------------------------------------------------
@@ -934,10 +906,10 @@ export class EgressIngress {
     // Bun 1.5.0 note: for an upgrade request that carries body framing
     // (Content-Length/Transfer-Encoding), the upgrade event's `socket` is an
     // UpgradeStream wrapper while `req.socket` remains the wrapped TLSSocket
-    // that was registered in books. Look up by req.socket first, then the
-    // event socket, so bad body-framed requests are rejected explicitly
+    // that was registered in the registry. Look up by req.socket first, then
+    // the event socket, so bad body-framed requests are rejected explicitly
     // instead of being destroyed without a response.
-    const book = this.books.get(req.socket as tls.TLSSocket) ?? this.books.get(sock);
+    const book = this.registry.lookup(req.socket as tls.TLSSocket) ?? this.registry.lookup(sock);
     if (book === undefined || book.phase !== "pre-auth") {
       sock.destroy();
       return;
@@ -983,16 +955,14 @@ export class EgressIngress {
       return;
     }
     // Authenticated: answer 101 and park the socket in the READY pool.
-    book.phase = "ready";
+    // The phase transition itself releases the pre-auth slot: the derived
+    // preAuthCount no longer includes this book once it is "ready".
+    this.registry.transition(book, "ready");
     book.authed = true;
     book.session = found;
     if (book.phase1Timer !== null) {
       clearTimeout(book.phase1Timer);
       book.phase1Timer = null;
-    }
-    if (book.counted) {
-      book.counted = false;
-      this.preAuthConns -= 1;
     }
     sock.write(
       "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -1091,7 +1061,7 @@ export class EgressIngress {
    */
   private async onMediaRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const sock = req.socket as tls.TLSSocket;
-    const book = this.books.get(sock);
+    const book = this.registry.lookup(sock);
     if (book === undefined || book.phase !== "pre-auth") {
       // Not a live pre-auth connection (e.g. a pipelined second request on a
       // media socket): nothing to answer, just destroy.
@@ -1174,18 +1144,15 @@ export class EgressIngress {
       });
       return;
     }
-    // Authenticated: leave pre-auth (release the pre-auth slot + phase-1
-    // timer) exactly like the READY path, then track the download.
-    book.phase = "media";
+    // Authenticated: leave pre-auth (the phase transition releases the
+    // pre-auth slot + phase-1 timer) exactly like the READY path, then
+    // track the download.
+    this.registry.transition(book, "media");
     book.authed = true;
     book.session = session;
     if (book.phase1Timer !== null) {
       clearTimeout(book.phase1Timer);
       book.phase1Timer = null;
-    }
-    if (book.counted) {
-      book.counted = false;
-      this.preAuthConns -= 1;
     }
     session.activeMediaStreams.add(sock);
     // The bounded destroy fallback (a peer that never closes after the
@@ -1283,7 +1250,9 @@ export class EgressIngress {
       clearTimeout(book.phase1Timer);
       book.phase1Timer = null;
     }
-    book.phase = "pre-auth"; // stays pre-auth until close; counted once
+    // Stays pre-auth until close: the derived preAuthCount keeps counting
+    // this book until the socket close releases it (exactly once).
+    this.registry.transition(book, "pre-auth");
     const extra = Object.entries(extraHeaders ?? {})
       .map(([name, value]) => `${name}: ${value}\r\n`)
       .join("");
@@ -1327,7 +1296,7 @@ export class EgressIngress {
     signal?: AbortSignal,
   ): Promise<tls.TLSSocket> {
     return new Promise((resolve, reject) => {
-      const book = this.books.get(sock);
+      const book = this.registry.lookup(sock);
       const authority = formatConnectAuthority(host, port);
       const remaining = Math.max(1, deadline - Date.now());
       let settled = false;
@@ -1409,7 +1378,7 @@ export class EgressIngress {
             reject(new EgressOpenError("active_stream_cap", EGRESS_OPEN_STATUS_NO_READY));
             return;
           }
-          if (book !== undefined) book.phase = "stream";
+          if (book !== undefined) this.registry.transition(book, "stream");
           session.activeStreams.add(sock);
           // Hand the socket to the proxy's raw pipe: push back any data-phase
           // bytes that arrived coalesced with the 200 headers, then pause
