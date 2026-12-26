@@ -35,6 +35,7 @@ import {
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
   BrowserSnapshotFieldsDto,
+  type BrowserSnapshotMode,
   normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
@@ -252,6 +253,38 @@ function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
 // --- the eleven tools --------------------------------------------------------
 
 /**
+ * 0.9.13 client-layer `browser_navigate` snapshot defaults (MCP tool layer
+ * only — the Hub/Navigator wire contract keeps `includeSnapshot` opt-in and
+ * is untouched). Runs AFTER NavigateDto.validate, so the shared DTO's
+ * rejection of `includeSnapshot: false` + `snapshotMode` still fires first.
+ * Resolution:
+ * - both `includeSnapshot` and `includeScreenshot` omitted (no mode): send
+ *   `includeSnapshot: true, snapshotMode: "compact"` — refs arrive in the
+ *   same round-trip;
+ * - `includeSnapshot: false`: opt-out, sent as-is with no snapshotMode (0
+ *   snapshot overhead);
+ * - `includeSnapshot` omitted + `includeScreenshot: true` (no mode): no
+ *   default snapshot — the visual check was requested instead;
+ * - `includeSnapshot: true` with no mode: the mode defaults to "compact"
+ *   (an explicit "full" requires snapshotMode: "full");
+ * - `snapshotMode` without `includeSnapshot`: normalizeSnapshotCompanion
+ *   semantics preserved (`includeSnapshot: true` + the given mode).
+ */
+function resolveNavigateSnapshotDefaults(value: {
+  includeSnapshot?: boolean;
+  snapshotMode?: BrowserSnapshotMode;
+  includeScreenshot?: boolean;
+}): { includeSnapshot?: boolean; snapshotMode?: BrowserSnapshotMode } {
+  const { includeSnapshot, snapshotMode, includeScreenshot } = normalizeSnapshotCompanion(value);
+  if (includeSnapshot === false) return { includeSnapshot: false };
+  if (includeSnapshot === true) {
+    return { includeSnapshot: true, snapshotMode: snapshotMode ?? "compact" };
+  }
+  if (includeScreenshot === true) return {};
+  return { includeSnapshot: true, snapshotMode: "compact" };
+}
+
+/**
  * `browser_open` input: the SHARED optional `profile` field
  * (@muzzle/protocol/browser-dto BrowserOpenProfileFieldsDto — the same name
  * constraint the Hub's `browser.open` params enforce, so the two surfaces
@@ -278,9 +311,13 @@ export class BrowserOpenInputDto extends BrowserOpenProfileFieldsDto {
  * the Hub artifact relay during the bounded post-close retention window.
  * Optional `profile` attaches the session to a named profile whose
  * cookies/storage survive `browser_close` and are restored on the next open
- * with the same name. Operator notes (plaintext profile storage on the
- * navigator host volume, host-disk encryption, volume monitoring) live here
- * in the source docs, not in the agent-facing description.
+ * with the same name. Optional `autoScreenshot: "on_change"` attaches a
+ * bounded inline JPEG to navigate/act results (deduplicated by frame hash,
+ * suppressed on sensitive pages) so visual tasks avoid a separate
+ * browser_screenshot call after every step. Operator notes (plaintext profile
+ * storage on the navigator host volume, host-disk encryption, volume
+ * monitoring) live here in the source docs, not in the agent-facing
+ * description.
  */
 export class BrowserOpenTool extends Tool {
   name = "browser_open";
@@ -294,7 +331,8 @@ export class BrowserOpenTool extends Tool {
   description =
     "Open an isolated browser session on the Hub's navigator; returns {sessionId} used by all other browser_* tools (plus profile/profileStatus when a profile is given). " +
     "Use it once at the start of a browsing task and close the session with browser_close when done. " +
-    "Optional profile attaches a named persistent profile whose cookies/storage survive browser_close; optional recordVideo records the session to a .webm artifact whose bytes are never returned over MCP.";
+    "Optional profile attaches a named persistent profile whose cookies/storage survive browser_close; optional recordVideo records the session to a .webm artifact whose bytes are never returned over MCP. " +
+    'For visual tasks, optional autoScreenshot: "on_change" attaches a bounded inline JPEG to navigate/act results, avoiding a separate browser_screenshot call after every step.';
   // The advertised schema is owned by the contract registry (F16); the DTO
   // above remains the validation boundary.
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_open.inputSchema;
@@ -323,13 +361,17 @@ export class BrowserOpenTool extends Tool {
  * Options (source-doc detail; the agent-facing summary lives in the MCP
  * description/schema): `waitUntil` ("load" default — backward-compatible;
  * "domcontentloaded" opt-in resolves as soon as the HTML is parsed) and
- * `includeSnapshot` (opt-in, default false: the post-navigation snapshot
- * rides in the result, bounded by the ops frame budget; a snapshot failure
- * never fails the navigation — the result carries a structured
- * `snapshotOmitted` reason instead). 0.9.7: `snapshotMode` implies the
- * snapshot — an omitted `includeSnapshot` is normalized to true at every
- * surface, so interactive flows get refs in the same round-trip without
- * remembering the flag.
+ * `includeSnapshot` (the post-navigation snapshot rides in the result,
+ * bounded by the ops frame budget; a snapshot failure never fails the
+ * navigation — the result carries a structured `snapshotOmitted` reason
+ * instead). 0.9.7: `snapshotMode` implies the snapshot — an omitted
+ * `includeSnapshot` is normalized to true at every surface, so interactive
+ * flows get refs in the same round-trip without remembering the flag.
+ * 0.9.13: the MCP client layer defaults THIS tool to a compact inline
+ * snapshot (`includeSnapshot: true` + `snapshotMode: "compact"`) when the
+ * caller omits both `includeSnapshot` and `includeScreenshot` — the
+ * Hub/Navigator wire contract keeps `includeSnapshot` opt-in; the default
+ * lives only in `resolveNavigateSnapshotDefaults` below (execute()).
  *
  * Navigator file download support: when the navigation triggers a file
  * download, the result carries a metadata-only `download` descriptor
@@ -347,19 +389,21 @@ export class BrowserNavigateTool extends Tool {
     openWorldHint: true,
   } as const;
   description =
-    "Navigate a browser session to an https:// URL. Returns {url, title, httpStatus} of the final page plus challenge state {detected, kind} when an anti-bot interstitial is showing — on a challenge page, take a browser_snapshot and complete the challenge with browser_act instead of retrying. " +
-    'For interactive flows prefer includeSnapshot: true with snapshotMode "interactive" or "compact" (snapshotMode alone implies includeSnapshot) — refs arrive in the same round-trip, no separate browser_snapshot or browser_screenshot call needed; a snapshot problem never fails the navigation (snapshotOmitted carries a reason code). ' +
+    "Navigate a browser session to an https:// URL. Returns {url, title, httpStatus} of the final page plus challenge state {detected, kind} when an anti-bot interstitial is showing — on a challenge page, use the returned snapshot refs (or take a browser_snapshot if the snapshot was omitted) and complete the challenge with browser_act instead of retrying. " +
+    'By default the result includes a compact post-navigation aria snapshot (includeSnapshot: true with snapshotMode "compact"), so refs arrive in the same round-trip with no separate browser_snapshot call; opt out with includeSnapshot: false, or pass snapshotMode "interactive"/"full" for a different detail level (snapshotMode alone implies includeSnapshot). ' +
+    "includeScreenshot: true attaches a bounded inline JPEG for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly; a snapshot/screenshot problem never fails the navigation (snapshotOmitted/screenshotOmitted carries a reason code). " +
     "A navigation-triggered file download returns a metadata-only download descriptor (never the bytes) — save it with browser_download_save.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_navigate.inputSchema;
 
   async execute(input: unknown) {
     const validated = NavigateDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
-    // snapshot — normalize to includeSnapshot: true so the mode reaches the
-    // capture (an explicit false + mode was already rejected by the DTO).
-    const { sessionId, url, waitUntil, includeSnapshot, snapshotMode, includeScreenshot } =
-      normalizeSnapshotCompanion(validated.value);
+    // 0.9.7 + 0.9.13: a snapshotMode with includeSnapshot omitted implies the
+    // snapshot (normalizeSnapshotCompanion), then the client-layer defaults
+    // resolve the compact default / opt-out / screenshot suppression (an
+    // explicit false + mode was already rejected by the DTO).
+    const { sessionId, url, waitUntil, includeScreenshot } = validated.value;
+    const { includeSnapshot, snapshotMode } = resolveNavigateSnapshotDefaults(validated.value);
     const result = await this.api.browserNavigate(sessionId, url, {
       ...(waitUntil !== undefined ? { waitUntil } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
@@ -454,7 +498,7 @@ export class BrowserActTool extends Tool {
     "No arbitrary selectors or JavaScript evaluation; complete anti-bot challenges yourself (e.g. click the Turnstile checkbox) — there is no human-takeover flow. " +
     "Returns {ok, url, title, urlChanged} plus per-action statuses in batch mode; a stale ref fails fast with act_target_unresolvable (take a fresh browser_snapshot and retry). " +
     "Prefer ref clicks; use click_at only for elements rendered but absent from the aria snapshot (e.g. shadow-DOM challenge widgets) — read its position from a browser_screenshot. " +
-    'For interactive flows prefer includeSnapshot: true with snapshotMode "interactive" or "compact" (snapshotMode alone implies includeSnapshot) — fresh refs arrive in the same round-trip instead of a separate browser_snapshot call.';
+    'includeSnapshot stays opt-in on browser_act (unlike browser_navigate): pass includeSnapshot: true with snapshotMode "interactive" or "compact" (snapshotMode alone implies includeSnapshot) for fresh refs in the same round-trip instead of a separate browser_snapshot call; includeScreenshot: true attaches a bounded inline JPEG for a one-round-trip visual check.';
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_act.inputSchema;
 
   async execute(input: unknown) {
@@ -559,6 +603,7 @@ export class BrowserScreenshotTool extends Tool {
   } as const;
   description =
     "Capture a screenshot of the current page as a native MCP image content block (JPEG). " +
+    'If you just called browser_navigate or browser_act, prefer includeScreenshot: true on that call (or autoScreenshot: "on_change" on browser_open) — the visual arrives in the same round-trip instead of this extra call. ' +
     "Use only for visual layout, images or non-ARIA widgets (e.g. canvas or shadow-DOM challenge widgets you need to click_at) — prefer browser_snapshot for reading page content and finding actionable refs. " +
     "Password inputs are always masked; after a fill_secret, a filled password visible in plain text fails the call with screenshot_blocked_sensitive (hide it or navigate away, then retry), and an oversized capture fails with artifact_too_large.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_screenshot.inputSchema;

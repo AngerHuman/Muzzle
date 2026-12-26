@@ -504,4 +504,44 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     });
     expect(strict.ok).toBe(false);
   });
+
+  test("browser_navigate schema descriptions document the 0.9.13 compact-snapshot default (shape unchanged)", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.browser_navigate;
+    const props = contract.inputSchema.properties as unknown as Record<
+      string,
+      { description?: string; enum?: readonly string[] }
+    >;
+    // The advertised wire shape is untouched: same properties, same enums,
+    // same required keys — only the description wording changed.
+    expect(Object.keys(props).sort()).toEqual(
+      [
+        "includeScreenshot",
+        "includeSnapshot",
+        "sessionId",
+        "snapshotMode",
+        "url",
+        "waitUntil",
+      ].sort(),
+    );
+    expect(contract.inputSchema.required).toEqual(["sessionId", "url"]);
+    expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive"]);
+
+    const includeSnapshot = props.includeSnapshot?.description ?? "";
+    expect(includeSnapshot).toContain('snapshotMode "compact"');
+    expect(includeSnapshot).toContain("includeSnapshot: false");
+    expect(includeSnapshot).toContain("includeScreenshot: true");
+    expect(includeSnapshot).toContain("suppresses the default snapshot");
+
+    const snapshotMode = props.snapshotMode?.description ?? "";
+    expect(snapshotMode).toContain('"compact"');
+    expect(snapshotMode).toContain("default");
+
+    const includeScreenshot = props.includeScreenshot?.description ?? "";
+    expect(includeScreenshot).toContain("suppresses the default compact snapshot");
+    expect(includeScreenshot).toContain("includeSnapshot: true");
+
+    // The contract note pins the default to the client layer (the DTO and
+    // the Hub/Navigator wire contract keep includeSnapshot opt-in).
+    expect(contract.note).toContain("client layer");
+  });
 });

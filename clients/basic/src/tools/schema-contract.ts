@@ -309,18 +309,18 @@ export const TOOL_SCHEMA_CONTRACTS = {
         includeSnapshot: {
           type: "boolean",
           description:
-            'Optional (default false): also return the post-navigation aria snapshot in the result — pass true (or snapshotMode, which implies it) to get refs in the same round-trip; pair with snapshotMode "compact"/"interactive" on large pages to stay within the budget. If the capture fails, the result carries snapshotOmitted with a reason code (snapshot_too_large / snapshot_timeout / snapshot_blocked_sensitive / snapshot_unredactable / snapshot_not_settled / snapshot_capture_failed / snapshot_failed) instead of failing the navigation',
+            'Optional (default true with snapshotMode "compact" when both includeSnapshot and includeScreenshot are omitted): the post-navigation aria snapshot rides in the result so refs arrive in the same round-trip — opt out with includeSnapshot: false (zero snapshot overhead). includeScreenshot: true suppresses the default snapshot unless includeSnapshot: true is passed explicitly; snapshotMode alone implies includeSnapshot. If the capture fails, the result carries snapshotOmitted with a reason code (snapshot_too_large / snapshot_timeout / snapshot_blocked_sensitive / snapshot_unredactable / snapshot_not_settled / snapshot_capture_failed / snapshot_failed) instead of failing the navigation',
         },
         snapshotMode: {
           type: "string",
           enum: ["full", "compact", "interactive"],
           description:
-            'Optional mode for the included snapshot: "full" (default), "compact" or "interactive" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). "compact"/"interactive" keep large pages within the result budget. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
+            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive" or "full" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). "compact"/"interactive" keep large pages within the result budget; "full" gives the complete tree. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
         },
         includeScreenshot: {
           type: "boolean",
           description:
-            "Optional (default false): also attach a bounded inline JPEG (<= 48 KiB base64, password inputs masked) as an image content block. Never fails the navigation — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
+            "Optional (default false): also attach a bounded inline JPEG (<= 48 KiB base64, password inputs masked) as an image content block — a one-round-trip visual check that suppresses the default compact snapshot unless includeSnapshot: true is passed explicitly. Never fails the navigation — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
         },
       },
       required: ["sessionId", "url"],
@@ -328,7 +328,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
     },
     unknownKeys: "reject",
     outOfRange: "reject",
-    note: "Strict DTO over the shared BrowserNavigateFieldsDto: unknown keys rejected; the snapshotMode companion rule (an explicit includeSnapshot:false with a mode) is rejected by the shared DTO.",
+    note: "Strict DTO over the shared BrowserNavigateFieldsDto: unknown keys rejected; the snapshotMode companion rule (an explicit includeSnapshot:false with a mode) is rejected by the shared DTO. The compact-snapshot default (0.9.13) is resolved in the tool's execute() on the MCP client layer only — the DTO and the Hub/Navigator wire contract keep includeSnapshot opt-in.",
   }),
 
   browser_snapshot: defineToolContract({
