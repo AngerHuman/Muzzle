@@ -4,6 +4,12 @@ Ticket `bafyreicqrp6tnzmgo5danex6vmjb5f6grezoq4ahphk6qdunayf7p7ft54`. Status:
 **adopted and implemented**. This ADR is the condensed decision record and the
 canonical home for the wire contract and the Bun runtime notes.
 
+Module ownership: which module owns which registry, timer and counter after
+the 0.9.12 structural splits (navigator, exclave client, Hub browser) is
+recorded in [module-ownership-adr.md](./module-ownership-adr.md). This
+document remains the canonical home of the wire contract; the ownership ADR
+only maps the implementing modules and the state they own.
+
 ## Context
 
 Fixed requirements (unchanged by the transport choice):
