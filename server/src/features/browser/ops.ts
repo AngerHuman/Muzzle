@@ -265,9 +265,25 @@ interface OpContext {
   conn: OpsPeer;
   opId: number;
   params: Record<string, unknown>;
+  /**
+   * F05: the Hub's op-deadline cancellation signal (hub-internal — it rides
+   * the payload, never the wire). Threaded into the navigator calls so a
+   * Hub-enforced deadline aborts the in-flight browser work; absent when
+   * the op did not arrive through the deadline-enforcing ports.
+   */
+  signal?: AbortSignal;
 }
 
 type OpsHandlerFn = (db: Database, ctx: OpContext) => Promise<OpOutcome>;
+
+/**
+ * F05: the trailing navigator opts carry the Hub op-deadline signal ONLY
+ * when one is present — a signal-less op keeps the exact pre-F05 call shape
+ * (existing tests and mocks compare call args exactly).
+ */
+function signalOpts(ctx: OpContext): [] | [{ signal: AbortSignal }] {
+  return ctx.signal === undefined ? [] : [{ signal: ctx.signal }];
+}
 
 // The shared responders (core/ops createOpsResponder) over this feature's
 // message table: sendOk/sendErr keep their call-site signatures.
@@ -614,13 +630,18 @@ export function createBrowserOpsHandler(
       return descriptor;
     },
     async handle(conn, payload): Promise<OpOutcome> {
+      // F05: the Hub ports attach the op-deadline cancellation signal to the
+      // hub-internal payload; thread it into every handler ctx so the
+      // navigator calls below can be aborted when the Hub deadline fires.
+      const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
       // The shared dispatch shell (core/ops dispatchOpFrame) over the METHODS table.
       return dispatchOpFrame(
         conn,
         payload,
         METHODS,
         (c, id, code) => sendErr(c, id, code),
-        (handler, admitted) => handler(db, { conn, opId: admitted.opId, params: admitted.params }),
+        (handler, admitted) =>
+          handler(db, { conn, opId: admitted.opId, params: admitted.params, signal }),
       );
     },
   };
@@ -695,6 +716,8 @@ function buildMethods(
             ...(openParams.value.autoScreenshot !== undefined
               ? { autoScreenshot: openParams.value.autoScreenshot }
               : {}),
+            // F05: the Hub op-deadline signal cancels the in-flight open.
+            signal: ctx.signal,
           },
         );
         // The grant rides ONLY inside this internal op result, consumed by
@@ -752,6 +775,7 @@ function buildMethods(
           ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
           ...(snapshotMode !== undefined ? { snapshotMode } : {}),
           ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+          signal: ctx.signal,
         });
         // The final URL after redirects must be a well-formed HTTPS URL. No
         // host allowlist and no port check is enforced on redirect targets —
@@ -828,6 +852,7 @@ function buildMethods(
         const result = await service.navigator.snapshot(params.value.sessionId, {
           ...(params.value.mode !== undefined ? { mode: params.value.mode } : {}),
           ...(params.value.maxDepth !== undefined ? { maxDepth: params.value.maxDepth } : {}),
+          signal: ctx.signal,
         });
         service.touch(gate.session);
         // The navigator returns an aria snapshot with input values redacted
@@ -884,18 +909,22 @@ function buildMethods(
         // SpeedUp Phase 2: a batched actions[] rides the same op (one
         // round-trip for many actions); includeSnapshot is opt-in; 0.9.3:
         // includeScreenshot requests the bounded inline JPEG.
-        const result = await service.navigator.act(sessionId, {
-          ...(action !== undefined ? { action } : {}),
-          ...(ref !== undefined ? { ref } : {}),
-          ...(text !== undefined ? { text } : {}),
-          ...(key !== undefined ? { key } : {}),
-          ...(x !== undefined ? { x } : {}),
-          ...(y !== undefined ? { y } : {}),
-          ...(actions !== undefined ? { actions } : {}),
-          ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
-          ...(snapshotMode !== undefined ? { snapshotMode } : {}),
-          ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
-        });
+        const result = await service.navigator.act(
+          sessionId,
+          {
+            ...(action !== undefined ? { action } : {}),
+            ...(ref !== undefined ? { ref } : {}),
+            ...(text !== undefined ? { text } : {}),
+            ...(key !== undefined ? { key } : {}),
+            ...(x !== undefined ? { x } : {}),
+            ...(y !== undefined ? { y } : {}),
+            ...(actions !== undefined ? { actions } : {}),
+            ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+            ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+            ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+          },
+          ...signalOpts(ctx),
+        );
         // 0.9.3: post-action URL policy re-check (review fix: runs whenever
         // the result carries a URL, not only when THIS act changed it). An
         // act can navigate (a click-initiated navigation), and an earlier
@@ -983,7 +1012,7 @@ function buildMethods(
       // expectedHost immediately before injecting.
       let liveHost: string;
       try {
-        const liveUrlResult = await service.navigator.getCurrentUrl(sessionId);
+        const liveUrlResult = await service.navigator.getCurrentUrl(sessionId, ...signalOpts(ctx));
         const liveHostOrNull = urlHost(liveUrlResult.url);
         if (liveHostOrNull === null) {
           // Mirror the navigate policy: a live URL that fails the shape check
@@ -1052,7 +1081,11 @@ function buildMethods(
             fillRequest.password = resolution.values.password;
           }
         }
-        const result = await service.navigator.fillSecret(sessionId, fillRequest);
+        const result = await service.navigator.fillSecret(
+          sessionId,
+          fillRequest,
+          ...signalOpts(ctx),
+        );
         // Round-5 findings 2+7: recordFillSecret is fail-closed — it re-checks
         // the session is still active and the profile not revoked (a cascade
         // may have run during the fill await), and refuses to report success
@@ -1099,7 +1132,10 @@ function buildMethods(
           // session-scoped ArtifactStore and answers the descriptor. The
           // descriptor metadata is recorded (audit row + lifecycle log)
           // BEFORE the exclave fetches the bytes — never bytes/base64.
-          const result = await service.navigator.screenshotArtifact(params.value.sessionId);
+          const result = await service.navigator.screenshotArtifact(
+            params.value.sessionId,
+            ...signalOpts(ctx),
+          );
           service.recordScreenshotArtifact(gate.session, result.artifact);
           const outcome = sendOk(ctx.conn, ctx.opId, { artifact: result.artifact });
           outcome.audit = new ArtifactObservation(result.artifact, "artifact");
@@ -1109,7 +1145,10 @@ function buildMethods(
         // JPEG quality ladder) to fit the ops frame budget. If even the
         // minimum quality cannot fit, it throws NavigatorError with code
         // "screenshot_too_large" — mapped by structured code, not substring.
-        const result = await service.navigator.screenshot(params.value.sessionId);
+        const result = await service.navigator.screenshot(
+          params.value.sessionId,
+          ...signalOpts(ctx),
+        );
         service.touch(gate.session);
         return sendOk(ctx.conn, ctx.opId, {
           imageBase64: result.imageBase64,
@@ -1158,7 +1197,10 @@ function buildMethods(
         return sendErr(ctx.conn, ctx.opId, "download_unsupported");
       }
       try {
-        const result = await service.navigator.downloads(params.value.sessionId);
+        const result = await service.navigator.downloads(
+          params.value.sessionId,
+          ...signalOpts(ctx),
+        );
         service.touch(gate.session);
         return sendOk(ctx.conn, ctx.opId, { downloads: result.downloads });
       } catch (error) {
@@ -1188,6 +1230,7 @@ function buildMethods(
       // every forced close path leaves the default false.
       const outcome = await service.close(params.value.sessionId, "closed by agent", {
         saveProfile: true,
+        signal: ctx.signal,
       });
       const recording = outcome !== false ? outcome.recording : null;
       const profileSaved = outcome !== false && outcome.profileSaved;

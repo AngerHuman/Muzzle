@@ -22,6 +22,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
 import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
 import type { EventAck, Hello, Tunnel } from "@muzzle/tunnel";
@@ -138,6 +139,23 @@ const RETRYABLE_OP_ERRORS: ReadonlySet<string> = new Set(RETRYABLE_OP_ERROR_CODE
 const READY_TTL_MS = 60 * 60 * 1000;
 
 /**
+ * The structured error code the Hub answers when its enforced per-method
+ * deadline (`opHubDeadlineMs`, `@muzzle/protocol/op-deadlines`) fires before
+ * the handler settles. A Hub-level code, not a vault one: it is raised here
+ * in the ports, so it stays out of the vault's `OPS_ERROR_CODES` table. It is
+ * deliberately NOT in the retryable set below — whether a retry is safe
+ * depends on the METHOD (`isRetryableOp`), not on the code, and a blind
+ * retry of a non-idempotent op (e.g. browser.open) would orphan the
+ * still-completing first attempt.
+ */
+const OP_TIMEOUT_ERROR_CODE = "op_timeout";
+
+/** The op_timeout error text (metadata only: a duration, never params). */
+function opTimeoutMessage(deadlineMs: number): string {
+  return `Operation timed out after ${deadlineMs}ms.`;
+}
+
+/**
  * The domain-side connection over a tunnel. The hub domain only ever sees
  * the `ExclaveConnection` port surface; this object translates the JSON
  * frames the ops handler emits into wire messages, and maps domain close
@@ -155,6 +173,14 @@ class TunnelExclaveConnection implements ExclaveConnection {
   closeReason: CloseReason | undefined;
   /** opId -> start time; fills the `durationMs` of the RESULT frame. */
   private readonly opStartedAt = new Map<number, number>();
+  /**
+   * opIds whose Hub deadline fired and already got their one `op_timeout`
+   * answer (see {@link muteLateOp}). A late ok/err frame from the
+   * still-running handler is dropped here (never a double response) and the
+   * entry is consumed on arrival.
+   */
+  private readonly timedOutOps = new Map<number, true>();
+  private static readonly TIMED_OUT_OPS_CAP = 128;
   private domainLastActivity = Date.now();
   /** The tunnel's `lastActivityAt` as of the last presence write; see {@link ping}. */
   private lastSyncedAt: number;
@@ -198,6 +224,37 @@ class TunnelExclaveConnection implements ExclaveConnection {
     this.opStartedAt.delete(opId);
   }
 
+  /**
+   * F05: claims an op whose Hub deadline just fired. Returns true exactly
+   * when the op was still unanswered (its timing entry present) — the
+   * single-threaded check-and-claim makes the deadline callback and a
+   * concurrent handler response mutually exclusive, so exactly one answer
+   * per op ever leaves. The caller then sends the op_timeout frame and calls
+   * {@link muteLateOp} so the handler's late frame is dropped in
+   * {@link send}. Returns false when the op already settled (answered or
+   * aborted) — the deadline callback then sends nothing.
+   */
+  claimOpForTimeout(opId: number): boolean {
+    if (!this.opStartedAt.has(opId)) return false;
+    this.opStartedAt.delete(opId);
+    return true;
+  }
+
+  /**
+   * F05: mutes an op that already got its op_timeout answer, so the still-
+   * running handler's late ok/err frame is dropped in {@link send} (never a
+   * double response). Bounded FIFO: a handler that never settles must not
+   * grow the set without limit (cap 128, far above any legitimate in-flight
+   * count); the entry is consumed when the late frame arrives.
+   */
+  muteLateOp(opId: number): void {
+    this.timedOutOps.set(opId, true);
+    if (this.timedOutOps.size > TunnelExclaveConnection.TIMED_OUT_OPS_CAP) {
+      const oldest = this.timedOutOps.keys().next().value;
+      if (oldest !== undefined) this.timedOutOps.delete(oldest);
+    }
+  }
+
   send(payload: unknown): boolean {
     if (typeof payload !== "object" || payload === null) return true;
     const frame = payload as Record<string, unknown>;
@@ -207,6 +264,9 @@ class TunnelExclaveConnection implements ExclaveConnection {
       // An ok without a usable op id cannot be addressed on the tunnel;
       // unreachable in practice (the ops handler validates opId first).
       if (opId === undefined) return true;
+      // F05: a late frame for an op that already got its op_timeout answer
+      // is dropped — exactly one response per op, never a double send.
+      if (this.timedOutOps.delete(opId)) return true;
       const startedAt = this.opStartedAt.get(opId);
       this.opStartedAt.delete(opId);
       return this.tunnel.send(
@@ -222,6 +282,8 @@ class TunnelExclaveConnection implements ExclaveConnection {
     if (frame.type === "err") {
       const code = typeof frame.code === "string" ? frame.code : "server_error";
       const opId = typeof frame.opId === "number" ? frame.opId : null;
+      // F05: same late-frame drop as the ok branch (see muteLateOp).
+      if (opId !== null && this.timedOutOps.delete(opId)) return true;
       // The err branch consumes the timing entry exactly like the ok one;
       // without this a failed op would leak its start time forever.
       if (opId !== null) this.opStartedAt.delete(opId);
@@ -693,6 +755,94 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     return connection;
   }
 
+  /**
+   * F05: dispatches one op under the Hub-enforced per-method deadline
+   * (`@muzzle/protocol/op-deadlines`, the SSOT matrix).
+   *
+   * - The caller's `op.deadlineMs` is clamped to the method's Hub cap
+   *   (`opHubDeadlineMs`): a caller cannot hold the Hub longer than the
+   *   matrix allows, and a caller deadline below the cap is honoured as-is.
+   * - An `AbortController` + timer arm the effective deadline. When the
+   *   timer fires it CLAIMS the op atomically (only a still-unanswered op is
+   *   claimable), aborts the in-flight work through the signal, sends the
+   *   one structured `op_timeout` error and mutes the opId so the handler's
+   *   late frame is dropped — exactly one response per op, never a double
+   *   send. The audit outcome is `status:"err", errorCode:"op_timeout"`.
+   * - The signal rides the hub-internal payload (never the wire) so
+   *   metadata-aware handlers can cancel in-flight work; the browser ops
+   *   thread it through BrowserService to the NavigatorClient.
+   * - The timer is always cleared in `finally`; a handler that settles
+   *   early never sees the deadline fire.
+   *
+   * `onHandlerCrash` maps a handler that threw before answering to the
+   * path's own crash outcome (the ephemeral path also answers a
+   * server_error frame — its peer is blocked on the one answer).
+   */
+  async function runOpUnderDeadline(
+    connection: TunnelExclaveConnection,
+    op: { opId: number; method: string; deadlineMs?: unknown },
+    payload: Record<string, unknown>,
+    onHandlerCrash: () => OpOutcome,
+  ): Promise<OpOutcome> {
+    const hubCapMs = opHubDeadlineMs(op.method);
+    const callerMs =
+      typeof op.deadlineMs === "number" && Number.isFinite(op.deadlineMs) && op.deadlineMs > 0
+        ? op.deadlineMs
+        : hubCapMs;
+    const effectiveDeadlineMs = Math.min(callerMs, hubCapMs);
+    // The handler sees the EFFECTIVE deadline, not the raw caller value.
+    payload.deadlineMs = effectiveDeadlineMs;
+
+    const controller = new AbortController();
+    payload.signal = controller.signal;
+    let resolveDeadline!: () => void;
+    const deadlineFired = new Promise<"timeout">((resolve) => {
+      resolveDeadline = () => resolve("timeout");
+    });
+    const timer = setTimeout(() => {
+      // Claim first: an op that already settled (answered or aborted) is
+      // not claimable and gets no second answer.
+      if (!connection.claimOpForTimeout(op.opId)) return;
+      controller.abort();
+      // The one structured answer. Sent BEFORE the mute so this frame
+      // itself is not dropped by the late-frame guard in `send`.
+      connection.send({
+        type: "err",
+        opId: op.opId,
+        code: OP_TIMEOUT_ERROR_CODE,
+        message: opTimeoutMessage(effectiveDeadlineMs),
+      });
+      connection.muteLateOp(op.opId);
+      resolveDeadline();
+    }, effectiveDeadlineMs);
+    // Never keep the process alive just to time an op.
+    timer.unref?.();
+
+    try {
+      const settled = await Promise.race([
+        // Deferred through a microtask so a handler that throws
+        // SYNCHRONOUSLY (a non-async test double) becomes a rejection the
+        // crash branch maps — exactly like the pre-F05 try/catch did.
+        Promise.resolve()
+          .then(() => ops.handle(connection, payload))
+          .then(
+            (outcome) => ({ kind: "settled" as const, outcome }),
+            () => ({ kind: "crashed" as const }),
+          ),
+        deadlineFired,
+      ]);
+      if (settled === "timeout") {
+        return { status: "err", errorCode: OP_TIMEOUT_ERROR_CODE };
+      }
+      if (settled.kind === "crashed") {
+        return onHandlerCrash();
+      }
+      return settled.outcome;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const opsPort: HubOpsPort = {
     async onOp(exclaveId: ExclaveId, tunnel: Tunnel, op) {
       // The connection always exists here: the kernel dispatches ops only
@@ -707,15 +857,15 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       const startedAt = performance.now();
       const ts = new Date().toISOString();
       // The wire form the ops handler expects, plus the op metadata
-      // (`deadlineMs`, `idempotencyKey`): the handler ignores both today, so
-      // this is zero behavior change — the fields are here so a metadata-aware
-      // handler can consume them without a ports rewrite.
+      // (`deadlineMs`, `idempotencyKey`). F05: `deadlineMs` is the EFFECTIVE
+      // (Hub-clamped) deadline and `signal` is the hub-internal cancellation
+      // signal — both are consumed by metadata-aware handlers (the browser
+      // ops thread the signal to the navigator); neither rides the wire.
       const payload: Record<string, unknown> = {
         type: "op",
         opId: op.opId,
         method: op.method,
         params: op.params,
-        deadlineMs: op.deadlineMs,
         ...(op.idempotencyKey !== undefined ? { idempotencyKey: op.idempotencyKey } : {}),
       };
 
@@ -724,15 +874,12 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         // holds no slot.
         hub.heartbeat(connection);
 
-        let outcome: OpOutcome;
-        try {
-          outcome = await ops.handle(connection, payload);
-        } catch {
+        const outcome = await runOpUnderDeadline(connection, op, payload, () => {
           // The handler crashed before any response went out: consume the
           // timing entry the result/error responses would have consumed.
           connection.noteOpAbort(op.opId);
-          outcome = { status: "err", errorCode: "server_error" };
-        }
+          return { status: "err", errorCode: "server_error" };
+        });
         recorder.recordOp(
           {
             exclaveId,
@@ -775,15 +922,11 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         opId: op.opId,
         method: op.method,
         params: op.params,
-        deadlineMs: op.deadlineMs,
         ...(op.idempotencyKey !== undefined ? { idempotencyKey: op.idempotencyKey } : {}),
       };
 
       await appContext.run(connection.identity.ctx, async () => {
-        let outcome: OpOutcome;
-        try {
-          outcome = await ops.handle(connection, payload);
-        } catch {
+        const outcome = await runOpUnderDeadline(connection, op, payload, () => {
           connection.noteOpAbort(op.opId);
           // The peer is blocked on this one answer: answer the crash with a
           // server_error frame instead of letting it time out silently.
@@ -793,8 +936,8 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             code: "server_error",
             message: "Internal server error.",
           });
-          outcome = { status: "err", errorCode: "server_error" };
-        }
+          return { status: "err", errorCode: "server_error" };
+        });
         recorder.recordOp(
           {
             exclaveId,

@@ -660,10 +660,20 @@ export class NavigatorClient {
     path: string,
     body?: unknown,
     timeoutMs = this.timeoutMs,
+    downstream?: AbortSignal,
   ): Promise<unknown> {
     this.assertTransportAllowed();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // F05: a downstream abort (the Hub's enforced op deadline, threaded
+    // through the browser ops) cancels the in-flight navigator request —
+    // the same forwarding pattern fetchArtifactStream uses for a relay
+    // client disconnect.
+    const onDownstreamAbort = (): void => controller.abort();
+    if (downstream !== undefined) {
+      if (downstream.aborted) controller.abort();
+      else downstream.addEventListener("abort", onDownstreamAbort, { once: true });
+    }
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {
         method,
@@ -694,6 +704,12 @@ export class NavigatorClient {
       return parsed;
     } catch (error) {
       if (error instanceof NavigatorError) throw error;
+      // A downstream (Hub op deadline) abort is its own outcome — not a
+      // navigator timeout and not an unreachable navigator: the session
+      // must NOT be marked terminated for it.
+      if (downstream?.aborted === true) {
+        throw new NavigatorError("the Hub op deadline aborted the navigator request", 0, "aborted");
+      }
       // Distinguish timeout from unreachable. An AbortError from our
       // own timeout controller means the navigator is alive but slow — the
       // session must NOT be marked terminated. A connection refused / DNS
@@ -705,6 +721,7 @@ export class NavigatorClient {
       throw new NavigatorError(`navigator unreachable: ${message}`, 0, "unreachable");
     } finally {
       clearTimeout(timer);
+      if (downstream !== undefined) downstream.removeEventListener("abort", onDownstreamAbort);
     }
   }
 
@@ -720,8 +737,9 @@ export class NavigatorClient {
     path: string,
     body?: unknown,
     timeoutMs?: number,
+    downstream?: AbortSignal,
   ): Promise<T> {
-    const raw = await this.call(method, path, body, timeoutMs);
+    const raw = await this.call(method, path, body, timeoutMs, downstream);
     const parsed = dto.validate<T>(isRecord(raw) ? raw : {});
     if (!parsed.ok) {
       throw new NavigatorError(
@@ -762,6 +780,7 @@ export class NavigatorClient {
   async openSession(
     input: NavigatorSessionOpen,
     timeoutMs?: number,
+    opts: { signal?: AbortSignal } = {},
   ): Promise<{ ok: boolean; sessionId: string; profileStatus?: "created" | "restored" }> {
     const answer = await this.callDto(
       NavigatorOpenAnswerDto,
@@ -769,6 +788,7 @@ export class NavigatorClient {
       "/sessions",
       input,
       timeoutMs,
+      opts.signal,
     );
     return answer.profileStatus !== undefined
       ? { ok: answer.ok, sessionId: answer.sessionId, profileStatus: answer.profileStatus }
@@ -783,19 +803,27 @@ export class NavigatorClient {
       includeSnapshot?: boolean;
       snapshotMode?: BrowserSnapshotMode;
       includeScreenshot?: boolean;
+      /** F05: Hub op-deadline cancellation signal (optional). */
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ ok: boolean } & NavigatorNavigateResult> {
-    const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, {
-      url,
-      ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
-      ...(options.includeSnapshot !== undefined
-        ? { includeSnapshot: options.includeSnapshot }
-        : {}),
-      ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
-      ...(options.includeScreenshot !== undefined
-        ? { includeScreenshot: options.includeScreenshot }
-        : {}),
-    });
+    const raw = await this.call(
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/navigate`,
+      {
+        url,
+        ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+        ...(options.includeSnapshot !== undefined
+          ? { includeSnapshot: options.includeSnapshot }
+          : {}),
+        ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+        ...(options.includeScreenshot !== undefined
+          ? { includeScreenshot: options.includeScreenshot }
+          : {}),
+      },
+      undefined,
+      options.signal,
+    );
     const record = isRecord(raw) ? raw : {};
     const parsed = NavigatorNavigateAnswerDto.validate(record);
     const challenge = record.challenge;
@@ -830,14 +858,25 @@ export class NavigatorClient {
 
   async snapshot(
     sessionId: string,
-    options: { mode?: BrowserSnapshotMode; maxDepth?: number } = {},
+    options: {
+      mode?: BrowserSnapshotMode;
+      maxDepth?: number;
+      /** F05: Hub op-deadline cancellation signal (optional). */
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{ ok: boolean; snapshot: string; challenge: NavigatorChallengeState }> {
     // 0.9.2: optional compaction fields ride the request; {} remains the
     // backward-compatible "full" capture.
-    const raw = await this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {
-      ...(options.mode !== undefined ? { mode: options.mode } : {}),
-      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
-    });
+    const raw = await this.call(
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/snapshot`,
+      {
+        ...(options.mode !== undefined ? { mode: options.mode } : {}),
+        ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      },
+      undefined,
+      options.signal,
+    );
     const record = isRecord(raw) ? raw : {};
     const parsed = NavigatorSnapshotAnswerDto.validate(record);
     const challenge = record.challenge;
@@ -856,32 +895,46 @@ export class NavigatorClient {
    * policy at fill time (TOCTOU protection): the cached currentHost is NOT
    * trusted — the live URL is fetched fresh from the navigator.
    */
-  getCurrentUrl(sessionId: string): Promise<{ ok: boolean; url: string }> {
+  getCurrentUrl(
+    sessionId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean; url: string }> {
     return this.callDto(
       NavigatorUrlAnswerDto,
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/url`,
       {},
+      undefined,
+      opts.signal,
     );
   }
 
-  act(sessionId: string, act: NavigatorAct): Promise<{ ok: boolean } & NavigatorActResult> {
+  act(
+    sessionId: string,
+    act: NavigatorAct,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean } & NavigatorActResult> {
     return this.callDto(
       NavigatorActAnswerDto,
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/act`,
       act,
+      undefined,
+      opts.signal,
     );
   }
 
   async fillSecret(
     sessionId: string,
     fill: NavigatorFillSecret,
+    opts: { signal?: AbortSignal } = {},
   ): Promise<{ ok: boolean } & NavigatorFillSecretResult> {
     const raw = await this.call(
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/fill-secret`,
       fill,
+      undefined,
+      opts.signal,
     );
     const record = isRecord(raw) ? raw : {};
     const parsed = NavigatorFillSecretAnswerDto.validate(record);
@@ -912,12 +965,17 @@ export class NavigatorClient {
     };
   }
 
-  screenshot(sessionId: string): Promise<{ ok: boolean } & NavigatorScreenshot> {
+  screenshot(
+    sessionId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean } & NavigatorScreenshot> {
     return this.callDto(
       NavigatorScreenshotAnswerDto,
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/screenshot`,
       {},
+      undefined,
+      opts.signal,
     );
   }
 
@@ -928,12 +986,17 @@ export class NavigatorClient {
    * media path. The answer is DTO-validated — a malformed descriptor fails
    * closed (malformed_response).
    */
-  async downloads(sessionId: string): Promise<{ downloads: DownloadArtifactDescriptor[] }> {
+  async downloads(
+    sessionId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ downloads: DownloadArtifactDescriptor[] }> {
     const answer = await this.callDto(
       NavigatorDownloadsAnswerDto,
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/downloads`,
       {},
+      undefined,
+      opts.signal,
     );
     return { downloads: answer.downloads };
   }
@@ -946,11 +1009,16 @@ export class NavigatorClient {
    * path; the separate operator-authenticated admin relay streams them to the
    * Web UI). The answer is DTO-validated — a malformed descriptor fails closed.
    */
-  async screenshotArtifact(sessionId: string): Promise<NavigatorScreenshotArtifact> {
+  async screenshotArtifact(
+    sessionId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<NavigatorScreenshotArtifact> {
     const raw = await this.call(
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/screenshot-artifact`,
       {},
+      undefined,
+      opts.signal,
     );
     const record = isRecord(raw) ? raw : {};
     const parsed = MediaArtifactDescriptorDto.validate(record.artifact);
@@ -974,12 +1042,14 @@ export class NavigatorClient {
    */
   async closeSession(
     sessionId: string,
-    opts: { saveProfile?: boolean } = {},
+    opts: { saveProfile?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ ok: boolean; recording?: MediaArtifactDescriptor; profileSaved?: boolean }> {
     const raw = await this.call(
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/close`,
       opts.saveProfile !== undefined ? { saveProfile: opts.saveProfile } : {},
+      undefined,
+      opts.signal,
     );
     const record = isRecord(raw) ? raw : {};
     const answer = NavigatorCloseAnswerDto.validate(record);

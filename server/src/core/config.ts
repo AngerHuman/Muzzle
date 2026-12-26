@@ -5,6 +5,7 @@ import {
   type BrowserAutoScreenshotMode,
 } from "@muzzle/protocol/browser-dto";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
+import { opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 import {
   DEFAULT_API_PORT,
@@ -173,6 +174,13 @@ export interface ServerConfig {
    * browser.open. MUST exceed the navigator's browser launch timeout
    * (120 s) plus context setup — a shorter Hub wait abandons an open the
    * navigator still completes (orphan session). Default 150 s.
+   *
+   * F05: also capped BELOW the Hub-enforced browser.open op deadline
+   * (`opHubDeadlineMs("browser.open")`, the SSOT matrix in
+   * `@muzzle/protocol/op-deadlines`) minus a margin — a Hub openSession
+   * wait at or above the op deadline would let the structured op_timeout
+   * answer fire while the Hub's own open is still legitimately in flight.
+   * Values above the cap are clamped with a startup warning.
    */
   browserOpenReadyTimeoutMs: number;
   /** Idle browser sessions are closed after this many milliseconds. */
@@ -367,6 +375,25 @@ function envInt(
 
 function positiveInt(raw: string | undefined, fallback: number): number {
   return envInt(PositiveIntEnvDto, raw, fallback);
+}
+
+/**
+ * F05: cap for `browserOpenReadyTimeoutMs` — the Hub's own openSession wait
+ * must stay below the Hub-enforced browser.open op deadline
+ * (`opHubDeadlineMs`, the SSOT matrix) with a 10 s margin, or the op_timeout
+ * answer would fire while the Hub's own open is still in flight.
+ */
+const BROWSER_OPEN_READY_TIMEOUT_CAP_MS = opHubDeadlineMs("browser.open") - 10_000;
+
+/** Clamps the configured openSession wait to the F05 cap, warning on clamp. */
+function clampBrowserOpenReadyTimeout(requested: number): number {
+  if (requested <= BROWSER_OPEN_READY_TIMEOUT_CAP_MS) return requested;
+  console.warn(
+    `[muzzle-server] browserOpenReadyTimeoutMs=${requested} exceeds the F05 cap ` +
+      `${BROWSER_OPEN_READY_TIMEOUT_CAP_MS}ms (the Hub-enforced browser.open op deadline ` +
+      `${opHubDeadlineMs("browser.open")}ms minus a 10s margin); clamped`,
+  );
+  return BROWSER_OPEN_READY_TIMEOUT_CAP_MS;
 }
 
 /** Like positiveInt but allows 0 (ephemeral port, used by tests). */
@@ -838,11 +865,12 @@ export function loadConfig(
       ),
     browserGrantTtlMs:
       overrides.browserGrantTtlMs ?? positiveInt(env.MUZZLE_BROWSER_GRANT_TTL_MS, 3_600_000),
-    browserOpenReadyTimeoutMs:
+    browserOpenReadyTimeoutMs: clampBrowserOpenReadyTimeout(
       overrides.browserOpenReadyTimeoutMs ??
-      // Must stay above the navigator launch timeout (120 s) + setup —
-      // see the field doc. 150 s default.
-      positiveInt(env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS, 150_000),
+        // Must stay above the navigator launch timeout (120 s) + setup and
+        // below the F05 cap — see the field doc. 150 s default.
+        positiveInt(env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS, 150_000),
+    ),
     browserSessionIdleMs:
       overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
     browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),

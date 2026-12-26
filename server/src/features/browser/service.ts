@@ -414,6 +414,12 @@ export class BrowserService {
       recordVideo?: boolean;
       profile?: string;
       autoScreenshot?: BrowserAutoScreenshotMode;
+      /**
+       * F05: the Hub op-deadline cancellation signal (optional). Forwarded
+       * to the navigator openSession call so a Hub-enforced browser.open
+       * deadline aborts the in-flight launch instead of orphaning it.
+       */
+      signal?: AbortSignal;
     } = {},
   ): Promise<{
     session: BrowserSession;
@@ -614,6 +620,9 @@ export class BrowserService {
             ...(profileLock !== null ? { profileId: profileLock.id } : {}),
           },
           c.browserOpenReadyTimeoutMs,
+          // F05: the trailing opts carry the Hub deadline signal only when
+          // present — a signal-less open keeps the exact pre-F05 call shape.
+          ...(opts.signal === undefined ? [] : [{ signal: opts.signal }]),
         );
         // Phase 1: the navigator is authoritative on created vs restored
         // (it alone knows whether saved profile bytes existed on disk).
@@ -702,7 +711,7 @@ export class BrowserService {
   async close(
     sessionId: string,
     reason: string,
-    opts: { saveProfile?: boolean } = {},
+    opts: { saveProfile?: boolean; signal?: AbortSignal } = {},
   ): Promise<false | { recording: MediaArtifactDescriptor | null; profileSaved: boolean }> {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
@@ -719,7 +728,9 @@ export class BrowserService {
     try {
       const result = await this.deps.navigator.closeSession(
         sessionId,
-        saveProfile ? { saveProfile: true } : { saveProfile: false },
+        saveProfile
+          ? { saveProfile: true, signal: opts.signal }
+          : { saveProfile: false, signal: opts.signal },
       );
       recording = result.recording ?? null;
       profileSaved = result.profileSaved === true;
