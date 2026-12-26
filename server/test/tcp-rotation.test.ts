@@ -267,10 +267,12 @@ describe("pre-auth connection caps", () => {
       const { connection } = await openExclave(ctx, built.credentials);
       trackConnection(connection);
 
-      // The held socket occupies the only per-IP slot. Bun fires `close`
-      // even for a socket terminated in `open`, so each refused attempt
-      // runs onClose; if that decremented perIpCounts, the counter would
-      // drain and the NEXT attempt would be admitted despite the held one.
+      // The held socket occupies the only per-IP slot in the canonical
+      // acceptedPeers set (per-IP counts are derived by scanning it). A
+      // socket refused at the pre-auth gate never joined the set, and the
+      // listener reports closes only for admitted peers, so a refused
+      // attempt cannot free the held entry; the NEXT attempt must still be
+      // refused while the held one is open.
       const refused = await closeCodeForExclave(ctx, built.credentials);
       expect(refused.code).toBe(1006);
       const refusedAgain = await Promise.race([
