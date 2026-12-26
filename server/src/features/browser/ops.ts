@@ -23,59 +23,35 @@
  */
 import type { Database } from "bun:sqlite";
 import {
-  BROWSER_ACT_ACTIONS,
-  BROWSER_REF_RE,
-  BROWSER_SNAPSHOT_MODES,
-  BrowserActInputDto,
-  BrowserNavigateFieldsDto,
-  BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
-  BrowserSnapshotFieldsDto,
-  MAX_BATCH_ACTIONS,
-  MAX_SNAPSHOT_DEPTH,
   normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
-import {
-  BROWSER_DIRECT_MEDIA_CAPABILITY,
-  type MediaArtifactDescriptor,
-} from "@muzzle/protocol/egress-policy";
+import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy";
 import { OPS_METHOD_NAMES, type OpsMethodName } from "@muzzle/protocol/vocabulary";
-import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
-import {
-  IsBoolean,
-  IsIn,
-  IsOptional,
-  IsString,
-  Matches,
-  STRICT_VALIDATE_OPTIONS,
-  Transform,
-  Validator,
-} from "@muzzle/validator";
 import type { ServerConfig } from "../../core/config";
-import type {
-  ExclaveOpsDescriptor,
-  ExclaveOpsHandler,
-  OpAuditContext,
-  OpAuditPolicy,
-  OpAuditRow,
-  OpOutcome,
-  OpsPeer,
-} from "../../core/ops";
+import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
   createOpsResponder,
   dispatchOpFrame,
-  ordinaryAuditRow,
   sendOpsError,
 } from "../../core/ops";
 import type { ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
-import { isRecord } from "../../core/validation";
-import { parseSecretKey } from "../secrets";
 import { BROWSER_ERROR_MESSAGES } from "./error-catalog";
 import { resolveBrowserFill } from "./fill-policy";
 import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
+import { ArtifactObservation, BrowserAuditPolicy, InlineScreenshotObservation } from "./ops-audit";
+import {
+  ActParamsDto,
+  FillSecretParamsDto,
+  NavigateParamsDto,
+  OpenParamsDto,
+  ProfilesListParamsDto,
+  SessionParamsDto,
+  SnapshotParamsDto,
+} from "./ops-validation";
 import {
   asBrowserServiceError,
   BrowserService,
@@ -158,109 +134,6 @@ type BrowserErrorCode =
 // client restart. server/test/browser-error-messages.test.ts scans every text.
 export const CODE_MESSAGES: Record<BrowserErrorCode, string> = BROWSER_ERROR_MESSAGES;
 
-// --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
-
-// Alnum-first (the shared @muzzle/protocol/wire-shapes ID_SEGMENT_RE — the
-// navigator's SESSION_ID_RE and the exclave client import the same constant):
-// a leading dot would make "."/".." valid ids. Minted session ids (bs_<uuid>)
-// start alphanumeric.
-const SESSION_ID_RE = ID_SEGMENT_RE;
-// The https URL shape itself is NOT re-declared here: NavigateParamsDto
-// extends the shared @muzzle/protocol/browser-dto BrowserNavigateFieldsDto,
-// which owns the url constraint (the shared wire-shapes NAVIGATE_URL_RE) so
-// the Hub, the exclave client tool and the navigator control DTO cannot drift.
-
-class SessionParamsDto extends Validator {
-  @Matches(SESSION_ID_RE)
-  @IsString()
-  sessionId: string;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
-/**
- * `browser.snapshot` params (0.9.2): the SHARED browser_snapshot contract
- * (@muzzle/protocol/browser-dto BrowserSnapshotFieldsDto - optional `mode`
- * ("full" default / "compact" / "interactive") and optional `maxDepth`
- * 1..32) plus this surface's sessionId, so the Hub and the exclave client
- * tool cannot drift. `{}` (sessionId only) remains the backward-compatible
- * "full" capture.
- */
-class SnapshotParamsDto extends BrowserSnapshotFieldsDto {
-  @Matches(SESSION_ID_RE)
-  @IsString()
-  sessionId: string;
-}
-
-/**
- * `browser.open` params (Phase 1): optional recordVideo opt-in and optional
- * persistent `profile` name. The profile field constraint is the SHARED
- * contract (@muzzle/protocol/browser-dto BrowserOpenProfileFieldsDto) this
- * class extends, so the Hub and the exclave client tool cannot drift. Absent
- * fields keep the existing browser_open({}) behavior unchanged.
- */
-class OpenParamsDto extends BrowserOpenProfileFieldsDto {
-  @IsBoolean()
-  @IsOptional()
-  recordVideo?: boolean;
-}
-
-/** `browser.profiles.list` params: none (strict empty object). */
-class ProfilesListParamsDto extends Validator {
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
-/**
- * `browser.navigate` params: the SHARED browser_navigate contract
- * (@muzzle/protocol/browser-dto BrowserNavigateFieldsDto — the https URL
- * shape plus the SpeedUp Phase 2 options: optional waitUntil ("load"
- * default / "domcontentloaded" opt-in) and opt-in includeSnapshot) plus this
- * surface's sessionId, so the Hub and the exclave client tool cannot drift.
- */
-class NavigateParamsDto extends BrowserNavigateFieldsDto {
-  @Matches(SESSION_ID_RE)
-  @IsString()
-  sessionId: string;
-}
-
-/**
- * `browser.act` params: the SHARED browser_act contract
- * (@muzzle/protocol/browser-dto BrowserActInputDto — action whitelist, ref
- * shape, coordinate caps, text/key caps, the companion rule, the
- * single-or-batch mode rule for actions[] and the opt-in includeSnapshot)
- * plus this surface's sessionId. The companion and mode rules run inside the
- * shared DTO, so a missing/conflicting companion or a mixed single+batch
- * body answers bad_request here instead of reaching the navigator (which
- * enforces the same contract on its control DTO).
- */
-class ActParamsDto extends BrowserActInputDto {
-  @Matches(SESSION_ID_RE)
-  @IsString()
-  sessionId: string;
-}
-
-class FillSecretParamsDto extends Validator {
-  @Matches(SESSION_ID_RE)
-  @IsString()
-  sessionId: string;
-
-  @IsString()
-  @Transform(parseSecretKey)
-  secretKey: string;
-
-  @Matches(BROWSER_REF_RE)
-  @IsString()
-  @IsOptional()
-  ref?: string;
-
-  @IsIn(["username", "password"])
-  @IsString()
-  @IsOptional()
-  field?: "username" | "password";
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
 interface OpContext {
   conn: OpsPeer;
   opId: number;
@@ -294,9 +167,9 @@ const sendErr = respond.err;
 function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcome {
   const mapped = asBrowserServiceError(error);
   // Round-4 finding 6 + 0.9.8 session caps: a BrowserServiceError carries a
-  // Hub-controlled, context-specific message (constructed in service.ts from
-  // the single owned catalog) that can be more precise than the shared
-  // CODE_MESSAGES text for its code — the profile delete's "Profile not
+  // Hub-controlled, context-specific message (constructed in the service
+  // layer from the single owned catalog) that can be more precise than the
+  // shared CODE_MESSAGES text for its code — the profile delete's "Profile not
   // found." vs the generic not_found "Secret not found.", and the 0.9.8
   // session-cap rate_limited texts vs the generic ops-window "Operation rate
   // limit exceeded.". When the service error refines the generic text for one
@@ -368,232 +241,6 @@ function urlHost(url: string): string | null {
     return parsed.hostname;
   } catch {
     return null;
-  }
-}
-
-/**
- * Sanitized observation a successful artifact-mode op attaches to its
- * outcome: the descriptor METADATA only (artifactId, mimeType, byteLength,
- * sha256, expiresAt) — never bytes or base64 — so the audit row records what
- * was stored BEFORE the exclave fetches the bytes. `key` is the audit-row
- * params key the op writes: "artifact" for browser.screenshot (the stored
- * capture) and "recording" for a Phase 1 browser.close carrying a finalized
- * recording — exactly the row shape each op wrote before the two observation
- * classes were merged into this one.
- */
-class ArtifactObservation {
-  constructor(
-    readonly artifact: MediaArtifactDescriptor,
-    readonly key: "artifact" | "recording",
-  ) {}
-
-  /** The metadata-only shape written into the audit row's params. */
-  metadata(): Record<string, unknown> {
-    return {
-      artifactId: this.artifact.artifactId,
-      mimeType: this.artifact.mimeType,
-      byteLength: this.artifact.byteLength,
-      sha256: this.artifact.sha256,
-      expiresAt: this.artifact.expiresAt,
-    };
-  }
-}
-
-/**
- * 0.9.3: sanitized observation a browser.navigate outcome attaches when an
- * inline screenshot was requested — METADATA ONLY (attached flag, byte
- * count, omission reason, dedup marker), never imageBase64, so the audit
- * row records what rode the op result without ever persisting pixels.
- */
-class InlineScreenshotObservation {
-  constructor(
-    readonly attached: boolean,
-    readonly bytes?: number,
-    readonly omitted?: string,
-    readonly unchanged?: boolean,
-  ) {}
-
-  /** The metadata-only shape merged into the audit row's params. */
-  metadata(): Record<string, unknown> {
-    return {
-      screenshotAttached: this.attached,
-      ...(this.bytes !== undefined ? { screenshotBytes: this.bytes } : {}),
-      ...(this.omitted !== undefined ? { screenshotOmitted: this.omitted } : {}),
-      ...(this.unchanged === true ? { screenshotUnchanged: true } : {}),
-    };
-  }
-}
-
-/**
- * 0.9.7: metadata-only audit params for browser.act / browser.snapshot —
- * the FACT of the op (sessionId, action name(s), safe option flags), never
- * content. Constructed explicitly from the RAW wire params, never copied
- * wholesale: a rejected request never reached the DTO, so its params may
- * carry arbitrary keys/content (text, key, ref, coordinates, typed values,
- * secrets). This is audit-output sanitization, not structured-input
- * validation (AGENTS.md documented exception): the op's own DTO already
- * validated accepted input; here only whitelisted, shape-gated fields
- * (session id wire shape, enum/range checks, the batch cap) are re-derived
- * from the raw params for the log row.
- */
-function actSnapshotAuditParams(method: string, raw: unknown): Record<string, unknown> {
-  const params: Record<string, unknown> = {};
-  if (!isRecord(raw)) return params;
-  // The session id is gated on the wire shape (SESSION_ID_RE): a rejected
-  // call may carry an arbitrary string here (up to the frame limit), and it
-  // must never be echoed into ops_log.
-  if (typeof raw.sessionId === "string" && SESSION_ID_RE.test(raw.sessionId)) {
-    params.sessionId = raw.sessionId;
-  }
-  if (method === "browser.snapshot") {
-    if (
-      typeof raw.mode === "string" &&
-      (BROWSER_SNAPSHOT_MODES as readonly string[]).includes(raw.mode)
-    ) {
-      params.mode = raw.mode;
-    }
-    if (
-      typeof raw.maxDepth === "number" &&
-      Number.isInteger(raw.maxDepth) &&
-      raw.maxDepth >= 1 &&
-      raw.maxDepth <= MAX_SNAPSHOT_DEPTH
-    ) {
-      params.maxDepth = raw.maxDepth;
-    }
-    return params;
-  }
-  // browser.act: single-action mode carries the action name; batch mode
-  // carries the action-name list plus the raw item count — never the
-  // items' text/key/ref/x/y payloads.
-  if (
-    typeof raw.action === "string" &&
-    (BROWSER_ACT_ACTIONS as readonly string[]).includes(raw.action)
-  ) {
-    params.action = raw.action;
-  }
-  if (Array.isArray(raw.actions)) {
-    // Cap the collected names at the protocol batch limit: a rejected
-    // oversized actions array must not bloat ops_log with thousands of
-    // names (actionCount keeps the raw item count).
-    const names: string[] = [];
-    for (const item of raw.actions) {
-      if (names.length >= MAX_BATCH_ACTIONS) break;
-      if (
-        isRecord(item) &&
-        typeof item.action === "string" &&
-        (BROWSER_ACT_ACTIONS as readonly string[]).includes(item.action)
-      ) {
-        names.push(item.action);
-      }
-    }
-    params.actions = names;
-    params.actionCount = raw.actions.length;
-  }
-  if (typeof raw.includeSnapshot === "boolean") params.includeSnapshot = raw.includeSnapshot;
-  if (typeof raw.includeScreenshot === "boolean") params.includeScreenshot = raw.includeScreenshot;
-  if (
-    typeof raw.snapshotMode === "string" &&
-    (BROWSER_SNAPSHOT_MODES as readonly string[]).includes(raw.snapshotMode)
-  ) {
-    params.snapshotMode = raw.snapshotMode;
-  }
-  return params;
-}
-
-/**
- * The one audit policy object shared by every browser.* method:
- * - browser.act / browser.snapshot record exactly one metadata-only row
- *   per settled op (success or error): the FACT of the call (sessionId,
- *   action name(s), safe option flags via actSnapshotAuditParams) — never
- *   text/key/ref/coordinates, typed values or snapshot content;
- * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
- *   the ordinary row — their params carry sessionId/secretKey/url only,
- *   never secret or cookie values;
- * - onTeardown destroys the browser sessions bound to the ending Hub tunnel
- *   session and emits one synthetic browser.close row per destroyed session.
- */
-class BrowserAuditPolicy implements OpAuditPolicy {
-  constructor(private readonly service: BrowserService | null) {}
-
-  onOp(ctx: OpAuditContext): OpAuditRow[] {
-    // 0.9.7: browser.act / browser.snapshot record exactly one metadata-only
-    // row per settled op (success or error) — the ordinary row shape with
-    // explicitly sanitized params (never the raw params: a rejected request
-    // may carry arbitrary keys/content).
-    if (ctx.method === "browser.act" || ctx.method === "browser.snapshot") {
-      const row = ordinaryAuditRow(ctx);
-      return [{ ...row, params: actSnapshotAuditParams(ctx.method, ctx.params) }];
-    }
-    // Artifact-mode ops attach an ArtifactObservation: record the descriptor
-    // metadata (never bytes) under the op's key — "artifact" for
-    // browser.screenshot, "recording" for browser.close with a Phase 1
-    // recording — alongside the sessionId params, before the exclave
-    // fetches the artifact. The method must match the observation's key so a
-    // stray observation can never leak into another op's row.
-    const observation = ctx.outcome.audit;
-    // 0.9.3: browser.navigate with a requested inline screenshot attaches an
-    // InlineScreenshotObservation — merge its METADATA ONLY into the
-    // ordinary row (never imageBase64).
-    if (ctx.method === "browser.navigate" && observation instanceof InlineScreenshotObservation) {
-      const row = ordinaryAuditRow(ctx);
-      const baseParams = isRecord(row.params) ? row.params : {};
-      return [
-        {
-          ...row,
-          params: { ...baseParams, screenshot: observation.metadata() },
-        },
-      ];
-    }
-    if (observation instanceof ArtifactObservation) {
-      const methodKey =
-        ctx.method === "browser.screenshot"
-          ? "artifact"
-          : ctx.method === "browser.close"
-            ? "recording"
-            : null;
-      if (methodKey !== null && methodKey === observation.key) {
-        const params =
-          isRecord(ctx.params) && typeof ctx.params.sessionId === "string"
-            ? { sessionId: ctx.params.sessionId }
-            : {};
-        return [
-          {
-            opId: ctx.opId,
-            params: { ...params, [methodKey]: observation.metadata() },
-            status: ctx.outcome.status,
-            errorCode: ctx.outcome.errorCode,
-            durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
-          },
-        ];
-      }
-    }
-    return [ordinaryAuditRow(ctx)];
-  }
-
-  onTeardown(
-    ctx: { exclaveId: string; sessionId: string | null; reason: string },
-    emit: (method: string, row: OpAuditRow) => void,
-  ): void {
-    if (this.service === null || ctx.sessionId === null) return;
-    const service = this.service;
-    const bound = service
-      .listSessions()
-      .filter((s) => s.exclaveId === ctx.exclaveId && s.hubSessionId === ctx.sessionId);
-    // ALWAYS run the teardown, even when no session is registered yet —
-    // teardownHubSession also cancels IN-FLIGHT opens for this Hub session
-    // (listSessions excludes them, so gating on bound.length made that
-    // cancellation dead code and orphaned mid-open sessions).
-    void service.teardownHubSession(ctx.exclaveId, ctx.sessionId, ctx.reason).catch(() => {});
-    // `bound` is used only for the synthetic audit rows.
-    for (const session of bound) {
-      emit("browser.close", {
-        opId: null,
-        params: { sessionId: session.sessionId, trigger: "hub_session_end", reason: ctx.reason },
-        status: "ok",
-        errorCode: null,
-        durationMs: 0,
-      });
-    }
   }
 }
 

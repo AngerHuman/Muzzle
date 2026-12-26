@@ -17,8 +17,9 @@ import { COMPOSE_ERROR_MESSAGES } from "../../core/ops";
  * every text here against that marker list.
  *
  * Contextual refinements ("Profile not found.", a disabled-feature reason)
- * deliberately stay at their construction sites in service.ts: they ride
- * `details.reason`, never the frame `message` — EXCEPT the session-cap
+ * deliberately stay at their construction sites in the service layer
+ * (service.ts, profile-coordinator.ts): they ride `details.reason`, never the
+ * frame `message` — EXCEPT the session-cap
  * `rate_limited` texts below, which the ops layer deliberately surfaces as
  * the frame `message` (0.9.8) so an agent can tell a busy session slot from
  * ops-window throttling.
@@ -127,3 +128,78 @@ export const BROWSER_SESSION_CAP_MESSAGES = {
 
 /** The structured `details.cap` values the session-cap errors carry. */
 export type BrowserSessionCapKind = "global" | "per_exclave" | "recording";
+
+/**
+ * The browser feature's error code vocabulary and error type.
+ *
+ * They live here — next to the single owned message catalog — rather than in
+ * service.ts so every internal module (profile-coordinator.ts included) can
+ * throw BrowserServiceError without forming an import cycle; service.ts
+ * re-exports both, keeping the feature's public import path
+ * (features/browser/service) unchanged. Extracted from service.ts (ticket
+ * 8e4e5); the codes, constructor and semantics are unchanged.
+ */
+export type BrowserServiceErrorCode =
+  | "browser_disabled"
+  | "session_not_found"
+  | "session_terminated"
+  | "record_video_disabled"
+  | "record_video_unavailable"
+  | "not_allowed"
+  | "not_found"
+  | "secret_unsupported"
+  | "secret_pending"
+  | "human_required"
+  | "navigator_error"
+  | "navigator_unavailable"
+  | "navigator_launch_failed"
+  | "navigator_setup_failed"
+  | "snapshot_too_large"
+  | "snapshot_timeout"
+  | "snapshot_unredactable"
+  | "snapshot_blocked_sensitive"
+  | "snapshot_not_settled"
+  | "snapshot_capture_failed"
+  | "screenshot_timeout"
+  | "click_at_out_of_viewport"
+  | "act_timeout"
+  | "act_fill_disabled"
+  | "act_fill_not_fillable"
+  | "act_dialog_auto_dismissed"
+  | "act_native_shortcut"
+  | "act_native_control"
+  | "act_target_unresolvable"
+  | "fill_cross_origin_target"
+  | "fill_target_unresolvable"
+  | "upstream_unavailable"
+  | "upstream_auth"
+  | "upstream_timeout"
+  | "upstream_rate_limited"
+  | "rate_limited"
+  | "profile_in_use"
+  | "profile_unrestorable"
+  | "profile_quota_exceeded"
+  | "profile_storage_disabled"
+  | "profile_io"
+  | "navigator_timeout"
+  | "download_too_large"
+  | "download_timeout"
+  | "download_failed"
+  | "artifact_quota_exceeded"
+  | "server_error";
+
+export class BrowserServiceError extends Error {
+  constructor(
+    readonly code: BrowserServiceErrorCode,
+    message: string,
+    /**
+     * Optional structured details the ops layer merges into the error frame's
+     * `details` when the service message is surfaced as the frame `message`
+     * (0.9.8 session caps). Hub-controlled, metadata only.
+     */
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "BrowserServiceError";
+  }
+}
