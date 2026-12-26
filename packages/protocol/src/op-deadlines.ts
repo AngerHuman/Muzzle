@@ -1,0 +1,174 @@
+/**
+ * The per-method op deadline matrix and retry classification — the single
+ * owner (SSOT) of how long one op may take at each layer and whether a
+ * timed-out op may be retried. Every surface imports from here so the
+ * layers cannot drift apart silently:
+ *
+ *   client/wire deadline  >  Hub-enforced deadline  >  navigator internal bound
+ *
+ * - The CLIENT deadline (`opClientDeadlineMs`) is the local wait an exclave
+ *   client (clients/basic `TcpApi`, the e2e wire driver) arms for one op.
+ * - The HUB deadline (`opHubDeadlineMs`) is the cap the Hub enforces on the
+ *   caller's `op.deadlineMs` (server `ports-v2.ts`): the Hub aborts the
+ *   in-flight work and answers one structured `op_timeout` error when it
+ *   fires. It is strictly below the client deadline, so a well-behaved
+ *   client always receives the structured `op_timeout` answer before its own
+ *   local timer fires.
+ * - The NAVIGATOR bound is the internal timeout the navigator
+ *   (`navigator/src/sessions.ts`) arms per operation; the Hub deadline sits
+ *   above it with an explicit margin so a slow-but-alive navigator answer
+ *   is never cut off by the Hub while the navigator still completes it.
+ *
+ * Margins (documented, not magic):
+ * - browser.open: navigator launch bound 120 s; the Hub's own openSession
+ *   wait is config-driven (`browserOpenReadyTimeoutMs`, default 150 s) and
+ *   must stay below the Hub op deadline; Hub op deadline 170 s (150 s
+ *   default config wait + 20 s margin), client 180 s (Hub + 10 s transport
+ *   margin). A client timeout below the Hub deadline would abandon an open
+ *   the Hub still completes — an orphan browser session.
+ * - browser.screenshot: navigator 60 s, Hub 65 s (+5 s), client 70 s (+5 s).
+ * - the other browser ops (navigate/act/snapshot/fill_secret/downloads/
+ *   close/profiles): navigator 30 s, Hub 35 s (+5 s), client 40 s (+5 s).
+ * - update.fetch: no navigator bound (a Hub-side chunk read); Hub 25 s,
+ *   client 30 s (+5 s each side).
+ * - every other method: client 10 s (the historical flat default), Hub 9 s
+ *   (+1 s margin).
+ *
+ * Retry classification (`isRetryableOp`): only safe idempotent/read-only
+ * methods may be retried after a timeout. An `idempotencyKey` on the op makes
+ * a safe retry EXPLICIT (the Hub can dedupe it); it never makes a
+ * non-idempotent op safe — non-idempotent ops (browser.open, browser.act,
+ * secrets.inject, ...) must never be auto-retried on timeout, because the
+ * timed-out attempt may still complete server-side (a retried browser.open
+ * would orphan the first session).
+ */
+
+import type { OpsMethodName } from "./vocabulary";
+
+/** One method group's three-layer deadline contract, in milliseconds. */
+export interface OpDeadlineSpec {
+  /** The client/wire deadline: the local wait an exclave client arms. */
+  readonly clientMs: number;
+  /**
+   * The Hub-enforced cap on the caller's `op.deadlineMs`; strictly below
+   * `clientMs` so the structured `op_timeout` answer beats the client timer.
+   */
+  readonly hubMs: number;
+  /**
+   * The navigator internal bound this op's work is already bounded by, when
+   * one exists (absent for Hub-local ops like update.fetch). The Hub deadline
+   * sits above it with an explicit margin.
+   */
+  readonly navigatorMs?: number;
+}
+
+/** The default group: every method without an explicit entry. */
+export const OP_DEADLINE_DEFAULT: OpDeadlineSpec = { clientMs: 10_000, hubMs: 9_000 };
+
+/** browser.open: launch + context setup; see the module doc for the margins. */
+export const OP_DEADLINE_BROWSER_OPEN: OpDeadlineSpec = {
+  clientMs: 180_000,
+  hubMs: 170_000,
+  navigatorMs: 120_000,
+};
+
+/** browser.screenshot: a capture can approach the ops frame budget. */
+export const OP_DEADLINE_BROWSER_SCREENSHOT: OpDeadlineSpec = {
+  clientMs: 70_000,
+  hubMs: 65_000,
+  navigatorMs: 60_000,
+};
+
+/**
+ * The other navigator-driven browser ops (navigate/act/snapshot/fill_secret/
+ * downloads/close/profiles): each is bounded navigator-side at 30 s.
+ */
+export const OP_DEADLINE_BROWSER_OP: OpDeadlineSpec = {
+  clientMs: 40_000,
+  hubMs: 35_000,
+  navigatorMs: 30_000,
+};
+
+/** update.fetch: a Hub-side artifact chunk read; no navigator bound. */
+export const OP_DEADLINE_UPDATE_FETCH: OpDeadlineSpec = { clientMs: 30_000, hubMs: 25_000 };
+
+/** The browser ops that share the 30 s navigator bound group. */
+const BROWSER_OP_GROUP: readonly OpsMethodName[] = [
+  "browser.navigate",
+  "browser.act",
+  "browser.snapshot",
+  "browser.fill_secret",
+  "browser.downloads",
+  "browser.close",
+  "browser.profiles.list",
+  "browser.profile.delete",
+];
+
+/**
+ * The per-method matrix. Methods absent from it take `OP_DEADLINE_DEFAULT`.
+ * Keyed by the shared `OPS_METHOD_NAMES` vocabulary so a renamed method
+ * fails to compile here instead of drifting silently.
+ */
+export const OP_DEADLINE_MATRIX: Readonly<Partial<Record<OpsMethodName, OpDeadlineSpec>>> = {
+  "browser.open": OP_DEADLINE_BROWSER_OPEN,
+  "browser.screenshot": OP_DEADLINE_BROWSER_SCREENSHOT,
+  ...Object.fromEntries(BROWSER_OP_GROUP.map((method) => [method, OP_DEADLINE_BROWSER_OP])),
+  "update.fetch": OP_DEADLINE_UPDATE_FETCH,
+};
+
+/** The deadline spec one method takes (the default group when unlisted). */
+export function opDeadlineSpec(method: string): OpDeadlineSpec {
+  return OP_DEADLINE_MATRIX[method as OpsMethodName] ?? OP_DEADLINE_DEFAULT;
+}
+
+/**
+ * The client/wire deadline for one method: the local wait an exclave client
+ * arms. Unknown methods take the default group (fail-closed: no method gets
+ * an unbounded wait by omission).
+ */
+export function opClientDeadlineMs(method: string): number {
+  return opDeadlineSpec(method).clientMs;
+}
+
+/**
+ * The Hub-enforced deadline cap for one method: the maximum `op.deadlineMs`
+ * the Hub honours. Strictly below the client deadline, so the Hub's
+ * structured `op_timeout` answer always beats a well-behaved client's local
+ * timer. The Hub clamps the caller's deadline to `min(caller, this cap)`.
+ */
+export function opHubDeadlineMs(method: string): number {
+  return opDeadlineSpec(method).hubMs;
+}
+
+/**
+ * Safe-to-retry methods: idempotent or read-only ops whose repeated
+ * execution cannot corrupt state or orphan resources. A timeout on one of
+ * these MAY be retried by the caller — explicitly, with the same
+ * `idempotencyKey` when one is used.
+ */
+const RETRYABLE_OPS: ReadonlySet<string> = new Set<string>([
+  "secrets.list",
+  "secrets.get",
+  "sudo.status",
+  "update.check",
+  "update.fetch",
+  "browser.snapshot",
+  "browser.screenshot",
+  "browser.downloads",
+  "browser.profiles.list",
+  "browser.close",
+]);
+
+/**
+ * Whether a timed-out op of this method may be retried. Unknown methods are
+ * NOT retryable (fail-closed): an unlisted method's side effects are
+ * unknown, so a blind retry is refused. Non-idempotent ops (browser.open,
+ * browser.navigate, browser.act, browser.fill_secret, browser.profile.delete,
+ * secrets.inject, sudo.request, sudo.report, sudo.execdDownloadToken) are
+ * never auto-retried on timeout — the timed-out attempt may still complete
+ * server-side. An `idempotencyKey` makes a safe retry explicit; it never
+ * makes a non-idempotent op safe.
+ */
+export function isRetryableOp(method: string): boolean {
+  return RETRYABLE_OPS.has(method);
+}

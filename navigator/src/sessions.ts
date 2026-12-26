@@ -229,6 +229,13 @@ const MAX_CLOSED_RECORDINGS = 8;
 // A wedged Camoucat launch, aria snapshot or screenshot must not hang the
 // control API forever — each operation races against a deadline and fails
 // with a sanitized NavigatorError.
+//
+// F05: these bounds are the INNERMOST layer of the per-method op deadline
+// matrix owned by `@muzzle/protocol/op-deadlines` (client/wire deadline >
+// Hub-enforced deadline > navigator bound). The matrix mirrors the values
+// below as each method group's `navigatorMs`; the contract test
+// (sessions-deadlines.test.ts) pins the two owners together so a bound
+// change here cannot drift silently from the Hub/client deadlines above it.
 // ---------------------------------------------------------------------------
 
 /** Max time for a Camoucat browser launch (cold start pulls the pinned build). */

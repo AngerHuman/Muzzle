@@ -21,6 +21,7 @@
     "./os-accounts": "./src/os-accounts.ts",
     "./http-body": "./src/http-body.ts",
     "./insecure-knobs": "./src/insecure-knobs.ts",
+    "./op-deadlines": "./src/op-deadlines.ts",
     "./update": "./src/update.ts"
   },
   "scripts": {

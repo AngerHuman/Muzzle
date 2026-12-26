@@ -1,0 +1,146 @@
+import { describe, expect, test } from "bun:test";
+import {
+  isRetryableOp,
+  OP_DEADLINE_BROWSER_OP,
+  OP_DEADLINE_BROWSER_OPEN,
+  OP_DEADLINE_BROWSER_SCREENSHOT,
+  OP_DEADLINE_DEFAULT,
+  OP_DEADLINE_MATRIX,
+  OP_DEADLINE_UPDATE_FETCH,
+  opClientDeadlineMs,
+  opDeadlineSpec,
+  opHubDeadlineMs,
+} from "./op-deadlines";
+import { OPS_METHOD_NAMES } from "./vocabulary";
+
+describe("op deadline matrix", () => {
+  test("the Hub deadline is strictly below the client deadline for every method", () => {
+    for (const method of OPS_METHOD_NAMES) {
+      expect(opHubDeadlineMs(method)).toBeLessThan(opClientDeadlineMs(method));
+    }
+    // Unknown methods take the default group, which obeys the same ordering.
+    expect(opHubDeadlineMs("some.unknown")).toBeLessThan(opClientDeadlineMs("some.unknown"));
+  });
+
+  test("the Hub deadline sits above the navigator bound where one exists", () => {
+    for (const spec of Object.values(OP_DEADLINE_MATRIX)) {
+      if (spec.navigatorMs === undefined) continue;
+      expect(spec.hubMs).toBeGreaterThan(spec.navigatorMs);
+      expect(spec.clientMs).toBeGreaterThan(spec.hubMs);
+    }
+  });
+
+  test("browser.open keeps the documented layer ordering (180s > 170s > 150s config > 120s launch)", () => {
+    expect(opClientDeadlineMs("browser.open")).toBe(180_000);
+    expect(opHubDeadlineMs("browser.open")).toBe(170_000);
+    expect(OP_DEADLINE_BROWSER_OPEN.navigatorMs).toBe(120_000);
+    // The Hub's own openSession wait (config browserOpenReadyTimeoutMs,
+    // default 150 s) must fit inside the Hub op deadline with margin.
+    expect(opHubDeadlineMs("browser.open")).toBeGreaterThanOrEqual(150_000 + 20_000);
+  });
+
+  test("browser.screenshot is 70s client / 65s Hub over the 60s navigator bound", () => {
+    expect(opClientDeadlineMs("browser.screenshot")).toBe(70_000);
+    expect(opHubDeadlineMs("browser.screenshot")).toBe(65_000);
+    expect(OP_DEADLINE_BROWSER_SCREENSHOT.navigatorMs).toBe(60_000);
+  });
+
+  test("the other browser ops are 40s client / 35s Hub over the 30s navigator bound", () => {
+    for (const method of [
+      "browser.navigate",
+      "browser.act",
+      "browser.snapshot",
+      "browser.fill_secret",
+      "browser.downloads",
+      "browser.close",
+      "browser.profiles.list",
+      "browser.profile.delete",
+    ]) {
+      expect(opClientDeadlineMs(method)).toBe(40_000);
+      expect(opHubDeadlineMs(method)).toBe(35_000);
+      expect(opDeadlineSpec(method).navigatorMs).toBe(30_000);
+    }
+    expect(OP_DEADLINE_BROWSER_OP.clientMs).toBe(40_000);
+  });
+
+  test("update.fetch is 30s client / 25s Hub with no navigator bound", () => {
+    expect(opClientDeadlineMs("update.fetch")).toBe(30_000);
+    expect(opHubDeadlineMs("update.fetch")).toBe(25_000);
+    expect(OP_DEADLINE_UPDATE_FETCH.navigatorMs).toBeUndefined();
+  });
+
+  test("unlisted methods take the 10s client / 9s Hub default", () => {
+    expect(opClientDeadlineMs("secrets.list")).toBe(OP_DEADLINE_DEFAULT.clientMs);
+    expect(opClientDeadlineMs("secrets.list")).toBe(10_000);
+    expect(opHubDeadlineMs("secrets.get")).toBe(9_000);
+    expect(opClientDeadlineMs("totally.unknown")).toBe(10_000);
+  });
+
+  test("every catalog method resolves to a spec (no method is left unbounded)", () => {
+    for (const method of OPS_METHOD_NAMES) {
+      const spec = opDeadlineSpec(method);
+      expect(spec.clientMs).toBeGreaterThan(0);
+      expect(spec.hubMs).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("isRetryableOp", () => {
+  test("safe idempotent/read-only methods are retryable", () => {
+    for (const method of [
+      "secrets.list",
+      "secrets.get",
+      "sudo.status",
+      "update.check",
+      "update.fetch",
+      "browser.snapshot",
+      "browser.screenshot",
+      "browser.downloads",
+      "browser.profiles.list",
+      "browser.close",
+    ]) {
+      expect(isRetryableOp(method)).toBe(true);
+    }
+  });
+
+  test("non-idempotent methods are never auto-retried", () => {
+    for (const method of [
+      "secrets.inject",
+      "sudo.request",
+      "sudo.report",
+      "sudo.execdDownloadToken",
+      "browser.open",
+      "browser.navigate",
+      "browser.act",
+      "browser.fill_secret",
+      "browser.profile.delete",
+    ]) {
+      expect(isRetryableOp(method)).toBe(false);
+    }
+  });
+
+  test("unknown methods fail closed: not retryable", () => {
+    expect(isRetryableOp("some.unknown")).toBe(false);
+    expect(isRetryableOp("")).toBe(false);
+  });
+
+  test("the retryable set is a subset of the catalog (no typos drift)", () => {
+    // Every retryable method must be a real catalog method; a typo'd entry
+    // would silently classify a real method as non-retryable.
+    const retryable = [
+      "secrets.list",
+      "secrets.get",
+      "sudo.status",
+      "update.check",
+      "update.fetch",
+      "browser.snapshot",
+      "browser.screenshot",
+      "browser.downloads",
+      "browser.profiles.list",
+      "browser.close",
+    ] as const;
+    for (const method of retryable) {
+      expect(OPS_METHOD_NAMES).toContain(method);
+    }
+  });
+});

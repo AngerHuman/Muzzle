@@ -889,6 +889,321 @@ describe("opsPort.onOp", () => {
 });
 
 // ---------------------------------------------------------------------------
+// opsPort deadline enforcement (F05: per-method Hub deadlines + cancellation)
+// ---------------------------------------------------------------------------
+
+describe("opsPort deadline enforcement (F05)", () => {
+  /** Admits a tunnel through the notify port so the slot/session exist. */
+  function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
+    seedExclave(rig.db, exclaveId, FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
+    return tunnel;
+  }
+
+  /** A handler that answers ok immediately (early completion). */
+  function instantOps(seen: Array<Record<string, unknown>> = []): ExclaveOpsHandler {
+    return {
+      describe: () => ({
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: async (conn, payload) => {
+        seen.push(payload);
+        conn.send({ type: "ok", opId: payload.opId, result: {} });
+        return { status: "ok", errorCode: null };
+      },
+    };
+  }
+
+  /** A handler held on a gate: settles only when the test releases it. */
+  function gatedOps(
+    gate: Promise<void>,
+    seen: Array<Record<string, unknown>> = [],
+  ): ExclaveOpsHandler {
+    return {
+      describe: () => ({
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: async (conn, payload) => {
+        seen.push(payload);
+        await gate;
+        // Like the real handler, the frame goes out BEFORE the outcome.
+        conn.send({ type: "ok", opId: payload.opId, result: {} });
+        return { status: "ok", errorCode: null };
+      },
+    };
+  }
+
+  test("early completion: the handler settles before the deadline — normal RESULT, no op_timeout", async () => {
+    const rig = makeRig({}, { ops: instantOps() });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(21, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+
+    const results = tunnel.results();
+    expect(results).toHaveLength(1);
+    expect(results[0]?.opId).toBe(21);
+    expect(tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR)).toHaveLength(0);
+    expect(opLogRows(rig.db)).toHaveLength(1);
+    expect(opLogRows(rig.db)[0]).toMatchObject({ status: "ok", error_code: null });
+  });
+
+  test("deadline firing: a slow handler gets one structured op_timeout and an err audit row", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const seen: Array<Record<string, unknown>> = [];
+    const rig = makeRig({}, { ops: gatedOps(gate, seen) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // A caller deadline below the Hub cap is honoured as-is (50 ms here).
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(22, "secrets.list", {}),
+      deadlineMs: 50,
+    });
+
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 22, code: "op_timeout", retryable: false });
+    // No RESULT ever leaves for the timed-out op.
+    expect(tunnel.results()).toHaveLength(0);
+
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      op_id: 22,
+      method: "secrets.list",
+      status: "err",
+      error_code: "op_timeout",
+    });
+
+    // The in-flight work was cancelled through the signal.
+    const signal = seen[0]?.signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect((signal as AbortSignal).aborted).toBe(true);
+    release();
+  });
+
+  test("late handler settlement: the handler's late frame is dropped — exactly one response", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const rig = makeRig({}, { ops: gatedOps(gate) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(23, "secrets.list", {}),
+      deadlineMs: 50,
+    });
+    expect(tunnel.sent).toHaveLength(1);
+
+    // The handler settles LATE and tries to send its ok frame.
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Still exactly one frame on the tunnel: the op_timeout ERROR. The late
+    // ok was muted, never a double response.
+    expect(tunnel.sent).toHaveLength(1);
+    expect(tunnel.sent[0]).toMatchObject({
+      type: MESSAGE_TYPE.ERROR,
+      opId: 23,
+      code: "op_timeout",
+    });
+    // The audit recorded the timeout, not the late ok.
+    expect(opLogRows(rig.db)).toHaveLength(1);
+    expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "op_timeout" });
+  });
+
+  test("a reused opId after a timeout is not dropped by the prior op's stale mute", async () => {
+    // Review nit: noteOpStart clears any stale timedOutOps entry. The
+    // first call with opId 30 hangs FOREVER (never settles, never sends),
+    // so its mute entry is never consumed by a late frame; the second
+    // call REUSES opId 30 and answers immediately — its RESULT must not
+    // be dropped by the leftover mute.
+    let calls = 0;
+    const handler: ExclaveOpsHandler = {
+      describe: () => ({
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: (conn, payload) => {
+        calls += 1;
+        if (calls === 1) {
+          // The prior late handler that never settles.
+          return new Promise<OpOutcome>(() => {});
+        }
+        conn.send({ type: "ok", opId: payload.opId, result: {} });
+        return Promise.resolve({ status: "ok", errorCode: null });
+      },
+    };
+    const rig = makeRig({}, { ops: handler });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(30, "secrets.list", {}),
+      deadlineMs: 50,
+    });
+    // First op: exactly one op_timeout error, no result.
+    expect(tunnel.sent).toHaveLength(1);
+    expect(tunnel.sent[0]).toMatchObject({
+      type: MESSAGE_TYPE.ERROR,
+      opId: 30,
+      code: "op_timeout",
+    });
+
+    // Reuse the same opId: the new op answers immediately and its RESULT
+    // must leave the tunnel (not be swallowed by the stale mute).
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(30, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+    expect(tunnel.sent).toHaveLength(2);
+    const results = tunnel.results();
+    expect(results).toHaveLength(1);
+    expect(results[0]?.opId).toBe(30);
+  });
+
+  test("the caller deadline is clamped to the method's Hub cap", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const rig = makeRig({}, { ops: instantOps(seen) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // secrets.list: Hub cap 9_000 (default group). A caller asking for
+    // 60_000 is clamped to the cap; the handler sees the EFFECTIVE value.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(24, "secrets.list", {}),
+      deadlineMs: 60_000,
+    });
+    expect(seen[0]).toMatchObject({ opId: 24, deadlineMs: 9_000 });
+
+    // browser.open: Hub cap 170_000. A caller deadline below the cap is
+    // honoured as-is.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(25, "browser.open", {}),
+      deadlineMs: 100_000,
+    });
+    expect(seen[1]).toMatchObject({ opId: 25, deadlineMs: 100_000 });
+  });
+
+  test("ephemeral path: the deadline fires with op_timeout and a null-session err audit row", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const rig = makeRig({}, { ops: gatedOps(gate) });
+    const tunnel = new FakeTunnel();
+    const onEphemeralOp = rig.ports.opsPort.onEphemeralOp;
+    if (onEphemeralOp === undefined) throw new Error("onEphemeralOp is not wired");
+
+    await onEphemeralOp("ex_1", tunnel, {
+      ...makeOp(26, "sudo.execdDownloadToken", {}),
+      deadlineMs: 50,
+    });
+
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 26, code: "op_timeout" });
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      op_id: 26,
+      session_id: null,
+      status: "err",
+      error_code: "op_timeout",
+    });
+    release();
+  });
+
+  test("ephemeral path: early completion answers normally with no op_timeout", async () => {
+    const rig = makeRig({}, { ops: instantOps() });
+    const tunnel = new FakeTunnel();
+    const onEphemeralOp = rig.ports.opsPort.onEphemeralOp;
+    if (onEphemeralOp === undefined) throw new Error("onEphemeralOp is not wired");
+
+    await onEphemeralOp("ex_1", tunnel, {
+      ...makeOp(27, "sudo.execdDownloadToken", {}),
+      deadlineMs: 5_000,
+    });
+
+    expect(tunnel.results()).toHaveLength(1);
+    expect(tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR)).toHaveLength(0);
+    expect(opLogRows(rig.db)[0]).toMatchObject({ status: "ok", error_code: null });
+  });
+
+  /** A handler that throws synchronously, before returning any promise. */
+  function syncThrower(): ExclaveOpsHandler {
+    return {
+      describe: () => ({
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: () => {
+        throw new Error("boom");
+      },
+    };
+  }
+
+  test("onOp: a handler that throws SYNCHRONOUSLY maps to the crash outcome (pre-F05 contract)", async () => {
+    const rig = makeRig({}, { ops: syncThrower() });
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(28, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+    // The crash records a server_error outcome and sends no frame.
+    expect(tunnel.sent).toHaveLength(0);
+    expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "server_error" });
+  });
+
+  test("ephemeral: a synchronous handler throw still answers a server_error frame", async () => {
+    const rig = makeRig({}, { ops: syncThrower() });
+    const tunnel = new FakeTunnel();
+    const onEphemeralOp = rig.ports.opsPort.onEphemeralOp;
+    if (onEphemeralOp === undefined) throw new Error("onEphemeralOp is not wired");
+    await onEphemeralOp("ex_1", tunnel, {
+      ...makeOp(29, "sudo.execdDownloadToken", {}),
+      deadlineMs: 5_000,
+    });
+    // The peer is blocked on the one answer, so the crash gets a frame.
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 29, code: "server_error" });
+    expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "server_error" });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // opsPort.onEventAck (Step 0.3)
 // ---------------------------------------------------------------------------
 

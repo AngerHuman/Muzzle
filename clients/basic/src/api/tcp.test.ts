@@ -31,7 +31,7 @@ import type {
   ExclaveSessionStateChange,
 } from "../exclave/session";
 import { ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
-import { TcpApi } from "./tcp";
+import { isRetryableOp, TcpApi } from "./tcp";
 
 /**
  * `TcpApi` against a fake `ExclaveSession`: the sudo ops, the event plane
@@ -2784,3 +2784,312 @@ describe("TcpApi browser downloads (navigator file download support)", () => {
     expect(readdirSync(dir).filter((name) => name.startsWith(".muzzle-download-"))).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// F05: per-method deadlines, late answers and the retry contract
+// ---------------------------------------------------------------------------
+
+describe("TcpApi F05 deadlines, late answers and retry contract", () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** Captures console.warn output for the duration of fn. */
+  async function withCapturedWarnings(fn: () => Promise<void>): Promise<string[]> {
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      await fn();
+    } finally {
+      console.warn = original;
+    }
+    return warnings;
+  }
+
+  function browserCapableSession(): FakeExclaveSession {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = ["browser.open", "browser.close", "secrets.get"];
+    return session;
+  }
+
+  test("the wire deadline is the Hub-safe matrix cap; a caller override is honoured below it", async () => {
+    // Default (matrix) client: secrets.get client deadline 10_000, Hub cap
+    // 9_000 → the wire carries the cap, so the Hub's op_timeout beats the
+    // local timer.
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+    const pending = api.get("k");
+    expect(session.lastOp().deadlineMs).toBe(9_000);
+    session.emitAnswer(
+      OpResult.build({ opId: session.lastOp().opId, durationMs: 1, result: { value: "v" } }),
+    );
+    await pending;
+
+    // browser.open: client 180_000, Hub cap 170_000 → wire carries 170_000.
+    const browserSess = browserCapableSession();
+    const browserApi = new TcpApi(CONFIG, browserSess, {
+      egress: { createManager: () => new FakeManagerLike(), readyTimeoutMs: 1_000 },
+    });
+    const openPending = browserApi.browserOpen().catch(() => {});
+    expect(browserSess.lastOp().method).toBe("browser.open");
+    expect(browserSess.lastOp().deadlineMs).toBe(170_000);
+    browserSess.emitAnswer(
+      ErrorMessage.build({
+        opId: browserSess.lastOp().opId,
+        code: "server_error",
+        message: "stop",
+        retryable: false,
+      }),
+    );
+    await openPending;
+
+    // A caller override BELOW the cap is honoured as-is on the wire.
+    const lowSess = new FakeExclaveSession();
+    const lowApi = new TcpApi(CONFIG, lowSess, { timeoutMs: 5_000 });
+    const lowPending = lowApi.get("k");
+    expect(lowSess.lastOp().deadlineMs).toBe(5_000);
+    lowSess.emitAnswer(
+      OpResult.build({ opId: lowSess.lastOp().opId, durationMs: 1, result: { value: "v" } }),
+    );
+    await lowPending;
+
+    // A caller override ABOVE the cap is clamped to the Hub cap on the wire.
+    const highSess = new FakeExclaveSession();
+    const highApi = new TcpApi(CONFIG, highSess, { timeoutMs: 60_000 });
+    const highPending = highApi.get("k");
+    expect(highSess.lastOp().deadlineMs).toBe(9_000);
+    highSess.emitAnswer(
+      OpResult.build({ opId: highSess.lastOp().opId, durationMs: 1, result: { value: "v" } }),
+    );
+    await highPending;
+
+    // An invalid override (non-positive) falls back to the matrix deadline.
+    const junkSess = new FakeExclaveSession();
+    const junkApi = new TcpApi(CONFIG, junkSess, { timeoutMs: 0 });
+    const junkPending = junkApi.get("k");
+    expect(junkSess.lastOp().deadlineMs).toBe(9_000);
+    junkSess.emitAnswer(
+      OpResult.build({ opId: junkSess.lastOp().opId, durationMs: 1, result: { value: "v" } }),
+    );
+    await junkPending;
+  });
+
+  test("timeout followed by a late RESULT: ignored safely with a metadata-only diagnostic", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session, { timeoutMs: 50 });
+    const pending = api.get("k");
+    const op = session.lastOp();
+    await expect(pending).rejects.toThrow("timed out after 50ms");
+
+    const warnings = await withCapturedWarnings(async () => {
+      // The Hub answers late, after the local timer fired.
+      session.emitAnswer(
+        OpResult.build({
+          opId: op.opId,
+          durationMs: 1,
+          result: { value: "secret-payload-value" },
+        }),
+      );
+      await sleep(10);
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(`late result for timed-out op ${op.opId}`);
+    expect(warnings[0]).toContain("secrets.get");
+    // Metadata only: the late payload value never reaches the diagnostic.
+    expect(warnings[0]).not.toContain("secret-payload-value");
+  });
+
+  test("timeout followed by a late ERROR: ignored safely with a diagnostic", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session, { timeoutMs: 50 });
+    const pending = api.get("k");
+    const op = session.lastOp();
+    await expect(pending).rejects.toThrow("timed out");
+
+    const warnings = await withCapturedWarnings(async () => {
+      session.emitAnswer(
+        ErrorMessage.build({
+          opId: op.opId,
+          code: "server_error",
+          message: "late failure",
+          retryable: false,
+        }),
+      );
+      await sleep(10);
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(`late error for timed-out op ${op.opId}`);
+  });
+
+  test("a late answer for a never-seen opId stays silent (stale/foreign, as before)", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session, { timeoutMs: 50 });
+    void api.get("k").catch(() => {});
+    await sleep(80);
+
+    const warnings = await withCapturedWarnings(async () => {
+      session.emitAnswer(OpResult.build({ opId: 999, durationMs: 1, result: { value: "x" } }));
+      await sleep(10);
+    });
+    expect(warnings).toHaveLength(0);
+  });
+
+  test("late open cleanup: a late browser.open result with a sessionId gets a best-effort close", async () => {
+    const session = browserCapableSession();
+    const api = new TcpApi(CONFIG, session, { timeoutMs: 50 });
+    const pending = api.browserOpen();
+    const openOp = session.lastOp();
+    expect(openOp.method).toBe("browser.open");
+    await expect(pending).rejects.toThrow("timed out");
+
+    await withCapturedWarnings(async () => {
+      // The open completes Hub-side after the client gave up.
+      session.emitAnswer(
+        OpResult.build({
+          opId: openOp.opId,
+          durationMs: 1,
+          result: { sessionId: "bs_late" },
+        }),
+      );
+      await sleep(10);
+    });
+
+    // A best-effort browser.close went out for the orphaned session, as a
+    // NEW op with a fresh opId (no recursion on the timed-out id).
+    const closeOp = session.sentOps.find((op) => op.method === "browser.close");
+    if (closeOp === undefined) throw new Error("no best-effort browser.close was sent");
+    expect(closeOp.opId).not.toBe(openOp.opId);
+    expect((closeOp.params as Record<string, unknown>).sessionId).toBe("bs_late");
+    // Settle the close so nothing dangles.
+    session.emitAnswer(OpResult.build({ opId: closeOp.opId, durationMs: 1, result: { ok: true } }));
+    await sleep(10);
+  });
+
+  test("late open cleanup: a late browser.open result WITHOUT a sessionId sends no close", async () => {
+    const session = browserCapableSession();
+    const api = new TcpApi(CONFIG, session, { timeoutMs: 50 });
+    const pending = api.browserOpen();
+    const openOp = session.lastOp();
+    await expect(pending).rejects.toThrow("timed out");
+
+    await withCapturedWarnings(async () => {
+      session.emitAnswer(
+        OpResult.build({ opId: openOp.opId, durationMs: 1, result: { unexpected: true } }),
+      );
+      await sleep(10);
+    });
+    expect(session.sentOps.filter((op) => op.method === "browser.close")).toHaveLength(0);
+  });
+
+  test("a non-idempotent op is never auto-retried after a timeout", async () => {
+    const session = browserCapableSession();
+    const api = new TcpApi(CONFIG, session, { timeoutMs: 50 });
+    void api.browserOpen().catch(() => {});
+    await sleep(120);
+    // Exactly one browser.open ever left the client — no automatic retry.
+    expect(session.sentOps.filter((op) => op.method === "browser.open")).toHaveLength(1);
+    expect(isRetryableOp("browser.open")).toBe(false);
+  });
+
+  test("a caller-driven retry of a safe read-only op after a timeout succeeds (fresh opId)", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session, { timeoutMs: 50 });
+    expect(isRetryableOp("secrets.get")).toBe(true);
+
+    const first = api.get("k");
+    const firstOp = session.lastOp();
+    await expect(first).rejects.toThrow("timed out");
+
+    // The caller retries explicitly: a new op with a fresh opId.
+    const second = api.get("k");
+    const secondOp = session.lastOp();
+    expect(secondOp.opId).not.toBe(firstOp.opId);
+    session.emitAnswer(
+      OpResult.build({ opId: secondOp.opId, durationMs: 1, result: { value: "v" } }),
+    );
+    await expect(second).resolves.toBe("v");
+  });
+
+  test("a duplicate retry with the same idempotencyKey rides the wire (explicit safe retry)", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const first = api.sudoRequest(SUDO_PARAMS, "idem-dup");
+    const firstOp = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({ opId: firstOp.opId, durationMs: 1, result: APPROVED_RESULT }),
+    );
+    await first;
+
+    // The caller retries with the SAME key: the Hub replays the grant, so
+    // the retry is explicit and safe. The client passes the key through.
+    const second = api.sudoRequest(SUDO_PARAMS, "idem-dup");
+    const secondOp = session.lastOp();
+    expect(secondOp.opId).not.toBe(firstOp.opId);
+    expect(firstOp.idempotencyKey).toBe("idem-dup");
+    expect(secondOp.idempotencyKey).toBe("idem-dup");
+    session.emitAnswer(
+      OpResult.build({ opId: secondOp.opId, durationMs: 1, result: APPROVED_RESULT }),
+    );
+    await second;
+  });
+
+  test("onSent is preserved on timeout: a timed-out browserClose still stops the egress manager", async () => {
+    const session = browserCapableSession();
+    const manager = new FakeManagerLike(true);
+    const api = new TcpApi(CONFIG, session, {
+      timeoutMs: 50,
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+    });
+    // Open succeeds (answered immediately, well inside the 50 ms budget).
+    const openPending = api.browserOpen();
+    const openOp = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: openOp.opId,
+        durationMs: 1,
+        result: { sessionId: "bs_1", grant: F05_GRANT },
+      }),
+    );
+    await openPending;
+    expect(manager.started).toBe(true);
+
+    // The close op is sent (onSent fires synchronously) but never answered.
+    const closing = api.browserClose("bs_1");
+    expect(session.lastOp().method).toBe("browser.close");
+    await expect(closing).rejects.toThrow("timed out");
+    // The onSent invariant held: the tunnel stopped even though the op
+    // timed out, because the close may have taken effect Hub-side.
+    expect(manager.stoppedWith).toBe("browser.close");
+  });
+});
+
+/** A minimal EgressManagerLike double for the F05 tests. */
+class FakeManagerLike {
+  started = false;
+  stoppedWith: string | null = null;
+  constructor(private readonly readyResult = true) {}
+  start(): void {
+    this.started = true;
+  }
+  waitReady(): Promise<boolean> {
+    return Promise.resolve(this.readyResult);
+  }
+  stop(reason?: string): void {
+    this.stoppedWith = reason ?? "stopped";
+  }
+}
+
+/** The egress grant the F05 late-open tests answer with. */
+const F05_GRANT = {
+  sessionId: "bs_1",
+  exclaveId: "ex_test",
+  token: "a".repeat(64),
+  grantExpiresAt: 1_800_000_000_000,
+  hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+  ingressHost: "navigator.example",
+  ingressPort: 9444,
+  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+  allowedPorts: [443],
+};
