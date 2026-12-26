@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.9.11](https://github.com/AngerHuman/Muzzle/compare/v0.9.10...v0.9.11) (2026-12-26)
+
+
+### Bug Fixes
+
+* **test:** pin canonical transport counts after refused connections ([8c735b7](https://github.com/AngerHuman/Muzzle/commit/8c735b73764abd074798b00a9ddfb5875c0e5965))
+* **test:** pin canonical transport counts after refused connections ([a03e556](https://github.com/AngerHuman/Muzzle/commit/a03e556262188a24a4c8226a9668ebe60e9d0fb7))
+
 ## [0.9.10](https://github.com/AngerHuman/Muzzle/compare/v0.9.9...v0.9.10) (2026-12-26)
 
 
