@@ -19,6 +19,7 @@ import {
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
 import { isNullableString, isOneOf, isRecord } from "@muzzle/protocol/guards";
+import { opClientDeadlineMs, opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
 import type {
   SudoGrantEnvelope,
   SudoReportParams,
@@ -47,7 +48,14 @@ import {
   Validator,
 } from "@muzzle/validator";
 import type { ErrorMessage } from "@muzzle/wire";
-import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
+import {
+  encodeWireMessage,
+  HEADER_BYTES,
+  MAX_OP_ID,
+  MAX_U32,
+  MESSAGE_TYPE,
+  Op,
+} from "@muzzle/wire";
 import type { Config } from "../config";
 import { EgressManager, egressOptionsFromEnv } from "../egress/manager";
 import type { ExclaveEvent, ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
@@ -92,9 +100,37 @@ import {
  * One OP message per call, exactly one RESULT/ERROR back, matched by `opId`.
  * No caching: every tool call pays a fresh round-trip, and every failure mode
  * (session down, close, timeout) rejects the MCP call instead of queueing.
+ *
+ * F05 deadline/cancellation/retry contract (the SSOT matrix lives in
+ * `@muzzle/protocol/op-deadlines`):
+ * - Every op's local wait is the per-method client deadline
+ *   (`opClientDeadlineMs`): browser.open 180 s, browser.screenshot 70 s, the
+ *   other browser ops 40 s, update.fetch 30 s, everything else 10 s. A caller
+ *   `timeoutMs` override (per-call, then the constructor-flat option) wins but
+ *   is clamped to a sane range.
+ * - The `deadlineMs` sent on the wire is Hub-safe: never above the Hub's
+ *   enforced cap for the method (`opHubDeadlineMs`, strictly below the client
+ *   deadline). The Hub answers one structured `op_timeout` error when its
+ *   deadline fires, and that answer beats this client's local timer — a
+ *   well-behaved client never hits its own blind timeout while the Hub is
+ *   still holding the op.
+ * - On a local timeout the pending op is removed and its opId is remembered
+ *   in a bounded ring (cap 256, FIFO). A late RESULT/ERROR for a remembered
+ *   opId is ignored safely and emits a metadata-only diagnostic (opId +
+ *   method — never params, results or secrets). A late browser.open result
+ *   carrying a sessionId gets a best-effort browser.close so a
+ *   late-completing open cannot orphan a Hub-side browser session.
+ * - NO op is ever auto-retried by this client. Retry is the caller's
+ *   decision, guided by `isRetryableOp(method)`: only safe idempotent /
+ *   read-only methods may be retried after a timeout. An `idempotencyKey`
+ *   makes a safe retry EXPLICIT (the Hub can dedupe it); it never makes a
+ *   non-idempotent op (browser.open, browser.act, secrets.inject, …) safe —
+ *   the timed-out attempt may still complete server-side, and a retried
+ *   browser.open would orphan the first session.
  */
 
-const DEFAULT_OP_TIMEOUT_MS = 10_000;
+/** Re-exported so callers classify retries without a second import path. */
+export { isRetryableOp, opClientDeadlineMs, opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
 
 interface PendingOp {
   resolve(result: Record<string, unknown>): void;
@@ -103,7 +139,12 @@ interface PendingOp {
 }
 
 export interface TcpApiOptions {
-  /** Per-op deadline; flat 10 s by default. */
+  /**
+   * Flat per-op deadline override for EVERY method, in ms. Absent (the
+   * default): the per-method matrix deadline (`opClientDeadlineMs`) applies.
+   * Clamped to 1..MAX_U32; a non-positive or non-finite value falls back to
+   * the matrix deadline for the method.
+   */
   timeoutMs?: number;
   /**
    * Egress tunnel options for browser.open. Defaults read from the
@@ -140,34 +181,35 @@ export interface EgressManagerLike {
   ): Promise<{ data: Buffer; start: number; end: number; total: number }>;
 }
 
-/** Deadline for one artifact chunk: generous, because it moves 48 KiB over the tunnel. */
-const UPDATE_FETCH_TIMEOUT_MS = 30_000;
-
 /**
- * Deadline for browser ops that drive the navigator: launches, navigations
- * and fills can take 30s+ on the navigator side (browser launch, page load,
- * provider reveal). The flat 10s default would cut them off mid-flight.
+ * F05: clamps a caller deadline override to a sane range. A non-finite or
+ * non-positive value falls back to the method's matrix deadline; a valid
+ * value is floored to an integer and capped at the wire's u32 maximum.
  */
-const BROWSER_OP_TIMEOUT_MS = 35_000;
-
-/**
- * Deadline for browser.open specifically: the Hub allows the navigator
- * openSession call up to MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS (default 150 s,
- * itself aligned above the navigator's 120 s launch timeout), so the client
- * wait must exceed it — a shorter client timeout would abandon an open the
- * Hub still completes.
- */
-const BROWSER_OPEN_OP_TIMEOUT_MS = 180_000;
-
-/** Deadline for a screenshot: the image can approach the ops frame budget. */
-const BROWSER_SCREENSHOT_TIMEOUT_MS = 60_000;
+function clampClientTimeoutMs(requested: number, fallback: number): number {
+  if (!Number.isFinite(requested) || requested <= 0) return fallback;
+  return Math.min(Math.floor(requested), MAX_U32);
+}
 
 export class TcpApi extends Api implements UpdateTransport {
   private nextOpId = 1;
   private readonly pending = new Map<number, PendingOp>();
+  /**
+   * F05: opIds whose LOCAL timer fired, with the method for diagnostics and
+   * the late-open cleanup. A late RESULT/ERROR for one of these is ignored
+   * safely (the caller already got its timeout rejection). Bounded FIFO ring
+   * (cap 256): a peer that answers late forever must not grow this without
+   * limit; the entry is consumed when the late answer arrives.
+   */
+  private readonly timedOutOps = new Map<number, { method: string }>();
+  private static readonly TIMED_OUT_OPS_CAP = 256;
   /** Waiters registered by `waitForReady`, driven by the single state listener. */
   private readonly readyWaiters = new Set<(ready: boolean) => void>();
-  private readonly timeoutMs: number;
+  /**
+   * The constructor-flat deadline override (absent → the per-method matrix
+   * deadline applies per call). See TcpApiOptions.timeoutMs.
+   */
+  private readonly timeoutMs: number | undefined;
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
   /** Live egress tunnel managers, one per open browser session. */
   private readonly egressManagers = new Map<string, EgressManagerLike>();
@@ -199,7 +241,7 @@ export class TcpApi extends Api implements UpdateTransport {
     options: TcpApiOptions = {},
   ) {
     super(config);
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
+    this.timeoutMs = options.timeoutMs;
     const env = egressOptionsFromEnv();
     this.egressPoolSize = options.egress?.poolSize ?? env.poolSize;
     this.egressReadyTimeoutMs = options.egress?.readyTimeoutMs ?? env.readyTimeoutMs;
@@ -314,9 +356,8 @@ export class TcpApi extends Api implements UpdateTransport {
     // 0.9.3: explicit autoScreenshot rides the open op; absent lets the Hub
     // resolve its configured default.
     if (params.autoScreenshot !== undefined) opParams.autoScreenshot = params.autoScreenshot;
-    const result = await this.request("browser.open", opParams, {
-      timeoutMs: BROWSER_OPEN_OP_TIMEOUT_MS,
-    });
+    // F05: the per-method matrix deadline (180 s for browser.open) applies.
+    const result = await this.request("browser.open", opParams);
     const { sessionId, grant, profile, profileStatus } = readBrowserOpenResult(
       result,
       this.config.exclaveId,
@@ -394,22 +435,18 @@ export class TcpApi extends Api implements UpdateTransport {
       includeScreenshot?: boolean;
     } = {},
   ): Promise<BrowserNavigateResult> {
-    const result = await this.request(
-      "browser.navigate",
-      {
-        sessionId,
-        url,
-        ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
-        ...(options.includeSnapshot !== undefined
-          ? { includeSnapshot: options.includeSnapshot }
-          : {}),
-        ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
-        ...(options.includeScreenshot !== undefined
-          ? { includeScreenshot: options.includeScreenshot }
-          : {}),
-      },
-      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
-    );
+    const result = await this.request("browser.navigate", {
+      sessionId,
+      url,
+      ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+      ...(options.includeSnapshot !== undefined
+        ? { includeSnapshot: options.includeSnapshot }
+        : {}),
+      ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+      ...(options.includeScreenshot !== undefined
+        ? { includeScreenshot: options.includeScreenshot }
+        : {}),
+    });
     const parsed = readBrowserNavigateResult(result);
     // Navigator file download support: cache the metadata-only descriptor so
     // a later browser.download_save can fetch the bytes without a re-list.
@@ -423,16 +460,12 @@ export class TcpApi extends Api implements UpdateTransport {
     sessionId: string,
     options: BrowserSnapshotOptions = {},
   ): Promise<BrowserSnapshotResult> {
-    const result = await this.request(
-      "browser.snapshot",
-      {
-        sessionId,
-        // 0.9.2: optional compaction fields; absent keeps the "full" capture.
-        ...(options.mode !== undefined ? { mode: options.mode } : {}),
-        ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
-      },
-      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
-    );
+    const result = await this.request("browser.snapshot", {
+      sessionId,
+      // 0.9.2: optional compaction fields; absent keeps the "full" capture.
+      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+    });
     return readBrowserSnapshotResult(result);
   }
 
@@ -452,9 +485,7 @@ export class TcpApi extends Api implements UpdateTransport {
     // 0.9.3: opt-in inline screenshot rides the same op.
     if (params.includeScreenshot !== undefined)
       opParams.includeScreenshot = params.includeScreenshot;
-    const result = await this.request("browser.act", opParams, {
-      timeoutMs: BROWSER_OP_TIMEOUT_MS,
-    });
+    const result = await this.request("browser.act", opParams);
     const parsed = readBrowserActResult(result);
     // Navigator file download support: same descriptor caching as navigate.
     if (parsed.download !== undefined) {
@@ -472,21 +503,16 @@ export class TcpApi extends Api implements UpdateTransport {
     const params: Record<string, unknown> = { sessionId, secretKey };
     if (ref !== undefined) params.ref = ref;
     if (field !== undefined) params.field = field;
-    // Fill can block on an external provider reveal; allow the longer deadline.
-    const result = await this.request("browser.fill_secret", params, {
-      timeoutMs: BROWSER_OP_TIMEOUT_MS,
-    });
+    // Fill can block on an external provider reveal; the matrix's browser-op
+    // deadline (40 s) covers it.
+    const result = await this.request("browser.fill_secret", params);
     return readBrowserFillSecretResult(result);
   }
 
   async browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult> {
-    // Screenshots can approach the ops frame budget; allow a longer deadline
-    // than the flat default so a large capture is not cut off mid-transfer.
-    const result = await this.request(
-      "browser.screenshot",
-      { sessionId },
-      { timeoutMs: BROWSER_SCREENSHOT_TIMEOUT_MS },
-    );
+    // Screenshots can approach the ops frame budget; the matrix's
+    // browser.screenshot deadline (70 s) covers a large capture.
+    const result = await this.request("browser.screenshot", { sessionId });
     const parsed = readBrowserScreenshotResult(result);
     // Descriptor answer (Hub saw our browser_direct_media_v1 HELLO
     // capability): fetch the raw bytes over the direct :9444 media path via
@@ -516,11 +542,7 @@ export class TcpApi extends Api implements UpdateTransport {
    * the direct :9444 media path without a re-list.
    */
   async browserDownloads(sessionId: string): Promise<DownloadArtifactDescriptor[]> {
-    const result = await this.request(
-      "browser.downloads",
-      { sessionId },
-      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
-    );
+    const result = await this.request("browser.downloads", { sessionId });
     const parsed = BrowserDownloadsResultDto.validate(result);
     if (!parsed.ok) throw malformedBrowserResult("downloads", parsed.issues);
     const downloads = parsed.value.downloads;
@@ -589,7 +611,6 @@ export class TcpApi extends Api implements UpdateTransport {
         "browser.close",
         { sessionId },
         {
-          timeoutMs: BROWSER_OP_TIMEOUT_MS,
           onSent: () => {
             sent = true;
           },
@@ -608,24 +629,14 @@ export class TcpApi extends Api implements UpdateTransport {
   }
 
   async browserProfilesList(): Promise<BrowserProfilesListResult> {
-    // A pure Hub-side registry read (no navigator round-trip); the standard
-    // browser-op deadline applies.
-    const result = await this.request(
-      "browser.profiles.list",
-      {},
-      {
-        timeoutMs: BROWSER_OP_TIMEOUT_MS,
-      },
-    );
+    // A pure Hub-side registry read (no navigator round-trip); the matrix's
+    // standard browser-op deadline applies.
+    const result = await this.request("browser.profiles.list", {});
     return readBrowserProfilesListResult(result);
   }
 
   async browserProfileDelete(profile: string): Promise<{ ok: boolean }> {
-    const result = await this.request(
-      "browser.profile.delete",
-      { profile },
-      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
-    );
+    const result = await this.request("browser.profile.delete", { profile });
     return readBrowserProfileDeleteResult(result);
   }
 
@@ -701,13 +712,8 @@ export class TcpApi extends Api implements UpdateTransport {
   }
 
   async fetchUpdateChunk(offset: number, length: number): Promise<UpdateChunk> {
-    const result = await this.request(
-      "update.fetch",
-      { offset, length },
-      {
-        timeoutMs: UPDATE_FETCH_TIMEOUT_MS,
-      },
-    );
+    // F05: the matrix's update.fetch deadline (30 s) applies.
+    const result = await this.request("update.fetch", { offset, length });
     return parseUpdateChunk(result, { offset, length });
   }
 
@@ -749,7 +755,15 @@ export class TcpApi extends Api implements UpdateTransport {
     params: Record<string, unknown>,
     options?: { idempotencyKey?: string; timeoutMs?: number; onSent?: () => void },
   ): Promise<Record<string, unknown>> {
-    const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
+    // F05: the per-method matrix owns the default deadline; a caller
+    // override (per-call, then the constructor-flat option) wins but is
+    // clamped to a sane range.
+    const matrixClientMs = opClientDeadlineMs(method);
+    const requestedMs = options?.timeoutMs ?? this.timeoutMs;
+    const timeoutMs =
+      requestedMs === undefined
+        ? matrixClientMs
+        : clampClientTimeoutMs(requestedMs, matrixClientMs);
     const state = this.session.state();
     if (state !== "ready") {
       return Promise.reject(new ApiTransportError(`muzzle: exclave session down (state=${state})`));
@@ -783,11 +797,17 @@ export class TcpApi extends Api implements UpdateTransport {
     const opId = this.nextOpId;
     this.nextOpId = opId >= MAX_OP_ID ? 1 : opId + 1;
 
+    // F05: the wire deadline is Hub-safe — never above the Hub's enforced
+    // cap for the method (`opHubDeadlineMs`, strictly below the client
+    // deadline by matrix construction). The Hub clamps it again server-side
+    // and answers one structured op_timeout error when its deadline fires,
+    // which beats this client's local timer.
+    const wireDeadlineMs = Math.min(timeoutMs, opHubDeadlineMs(method));
     const op = Op.build({
       opId,
       method,
       params,
-      deadlineMs: timeoutMs,
+      deadlineMs: wireDeadlineMs,
       ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     });
     // Encode once here: the wire bytes prove the op is schema-valid before it
@@ -816,6 +836,9 @@ export class TcpApi extends Api implements UpdateTransport {
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(opId);
+        // F05: remember the timed-out opId so a late answer is dropped
+        // safely (and a late browser.open sessionId gets closed best-effort).
+        this.rememberTimedOutOp(opId, method);
         reject(new ApiTransportError(`muzzle: op ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
@@ -839,7 +862,12 @@ export class TcpApi extends Api implements UpdateTransport {
   private handleOpAnswer(answer: ExclaveOpAnswer): void {
     if (answer.type === MESSAGE_TYPE.RESULT) {
       const op = this.pending.get(answer.opId);
-      if (!op) return; // unknown opId: a stale or foreign answer, ignore it.
+      if (!op) {
+        // F05: not pending — either a stale/foreign answer (ignored as
+        // before) or a LATE answer for an op whose local timer fired.
+        this.handleLateAnswer(answer);
+        return;
+      }
       this.pending.delete(answer.opId);
       clearTimeout(op.timer);
       op.resolve(isRecord(answer.result) ? answer.result : {});
@@ -855,7 +883,11 @@ export class TcpApi extends Api implements UpdateTransport {
     }
 
     const op = this.pending.get(answer.opId);
-    if (!op) return; // unknown opId: a stale or foreign answer, ignore it.
+    if (!op) {
+      // F05: same late-answer path as the RESULT branch.
+      this.handleLateAnswer(answer);
+      return;
+    }
     this.pending.delete(answer.opId);
     clearTimeout(op.timer);
 
@@ -871,6 +903,52 @@ export class TcpApi extends Api implements UpdateTransport {
 
     // Unknown error codes are rendered verbatim — never branched on locally.
     op.reject(new Error(formatServerError(answer)));
+  }
+
+  /**
+   * F05: remembers an op whose local timer fired (bounded FIFO ring, cap
+   * 256 — see the field doc), so a late answer can be recognized and
+   * dropped safely instead of being mistaken for a live op's answer.
+   */
+  private rememberTimedOutOp(opId: number, method: string): void {
+    this.timedOutOps.set(opId, { method });
+    if (this.timedOutOps.size > TcpApi.TIMED_OUT_OPS_CAP) {
+      const oldest = this.timedOutOps.keys().next().value;
+      if (oldest !== undefined) this.timedOutOps.delete(oldest);
+    }
+  }
+
+  /**
+   * F05: an answer that arrives for an opId that is no longer pending. A
+   * stale/foreign opId (never seen) is ignored exactly as before. An opId in
+   * the timed-out ring gets a metadata-only diagnostic (opId + method —
+   * never params, results or secrets) and is then dropped: the caller
+   * already rejected with the timeout, and the answer must not settle
+   * anything or leak into logs.
+   *
+   * A late browser.open RESULT carrying a sessionId additionally gets a
+   * best-effort browser.close, so a late-completing open cannot orphan a
+   * Hub-side browser session. Safe against recursion: the close is a NEW op
+   * with a fresh opId (never the timed-out one), it only fires when a
+   * sessionId is present, and browserClose tolerates every failure mode
+   * (unsupported method, session down, its own timeout) through its normal
+   * error path — the catch here swallows the rest.
+   */
+  private handleLateAnswer(answer: ExclaveOpAnswer): void {
+    if (answer.opId === null) return;
+    const timedOut = this.timedOutOps.get(answer.opId);
+    if (timedOut === undefined) return; // stale/foreign opId: ignore as before
+    this.timedOutOps.delete(answer.opId);
+    const kind = answer.type === MESSAGE_TYPE.RESULT ? "result" : "error";
+    console.warn(
+      `[muzzle] late ${kind} for timed-out op ${answer.opId} (${timedOut.method}); ignored`,
+    );
+    if (timedOut.method !== "browser.open" || answer.type !== MESSAGE_TYPE.RESULT) return;
+    const result = answer.result;
+    const sessionId =
+      isRecord(result) && typeof result.sessionId === "string" ? result.sessionId : undefined;
+    if (sessionId === undefined) return;
+    void this.browserClose(sessionId).catch(() => {});
   }
 
   /**
