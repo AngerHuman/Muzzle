@@ -157,6 +157,27 @@ export interface FakeNavigator {
    */
   navigateAnswer: Record<string, unknown> | null;
   /**
+   * F14 tests: when set, the open route answers 200 with this body instead
+   * of the well-formed default (malformed answer / version-skew tests).
+   */
+  openAnswer: Record<string, unknown> | null;
+  /**
+   * F14 tests: when set, the act route answers 200 with this body instead
+   * of the well-formed default (malformed answer / version-skew tests).
+   */
+  actAnswer: Record<string, unknown> | null;
+  /**
+   * F14 tests: when set, the snapshot route answers 200 with this body
+   * instead of the well-formed default (malformed answer / version-skew
+   * tests).
+   */
+  snapshotAnswer: Record<string, unknown> | null;
+  /**
+   * F14 tests: when set, the close route answers 200 with this body instead
+   * of the well-formed default (malformed answer / version-skew tests).
+   */
+  closeAnswer: Record<string, unknown> | null;
+  /**
    * Navigator file download support: the descriptors the downloads route
    * answers (default: an empty list).
    */
@@ -201,6 +222,10 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     fillFilled: null as string[] | null,
     healthAnswer: null as Record<string, unknown> | null,
     navigateAnswer: null as Record<string, unknown> | null,
+    openAnswer: null as Record<string, unknown> | null,
+    actAnswer: null as Record<string, unknown> | null,
+    snapshotAnswer: null as Record<string, unknown> | null,
+    closeAnswer: null as Record<string, unknown> | null,
     downloadsList: [] as DownloadArtifactDescriptor[],
     failDownloadsCode: null as string | null,
     artifactStatusOverride: null as number | null,
@@ -348,6 +373,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         // registered, so tests can fire a teardown/timeout mid-open.
         const gate = state.openGate;
         if (gate !== null) await gate;
+        // F14 test seam: full answer override (malformed / version-skew).
+        if (state.openAnswer !== null) return Response.json(state.openAnswer);
         return Response.json(
           {
             ok: true,
@@ -397,6 +424,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
                 { status: 500 },
               );
             }
+            // F14 test seam: full answer override (malformed / version-skew).
+            if (state.snapshotAnswer !== null) return Response.json(state.snapshotAnswer);
             return Response.json({
               ok: true,
               snapshot: '- heading "Fake"\n- textbox "user" [ref=e1]',
@@ -410,6 +439,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               );
             }
             actBodies.push(body as Record<string, unknown>);
+            // F14 test seam: full answer override (malformed / version-skew).
+            if (state.actAnswer !== null) return Response.json(state.actAnswer);
             return Response.json({
               ok: true,
               url: sessionUrls.get(sessionId) ?? "about:blank",
@@ -507,6 +538,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               const gate = state.closeGate;
               if (gate !== null) await gate;
             }
+            // F14 test seam: full answer override (malformed / version-skew).
+            if (state.closeAnswer !== null) return Response.json(state.closeAnswer);
             return Response.json({
               ok: true,
               ...(state.closeRecording !== null ? { recording: state.closeRecording } : {}),
@@ -572,6 +605,30 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set navigateAnswer(v: Record<string, unknown> | null) {
       state.navigateAnswer = v;
+    },
+    get openAnswer() {
+      return state.openAnswer;
+    },
+    set openAnswer(v: Record<string, unknown> | null) {
+      state.openAnswer = v;
+    },
+    get actAnswer() {
+      return state.actAnswer;
+    },
+    set actAnswer(v: Record<string, unknown> | null) {
+      state.actAnswer = v;
+    },
+    get snapshotAnswer() {
+      return state.snapshotAnswer;
+    },
+    set snapshotAnswer(v: Record<string, unknown> | null) {
+      state.snapshotAnswer = v;
+    },
+    get closeAnswer() {
+      return state.closeAnswer;
+    },
+    set closeAnswer(v: Record<string, unknown> | null) {
+      state.closeAnswer = v;
     },
     get downloadsList() {
       return state.downloadsList;
