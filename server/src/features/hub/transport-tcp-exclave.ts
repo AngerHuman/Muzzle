@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import { DEFAULT_INBOUND_QUEUE_BYTES } from "@muzzle/tunnel";
-import { type BunListener, createBunListener } from "@muzzle/tunnel/bun";
+import { type AcceptedPeer, type BunListener, createBunListener } from "@muzzle/tunnel/bun";
 import { createHubServer, DEFAULT_HANDSHAKE_TIMEOUT_MS, type HubServer } from "@muzzle/tunnel/hub";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveEventPort } from "../../core/ops";
@@ -78,9 +78,14 @@ export interface ExclaveTcpTransportDeps {
 }
 
 export class ExclaveTcpTransport implements ExclaveEventPort {
-  /** Every socket past the pre-auth gate, admitted or not; `onClosed` releases it. */
-  private openCount = 0;
-  private readonly perIpCounts = new Map<string, number>();
+  /**
+   * Canonical set of admitted peers — one entry per socket that passed the
+   * pre-auth gate, holding the exact peer reference the listener passed to
+   * `onAccept` (the same reference comes back in `onClosed`). The open
+   * counts are DERIVED from this set (global = size, per-IP = a scan
+   * bounded by the caps); there are no parallel manual counters to drift.
+   */
+  private readonly acceptedPeers = new Set<AcceptedPeer>();
   /** Cap rejections, monotonic and in-memory; read by tests via {@link capRefusals}. */
   private readonly refusedByCap = { maxConnections: 0, maxPerIp: 0 };
   /** Last warn timestamp per refusal class, for the 10 s throttle. */
@@ -200,22 +205,29 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
    * terminates the socket without it ever reaching the hub; refused sockets
    * never complete a handshake, so the caps also stop a slowloris at the door.
    */
-  private onAccept(peer: { remoteAddress: string }): boolean {
+  private onAccept(peer: AcceptedPeer): boolean {
     // The drain window keeps the listener up; a socket accepted in between
     // would ride the zeroed counters, so the door is already closed.
     if (this.shuttingDown) return false;
     const ip = peer.remoteAddress;
 
-    if (this.openCount >= this.deps.maxConnections) {
+    // Derived global count: the canonical set's size.
+    const openCount = this.acceptedPeers.size;
+    if (openCount >= this.deps.maxConnections) {
       this.refuseByCap(
         "maxConnections",
-        this.openCount,
+        openCount,
         this.deps.maxConnections,
         "MUZZLE_EXCLAVE_MAX_CONNECTIONS",
       );
       return false;
     }
-    const perIp = this.perIpCounts.get(ip) ?? 0;
+    // Derived per-IP count: scan the set (bounded by maxConnections), with
+    // an early exit once the cap is reached.
+    let perIp = 0;
+    for (const accepted of this.acceptedPeers) {
+      if (accepted.remoteAddress === ip && ++perIp >= this.deps.maxPerIp) break;
+    }
     if (perIp >= this.deps.maxPerIp) {
       this.refuseByCap("maxPerIp", perIp, this.deps.maxPerIp, "MUZZLE_EXCLAVE_MAX_PER_IP");
       return false;
@@ -226,21 +238,19 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
       return false;
     }
 
-    this.openCount += 1;
-    this.perIpCounts.set(ip, perIp + 1);
+    // Admitted: the listener's peer reference joins the canonical set;
+    // `onClosed` receives the same reference back and deletes it.
+    this.acceptedPeers.add(peer);
     return true;
   }
 
   /**
    * Releases the slot a passed `onAccept` took. The listener only reports
-   * closes of sockets it counted, so a cap-rejected socket never reaches here.
+   * closes of sockets it admitted, so a cap-rejected socket never reaches
+   * here; the delete is idempotent against a duplicate report.
    */
-  private onClosed(peer: { remoteAddress: string }): void {
-    this.openCount = Math.max(0, this.openCount - 1);
-    const ip = peer.remoteAddress;
-    const perIp = this.perIpCounts.get(ip) ?? 0;
-    if (perIp <= 1) this.perIpCounts.delete(ip);
-    else this.perIpCounts.set(ip, perIp - 1);
+  private onClosed(peer: AcceptedPeer): void {
+    this.acceptedPeers.delete(peer);
   }
 
   /**
@@ -268,7 +278,8 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
   /**
    * Drains the admitted tunnels (best effort), waits for the drain to settle,
    * closes the hub server — the listener included — with `1001
-   * server_shutdown`, and drops every counter.
+   * server_shutdown`, and clears the accepted-peer set (every derived count
+   * drops with it).
    */
   async shutdown(): Promise<void> {
     // First, before anything else: the 5 s drain window below keeps the
@@ -277,8 +288,7 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
     const hubServer = this.hubServer;
     this.hubServer = undefined;
     this.listener = undefined;
-    this.openCount = 0;
-    this.perIpCounts.clear();
+    this.acceptedPeers.clear();
     if (hubServer === undefined) return;
 
     // Best effort: announce a DRAIN to every admitted tunnel so in-flight ops

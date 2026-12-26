@@ -156,6 +156,17 @@ class BunByteSocket implements ByteSocket {
   }
 }
 
+/**
+ * One accepted socket's pre-handshake peer record. The listener constructs
+ * exactly ONE object per accepted socket and passes that same reference to
+ * `onAccept` (at `open`) and to `onClosed` (at `close`), so a host can key
+ * its admission bookkeeping on object identity (e.g. a Set of peers)
+ * instead of re-matching freshly built literals.
+ */
+export interface AcceptedPeer {
+  remoteAddress: string;
+}
+
 export interface BunListenerOptions {
   /** Interface to bind; defaults to 127.0.0.1. */
   hostname?: string;
@@ -171,9 +182,9 @@ export interface BunListenerOptions {
    * false terminates the connection without it ever reaching `onAccepted`;
    * this is where a host keeps connection/per-IP caps.
    */
-  onAccept?: (peer: { remoteAddress: string }) => boolean;
-  /** Called when a connection that passed `onAccept` closes. */
-  onClosed?: (peer: { remoteAddress: string }) => void;
+  onAccept?: (peer: AcceptedPeer) => boolean;
+  /** Called when a connection that passed `onAccept` closes; same peer reference. */
+  onClosed?: (peer: AcceptedPeer) => void;
   /**
    * Timeout on the TLS handshake before the socket is published; `<= 0`
    * disables it. A client that connects but never handshakes (slowloris)
@@ -198,7 +209,12 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
   let server: Bun.TCPSocketListener<undefined> | null = null;
   const connections = new Map<Bun.Socket<undefined>, BunByteSocket>();
   const published = new Set<Bun.Socket<undefined>>();
-  const counted = new Set<Bun.Socket<undefined>>();
+  /**
+   * The canonical admitted-peer set: one stored peer record per socket that
+   * passed `onAccept`. Doubles as the counted-set guard in `close` — a
+   * refused socket never stored a peer, so its close reports nothing.
+   */
+  const peers = new Map<Bun.Socket<undefined>, AcceptedPeer>();
   /** Slowloris guard: one pending TLS-handshake deadline per open socket. */
   const preTlsTimers = new Map<Bun.Socket<undefined>, ReturnType<typeof setTimeout>>();
 
@@ -250,11 +266,14 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
         tls: options.tls,
         socket: {
           open(socket) {
-            const remoteAddress = socket.remoteAddress ?? "";
+            // One peer record per accepted socket: the exact reference
+            // handed to `onAccept` here is the one `close` hands back to
+            // `onClosed`.
+            const peer: AcceptedPeer = { remoteAddress: socket.remoteAddress ?? "" };
             if (options.onAccept !== undefined) {
               let allowed: boolean;
               try {
-                allowed = options.onAccept({ remoteAddress });
+                allowed = options.onAccept(peer);
               } catch {
                 allowed = false;
               }
@@ -263,7 +282,7 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
                 return;
               }
             }
-            counted.add(socket);
+            peers.set(socket, peer);
             const adapter = new BunByteSocket(socket);
             connections.set(socket, adapter);
             // Slowloris guard: a client that connects but never completes the
@@ -310,9 +329,14 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
             const adapter = connections.get(socket);
             connections.delete(socket);
             published.delete(socket);
-            if (counted.delete(socket)) {
+            // The stored record is the exact reference `onAccept` received;
+            // a socket refused at the gate never stored one, so its close
+            // reports nothing (exactly once per admitted socket).
+            const peer = peers.get(socket);
+            if (peer !== undefined) {
+              peers.delete(socket);
               try {
-                options.onClosed?.({ remoteAddress: socket.remoteAddress ?? "" });
+                options.onClosed?.(peer);
               } catch {
                 // Host bookkeeping must not break the listener.
               }
