@@ -14,8 +14,8 @@
  *   iframe / Turnstile checkbox click workaround) and the sanitized
  *   launcher-failure path.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -25,6 +25,7 @@ import { errors as playwrightErrors } from "playwright-core";
 import { ArtifactStore } from "./artifact-store";
 import type { EditableContentRequest } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
+import { ProfileStore } from "./profile-store";
 import {
   act,
   type CamoucatLaunchOptions,
@@ -43,6 +44,8 @@ import {
   sessionCount,
   setArtifactStore,
   setEgressIngress,
+  setProfileFlushGraceMsForTest,
+  setProfileStore,
   snapshot,
   snapshotByteLimit,
   UnknownSessionError,
@@ -768,6 +771,314 @@ describe("revokeStaleHubSessions", () => {
     await openPromise;
     expect(sessionCount()).toBe(1);
     await closeSession("bs_open-test-1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// closeSession / killAll racing an in-flight LAUNCH (ticket 49edf
+// characterization gates). sessions.test.ts pins the close that arrives
+// BEFORE the launch (the pre-launch cancellation check); these pin the
+// post-launch check (sessions.ts): a launcher that completes after the
+// close/killAll must have its late browser closed and must leave no orphan
+// session or egress registration behind.
+// ---------------------------------------------------------------------------
+
+/** Spies on the shared ingress' revokeSession for one test (restored via the returned closure). */
+function spyOnIngressRevoke(): { calls: string[]; restore: () => void } {
+  const calls: string[] = [];
+  const original = ingress.revokeSession.bind(ingress);
+  ingress.revokeSession = (sessionId: string, reason: string): boolean => {
+    calls.push(sessionId);
+    return original(sessionId, reason);
+  };
+  return {
+    calls,
+    restore: () => {
+      ingress.revokeSession = original;
+    },
+  };
+}
+
+/** A launcher held on a gate, with a promise that fires once the launch is in flight. */
+function gatedLauncher(controls: FakeBrowserControls): {
+  launchStarted: Promise<void>;
+  releaseLaunch: () => void;
+} {
+  let releaseLaunch: () => void = () => {};
+  const launchGate = new Promise<void>((r) => {
+    releaseLaunch = r;
+  });
+  let markLaunchStarted: () => void = () => {};
+  const launchStarted = new Promise<void>((r) => {
+    markLaunchStarted = r;
+  });
+  configureBrowserLaunch({
+    launcher: async () => {
+      markLaunchStarted();
+      await launchGate;
+      return makeFakeBrowser(controls);
+    },
+  });
+  return { launchStarted, releaseLaunch };
+}
+
+/** Attaches a handler immediately so the expected rejection is never unhandled mid-race. */
+function captureOutcome(promise: Promise<unknown>): Promise<{ rejected: boolean; err?: unknown }> {
+  return promise.then(
+    () => ({ rejected: false }),
+    (err: unknown) => ({ rejected: true, err }),
+  );
+}
+
+describe("closeSession and killAll during an in-flight launch", () => {
+  test("a close that arrives while the launch is in flight closes the late browser and leaves no orphan session", async () => {
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: "",
+      screenshotBytes: 0,
+    };
+    const { launchStarted, releaseLaunch } = gatedLauncher(controls);
+    const revoke = spyOnIngressRevoke();
+    try {
+      const openPromise = openSession(openInput({ sessionId: "bs_open-race-close" }));
+      const outcome = captureOutcome(openPromise);
+      // Wait until the launcher is actually holding the launch — a close
+      // before this point would hit the pre-launch check instead (pinned in
+      // sessions.test.ts) and never produce a late browser.
+      await launchStarted;
+      // The Hub best-effort close lands mid-launch: the in-flight open is
+      // CANCELLED in place (not unknown_session) and the close answers at once.
+      await expect(closeSession("bs_open-race-close")).resolves.toEqual({
+        recording: null,
+        profileSaved: false,
+      });
+      // The launch now completes late, after the close.
+      releaseLaunch();
+      const result = await outcome;
+      if (!result.rejected) throw new Error("expected the open to be cancelled");
+      expect(result.err).toBeInstanceOf(NavigatorError);
+      expect((result.err as NavigatorError).message).toBe("session cancelled during open");
+      // The late browser was closed the moment the launch resolved...
+      expect(controls.browserClosed).toBe(true);
+      // ...and no orphan session or egress registration survives the race.
+      expect(sessionCount()).toBe(0);
+      expect(revoke.calls).toContain("bs_open-race-close");
+      expect(ingress.readyCount("bs_open-race-close")).toBe(0);
+    } finally {
+      revoke.restore();
+    }
+  });
+
+  test("killAll during an in-flight launch closes the late browser and keeps sessionCount at 0", async () => {
+    const controls: FakeBrowserControls = {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: "",
+      screenshotBytes: 0,
+    };
+    const { launchStarted, releaseLaunch } = gatedLauncher(controls);
+    const revoke = spyOnIngressRevoke();
+    try {
+      const openPromise = openSession(openInput({ sessionId: "bs_open-race-killall" }));
+      const outcome = captureOutcome(openPromise);
+      await launchStarted;
+      // Navigator teardown lands mid-launch. killAll marks the open
+      // cancelled and then WAITS for in-flight opens to settle, so it can
+      // only resolve once the gate is released.
+      const killPromise = killAll();
+      releaseLaunch();
+      await killPromise;
+      const result = await outcome;
+      if (!result.rejected) throw new Error("expected the open to be cancelled");
+      expect(result.err).toBeInstanceOf(NavigatorError);
+      expect((result.err as NavigatorError).message).toBe("session cancelled during open");
+      // The late browser was closed during the cancelled open's teardown...
+      expect(controls.browserClosed).toBe(true);
+      // ...and killAll leaves no orphan session or egress registration.
+      expect(sessionCount()).toBe(0);
+      expect(revoke.calls).toContain("bs_open-race-killall");
+      expect(ingress.readyCount("bs_open-race-killall")).toBe(0);
+    } finally {
+      revoke.restore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// closeSession(saveProfile) racing killAll / a duplicate close (ticket 49edf
+// characterization gate): the profile commit must happen AT MOST ONCE and
+// the staging dir must be released, in every interleaving.
+// ---------------------------------------------------------------------------
+
+describe("closeSession(saveProfile) racing killAll and a duplicate close", () => {
+  const SESSION = "bs_open-race-profile";
+  const PROFILE_ID = "bp_open-race-profile";
+  let profilesDir: string;
+  let store: ProfileStore;
+
+  beforeEach(() => {
+    profilesDir = mkdtempSync(join(tmpdir(), "muzzle-navigator-open-profiles-"));
+    store = new ProfileStore({
+      rootDir: profilesDir,
+      browserVersion: "test-browser-1",
+      // Hermetic fingerprint draw (never load the real camoucore fpgen).
+      generateFingerprint: () => ({ navigator: { userAgent: "Fake/1.0" } }),
+    });
+    setProfileStore(store);
+    // The production flush grace (6 s) would stall the save-path close past
+    // the test timeout; the race under test is the commit, not the grace.
+    setProfileFlushGraceMsForTest(0);
+  });
+
+  afterEach(() => {
+    setProfileStore(null);
+    setProfileFlushGraceMsForTest(null);
+    rmSync(profilesDir, { recursive: true, force: true });
+  });
+
+  /** Counting wrapper around the real store commit (commit itself is sync). */
+  function countCommits(): { calls: number } {
+    const counter = { calls: 0 };
+    const realCommit = store.commit.bind(store);
+    store.commit = (profileId, sessionId, meta): void => {
+      counter.calls += 1;
+      realCommit(profileId, sessionId, meta);
+    };
+    return counter;
+  }
+
+  /**
+   * The fake PERSISTENT context camoucore really returns for
+   * persistent_context launches (the BrowserContext DIRECTLY, no
+   * newContext), with a close() that can be held on a gate — parking the
+   * close exactly between the session-registry removal and the profile
+   * commit, which is the race window under test.
+   */
+  function makeGatedPersistentContext(handlers: {
+    onCloseStart?: () => void;
+    closeGate?: Promise<void>;
+    controls: { contextClosed: boolean };
+  }): BrowserContext {
+    const page = {
+      frames: () => [
+        {
+          evaluate: async () => false,
+          url: () => "https://example.com/",
+          locator: () => ({}),
+        },
+      ],
+      locator: () => ({ ariaSnapshot: async () => '- heading "Fake"' }),
+      screenshot: async () => Buffer.alloc(0),
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+    } as unknown as Page;
+    return {
+      pages: () => [page],
+      newPage: async () => page,
+      close: async () => {
+        handlers.onCloseStart?.();
+        if (handlers.closeGate !== undefined) await handlers.closeGate;
+        handlers.controls.contextClosed = true;
+      },
+    } as unknown as BrowserContext;
+  }
+
+  /** A persistent launcher that writes fake profile data into the user_data_dir, like a real browser would. */
+  function configurePersistentLauncher(context: BrowserContext): void {
+    configureBrowserLaunch({
+      launcher: async (options) => {
+        if (options.user_data_dir !== undefined) {
+          writeFileSync(join(options.user_data_dir, "prefs.js"), "// fake profile data");
+        }
+        return context;
+      },
+    });
+  }
+
+  test("a save-profile close held mid-teardown commits exactly once when killAll and a duplicate close race it", async () => {
+    const controls = { contextClosed: false };
+    let releaseContextClose: () => void = () => {};
+    const contextCloseGate = new Promise<void>((r) => {
+      releaseContextClose = r;
+    });
+    let markContextClosing: () => void = () => {};
+    const contextClosing = new Promise<void>((r) => {
+      markContextClosing = r;
+    });
+    const context = makeGatedPersistentContext({
+      onCloseStart: markContextClosing,
+      closeGate: contextCloseGate,
+      controls,
+    });
+    configurePersistentLauncher(context);
+    const commits = countCommits();
+    const revoke = spyOnIngressRevoke();
+    try {
+      const opened = await openSession(openInput({ sessionId: SESSION, profileId: PROFILE_ID }));
+      expect(opened.profileStatus).toBe("created");
+      expect(sessionCount()).toBe(1);
+
+      // The save-profile close removes the session from the registry FIRST,
+      // then parks on the gated context close (right before the commit).
+      const closePromise = closeSession(SESSION, { saveProfile: true });
+      await contextClosing;
+
+      // The racers: navigator teardown (killAll) and a duplicate Hub close.
+      // The session is already out of the registry, so neither can start a
+      // second teardown — the duplicate close answers unknown_session and
+      // killAll finds nothing left to close.
+      const killPromise = killAll();
+      await expect(closeSession(SESSION, { saveProfile: true })).rejects.toBeInstanceOf(
+        UnknownSessionError,
+      );
+      await killPromise;
+
+      // The parked close resumes and lands its single commit.
+      releaseContextClose();
+      const closed = await closePromise;
+      expect(closed.profileSaved).toBe(true);
+      expect(commits.calls).toBe(1);
+      // Exactly one teardown ran: one ingress revoke for the session.
+      expect(revoke.calls.filter((id) => id === SESSION).length).toBe(1);
+      // The staging dir was released into the saved profile (data + meta)...
+      expect(existsSync(join(profilesDir, ".staging", SESSION))).toBe(false);
+      expect(existsSync(join(profilesDir, PROFILE_ID, "profile", "prefs.js"))).toBe(true);
+      expect(existsSync(join(profilesDir, PROFILE_ID, "meta.json"))).toBe(true);
+      // ...and no session or egress registration leaked.
+      expect(sessionCount()).toBe(0);
+      expect(ingress.readyCount(SESSION)).toBe(0);
+    } finally {
+      revoke.restore();
+    }
+  });
+
+  test("killAll winning the race discards the staging dir and the late save-profile close answers unknown_session (clean abort, zero commits)", async () => {
+    const controls = { contextClosed: false };
+    const context = makeGatedPersistentContext({ controls });
+    configurePersistentLauncher(context);
+    const commits = countCommits();
+
+    await openSession(openInput({ sessionId: SESSION, profileId: PROFILE_ID }));
+    expect(sessionCount()).toBe(1);
+
+    // Navigator teardown wins the registry removal and runs the whole
+    // immediate-revoke teardown (no save on any forced path).
+    await killAll();
+    expect(sessionCount()).toBe(0);
+    expect(controls.contextClosed).toBe(true);
+
+    // The Hub's late save-profile close is a clean abort, not a second
+    // teardown: unknown_session, no commit, staging dir discarded.
+    await expect(closeSession(SESSION, { saveProfile: true })).rejects.toBeInstanceOf(
+      UnknownSessionError,
+    );
+    expect(commits.calls).toBe(0);
+    expect(existsSync(join(profilesDir, ".staging", SESSION))).toBe(false);
+    expect(existsSync(join(profilesDir, PROFILE_ID))).toBe(false);
+    expect(ingress.readyCount(SESSION)).toBe(0);
   });
 });
 
