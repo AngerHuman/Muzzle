@@ -12,6 +12,13 @@ export interface Action<Args extends unknown[], R> {
 export interface ActionOptions {
   /** Shown when the failure is not an `ApiError` with a server message. */
   fallback: string;
+  /**
+   * When true, a `run` while another run is still in flight returns `null`
+   * immediately — before `inFlight` moves — instead of overlapping. For
+   * controls that must fire at most one request per settled run (a double
+   * click cannot stack two mutations). Default false: runs may overlap.
+   */
+  singleFlight?: boolean;
 }
 
 /**
@@ -24,6 +31,7 @@ export function useAction<Args extends unknown[], R>(
   options: ActionOptions,
 ): Action<Args, R> {
   const fallback = options.fallback;
+  const singleFlight = options.singleFlight === true;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const alive = useRef(true);
@@ -43,6 +51,9 @@ export function useAction<Args extends unknown[], R>(
 
   const run = useCallback(
     async (...args: Args): Promise<R | null> => {
+      // Single-flight: an overlapping run is refused up front, so the caller
+      // reads the same `null` as a failure and changes nothing.
+      if (singleFlight && inFlight.current > 0) return null;
       inFlight.current += 1;
       setPending(true);
       setError(null);
@@ -58,7 +69,7 @@ export function useAction<Args extends unknown[], R>(
         if (alive.current && inFlight.current === 0) setPending(false);
       }
     },
-    [act, fallback],
+    [act, fallback, singleFlight],
   );
 
   const reset = useCallback(() => setError(null), []);

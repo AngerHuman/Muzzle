@@ -1,4 +1,4 @@
-import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactElement, useEffect, useMemo, useState } from "react";
 import {
   ApiError,
   apiErrorStatus,
@@ -13,32 +13,37 @@ import { Icon } from "../icons";
 import { useAdminLive } from "../shared/admin-live";
 import {
   canPostureElevate,
-  compareSemVer,
   DEFAULT_EXECD_VERSION_ALLOWED,
-  type ExclavePosture,
   type ExclaveRecord,
   type ExclaveSudoState,
   type ExecdLatestResponse,
-  execdVersionSatisfies,
   isExclaveSudoState,
   LEGACY_SUDO,
-  parseSemVer,
   type SudoRevokeResponse,
 } from "../shared/types";
 import { Button, IconButton } from "./Button";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { SudoHostSetup } from "./SudoHostSetup";
+import {
+  AUTO_APPROVE_CAPTION,
+  execdStatus,
+  missingElevationReasons,
+  NO_EXECD_CAPTION,
+  NON_LINUX_CAPTION,
+  postureBadge,
+  REVOKED_CAPTION,
+  setupCommand,
+} from "./sudo-format";
 
 // --- copy -------------------------------------------------------------------------
 
-const AUTO_APPROVE_CAPTION =
-  "Auto-approve (always): every call is signed by the Hub, audited in Logs, and run as root by the host's muzzle-execd under systemd limits.";
-const NON_LINUX_CAPTION = "Sudo gate v2 supports Linux hosts with systemd only.";
-const NO_EXECD_CAPTION =
-  "Run the one-line host setup below to install muzzle-execd; the installer fetches it over the binary's embedded mTLS credentials.";
-const REVOKED_CAPTION = "This exclave is revoked and cannot run sudo commands.";
-
 const UPDATE_FALLBACK = "Couldn't update the sudo gate.";
 const REVOKE_FALLBACK = "Couldn't revoke sudo.";
+/**
+ * Unreachable in practice — the refresh action swallows its failures (see
+ * below) — but `ActionOptions` requires a fallback.
+ */
+const REFRESH_FALLBACK = "Couldn't refresh the posture.";
 const GONE_MESSAGE = "This exclave no longer exists.";
 
 // --- deps ---------------------------------------------------------------------------
@@ -57,202 +62,6 @@ export interface SudoGateSectionDeps {
   revokeExclaveSudo(id: string, killInFlight?: boolean): Promise<SudoRevokeResponse>;
   /** The latest public `execd-v*` release (admin); `null`-able failure. */
   fetchLatest(): Promise<ExecdLatestResponse>;
-}
-
-// --- pure helpers ---------------------------------------------------------------------
-
-/** The badge the posture earns, and the tone that backs it. */
-interface PostureBadge {
-  tone: "active" | "warn" | "offline" | "revoked";
-  label: string;
-}
-
-/**
- * The execd verdict behind the badge, once the executor is available and
- * elevatable: its own SemVer is checked against the posture's
- * `execdVersionAllowed` (absent = `"*"`) and, softly, against the latest
- * public `execd-v*` release. `outdated` blocks the sudo gate (the Hub
- * refuses with `executor_version_not_allowed`); `update-available` is a soft
- * badge only.
- */
-type ExecdStatus = "missing" | "not-ready" | "outdated" | "update-available" | "ok";
-
-function execdStatus(posture: ExclavePosture, latest: string | null): ExecdStatus {
-  if (!posture.executor.available) return "missing";
-  if (!canPostureElevate(posture)) return "not-ready";
-  const version = posture.executor.version;
-  const allowed = posture.execdVersionAllowed ?? DEFAULT_EXECD_VERSION_ALLOWED;
-  if (version !== null && !execdVersionSatisfies(version, allowed)) return "outdated";
-  if (version !== null && latest !== null && parseSemVer(latest) !== null) {
-    const order = compareSemVer(latest, version);
-    if (order !== null && order > 0) return "update-available";
-  }
-  return "ok";
-}
-
-function postureBadge(
-  sudo: ExclaveSudoState,
-  revoked: boolean,
-  execd: ExecdStatus,
-  latest: string | null,
-): PostureBadge {
-  if (revoked) return { tone: "revoked", label: "Revoked" };
-  const posture = sudo.posture;
-  if (!posture) return { tone: "offline", label: "No posture reported (legacy binary)" };
-  if (posture.os === "darwin") return { tone: "offline", label: "macOS · unsupported in v2" };
-  if (posture.os === "win32") return { tone: "offline", label: "Windows · unsupported in v2" };
-  const version = posture.executor.version;
-  switch (execd) {
-    case "missing":
-      return { tone: "warn", label: "Linux · no executor detected" };
-    case "not-ready":
-      return { tone: "warn", label: "Linux · executor not ready" };
-    case "outdated": {
-      const allowed = posture.execdVersionAllowed ?? DEFAULT_EXECD_VERSION_ALLOWED;
-      return {
-        tone: "warn",
-        label: `Linux · execd outdated (${version ?? "unknown"} not in ${allowed})`,
-      };
-    }
-    case "update-available":
-      return { tone: "warn", label: `Linux · update available (execd ${latest})` };
-    case "ok":
-      return {
-        tone: "active",
-        label: `Linux · muzzle-execd${version !== null ? ` ${version}` : ""}`,
-      };
-  }
-}
-
-/** What `canPostureElevate` still misses — the "executor not ready" reason list. */
-function missingElevationReasons(posture: ExclavePosture): string[] {
-  const missing: string[] = [];
-  if (posture.executor.hostId === null) missing.push("host identity");
-  if (posture.executor.pinnedGrantKids.length === 0) missing.push("no pinned signing keys");
-  if (posture.executor.callerUid === null || posture.executor.callerUid <= 0)
-    missing.push("non-root caller uid");
-  return missing;
-}
-
-/**
- * The one-line host activation command: `--sudo-gate` self-installs
- * muzzle-execd and registers this exclave in host.json, `--allow-uid` pins
- * the agent user from the posture. The command is secret-free — the
- * installer mints its own single-use download token over the binary's
- * embedded mTLS credentials (`sudo.execdDownloadToken`), so there is no
- * token to prefill, copy or expire; `--execd-file` is the offline fallback.
- */
-function setupCommand(agentUid: number | null): string {
-  const uid = agentUid !== null ? String(agentUid) : "<uid>";
-  return `sudo ./muzzle-mcp --sudo-gate --allow-uid ${uid}`;
-}
-
-/**
- * Clipboard write with the pre-async fallback: a temporary off-screen textarea
- * plus `execCommand("copy")`. Returns whether the text made it.
- */
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Rejected or unimplemented: fall through to the textarea path.
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    area.style.pointerEvents = "none";
-    document.body.appendChild(area);
-    area.select();
-    const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-// --- host setup command -----------------------------------------------------------------
-
-interface HostSetupProps {
-  posture: ExclavePosture | null;
-  /** Open by default when the operator is here because something is missing. */
-  defaultOpen: boolean;
-}
-
-/**
- * The collapsible one-command host setup. Open by default exactly when the
- * posture cannot elevate yet (the operator is here because something is
- * missing); closed when the executor is ready, so the healthy path stays
- * quiet. The command is secret-free: the installer mints its own single-use
- * download token over the embedded mTLS credentials, so there is nothing to
- * mint here and nothing that can expire on screen.
- */
-function HostSetupBlock({ posture, defaultOpen }: HostSetupProps): ReactElement {
-  const [open, setOpen] = useState(defaultOpen);
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(
-    () => () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    },
-    [],
-  );
-
-  const command = setupCommand(posture?.agentUid ?? null);
-
-  const handleCopy = () => {
-    void copyToClipboard(command).then((ok) => {
-      setCopyState(ok ? "copied" : "failed");
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = window.setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopyState("idle");
-      }, 2_000);
-    });
-  };
-
-  return (
-    <>
-      <button
-        type="button"
-        className="sudo-setup-toggle"
-        aria-expanded={open}
-        aria-controls="sudo-host-setup"
-        onClick={() => setOpen(!open)}
-      >
-        Host setup (Linux)
-      </button>
-      {open ? (
-        <div className="sudo-setup" id="sudo-host-setup">
-          <div className="sudo-snippet">
-            <div className="sudo-snippet__path">On the host, run</div>
-            <pre>{command}</pre>
-            <Button size="small" variant="ghost" onClick={handleCopy}>
-              {copyState === "copied"
-                ? "Copied"
-                : copyState === "failed"
-                  ? "Copy failed — select manually"
-                  : "Copy"}
-            </Button>
-          </div>
-          <span className="field__hint">
-            Installs muzzle-execd and registers this exclave in host.json. Enable "Allow sudo" first
-            if the switch is off — the installer then mints its own single-use download token over
-            the binary's embedded mTLS credentials, so the command carries no token. Offline, use
-            --execd-file &lt;path&gt; --execd-sha256 &lt;sha256&gt; (and --grant-keys-file
-            &lt;path&gt; for the signing keys).
-          </span>
-        </div>
-      ) : null}
-    </>
-  );
 }
 
 // --- the view -----------------------------------------------------------------------------
@@ -316,22 +125,27 @@ export function SudoGateSectionView({
 
   // --- posture refresh -----------------------------------------------------------------
 
-  const [refreshing, setRefreshing] = useState(false);
-  const refreshBusy = useRef(false);
+  /**
+   * Best-effort: the REST fallback can fail (network/500) and the failure is
+   * swallowed here on purpose — the badge keeps the last posture it had, and
+   * the rejection must never surface unhandled. `singleFlight` takes over the
+   * old busy ref: a click while a refresh is still out returns null and
+   * changes nothing.
+   */
+  const refresh = useAction(
+    async () => {
+      try {
+        await deps.refresh();
+      } catch {
+        // Best-effort, see above.
+      }
+      return true;
+    },
+    { fallback: REFRESH_FALLBACK, singleFlight: true },
+  );
 
   const handleRefresh = () => {
-    if (refreshBusy.current) return;
-    refreshBusy.current = true;
-    setRefreshing(true);
-    void Promise.resolve(deps.refresh())
-      .catch(() => {
-        // The REST fallback can fail (network/500); refresh is best-effort and
-        // must never surface as an unhandled rejection.
-      })
-      .finally(() => {
-        refreshBusy.current = false;
-        setRefreshing(false);
-      });
+    void refresh.run();
   };
 
   // --- allow sudo switch -----------------------------------------------------------------
@@ -344,14 +158,13 @@ export function SudoGateSectionView({
         throw flagGone(cause);
       }
     },
-    { fallback: UPDATE_FALLBACK },
+    { fallback: UPDATE_FALLBACK, singleFlight: true },
   );
 
   // --- revoke & kill ---------------------------------------------------------------------
 
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [revokeNotice, setRevokeNotice] = useState<string | null>(null);
-  const revokeBusy = useRef(false);
 
   const revoke = useAction(
     async (id: string) => {
@@ -361,7 +174,7 @@ export function SudoGateSectionView({
         throw flagGone(cause);
       }
     },
-    { fallback: REVOKE_FALLBACK },
+    { fallback: REVOKE_FALLBACK, singleFlight: true },
   );
 
   const openRevoke = () => {
@@ -371,11 +184,9 @@ export function SudoGateSectionView({
   };
 
   const confirmRevoke = () => {
-    if (revokeBusy.current) return;
-    revokeBusy.current = true;
     void revoke.run(exclave.id).then((result) => {
-      revokeBusy.current = false;
-      // An error keeps the dialog open with the server's wording.
+      // An error keeps the dialog open with the server's wording; a run
+      // refused by singleFlight reads null too and changes nothing.
       if (!result) return;
       deps.patchSudo(exclave.id, { enabled: false });
       setRevokeNotice(
@@ -403,7 +214,6 @@ export function SudoGateSectionView({
   const postureOsBlocked = posture !== null && posture.os !== "linux";
   const switchDisabled =
     revoked || (!sudo.enabled && (!isLinuxTarget || postureOsBlocked)) || toggle.pending || gone;
-  const toggleBusy = useRef(false);
 
   /**
    * Switching the gate off is a destructive revoke-triple on the server
@@ -413,9 +223,9 @@ export function SudoGateSectionView({
   const [disableOpen, setDisableOpen] = useState(false);
 
   const runToggle = (next: boolean) => {
-    toggleBusy.current = true;
     void toggle.run(exclave.id, next).then((result) => {
-      toggleBusy.current = false;
+      // null: the request failed (a close keeps the dialog open with the
+      // server's wording) or singleFlight refused an overlapping run.
       if (!result) return;
       // Per-field patch, not the whole `result.sudo`: `ExclaveRecord` carries
       // no revision, so a fresher `exclave.updated` that landed mid-request
@@ -423,13 +233,12 @@ export function SudoGateSectionView({
       // The rest of the sudo state arrives through the WS frame. (Deliberate
       // until `revision`/`updatedAt` exist on `ExclaveRecord`.)
       deps.patchSudo(exclave.id, { enabled: next });
-      // A failed close leaves the dialog open with the server's wording.
       if (!next) setDisableOpen(false);
     });
   };
 
   const handleToggle = () => {
-    if (switchDisabled || toggleBusy.current) return;
+    if (switchDisabled) return;
     if (sudo.enabled) {
       toggle.reset();
       setDisableOpen(true);
@@ -439,7 +248,6 @@ export function SudoGateSectionView({
   };
 
   const confirmDisable = () => {
-    if (toggleBusy.current) return;
     runToggle(false);
   };
 
@@ -515,7 +323,7 @@ export function SudoGateSectionView({
           <IconButton
             icon="refresh"
             label="Refresh posture"
-            loading={refreshing}
+            loading={refresh.pending}
             disabled={revoked || gone}
             onClick={handleRefresh}
           />
@@ -571,7 +379,7 @@ export function SudoGateSectionView({
       ) : null}
 
       {showHostSetup ? (
-        <HostSetupBlock
+        <SudoHostSetup
           key={exclave.id}
           posture={posture}
           defaultOpen={!elevatable || execd === "outdated"}
