@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { TunnelCloseInfo } from "@muzzle/tunnel";
+import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS, type TunnelCloseInfo } from "@muzzle/tunnel";
 import { DUPLICATE_MESSAGE } from "./close";
 import { createReconnectPolicy, DEFAULT_STALE_WINDOW_MS, duplicateDelay } from "./reconnect";
 
@@ -28,6 +28,14 @@ describe("duplicateDelay", () => {
     const delay = duplicateDelay(closeInfo(), undefined);
     expect(delay).toBeGreaterThanOrEqual(DEFAULT_STALE_WINDOW_MS + 500);
     expect(delay).toBeLessThanOrEqual(DEFAULT_STALE_WINDOW_MS + 750);
+  });
+
+  test("the 4409 stale window is distinct from the kernel timing matrix", () => {
+    // Duplicate-session pacing (4409) and kernel liveness (deadWindowMs /
+    // 4408) answer different questions and must never share one value.
+    expect(DEFAULT_STALE_WINDOW_MS).toBe(60_000);
+    expect(DEFAULT_STALE_WINDOW_MS).not.toBe(DEFAULT_HEARTBEAT_MS);
+    expect(DEFAULT_STALE_WINDOW_MS).not.toBe(DEFAULT_DEAD_WINDOW_MS);
   });
 });
 
@@ -91,5 +99,25 @@ describe("createReconnectPolicy", () => {
       [1000, 7],
       [1001, 7],
     ]);
+  });
+
+  test("a 4408 kernel dead-window close stays transient and backoff-paced", () => {
+    // 4408 is the kernel's no-inbound liveness close (deadWindowMs), not a
+    // duplicate-session conflict: it reconnects on the plain backoff and
+    // never waits out the 4409 stale window.
+    const retries: Array<[number, number]> = [];
+    const terminals: Array<[number, string]> = [];
+    const policy = createReconnectPolicy({
+      backoff: () => 7,
+      onRetry: (code, delayMs) => retries.push([code, delayMs]),
+      onTerminal: (code, message) => terminals.push([code, message]),
+    });
+
+    const delay = policy.nextDelayMs(1, closeInfo({ code: 4408, reason: "dead window exceeded" }));
+    expect(delay).toBe(7);
+    expect(retries).toEqual([[4408, 7]]);
+    expect(terminals).toHaveLength(0);
+    // Explicitly not stale-paced.
+    expect(delay).toBeLessThan(DEFAULT_STALE_WINDOW_MS);
   });
 });

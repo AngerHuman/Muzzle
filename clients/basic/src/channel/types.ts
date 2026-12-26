@@ -111,11 +111,22 @@ export interface ExclaveSessionOptions {
   log?: (message: string) => void;
   /** v2 HELLO/ATTEST identity overrides. */
   identity?: ExclaveIdentityOptions;
-  /** Kernel keepalive interval; the kernel's own ping/pong plane (default 15 s). */
+  /**
+   * Kernel keepalive interval; the kernel's own ping/pong plane. Fallback
+   * until the welcome arrives — the negotiated `welcome.heartbeatMs` then
+   * re-arms the kernel (`Tunnel.reconfigureTiming`). Default 30 s
+   * (`DEFAULT_HEARTBEAT_MS` from `@muzzle/tunnel`, aligned with the Hub).
+   */
   heartbeatMs?: number;
   /** Kernel graceful-close grace period (kernel default 5 s). */
   closeTimeoutMs?: number;
-  /** Kernel no-inbound-bytes window (kernel default 45 s). */
+  /**
+   * Kernel no-inbound-bytes window (4408 liveness). Must stay strictly above
+   * the heartbeat; defaults to 3x the heartbeat (`deriveDeadWindowMs`). This
+   * is distinct from the 4409 duplicate-session stale pacing in
+   * `channel/reconnect.ts` (`DEFAULT_STALE_WINDOW_MS`) — never share one
+   * value between the two.
+   */
   deadWindowMs?: number;
   /** Kernel inbound queue cap (kernel default ~8 MiB). */
   inboundQueueBytes?: number;

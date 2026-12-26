@@ -38,11 +38,9 @@ import type {
   TunnelState,
   WireMessage,
 } from "./types";
+import { DEFAULT_CLOSE_TIMEOUT_MS, DEFAULT_HEARTBEAT_MS, deriveDeadWindowMs } from "./types";
 import { BoundedWriter } from "./writer";
 
-const DEFAULT_HEARTBEAT_MS = 15_000;
-const DEFAULT_DEAD_WINDOW_MS = 45_000;
-const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
 /**
  * Exported so hosts size the queue against it (the server adapter raises it
  * for oversized frames) instead of mirroring the number; this is the single
@@ -91,11 +89,22 @@ function positiveOption(name: string, value: number): number {
 
 export function createTunnel(options: TunnelOptions): TunnelHandle {
   const socket = options.socket;
-  const heartbeatMs = positiveOption("heartbeatMs", options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS);
-  const deadWindowMs = positiveOption(
-    "deadWindowMs",
-    options.deadWindowMs ?? DEFAULT_DEAD_WINDOW_MS,
-  );
+  // Mutable: the host re-arms these through `reconfigureTiming` once the
+  // welcome negotiates a heartbeat (the kernel itself never parses welcome).
+  let heartbeatMs = positiveOption("heartbeatMs", options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS);
+  let deadWindowMs: number;
+  if (options.deadWindowMs !== undefined) {
+    deadWindowMs = positiveOption("deadWindowMs", options.deadWindowMs);
+    // A dead window at or below the heartbeat would drop healthy idle peers
+    // between pings; reject it here instead of arming a broken window.
+    if (deadWindowMs <= heartbeatMs) {
+      throw new RangeError(
+        `deadWindowMs must be greater than heartbeatMs, got ${deadWindowMs} <= ${heartbeatMs}`,
+      );
+    }
+  } else {
+    deadWindowMs = deriveDeadWindowMs(heartbeatMs);
+  }
   const closeTimeoutMs = positiveOption(
     "closeTimeoutMs",
     options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS,
@@ -376,12 +385,24 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
   // Public surface
   // -------------------------------------------------------------------------
 
-  function start(): void {
-    if (state !== "idle") return;
-    state = "open";
-    lastInboundAt = Date.now();
+  /**
+   * (Re)arms the keepalive pair with the current values. Any existing
+   * heartbeat/dead-window timers are cleared first, so a reconfigure never
+   * doubles a ping interval or leaves a stale dead window running. Only an
+   * `open` tunnel arms: `idle`/`closing`/`closed` stay disarmed (frames
+   * after `bye`/FIN would be a protocol lie).
+   */
+  function armKeepaliveTimers(): void {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+    if (deadWindowTimer !== undefined) {
+      clearInterval(deadWindowTimer);
+      deadWindowTimer = undefined;
+    }
+    if (state !== "open") return;
     heartbeatTimer = setInterval(() => {
-      // Frames after `bye`/FIN would be a protocol lie: only ping while open.
       if (state !== "open") return;
       writeKernel(Ping.build({ ts: Date.now() }));
     }, heartbeatMs);
@@ -395,6 +416,34 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       },
       Math.max(1, Math.floor(deadWindowMs / 3)),
     );
+  }
+
+  function start(): void {
+    if (state !== "idle") return;
+    state = "open";
+    lastInboundAt = Date.now();
+    armKeepaliveTimers();
+  }
+
+  function reconfigureTiming(timing: { heartbeatMs?: number; deadWindowMs?: number }): void {
+    const nextHeartbeatMs =
+      timing.heartbeatMs !== undefined
+        ? positiveOption("heartbeatMs", timing.heartbeatMs)
+        : heartbeatMs;
+    const nextDeadWindowMs =
+      timing.deadWindowMs !== undefined
+        ? positiveOption("deadWindowMs", timing.deadWindowMs)
+        : deadWindowMs;
+    if (nextDeadWindowMs <= nextHeartbeatMs) {
+      throw new RangeError(
+        `deadWindowMs must be greater than heartbeatMs, got ${nextDeadWindowMs} <= ${nextHeartbeatMs}`,
+      );
+    }
+    heartbeatMs = nextHeartbeatMs;
+    deadWindowMs = nextDeadWindowMs;
+    // Re-arm only while open; `lastInboundAt` is deliberately untouched so a
+    // renegotiation cannot mask an already-stalled peer.
+    if (state === "open") armKeepaliveTimers();
   }
 
   function send(message: WireMessage, encoded?: Uint8Array): boolean {
@@ -484,6 +533,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     start,
     send,
     listen,
+    reconfigureTiming,
     close,
   };
 

@@ -699,8 +699,14 @@ export function loadConfig(
     env.MUZZLE_CORS_ORIGIN ?? (isProd ? "" : "http://localhost:3000,http://localhost:5173");
   const heartbeatIntervalMs =
     overrides.heartbeatIntervalMs ?? positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000);
+  // A session timeout at or below one heartbeat would reap a live peer
+  // between pings (and the tunnel kernel rejects deadWindowMs <= heartbeatMs),
+  // so the env value is floored at heartbeat + 1 ms — the same rule the stale
+  // window below applies. An explicit override still wins verbatim, like every
+  // other override.
   const sessionTimeoutMs =
-    overrides.sessionTimeoutMs ?? positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000);
+    overrides.sessionTimeoutMs ??
+    Math.max(positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000), heartbeatIntervalMs + 1);
   // A stale window shorter than one heartbeat would let a live peer be displaced
   // between pings, so the floor is heartbeat + 1 ms.
   const sessionStaleMs =

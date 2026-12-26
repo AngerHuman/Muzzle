@@ -38,6 +38,8 @@ interface FakeHubOptions {
   limits?: Partial<WelcomeLimits>;
   /** Methods advertised in `welcome.capabilities` (default: all three). */
   capabilities?: string[];
+  /** `heartbeatMs` the welcome negotiates (default 5 000). */
+  heartbeatMs?: number;
   /** The first N handshakes receive a `welcome` with an invalid `sessionId`. */
   malformedWelcomeHandshakes?: number;
   /** Custom open behavior (close codes, terminates); default runs the handshake. */
@@ -120,7 +122,7 @@ function makeWelcome(handshake: number, options: FakeHubOptions): WireMessage {
     type: MESSAGE_TYPE.WELCOME,
     sessionId: `sess-${handshake}`,
     serverNonce: crypto.randomUUID(),
-    heartbeatMs: 5_000,
+    heartbeatMs: options.heartbeatMs ?? 5_000,
     ackEvery: 1,
     trustEpoch: 0,
     resume: false,
@@ -597,9 +599,13 @@ describe("exclave session", () => {
     expect(session.state()).toBe("terminal");
   });
 
-  test("the kernel keepalive pings the hub on the heartbeat interval", async () => {
-    const hub = startFakeHub();
-    track(connect(hub, { heartbeatMs: 15 }));
+  test("the kernel keepalive pings on the negotiated welcome heartbeat", async () => {
+    // The client fallback is deliberately long (60 s): the fast pings below
+    // can only come from the welcome's negotiated heartbeatMs re-arming the
+    // kernel timers (F09). The explicit dead window keeps the 4408 liveness
+    // window far away while the test runs.
+    const hub = startFakeHub({ heartbeatMs: 15 });
+    track(connect(hub, { heartbeatMs: 60_000, deadWindowMs: 120_000 }));
 
     await waitFor(() => hub.pings().length >= 2);
 

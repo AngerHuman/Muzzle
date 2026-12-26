@@ -137,12 +137,20 @@ export interface WriterOptions {
 export interface TunnelTimingOptions {
   /** How long a graceful close waits for the peer and for the backlog to drain. */
   closeTimeoutMs?: number;
-  /** No inbound byte for this long → the peer is considered gone. */
+  /**
+   * No inbound byte for this long → the peer is considered gone. Must be
+   * strictly greater than `heartbeatMs` (a window at or below the heartbeat
+   * would drop healthy idle peers between pings). Default:
+   * `deriveDeadWindowMs(heartbeatMs)` — the heartbeat times
+   * `DEFAULT_DEAD_WINDOW_MULTIPLIER`.
+   */
   deadWindowMs?: number;
   /**
    * Kernel-owned keepalive interval: how often this side sends a `ping`.
-   * The negotiated `welcome.heartbeatMs` never reaches the kernel, because the
-   * kernel does not parse `welcome`. Default 15 000.
+   * This is the fallback until the host negotiates the welcome's
+   * `heartbeatMs` through `Tunnel.reconfigureTiming` (the kernel itself never
+   * parses `welcome`). Default `DEFAULT_HEARTBEAT_MS` (30 000), aligned with
+   * the Hub's `MUZZLE_SESSION_HEARTBEAT_MS` default.
    */
   heartbeatMs?: number;
   /**
@@ -161,6 +169,61 @@ export interface TunnelTimingOptions {
  * adapter does, keeping the deadline one constant across the stack).
  */
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+// ---------------------------------------------------------------------------
+// Shared timing matrix (fallback + negotiated)
+// ---------------------------------------------------------------------------
+
+/**
+ * Fallback keepalive interval, aligned with the Hub's default
+ * `MUZZLE_SESSION_HEARTBEAT_MS` (30 s). Both sides run on it until the
+ * welcome arrives and the host re-arms the kernel through
+ * `Tunnel.reconfigureTiming`; the production client also passes it
+ * explicitly so the pre-welcome fallback never drifts from the Hub default.
+ */
+export const DEFAULT_HEARTBEAT_MS = 30_000;
+
+/** Dead-window multiple of the heartbeat when no explicit window is given. */
+export const DEFAULT_DEAD_WINDOW_MULTIPLIER = 3;
+
+/**
+ * Fallback dead window (90 s), aligned with the Hub's default
+ * `MUZZLE_SESSION_TIMEOUT_MS`: `DEFAULT_HEARTBEAT_MS` times
+ * `DEFAULT_DEAD_WINDOW_MULTIPLIER`.
+ */
+export const DEFAULT_DEAD_WINDOW_MS = DEFAULT_HEARTBEAT_MS * DEFAULT_DEAD_WINDOW_MULTIPLIER;
+
+/** Default graceful-close grace period. */
+export const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
+
+/**
+ * The dead window for a (negotiated) heartbeat. An explicit window wins but
+ * is floored at `heartbeatMs + 1` — a window at or below the heartbeat would
+ * drop healthy idle peers between pings; without an explicit window the
+ * result is the heartbeat times `DEFAULT_DEAD_WINDOW_MULTIPLIER`. Throws a
+ * RangeError on non-positive or non-finite input.
+ *
+ * Handwritten validation rather than a `@muzzle/validator` DTO: this is
+ * domain logic inside the dependency-free tunnel kernel (numeric option
+ * checks), not structured-input parsing — the same documented exception the
+ * kernel's own option validation relies on.
+ */
+export function deriveDeadWindowMs(heartbeatMs: number, explicitDeadWindowMs?: number): number {
+  if (!Number.isFinite(heartbeatMs) || heartbeatMs <= 0) {
+    throw new RangeError(
+      `heartbeatMs must be a positive finite number, got ${String(heartbeatMs)}`,
+    );
+  }
+  if (explicitDeadWindowMs === undefined) {
+    return heartbeatMs * DEFAULT_DEAD_WINDOW_MULTIPLIER;
+  }
+  if (!Number.isFinite(explicitDeadWindowMs) || explicitDeadWindowMs <= 0) {
+    throw new RangeError(
+      `deadWindowMs must be a positive finite number, got ${String(explicitDeadWindowMs)}`,
+    );
+  }
+  return Math.max(explicitDeadWindowMs, heartbeatMs + 1);
+}
 
 // ---------------------------------------------------------------------------
 // Kernel interface
@@ -214,6 +277,23 @@ export interface Tunnel {
    * kernel closes with 1009 instead of growing without limit.
    */
   listen(): AsyncIterable<WireMessage>;
+  /**
+   * Adopts negotiated timing mid-connection — the welcome's `heartbeatMs`
+   * and the dead window derived from it — so the kernel keepalive follows
+   * the negotiated values instead of the factory fallback. The kernel never
+   * parses `welcome` itself; the host calls this once the welcome is
+   * validated (exclave side) or written (hub side).
+   *
+   * Values are validated like the factory options: positive finite numbers,
+   * and the dead window strictly greater than the heartbeat — invalid input
+   * throws a RangeError and changes nothing. While the tunnel is `open` the
+   * keepalive timers are re-armed immediately with the new values (any
+   * existing timers are cleared first, so pings never double); `idle`,
+   * `closing` and `closed` tunnels only store the values and never arm.
+   * `lastActivityAt` is deliberately NOT reset: a renegotiation must not
+   * mask an already-stalled peer.
+   */
+  reconfigureTiming(timing: { heartbeatMs?: number; deadWindowMs?: number }): void;
   /** Graceful by default (CLOSE + FIN after the backlog); `opts.hard` terminates immediately. */
   close(
     code: TunnelCloseCode,

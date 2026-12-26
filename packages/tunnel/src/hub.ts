@@ -48,7 +48,7 @@ import type {
   Welcome,
   WriterOptions,
 } from "./types";
-import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from "./types";
+import { DEFAULT_HANDSHAKE_TIMEOUT_MS, deriveDeadWindowMs } from "./types";
 
 export type ExclaveId = string;
 
@@ -647,6 +647,21 @@ export function createHubServer(options: HubServerOptions): HubServer {
             welcomeSent = true;
             maxInflight = result.welcome.limits.maxInflight;
             if (!tunnel.send(result.welcome)) break readLoop;
+            // The negotiated heartbeat reaches the kernel only once the
+            // WELCOME is on the wire: a failed write must leave the fallback
+            // timers alone. The auth port is host code and its welcome is not
+            // schema-validated on this side (encoding checks size only), so
+            // an invalid timing closes the tunnel instead of escaping the
+            // read loop as an unhandled rejection.
+            try {
+              tunnel.reconfigureTiming({
+                heartbeatMs: result.welcome.heartbeatMs,
+                deadWindowMs: deriveDeadWindowMs(result.welcome.heartbeatMs, options.deadWindowMs),
+              });
+            } catch {
+              tunnel.close(1011, "invalid welcome timing", { hard: true });
+              break readLoop;
+            }
           } else {
             tunnel.send(
               ErrorMessage.build({

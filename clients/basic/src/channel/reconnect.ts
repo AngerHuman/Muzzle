@@ -16,6 +16,12 @@ export function createDefaultBackoff(): () => number {
  * Fallback stale window for `4409` pacing: the v2 `welcome` advertises no
  * `sessionStaleMs`, so a session conflict that carries neither the explicit
  * wait nor the bye's `retryAfterMs` waits out this window instead.
+ *
+ * This is duplicate-session pacing ONLY — it is deliberately distinct from
+ * the kernel's `deadWindowMs` (the 4408 no-inbound liveness window, derived
+ * from the negotiated heartbeat via `deriveDeadWindowMs` in `@muzzle/tunnel`).
+ * The two values answer different questions ("another host holds my
+ * session" vs "the peer stopped answering") and must never share one constant.
  */
 export const DEFAULT_STALE_WINDOW_MS = 60_000;
 
@@ -44,7 +50,10 @@ export interface ExclaveReconnectPolicy extends ReconnectPolicy {
  * - `4409` — another host holds the session; waits out the stale window +
  *   jitter, 3 consecutive conflicts → terminal ("duplicate binary").
  * - anything else (`4408`/`1000`/`1001`/`1002`/`1006`/`1011`/…) — transient:
- *   reconnect with the host backoff.
+ *   reconnect with the host backoff. `4408` here is the kernel dead-window
+ *   liveness close (no inbound for `deadWindowMs`): it is paced by the plain
+ *   backoff, never by the 4409 stale window above — the two windows are
+ *   distinct values by design.
  *
  * The policy is pure decision-making: the session state and the log lines
  * belong to the `onRetry`/`onTerminal` callbacks the façade supplies.

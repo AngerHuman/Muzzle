@@ -59,6 +59,32 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000
   }
 }
 
+/**
+ * Counts only interval timers: the polling helpers above use setTimeout, so
+ * patching just setInterval/clearInterval keeps the counts free of poll
+ * noise while still proving the keepalive pair is re-armed and disarmed.
+ */
+function patchIntervals(): { counts: { created: number; cleared: number }; restore: () => void } {
+  const counts = { created: 0, cleared: 0 };
+  const origSI = globalThis.setInterval;
+  const origCI = globalThis.clearInterval;
+  globalThis.setInterval = ((handler: Bun.TimerHandler, ms?: number) => {
+    counts.created++;
+    return origSI(handler, ms);
+  }) as unknown as typeof globalThis.setInterval;
+  globalThis.clearInterval = ((handle?: number | Timer) => {
+    if (handle !== undefined) counts.cleared++;
+    origCI(handle);
+  }) as unknown as typeof globalThis.clearInterval;
+  return {
+    counts,
+    restore: () => {
+      globalThis.setInterval = origSI;
+      globalThis.clearInterval = origCI;
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Valid wire messages (every required field)
 // ---------------------------------------------------------------------------
@@ -1820,6 +1846,163 @@ describe("createHubServer", () => {
     expect(hub.server.tunnels.size).toBe(0);
 
     await teardown(hub);
+  });
+
+  test("42. the hub re-arms the kernel timers after the WELCOME write succeeds", async () => {
+    const reconfigureCalls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
+    const hub = createTestHub({
+      // Fallback heartbeat 60 s; no deadWindowMs option, so the negotiated
+      // window derives as 3x the welcome heartbeat.
+      server: { heartbeatMs: 60_000 },
+      auth: {
+        onHello: async (_id, _hello, tunnel) => {
+          const original = tunnel.reconfigureTiming.bind(tunnel);
+          tunnel.reconfigureTiming = (timing) => {
+            reconfigureCalls.push(timing);
+            original(timing);
+          };
+          return { ok: true, welcome: makeWelcome() };
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    const patch = patchIntervals();
+    try {
+      const createdBefore = patch.counts.created;
+      const clearedBefore = patch.counts.cleared;
+      client.send(makeHello());
+      await waitFor("welcome arrives", () =>
+        conn.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+      );
+
+      // makeWelcome carries heartbeatMs 15_000 → window derives to 45_000.
+      expect(reconfigureCalls).toEqual([{ heartbeatMs: 15_000, deadWindowMs: 45_000 }]);
+      // The re-arm cleared the fallback pair and armed exactly one new pair:
+      // no double intervals, no leaked timer.
+      expect(patch.counts.created - createdBefore).toBe(2);
+      expect(patch.counts.cleared - clearedBefore).toBe(2);
+    } finally {
+      patch.restore();
+    }
+
+    await teardown(hub);
+  });
+
+  test("43. a failed WELCOME write does not re-arm the kernel timers", async () => {
+    // A socket wrapper that throws on the next write once armed. Arming
+    // inside onHello makes the WELCOME write itself fail deterministically
+    // while the tunnel is still open — exercising the
+    // `!tunnel.send(result.welcome)` branch, where the reconfigure must NOT
+    // run (the peer never saw the negotiated heartbeat).
+    class ArmedFailSocket implements ByteSocket {
+      private armed = false;
+      constructor(private readonly inner: ByteSocket) {}
+      arm(): void {
+        this.armed = true;
+      }
+      write(chunk: Uint8Array): number | boolean {
+        if (this.armed) {
+          this.armed = false;
+          throw new Error("simulated socket failure on WELCOME write");
+        }
+        return this.inner.write(chunk);
+      }
+      end(): void {
+        this.inner.end();
+      }
+      terminate(): void {
+        this.inner.terminate();
+      }
+    }
+
+    const reconfigureCalls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
+    const pair = new MemorySocketPair();
+    const failSocket = new ArmedFailSocket(pair.socketA);
+    let captured: ((accepted: AcceptedSocket) => void) | null = null;
+    const listener: HubListener = {
+      listen(onAccepted) {
+        captured = onAccepted;
+        return Promise.resolve({ close: async () => {} });
+      },
+    };
+    let client: Tunnel | undefined;
+    const received: WireMessage[] = [];
+    const auth: HubAuthPort = {
+      resolvePeer: async () => ({ ok: true, exclaveId: "exclave-1" }),
+      onHello: async (_id, _hello, tunnel) => {
+        const original = tunnel.reconfigureTiming.bind(tunnel);
+        tunnel.reconfigureTiming = (timing) => {
+          reconfigureCalls.push(timing);
+          original(timing);
+        };
+        failSocket.arm();
+        return { ok: true, welcome: makeWelcome() };
+      },
+      onAttest: async () => ({ ok: true, ready: makeReady() }),
+    };
+    const server = createHubServer({ listener, auth, ops: { onOp: () => {} } });
+    await server.listen();
+
+    const acceptCallback = captured as ((accepted: AcceptedSocket) => void) | null;
+    if (acceptCallback === null) throw new Error("listener did not capture the callback");
+    acceptCallback({
+      socket: failSocket,
+      peer: { fingerprint: "fp" },
+      attach(hooks) {
+        const handle = createTunnel({ socket: pair.socketB });
+        client = handle.tunnel;
+        pair.connect(hooks, handle.hooks);
+        handle.tunnel.start();
+        void (async () => {
+          for await (const msg of handle.tunnel.listen()) received.push(msg);
+        })();
+      },
+    });
+
+    await waitFor("client attached", () => client !== undefined);
+    const c = client as Tunnel;
+    c.send(makeHello());
+
+    // The WELCOME write throws inside the writer → send returns false → the
+    // kernel hard-closes 1006 and the read loop breaks without re-arming.
+    await waitFor("the client tunnel closes", () => c.state === "closed", 1000);
+    const info = await c.closed;
+    expect(info.code).toBe(1006);
+    expect(reconfigureCalls).toHaveLength(0);
+    expect(received.some((m) => m.type === MESSAGE_TYPE.WELCOME)).toBe(false);
+
+    await server.close();
+  });
+
+  test("44. a terminal close clears every keepalive timer, including the re-armed pair", async () => {
+    const patch = patchIntervals();
+    try {
+      const hub = createTestHub();
+      await hub.server.listen();
+      const conn = hub.accept();
+      const client = await handshakeToReady(conn);
+
+      // Armed so far: the client pair (2), the hub fallback pair (2) and the
+      // re-armed hub pair (2) — the re-arm cleared the fallback pair (2).
+      expect(patch.counts.created).toBe(6);
+      expect(patch.counts.cleared).toBe(2);
+
+      client.close(1000, "test done", { hard: true });
+      await waitFor(
+        "both sides closed",
+        () => client.state === "closed" && hub.closedCalls.length === 1,
+      );
+      await hub.server.close();
+
+      // Every interval armed in this window was disarmed on the terminal
+      // transition: no keepalive timer outlives the close.
+      expect(patch.counts.created).toBe(patch.counts.cleared);
+    } finally {
+      patch.restore();
+    }
   });
 });
 

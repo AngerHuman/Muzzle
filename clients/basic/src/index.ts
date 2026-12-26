@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy";
+import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS } from "@muzzle/tunnel";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig } from "./config";
@@ -190,6 +191,12 @@ function getState() {
       clientKey: config.clientKey,
       serverCert: config.serverCert,
       serverCerts: config.serverCerts,
+      // Explicit kernel fallback, aligned with the Hub defaults: until the
+      // welcome arrives (and re-arms the kernel with the negotiated
+      // heartbeatMs) the keepalive runs on these, so the pre-welcome window
+      // never drifts from what the Hub expects.
+      heartbeatMs: DEFAULT_HEARTBEAT_MS,
+      deadWindowMs: DEFAULT_DEAD_WINDOW_MS,
       log,
       identity: {
         // The version this binary was built with (ATTEST `binaryVersion`).

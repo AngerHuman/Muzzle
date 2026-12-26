@@ -146,7 +146,10 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
       heartbeatMs: this.deps.config.heartbeatIntervalMs,
       // The operator-tuned silence window is also the kernel's dead window:
       // a tunnel that stops answering pings is reaped on
-      // MUZZLE_SESSION_TIMEOUT_MS, not on the kernel's 45 s default.
+      // MUZZLE_SESSION_TIMEOUT_MS, not on the kernel's 90 s fallback. The
+      // config floors the timeout at heartbeat + 1, which keeps the kernel's
+      // deadWindowMs > heartbeatMs invariant satisfied; after the WELCOME
+      // write the hub re-arms the kernel with the negotiated heartbeat.
       deadWindowMs: this.deps.config.sessionTimeoutMs,
       // A rejected duplicate retries after the operator-tuned stale window.
       rejectRetryAfterMs: this.deps.sessionStaleMs,

@@ -17,6 +17,13 @@ import {
 import { MemorySocketPair } from "./test-socket";
 import { createTunnel } from "./tunnel";
 import type { Op, SocketHooks, TunnelHandle, WireMessage } from "./types";
+import {
+  DEFAULT_CLOSE_TIMEOUT_MS,
+  DEFAULT_DEAD_WINDOW_MS,
+  DEFAULT_DEAD_WINDOW_MULTIPLIER,
+  DEFAULT_HEARTBEAT_MS,
+  deriveDeadWindowMs,
+} from "./types";
 
 // Captured before any patching so the polling helpers never inflate counters.
 const realSetTimeout = globalThis.setTimeout;
@@ -674,5 +681,225 @@ describe("createTunnel", () => {
     expect(a.tunnel.lastActivityAt).toBeGreaterThan(before);
 
     teardown(a, b);
+  });
+});
+
+describe("shared timing matrix", () => {
+  test("the constants align with the Hub defaults", () => {
+    expect(DEFAULT_HEARTBEAT_MS).toBe(30_000);
+    expect(DEFAULT_DEAD_WINDOW_MULTIPLIER).toBe(3);
+    expect(DEFAULT_DEAD_WINDOW_MS).toBe(90_000);
+    expect(DEFAULT_DEAD_WINDOW_MS).toBe(DEFAULT_HEARTBEAT_MS * DEFAULT_DEAD_WINDOW_MULTIPLIER);
+    expect(DEFAULT_CLOSE_TIMEOUT_MS).toBe(5_000);
+  });
+
+  test("deriveDeadWindowMs: 3x the heartbeat without an explicit window", () => {
+    expect(deriveDeadWindowMs(30_000)).toBe(90_000);
+    expect(deriveDeadWindowMs(10)).toBe(30);
+    expect(deriveDeadWindowMs(1)).toBe(3);
+  });
+
+  test("deriveDeadWindowMs: an explicit window wins but is floored at heartbeat + 1", () => {
+    expect(deriveDeadWindowMs(100, 500)).toBe(500);
+    expect(deriveDeadWindowMs(100, 101)).toBe(101);
+    // At or below the heartbeat the window would drop healthy idle peers
+    // between pings, so it is floored up instead.
+    expect(deriveDeadWindowMs(100, 100)).toBe(101);
+    expect(deriveDeadWindowMs(100, 50)).toBe(101);
+    expect(deriveDeadWindowMs(100, 1)).toBe(101);
+  });
+
+  test("deriveDeadWindowMs rejects non-positive and non-finite input", () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => deriveDeadWindowMs(bad)).toThrow(RangeError);
+      expect(() => deriveDeadWindowMs(100, bad)).toThrow(RangeError);
+    }
+  });
+});
+
+describe("createTunnel timing validation", () => {
+  const bareSocket = () => ({
+    write: (): number | boolean => true,
+    end: (): void => {},
+    terminate: (): void => {},
+  });
+
+  test("a dead window at or below the heartbeat is a RangeError", () => {
+    expect(() =>
+      createTunnel({ socket: bareSocket(), heartbeatMs: 100, deadWindowMs: 100 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      createTunnel({ socket: bareSocket(), heartbeatMs: 100, deadWindowMs: 50 }),
+    ).toThrow(RangeError);
+  });
+
+  test("non-positive timing options are a RangeError", () => {
+    expect(() => createTunnel({ socket: bareSocket(), heartbeatMs: 0 })).toThrow(RangeError);
+    expect(() => createTunnel({ socket: bareSocket(), heartbeatMs: -5 })).toThrow(RangeError);
+    expect(() => createTunnel({ socket: bareSocket(), deadWindowMs: 0 })).toThrow(RangeError);
+    expect(() => createTunnel({ socket: bareSocket(), closeTimeoutMs: -1 })).toThrow(RangeError);
+  });
+
+  test("the default dead window derives from a custom heartbeat", () => {
+    // A fixed 90 s default would be at or below this heartbeat and throw;
+    // the derived default (3x) keeps the invariant for any heartbeat.
+    expect(() => createTunnel({ socket: bareSocket(), heartbeatMs: 100_000 })).not.toThrow();
+    expect(() =>
+      createTunnel({ socket: bareSocket(), heartbeatMs: 100_000, deadWindowMs: 90_000 }),
+    ).toThrow(RangeError);
+  });
+});
+
+describe("reconfigureTiming", () => {
+  test("re-arms the keepalive pair with the new values and clears the old timers", async () => {
+    const pair = new MemorySocketPair();
+    // Fallback heartbeat is far in the future: no ping may arrive before the
+    // reconfigure, and the fast pings after it prove the re-arm.
+    const a = createTunnel({ socket: pair.socketA, heartbeatMs: 10_000, deadWindowMs: 60_000 });
+    const frameTypes: number[] = [];
+    pair.connect(
+      a.hooks,
+      capturingHooks((type) => frameTypes.push(type)),
+    );
+
+    const patch = patchTimers();
+    try {
+      a.tunnel.start();
+      const createdAtStart = patch.counts.created;
+      await sleep(60);
+      expect(frameTypes).toEqual([]); // the 10 s fallback never fired
+
+      a.tunnel.reconfigureTiming({ heartbeatMs: 20, deadWindowMs: 200 });
+      // Exactly one new pair armed, exactly one old pair cleared: no double
+      // intervals, no leaked timer.
+      expect(patch.counts.created - createdAtStart).toBe(2);
+      expect(patch.counts.cleared).toBe(2);
+
+      await waitFor("pings flow at the negotiated cadence", () => frameTypes.length >= 3, 500);
+      for (const type of frameTypes) expect(type).toBe(MESSAGE_TYPE.PING);
+      expect(a.tunnel.state).toBe("open");
+    } finally {
+      patch.restore();
+    }
+
+    teardown(a);
+  });
+
+  test("does not reset lastActivityAt — a renegotiation must not mask a stalled peer", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA, heartbeatMs: 10, deadWindowMs: 60 });
+    const b = createTunnel({ socket: pair.socketB, heartbeatMs: 10, deadWindowMs: 60 });
+    pair.connect(a.hooks, b.hooks);
+    a.tunnel.start();
+    b.tunnel.start();
+
+    const startedAt = a.tunnel.lastActivityAt;
+    b.tunnel.send(makeOp(1));
+    await waitFor("the op arrives", () => a.tunnel.lastActivityAt > startedAt);
+    const before = a.tunnel.lastActivityAt;
+
+    // Synchronous read-call-read: no inbound delivery can interleave.
+    a.tunnel.reconfigureTiming({ heartbeatMs: 20, deadWindowMs: 100 });
+    expect(a.tunnel.lastActivityAt).toBe(before);
+
+    teardown(a, b);
+  });
+
+  test("rejects invalid values with a RangeError and changes nothing", async () => {
+    const pair = new MemorySocketPair();
+    // The peer never answers: the generous dead window keeps the tunnel open
+    // for the whole test while the 10 ms cadence runs.
+    const a = createTunnel({ socket: pair.socketA, heartbeatMs: 10, deadWindowMs: 600 });
+    const frameTypes: number[] = [];
+    pair.connect(
+      a.hooks,
+      capturingHooks((type) => frameTypes.push(type)),
+    );
+    a.tunnel.start();
+
+    await waitFor("the fallback cadence pings", () => frameTypes.length >= 1, 500);
+    const pingsBefore = frameTypes.length;
+
+    expect(() => a.tunnel.reconfigureTiming({ heartbeatMs: 0 })).toThrow(RangeError);
+    expect(() => a.tunnel.reconfigureTiming({ heartbeatMs: -1 })).toThrow(RangeError);
+    expect(() => a.tunnel.reconfigureTiming({ deadWindowMs: Number.NaN })).toThrow(RangeError);
+    expect(() => a.tunnel.reconfigureTiming({ heartbeatMs: 100, deadWindowMs: 100 })).toThrow(
+      RangeError,
+    );
+    expect(() => a.tunnel.reconfigureTiming({ heartbeatMs: 100, deadWindowMs: 50 })).toThrow(
+      RangeError,
+    );
+    // A partial update that would push the heartbeat past the current dead
+    // window is rejected too.
+    expect(() => a.tunnel.reconfigureTiming({ heartbeatMs: 1000 })).toThrow(RangeError);
+    expect(a.tunnel.state).toBe("open");
+
+    // The rejected calls changed nothing: the original 10 ms cadence still runs.
+    await waitFor("the original cadence still pings", () => frameTypes.length > pingsBefore, 500);
+
+    teardown(a);
+  });
+
+  test("an idle tunnel stores the values and arms only at start", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA, heartbeatMs: 10_000, deadWindowMs: 60_000 });
+    const frameTypes: number[] = [];
+    pair.connect(
+      a.hooks,
+      capturingHooks((type) => frameTypes.push(type)),
+    );
+
+    const patch = patchTimers();
+    try {
+      a.tunnel.reconfigureTiming({ heartbeatMs: 20, deadWindowMs: 200 });
+      expect(patch.counts.created).toBe(0); // never arm while idle
+
+      a.tunnel.start();
+      expect(patch.counts.created).toBe(2); // start arms with the stored values
+      await waitFor("pings flow at the stored cadence", () => frameTypes.length >= 2, 500);
+    } finally {
+      patch.restore();
+    }
+
+    teardown(a);
+  });
+
+  test("a closing tunnel does not re-arm", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA, heartbeatMs: 10, deadWindowMs: 60 });
+    // The peer answers nothing: the graceful close waits out its grace period.
+    pair.connect(a.hooks, noopHooks());
+    a.tunnel.start();
+    a.tunnel.close(1000, "shutdown");
+    expect(a.tunnel.state).toBe("closing");
+
+    const patch = patchTimers();
+    try {
+      a.tunnel.reconfigureTiming({ heartbeatMs: 20, deadWindowMs: 200 });
+      expect(patch.counts.created).toBe(0);
+    } finally {
+      patch.restore();
+    }
+
+    teardown(a);
+  });
+
+  test("a closed tunnel never arms timers again", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA, heartbeatMs: 10, deadWindowMs: 60 });
+    pair.connect(a.hooks, noopHooks());
+    a.tunnel.start();
+    a.tunnel.close(1000, "done", { hard: true });
+    await a.tunnel.closed;
+
+    const patch = patchTimers();
+    try {
+      a.tunnel.reconfigureTiming({ heartbeatMs: 20, deadWindowMs: 200 });
+      expect(patch.counts.created).toBe(0);
+      await sleep(30);
+      expect(patch.counts.created).toBe(0);
+    } finally {
+      patch.restore();
+    }
   });
 });
