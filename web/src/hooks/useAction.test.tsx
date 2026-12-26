@@ -36,8 +36,17 @@ function Probe({ act: run }: { act: (name: string) => Promise<boolean> }) {
 }
 
 /** Lets a test start two runs over the same action. */
-function Concurrent({ act: run }: { act: () => Promise<boolean> }) {
-  const action = useAction(run, { fallback: "it failed" });
+function Concurrent({
+  act: run,
+  singleFlight,
+  results,
+}: {
+  act: () => Promise<boolean>;
+  singleFlight?: boolean;
+  /** Every settled run's result, in settlement order. */
+  results?: Array<boolean | null>;
+}) {
+  const action = useAction(run, { fallback: "it failed", singleFlight });
 
   return (
     <p>
@@ -46,7 +55,9 @@ function Concurrent({ act: run }: { act: () => Promise<boolean> }) {
         type="button"
         data-action="run"
         onClick={() => {
-          void action.run();
+          void action.run().then((result) => {
+            results?.push(result);
+          });
         }}
       >
         run
@@ -120,6 +131,82 @@ describe("useAction", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(read("pending")).toBe("false");
+  });
+
+  test("singleFlight suppresses a second run while one is in flight", async () => {
+    const gates: Array<() => void> = [];
+    const results: Array<boolean | null> = [];
+    let calls = 0;
+    render(
+      <Concurrent
+        singleFlight
+        results={results}
+        act={() => {
+          calls += 1;
+          return new Promise<boolean>((resolve) => {
+            gates.push(() => resolve(true));
+          });
+        }}
+      />,
+    );
+
+    click("[data-action='run']");
+    click("[data-action='run']");
+    // The second run never reached the action and resolved null.
+    expect(calls).toBe(1);
+    expect(gates).toHaveLength(1);
+    expect(read("pending")).toBe("true");
+    await tick();
+    expect(results).toEqual([null]);
+
+    await act(async () => {
+      gates[0]?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(read("pending")).toBe("false");
+    expect(results).toEqual([null, true]);
+  });
+
+  test("singleFlight allows a new run once the previous one settled", async () => {
+    const results: Array<boolean | null> = [];
+    let calls = 0;
+    render(
+      <Concurrent
+        singleFlight
+        results={results}
+        act={async () => {
+          calls += 1;
+          return true;
+        }}
+      />,
+    );
+
+    click("[data-action='run']");
+    await tick();
+    click("[data-action='run']");
+    await tick();
+
+    expect(calls).toBe(2);
+    expect(results).toEqual([true, true]);
+    expect(read("pending")).toBe("false");
+  });
+
+  test("runs still overlap when singleFlight is false", async () => {
+    const gates: Array<() => void> = [];
+    render(
+      <Concurrent
+        singleFlight={false}
+        act={() =>
+          new Promise<boolean>((resolve) => {
+            gates.push(() => resolve(true));
+          })
+        }
+      />,
+    );
+
+    click("[data-action='run']");
+    click("[data-action='run']");
+    expect(gates).toHaveLength(2);
   });
 
   test("any other failure reads as the fallback, and reset clears it", async () => {
