@@ -20,35 +20,69 @@ import { join } from "node:path";
 import type { Browser, BrowserContext, Frame, Page } from "playwright-core";
 import { BROWSER_ENV_ALLOWLIST } from "./browser-env";
 import { EgressIngress } from "./egress-ingress";
+import { SessionService } from "./session-service";
 import {
-  act,
-  assertNoEditableContentPhase,
-  buildBrowserEnv,
-  closeSession,
-  configureBrowserLaunch,
   DEFAULT_TYPE_BUDGET,
-  fillSecret,
-  getCurrentUrl,
-  killAll,
   LAUNCH_TIMEOUT_MS,
   MAX_SNAPSHOT_BYTES,
   NAVIGATE_TIMEOUT_MS,
   NavigatorError,
-  navigate,
-  openSession,
   redactSnapshotValues,
   remainingFlushGraceMs,
   restoreEditableContentPhase,
-  runEditableContentPhase1,
   SCREENSHOT_TIMEOUT_MS,
   SNAPSHOT_TIMEOUT_MS,
-  sessionCount,
-  setEgressIngress,
-  snapshot,
   TYPE_SOFT_DEADLINE_MS,
   typeTextBounded,
   UnknownSessionError,
 } from "./sessions";
+
+// ---------------------------------------------------------------------------
+// SessionService wiring (ticket 6f274): the stateful session operations are
+// bound instance properties of a constructor-injected SessionService. The
+// default service has no dependencies (fail-closed opens); describes that
+// need a live ingress re-point the shared bindings via useService().
+// ---------------------------------------------------------------------------
+
+const defaultService = new SessionService({
+  egressIngress: null,
+  artifactStore: null,
+  profileStore: null,
+});
+let act: SessionService["act"];
+let assertNoEditableContentPhase: SessionService["assertNoEditableContentPhase"];
+let buildBrowserEnv: SessionService["buildBrowserEnv"];
+let closeSession: SessionService["closeSession"];
+let configureBrowserLaunch: SessionService["configureBrowserLaunch"];
+let fillSecret: SessionService["fillSecret"];
+let getCurrentUrl: SessionService["getCurrentUrl"];
+let killAll: SessionService["killAll"];
+let navigate: SessionService["navigate"];
+let openSession: SessionService["openSession"];
+let runEditableContentPhase1: SessionService["runEditableContentPhase1"];
+let screenshot: SessionService["screenshot"];
+let sessionCount: SessionService["sessionCount"];
+let snapshot: SessionService["snapshot"];
+
+function useService(next: SessionService): void {
+  ({
+    act,
+    assertNoEditableContentPhase,
+    buildBrowserEnv,
+    closeSession,
+    configureBrowserLaunch,
+    fillSecret,
+    getCurrentUrl,
+    killAll,
+    navigate,
+    openSession,
+    runEditableContentPhase1,
+    screenshot,
+    sessionCount,
+    snapshot,
+  } = next);
+}
+useService(defaultService);
 
 // ---------------------------------------------------------------------------
 // redactSnapshotValues — real parser (PRIMARY defense for value-carrying
@@ -341,7 +375,6 @@ describe("UnknownSessionError paths", () => {
   });
 
   test("screenshot throws UnknownSessionError for an unknown session", async () => {
-    const { screenshot } = await import("./sessions");
     await expect(screenshot(UNKNOWN)).rejects.toBeInstanceOf(UnknownSessionError);
   });
 
@@ -522,7 +555,9 @@ describe.skipIf(!hasOpenssl)("closeSession during an in-flight open", () => {
       tlsCertPath: join(dir, "ingress.crt"),
     });
     await ingress.start();
-    setEgressIngress(ingress);
+    useService(
+      new SessionService({ egressIngress: ingress, artifactStore: null, profileStore: null }),
+    );
     try {
       const input = {
         sessionId: "bs_inflight_cancel",
@@ -540,7 +575,7 @@ describe.skipIf(!hasOpenssl)("closeSession during an in-flight open", () => {
       // The ingress registration was torn down with the failed open.
       expect(ingress.readyCount(input.sessionId)).toBe(0);
     } finally {
-      setEgressIngress(null);
+      useService(defaultService);
       await ingress.stop();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1054,12 +1089,14 @@ describe.skipIf(!hasOpenssl)("navigate browser-error branches (F23 adapter)", ()
       tlsCertPath: join(dir, "ingress.crt"),
     });
     await ingress.start();
-    setEgressIngress(ingress);
+    useService(
+      new SessionService({ egressIngress: ingress, artifactStore: null, profileStore: null }),
+    );
   });
 
   afterAll(async () => {
     configureBrowserLaunch({});
-    setEgressIngress(null);
+    useService(defaultService);
     await ingress.stop();
     rmSync(dir, { recursive: true, force: true });
   });

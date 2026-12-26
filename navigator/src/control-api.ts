@@ -22,27 +22,8 @@ import {
   SessionPathDto,
   SnapshotDto,
 } from "./dto";
-import {
-  act,
-  closeSession,
-  deleteSavedProfile,
-  fillSecret,
-  gcSavedProfiles,
-  getCurrentUrl,
-  killAll,
-  listDownloads,
-  logLine,
-  lookupControlArtifact,
-  NavigatorError,
-  navigate,
-  openControlArtifactStream,
-  openSession,
-  screenshot,
-  screenshotArtifact,
-  sessionCount,
-  snapshot,
-  UnknownSessionError,
-} from "./sessions";
+import type { SessionService } from "./session-service";
+import { logLine, NavigatorError, UnknownSessionError } from "./sessions";
 import { NAVIGATOR_VERSION } from "./version";
 
 /**
@@ -210,6 +191,7 @@ async function handle(
   req: Request,
   url: URL,
   token: string,
+  service: SessionService,
   revokeStale: (hubBootId: string) => Promise<number>,
 ): Promise<Response> {
   if (!authorize(req, token)) {
@@ -236,11 +218,15 @@ async function handle(
       case "health":
         // The shared product version owner (./version.ts reads the root
         // version.txt) — never a hardcoded literal.
-        return json(200, { ok: true, sessions: sessionCount(), version: NAVIGATOR_VERSION });
+        return json(200, {
+          ok: true,
+          sessions: service.sessionCount(),
+          version: NAVIGATOR_VERSION,
+        });
       case "openSession": {
         const body = await readValidatedBody(req, OpenSessionDto);
         if (!body.ok) return body.response;
-        const result = await openSession(body.value);
+        const result = await service.openSession(body.value);
         return json(201, {
           ok: true,
           sessionId: body.value.sessionId,
@@ -255,7 +241,7 @@ async function handle(
         // snapshot — normalize to includeSnapshot: true so the mode reaches
         // the capture (an explicit false + mode was rejected by the DTO).
         const navigateInput = normalizeSnapshotCompanion(body.value);
-        const result = await navigate(route.sessionId, navigateInput.url, {
+        const result = await service.navigate(route.sessionId, navigateInput.url, {
           ...(navigateInput.waitUntil !== undefined ? { waitUntil: navigateInput.waitUntil } : {}),
           ...(navigateInput.includeSnapshot !== undefined
             ? { includeSnapshot: navigateInput.includeSnapshot }
@@ -300,7 +286,7 @@ async function handle(
         // {} remains valid (backward-compatible "full").
         const body = await readValidatedBody(req, SnapshotDto);
         if (!body.ok) return body.response;
-        const result = await snapshot(route.sessionId, {
+        const result = await service.snapshot(route.sessionId, {
           ...(body.value.mode !== undefined ? { mode: body.value.mode } : {}),
           ...(body.value.maxDepth !== undefined ? { maxDepth: body.value.maxDepth } : {}),
         });
@@ -321,7 +307,7 @@ async function handle(
         // implies the snapshot — normalize to includeSnapshot: true so the
         // mode reaches the capture (an explicit false + mode was rejected by
         // the DTO).
-        const result = await act(route.sessionId, normalizeSnapshotCompanion(body.value));
+        const result = await service.act(route.sessionId, normalizeSnapshotCompanion(body.value));
         return json(200, {
           ok: result.ok,
           url: result.url,
@@ -348,7 +334,7 @@ async function handle(
       case "fillSecret": {
         const body = await readValidatedBody(req, FillSecretDto);
         if (!body.ok) return body.response;
-        const result = await fillSecret(route.sessionId, body.value);
+        const result = await service.fillSecret(route.sessionId, body.value);
         return json(200, {
           ok: true,
           filled: result.filled,
@@ -359,7 +345,7 @@ async function handle(
       case "screenshot": {
         const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
-        const result = await screenshot(route.sessionId);
+        const result = await service.screenshot(route.sessionId);
         return json(200, {
           ok: true,
           imageBase64: result.imageBase64,
@@ -373,13 +359,13 @@ async function handle(
         // raw bytes over the direct :9444 media path. No base64 here.
         const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
-        const result = await screenshotArtifact(route.sessionId);
+        const result = await service.screenshotArtifact(route.sessionId);
         return json(200, { ok: true, artifact: result.artifact });
       }
       case "getUrl": {
         const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
-        const url = getCurrentUrl(route.sessionId);
+        const url = service.getCurrentUrl(route.sessionId);
         return json(200, { ok: true, url });
       }
       case "downloads": {
@@ -388,7 +374,7 @@ async function handle(
         // the bytes are fetched over the direct :9444 media path.
         const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
-        return json(200, { ok: true, downloads: listDownloads(route.sessionId) });
+        return json(200, { ok: true, downloads: service.listDownloads(route.sessionId) });
       }
       case "closeSession": {
         // Phase 1: the close body carries saveProfile — FAIL-CLOSED: absent
@@ -400,7 +386,7 @@ async function handle(
         // Phase 1: the close answer carries the finalized recording
         // descriptor (metadata only) when the session recorded video, and
         // profileSaved when a profile-bound session was committed back.
-        const result = await closeSession(route.sessionId, {
+        const result = await service.closeSession(route.sessionId, {
           ...(body.value.saveProfile !== undefined ? { saveProfile: body.value.saveProfile } : {}),
         });
         return json(200, {
@@ -421,7 +407,10 @@ async function handle(
         if (!parsedArtifactId.ok) {
           return json(404, { error: "not_found" });
         }
-        const artifact = lookupControlArtifact(route.sessionId, parsedArtifactId.value.artifactId);
+        const artifact = service.lookupControlArtifact(
+          route.sessionId,
+          parsedArtifactId.value.artifactId,
+        );
         if (artifact === null) {
           return json(404, { error: "not_found" });
         }
@@ -450,7 +439,7 @@ async function handle(
           resolution.kind === "range"
             ? artifact.data.subarray(resolution.start, resolution.end + 1)
             : artifact.data;
-        const opened = openControlArtifactStream(route.sessionId, body);
+        const opened = service.openControlArtifactStream(route.sessionId, body);
         if (opened === null) {
           return json(429, { error: "media_stream_cap" });
         }
@@ -486,7 +475,7 @@ async function handle(
       case "killAll": {
         const body = await readValidatedBody(req, EmptyBodyDto);
         if (!body.ok) return body.response;
-        await killAll();
+        await service.killAll();
         return json(200, { ok: true });
       }
       case "revokeStale": {
@@ -504,7 +493,7 @@ async function handle(
         // their ids through to the store).
         const body = await readValidatedBody(req, GcProfilesDto);
         if (!body.ok) return body.response;
-        const removed = gcSavedProfiles(body.value.keepProfileIds);
+        const removed = service.gcSavedProfiles(body.value.keepProfileIds);
         logLine({
           event: "profiles.gc",
           removed: removed.removedProfiles.length,
@@ -520,7 +509,7 @@ async function handle(
         if (!parsedId.ok) {
           return json(422, { error: "bad_request" });
         }
-        const deleted = deleteSavedProfile(parsedId.value.profileId);
+        const deleted = service.deleteSavedProfile(parsedId.value.profileId);
         logLine({
           event: "profiles.delete",
           profileId: parsedId.value.profileId,
@@ -537,6 +526,13 @@ async function handle(
 export interface ControlApiOptions {
   port: number;
   token: string;
+  /**
+   * The constructor-injected session service (session-service.ts) owning the
+   * session registries and the egress-ingress/artifact-store/profile-store
+   * dependencies. Required — the control API never falls back to module-level
+   * session state.
+   */
+  service: SessionService;
   /**
    * Bind address. The control API must be reachable ONLY from the
    * navigator_net side (the Hub) — never from egress_net peers. Compose pins
@@ -555,7 +551,7 @@ export interface ControlApiOptions {
   /**
    * Hub-startup stale-session revoke hook. Closes browser sessions AND
    * ingress registrations whose grant hubBootId differs from the given one.
-   * Wired by main.ts to sessions.revokeStaleHubSessions +
+   * Wired by main.ts to service.revokeStaleHubSessions +
    * EgressIngress.revokeStaleSessions.
    */
   onRevokeStale?: (hubBootId: string) => Promise<number>;
@@ -591,7 +587,13 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
       const url = new URL(req.url);
       let response: Response;
       try {
-        response = await handle(req, url, options.token, options.onRevokeStale ?? (async () => 0));
+        response = await handle(
+          req,
+          url,
+          options.token,
+          options.service,
+          options.onRevokeStale ?? (async () => 0),
+        );
       } catch {
         // Never echo unexpected errors: they can embed page content or values.
         response = json(500, { error: "navigator_error", message: "internal error" });

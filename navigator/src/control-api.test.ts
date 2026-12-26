@@ -15,15 +15,21 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { startControlApi } from "./control-api";
+import { SessionService } from "./session-service";
 
 const TOKEN = "test-control-token-12345";
 const PORT = 0; // ephemeral
+
+/** No-dependency service: every session-scoped route fails closed/404s. */
+function nullService(): SessionService {
+  return new SessionService({ egressIngress: null, artifactStore: null, profileStore: null });
+}
 
 let server: ReturnType<typeof startControlApi>;
 let baseUrl: string;
 
 beforeAll(() => {
-  server = startControlApi({ port: PORT, token: TOKEN });
+  server = startControlApi({ port: PORT, token: TOKEN, service: nullService() });
   baseUrl = `http://127.0.0.1:${server.port}`;
 });
 
@@ -41,7 +47,7 @@ function auth(token = TOKEN): Record<string, string> {
 
 describe("startup", () => {
   test("refuses to start with an empty token", () => {
-    expect(() => startControlApi({ port: 0, token: "" })).toThrow(
+    expect(() => startControlApi({ port: 0, token: "", service: nullService() })).toThrow(
       "control token must not be empty",
     );
   });
@@ -641,6 +647,7 @@ describe("revoke-stale", () => {
     const hooked = startControlApi({
       port: 0,
       token: TOKEN,
+      service: nullService(),
       onRevokeStale: async (hubBootId: string) => {
         received.push(hubBootId);
         return 3;

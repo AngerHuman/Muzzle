@@ -26,30 +26,55 @@ import { ArtifactStore } from "./artifact-store";
 import type { EditableContentRequest } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
 import { ProfileStore } from "./profile-store";
+import { SessionService } from "./session-service";
 import {
-  act,
   type CamoucatLaunchOptions,
-  closeSession,
-  configureBrowserLaunch,
-  fillSecret,
   HUMANIZE_SETTINGS,
-  killAll,
   NavigatorError,
-  navigate,
-  openSession,
-  revokeStaleHubSessions,
-  screenshot,
-  screenshotArtifact,
   screenshotBase64Limit,
-  sessionCount,
-  setArtifactStore,
-  setEgressIngress,
   setProfileFlushGraceMsForTest,
-  setProfileStore,
-  snapshot,
   snapshotByteLimit,
   UnknownSessionError,
 } from "./sessions";
+
+// ---------------------------------------------------------------------------
+// SessionService wiring (ticket 6f274): the stateful session operations are
+// bound instance properties of a constructor-injected SessionService. The
+// file-wide default service carries the live ingress + artifact store;
+// tests that need a different store re-point the shared bindings via
+// useService() (a fresh service owns a fresh set of registries).
+// ---------------------------------------------------------------------------
+
+let defaultService: SessionService;
+let act: SessionService["act"];
+let closeSession: SessionService["closeSession"];
+let configureBrowserLaunch: SessionService["configureBrowserLaunch"];
+let fillSecret: SessionService["fillSecret"];
+let killAll: SessionService["killAll"];
+let navigate: SessionService["navigate"];
+let openSession: SessionService["openSession"];
+let revokeStaleHubSessions: SessionService["revokeStaleHubSessions"];
+let screenshot: SessionService["screenshot"];
+let screenshotArtifact: SessionService["screenshotArtifact"];
+let sessionCount: SessionService["sessionCount"];
+let snapshot: SessionService["snapshot"];
+
+function useService(next: SessionService): void {
+  ({
+    act,
+    closeSession,
+    configureBrowserLaunch,
+    fillSecret,
+    killAll,
+    navigate,
+    openSession,
+    revokeStaleHubSessions,
+    screenshot,
+    screenshotArtifact,
+    sessionCount,
+    snapshot,
+  } = next);
+}
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -96,10 +121,14 @@ beforeAll(async () => {
     tlsCertPath: join(dir, "ingress.crt"),
   });
   await ingress.start();
-  setEgressIngress(ingress);
   artifactStore = new ArtifactStore({ log: (fields) => storeLogs.push(fields) });
   ingress.setArtifacts(artifactStore);
-  setArtifactStore(artifactStore);
+  defaultService = new SessionService({
+    egressIngress: ingress,
+    artifactStore,
+    profileStore: null,
+  });
+  useService(defaultService);
 });
 
 afterEach(async () => {
@@ -108,8 +137,6 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
-  setEgressIngress(null);
-  setArtifactStore(null);
   artifactStore.wipeAll();
   await ingress.stop().catch(() => {});
   rmSync(dir, { recursive: true, force: true });
@@ -525,10 +552,14 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
       newContext: async () => context,
       close: async () => {},
     } as unknown as Browser;
-    configureBrowserLaunch({ launcher: async () => browser });
-
     const tightStore = new ArtifactStore({ sessionQuotaBytes: 150 });
-    setArtifactStore(tightStore);
+    // A fresh service owns a fresh session registry AND its own launch
+    // config: re-point first, then configure the fake launcher on it. The
+    // session below is opened and closed entirely inside this window.
+    useService(
+      new SessionService({ egressIngress: ingress, artifactStore: tightStore, profileStore: null }),
+    );
+    configureBrowserLaunch({ launcher: async () => browser });
     await openSession(openInput({ maxResultBytes: 100_000 }));
     try {
       // Pre-fill the session quota to 100 of 150 bytes so a 100-byte capture
@@ -555,7 +586,7 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
       expect(tightStore.artifactCount("bs_open-test-1")).toBe(1);
     } finally {
       await closeSession("bs_open-test-1");
-      setArtifactStore(artifactStore);
+      useService(defaultService);
     }
   });
 
@@ -925,14 +956,17 @@ describe("closeSession(saveProfile) racing killAll and a duplicate close", () =>
       // Hermetic fingerprint draw (never load the real camoucore fpgen).
       generateFingerprint: () => ({ navigator: { userAgent: "Fake/1.0" } }),
     });
-    setProfileStore(store);
+    useService(new SessionService({ egressIngress: ingress, artifactStore, profileStore: store }));
     // The production flush grace (6 s) would stall the save-path close past
     // the test timeout; the race under test is the commit, not the grace.
     setProfileFlushGraceMsForTest(0);
   });
 
-  afterEach(() => {
-    setProfileStore(null);
+  afterEach(async () => {
+    // Clean up any session still open on the profile-scoped service BEFORE
+    // re-pointing the shared bindings back to the default service.
+    await killAll().catch(() => {});
+    useService(defaultService);
     setProfileFlushGraceMsForTest(null);
     rmSync(profilesDir, { recursive: true, force: true });
   });
