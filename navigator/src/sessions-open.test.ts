@@ -18,8 +18,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import vm from "node:vm";
-import type { Browser, BrowserContext, Page } from "playwright-core";
+import type { Browser, BrowserContext, Download, Page } from "playwright-core";
+import { errors as playwrightErrors } from "playwright-core";
 import { ArtifactStore } from "./artifact-store";
 import type { EditableContentRequest } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
@@ -1689,6 +1691,14 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     onMouseClick?: (x: number, y: number) => void;
     /** When set, page.mouse.click throws this raw (unsanitized) error. */
     mouseClickError?: Error;
+    /** When set, page.goto rejects with this error (after onGoto ran). */
+    gotoError?: Error;
+    /** Hook run INSIDE page.goto before it resolves/rejects. */
+    onGoto?: () => void;
+    /** Playwright-style event handlers, wired through page.on/off. */
+    handlers?: Record<string, Array<(arg: unknown) => void>>;
+    /** The fake main frame (assigned by makeStateFakeBrowser); response events must carry it. */
+    mainFrame?: unknown;
   }
 
   function makeStateFakeBrowser(state: FakePageState): Browser {
@@ -1747,11 +1757,26 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
       pressSequentially: async () => state.onAction?.("type"),
       press: async () => state.onAction?.("press"),
     });
+    const handlers: Record<string, Array<(arg: unknown) => void>> = {};
+    state.handlers = handlers;
+    state.mainFrame = frame;
     const page = {
       frames: () => [frame],
+      mainFrame: () => frame,
       locator: (selector: string) => locatorStub(selector),
       goto: async (url: string) => {
+        state.onGoto?.();
+        if (state.gotoError !== undefined) throw state.gotoError;
         state.url = url;
+        return null;
+      },
+      on: (event: string, cb: (arg: unknown) => void) => {
+        const list = handlers[event] ?? [];
+        list.push(cb);
+        handlers[event] = list;
+      },
+      off: (event: string, cb: (arg: unknown) => void) => {
+        handlers[event] = (handlers[event] ?? []).filter((h) => h !== cb);
       },
       url: () => state.url,
       title: async () => state.title,
@@ -1790,6 +1815,44 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
       newContext: async () => context,
       close: async () => {},
     } as unknown as Browser;
+  }
+
+  /** Fire a Playwright-style event ("response" / "download") on the fake page. */
+  function fireStateEvent(state: FakePageState, event: string, arg: unknown): void {
+    for (const cb of state.handlers?.[event] ?? []) cb(arg);
+  }
+
+  /** A fake main-frame navigation "response" event payload. */
+  function fakeNavigationResponse(
+    state: FakePageState,
+    init: { status: number; url: string; headers?: Record<string, string> },
+  ): unknown {
+    return {
+      url: () => init.url,
+      status: () => init.status,
+      headers: () => init.headers ?? {},
+      request: () => ({ isNavigationRequest: () => true }),
+      frame: () => state.mainFrame,
+    };
+  }
+
+  /** A fake Playwright Download whose ingestion stores `init.data`. */
+  function makeStateFakeDownload(init: {
+    suggestedFilename: string;
+    data: Buffer;
+    url: string;
+    deleted: boolean;
+  }): Download {
+    return {
+      suggestedFilename: () => init.suggestedFilename,
+      url: () => init.url,
+      createReadStream: async () => Readable.from([init.data]),
+      failure: async () => null,
+      cancel: async () => {},
+      delete: async () => {
+        init.deleted = true;
+      },
+    } as unknown as Download;
   }
 
   test("act returns the post-action state {url, title, urlChanged}", async () => {
@@ -2057,6 +2120,197 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     try {
       const result = await navigate(SESSION, "https://example.com/");
       expect(result.challenge).toEqual({ detected: false, kind: null });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Browser-error branches (F23 adapter consumption, ticket 10332)
+  //
+  // page.goto rejects with a pinned engine string (the pinned browser
+  // build's version quirks — see browser-error-adapter.ts) and the test
+  // asserts the adapter-classified outcome. The strings appear only as
+  // rejection inputs, never as surfaced messages.
+  // -------------------------------------------------------------------------
+
+  test("F23 proxy_forbidden: goto rejecting with NS_ERROR_PROXY_FORBIDDEN maps to not_allowed", async () => {
+    const state: FakePageState = { url: "https://example.com/", title: "Fake" };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      state.gotoError = new Error("NS_ERROR_PROXY_FORBIDDEN: CONNECT refused by egress policy");
+      const err = await navigate(SESSION, "https://example.com/").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("not_allowed");
+      expect((err as Error).message).toBe("navigation blocked by egress policy");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("F23 empty_http_error: a captured 5xx with NS_ERROR_NET_EMPTY_RESPONSE resolves with the status", async () => {
+    const state: FakePageState = { url: "https://example.com/", title: "Fake" };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      state.gotoError = new Error("goto: NS_ERROR_NET_EMPTY_RESPONSE");
+      state.onGoto = () =>
+        fireStateEvent(
+          state,
+          "response",
+          fakeNavigationResponse(state, { status: 500, url: "https://example.com/err" }),
+        );
+      const result = await navigate(SESSION, "https://example.com/err");
+      expect(result.httpStatus).toBe(500);
+      expect(result.url).toBe("https://example.com/err");
+      expect(result.download).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("F23 attachment_aborted: a captured 404 attachment with NS_BINDING_ABORTED resolves with no download", async () => {
+    const state: FakePageState = { url: "https://example.com/", title: "Fake" };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      state.gotoError = new Error("goto: NS_BINDING_ABORTED");
+      state.onGoto = () =>
+        fireStateEvent(
+          state,
+          "response",
+          fakeNavigationResponse(state, {
+            status: 404,
+            url: "https://example.com/missing.bin",
+            headers: { "content-disposition": 'attachment; filename="missing.bin"' },
+          }),
+        );
+      const result = await navigate(SESSION, "https://example.com/missing.bin");
+      expect(result.httpStatus).toBe(404);
+      expect(result.url).toBe("https://example.com/missing.bin");
+      expect(result.download).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("F23 download_starting: 'Download is starting' resolves with the descriptor and the Download URL", async () => {
+    const state: FakePageState = { url: "https://example.com/", title: "Fake" };
+    const dl = {
+      suggestedFilename: "report.pdf",
+      data: Buffer.from("file-bytes-0123"),
+      url: "https://example.com/report.pdf",
+      deleted: false,
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      state.gotoError = new Error("Page.navigate failed: Download is starting");
+      state.onGoto = () => fireStateEvent(state, "download", makeStateFakeDownload(dl));
+      const result = await navigate(SESSION, "https://example.com/report.pdf");
+      expect(result.download).toBeDefined();
+      expect(result.download?.filename).toBe("report.pdf");
+      expect(result.download?.byteLength).toBe("file-bytes-0123".length);
+      // URL precedence without a captured response: the Download's own URL
+      // (set at event time), not the previous page URL.
+      expect(result.url).toBe("https://example.com/report.pdf");
+      // The Playwright temp file never outlives the ingestion.
+      expect(dl.deleted).toBe(true);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("F23 download_starting: the captured response URL wins the URL precedence", async () => {
+    const state: FakePageState = { url: "https://example.com/", title: "Fake" };
+    const dl = {
+      suggestedFilename: "report.pdf",
+      data: Buffer.from("file-bytes-0123"),
+      url: "https://example.com/download-url.pdf",
+      deleted: false,
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      state.gotoError = new Error("Page.navigate failed: Download is starting");
+      state.onGoto = () => {
+        fireStateEvent(
+          state,
+          "response",
+          fakeNavigationResponse(state, {
+            status: 200,
+            url: "https://example.com/captured-url.pdf",
+            headers: { "content-disposition": 'attachment; filename="report.pdf"' },
+          }),
+        );
+        fireStateEvent(state, "download", makeStateFakeDownload(dl));
+      };
+      const result = await navigate(SESSION, "https://example.com/requested-url.pdf");
+      // capturedNavigation.url ?? downloadWaiter.downloadUrl ?? url — the
+      // captured response URL wins over both the Download URL and the
+      // requested URL.
+      expect(result.url).toBe("https://example.com/captured-url.pdf");
+      expect(result.httpStatus).toBe(200);
+      expect(result.download?.filename).toBe("report.pdf");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("F23 unknown: an unrecognized rejection throws the sanitized generic error", async () => {
+    const state: FakePageState = { url: "https://example.com/", title: "Fake" };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      // A raw engine error can echo page content — it must never surface.
+      state.gotoError = new Error("NS_ERROR_FAILURE: secret content MARKER-77ab leaked");
+      const err = await navigate(SESSION, "https://example.com/").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBeUndefined();
+      expect((err as Error).message).toBe("navigation failed");
+      expect(String(err)).not.toContain("MARKER-77ab");
+      expect(String(err)).not.toContain("NS_ERROR_FAILURE");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("F23 timeout classification: a typed Playwright TimeoutError maps to act_timeout", async () => {
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      mouseClickError: new playwrightErrors.TimeoutError("Timeout 30000ms exceeded."),
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const err = await act(SESSION, { action: "click_at", x: 5, y: 5 }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("act_timeout");
+      expect((err as Error).message).toBe("action click_at timed out");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("F23 timeout classification: a mocked TimeoutError-name error maps to act_timeout (fallback)", async () => {
+    // Cross-realm/mocked errors fail the typed instanceof check but keep
+    // Playwright's timeout name — the documented fallback classifies them.
+    const timeoutShaped = new Error("wait for selector failed");
+    timeoutShaped.name = "TimeoutError";
+    const state: FakePageState = {
+      url: "https://example.com/",
+      title: "T",
+      mouseClickError: timeoutShaped,
+    };
+    configureBrowserLaunch({ launcher: async () => makeStateFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      const err = await act(SESSION, { action: "click_at", x: 5, y: 5 }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("act_timeout");
+      expect((err as Error).message).toBe("action click_at timed out");
     } finally {
       await closeSession(SESSION);
     }
