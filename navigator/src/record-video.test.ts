@@ -23,19 +23,36 @@ import type { Browser, BrowserContext, Page } from "playwright-core";
 import { ArtifactStore } from "./artifact-store";
 import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
-import {
-  closeSession,
-  configureBrowserLaunch,
-  ffmpegAvailable,
-  fillSecret,
-  killAll,
-  NavigatorError,
-  openSession,
-  revokeStaleHubSessions,
-  sessionCount,
-  setArtifactStore,
-  setEgressIngress,
-} from "./sessions";
+import { SessionService } from "./session-service";
+import { ffmpegAvailable, NavigatorError } from "./sessions";
+
+// ---------------------------------------------------------------------------
+// SessionService wiring (ticket 6f274): the stateful session operations are
+// bound instance properties of a constructor-injected SessionService; the
+// control API server below is started against the SAME instance.
+// ---------------------------------------------------------------------------
+
+let service: SessionService;
+let closeSession: SessionService["closeSession"];
+let configureBrowserLaunch: SessionService["configureBrowserLaunch"];
+let fillSecret: SessionService["fillSecret"];
+let killAll: SessionService["killAll"];
+let openSession: SessionService["openSession"];
+let revokeStaleHubSessions: SessionService["revokeStaleHubSessions"];
+let sessionCount: SessionService["sessionCount"];
+
+function useService(next: SessionService): void {
+  service = next;
+  ({
+    closeSession,
+    configureBrowserLaunch,
+    fillSecret,
+    killAll,
+    openSession,
+    revokeStaleHubSessions,
+    sessionCount,
+  } = next);
+}
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -245,9 +262,10 @@ beforeAll(async () => {
     artifacts: store,
   });
   ingressPort = await ingress.start();
-  setEgressIngress(ingress);
-  setArtifactStore(store);
-  control = startControlApi({ port: 0, token: CONTROL_TOKEN });
+  useService(
+    new SessionService({ egressIngress: ingress, artifactStore: store, profileStore: null }),
+  );
+  control = startControlApi({ port: 0, token: CONTROL_TOKEN, service });
   controlBase = `http://127.0.0.1:${control.port}`;
 });
 
@@ -260,8 +278,6 @@ afterEach(async () => {
 afterAll(async () => {
   if (savedPwBrowsersPath === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
   else process.env.PLAYWRIGHT_BROWSERS_PATH = savedPwBrowsersPath;
-  setEgressIngress(null);
-  setArtifactStore(null);
   store.wipeAll();
   await ingress.stop().catch(() => {});
   await control.stop(true);

@@ -5,16 +5,8 @@ import { envControlHost, envControlToken, envOptionalPath, envPort } from "./env
 import { resolveNavigatorKnobEnv } from "./env-knobs";
 import { startPidsGauge } from "./pids-gauge";
 import { ProfileStore } from "./profile-store";
-import {
-  CAMOUCAT_ENTRY,
-  configureBrowserLaunch,
-  killAll,
-  logLine,
-  revokeStaleHubSessions,
-  setArtifactStore,
-  setEgressIngress,
-  setProfileStore,
-} from "./sessions";
+import { SessionService } from "./session-service";
+import { CAMOUCAT_ENTRY, logLine } from "./sessions";
 
 /**
  * Navigator entry point. Env (AGENTS.md: structured env input goes
@@ -76,12 +68,10 @@ if (token === null) {
 // Browser child launch configuration. The entrypoint exports these when
 // it prepares the uid-split wrapper; local development leaves them unset and
 // the launcher uses its default executable with the scrubbed allowlist env.
+// Applied to the SessionService below (after construction) — nothing reads
+// the launch config before the first openSession.
 const browserExecutablePath = envOptionalPath(process.env.NAVIGATOR_BROWSER_EXECUTABLE_PATH);
 const browserHome = envOptionalPath(process.env.NAVIGATOR_BROWSER_HOME);
-configureBrowserLaunch({
-  ...(browserExecutablePath !== undefined ? { executablePath: browserExecutablePath } : {}),
-  ...(browserHome !== undefined ? { home: browserHome } : {}),
-});
 
 const port = envPort(process.env.NAVIGATOR_PORT, 9300);
 // Bind the control API to the configured address only (compose pins the
@@ -134,9 +124,11 @@ if (ingressKeyPath === undefined || ingressCertPath === undefined) {
   process.exit(1);
 }
 
-// Startup order: the ingress binds and is wired into sessions.ts
-// (setEgressIngress) BEFORE the control API server starts, so /health can
-// never answer 200 while the ingress is unconfigured. openSession already
+// Startup order: the ingress binds BEFORE the control API server starts, so
+// /health can never answer 200 while the ingress is unconfigured. The
+// SessionService is constructed only after the ingress is live and the
+// ProfileStore init has settled (below), so every injected dependency is
+// final before the control API serves its first request. openSession already
 // refuses to run without an ingress (fail-closed), so this ordering makes
 // the whole surface consistent from the first request the control API serves.
 // Session-scoped RAM artifact store for binary media (screenshots + recordVideo
@@ -161,8 +153,6 @@ try {
   logLine({ event: "navigator.start.failed", error: "egress ingress bind failed" });
   process.exit(1);
 }
-setEgressIngress(ingress);
-setArtifactStore(artifactStore);
 
 // --- Persistent browser profiles (Phase 1) -----------------------------------
 // NAVIGATOR_PROFILES_DIR points at the dedicated persistent volume (compose:
@@ -179,11 +169,12 @@ setArtifactStore(artifactStore);
 // call additionally removes orphaned saved profiles.
 const profilesDir = envOptionalPath(process.env.NAVIGATOR_PROFILES_DIR);
 const browserVersion = envOptionalPath(process.env.NAVIGATOR_BROWSER_VERSION) ?? "";
+let profileStore: ProfileStore | null = null;
 if (profilesDir !== undefined) {
   try {
     const store = new ProfileStore({ rootDir: profilesDir, browserVersion, log: logLine });
     store.wipeStaging();
-    setProfileStore(store);
+    profileStore = store;
     logLine({ event: "navigator.profiles_enabled", rootDir: profilesDir });
   } catch (err) {
     // Fail closed: a profile volume that cannot be initialized disables
@@ -195,6 +186,21 @@ if (profilesDir !== undefined) {
     });
   }
 }
+
+// --- Session service (constructor-injected, ticket 6f274) -------------------
+// Owns the mutable session/in-flight/recording/media registries and the
+// injected egress ingress / artifact store / profile store. Constructed only
+// now — after the ingress is live and the ProfileStore init has settled — so
+// every dependency is final before the control API serves its first request.
+const service = new SessionService({
+  egressIngress: ingress,
+  artifactStore,
+  profileStore,
+});
+service.configureBrowserLaunch({
+  ...(browserExecutablePath !== undefined ? { executablePath: browserExecutablePath } : {}),
+  ...(browserHome !== undefined ? { home: browserHome } : {}),
+});
 
 function startOrExit(
   portNumber: number,
@@ -208,6 +214,7 @@ function startOrExit(
       port: portNumber,
       token: controlToken,
       hostname: host,
+      service,
       ...(keyPath !== undefined ? { tlsKeyPath: keyPath } : {}),
       ...(certPath !== undefined ? { tlsCertPath: certPath } : {}),
       // Hub-startup stale-session revoke — browser sessions plus ingress
@@ -215,7 +222,7 @@ function startOrExit(
       // one. The ingress is already constructed and started at this point,
       // so the closure captures it directly (no late-bound reference).
       onRevokeStale: async (hubBootId: string) => {
-        const sessionsClosed = await revokeStaleHubSessions(hubBootId);
+        const sessionsClosed = await service.revokeStaleHubSessions(hubBootId);
         const ingressRevoked = ingress.revokeStaleSessions(hubBootId);
         return sessionsClosed + ingressRevoked;
       },
@@ -251,7 +258,7 @@ const shutdown = (signal: string): void => {
   shuttingDown = true;
   logLine({ event: "navigator.shutdown", signal });
   void (async () => {
-    // Shutdown order mirrors teardownSession in sessions.ts and cannot
+    // Shutdown order mirrors teardownSession in session-service.ts and cannot
     // deadlock: stop the control API first so no new request races the
     // shutdown, then stop the ingress — ingress.stop() revokes every
     // session, killing the READY pools and the active streams the
@@ -259,14 +266,12 @@ const shutdown = (signal: string): void => {
     // killAll() waits on the proxy/context/browser closes. With every
     // stream already dead, those closes cannot block on an active CONNECT
     // tunnel, and each wait inside killAll is bounded regardless. The
-    // ingress revokes inside killAll's per-session teardown become no-ops
-    // against the stopped ingress (setEgressIngress(null) makes that
-    // explicit).
+    // ingress revokes inside killAll's per-session teardown are no-ops
+    // against the stopped ingress (its session registry is already empty).
     server.stop();
     stopPidsGauge();
     await ingress.stop().catch(() => {});
-    setEgressIngress(null);
-    await killAll().catch(() => {});
+    await service.killAll().catch(() => {});
     process.exit(0);
   })();
 };

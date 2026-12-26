@@ -17,22 +17,42 @@ import type { Browser, BrowserContext, Page } from "playwright-core";
 import { ArtifactStore } from "./artifact-store";
 import { EgressIngress } from "./egress-ingress";
 import { ProfileStore } from "./profile-store";
+import { SessionService } from "./session-service";
 import {
   type CamoucatLaunchOptions,
-  closeSession,
-  configureBrowserLaunch,
-  deleteSavedProfile,
-  gcSavedProfiles,
   HUMANIZE_SETTINGS,
-  killAll,
   NavigatorError,
-  openSession,
-  sessionCount,
-  setArtifactStore,
-  setEgressIngress,
   setProfileFlushGraceMsForTest,
-  setProfileStore,
 } from "./sessions";
+
+// ---------------------------------------------------------------------------
+// SessionService wiring (ticket 6f274): the stateful session operations are
+// bound instance properties of a constructor-injected SessionService. The
+// file default service carries the live ingress + artifact store; each test
+// re-points the shared bindings to a fresh service with its own ProfileStore
+// (beforeEach) via useService().
+// ---------------------------------------------------------------------------
+
+let defaultService: SessionService;
+let closeSession: SessionService["closeSession"];
+let configureBrowserLaunch: SessionService["configureBrowserLaunch"];
+let deleteSavedProfile: SessionService["deleteSavedProfile"];
+let gcSavedProfiles: SessionService["gcSavedProfiles"];
+let killAll: SessionService["killAll"];
+let openSession: SessionService["openSession"];
+let sessionCount: SessionService["sessionCount"];
+
+function useService(next: SessionService): void {
+  ({
+    closeSession,
+    configureBrowserLaunch,
+    deleteSavedProfile,
+    gcSavedProfiles,
+    killAll,
+    openSession,
+    sessionCount,
+  } = next);
+}
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -86,10 +106,14 @@ beforeAll(async () => {
     tlsCertPath: join(dir, "ingress.crt"),
   });
   await ingress.start();
-  setEgressIngress(ingress);
   artifactStore = new ArtifactStore({ log: () => {} });
   ingress.setArtifacts(artifactStore);
-  setArtifactStore(artifactStore);
+  defaultService = new SessionService({
+    egressIngress: ingress,
+    artifactStore,
+    profileStore: null,
+  });
+  useService(defaultService);
 });
 
 beforeEach(() => {
@@ -101,7 +125,7 @@ beforeEach(() => {
     browserVersion: "test-browser-1",
     generateFingerprint: () => FAKE_FINGERPRINT,
   });
-  setProfileStore(store);
+  useService(new SessionService({ egressIngress: ingress, artifactStore, profileStore: store }));
   // The production flush grace (6 s, round-4 finding 1) would slow every
   // save-path close past the test timeout; existing tests run with the grace
   // disabled and the dedicated grace tests set their own short override.
@@ -111,15 +135,12 @@ beforeEach(() => {
 afterEach(async () => {
   await killAll().catch(() => {});
   configureBrowserLaunch({});
-  setProfileStore(null);
+  useService(defaultService);
   setProfileFlushGraceMsForTest(null);
   rmSync(profilesDir, { recursive: true, force: true });
 });
 
 afterAll(async () => {
-  setEgressIngress(null);
-  setArtifactStore(null);
-  setProfileStore(null);
   artifactStore.wipeAll();
   await ingress.stop().catch(() => {});
   rmSync(dir, { recursive: true, force: true });
@@ -235,7 +256,7 @@ function stagingDir(sessionId: string): string {
 
 describe("persistent profile open (Phase 1)", () => {
   test("a profile open without a configured store fails closed with profile_storage_disabled", async () => {
-    setProfileStore(null);
+    useService(new SessionService({ egressIngress: ingress, artifactStore, profileStore: null }));
     const controls: FakeControls = { browserClosed: false, contextClosed: false };
     captureLaunch(controls);
     await expect(openSession(openInput({ profileId: PROFILE_ID }))).rejects.toMatchObject({
@@ -583,7 +604,11 @@ describe("persistent profile restore (Phase 1)", () => {
       browserVersion: "test-browser-2",
       generateFingerprint: () => FAKE_FINGERPRINT,
     });
-    setProfileStore(upgraded);
+    // The prior session was already closed and committed; a fresh service
+    // with the upgraded store owns the restore attempt below.
+    useService(
+      new SessionService({ egressIngress: ingress, artifactStore, profileStore: upgraded }),
+    );
     await expect(
       openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID })),
     ).rejects.toMatchObject({ code: "profile_unrestorable" });

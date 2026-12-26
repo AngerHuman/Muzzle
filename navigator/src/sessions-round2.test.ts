@@ -25,21 +25,34 @@ import { join } from "node:path";
 import vm from "node:vm";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { EgressIngress } from "./egress-ingress";
+import { SessionService } from "./session-service";
 import {
-  act,
-  closeSession,
-  configureBrowserLaunch,
   DEFAULT_TYPE_BUDGET,
   FILL_ENABLED_WAIT_MS,
-  killAll,
   NavigatorError,
-  openSession,
-  sessionCount,
-  setEgressIngress,
   setFillEnabledWaitMsForTests,
   setTypeBudgetForTests,
-  snapshot,
 } from "./sessions";
+
+// ---------------------------------------------------------------------------
+// SessionService wiring (ticket 6f274): the stateful session operations are
+// bound instance properties of a constructor-injected SessionService; the
+// shared bindings below are re-pointed by useService() where a test needs a
+// differently-configured service.
+// ---------------------------------------------------------------------------
+
+let act: SessionService["act"];
+let closeSession: SessionService["closeSession"];
+let configureBrowserLaunch: SessionService["configureBrowserLaunch"];
+let killAll: SessionService["killAll"];
+let openSession: SessionService["openSession"];
+let sessionCount: SessionService["sessionCount"];
+let snapshot: SessionService["snapshot"];
+
+function useService(next: SessionService): void {
+  ({ act, closeSession, configureBrowserLaunch, killAll, openSession, sessionCount, snapshot } =
+    next);
+}
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -84,7 +97,9 @@ beforeAll(async () => {
     tlsCertPath: join(dir, "ingress.crt"),
   });
   await ingress.start();
-  setEgressIngress(ingress);
+  useService(
+    new SessionService({ egressIngress: ingress, artifactStore: null, profileStore: null }),
+  );
 });
 
 afterEach(async () => {
@@ -95,7 +110,6 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
-  setEgressIngress(null);
   await ingress.stop().catch(() => {});
   rmSync(dir, { recursive: true, force: true });
 });
