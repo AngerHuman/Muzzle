@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.9.10](https://github.com/AngerHuman/Muzzle/compare/v0.9.9...v0.9.10) (2026-12-26)
+
+
+### Bug Fixes
+
+* **browser:** gate new opens on periodic navigator health probe ([d5b6e11](https://github.com/AngerHuman/Muzzle/commit/d5b6e1100b96dda991b05c8ce2c99c0d935115f5))
+* **browser:** gate opens on navigator health and document close policy (F06) ([0920d30](https://github.com/AngerHuman/Muzzle/commit/0920d301fb89b350802f8bb2fac7a73a68753947))
+* **client:** per-method deadlines, late-answer handling and retry contract in TcpApi (F05) ([48b3b7f](https://github.com/AngerHuman/Muzzle/commit/48b3b7f80379716eae5cbcbc3b6e26eee42d5874))
+* **hub:** enforce per-method op deadlines with cancellation in ports-v2 (F05) ([7933762](https://github.com/AngerHuman/Muzzle/commit/79337621a522878938703bdc6b728ab4fa232aa6))
+* **hub:** order op_timeout send/mute before abort; clear stale mute on opId reuse (F05 review nits) ([62a8e3c](https://github.com/AngerHuman/Muzzle/commit/62a8e3c6d5b2bad12e8ca7dd67b0c5f707250d0f))
+
 ## [0.9.9](https://github.com/AngerHuman/Muzzle/compare/v0.9.8...v0.9.9) (2026-12-25)
 
 
