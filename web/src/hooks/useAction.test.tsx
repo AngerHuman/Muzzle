@@ -191,6 +191,33 @@ describe("useAction", () => {
     expect(read("pending")).toBe("false");
   });
 
+  test("singleFlight releases the lock after a rejected run", async () => {
+    const results: Array<boolean | null> = [];
+    let calls = 0;
+    render(
+      <Concurrent
+        singleFlight
+        results={results}
+        act={async () => {
+          calls += 1;
+          if (calls === 1) throw new ApiError("The exclave could not be deleted.", 409);
+          return true;
+        }}
+      />,
+    );
+
+    click("[data-action='run']");
+    await tick();
+    click("[data-action='run']");
+    await tick();
+
+    // The rejected first run resolved null; the lock was released, so the
+    // second click reached the action and succeeded.
+    expect(calls).toBe(2);
+    expect(results).toEqual([null, true]);
+    expect(read("pending")).toBe("false");
+  });
+
   test("runs still overlap when singleFlight is false", async () => {
     const gates: Array<() => void> = [];
     render(
