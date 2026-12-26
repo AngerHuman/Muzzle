@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.9.12](https://github.com/AngerHuman/Muzzle/compare/v0.9.11...v0.9.12) (2026-12-26)
+
+
+### Bug Fixes
+
+* **egress:** derive EgressManager pool counts from canonical registry ([f89b220](https://github.com/AngerHuman/Muzzle/commit/f89b22015736a6b64ab07efb95dbb34f922291a2))
+* **egress:** derive EgressManager pool counts from canonical registry ([999c289](https://github.com/AngerHuman/Muzzle/commit/999c289554c06ba2952a627b648e9b8148d5d8b3))
+* **navigator:** derive egress ingress connection counts from canonical registry ([3d9516f](https://github.com/AngerHuman/Muzzle/commit/3d9516f707e041c3887bb0e9c5f330019673edba))
+* **navigator:** derive egress ingress connection counts from canonical registry ([9df7803](https://github.com/AngerHuman/Muzzle/commit/9df780337ba3a306fb3c2b200d075fd760bf42c6))
+
 ## [0.9.11](https://github.com/AngerHuman/Muzzle/compare/v0.9.10...v0.9.11) (2026-12-26)
 
 
