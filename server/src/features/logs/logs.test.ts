@@ -91,6 +91,48 @@ describe("ops_log repository", () => {
     db.close();
   });
 
+  test("round-trips trafficTag independently of sourceId provenance", () => {
+    const db = makeDb();
+    // A browser.fill_secret-style row: external source provenance AND a
+    // harness tag ride the same row without overloading each other.
+    const tagged = insertOpLog(db, {
+      ts: "2026-01-01T00:00:01.000Z",
+      exclaveId: "ex_a",
+      sessionId: "s1",
+      method: "browser.fill_secret",
+      params: { sessionId: "s1", secretKey: "media_key" },
+      status: "ok",
+      sourceId: "src_1",
+      trafficTag: "harness",
+    });
+    expect(tagged.trafficTag).toBe("harness");
+    expect(tagged.sourceId).toBe("src_1");
+
+    // An untagged real-agent row reads back null, not undefined.
+    const untagged = insertOpLog(db, {
+      ts: "2026-01-01T00:00:02.000Z",
+      exclaveId: "ex_a",
+      method: "secrets.list",
+      status: "ok",
+    });
+    expect(untagged.trafficTag).toBeNull();
+    expect(untagged.sourceId).toBeNull();
+
+    // The list read (REST page / live tail shape) carries both fields.
+    const rows = listOpLogs(db);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.trafficTag).toBeNull(); // newest first
+    expect(rows[1]?.trafficTag).toBe("harness");
+    expect(rows[1]?.sourceId).toBe("src_1");
+
+    // The stored columns themselves, not just the mapped record.
+    const raw = db
+      .query("SELECT source_id, traffic_tag FROM ops_log WHERE id = ?")
+      .get(tagged.id) as { source_id: string | null; traffic_tag: string | null };
+    expect(raw).toEqual({ source_id: "src_1", traffic_tag: "harness" });
+    db.close();
+  });
+
   test("caps method to OPS_METHOD_CHARS so agent text cannot ride every poll", () => {
     const db = makeDb();
     insertOpLog(db, {

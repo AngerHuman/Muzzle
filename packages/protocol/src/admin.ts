@@ -130,6 +130,30 @@ export const OPS_LOG_RETENTION_DAYS = 30;
 export const OPS_LOG_MAX_ROWS_PER_EXCLAVE = 250_000;
 /** Stored cap for one `params` blob, in bytes: longer payloads keep their head. */
 export const OPS_PARAMS_BYTES = 4_096;
+
+/**
+ * The closed set of `ops_log.traffic_tag` values a client may advertise
+ * (0.9.13): harness/regression/latency/soak/e2e/test traffic is tagged so it
+ * can be filtered out of product metrics; anything else stays untagged.
+ * Mirrored by the client's `MUZZLE_TRAFFIC_TAG` env DTO and the Hub's HELLO
+ * capability parse — one whitelist, both ends.
+ */
+export const TRAFFIC_TAG_VALUES = [
+  "harness",
+  "regression",
+  "latency",
+  "soak",
+  "e2e",
+  "test",
+] as const;
+export type TrafficTag = (typeof TRAFFIC_TAG_VALUES)[number];
+
+/**
+ * The HELLO capability token prefix that carries the traffic tag
+ * (`traffic_tag:<value>`). Older clients omit the token (the Hub reads null);
+ * older Hubs ignore the unknown token — wire-compatible, no version bump.
+ */
+export const TRAFFIC_TAG_CAPABILITY_PREFIX = "traffic_tag:";
 /**
  * The admin WS frame cap, in bytes: events larger than this are dropped by
  * `broadcast` instead of failing the send, and inbound frames above it get a
@@ -159,6 +183,13 @@ export interface OpLogEntry {
   durationMs: number;
   /** The source an op touched, when the op came from an external secret. */
   sourceId: string | null;
+  /**
+   * The traffic tag the exclave advertised in its HELLO (`traffic_tag:<value>`,
+   * 0.9.13): set for harness/regression/latency/soak/e2e/test traffic, null
+   * for a real agent. Optional so older admin/log consumers that never read
+   * it keep working; independent of `sourceId` (secret_sources provenance).
+   */
+  trafficTag?: string | null;
 }
 
 // --- secrets -------------------------------------------------------------------------------

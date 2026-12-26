@@ -26,6 +26,7 @@ interface OpLogRow {
   error_code: string | null;
   duration_ms: number;
   source_id: string | null;
+  traffic_tag: string | null;
   exclave_name: string | null;
 }
 
@@ -52,6 +53,8 @@ export interface NewOpLog {
   errorCode?: string | null;
   durationMs?: number;
   sourceId?: string | null;
+  /** Harness/test tag from the peer's HELLO; null for a real agent. */
+  trafficTag?: string | null;
 }
 
 const OPS_LOG_RETENTION_MS = OPS_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
@@ -62,6 +65,7 @@ export const OPS_METHOD_CHARS = 64;
 const OPS_LOG_SELECT = `
   SELECT l.id, l.ts, l.exclave_id, l.session_id, l.op_id, l.method, l.params,
          l.params_truncated, l.status, l.error_code, l.duration_ms, l.source_id,
+         l.traffic_tag,
          c.name AS exclave_name
   FROM ops_log l
   LEFT JOIN exclaves c ON c.id = l.exclave_id
@@ -114,8 +118,8 @@ export function insertOpLog(db: Database, entry: NewOpLog): OpLogRecord {
     .query(
       `INSERT INTO ops_log
       (ts, exclave_id, session_id, op_id, method, params, params_truncated,
-       status, error_code, duration_ms, source_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       status, error_code, duration_ms, source_id, traffic_tag)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       entry.ts,
@@ -129,6 +133,7 @@ export function insertOpLog(db: Database, entry: NewOpLog): OpLogRecord {
       entry.errorCode ?? null,
       entry.durationMs ?? 0,
       entry.sourceId ?? null,
+      entry.trafficTag ?? null,
     );
 
   const id = Number(result.lastInsertRowid);
@@ -150,6 +155,7 @@ export function insertOpLog(db: Database, entry: NewOpLog): OpLogRecord {
       errorCode: entry.errorCode ?? null,
       durationMs: entry.durationMs ?? 0,
       sourceId: entry.sourceId ?? null,
+      trafficTag: entry.trafficTag ?? null,
     }
   );
 }
@@ -224,6 +230,7 @@ export function toOpLogRecord(row: OpLogRow): OpLogRecord {
     errorCode: row.error_code,
     durationMs: row.duration_ms,
     sourceId: row.source_id,
+    trafficTag: row.traffic_tag,
   };
 }
 

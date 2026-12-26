@@ -13,6 +13,9 @@ import { dirname } from "node:path";
  * insert; `method` is capped to 64 characters for the same reason. `exclave_id`
  * deliberately has no foreign key so history outlives exclave deletion; the
  * reader LEFT JOINs for the name and falls back to "deleted exclave".
+ * `source_id` is external secret_sources provenance only; `traffic_tag`
+ * (0.9.13) marks harness/test traffic advertised via the HELLO
+ * `traffic_tag:<value>` capability, so the two never overload each other.
  */
 const OPS_LOG_SCHEMA = `
 CREATE TABLE IF NOT EXISTS ops_log (
@@ -27,7 +30,8 @@ CREATE TABLE IF NOT EXISTS ops_log (
   status TEXT NOT NULL CHECK (status IN ('ok','err')),
   error_code TEXT,
   duration_ms INTEGER NOT NULL DEFAULT 0,
-  source_id TEXT
+  source_id TEXT,
+  traffic_tag TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ops_log_ts ON ops_log(ts);
 CREATE INDEX IF NOT EXISTS idx_ops_log_exclave_id ON ops_log(exclave_id, id DESC);
@@ -427,11 +431,14 @@ const OPS_LOG_COLUMNS_BASE = [
   "duration_ms",
 ].join(",");
 
-const OPS_LOG_COLUMNS = `${OPS_LOG_COLUMNS_BASE},source_id`;
+const OPS_LOG_COLUMNS_WITH_SOURCE = `${OPS_LOG_COLUMNS_BASE},source_id`;
+
+const OPS_LOG_COLUMNS = `${OPS_LOG_COLUMNS_WITH_SOURCE},traffic_tag`;
 
 /**
- * Brings `ops_log` to the current layout: adds `source_id` in place for
- * pre-adapter databases, or drops and recreates an incompatible stale layout.
+ * Brings `ops_log` to the current layout: adds `source_id` and/or
+ * `traffic_tag` in place for older databases (rows preserved), or drops and
+ * recreates an incompatible stale layout.
  */
 function migrateOpsLogTable(db: Database): void {
   if (!tableNames(db).has("ops_log")) return;
@@ -439,6 +446,11 @@ function migrateOpsLogTable(db: Database): void {
   if (current === OPS_LOG_COLUMNS) return;
   if (current === OPS_LOG_COLUMNS_BASE) {
     db.exec("ALTER TABLE ops_log ADD COLUMN source_id TEXT;");
+    db.exec("ALTER TABLE ops_log ADD COLUMN traffic_tag TEXT;");
+    return;
+  }
+  if (current === OPS_LOG_COLUMNS_WITH_SOURCE) {
+    db.exec("ALTER TABLE ops_log ADD COLUMN traffic_tag TEXT;");
     return;
   }
   db.exec("DROP TABLE ops_log;");

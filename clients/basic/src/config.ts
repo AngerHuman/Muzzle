@@ -1,3 +1,4 @@
+import { TRAFFIC_TAG_CAPABILITY_PREFIX, TRAFFIC_TAG_VALUES } from "@muzzle/protocol/admin";
 import {
   DEFAULT_EXECD_SOCKET_PATH,
   DEFAULT_EXECD_VERSION_ALLOWED,
@@ -8,6 +9,7 @@ import { parseServerCertPins } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
   IsBlankAsAbsent,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsString,
@@ -109,6 +111,38 @@ export function normalizeExecdVersionAllowed(raw: string | undefined): string {
     return DEFAULT_EXECD_VERSION_ALLOWED;
   }
   return result.value.value ?? DEFAULT_EXECD_VERSION_ALLOWED;
+}
+
+/**
+ * `MUZZLE_TRAFFIC_TAG` (0.9.13): an optional closed-whitelist tag marking this
+ * binary's traffic as harness/regression/latency/soak/e2e/test, so the Hub can
+ * filter it out of product metrics through `ops_log.traffic_tag`. Blank or
+ * absent reads as untagged (a real agent); an unknown value is ignored —
+ * never emitted — so a typo cannot smuggle arbitrary text onto the wire.
+ * Unlike the `MUZZLE_EMBED_*` build variables this is a plain runtime env
+ * read: a harness sets it at launch, not at build time.
+ */
+class TrafficTagEnvDto extends Validator {
+  @IsIn(TRAFFIC_TAG_VALUES, {
+    message: (args) => `is not a whitelisted traffic tag (${JSON.stringify(args.value)})`,
+  })
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: string;
+}
+
+/**
+ * The HELLO capability token for the env's traffic tag (`traffic_tag:<value>`),
+ * or null when `MUZZLE_TRAFFIC_TAG` is absent, blank or not whitelisted. The
+ * token rides the same HELLO capabilities list as `browser_direct_media_v1`;
+ * older Hubs ignore the unknown token and older clients omit it — both directions
+ * stay wire-compatible with no protocol version bump.
+ */
+export function trafficTagCapabilityFromEnv(env: NodeJS.ProcessEnv = process.env): string | null {
+  const result = TrafficTagEnvDto.validate({ value: env.MUZZLE_TRAFFIC_TAG });
+  const tag = result.ok ? result.value.value : undefined;
+  return tag === undefined ? null : `${TRAFFIC_TAG_CAPABILITY_PREFIX}${tag}`;
 }
 
 // --- config DTOs (AGENTS.md: env/build-var parsing goes through

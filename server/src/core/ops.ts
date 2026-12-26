@@ -118,6 +118,13 @@ export interface OpAuditContext {
   readonly outcome: OpOutcome;
   /** Monotonic op start (`performance.now()`), for duration math. */
   readonly startedAt: number;
+  /**
+   * The traffic tag the peer advertised in its HELLO (`traffic_tag:<value>`,
+   * 0.9.13), null when the token was absent or not whitelisted. Recorded
+   * alongside every row of this op; independent of `outcome.sourceId`
+   * (external secret_sources provenance) — the two never overload each other.
+   */
+  readonly trafficTag?: string | null;
 }
 
 /** Session-end notification: close, supersede, evict or shutdown. */

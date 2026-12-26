@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createSelfSignedEd25519Cert } from "@muzzle/protocol/x509";
-import { getConfig, inspectServerCertsEnv, normalizeExecdVersionAllowed } from "./config";
+import {
+  getConfig,
+  inspectServerCertsEnv,
+  normalizeExecdVersionAllowed,
+  trafficTagCapabilityFromEnv,
+} from "./config";
 
 const ENV_KEYS = [
   "BASE_URL",
@@ -22,6 +27,7 @@ const ENV_KEYS = [
   "MUZZLE_EMBED_EXECD_VERSION_ALLOWED",
   "MUZZLE_EMBED_VERSION",
   "MUZZLE_VERSION",
+  "MUZZLE_TRAFFIC_TAG",
 ] as const;
 
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -432,5 +438,35 @@ describe("inspectServerCertsEnv", () => {
       "entry 2 is not a parseable X.509 certificate",
     );
     expect(inspectServerCertsEnv(raw).certs).toBeUndefined();
+  });
+});
+
+describe("trafficTagCapabilityFromEnv", () => {
+  test("every whitelisted value emits its HELLO capability token", () => {
+    for (const tag of ["harness", "regression", "latency", "soak", "e2e", "test"]) {
+      expect(trafficTagCapabilityFromEnv({ MUZZLE_TRAFFIC_TAG: tag })).toBe(`traffic_tag:${tag}`);
+    }
+  });
+
+  test("absent, blank and unknown values emit no token (never smuggled onto the wire)", () => {
+    expect(trafficTagCapabilityFromEnv({})).toBeNull();
+    expect(trafficTagCapabilityFromEnv({ MUZZLE_TRAFFIC_TAG: "" })).toBeNull();
+    expect(trafficTagCapabilityFromEnv({ MUZZLE_TRAFFIC_TAG: "   " })).toBeNull();
+    expect(trafficTagCapabilityFromEnv({ MUZZLE_TRAFFIC_TAG: "bogus" })).toBeNull();
+    // Case-sensitive whitelist: "Harness" is not "harness".
+    expect(trafficTagCapabilityFromEnv({ MUZZLE_TRAFFIC_TAG: "Harness" })).toBeNull();
+    // A token-shaped value is not a tag value.
+    expect(trafficTagCapabilityFromEnv({ MUZZLE_TRAFFIC_TAG: "traffic_tag:harness" })).toBeNull();
+  });
+
+  test("a padded whitelisted value is trimmed before the whitelist check", () => {
+    expect(trafficTagCapabilityFromEnv({ MUZZLE_TRAFFIC_TAG: " soak " })).toBe("traffic_tag:soak");
+  });
+
+  test("reads the process env by default", () => {
+    process.env.MUZZLE_TRAFFIC_TAG = "e2e";
+    expect(trafficTagCapabilityFromEnv()).toBe("traffic_tag:e2e");
+    delete process.env.MUZZLE_TRAFFIC_TAG;
+    expect(trafficTagCapabilityFromEnv()).toBeNull();
   });
 });
