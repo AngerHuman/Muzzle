@@ -13,11 +13,11 @@
  * Browser-dependent success paths (fillSecret/snapshot/screenshot against a
  * live page) are exercised by the compose e2e suite (e2e/browser.e2e.ts).
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Frame, Page } from "playwright-core";
+import type { Browser, BrowserContext, Frame, Page } from "playwright-core";
 import { BROWSER_ENV_ALLOWLIST } from "./browser-env";
 import { EgressIngress } from "./egress-ingress";
 import {
@@ -917,5 +917,270 @@ describe("remainingFlushGraceMs (SpeedUp Phase 2 idle-aware profile flush)", () 
 
   test("a zero grace always means no sleep", () => {
     expect(remainingFlushGraceMs(0, 1_000_000, 0)).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// navigate browser-error branches (F23 adapter consumption)
+//
+// Fake-launcher fixtures against a real loopback egress ingress (the same
+// openssl setup as the in-flight-open test above): page.goto rejects with a
+// pinned engine string and the test asserts the adapter-classified outcome —
+// the structured not_allowed mapping, the captured error-page successes, the
+// sanitized unknown failure, and the NavigatorError rethrow. The engine
+// strings are the pinned browser build's version quirks (see
+// browser-error-adapter.ts); they appear only as rejection inputs here,
+// never as surfaced messages.
+// ---------------------------------------------------------------------------
+
+describe.skipIf(!hasOpenssl)("navigate browser-error branches (F23 adapter)", () => {
+  const SESSION = "bs_f23-1";
+  const BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
+
+  let dir: string;
+  let ingress: EgressIngress;
+
+  interface FakeNavControls {
+    url: string;
+    title: string;
+    /** When set, page.goto rejects with this error (after onGoto ran). */
+    gotoError: Error | null;
+    /** Hook run INSIDE page.goto before it resolves/rejects. */
+    onGoto?: () => void;
+    handlers: Record<string, Array<(arg: unknown) => void>>;
+    /** The fake main frame; a navigation response event must carry it. */
+    mainFrame?: unknown;
+  }
+
+  function makeControls(): FakeNavControls {
+    return {
+      url: "https://example.com/",
+      title: "Fake",
+      gotoError: null,
+      handlers: {},
+    };
+  }
+
+  function makeFakeNavBrowser(controls: FakeNavControls): Browser {
+    const frame = {
+      evaluate: async () => ({ kind: null }), // no challenge markers
+      url: () => controls.url,
+      locator: () => ({}),
+    };
+    controls.mainFrame = frame;
+    const page = {
+      frames: () => [frame],
+      mainFrame: () => frame,
+      locator: () => ({ ariaSnapshot: async () => '- heading "Fake"' }),
+      evaluate: async () => true,
+      url: () => controls.url,
+      title: async () => controls.title,
+      goto: async (url: string) => {
+        controls.onGoto?.();
+        if (controls.gotoError !== null) throw controls.gotoError;
+        controls.url = url;
+        return null;
+      },
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+      on: (event: string, cb: (arg: unknown) => void) => {
+        const handlers = controls.handlers[event] ?? [];
+        handlers.push(cb);
+        controls.handlers[event] = handlers;
+      },
+      off: (event: string, cb: (arg: unknown) => void) => {
+        const handlers = controls.handlers[event] ?? [];
+        controls.handlers[event] = handlers.filter((h) => h !== cb);
+      },
+      close: async () => {},
+      isClosed: () => false,
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      pages: () => [page],
+      close: async () => {},
+    } as unknown as BrowserContext;
+    return {
+      newContext: async () => context,
+      close: async () => {},
+    } as unknown as Browser;
+  }
+
+  /** Fire a Playwright-style main-frame navigation "response" event. */
+  function fireNavigationResponse(
+    controls: FakeNavControls,
+    init: { status: number; url: string; headers?: Record<string, string> },
+  ): void {
+    const response = {
+      url: () => init.url,
+      status: () => init.status,
+      headers: () => init.headers ?? {},
+      request: () => ({ isNavigationRequest: () => true }),
+      frame: () => controls.mainFrame,
+    };
+    for (const cb of controls.handlers.response ?? []) cb(response);
+  }
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "muzzle-navigator-f23-"));
+    const result = Bun.spawnSync({
+      cmd: [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        "ingress.key",
+        "-out",
+        "ingress.crt",
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        "/CN=localhost",
+      ],
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(`openssl failed: ${result.stderr.toString()}`);
+    }
+    ingress = new EgressIngress({
+      host: "127.0.0.1",
+      port: 0,
+      tlsKeyPath: join(dir, "ingress.key"),
+      tlsCertPath: join(dir, "ingress.crt"),
+    });
+    await ingress.start();
+    setEgressIngress(ingress);
+  });
+
+  afterAll(async () => {
+    configureBrowserLaunch({});
+    setEgressIngress(null);
+    await ingress.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function openFakeSession(controls: FakeNavControls): Promise<void> {
+    configureBrowserLaunch({ launcher: async () => makeFakeNavBrowser(controls) });
+    await openSession({
+      sessionId: SESSION,
+      exclaveId: "ex_f23",
+      token: "a".repeat(64),
+      grantExpiresAt: Date.now() + 60_000,
+      hubBootId: BOOT_ID,
+    });
+  }
+
+  test("a proxy-forbidden rejection maps to the structured not_allowed NavigatorError", async () => {
+    const controls = makeControls();
+    await openFakeSession(controls);
+    try {
+      controls.gotoError = new Error(
+        "NS_ERROR_PROXY_FORBIDDEN: CONNECT refused by the egress policy",
+      );
+      const err = await navigate(SESSION, "https://example.com/").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("not_allowed");
+      expect((err as Error).message).toBe("navigation blocked by egress policy");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a captured 5xx empty-body rejection (Firefox) resolves as a successful error-page navigation", async () => {
+    const controls = makeControls();
+    await openFakeSession(controls);
+    try {
+      controls.gotoError = new Error("goto: NS_ERROR_NET_EMPTY_RESPONSE");
+      controls.onGoto = () =>
+        fireNavigationResponse(controls, { status: 500, url: "https://example.com/err" });
+      const result = await navigate(SESSION, "https://example.com/err");
+      expect(result.httpStatus).toBe(500);
+      expect(result.url).toBe("https://example.com/err");
+      expect(result.download).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a captured 4xx empty-body rejection (Chromium) resolves with the captured status", async () => {
+    const controls = makeControls();
+    await openFakeSession(controls);
+    try {
+      controls.gotoError = new Error("goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE");
+      controls.onGoto = () =>
+        fireNavigationResponse(controls, { status: 403, url: "https://example.com/denied" });
+      const result = await navigate(SESSION, "https://example.com/denied");
+      expect(result.httpStatus).toBe(403);
+      expect(result.url).toBe("https://example.com/denied");
+      expect(result.download).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a captured 404 attachment aborting goto resolves with httpStatus and no download (0.9.6)", async () => {
+    const controls = makeControls();
+    await openFakeSession(controls);
+    try {
+      controls.gotoError = new Error("goto: NS_BINDING_ABORTED");
+      controls.onGoto = () =>
+        fireNavigationResponse(controls, {
+          status: 404,
+          url: "https://example.com/missing.bin",
+          headers: { "content-disposition": 'attachment; filename="missing.bin"' },
+        });
+      const result = await navigate(SESSION, "https://example.com/missing.bin");
+      expect(result.httpStatus).toBe(404);
+      expect(result.url).toBe("https://example.com/missing.bin");
+      // No download event fired for the error attachment — no descriptor.
+      expect(result.download).toBeUndefined();
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an unknown rejection throws the sanitized generic error (no raw engine string leaks)", async () => {
+    const controls = makeControls();
+    await openFakeSession(controls);
+    try {
+      // A raw engine error can echo page content — it must never surface.
+      controls.gotoError = new Error("NS_ERROR_FAILURE: secret page content MARKER-9f27 leaked");
+      const err = await navigate(SESSION, "https://example.com/").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBeUndefined();
+      expect((err as Error).message).toBe("navigation failed");
+      expect((err as Error).message).not.toContain("MARKER-9f27");
+      expect(String(err)).not.toContain("MARKER-9f27");
+      expect(String(err)).not.toContain("NS_ERROR_FAILURE");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a NavigatorError after a captured 404 attachment is rethrown untouched", async () => {
+    const controls = makeControls();
+    await openFakeSession(controls);
+    try {
+      controls.gotoError = new NavigatorError("navigation timed out", "navigate_timeout");
+      controls.onGoto = () =>
+        fireNavigationResponse(controls, {
+          status: 404,
+          url: "https://example.com/missing.bin",
+          headers: { "content-disposition": 'attachment; filename="missing.bin"' },
+        });
+      const err = await navigate(SESSION, "https://example.com/missing.bin").catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("navigate_timeout");
+      expect((err as Error).message).toBe("navigation timed out");
+    } finally {
+      await closeSession(SESSION);
+    }
   });
 });

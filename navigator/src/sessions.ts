@@ -37,6 +37,7 @@ import type {
 } from "playwright-core";
 import { ArtifactStore, ArtifactStoreError, type StoredArtifact } from "./artifact-store";
 import { BROWSER_ENV_ALLOWLIST } from "./browser-env";
+import { classifyNavigationError, isPlaywrightTimeoutError } from "./browser-error-adapter";
 import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 import type { ActAction, SecretField } from "./dto";
@@ -2444,51 +2445,42 @@ export async function navigate(
       // structured not_allowed mapping, even when a main-frame response was
       // captured before the rejection.
       if (err instanceof NavigatorError) throw err;
-      if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
-        // Structured code: the Hub maps "not_allowed" onto its own
-        // not_allowed error instead of the generic navigator_error.
-        throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
-      }
-      // Follow-up: empty-body 4xx/5xx responses reject goto in Firefox
-      // (NS_ERROR_NET_EMPTY_RESPONSE) / Chromium
-      // (ERR_HTTP_RESPONSE_CODE_FAILURE) after the response event delivered
-      // the status; the browser renders its error page. Treat only that
-      // exact captured-response shape as a successful error-page navigation
-      // with the real status/URL.
-      const message = err instanceof Error ? err.message : "";
-      const capturedErrorResponse =
-        capturedNavigation !== undefined && capturedNavigation.status >= 400;
-      const emptyHttpError =
-        capturedErrorResponse &&
-        (message.includes("NS_ERROR_NET_EMPTY_RESPONSE") ||
-          message.includes("NS_ERROR_NET_ERROR_RESPONSE") ||
-          message.includes("ERR_HTTP_RESPONSE_CODE_FAILURE"));
-      // 0.9.6: a 4xx/5xx response that IS an attachment (e.g. a 404 with
-      // Content-Disposition: attachment and an empty body) rejects goto with
-      // NS_BINDING_ABORTED and NO download event fires (the browser never
-      // starts a download for an error attachment). Treat ONLY that exact
-      // captured shape AND an expected browser abort rejection as a
-      // successful error-page navigation with the real status/URL and NO
-      // download descriptor (nothing was ingested, the ring buffer stays
-      // unchanged) instead of flattening it to generic navigator_error.
-      // Timeouts, target-closed and arbitrary errors after a captured 404
-      // attachment are NOT converted into fake successes.
-      const attachmentErrorResponse =
-        capturedErrorResponse &&
-        capturedNavigation?.attachment === true &&
-        (message.includes("NS_BINDING_ABORTED") || message.includes("ERR_ABORTED"));
-      if (emptyHttpError || attachmentErrorResponse) {
-        httpStatus = capturedNavigation?.status;
-        effectiveUrl = capturedNavigation?.url;
-      } else {
-        // A navigation that triggers a file download rejects goto with
-        // "Download is starting" (the response is an attachment, not a
-        // document) — or the download event already fired during the goto.
-        // Treat it as a SUCCESSFUL navigation carrying the download
-        // descriptor (structured download support replaces the generic
-        // navigator_error for attachment navigation); a failed ingestion
-        // surfaces its own structured download error instead.
-        if (message.includes("Download is starting") || downloadWaiter.captured) {
+      // F23: the raw engine-string matching lives in the compatibility
+      // adapter (browser-error-adapter.ts) — this switch only applies the
+      // fixed, sanitized outcome per classified kind. Precedence and branch
+      // conditions are behavior-identical to the pre-adapter inline checks.
+      const kind = classifyNavigationError(err, {
+        captured: capturedNavigation,
+        downloadCaptured: downloadWaiter.captured,
+      });
+      switch (kind) {
+        case "proxy_forbidden": {
+          // Structured code: the Hub maps "not_allowed" onto its own
+          // not_allowed error instead of the generic navigator_error.
+          throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
+        }
+        case "empty_http_error":
+        case "attachment_aborted": {
+          // A captured 4xx/5xx error page (empty-body rejection, or a 4xx/5xx
+          // attachment aborting with no download event — 0.9.6) is a
+          // SUCCESSFUL error-page navigation with the real status/URL; the
+          // attachment shape carries NO download descriptor (nothing was
+          // ingested, the ring buffer stays unchanged). Timeouts,
+          // target-closed and arbitrary errors after a captured 404
+          // attachment are NOT converted into fake successes (they classify
+          // as unknown below).
+          httpStatus = capturedNavigation?.status;
+          effectiveUrl = capturedNavigation?.url;
+          break;
+        }
+        case "download_starting": {
+          // A navigation that triggers a file download rejects goto with
+          // "Download is starting" (the response is an attachment, not a
+          // document) — or the download event already fired during the goto.
+          // Treat it as a SUCCESSFUL navigation carrying the download
+          // descriptor (structured download support replaces the generic
+          // navigator_error for attachment navigation); a failed ingestion
+          // surfaces its own structured download error instead.
           download = await withTimeout(
             waitForDownload(downloadWaiter),
             DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
@@ -2510,7 +2502,11 @@ export async function navigate(
           } else {
             effectiveUrl = url;
           }
-        } else {
+          break;
+        }
+        case "unknown": {
+          // Sanitized generic failure — the raw engine string (which can
+          // echo page content or input values) is never propagated.
           throw new NavigatorError("navigation failed");
         }
       }
@@ -4002,17 +3998,6 @@ export interface ActResult extends InlineScreenshotResultFields {
  * enum only, never page content.
  */
 type ActBlockage = "disabled" | "overlay";
-
-/**
- * Whether an error is a Playwright-native timeout. Detected by name/message
- * pattern only — the raw error is never propagated (it can echo page
- * content or input values).
- */
-function isPlaywrightTimeoutError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.name === "TimeoutError") return true;
-  return /Timeout \d+ms exceeded/.test(err.message);
-}
 
 /**
  * The structured message for a native action timeout (code act_timeout).
