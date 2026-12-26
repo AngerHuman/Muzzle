@@ -246,6 +246,18 @@ export class BrowserService {
   >();
   private idleTimer: NodeJS.Timeout | null = null;
   private healthTimer: NodeJS.Timeout | null = null;
+  /**
+   * F06: the last known navigator health, probed by checkNavigatorHealth
+   * on the periodic health timer (start() arms the interval; there is
+   * deliberately NO immediate probe at startup — an immediate probe races
+   * the navigator boot in compose and fails closed before the navigator is
+   * up). Initial state is OPTIMISTIC (true) so Hub boot races and embedders
+   * that never call start() still open while the navigator is up; open()
+   * gates on this flag and a failed periodic probe flips it false
+   * (fail-closed) until a later probe succeeds. While a probe is in flight,
+   * open() uses this last known state. Runtime health is deliberately NOT
+   * part of ready() — that stays purely static configuration.
+   */
   private navigatorHealthy = true;
   private readonly log: (entry: Record<string, unknown>) => void;
 
@@ -385,6 +397,12 @@ export class BrowserService {
    * issues the egress grant the exclave needs to dial the navigator ingress.
    * The grant travels ONLY inside the internal browser.open result.
    *
+   * F06: the open is gated on the last known navigator health (probed by
+   * the periodic health timer) — an unhealthy navigator rejects the open
+   * with navigator_unavailable before any cap slot, profile lock or
+   * navigator call is touched. The initial state is optimistic, so opens
+   * still succeed before the first periodic probe settles.
+   *
    * Phase 1: `opts.recordVideo` opts the session into a Playwright recordVideo
    * (.webm) capture, bounded by the recording-session cap
    * (MUZZLE_BROWSER_MAX_RECORDING_SESSIONS; 0 disables recording entirely).
@@ -404,6 +422,18 @@ export class BrowserService {
   }> {
     const ready = this.ready();
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
+    // F06: gate new opens on the last known navigator health (periodic
+    // probe) — BEFORE any cap/profile reservation or navigator call, so a
+    // rejected open consumes no cap slot, creates no profile lock and never
+    // reaches navigator.openSession. The message comes from the single owned
+    // catalog (dead-transport-safe). ready() above stays purely static
+    // configuration; runtime health lives only in this gate.
+    if (!this.navigatorHealthy) {
+      throw new BrowserServiceError(
+        "navigator_unavailable",
+        BROWSER_ERROR_MESSAGES.navigator_unavailable,
+      );
+    }
     const c = this.deps.config;
     const recordVideo = opts.recordVideo === true;
     // 0.9.3: the session's automatic inline-screenshot mode — the explicit
