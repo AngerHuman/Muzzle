@@ -280,7 +280,7 @@ describe("browser_open", () => {
 });
 
 describe("browser_navigate", () => {
-  test("passes sessionId and url through, returns url+title", async () => {
+  test("passes sessionId and url through, defaults to a compact inline snapshot (0.9.13)", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserNavigateTool(api);
     const result = (await tool.execute({
@@ -289,7 +289,14 @@ describe("browser_navigate", () => {
     })) as BrowserNavigateResult;
     expect(result).toEqual({ url: "https://example.com/login", title: "Login page" });
     expect(api.calls).toEqual([
-      { method: "browserNavigate", args: ["sess-1", "https://example.com/login", {}] },
+      {
+        method: "browserNavigate",
+        args: [
+          "sess-1",
+          "https://example.com/login",
+          { includeSnapshot: true, snapshotMode: "compact" },
+        ],
+      },
     ]);
   });
 
@@ -308,7 +315,7 @@ describe("browser_navigate", () => {
     expect(api.calls).toEqual([]);
   });
 
-  test("SpeedUp Phase 2: passes waitUntil and includeSnapshot through", async () => {
+  test("SpeedUp Phase 2: passes waitUntil through; includeSnapshot: true defaults the mode to compact (0.9.13)", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserNavigateTool(api);
     await tool.execute({
@@ -323,7 +330,7 @@ describe("browser_navigate", () => {
         args: [
           "sess-1",
           "https://example.com/login",
-          { waitUntil: "domcontentloaded", includeSnapshot: true },
+          { waitUntil: "domcontentloaded", includeSnapshot: true, snapshotMode: "compact" },
         ],
       },
     ]);
@@ -402,6 +409,67 @@ describe("browser_navigate", () => {
       }),
     ).rejects.toThrow("snapshotMode must be one of");
     expect(api.calls).toEqual([]);
+  });
+
+  test("0.9.13: navigate snapshot default truth table (client layer only, wire contract untouched)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    const nav = (extra: Record<string, unknown>) =>
+      tool.execute({ sessionId: "sess-1", url: "https://example.com/", ...extra });
+    const optionsOf = (callIndex: number) =>
+      (api.calls[callIndex]?.args[2] ?? {}) as Record<string, unknown>;
+
+    // omitted includeSnapshot + omitted includeScreenshot -> compact default
+    await nav({});
+    expect(optionsOf(0)).toEqual({ includeSnapshot: true, snapshotMode: "compact" });
+    // explicit includeScreenshot: false behaves like omitted -> compact default
+    await nav({ includeScreenshot: false });
+    expect(optionsOf(1)).toEqual({
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: false,
+    });
+    // opt-out: includeSnapshot: false -> sent as-is, NO snapshotMode added
+    await nav({ includeSnapshot: false });
+    expect(optionsOf(2)).toEqual({ includeSnapshot: false });
+    expect(Object.hasOwn(optionsOf(2), "snapshotMode")).toBe(false);
+    // opt-out + screenshot: both passed through, no default mode
+    await nav({ includeSnapshot: false, includeScreenshot: true });
+    expect(optionsOf(3)).toEqual({ includeSnapshot: false, includeScreenshot: true });
+    expect(Object.hasOwn(optionsOf(3), "snapshotMode")).toBe(false);
+    // includeScreenshot: true with includeSnapshot omitted -> NO default snapshot
+    await nav({ includeScreenshot: true });
+    expect(optionsOf(4)).toEqual({ includeScreenshot: true });
+    expect(Object.hasOwn(optionsOf(4), "includeSnapshot")).toBe(false);
+    expect(Object.hasOwn(optionsOf(4), "snapshotMode")).toBe(false);
+    // explicit includeSnapshot: true without a mode -> mode defaults to compact
+    await nav({ includeSnapshot: true });
+    expect(optionsOf(5)).toEqual({ includeSnapshot: true, snapshotMode: "compact" });
+    // explicit includeSnapshot: true + mode -> passed as given
+    await nav({ includeSnapshot: true, snapshotMode: "full" });
+    expect(optionsOf(6)).toEqual({ includeSnapshot: true, snapshotMode: "full" });
+    // snapshotMode without includeSnapshot -> normalized to true + given mode
+    await nav({ snapshotMode: "interactive" });
+    expect(optionsOf(7)).toEqual({ includeSnapshot: true, snapshotMode: "interactive" });
+    // snapshotMode + includeScreenshot: true -> mode wins, snapshot kept
+    await nav({ snapshotMode: "compact", includeScreenshot: true });
+    expect(optionsOf(8)).toEqual({
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: true,
+    });
+    // includeSnapshot: true + includeScreenshot: true -> both, mode defaults compact
+    await nav({ includeSnapshot: true, includeScreenshot: true });
+    expect(optionsOf(9)).toEqual({
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: true,
+    });
+    // the shared DTO rejection still fires BEFORE the defaults: false + mode
+    await expect(nav({ includeSnapshot: false, snapshotMode: "compact" })).rejects.toThrow(
+      "snapshotMode cannot be combined with includeSnapshot: false",
+    );
+    expect(api.calls).toHaveLength(10);
   });
 
   test("rejects URLs with NUL/C0 control characters before any Hub call", async () => {
@@ -803,6 +871,27 @@ describe("browser_act", () => {
       }),
     ).rejects.toThrow("snapshotMode cannot be combined with includeSnapshot: false");
     expect(api.calls).toEqual([]);
+  });
+
+  test("0.9.13: includeSnapshot stays opt-in on browser_act (no client-layer default)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({ sessionId: "sess-1", action: "click", ref: "e5" });
+    const params = api.calls[0]?.args[1] as Record<string, unknown>;
+    expect(Object.hasOwn(params, "includeSnapshot")).toBe(false);
+    expect(Object.hasOwn(params, "snapshotMode")).toBe(false);
+    expect(Object.hasOwn(params, "includeScreenshot")).toBe(false);
+    // includeScreenshot alone does not imply a snapshot on act either
+    await tool.execute({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e5",
+      includeScreenshot: true,
+    });
+    const params2 = api.calls[1]?.args[1] as Record<string, unknown>;
+    expect(Object.hasOwn(params2, "includeSnapshot")).toBe(false);
+    expect(Object.hasOwn(params2, "snapshotMode")).toBe(false);
+    expect(params2.includeScreenshot).toBe(true);
   });
 
   test("SpeedUp Phase 2: actions[] is mutually exclusive with the single-action fields", async () => {
@@ -1403,6 +1492,37 @@ describe("tool metadata", () => {
     const api = new MockBrowserApi();
     expect(new BrowserOpenTool(api).description).toContain("browser_close");
     expect(new BrowserCloseTool(api).description).toContain("Close");
+  });
+
+  test("0.9.13: descriptions document the navigate compact-snapshot default and inline visual options", () => {
+    const api = new MockBrowserApi();
+    // browser_open advertises autoScreenshot for visual tasks
+    const open = new BrowserOpenTool(api).description;
+    expect(open).toContain('autoScreenshot: "on_change"');
+    expect(open).toContain("browser_screenshot");
+    // browser_navigate documents the default compact snapshot, the opt-out,
+    // the mode detail levels and the includeScreenshot suppression
+    const navigate = new BrowserNavigateTool(api).description;
+    expect(navigate).toContain('snapshotMode "compact"');
+    expect(navigate).toContain("includeSnapshot: false");
+    expect(navigate).toContain('snapshotMode "interactive"/"full"');
+    expect(navigate).toContain("includeScreenshot: true");
+    expect(navigate).toContain("suppresses the default snapshot");
+    // the contradictory challenge wording is gone: refs come from the
+    // returned snapshot first, a standalone snapshot only if it was omitted
+    expect(navigate).not.toContain("take a browser_snapshot and complete");
+    expect(navigate).toContain("use the returned snapshot refs");
+    expect(navigate).toContain("complete the challenge with browser_act");
+    // browser_act keeps includeSnapshot opt-in and mentions includeScreenshot
+    const act = new BrowserActTool(api).description;
+    expect(act).toContain("includeSnapshot stays opt-in");
+    expect(act).toContain("includeScreenshot: true");
+    // browser_screenshot redirects to the inline options after navigate/act
+    const screenshot = new BrowserScreenshotTool(api).description;
+    expect(screenshot).toContain("includeScreenshot: true");
+    expect(screenshot).toContain('autoScreenshot: "on_change"');
+    expect(screenshot).toContain("browser_navigate");
+    expect(screenshot).toContain("browser_act");
   });
 });
 
