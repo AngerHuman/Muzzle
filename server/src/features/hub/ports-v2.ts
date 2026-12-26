@@ -22,6 +22,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { TRAFFIC_TAG_CAPABILITY_PREFIX, TRAFFIC_TAG_VALUES } from "@muzzle/protocol/admin";
 import { opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
 import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
@@ -34,7 +35,15 @@ import type {
   HubServerOptions,
   PeerIdentity,
 } from "@muzzle/tunnel/hub";
-import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim, Validator } from "@muzzle/validator";
+import {
+  IsBlankAsAbsent,
+  IsIn,
+  IsString,
+  Matches,
+  MaxLength,
+  Trim,
+  Validator,
+} from "@muzzle/validator";
 import { ErrorMessage, OP_FRAME_MAX_BYTES, OpResult, Ready, Welcome } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
@@ -105,6 +114,38 @@ class AttestBinaryVersionDto extends Validator {
   @Trim()
   @IsString()
   binaryVersion?: string;
+}
+
+/**
+ * One `traffic_tag:<value>` HELLO capability token (0.9.13): the value must be
+ * in the shared closed whitelist (`TRAFFIC_TAG_VALUES`). An unknown value is
+ * dropped to null — reported nowhere, never emitted into ops_log — so a
+ * hand-edited or future token cannot smuggle arbitrary text into the audit
+ * rows. Nothing here ever fails the handshake.
+ */
+class TrafficTagCapabilityDto extends Validator {
+  @IsIn(TRAFFIC_TAG_VALUES, {
+    message: (args) => `is not a whitelisted traffic tag (${JSON.stringify(args.value)})`,
+  })
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: string;
+}
+
+/**
+ * Parses the whitelisted `traffic_tag:<value>` token out of the HELLO
+ * capabilities, once per connection. Returns null when no token was
+ * advertised or the value is not whitelisted; the first token wins.
+ */
+function parseTrafficTag(capabilities: readonly string[]): string | null {
+  for (const capability of capabilities) {
+    if (!capability.startsWith(TRAFFIC_TAG_CAPABILITY_PREFIX)) continue;
+    const raw = capability.slice(TRAFFIC_TAG_CAPABILITY_PREFIX.length);
+    const result = TrafficTagCapabilityDto.validate({ value: raw });
+    return result.ok && result.value.value !== undefined ? result.value.value : null;
+  }
+  return null;
 }
 
 export interface HubPortsV2 {
@@ -355,6 +396,7 @@ class OpAuditRecorder {
     method: string;
     row: OpAuditRow;
     sourceId?: string | null;
+    trafficTag?: string | null;
   }): void {
     try {
       const record = insertOpLog(this.db, {
@@ -368,6 +410,7 @@ class OpAuditRecorder {
         errorCode: entry.row.errorCode,
         durationMs: entry.row.durationMs,
         sourceId: entry.sourceId ?? null,
+        trafficTag: entry.trafficTag ?? null,
       });
       this.hub.broadcastLogEntry(record);
     } catch (error) {
@@ -394,6 +437,7 @@ class OpAuditRecorder {
           method,
           row,
           sourceId: ctx.outcome.sourceId,
+          trafficTag: ctx.trafficTag ?? null,
         });
       try {
         rows = policy.onOp(ctx, emit);
@@ -413,6 +457,7 @@ class OpAuditRecorder {
         method: ctx.method,
         row,
         sourceId: ctx.outcome.sourceId,
+        trafficTag: ctx.trafficTag ?? null,
       });
     }
   }
@@ -489,6 +534,13 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
    * closing tunnel's entry dies with it.
    */
   const helloCapabilitiesByTunnel = new WeakMap<Tunnel, readonly string[]>();
+  /**
+   * The whitelisted `traffic_tag:<value>` token each tunnel's peer advertised
+   * (0.9.13), parsed once in `onHello` and threaded into every audit row the
+   * tunnel's ops produce. Null when absent or not whitelisted. Weak keys: a
+   * closing tunnel's entry dies with it.
+   */
+  const trafficTagByTunnel = new WeakMap<Tunnel, string | null>();
 
   // ---------------------------------------------------------------------------
   // Staged admission state (F01: admission is a transaction)
@@ -540,6 +592,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     stagedByTunnel.delete(tunnel);
     sessionIdsByTunnel.delete(tunnel);
     helloCapabilitiesByTunnel.delete(tunnel);
+    trafficTagByTunnel.delete(tunnel);
   }
 
   /**
@@ -644,6 +697,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // The peer's advertised HELLO capabilities (feature gating input for
       // op handlers, e.g. browser_direct_media_v1).
       helloCapabilitiesByTunnel.set(tunnel, [...hello.capabilities]);
+      // 0.9.13: the whitelisted traffic tag rides the same HELLO; unknown
+      // values parse to null and are never emitted into ops_log.
+      trafficTagByTunnel.set(tunnel, parseTrafficTag(hello.capabilities));
       return {
         ok: true as const,
         welcome: Welcome.build({
@@ -895,6 +951,10 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             params: op.params,
             outcome,
             startedAt,
+            // 0.9.13: the tunnel's whitelisted HELLO traffic tag rides every
+            // row of this op (null when absent/unknown). Ephemeral pre-HELLO
+            // ops have no capabilities and stay untagged.
+            trafficTag: trafficTagByTunnel.get(tunnel) ?? null,
           },
           ts,
         );

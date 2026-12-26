@@ -180,6 +180,7 @@ describe("ops window schema guard", () => {
       "error_code",
       "duration_ms",
       "source_id",
+      "traffic_tag",
     ]);
     const ddl = db
       .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ops_log'")
@@ -221,6 +222,79 @@ describe("ops window schema guard", () => {
     expect(
       (db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number }).count,
     ).toBe(1);
+    db.close();
+  });
+
+  /**
+   * Rewrites ops_log to an older released shape (0.9.12: with `source_id`,
+   * without `traffic_tag`; or the pre-source_id base shape) with one live row,
+   * so the in-place ADD COLUMN migration is exercised against real data.
+   */
+  function downgradeOpsLogColumns(path: string, shape: "with-source" | "base"): void {
+    const raw = new Database(path);
+    raw.exec("DROP TABLE ops_log;");
+    raw.exec(`
+      CREATE TABLE ops_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        exclave_id TEXT NOT NULL,
+        session_id TEXT,
+        op_id INTEGER,
+        method TEXT,
+        params TEXT,
+        params_truncated INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('ok','err')),
+        error_code TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0
+        ${shape === "with-source" ? ", source_id TEXT" : ""}
+      );
+    `);
+    raw.exec(
+      shape === "with-source"
+        ? `INSERT INTO ops_log (ts, exclave_id, method, status, duration_ms, source_id)
+           VALUES ('2026-01-01', 'cl_abc', 'secrets.get', 'ok', 3, 'src_1')`
+        : `INSERT INTO ops_log (ts, exclave_id, method, status, duration_ms)
+           VALUES ('2026-01-01', 'cl_abc', 'secrets.get', 'ok', 3)`,
+    );
+    raw.close();
+  }
+
+  test("adds traffic_tag in place to a 0.9.12 ops_log and preserves its rows", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    downgradeOpsLogColumns(path, "with-source");
+
+    const db = openDatabase(path);
+    expect(columns(db, "ops_log")).toContain("traffic_tag");
+    const row = db.query("SELECT method, source_id, traffic_tag FROM ops_log").get() as {
+      method: string;
+      source_id: string | null;
+      traffic_tag: string | null;
+    };
+    // The existing row survives with its provenance intact and no tag.
+    expect(row.method).toBe("secrets.get");
+    expect(row.source_id).toBe("src_1");
+    expect(row.traffic_tag).toBeNull();
+    db.close();
+  });
+
+  test("adds source_id and traffic_tag in place to a pre-source_id ops_log", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    downgradeOpsLogColumns(path, "base");
+
+    const db = openDatabase(path);
+    const cols = columns(db, "ops_log");
+    expect(cols).toContain("source_id");
+    expect(cols).toContain("traffic_tag");
+    const row = db.query("SELECT method, source_id, traffic_tag FROM ops_log").get() as {
+      method: string;
+      source_id: string | null;
+      traffic_tag: string | null;
+    };
+    expect(row.method).toBe("secrets.get");
+    expect(row.source_id).toBeNull();
+    expect(row.traffic_tag).toBeNull();
     db.close();
   });
 });

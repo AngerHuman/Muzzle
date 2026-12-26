@@ -292,11 +292,15 @@ interface OpLogRow {
   method: string | null;
   status: string;
   error_code: string | null;
+  source_id: string | null;
+  traffic_tag: string | null;
 }
 
 function opLogRows(db: Database): OpLogRow[] {
   return db
-    .query("SELECT exclave_id, session_id, op_id, method, status, error_code FROM ops_log")
+    .query(
+      "SELECT exclave_id, session_id, op_id, method, status, error_code, source_id, traffic_tag FROM ops_log",
+    )
     .all() as OpLogRow[];
 }
 
@@ -885,6 +889,129 @@ describe("opsPort.onOp", () => {
     expect(seen).toHaveLength(2);
     expect(seen[1]).toMatchObject({ opId: 12, deadlineMs: 5_000 });
     expect("idempotencyKey" in (seen[1] ?? {})).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// opsPort traffic tag (0.9.13: HELLO `traffic_tag:<value>` -> ops_log.traffic_tag)
+// ---------------------------------------------------------------------------
+
+describe("opsPort traffic tag", () => {
+  /** Admits a tunnel whose HELLO carried the given capabilities. */
+  async function helloTunnel(
+    rig: Rig,
+    exclaveId: string,
+    capabilities: string[],
+    fingerprint: string = FP_A,
+  ): Promise<FakeTunnel> {
+    seedExclave(rig.db, exclaveId, fingerprint);
+    const tunnel = new FakeTunnel();
+    await rig.ports.authPort.onHello(exclaveId, { ...makeHello(), capabilities }, tunnel);
+    rig.ports.notifyPort.onAdmitted?.(
+      exclaveId,
+      tunnel,
+      makeReady(),
+      makePeer("10.0.0.1", fingerprint),
+    );
+    return tunnel;
+  }
+
+  test("a whitelisted HELLO token tags every op row of the connection", async () => {
+    const rig = makeRig();
+    const tunnel = await helloTunnel(rig, "ex_1", ["traffic_tag:harness"]);
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(21, "secrets.list", {}));
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(22, "secrets.bogus", {}));
+
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.traffic_tag).toBe("harness");
+      expect(row.source_id).toBeNull();
+    }
+  });
+
+  test("an unknown token value is ignored: the row stays untagged", async () => {
+    const rig = makeRig();
+    const tunnel = await helloTunnel(rig, "ex_1", ["traffic_tag:bogus"]);
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(23, "secrets.list", {}));
+
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.traffic_tag).toBeNull();
+  });
+
+  test("a peer that advertised no token (older client) leaves rows untagged", async () => {
+    const rig = makeRig();
+    // One tunnel completed onHello with an empty capability list, the other
+    // was admitted without any HELLO at all (the test-rig path) — both read
+    // as an untagged real agent.
+    const withHello = await helloTunnel(rig, "ex_1", []);
+    seedExclave(rig.db, "ex_2", FP_B);
+    const withoutHello = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(
+      "ex_2",
+      withoutHello,
+      makeReady(),
+      makePeer("10.0.0.2", FP_B),
+    );
+
+    await rig.ports.opsPort.onOp("ex_1", withHello, makeOp(24, "secrets.list", {}));
+    await rig.ports.opsPort.onOp("ex_2", withoutHello, makeOp(25, "secrets.list", {}));
+
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.traffic_tag).toBeNull();
+    }
+  });
+
+  test("source_id provenance stays independent on the browser-ops recorder path", async () => {
+    // A fill_secret-style handler: the outcome carries external source
+    // provenance (sourceId) and an audit policy replaces the ordinary row —
+    // the same recorder insert path the browser ops use. Both source_id and
+    // traffic_tag must land on the row, each from its own channel.
+    const fillLike: ExclaveOpsHandler = {
+      describe: () => ({
+        capabilities: ["browser.fill_secret"],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+        auditPolicies: {
+          "browser.fill_secret": {
+            onOp: (ctx) => [
+              {
+                opId: ctx.opId,
+                params: { sessionId: "s1" },
+                status: ctx.outcome.status,
+                errorCode: ctx.outcome.errorCode,
+                durationMs: 1,
+              },
+            ],
+          },
+        },
+      }),
+      handle: async () => ({ status: "ok", errorCode: null, sourceId: "src_1" }),
+    };
+    const rig = makeRig({}, { ops: fillLike });
+    const tunnel = await helloTunnel(rig, "ex_1", ["traffic_tag:test"]);
+
+    await rig.ports.opsPort.onOp(
+      "ex_1",
+      tunnel,
+      makeOp(26, "browser.fill_secret", { sessionId: "s1", secretKey: "k" }),
+    );
+
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ method: "browser.fill_secret", status: "ok" });
+    expect(rows[0]?.source_id).toBe("src_1");
+    expect(rows[0]?.traffic_tag).toBe("test");
   });
 });
 

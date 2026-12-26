@@ -3,7 +3,7 @@ import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy"
 import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS } from "@muzzle/tunnel";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
-import { type Config, getConfig } from "./config";
+import { type Config, getConfig, trafficTagCapabilityFromEnv } from "./config";
 import { egressOptionsFromEnv } from "./egress/manager";
 import { messageOf } from "./egress/utils";
 import { collectPosture } from "./exclave/posture";
@@ -184,6 +184,11 @@ function getState() {
       // below fails loudly on the same env anyway.
       helloCapabilities = [];
     }
+    // 0.9.13: an optional MUZZLE_TRAFFIC_TAG marks harness/test traffic so the
+    // Hub tags its ops_log rows (traffic_tag) without overloading source_id;
+    // an absent, blank or unknown env advertises no token at all.
+    const trafficTagCapability = trafficTagCapabilityFromEnv();
+    if (trafficTagCapability !== null) helloCapabilities.push(trafficTagCapability);
     const session = createExclaveSession({
       baseUrl: config.baseUrl,
       tcpPort: config.tcpPort,
