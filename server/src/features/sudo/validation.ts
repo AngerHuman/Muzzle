@@ -405,6 +405,13 @@ export function parseBeforeCursor(raw: string): SudoRequestsCursor {
  * decorator equivalent, so it stays handwritten with a reason.
  */
 function decodeCursor(raw: string): SudoRequestsCursor | undefined {
+  // Byte-exact canonical form first: Node's base64url decoder silently
+  // ignores `=` padding and non-alphabet bytes, so without this re-encode
+  // check a padded or noise-injected cursor would decode to a valid value
+  // and the pagination would silently continue from a non-canonical string.
+  // `encodeCursor` always emits the padding-free canonical form, so a
+  // legitimate cursor round-trips through this check unchanged.
+  if (Buffer.from(raw, "base64url").toString("base64url") !== raw) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));

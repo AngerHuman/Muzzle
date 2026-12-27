@@ -96,45 +96,27 @@ describe("validateSudoRequestParams", () => {
   });
 
   test("rejects a non-object params frame with the fieldless `params` reason", () => {
-    expectSudoError(() => validateSudoRequestParams(null), "params");
-    expectSudoError(() => validateSudoRequestParams("systemctl"), "params");
-    expectSudoError(() => validateSudoRequestParams([]), "params");
+    for (const params of [null, "systemctl", []]) {
+      expectSudoError(() => validateSudoRequestParams(params), "params");
+    }
   });
 
   test("command is a non-empty bare name within the cap", () => {
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ command: "usr/bin/systemctl" })),
-      "command",
-    );
-    expectSudoError(() => validateSudoRequestParams(validRequest({ command: "" })), "command");
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ command: "x".repeat(1025) })),
-      "command",
-    );
-    expectSudoError(() => validateSudoRequestParams(validRequest({ command: 42 })), "command");
+    for (const command of ["usr/bin/systemctl", "", "x".repeat(1025), 42]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ command })), "command");
+    }
   });
 
   test("execPath is absolute, `..`-free, control-char-free and basename-matched to command", () => {
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ execPath: "/usr/bin/../bin/systemctl" })),
-      "execPath",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ execPath: "usr/bin/systemctl" })),
-      "execPath",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ execPath: "/usr/bi\0n/systemctl" })),
-      "execPath",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ execPath: "/usr/bin/sys\ttemctl" })),
-      "execPath",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ execPath: `/${"x".repeat(1024)}` })),
-      "execPath",
-    );
+    for (const execPath of [
+      "/usr/bin/../bin/systemctl",
+      "usr/bin/systemctl",
+      "/usr/bi\0n/systemctl",
+      "/usr/bin/sys\ttemctl",
+      `/${"x".repeat(1024)}`,
+    ]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ execPath })), "execPath");
+    }
     // The cross-field rule: the gate matches the allow-list on the bare name.
     expectSudoError(
       () => validateSudoRequestParams(validRequest({ execPath: "/usr/bin/git" })),
@@ -144,69 +126,47 @@ describe("validateSudoRequestParams", () => {
   });
 
   test("binarySha256 is a 64-char lowercase hex digest", () => {
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ binarySha256: "AB".repeat(32) })),
-      "binarySha256",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ binarySha256: "a".repeat(63) })),
-      "binarySha256",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ binarySha256: "z".repeat(64) })),
-      "binarySha256",
-    );
+    for (const binarySha256 of ["AB".repeat(32), "a".repeat(63), "z".repeat(64)]) {
+      expectSudoError(
+        () => validateSudoRequestParams(validRequest({ binarySha256 })),
+        "binarySha256",
+      );
+    }
   });
 
   test("hostId is 8..128 chars of the allowed alphabet", () => {
-    expectSudoError(() => validateSudoRequestParams(validRequest({ hostId: "host-1" })), "hostId");
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ hostId: "host id!" })),
-      "hostId",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ hostId: "h".repeat(129) })),
-      "hostId",
-    );
+    for (const hostId of ["host-1", "host id!", "h".repeat(129)]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ hostId })), "hostId");
+    }
     expect(validateSudoRequestParams(validRequest({ hostId: "host.name-1_2" })).hostId).toBe(
       "host.name-1_2",
     );
   });
 
   test("callerUid is a whole number >= 1", () => {
-    expectSudoError(() => validateSudoRequestParams(validRequest({ callerUid: 0 })), "callerUid");
-    expectSudoError(() => validateSudoRequestParams(validRequest({ callerUid: -1 })), "callerUid");
-    expectSudoError(() => validateSudoRequestParams(validRequest({ callerUid: 1.5 })), "callerUid");
+    for (const callerUid of [0, -1, 1.5]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ callerUid })), "callerUid");
+    }
     expect(validateSudoRequestParams(validRequest({ callerUid: 1 })).callerUid).toBe(1);
   });
 
   test("cwd is absolute, `..`-free and within the cap", () => {
-    expectSudoError(() => validateSudoRequestParams(validRequest({ cwd: "/home/../etc" })), "cwd");
-    expectSudoError(() => validateSudoRequestParams(validRequest({ cwd: "home/operator" })), "cwd");
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ cwd: `/${"h".repeat(1024)}` })),
-      "cwd",
-    );
+    for (const cwd of ["/home/../etc", "home/operator", `/${"h".repeat(1024)}`]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ cwd })), "cwd");
+    }
   });
 
   test("args is an array of at most 128 NUL-free strings within the per-arg cap", () => {
-    expectSudoError(
-      () =>
-        validateSudoRequestParams(
-          validRequest({ args: Array.from({ length: 129 }, (_, i) => `a${i}`) }),
-        ),
-      "args",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ args: ["x".repeat(1025)] })),
-      "args",
-    );
-    expectSudoError(() => validateSudoRequestParams(validRequest({ args: ["bad\0arg"] })), "args");
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ args: "not-an-array" })),
-      "args",
-    );
-    expectSudoError(() => validateSudoRequestParams(validRequest({ args: [42] })), "args");
+    const badArgs: unknown[] = [
+      Array.from({ length: 129 }, (_, i) => `a${i}`),
+      ["x".repeat(1025)],
+      ["bad\0arg"],
+      "not-an-array",
+      [42],
+    ];
+    for (const args of badArgs) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ args })), "args");
+    }
     expect(
       validateSudoRequestParams(
         validRequest({ args: Array.from({ length: 128 }, (_, i) => `a${i}`) }),
@@ -215,50 +175,49 @@ describe("validateSudoRequestParams", () => {
   });
 
   test("reason is non-empty and within the cap", () => {
-    expectSudoError(() => validateSudoRequestParams(validRequest({ reason: "" })), "reason");
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ reason: "r".repeat(513) })),
-      "reason",
-    );
+    for (const reason of ["", "r".repeat(513)]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ reason })), "reason");
+    }
     const withoutReason = validRequest();
     delete withoutReason.reason;
     expectSudoError(() => validateSudoRequestParams(withoutReason), "reason");
   });
 
   test("timeoutMs clamps into 1000..600000 instead of rejecting", () => {
-    expect(validateSudoRequestParams(validRequest({ timeoutMs: 500 })).timeoutMs).toBe(1_000);
-    expect(validateSudoRequestParams(validRequest({ timeoutMs: 999_999_999 })).timeoutMs).toBe(
-      600_000,
-    );
-    expect(validateSudoRequestParams(validRequest({ timeoutMs: 1_000 })).timeoutMs).toBe(1_000);
-    expect(validateSudoRequestParams(validRequest({ timeoutMs: 600_000 })).timeoutMs).toBe(600_000);
-    expect(validateSudoRequestParams(validRequest({ timeoutMs: 30_000 })).timeoutMs).toBe(30_000);
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ timeoutMs: 1500.5 })),
-      "timeoutMs",
-    );
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ timeoutMs: "30000" })),
-      "timeoutMs",
-    );
+    const clamps: Array<[number, number]> = [
+      [500, 1_000],
+      [999_999_999, 600_000],
+      [1_000, 1_000],
+      [600_000, 600_000],
+      [30_000, 30_000],
+    ];
+    for (const [timeoutMs, expected] of clamps) {
+      expect(validateSudoRequestParams(validRequest({ timeoutMs })).timeoutMs).toBe(expected);
+    }
+    for (const timeoutMs of [1500.5, "30000"]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ timeoutMs })), "timeoutMs");
+    }
   });
 
   test("requestId honours its caps", () => {
-    expectSudoError(() => validateSudoRequestParams(validRequest({ requestId: "" })), "requestId");
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ requestId: "r".repeat(129) })),
-      "requestId",
-    );
+    for (const requestId of ["", "r".repeat(129)]) {
+      expectSudoError(() => validateSudoRequestParams(validRequest({ requestId })), "requestId");
+    }
   });
 });
 
 describe("validateSudoStatusParams", () => {
   test("accepts one non-empty request id within the cap", () => {
     expect(validateSudoStatusParams({ requestId: "sr_1" })).toEqual({ requestId: "sr_1" });
-    expectSudoError(() => validateSudoStatusParams({ requestId: "" }), "requestId");
-    expectSudoError(() => validateSudoStatusParams({}), "requestId");
-    expectSudoError(() => validateSudoStatusParams({ requestId: "r".repeat(129) }), "requestId");
-    expectSudoError(() => validateSudoStatusParams(null), "params");
+    const rejections: Array<[unknown, string]> = [
+      [{ requestId: "" }, "requestId"],
+      [{}, "requestId"],
+      [{ requestId: "r".repeat(129) }, "requestId"],
+      [null, "params"],
+    ];
+    for (const [params, reason] of rejections) {
+      expectSudoError(() => validateSudoStatusParams(params), reason);
+    }
   });
 });
 
@@ -297,35 +256,25 @@ describe("validateSudoReportParams", () => {
   test("every report field answers its own reason", () => {
     const withoutExitCode = validReport();
     delete withoutExitCode.exitCode;
-    expectSudoError(() => validateSudoReportParams(withoutExitCode), "exitCode");
-    expectSudoError(() => validateSudoReportParams(validReport({ exitCode: 1.5 })), "exitCode");
-    expectSudoError(() => validateSudoReportParams(validReport({ exitCode: "0" })), "exitCode");
-    expectSudoError(
-      () => validateSudoReportParams(validReport({ signal: "s".repeat(65) })),
-      "signal",
-    );
-    expectSudoError(() => validateSudoReportParams(validReport({ signal: 42 })), "signal");
-    expectSudoError(() => validateSudoReportParams(validReport({ durationMs: -1 })), "durationMs");
-    expectSudoError(() => validateSudoReportParams(validReport({ durationMs: 1.5 })), "durationMs");
-    expectSudoError(
-      () => validateSudoReportParams(validReport({ stdoutBytes: -1 })),
-      "stdoutBytes",
-    );
-    expectSudoError(
-      () => validateSudoReportParams(validReport({ stderrBytes: 1.5 })),
-      "stderrBytes",
-    );
-    expectSudoError(() => validateSudoReportParams(validReport({ truncated: "yes" })), "truncated");
-    expectSudoError(
-      () => validateSudoReportParams(validReport({ outputSha256: "z".repeat(64) })),
-      "outputSha256",
-    );
-    expectSudoError(
-      () => validateSudoReportParams(validReport({ outputSha256: undefined })),
-      "outputSha256",
-    );
-    expectSudoError(() => validateSudoReportParams(validReport({ requestId: "" })), "requestId");
-    expectSudoError(() => validateSudoReportParams(null), "params");
+    const cases: Array<[Record<string, unknown> | null, string]> = [
+      [withoutExitCode, "exitCode"],
+      [validReport({ exitCode: 1.5 }), "exitCode"],
+      [validReport({ exitCode: "0" }), "exitCode"],
+      [validReport({ signal: "s".repeat(65) }), "signal"],
+      [validReport({ signal: 42 }), "signal"],
+      [validReport({ durationMs: -1 }), "durationMs"],
+      [validReport({ durationMs: 1.5 }), "durationMs"],
+      [validReport({ stdoutBytes: -1 }), "stdoutBytes"],
+      [validReport({ stderrBytes: 1.5 }), "stderrBytes"],
+      [validReport({ truncated: "yes" }), "truncated"],
+      [validReport({ outputSha256: "z".repeat(64) }), "outputSha256"],
+      [validReport({ outputSha256: undefined }), "outputSha256"],
+      [validReport({ requestId: "" }), "requestId"],
+      [null, "params"],
+    ];
+    for (const [params, reason] of cases) {
+      expectSudoError(() => validateSudoReportParams(params), reason);
+    }
   });
 });
 
@@ -338,34 +287,44 @@ describe("validatePolicyPatch", () => {
       policy: "always",
     });
 
-    expectSudoError(
-      () => validatePolicyPatch({ policy: "approve" }),
-      "policy_not_supported",
-      /Only policy 'always' is enabled/,
-    );
-    expectSudoError(() => validatePolicyPatch({ policy: "lease" }), "policy_not_supported");
-    expectSudoError(() => validatePolicyPatch({ policy: "zombie" }), "policy");
-    expectSudoError(() => validatePolicyPatch({ enabled: "yes" }), "enabled");
-    expectSudoError(() => validatePolicyPatch(null), "params");
+    const rejections: Array<[unknown, string, RegExp?]> = [
+      [{ policy: "approve" }, "policy_not_supported", /Only policy 'always' is enabled/],
+      [{ policy: "lease" }, "policy_not_supported"],
+      [{ policy: "zombie" }, "policy"],
+      [{ enabled: "yes" }, "enabled"],
+      [null, "params"],
+    ];
+    for (const [body, reason, message] of rejections) {
+      expectSudoError(() => validatePolicyPatch(body), reason, message);
+    }
   });
 });
 
 describe("validateRevokeBody", () => {
   test("killInFlight defaults to true and stays boolean", () => {
-    expect(validateRevokeBody({})).toEqual({ killInFlight: true });
-    expect(validateRevokeBody({ killInFlight: true })).toEqual({ killInFlight: true });
-    expect(validateRevokeBody({ killInFlight: false })).toEqual({ killInFlight: false });
-    expectSudoError(() => validateRevokeBody({ killInFlight: "yes" }), "killInFlight");
-    expectSudoError(() => validateRevokeBody(null), "params");
+    const accepts: Array<[Record<string, unknown>, ReturnType<typeof validateRevokeBody>]> = [
+      [{}, { killInFlight: true }],
+      [{ killInFlight: true }, { killInFlight: true }],
+      [{ killInFlight: false }, { killInFlight: false }],
+    ];
+    for (const [body, expected] of accepts) {
+      expect(validateRevokeBody(body)).toEqual(expected);
+    }
+    const rejections: Array<[unknown, string]> = [
+      [{ killInFlight: "yes" }, "killInFlight"],
+      [null, "params"],
+    ];
+    for (const [body, reason] of rejections) {
+      expectSudoError(() => validateRevokeBody(body), reason);
+    }
   });
 });
 
 describe("parseRequestsQuery", () => {
   test("defaults to limit 200 and treats empty params as absent", () => {
-    expect(parseRequestsQuery(new URLSearchParams())).toEqual({ limit: 200 });
-    expect(parseRequestsQuery(new URLSearchParams("exclaveId=&before=&limit="))).toEqual({
-      limit: 200,
-    });
+    for (const query of [new URLSearchParams(), new URLSearchParams("exclaveId=&before=&limit=")]) {
+      expect(parseRequestsQuery(query)).toEqual({ limit: 200 });
+    }
   });
 
   test("parses the full filter set", () => {
@@ -386,19 +345,33 @@ describe("parseRequestsQuery", () => {
   });
 
   test("limit is 1..200 (the page cap doubles as the payload cap, F63) and an out-of-range value is a bad_request, not a default", () => {
-    expect(parseRequestsQuery(new URLSearchParams("limit=1")).limit).toBe(1);
-    expect(parseRequestsQuery(new URLSearchParams("limit=200")).limit).toBe(200);
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=0")), "limit");
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=201")), "limit");
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=10.5")), "limit");
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=abc")), "limit");
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("status=zombie")), "status");
+    for (const [raw, expected] of [
+      ["1", 1],
+      ["200", 200],
+    ] as Array<[string, number]>) {
+      expect(parseRequestsQuery(new URLSearchParams(`limit=${raw}`)).limit).toBe(expected);
+    }
+    const rejections: Array<[string, string]> = [
+      ["limit=0", "limit"],
+      ["limit=201", "limit"],
+      ["limit=10.5", "limit"],
+      ["limit=abc", "limit"],
+      ["status=zombie", "status"],
+    ];
+    for (const [query, reason] of rejections) {
+      expectSudoError(() => parseRequestsQuery(new URLSearchParams(query)), reason);
+    }
   });
 
   test("requestId is the detail-read param: bounded, anything else is a named bad_request (F63)", () => {
-    expect(parseRequestsQuery(new URLSearchParams("requestId=sr_1")).requestId).toBe("sr_1");
-    expect(parseRequestsQuery(new URLSearchParams("")).requestId).toBeUndefined();
-    expect(parseRequestsQuery(new URLSearchParams("requestId=")).requestId).toBeUndefined();
+    const reads: Array<[string, string | undefined]> = [
+      ["requestId=sr_1", "sr_1"],
+      ["", undefined],
+      ["requestId=", undefined],
+    ];
+    for (const [query, expected] of reads) {
+      expect(parseRequestsQuery(new URLSearchParams(query)).requestId).toBe(expected);
+    }
     const err = expectSudoError(
       () => parseRequestsQuery(new URLSearchParams(`requestId=${"x".repeat(129)}`)),
       "requestId",
@@ -407,13 +380,18 @@ describe("parseRequestsQuery", () => {
   });
 
   test("limit borders: Number() quirks survive coercion, blanks default, bounds reject with the exact message", () => {
-    // Blank (missing, empty, whitespace-only) is the default, never 0.
-    expect(parseRequestsQuery(new URLSearchParams("limit=")).limit).toBe(200);
-    expect(parseRequestsQuery(new URLSearchParams("limit=%20%20")).limit).toBe(200);
+    // Blank (missing, empty, whitespace-only) is the default, never 0;
     // Number() quirks: padding, hex, exponent.
-    expect(parseRequestsQuery(new URLSearchParams("limit=%2030%20")).limit).toBe(30);
-    expect(parseRequestsQuery(new URLSearchParams("limit=0x10")).limit).toBe(16);
-    expect(parseRequestsQuery(new URLSearchParams("limit=1e2")).limit).toBe(100);
+    const coercions: Array<[string, number]> = [
+      ["limit=", 200],
+      ["limit=%20%20", 200],
+      ["limit=%2030%20", 30],
+      ["limit=0x10", 16],
+      ["limit=1e2", 100],
+    ];
+    for (const [query, expected] of coercions) {
+      expect(parseRequestsQuery(new URLSearchParams(query)).limit).toBe(expected);
+    }
     for (const raw of ["0", "201", "10.5", "abc", "-1", "9".repeat(30), "1".repeat(10)]) {
       const err = expectSudoError(
         () => parseRequestsQuery(new URLSearchParams(`limit=${raw}`)),
@@ -451,74 +429,68 @@ describe("before cursor", () => {
   });
 
   test("a before that is not a canonical cursor is one named bad_request", () => {
-    // Noise: valid base64url characters, but not JSON once decoded.
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("before=abc")), "before");
-    // Outside the base64url alphabet: the decode lands on nothing parseable.
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("before=not!base64!")), "before");
-    // JSON, but missing or wrong-shaped fields.
-    expectSudoError(
-      () =>
-        parseBeforeCursor(
-          encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt })), // no id
-        ),
-      "before",
-    );
-    expectSudoError(
+    const cases: Array<() => unknown> = [
+      // Noise: valid base64url characters, but not JSON once decoded.
+      () => parseRequestsQuery(new URLSearchParams("before=abc")),
+      // Outside the base64url alphabet: the decode lands on nothing parseable.
+      () => parseRequestsQuery(new URLSearchParams("before=not!base64!")),
+      // JSON, but missing or wrong-shaped fields.
+      () => parseBeforeCursor(encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt }))), // no id
       () => parseBeforeCursor(encodeJson(JSON.stringify({ id: CURSOR.id }))), // no createdAt
-      "before",
-    );
-    expectSudoError(
-      () =>
-        parseBeforeCursor(
-          encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt, id: "" })), // empty id
-        ),
-      "before",
-    );
-    expectSudoError(
-      () =>
-        parseBeforeCursor(
-          encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt, id: 42 })), // non-string id
-        ),
-      "before",
-    );
-    // A non-ISO or non-canonical createdAt: `Date.parse` accepts both shapes,
-    // the canonical re-encoding check rejects them.
-    expectSudoError(
+      () => parseBeforeCursor(encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt, id: "" }))), // empty id
+      () => parseBeforeCursor(encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt, id: 42 }))), // non-string id
+      // A non-ISO or non-canonical createdAt: `Date.parse` accepts both shapes,
+      // the canonical re-encoding check rejects them.
       () =>
         parseBeforeCursor(encodeJson(JSON.stringify({ createdAt: "2026-01-04", id: CURSOR.id }))),
-      "before",
-    );
-    expectSudoError(
       () =>
         parseBeforeCursor(encodeJson(JSON.stringify({ createdAt: "not a date", id: CURSOR.id }))),
-      "before",
-    );
-    // JSON that is not an object at all.
-    expectSudoError(() => parseBeforeCursor(encodeJson("[1,2]")), "before");
-    expectSudoError(() => parseBeforeCursor(encodeJson("42")), "before");
-    expectSudoError(() => parseBeforeCursor(encodeJson('"sr_3"')), "before");
+      // JSON that is not an object at all.
+      () => parseBeforeCursor(encodeJson("[1,2]")),
+      () => parseBeforeCursor(encodeJson("42")),
+      () => parseBeforeCursor(encodeJson('"sr_3"')),
+      // Wire-level corruption of an otherwise VALID cursor: Node's base64url
+      // decoder silently ignores `=` padding and non-alphabet bytes, so these
+      // used to decode to the canonical value; the byte-exact re-encode check
+      // now refuses them (a broken paging loop must not silently continue
+      // from a non-canonical string).
+      () => parseBeforeCursor(`${encodeCursor(CURSOR)}=`),
+      () => parseBeforeCursor(`${encodeCursor(CURSOR)}==`),
+      () => {
+        const clean = encodeCursor(CURSOR);
+        return parseBeforeCursor(`${clean.slice(0, 4)}!${clean.slice(4)}`);
+      },
+    ];
+    for (const run of cases) {
+      expectSudoError(run, "before");
+    }
   });
 });
 
 describe("validateSudoExecdDownloadTokenParams", () => {
   test("an absent target defaults to the exclave's own; a known build target rides through", () => {
-    expect(validateSudoExecdDownloadTokenParams({})).toEqual({});
-    expect(validateSudoExecdDownloadTokenParams({ target: "bun-linux-x64" })).toEqual({
-      target: "bun-linux-x64",
-    });
-    // A known but non-execd target passes the DTO; the service answers
-    // target_mismatch / unsupported_target with the domain code.
-    expect(validateSudoExecdDownloadTokenParams({ target: "bun-darwin-arm64" })).toEqual({
-      target: "bun-darwin-arm64",
-    });
+    const accepts: Array<
+      [Record<string, unknown>, ReturnType<typeof validateSudoExecdDownloadTokenParams>]
+    > = [
+      [{}, {}],
+      [{ target: "bun-linux-x64" }, { target: "bun-linux-x64" }],
+      // A known but non-execd target passes the DTO; the service answers
+      // target_mismatch / unsupported_target with the domain code.
+      [{ target: "bun-darwin-arm64" }, { target: "bun-darwin-arm64" }],
+    ];
+    for (const [params, expected] of accepts) {
+      expect(validateSudoExecdDownloadTokenParams(params)).toEqual(expected);
+    }
   });
 
   test("garbage targets and wrong types are a bad_request naming the field", () => {
-    expectSudoError(
-      () => validateSudoExecdDownloadTokenParams({ target: "sparc-solaris" }),
-      "target",
-    );
-    expectSudoError(() => validateSudoExecdDownloadTokenParams({ target: 42 }), "target");
-    expectSudoError(() => validateSudoExecdDownloadTokenParams(null), "params");
+    const rejections: Array<[unknown, string]> = [
+      [{ target: "sparc-solaris" }, "target"],
+      [{ target: 42 }, "target"],
+      [null, "params"],
+    ];
+    for (const [params, reason] of rejections) {
+      expectSudoError(() => validateSudoExecdDownloadTokenParams(params), reason);
+    }
   });
 });
