@@ -104,10 +104,12 @@ export class NavigateDto extends BrowserNavigateFieldsDto {
 /**
  * `browser_snapshot` input (0.9.2): the SHARED browser_snapshot contract
  * (@muzzle/protocol/browser-dto BrowserSnapshotFieldsDto - optional `mode`
- * ("full" default / "compact" / "interactive") and optional `maxDepth`
- * 1..32) plus this surface's sessionId. The compaction runs navigator-side
- * on the already-redacted snapshot, so the client cannot drift from the
- * Hub's op params and the navigator's control-API body.
+ * ("full" wire default / "compact" / "interactive") and optional `maxDepth`
+ * 1..32) plus this surface's sessionId. 0.9.16: the TOOL layer (execute()
+ * below) defaults an omitted mode to "compact" - the shared DTO and the
+ * Hub/Navigator wire contract keep "full" as their default. The compaction
+ * runs navigator-side on the already-redacted snapshot, so the client cannot
+ * drift from the Hub's op params and the navigator's control-API body.
  */
 export class SnapshotDto extends BrowserSnapshotFieldsDto {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
@@ -391,7 +393,7 @@ export class BrowserNavigateTool extends Tool {
   description =
     "Navigate a browser session to an https:// URL. Returns {url, title, httpStatus} of the final page plus challenge state {detected, kind} when an anti-bot interstitial is showing — on a challenge page, use the returned snapshot refs (or take a browser_snapshot if the snapshot was omitted) and complete the challenge with browser_act instead of retrying. " +
     'By default the result includes a compact post-navigation aria snapshot (includeSnapshot: true with snapshotMode "compact"), so refs arrive in the same round-trip with no separate browser_snapshot call; opt out with includeSnapshot: false, or pass snapshotMode "interactive"/"full" for a different detail level (snapshotMode alone implies includeSnapshot). ' +
-    "The inline snapshot is capped at ~128 KiB: on very large pages compact/interactive modes fit it to the cap, truncating the tail with an explicit '- ... [truncated: N lines omitted to fit budget]' marker (refs and challenge iframes are preserved) instead of omitting it; mode \"full\" stays strict and can omit with snapshot_too_large. " +
+    'The inline snapshot is capped at ~128 KiB: on very large pages compact/interactive modes fit it to the cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker (refs and challenge iframes are preserved) instead of omitting it; mode "full" stays strict and can omit with snapshot_too_large. ' +
     "includeScreenshot: true attaches a bounded inline JPEG (<= 96 KiB base64) for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly; a snapshot/screenshot problem never fails the navigation (snapshotOmitted/screenshotOmitted carries a reason code). " +
     "A navigation-triggered file download returns a metadata-only download descriptor (never the bytes) — save it with browser_download_save.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_navigate.inputSchema;
@@ -425,10 +427,13 @@ export class BrowserNavigateTool extends Tool {
  *
  * Optional `mode` compacts the REDACTED snapshot navigator-side
  * (after every security gate; refs are preserved verbatim):
- * - "full" (default): the complete redacted aria tree - backward-compatible.
- * - "compact": prunes empty structural wrappers, collapses single-child
- *   chains, truncates long static text; scopes to the topmost [modal]
- *   dialog only when one is explicitly reflected.
+ * - "compact" (0.9.16 default at this MCP tool layer): prunes empty
+ *   structural wrappers, collapses single-child chains, truncates long
+ *   static text; scopes to the topmost [modal] dialog only when one is
+ *   explicitly reflected.
+ * - "full": the complete redacted aria tree - the explicit verbatim opt-in
+ *   (the Hub/Navigator wire default remains "full" for backward
+ *   compatibility; this tool now sends "compact" when mode is omitted).
  * - "interactive": keeps only actionable controls plus minimal named
  *   ancestor context (row/listitem/form/dialog/region/navigation/main) that
  *   disambiguates duplicate controls; drops static text and unnamed
@@ -450,7 +455,7 @@ export class BrowserSnapshotTool extends Tool {
     "Get the aria snapshot of the current page: roles, names and refs for browser_act/browser_fill_secret, plus the challenge state {detected, kind}. " +
     "Refs look like e12 and may carry a frame prefix (f1e12 after navigations; fNeN inside an iframe) — accept the f?eN shape everywhere. " +
     "Prefer this over browser_screenshot for reading page content and finding actionable controls — use browser_screenshot only for visual layout or non-ARIA widgets. " +
-    'On large pages the default "full" mode is verbatim and stays strict — it can exceed the size budget and fail with snapshot_too_large. Modes "compact" and "interactive" instead FIT the page to the budget (up to ~256 KiB here): they tighten and, when still over, truncate the tail with an explicit "- ... [truncated: N lines omitted to fit budget]" marker, always preserving refs and ref-carrying challenge iframes — prefer them over falling back to browser_screenshot. ' +
+    'The default mode is "compact": it fits large pages to the budget (up to ~256 KiB here), truncating the tail with an explicit "- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]" marker while always preserving refs and ref-carrying challenge iframes — prefer it over falling back to browser_screenshot. Mode "interactive" keeps only actionable controls plus minimal named context; mode "full" is the verbatim opt-in and stays strict — on large pages it can exceed the size budget and fail with snapshot_too_large. ' +
     "Input values are redacted and cookies never appear; while a filled password is visible in plain text the snapshot is refused with snapshot_blocked_sensitive (hide it or navigate away first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_snapshot.inputSchema;
 
@@ -458,8 +463,13 @@ export class BrowserSnapshotTool extends Tool {
     const validated = SnapshotDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     const { sessionId, mode, maxDepth } = validated.value;
+    // 0.9.16: the MCP tool layer defaults an omitted mode to "compact" (like
+    // browser_navigate's inline snapshot since 0.9.13), so a follow-up
+    // snapshot after a truncated navigate fits the budget instead of failing
+    // snapshot_too_large. An explicit "full"/"interactive" passes through
+    // unchanged; the Hub/Navigator wire default stays "full".
     return await this.api.browserSnapshot(sessionId, {
-      ...(mode !== undefined ? { mode } : {}),
+      mode: mode ?? "compact",
       ...(maxDepth !== undefined ? { maxDepth } : {}),
     });
   }

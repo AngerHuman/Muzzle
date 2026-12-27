@@ -558,12 +558,28 @@ describe("browser_navigate", () => {
 });
 
 describe("browser_snapshot", () => {
-  test("returns the aria snapshot", async () => {
+  test("returns the aria snapshot; an omitted mode defaults to compact (0.9.16)", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserSnapshotTool(api);
     const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserSnapshotResult;
     expect(result.snapshot).toContain("ref=e3");
-    expect(api.calls).toEqual([{ method: "browserSnapshot", args: ["sess-1", {}] }]);
+    // 0.9.16: the MCP tool layer sends mode "compact" when the caller omits
+    // it, so a follow-up snapshot after a truncated navigate fits the budget
+    // instead of failing snapshot_too_large (the wire default stays "full").
+    expect(api.calls).toEqual([
+      { method: "browserSnapshot", args: ["sess-1", { mode: "compact" }] },
+    ]);
+  });
+
+  test("0.9.16: an explicit full/interactive mode passes through unchanged", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserSnapshotTool(api);
+    await tool.execute({ sessionId: "sess-1", mode: "full" });
+    await tool.execute({ sessionId: "sess-1", mode: "interactive" });
+    expect(api.calls).toEqual([
+      { method: "browserSnapshot", args: ["sess-1", { mode: "full" }] },
+      { method: "browserSnapshot", args: ["sess-1", { mode: "interactive" }] },
+    ]);
   });
 
   test("0.9.2: passes mode and maxDepth through", async () => {
@@ -1523,6 +1539,21 @@ describe("tool metadata", () => {
     expect(screenshot).toContain('autoScreenshot: "on_change"');
     expect(screenshot).toContain("browser_navigate");
     expect(screenshot).toContain("browser_act");
+  });
+
+  test("0.9.16: the browser_snapshot description documents the compact default and the actionable footer", () => {
+    const api = new MockBrowserApi();
+    const snapshot = new BrowserSnapshotTool(api).description;
+    // The default is compact now; full is the explicit verbatim opt-in.
+    expect(snapshot).toContain('The default mode is "compact"');
+    expect(snapshot).toContain('mode "full" is the verbatim opt-in');
+    expect(snapshot).toContain("snapshot_too_large");
+    // The truncation footer carries the actionable hint.
+    expect(snapshot).toContain("lines omitted to fit budget");
+    expect(snapshot).toContain('browser_snapshot(mode="interactive") or maxDepth to narrow');
+    // browser_act keeps its snapshot opt-in (unchanged by 0.9.16).
+    const act = new BrowserActTool(api).description;
+    expect(act).toContain("includeSnapshot stays opt-in");
   });
 });
 

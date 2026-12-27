@@ -544,4 +544,28 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     // the Hub/Navigator wire contract keep includeSnapshot opt-in).
     expect(contract.note).toContain("client layer");
   });
+
+  test("browser_snapshot schema descriptions document the 0.9.16 compact default (shape unchanged)", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.browser_snapshot;
+    const props = contract.inputSchema.properties as unknown as Record<
+      string,
+      { description?: string; enum?: readonly string[] }
+    >;
+    // The advertised wire shape is untouched: same properties, same enum,
+    // same required keys — only the description wording changed.
+    expect(Object.keys(props).sort()).toEqual(["maxDepth", "mode", "sessionId"].sort());
+    expect(contract.inputSchema.required).toEqual(["sessionId"]);
+    expect(props.mode?.enum).toEqual(["full", "compact", "interactive"]);
+
+    const mode = props.mode?.description ?? "";
+    expect(mode).toContain('default "compact"');
+    expect(mode).toContain("snapshot_too_large");
+    // The truncation footer wording carries the actionable hint.
+    expect(mode).toContain("lines omitted to fit budget");
+    expect(mode).toContain('browser_snapshot(mode="interactive") or maxDepth to narrow');
+
+    // The contract note pins the default to the client layer (the DTO and
+    // the Hub/Navigator wire contract keep "full" as their default).
+    expect(contract.note).toContain("client layer");
+  });
 });
