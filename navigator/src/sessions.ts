@@ -254,8 +254,16 @@ export const DOWNLOAD_SETTLE_TIMEOUT_MS = 30_000;
 export const MAX_CONCURRENT_DOWNLOADS_PER_SESSION = 2;
 /** Bounded per-session ring buffer of completed download descriptors. */
 export const DOWNLOAD_RING_BUFFER_MAX = 16;
-/** Max aria snapshot bytes the control API will return. */
-export const MAX_SNAPSHOT_BYTES = 1024 * 1024; // 1 MiB
+/**
+ * Local-development fallback per-result budget (1 MiB), used ONLY when the
+ * Hub did not pass maxResultBytes on openSession (direct control-API access
+ * with no Hub in the path — there is no wire cap to protect then). It is
+ * deliberately NOT a clamp on Hub-derived budgets: the Hub hands
+ * browserMaxResultBytes() (the OpResult wire cap minus envelope headroom,
+ * ~256 KiB), which is always smaller, so this value is unreachable in
+ * production and must not masquerade as a snapshot size limit.
+ */
+export const LOCAL_DEV_MAX_RESULT_BYTES = 1024 * 1024; // 1 MiB
 /**
  * Internal OOM guard on the RAW capture (0.9.2): the raw aria snapshot is
  * bounded at 2 MiB before redaction/compaction, so a pathological page
@@ -274,8 +282,10 @@ const MAX_SCREENSHOT_BASE64 = 96 * 1024;
 // high-res captures use the standalone browser_screenshot artifact path.
 // ---------------------------------------------------------------------------
 
-/** Inline base64 ceiling: 48 KiB base64 ≈ 36 KiB raw JPEG. */
-export const INLINE_SCREENSHOT_MAX_BASE64_BYTES = 48 * 1024;
+/** Inline base64 ceiling: 96 KiB base64 ≈ 72 KiB raw JPEG (0.9.15, raised
+ *  from 48 KiB to match MAX_SCREENSHOT_BASE64 so dense pages stop getting
+ *  screenshotOmitted "too_large"). */
+export const INLINE_SCREENSHOT_MAX_BASE64_BYTES = 96 * 1024;
 /** Inline quality ladder: start at 40, fall back to 20 (at most 2 captures). */
 export const INLINE_VISUAL_QUALITIES = [40, 20];
 /**
@@ -303,14 +313,16 @@ export const INLINE_SCREENSHOT_TIMEOUT_MS = 3_000;
 export const INLINE_SCREENSHOT_RESERVE_BYTES = 128;
 
 /**
- * Effective snapshot budget: the session's per-result budget clamped to the
- * absolute cap. Compared against the UTF-8 byte length of the JSON-encoded
- * payload — the wire codec measures UTF-8 BYTES against the ops frame cap,
- * not UTF-16 code units (0.7.14 finding: a CJK-heavy snapshot passes a
- * `.length` check while blowing the wire cap and hard-closing the tunnel).
+ * Effective snapshot budget: the session's per-result budget, floored at 1
+ * byte. Compared against the UTF-8 byte length of the JSON-encoded payload —
+ * the wire codec measures UTF-8 BYTES against the OpResult cap, not UTF-16
+ * code units (0.7.14 finding: a CJK-heavy snapshot passes a `.length` check
+ * while blowing the wire cap and hard-closing the tunnel). The absolute wire
+ * ceiling lives in @muzzle/wire (OP_RESULT_MAX_BYTES) and in the Hub's
+ * browserMaxResultBytes derivation — not here.
  */
 export function snapshotByteLimit(maxResultBytes: number): number {
-  return Math.min(MAX_SNAPSHOT_BYTES, Math.max(1, maxResultBytes));
+  return Math.max(1, maxResultBytes);
 }
 
 /** UTF-8 byte length of a string — the measure the wire codec enforces. */
@@ -1019,7 +1031,8 @@ export interface OpenSessionInput {
    * minus envelope headroom). Snapshot and screenshot results are refused
    * with snapshot_too_large/screenshot_too_large when they would exceed it,
    * so a valid navigator response can never blow the Hub->exclave frame cap.
-   * Absent (local development): the absolute caps apply.
+   * Absent (local development, no Hub in the path):
+   * LOCAL_DEV_MAX_RESULT_BYTES applies as the fallback.
    */
   maxResultBytes?: number;
   /**
@@ -1491,6 +1504,15 @@ export interface SnapshotOptions {
   mode?: BrowserSnapshotMode;
   /** Optional depth cap (1..32, validated at the DTO); top-level = depth 1. */
   maxDepth?: number;
+  /**
+   * Internal (0.9.15): an optional tighter byte budget for the JSON-encoded
+   * output, set by captureIncludedSnapshot for inline navigate/act captures
+   * (never accepted from the control-API DTO, which is strict). "compact"/
+   * "interactive" fit the output to min(this, the session budget) with the
+   * pass ladder in snapshot-compact.ts; "full" ignores it and the hard guard
+   * still refuses over-budget output with snapshot_too_large.
+   */
+  maxBytes?: number;
 }
 
 /**
@@ -1502,6 +1524,16 @@ export interface SnapshotOptions {
  * browser_snapshot call, an overflowing frame hard-closes the tunnel.
  */
 export const INCLUDED_SNAPSHOT_RESERVE_BYTES = 64;
+
+/**
+ * Cap (bytes) on an INLINE snapshot riding in a navigate/act result (0.9.15):
+ * the inline budget is min(session.maxResultBytes, INLINE_SNAPSHOT_MAX_BYTES)
+ * minus the result wrapper and INCLUDED_SNAPSHOT_RESERVE_BYTES. The inline
+ * capture keeps the LLM context bounded (~128 KiB) even though the session's
+ * per-result budget is ~256 KiB; the full budget stays available to a
+ * standalone browser_snapshot.
+ */
+export const INLINE_SNAPSHOT_MAX_BYTES = 128 * 1024;
 
 // ---------------------------------------------------------------------------
 // 0.9.3 inline visual feedback: the navigate/act inline screenshot pipeline.

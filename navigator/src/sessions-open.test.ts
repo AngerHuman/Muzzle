@@ -217,9 +217,12 @@ function openInput(overrides: Record<string, unknown> = {}) {
 // ---------------------------------------------------------------------------
 
 describe("per-result size budget", () => {
-  test("limit helpers clamp to the absolute caps", () => {
+  test("limit helpers floor at 1 and clamp the screenshot to its absolute cap", () => {
     expect(snapshotByteLimit(100)).toBe(100);
-    expect(snapshotByteLimit(10 * 1024 * 1024)).toBe(1024 * 1024);
+    // No absolute snapshot clamp anymore: the Hub-derived budget (OpResult cap
+    // minus headroom) is the ceiling; the wire codec is the backstop.
+    expect(snapshotByteLimit(10 * 1024 * 1024)).toBe(10 * 1024 * 1024);
+    expect(snapshotByteLimit(0)).toBe(1);
     expect(screenshotBase64Limit(100)).toBe(100);
     expect(screenshotBase64Limit(10 * 1024 * 1024)).toBe(96 * 1024);
   });
@@ -277,7 +280,8 @@ describe("per-result size budget", () => {
       screenshotBytes: 0,
     };
     configureBrowserLaunch({ launcher: async () => makeFakeBrowser(controls) });
-    // The Hub per-result budget: OP_FRAME_MAX_BYTES (131072) - 8 KiB.
+    // The Hub per-result budget: OP_RESULT_MAX_BYTES (262144) minus envelope
+    // headroom would be ~262 KiB; this test pins an explicit smaller budget.
     await openSession(openInput({ maxResultBytes: 122_880 }));
     try {
       await expect(snapshot("bs_open-test-1")).rejects.toMatchObject({

@@ -2503,6 +2503,158 @@ describe("0.9.2 compact snapshot mode", () => {
       await closeSession(SESSION);
     }
   });
+
+  // -------------------------------------------------------------------------
+  // 0.9.15 budget-aware snapshot fitting (snapshot-budget-ssot ticket)
+  // -------------------------------------------------------------------------
+
+  // Multi-byte text built from code points keeps the repo Latin-script-only
+  // (AGENTS.md) while exercising the UTF-8 byte measurement (2 bytes/char).
+  const CYR = String.fromCodePoint(0x0410);
+  const jsonBytes = (text: string): number => Buffer.byteLength(JSON.stringify(text), "utf8");
+
+  /** A large tracker-like page: 2000 multi-byte rows (~200 KiB raw), a ref
+   *  at the top and a ref-carrying challenge iframe at the very bottom. */
+  const largePageSpec = (rows: number): TicketPageSpec => {
+    const lines: string[] = ["- main:", '  - button "Act" [ref=e1]'];
+    for (let i = 1; i <= rows; i++) {
+      lines.push(`  - text "${CYR.repeat(40)} row ${i}"`);
+    }
+    lines.push('- iframe "Turnstile widget":');
+    lines.push("  - generic:");
+    lines.push('    - checkbox "Verify you are human" [ref=f1e2]');
+    return {
+      url: "https://example.com/",
+      title: "Fake",
+      snapshotText: lines.join("\n"),
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "btn", matches: [], tag: "button", ref: "e1" }],
+        },
+      ],
+    };
+  };
+
+  test("navigate inline compact fits a large page to the inline budget instead of omitting (0.9.15)", async () => {
+    // Session budget 300_000 (> the 128 KiB inline cap): the inline snapshot
+    // must be capped at min(maxResultBytes, 128 KiB) minus the wrapper, so
+    // the ~200 KiB compact output is truncated with an explicit marker and
+    // ATTACHED — not omitted with snapshot_too_large.
+    await makeSession(largePageSpec(2000), { maxResultBytes: 300_000 });
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeSnapshot: true,
+        snapshotMode: "compact",
+      });
+      expect(result.url).toBe("https://example.com/");
+      expect(result.snapshotOmitted).toBeUndefined();
+      expect(result.snapshot).toBeDefined();
+      const text = result.snapshot as string;
+      expect(jsonBytes(text)).toBeLessThanOrEqual(128 * 1024);
+      // The inline cap forced the pass-3 truncation...
+      expect(text).toContain("lines omitted to fit budget");
+      // ...the top prefix (with its ref) is kept...
+      expect(text).toContain("[ref=e1]");
+      // ...and the ref-carrying iframe at the very bottom survives.
+      expect(text).toContain("[ref=f1e2]");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("standalone snapshot compact uses the full session budget beyond the inline cap (0.9.15)", async () => {
+    await makeSession(largePageSpec(2000), { maxResultBytes: 300_000 });
+    try {
+      const { snapshot: text } = await snapshot(SESSION, { mode: "compact" });
+      // Larger than the 128 KiB inline cap — the standalone path gets the
+      // full session budget...
+      expect(jsonBytes(text)).toBeGreaterThan(128 * 1024);
+      expect(jsonBytes(text)).toBeLessThanOrEqual(300_000);
+      // ...and the ~200 KiB compact output fits at pass 1: no marker, and
+      // the tail (row 2000) is present.
+      expect(text).not.toContain("omitted to fit budget");
+      expect(text).toContain("row 2000");
+      expect(text).toContain("[ref=f1e2]");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("full mode stays strict while compact fits the same page (0.9.15)", async () => {
+    await makeSession(largePageSpec(2000), { maxResultBytes: 150_000 });
+    try {
+      // "full" is verbatim: the ~200 KiB output exceeds the 150_000 budget
+      // and is refused with snapshot_too_large.
+      await expect(snapshot(SESSION, { mode: "full" })).rejects.toMatchObject({
+        code: "snapshot_too_large",
+      });
+      expect(sessionCount()).toBe(1); // refused, not tainted
+      // "compact" fits the same page to the budget with a marker.
+      const { snapshot: text } = await snapshot(SESSION, { mode: "compact" });
+      expect(jsonBytes(text)).toBeLessThanOrEqual(150_000);
+      expect(text).toContain("lines omitted to fit budget");
+      expect(text).toContain("[ref=f1e2]");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("snapshot telemetry distinguishes raw/compact stages and logs compacted_to_budget (0.9.15)", async () => {
+    const logged: Array<Record<string, unknown>> = [];
+    const original = process.stdout.write;
+    process.stdout.write = ((chunk: unknown) => {
+      try {
+        const parsed = JSON.parse(String(chunk)) as Record<string, unknown>;
+        if (typeof parsed.event === "string") logged.push(parsed);
+      } catch {
+        // not a JSON log line
+      }
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      await makeSession(largePageSpec(2000), { maxResultBytes: 150_000 });
+      try {
+        // Compact fitting runs -> compacted_to_budget with byte counts.
+        await snapshot(SESSION, { mode: "compact" });
+        const fitted = logged.find((l) => l.event === "snapshot.compacted_to_budget");
+        expect(fitted).toBeDefined();
+        expect(typeof fitted?.rawBytes).toBe("number");
+        expect(typeof fitted?.compactBytes).toBe("number");
+        expect(typeof fitted?.finalBytes).toBe("number");
+        expect((fitted?.finalBytes as number) <= 150_000).toBe(true);
+        expect((fitted?.omittedLines as number) > 0).toBe(true);
+        expect(fitted?.limitBytes).toBe(150_000);
+
+        // Full-mode refusal -> snapshot.too_large with stage "compact".
+        logged.length = 0;
+        await expect(snapshot(SESSION, { mode: "full" })).rejects.toMatchObject({
+          code: "snapshot_too_large",
+        });
+        const compactRefusal = logged.find((l) => l.event === "snapshot.too_large");
+        expect(compactRefusal?.stage).toBe("compact");
+      } finally {
+        await closeSession(SESSION);
+      }
+
+      // Raw capture over the 2 MiB OOM guard -> stage "raw".
+      logged.length = 0;
+      const huge = largePageSpec(1);
+      huge.snapshotText = "x".repeat(2_100_000);
+      await makeSession(huge, { maxResultBytes: 300_000 });
+      try {
+        await expect(snapshot(SESSION, { mode: "compact" })).rejects.toMatchObject({
+          code: "snapshot_too_large",
+        });
+        const rawRefusal = logged.find((l) => l.event === "snapshot.too_large");
+        expect(rawRefusal?.stage).toBe("raw");
+      } finally {
+        await closeSession(SESSION);
+      }
+    } finally {
+      process.stdout.write = original;
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2720,9 +2872,9 @@ describe("0.9.3 inline visual feedback", () => {
     }
   });
 
-  test("an inline capture that fits neither quality is omitted with too_large (48 KiB cap)", async () => {
+  test("an inline capture that fits neither quality is omitted with too_large (96 KiB cap)", async () => {
     const spec = inlineSpec();
-    spec.screenshotBody = () => Buffer.alloc(40_000, 0xcd); // ~53 KiB base64 at any quality
+    spec.screenshotBody = () => Buffer.alloc(80_000, 0xcd); // ~107 KiB base64 at any quality
     const harness = await makeInlineSession(spec);
     try {
       const result = await navigate(SESSION, "https://example.com/", {
@@ -2733,6 +2885,24 @@ describe("0.9.3 inline visual feedback", () => {
       expect(result.screenshotOmitted).toBe("too_large");
       // Both ladder steps were attempted.
       expect(harness.state.screenshotOptions.map((o) => o.quality)).toEqual([40, 20]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an inline capture between the old 48 KiB and the new 96 KiB ceiling is attached (0.9.15)", async () => {
+    const spec = inlineSpec();
+    spec.screenshotBody = () => Buffer.alloc(60_000, 0xcd); // ~80 KiB base64
+    const harness = await makeInlineSession(spec);
+    try {
+      const result = await navigate(SESSION, "https://example.com/", {
+        includeScreenshot: true,
+      });
+      expect(result.screenshot?.bytes).toBe(60_000);
+      expect(result.screenshotOmitted).toBeUndefined();
+      // Fits at the first ladder step under the raised 96 KiB ceiling —
+      // under the old 48 KiB ceiling this was omitted with too_large.
+      expect(harness.state.screenshotOptions.map((o) => o.quality)).toEqual([40]);
     } finally {
       await closeSession(SESSION);
     }
@@ -2760,8 +2930,10 @@ describe("0.9.3 inline visual feedback", () => {
 
   test("the quality ladder steps down from 40 to 20 until the base64 fits", async () => {
     const spec = inlineSpec();
+    // q=40 yields ~107 KiB base64 — over the 96 KiB inline ceiling — so the
+    // ladder steps down to q=20, whose tiny capture fits.
     spec.screenshotBody = (options) =>
-      options.quality === 40 ? Buffer.alloc(40_000, 0xcd) : Buffer.alloc(100, 0xab);
+      options.quality === 40 ? Buffer.alloc(80_000, 0xcd) : Buffer.alloc(100, 0xab);
     const harness = await makeInlineSession(spec);
     try {
       const result = await navigate(SESSION, "https://example.com/", {
