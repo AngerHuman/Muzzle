@@ -21,6 +21,18 @@ import {
   parseSemVer,
 } from "./execd";
 
+/** Runs the parser on one frame and returns the thrown error, asserting its type. */
+function catchParse(line: string): ExecdProtocolError {
+  let caught: unknown;
+  try {
+    parseExecdRequest(line);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ExecdProtocolError);
+  return caught as ExecdProtocolError;
+}
+
 describe("parseExecdRequest", () => {
   test("parses every op with an object params payload", () => {
     for (const op of ["probe", "prepare", "exec", "cancel"] as const) {
@@ -42,15 +54,9 @@ describe("parseExecdRequest", () => {
 
   test("rejects invalid JSON and non-object frames without an id", () => {
     for (const line of ["{", "null", "[]", '"x"', "42"]) {
-      let caught: unknown;
-      try {
-        parseExecdRequest(line);
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeInstanceOf(ExecdProtocolError);
-      expect((caught as ExecdProtocolError).code).toBe("bad_request");
-      expect((caught as ExecdProtocolError).id).toBeNull();
+      const error = catchParse(line);
+      expect(error.code).toBe("bad_request");
+      expect(error.id).toBeNull();
     }
   });
 
@@ -60,26 +66,13 @@ describe("parseExecdRequest", () => {
       '{"id":3,"op":"probe","params":[]}',
       '{"id":3,"op":"probe","params":null}',
     ]) {
-      let caught: unknown;
-      try {
-        parseExecdRequest(line);
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeInstanceOf(ExecdProtocolError);
-      expect((caught as ExecdProtocolError).id).toBe(3);
+      expect(catchParse(line).id).toBe(3);
     }
   });
 
   test("rejects ids that are not non-negative safe integers", () => {
     for (const id of [-1, 1.5, "1", null, undefined]) {
-      let caught: unknown;
-      try {
-        parseExecdRequest(JSON.stringify({ id, op: "probe", params: {} }));
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeInstanceOf(ExecdProtocolError);
+      catchParse(JSON.stringify({ id, op: "probe", params: {} }));
     }
   });
 });
@@ -202,6 +195,19 @@ describe("execd SemVer and version ranges", () => {
   });
 });
 
+/**
+ * Asserts one result guard accepts every well-formed value and rejects every
+ * malformed shape, so the three guards below stay in lockstep.
+ */
+function checkGuard(
+  guard: (value: unknown) => boolean,
+  accept: unknown[],
+  reject: unknown[],
+): void {
+  for (const value of accept) expect(guard(value)).toBe(true);
+  for (const value of reject) expect(guard(value)).toBe(false);
+}
+
 describe("result guards", () => {
   const PROBE_RESULT = {
     available: true,
@@ -212,18 +218,6 @@ describe("result guards", () => {
     pinnedGrantKids: ["kid1"],
     callerUid: 1000,
   };
-
-  test("isExecdProbeResult accepts a well-formed probe result", () => {
-    expect(isExecdProbeResult(PROBE_RESULT)).toBe(true);
-  });
-
-  test("isExecdProbeResult rejects wrong shapes", () => {
-    expect(isExecdProbeResult(null)).toBe(false);
-    expect(isExecdProbeResult({ ...PROBE_RESULT, available: false })).toBe(false);
-    expect(isExecdProbeResult({ ...PROBE_RESULT, version: 1 })).toBe(false);
-    expect(isExecdProbeResult({ ...PROBE_RESULT, callerUid: "1000" })).toBe(false);
-    expect(isExecdProbeResult({ ...PROBE_RESULT, pinnedGrantKids: ["kid1", 2] })).toBe(false);
-  });
 
   const PREPARE_RESULT = {
     hostId: "host_1",
@@ -236,17 +230,6 @@ describe("result guards", () => {
     maxTimeoutMs: 30_000,
     maxOutputBytes: 262_144,
   };
-
-  test("isExecdPrepareResult accepts a well-formed prepare result", () => {
-    expect(isExecdPrepareResult(PREPARE_RESULT)).toBe(true);
-  });
-
-  test("isExecdPrepareResult rejects wrong shapes", () => {
-    expect(isExecdPrepareResult(null)).toBe(false);
-    expect(isExecdPrepareResult({ ...PREPARE_RESULT, argv: ["systemctl", 1] })).toBe(false);
-    expect(isExecdPrepareResult({ ...PREPARE_RESULT, maxTimeoutMs: "30000" })).toBe(false);
-    expect(isExecdPrepareResult({ ...PREPARE_RESULT, maxOutputBytes: null })).toBe(false);
-  });
 
   const EXEC_RESULT = {
     jti: "jti_1",
@@ -263,17 +246,45 @@ describe("result guards", () => {
     outputSha256: "cd".repeat(32),
   };
 
-  test("isExecdExecResult accepts a well-formed exec result", () => {
-    expect(isExecdExecResult(EXEC_RESULT)).toBe(true);
-    expect(isExecdExecResult({ ...EXEC_RESULT, exitCode: null, signal: "SIGTERM" })).toBe(true);
+  test("isExecdProbeResult accepts a well-formed result and rejects wrong shapes", () => {
+    checkGuard(
+      isExecdProbeResult,
+      [PROBE_RESULT],
+      [
+        null,
+        { ...PROBE_RESULT, available: false },
+        { ...PROBE_RESULT, version: 1 },
+        { ...PROBE_RESULT, callerUid: "1000" },
+        { ...PROBE_RESULT, pinnedGrantKids: ["kid1", 2] },
+      ],
+    );
   });
 
-  test("isExecdExecResult rejects wrong shapes", () => {
-    expect(isExecdExecResult(null)).toBe(false);
-    expect(isExecdExecResult({ ...EXEC_RESULT, jti: 7 })).toBe(false);
-    expect(isExecdExecResult({ ...EXEC_RESULT, durationMs: Number.NaN })).toBe(false);
-    expect(isExecdExecResult({ ...EXEC_RESULT, stdoutTruncated: "no" })).toBe(false);
-    expect(isExecdExecResult({ ...EXEC_RESULT, outputSha256: null })).toBe(false);
+  test("isExecdPrepareResult accepts a well-formed result and rejects wrong shapes", () => {
+    checkGuard(
+      isExecdPrepareResult,
+      [PREPARE_RESULT],
+      [
+        null,
+        { ...PREPARE_RESULT, argv: ["systemctl", 1] },
+        { ...PREPARE_RESULT, maxTimeoutMs: "30000" },
+        { ...PREPARE_RESULT, maxOutputBytes: null },
+      ],
+    );
+  });
+
+  test("isExecdExecResult accepts well-formed results and rejects wrong shapes", () => {
+    checkGuard(
+      isExecdExecResult,
+      [EXEC_RESULT, { ...EXEC_RESULT, exitCode: null, signal: "SIGTERM" }],
+      [
+        null,
+        { ...EXEC_RESULT, jti: 7 },
+        { ...EXEC_RESULT, durationMs: Number.NaN },
+        { ...EXEC_RESULT, stdoutTruncated: "no" },
+        { ...EXEC_RESULT, outputSha256: null },
+      ],
+    );
   });
 
   test("isExecdErrorPayload accepts an error frame and rejects ok/malformed frames", () => {

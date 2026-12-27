@@ -232,10 +232,12 @@ describe("POST /api/exclaves/:id/sudo/revoke", () => {
 });
 
 describe("GET /api/sudo/requests", () => {
-  test("an empty audit history is { requests: [], nextBefore: null }", async () => {
+  test("an empty audit history is exactly { requests: [], nextBefore: null }", async () => {
     const response = await ctx.api("/api/sudo/requests");
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ requests: [], nextBefore: null });
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(Object.keys(body)).toEqual(["requests", "nextBefore"]);
+    expect(body).toEqual({ requests: [], nextBefore: null });
   });
 
   test("an unknown status filter or an out-of-range limit is 400", async () => {
@@ -307,27 +309,170 @@ describe("GET /api/sudo/requests", () => {
     expect(partialBody.requests).toHaveLength(2);
     expect(typeof partialBody.nextBefore).toBe("string");
   });
+
+  test("one row pins the full 26-field list record, in wire order (F63)", async () => {
+    insertExclave("ex_list_contract");
+    insertRequest("sr_list_contract", "ex_list_contract", "2026-01-02T00:00:00.000Z");
+
+    const response = await ctx.api("/api/sudo/requests?exclaveId=ex_list_contract");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      requests: Array<Record<string, unknown>>;
+      nextBefore: string | null;
+    };
+    expect(Object.keys(body)).toEqual(["requests", "nextBefore"]);
+    expect(body.requests).toHaveLength(1);
+    // A short page ends the history.
+    expect(body.nextBefore).toBeNull();
+
+    const row = body.requests[0];
+    if (row === undefined) throw new Error("expected one request row");
+    // The exact SudoRequestListItem field set, in wire order (F63): the list
+    // carries argsCount/argsPreview, never the full argv.
+    expect(Object.keys(row)).toEqual([
+      "id",
+      "exclaveId",
+      "sessionId",
+      "hostId",
+      "callerUid",
+      "profile",
+      "command",
+      "execPath",
+      "binarySha256",
+      "argsCount",
+      "argsPreview",
+      "cwd",
+      "reason",
+      "status",
+      "timeoutMs",
+      "jti",
+      "grantExpiresAt",
+      "exitCode",
+      "signal",
+      "durationMs",
+      "stdoutBytes",
+      "stderrBytes",
+      "truncated",
+      "outputSha256",
+      "createdAt",
+      "reportedAt",
+    ]);
+    expect(row).toEqual({
+      id: "sr_list_contract",
+      exclaveId: "ex_list_contract",
+      sessionId: null,
+      hostId: "host-1234",
+      callerUid: 1000,
+      profile: null,
+      command: "echo",
+      execPath: "/usr/bin/echo",
+      binarySha256: "ab".repeat(32),
+      argsCount: 0,
+      argsPreview: "",
+      cwd: "/home/operator",
+      reason: "restart the service",
+      status: "approved",
+      timeoutMs: 60000,
+      jti: null,
+      grantExpiresAt: null,
+      exitCode: null,
+      signal: null,
+      durationMs: null,
+      stdoutBytes: null,
+      stderrBytes: null,
+      truncated: false,
+      outputSha256: null,
+      createdAt: "2026-01-02T00:00:00.000Z",
+      reportedAt: null,
+    });
+  });
+
+  test("the detail read (?requestId=) returns the one full record with the argv (F63)", async () => {
+    insertExclave("ex_detail_contract");
+    insertRequest("sr_detail_contract", "ex_detail_contract", "2026-01-02T00:00:00.000Z");
+    // Give the row a real argv to prove the detail carries it.
+    ctx.instance.db
+      .query("UPDATE sudo_requests SET args_json = ? WHERE id = 'sr_detail_contract'")
+      .run(JSON.stringify(["--no-pager", "status"]));
+
+    const response = await ctx.api("/api/sudo/requests?requestId=sr_detail_contract");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      requests: Array<Record<string, unknown>>;
+      nextBefore: string | null;
+    };
+    expect(body.nextBefore).toBeNull();
+    expect(body.requests).toHaveLength(1);
+    const row = body.requests[0];
+    expect(row?.args).toEqual(["--no-pager", "status"]);
+    expect(row?.argsCount).toBe(2);
+    expect(row?.argsPreview).toBe("--no-pager status");
+
+    // An unknown id is a 404, an oversized id a 400 — no silent empty page.
+    expect((await ctx.api("/api/sudo/requests?requestId=sr_missing")).status).toBe(404);
+    expect((await ctx.api(`/api/sudo/requests?requestId=${"x".repeat(129)}`)).status).toBe(400);
+    // The list still hides the argv.
+    const list = (await (
+      await ctx.api("/api/sudo/requests?exclaveId=ex_detail_contract")
+    ).json()) as {
+      requests: Array<Record<string, unknown>>;
+    };
+    expect(list.requests[0]).not.toHaveProperty("args");
+    expect(list.requests[0]?.argsCount).toBe(2);
+  });
 });
 
 describe("GET /api/sudo/signing-keys", () => {
-  test("serves the active key, the empty staged slot and the pinned keys JSON", async () => {
+  test("serves the active key, the empty staged slot and the byte-exact keys JSON", async () => {
     const response = await ctx.api("/api/sudo/signing-keys");
     expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("application/json");
+
     const body = (await response.json()) as {
-      active: { kid: string; alg: string; pubPem: string };
+      active: { kid: string; alg: string; pubPem: string; spkiSha256: string };
       staged: unknown;
       grantKeysJson: string;
     };
+    // Exactly these fields, in this order — a renamed or added JSON field is
+    // a public-contract change.
+    expect(Object.keys(body)).toEqual(["active", "staged", "grantKeysJson"]);
+    expect(Object.keys(body.active)).toEqual(["kid", "alg", "pubPem", "spkiSha256"]);
+
     // kid = first 16 hex chars of sha256(spkiDer); the default algorithm is ed25519.
+    expect(typeof body.active.kid).toBe("string");
     expect(body.active.kid).toMatch(/^[0-9a-f]{16}$/u);
+    expect(typeof body.active.alg).toBe("string");
     expect(body.active.alg).toBe("ed25519");
+    expect(typeof body.active.pubPem).toBe("string");
     expect(body.active.pubPem).toContain("BEGIN PUBLIC KEY");
+    expect(typeof body.active.spkiSha256).toBe("string");
     // No MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH configured: nothing staged.
     expect(body.staged).toBeNull();
 
-    const keys = JSON.parse(body.grantKeysJson) as { v: number; keys: Array<{ kid: string }> };
+    // grantKeysJson byte-for-byte: the pretty-printed { v, keys } of the
+    // served public keys, with NO trailing newline on the wire (the trailing
+    // \n belongs to the /etc/muzzle/grant-keys.json file format, not to the
+    // REST field).
+    const grantKeysJson = body.grantKeysJson;
+    expect(typeof grantKeysJson).toBe("string");
+    expect(grantKeysJson.endsWith("\n")).toBe(false);
+    expect(grantKeysJson).toBe(
+      JSON.stringify(
+        {
+          v: 1,
+          keys: [{ kid: body.active.kid, alg: body.active.alg, pubPem: body.active.pubPem }],
+        },
+        null,
+        2,
+      ),
+    );
+    const keys = JSON.parse(grantKeysJson) as { v: number; keys: Array<{ kid: string }> };
     expect(keys.v).toBe(1);
     expect(keys.keys[0]?.kid).toBe(body.active.kid);
+    expect(JSON.parse(grantKeysJson)).toEqual({
+      v: 1,
+      keys: [{ kid: body.active.kid, alg: body.active.alg, pubPem: body.active.pubPem }],
+    });
   });
 });
 

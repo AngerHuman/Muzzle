@@ -84,13 +84,10 @@ describe("sudo vocabulary", () => {
     expect(OPS_METHOD_NAMES).toContain("sudo.report");
   });
 
-  test("the request limits pin the grant TTL and output caps", () => {
+  test("the request limits pin the grant TTL, the output caps and the envelope cap", () => {
     expect(SUDO_REQUEST_LIMITS.minGrantTtlSec).toBe(5);
     expect(SUDO_REQUEST_LIMITS.maxGrantTtlSec).toBe(60);
     expect(SUDO_REQUEST_LIMITS.maxOutputBytes).toBe(1_048_576);
-  });
-
-  test("the request limits pin the envelope cap", () => {
     expect(SUDO_REQUEST_LIMITS.maxGrantEnvelopeBytes).toBe(16 * 1024);
   });
 });
@@ -107,21 +104,24 @@ describe("readGrantJti", () => {
     expect(readGrantJti(grantWith({ v: 1, kid: "kid-1", jti: "jti-1" }))).toBe("jti-1");
   });
 
-  test("returns null for broken JSON or a non-base64url payload", () => {
-    expect(readGrantJti({ payloadB64: "!!!not-base64!!!", sigB64: "c2ln" })).toBeNull();
-    expect(
-      readGrantJti({
-        payloadB64: Buffer.from("{not json", "utf8").toString("base64url"),
-        sigB64: "c2ln",
-      }),
-    ).toBeNull();
-  });
-
-  test("returns null for a missing, empty or non-string jti", () => {
-    expect(readGrantJti(grantWith({ v: 1, kid: "kid-1" }))).toBeNull();
-    expect(readGrantJti(grantWith({ jti: "" }))).toBeNull();
-    expect(readGrantJti(grantWith({ jti: 42 }))).toBeNull();
-    expect(readGrantJti(grantWith(["jti-1"]))).toBeNull();
+  test("returns null for a broken payload or a missing, empty or non-string jti", () => {
+    const cases: Array<[string, SudoGrantEnvelope]> = [
+      ["a non-base64url payload", { payloadB64: "!!!not-base64!!!", sigB64: "c2ln" }],
+      [
+        "payload bytes that are not JSON",
+        {
+          payloadB64: Buffer.from("{not json", "utf8").toString("base64url"),
+          sigB64: "c2ln",
+        },
+      ],
+      ["a missing jti", grantWith({ v: 1, kid: "kid-1" })],
+      ["an empty jti", grantWith({ jti: "" })],
+      ["a non-string jti", grantWith({ jti: 42 })],
+      ["a non-object payload", grantWith(["jti-1"])],
+    ];
+    for (const [label, envelope] of cases) {
+      expect(readGrantJti(envelope), label).toBeNull();
+    }
   });
 });
 
@@ -130,37 +130,33 @@ describe("isValidPosture", () => {
     expect(isValidPosture(linuxPosture())).toBe(true);
   });
 
-  test("rejects non-objects and missing shapes", () => {
-    expect(isValidPosture(null)).toBe(false);
-    expect(isValidPosture("linux")).toBe(false);
-    expect(isValidPosture({ os: "linux", arch: "x64" })).toBe(false);
-    expect(isValidPosture({ os: "linux", arch: "x64", executor: null })).toBe(false);
-  });
-
-  test("rejects an unknown os or a non-string arch", () => {
-    expect(isValidPosture({ ...linuxPosture(), os: "freebsd" })).toBe(false);
-    expect(isValidPosture({ ...linuxPosture(), arch: 42 })).toBe(false);
-  });
-
-  test("rejects wrongly-typed executor fields", () => {
-    expect(isValidPosture(linuxPosture({ available: "yes" }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ version: 7 }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ hostId: undefined }))).toBe(false);
-    // The pinned identity carries the shared HOST_ID_RE shape: too short,
-    // wrong alphabet, or too long all fail closed.
-    expect(isValidPosture(linuxPosture({ hostId: "host_1" }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ hostId: "host id!" }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ hostId: "h".repeat(129) }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ pinnedGrantKids: "kid1" }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ pinnedGrantKids: [1] }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ callerUid: "1000" }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ callerUid: 1.5 }))).toBe(false);
-  });
-
-  test("rejects a wrongly-typed agentUid", () => {
-    expect(isValidPosture({ ...linuxPosture(), agentUid: "1000" })).toBe(false);
-    expect(isValidPosture({ ...linuxPosture(), agentUid: 1.5 })).toBe(false);
-    expect(isValidPosture({ ...linuxPosture(), agentUid: undefined })).toBe(false);
+  test("rejects non-objects, missing shapes and wrongly-typed fields", () => {
+    const cases: Array<[string, unknown]> = [
+      ["null", null],
+      ["a bare string", "linux"],
+      ["no executor", { os: "linux", arch: "x64" }],
+      ["a null executor", { os: "linux", arch: "x64", executor: null }],
+      ["an unknown os", { ...linuxPosture(), os: "freebsd" }],
+      ["a non-string arch", { ...linuxPosture(), arch: 42 }],
+      ["a non-boolean available", linuxPosture({ available: "yes" })],
+      ["a numeric version", linuxPosture({ version: 7 })],
+      ["an undefined hostId", linuxPosture({ hostId: undefined })],
+      // The pinned identity carries the shared HOST_ID_RE shape: too short,
+      // wrong alphabet, or too long all fail closed.
+      ["a too-short hostId", linuxPosture({ hostId: "host_1" })],
+      ["a wrong-alphabet hostId", linuxPosture({ hostId: "host id!" })],
+      ["a too-long hostId", linuxPosture({ hostId: "h".repeat(129) })],
+      ["a non-array pinnedGrantKids", linuxPosture({ pinnedGrantKids: "kid1" })],
+      ["a non-string pinnedGrantKids entry", linuxPosture({ pinnedGrantKids: [1] })],
+      ["a string callerUid", linuxPosture({ callerUid: "1000" })],
+      ["a fractional callerUid", linuxPosture({ callerUid: 1.5 })],
+      ["a string agentUid", { ...linuxPosture(), agentUid: "1000" }],
+      ["a fractional agentUid", { ...linuxPosture(), agentUid: 1.5 }],
+      ["an undefined agentUid", { ...linuxPosture(), agentUid: undefined }],
+    ];
+    for (const [label, posture] of cases) {
+      expect(isValidPosture(posture), label).toBe(false);
+    }
   });
 
   test("accepts the nullable executor fields and agentUid as null", () => {
@@ -178,26 +174,19 @@ describe("canPostureElevate", () => {
     expect(canPostureElevate(linuxPosture())).toBe(true);
   });
 
-  test("refuses darwin and win32", () => {
-    expect(canPostureElevate(linuxPosture({}, "darwin"))).toBe(false);
-    expect(canPostureElevate(linuxPosture({}, "win32"))).toBe(false);
-  });
-
-  test("refuses an unavailable executor", () => {
-    expect(canPostureElevate(linuxPosture({ available: false }))).toBe(false);
-  });
-
-  test("refuses an unpinned host identity", () => {
-    expect(canPostureElevate(linuxPosture({ hostId: null }))).toBe(false);
-  });
-
-  test("refuses an empty pinned grant kid list", () => {
-    expect(canPostureElevate(linuxPosture({ pinnedGrantKids: [] }))).toBe(false);
-  });
-
-  test("refuses a missing or root caller uid", () => {
-    expect(canPostureElevate(linuxPosture({ callerUid: null }))).toBe(false);
-    expect(canPostureElevate(linuxPosture({ callerUid: 0 }))).toBe(false);
+  test("refuses every non-elevating posture", () => {
+    const cases: Array<[string, ExclavePosture]> = [
+      ["darwin", linuxPosture({}, "darwin")],
+      ["win32", linuxPosture({}, "win32")],
+      ["an unavailable executor", linuxPosture({ available: false })],
+      ["an unpinned host identity", linuxPosture({ hostId: null })],
+      ["an empty pinned grant kid list", linuxPosture({ pinnedGrantKids: [] })],
+      ["a missing caller uid", linuxPosture({ callerUid: null })],
+      ["a root caller uid", linuxPosture({ callerUid: 0 })],
+    ];
+    for (const [label, posture] of cases) {
+      expect(canPostureElevate(posture), label).toBe(false);
+    }
   });
 });
 
@@ -215,21 +204,20 @@ describe("isExclaveSudoState", () => {
     ).toBe(true);
   });
 
-  test("rejects non-objects", () => {
-    expect(isExclaveSudoState(null)).toBe(false);
-    expect(isExclaveSudoState([])).toBe(false);
-  });
-
-  test("rejects a wrong policy or timestamps", () => {
-    expect(isExclaveSudoState(sudoState({ policy: "instant" }))).toBe(false);
-    expect(isExclaveSudoState(sudoState({ enabled: "yes" }))).toBe(false);
-    expect(isExclaveSudoState(sudoState({ leaseExpiresAt: 42 }))).toBe(false);
-    expect(isExclaveSudoState(sudoState({ lastPostureAt: 42 }))).toBe(false);
-  });
-
-  test("rejects a malformed nested posture but accepts null", () => {
-    expect(isExclaveSudoState(sudoState({ posture: { os: "linux" } }))).toBe(false);
-    expect(isExclaveSudoState(sudoState({ posture: undefined }))).toBe(false);
+  test("rejects non-objects, a wrong policy, bad timestamps and a malformed posture", () => {
+    const cases: Array<[string, unknown]> = [
+      ["null", null],
+      ["an array", []],
+      ["an unknown policy", sudoState({ policy: "instant" })],
+      ["a non-boolean enabled", sudoState({ enabled: "yes" })],
+      ["a numeric leaseExpiresAt", sudoState({ leaseExpiresAt: 42 })],
+      ["a numeric lastPostureAt", sudoState({ lastPostureAt: 42 })],
+      ["a malformed nested posture", sudoState({ posture: { os: "linux" } })],
+      ["an undefined posture", sudoState({ posture: undefined })],
+    ];
+    for (const [label, state] of cases) {
+      expect(isExclaveSudoState(state), label).toBe(false);
+    }
   });
 });
 
@@ -250,27 +238,23 @@ describe("isSudoRequestRecord", () => {
     ).toBe(true);
   });
 
-  test("rejects non-objects and missing ids", () => {
-    expect(isSudoRequestRecord(null)).toBe(false);
-    expect(isSudoRequestRecord(7)).toBe(false);
-    expect(isSudoRequestRecord({ ...sudoRecord(), id: undefined })).toBe(false);
-  });
-
-  test("rejects an unknown status", () => {
-    expect(isSudoRequestRecord(sudoRecord({ status: "maybe" }))).toBe(false);
-  });
-
-  test("rejects wrongly-typed numerics and arrays", () => {
-    expect(isSudoRequestRecord(sudoRecord({ callerUid: 1.5 }))).toBe(false);
-    expect(isSudoRequestRecord(sudoRecord({ timeoutMs: "60000" }))).toBe(false);
-    expect(isSudoRequestRecord(sudoRecord({ args: "[]" }))).toBe(false);
-    expect(isSudoRequestRecord(sudoRecord({ args: [1] }))).toBe(false);
-    expect(isSudoRequestRecord(sudoRecord({ exitCode: "0" }))).toBe(false);
-    expect(isSudoRequestRecord(sudoRecord({ truncated: 0 }))).toBe(false);
-  });
-
-  test("rejects a malformed nullable audit field", () => {
-    expect(isSudoRequestRecord(sudoRecord({ reportedAt: 42 }))).toBe(false);
-    expect(isSudoRequestRecord(sudoRecord({ signal: 2 }))).toBe(false);
+  test("rejects non-objects, missing ids, an unknown status and wrongly-typed fields", () => {
+    const cases: Array<[string, unknown]> = [
+      ["null", null],
+      ["a number", 7],
+      ["a missing id", { ...sudoRecord(), id: undefined }],
+      ["an unknown status", sudoRecord({ status: "maybe" })],
+      ["a fractional callerUid", sudoRecord({ callerUid: 1.5 })],
+      ["a string timeoutMs", sudoRecord({ timeoutMs: "60000" })],
+      ["a non-array args", sudoRecord({ args: "[]" })],
+      ["a non-string args entry", sudoRecord({ args: [1] })],
+      ["a string exitCode", sudoRecord({ exitCode: "0" })],
+      ["a numeric truncated", sudoRecord({ truncated: 0 })],
+      ["a numeric reportedAt", sudoRecord({ reportedAt: 42 })],
+      ["a numeric signal", sudoRecord({ signal: 2 })],
+    ];
+    for (const [label, record] of cases) {
+      expect(isSudoRequestRecord(record), label).toBe(false);
+    }
   });
 });
