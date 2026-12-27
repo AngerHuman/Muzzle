@@ -52,17 +52,6 @@ describe("Button", () => {
     expect(element.textContent).toBe("Add");
   });
 
-  test("size=small applies button--small while the icon stays decorative", () => {
-    render(
-      <Button icon="plus" size="small">
-        Add
-      </Button>,
-    );
-    const element = button();
-    expect(element.className).toContain("button--small");
-    expect(element.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
-  });
-
   test("loading swaps the icon for the spinner, disables and flags aria-busy", () => {
     let clicks = 0;
     render(

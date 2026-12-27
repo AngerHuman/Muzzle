@@ -1,747 +1,311 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { exclave, posture, settle, sudoState } from "../../test/fixtures";
-import { cleanup, click, interact } from "../../test/render";
-import { ApiError } from "../api";
-import type {
-  ExclaveExecutorPosture,
-  ExclaveRecord,
-  ExclaveSudoState,
-  ExecdLatestResponse,
-} from "../shared/types";
-import { type SudoGateSectionDeps, SudoGateSectionView } from "./SudoGateSection";
+import { act, type ReactElement } from "react";
+import { exclave, json, posture, settle, sudoState } from "../../test/fixtures";
+import { renderLive } from "../../test/live";
+import { cleanup, click } from "../../test/render";
+import { installStubWebSocket, lastSocket, restoreStubs } from "../../test/stub-websocket";
+import { useAdminLive } from "../shared/admin-live";
+import type { ExclaveRecord } from "../shared/types";
+import { SudoGateSection } from "./SudoGateSection";
 
-// --- fixtures -------------------------------------------------------------------------
-
-/** An executor that reports nothing usable: the "no executor detected" shape. */
-const NO_EXECUTOR: ExclaveExecutorPosture = {
-  available: false,
-  version: null,
-  hostId: null,
-  pinnedGrantKids: [],
-  callerUid: null,
-};
-
-// --- fake deps ----------------------------------------------------------------------------
-
-interface UpdateCall {
-  id: string;
-  patch: { enabled?: boolean };
-}
-interface PatchCall {
-  id: string;
-  patch: Partial<ExclaveSudoState>;
-}
-interface RevokeCall {
-  id: string;
-  killInFlight: boolean | undefined;
-}
-
-/** The default sudo a confirmed update returns: the base state with the patch merged. */
-function mergedSudo(patch: { enabled?: boolean }): ExclaveSudoState {
-  const base = sudoState();
-  return {
-    ...base,
-    ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-  };
-}
-
-/** The latest-release fake; defaults to the installed version (no badge). */
-let latestRelease: ExecdLatestResponse = { version: "2.0.0", tag: "execd-v2.0.0" };
-
-function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
-  deps: SudoGateSectionDeps;
-  patches: PatchCall[];
-  updates: UpdateCall[];
-  revokes: RevokeCall[];
-  refreshes: () => number;
-} {
-  const patches: PatchCall[] = [];
-  const updates: UpdateCall[] = [];
-  const revokes: RevokeCall[] = [];
-  let refreshCount = 0;
-  const base: SudoGateSectionDeps = {
-    patchSudo(id, patch) {
-      patches.push({ id, patch });
-    },
-    refresh() {
-      refreshCount += 1;
-    },
-    async updateExclaveSudo(id, patch) {
-      updates.push({ id, patch });
-      return exclave({ sudo: mergedSudo(patch) });
-    },
-    async revokeExclaveSudo(id, killInFlight) {
-      revokes.push({ id, killInFlight });
-      return { revoked: true, pushed: true };
-    },
-    async fetchLatest() {
-      return latestRelease;
-    },
-  };
-  return {
-    deps: { ...base, ...overrides },
-    patches,
-    updates,
-    revokes,
-    refreshes: () => refreshCount,
-  };
-}
-
-// --- render harness --------------------------------------------------------------------------
-
-const mountedRoots: Array<{ root: Root; container: HTMLElement }> = [];
-
-function renderSection(
-  record: ExclaveRecord,
-  deps: SudoGateSectionDeps,
-): { container: HTMLElement; setExclave: (next: ExclaveRecord) => void } {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  mountedRoots.push({ root, container });
-  act(() => {
-    root.render(<SudoGateSectionView exclave={record} deps={deps} />);
-  });
-  return {
-    container,
-    setExclave(next: ExclaveRecord) {
-      act(() => {
-        root.render(<SudoGateSectionView exclave={next} deps={deps} />);
-      });
-    },
-  };
-}
-
-function switchButton(scope: ParentNode): HTMLButtonElement | null {
-  return scope.querySelector<HTMLButtonElement>(".sudo-switch");
-}
+// Tests the REAL <SudoGateSection> container under AdminLiveProvider: the record
+// arrives through a hub snapshot, mutations are real REST calls (stubbed fetch),
+// and confirmed fields land back through the provider's narrow patchSudo.
+// Badge/formatting matrices and the host-setup snippet live in sudo-format.test.ts
+// and SudoHostSetup.test.tsx — not duplicated here.
+const realFetch = globalThis.fetch;
 
 afterEach(() => {
-  latestRelease = { version: "2.0.0", tag: "execd-v2.0.0" };
-  while (mountedRoots.length > 0) {
-    const { root, container } = mountedRoots.pop() as { root: Root; container: HTMLElement };
-    act(() => root.unmount());
-    container.remove();
-  }
   cleanup();
-  Reflect.deleteProperty(globalThis.navigator, "clipboard");
-  Reflect.deleteProperty(document, "execCommand");
+  restoreStubs();
+  globalThis.fetch = realFetch;
 });
 
-// --- 1. posture states -------------------------------------------------------------------------
+type Call = { method: string; url: string; body: unknown };
+type Handler = (body: unknown) => Response | Promise<Response>;
+type Handlers = { latest: Handler; patch: Handler; revoke: Handler; list: Handler };
 
-describe("posture states", () => {
-  const cases: Array<{
-    name: string;
-    record: ExclaveRecord;
-    tone: string;
-    label: string;
-    switchDisabled: boolean;
-    setup: "hidden" | "open" | "closed";
-    contains?: string;
-  }> = [
-    {
-      name: "active linux executor",
-      record: exclave({ sudo: sudoState() }),
-      tone: "active",
-      label: "Linux · muzzle-execd",
-      switchDisabled: false,
-      setup: "closed",
-    },
-    {
-      name: "linux without an executor",
-      record: exclave({ sudo: sudoState({ posture: posture({ executor: NO_EXECUTOR }) }) }),
-      tone: "warn",
-      label: "Linux · no executor detected",
-      switchDisabled: false,
-      setup: "open",
-      contains: "Run the one-line host setup below to install muzzle-execd",
-    },
-    {
-      name: "linux executor missing the host identity",
-      record: exclave({
-        sudo: sudoState({
-          posture: posture({ executor: { ...posture().executor, hostId: null } }),
-        }),
-      }),
-      tone: "warn",
-      label: "Linux · executor not ready",
-      switchDisabled: false,
-      setup: "open",
-      contains: "Missing: host identity",
-    },
-    {
-      name: "macOS",
-      record: exclave({ sudo: sudoState({ posture: posture({ os: "darwin" }) }) }),
-      tone: "offline",
-      label: "macOS · unsupported in v2",
-      switchDisabled: false,
-      setup: "hidden",
-      contains: "Sudo gate v2 supports Linux hosts with systemd only.",
-    },
-    {
-      name: "legacy record with no posture",
-      record: exclave({ sudo: sudoState({ posture: null, lastPostureAt: null }) }),
-      tone: "offline",
-      label: "No posture reported (legacy binary)",
-      switchDisabled: false,
-      setup: "open",
-      contains: "Posture never reported",
-    },
-    {
-      name: "revoked exclave",
-      record: exclave({ status: "revoked", sudo: sudoState() }),
-      tone: "revoked",
-      label: "Revoked",
-      switchDisabled: true,
-      setup: "hidden",
-    },
-    {
-      name: "outdated execd (2.0.0 outside ^2.1.0) shows the update command; enabling stays open (grants stay blocked server-side)",
-      record: exclave({
-        sudo: sudoState({
-          enabled: false,
-          posture: posture({ execdVersionAllowed: "^2.1.0" }),
-        }),
-      }),
-      tone: "warn",
-      label: "Linux · execd outdated (2.0.0 not in ^2.1.0)",
-      switchDisabled: false,
-      setup: "open",
-      contains: "sudo ./muzzle-mcp --sudo-gate --allow-uid 1000",
-    },
-    {
-      name: "bootstrap: gate disabled, no posture yet — enabling stays open so the installer can mint over mTLS",
-      record: exclave({ sudo: sudoState({ enabled: false, posture: null, lastPostureAt: null }) }),
-      tone: "offline",
-      label: "No posture reported (legacy binary)",
-      switchDisabled: false,
-      setup: "open",
-    },
-    {
-      name: "bootstrap: gate disabled, executor missing — enabling stays open",
-      record: exclave({
-        sudo: sudoState({ enabled: false, posture: posture({ executor: NO_EXECUTOR }) }),
-      }),
-      tone: "warn",
-      label: "Linux · no executor detected",
-      switchDisabled: false,
-      setup: "open",
-    },
-    {
-      name: "gate disabled on a non-Linux build target — enabling is blocked",
-      record: exclave({
-        target: "bun-darwin-arm64",
-        sudo: sudoState({ enabled: false }),
-      }),
-      tone: "active",
-      label: "Linux · muzzle-execd",
-      switchDisabled: true,
-      setup: "closed",
-      contains: "Sudo gate v2 supports Linux hosts with systemd only.",
-    },
-    {
-      name: "gate disabled with an attested macOS posture — enabling is blocked",
-      record: exclave({
-        sudo: sudoState({ enabled: false, posture: posture({ os: "darwin" }) }),
-      }),
-      tone: "offline",
-      label: "macOS · unsupported in v2",
-      switchDisabled: true,
-      setup: "hidden",
-      contains: "Sudo gate v2 supports Linux hosts with systemd only.",
-    },
-    {
-      name: "soft update available (2.1.0 > installed 2.0.0, allowed *)",
-      record: exclave({ sudo: sudoState() }),
-      tone: "warn",
-      label: "Linux · update available (execd 2.1.0)",
-      switchDisabled: false,
-      setup: "closed",
-      contains: "execd 2.1.0 is available",
-    },
+/** Recording fetch router for the four endpoints the real container touches. */
+function stubApi(overrides: Partial<Handlers> = {}): { calls: Call[] } {
+  const calls: Call[] = [];
+  const handlers: Handlers = {
+    latest: () => json({ version: "2.0.0", tag: "execd-v2.0.0" }),
+    patch: () => json(exclave({ sudo: sudoState() })),
+    revoke: () => json({ revoked: true, pushed: true }),
+    list: () => json([exclave({ sudo: sudoState() })]),
+    ...overrides,
+  };
+  const routes: Array<[string, string, keyof Handlers]> = [
+    ["GET", "/api/execd/latest", "latest"],
+    ["PATCH", "/api/exclaves/ex_1/sudo", "patch"],
+    ["POST", "/api/exclaves/ex_1/sudo/revoke", "revoke"],
+    ["GET", "/api/exclaves", "list"],
   ];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const raw = typeof init?.body === "string" ? init.body : null;
+    const body: unknown = raw === null ? null : JSON.parse(raw);
+    calls.push({ method, url, body });
+    const route = routes.find(([m, suffix]) => m === method && url.endsWith(suffix));
+    return route ? await handlers[route[2]](body) : json({ error: "not found" }, 404);
+  }) as typeof fetch;
+  return { calls };
+}
 
-  for (const testCase of cases) {
-    test(testCase.name, async () => {
-      if (testCase.name.startsWith("soft update available")) {
-        latestRelease = { version: "2.1.0", tag: "execd-v2.1.0" };
-      }
-      const { deps } = makeDeps();
-      const { container } = renderSection(testCase.record, deps);
-      await settle();
+function callsTo(api: { calls: Call[] }, method: string, suffix: string): Call[] {
+  return api.calls.filter((call) => call.method === method && call.url.endsWith(suffix));
+}
 
-      const pill = container.querySelector(".status-pill");
-      expect(pill?.className).toContain(`status-pill--${testCase.tone}`);
-      expect(pill?.textContent).toContain(testCase.label);
-      expect(switchButton(container)?.disabled).toBe(testCase.switchDisabled);
+/** Mirrors ExclavesPage: the record is read from the shared hub state, so a
+ * confirmed patchSudo or a WS frame re-renders the section — the real production
+ * wiring, not a prop drilled by the test. */
+function LiveGate(): ReactElement | null {
+  const live = useAdminLive();
+  const record = live.exclaves?.find((row) => row.id === "ex_1") ?? null;
+  return record === null ? null : <SudoGateSection exclave={record} />;
+}
 
-      const toggle = container.querySelector(".sudo-setup-toggle");
-      if (testCase.setup === "hidden") {
-        expect(toggle).toBeNull();
-        expect(container.querySelector("#sudo-host-setup")).toBeNull();
-      } else {
-        expect(toggle?.getAttribute("aria-expanded")).toBe(
-          testCase.setup === "open" ? "true" : "false",
-        );
-        expect(container.querySelector("#sudo-host-setup") !== null).toBe(
-          testCase.setup === "open",
-        );
-      }
-      if (testCase.contains) expect(container.textContent).toContain(testCase.contains);
+function fire(message: unknown): void {
+  act(() => lastSocket().fireMessage(message));
+}
+
+/** Installs the stub socket + REST router, then paints `record` via a hub snapshot. */
+async function mountGate(
+  record: ExclaveRecord,
+  overrides: Partial<Handlers> = {},
+): Promise<{ container: HTMLElement; api: { calls: Call[] } }> {
+  installStubWebSocket();
+  const api = stubApi(overrides);
+  const { container } = renderLive(<LiveGate />);
+  act(() => lastSocket().fireOpen());
+  fire({ type: "snapshot", stats: {}, exclaves: [record], sessions: [] });
+  await settle();
+  return { container, api };
+}
+
+function switchEl(scope: ParentNode): HTMLButtonElement {
+  const el = scope.querySelector<HTMLButtonElement>('.sudo-switch[role="switch"]');
+  if (!el) throw new Error("no sudo switch rendered");
+  return el;
+}
+
+function dialog(): HTMLElement | null {
+  return document.querySelector<HTMLElement>('[role="alertdialog"]');
+}
+
+function withHost(hostId: string) {
+  return posture({ executor: { ...posture().executor, hostId } });
+}
+
+describe("SudoGateSection container", () => {
+  test("paints the hub snapshot, exposes the switch semantics, reads the latest release", async () => {
+    const { container, api } = await mountGate(exclave({ sudo: sudoState({ enabled: false }) }), {
+      latest: () => json({ version: "2.1.0", tag: "execd-v2.1.0" }),
     });
-  }
 
-  test("the revoked state drops the revoke and host setup controls", () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(exclave({ status: "revoked", sudo: sudoState() }), deps);
-    expect(container.textContent).not.toContain("Revoke & Kill");
-    expect(container.querySelector(".sudo-setup-toggle")).toBeNull();
-  });
-
-  test("the meta line reports host, agent uid and kids", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-    await settle();
-    const metas = [...container.querySelectorAll(".sudo-meta")].map((node) => node.textContent);
-    expect(metas).toContain("host=host_test_0001 · agentUid=1000 · kids=1");
-    // The execd's own version, the allowed range and the latest release.
-    expect(metas).toContain("execd=2.0.0 · allowed=* · latest=2.0.0");
-  });
-
-  test("an outdated execd shows version, allowed range and the manual update command", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(
-      exclave({
-        sudo: sudoState({
-          enabled: false,
-          posture: posture({ execdVersionAllowed: "^2.1.0" }),
-        }),
-      }),
-      deps,
-    );
-    await settle();
+    const section = container.querySelector("section.sudo-section");
+    expect(section?.getAttribute("aria-labelledby")).toBe("sudo-gate-heading");
+    expect(container.querySelector("#sudo-gate-heading")?.textContent).toBe("Sudo gate");
+    const toggle = switchEl(container);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.getAttribute("aria-labelledby")).toBe("sudo-gate-toggle-label");
+    expect(container.querySelector("#sudo-gate-toggle-label")?.textContent).toBe("Allow sudo");
+    expect(container.querySelector('.icon-button[aria-label="Refresh posture"]')).not.toBeNull();
+    // The badge is driven by the real latest-release REST read on mount.
+    expect(callsTo(api, "GET", "/api/execd/latest")).toHaveLength(1);
     expect(container.querySelector(".status-pill")?.textContent).toContain(
-      "Linux · execd outdated (2.0.0 not in ^2.1.0)",
-    );
-    expect(container.textContent).toContain("execd=2.0.0 · allowed=^2.1.0");
-    expect(container.textContent).toContain("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000");
-    expect(container.textContent).not.toContain("--token");
-    expect(container.textContent).toContain("--execd-file");
-    // The offline fallback is the pinned --execd-file.
-    expect(container.textContent).toContain("--execd-sha256 <sha256>");
-    // Enabling is NOT blocked by an outdated execd anymore (the bootstrap
-    // flow): the Hub still refuses the grants themselves until the update.
-    expect(switchButton(container)?.disabled).toBe(false);
-    expect(container.querySelector(".sudo-setup-toggle")?.getAttribute("aria-expanded")).toBe(
-      "true",
+      "update available (execd 2.1.0)",
     );
   });
 
-  test("a soft update-available badge does not block the switch", async () => {
-    latestRelease = { version: "2.1.0", tag: "execd-v2.1.0" };
-    const { deps } = makeDeps();
-    const { container } = renderSection(
-      exclave({ sudo: sudoState({ enabled: false, posture: posture() }) }),
-      deps,
-    );
-    await settle();
-    expect(container.querySelector(".status-pill")?.textContent).toContain(
-      "Linux · update available (execd 2.1.0)",
-    );
-    expect(container.textContent).toContain("execd=2.0.0 · allowed=* · latest=2.1.0");
-    expect(switchButton(container)?.disabled).toBe(false);
-    // The notice is honest about the reuse semantics: a re-run keeps the
-    // in-range installed execd; a real upgrade goes through --execd-file.
-    expect(container.textContent).toContain("so re-running the installer keeps it");
-    expect(container.textContent).toContain("--execd-file <path> --execd-sha256 <sha256>");
-  });
-});
-
-// --- 2. allow sudo switch -------------------------------------------------------------------------------
-
-describe("allow sudo switch", () => {
-  test("success PATCHes {enabled:true} and applies only that field through patchSudo", async () => {
-    // The server answers with a full sudo record, but only the mutated field
-    // may reach patchSudo: the record has no revision, so a stale posture in
-    // the response must not roll back a fresher WS frame.
-    const resultSudo = sudoState({ enabled: true });
-    const { deps, updates, patches } = makeDeps({
-      updateExclaveSudo: async (id, patch) => {
-        updates.push({ id, patch });
-        return exclave({ sudo: resultSudo });
-      },
-    });
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: false }) }), deps);
-
-    // Enabling is one click — no confirmation dialog.
-    click(".sudo-switch", container);
-    await settle();
-
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-    expect(updates).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
-    expect(patches).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
-  });
-
-  test("a 409 keeps the switch off, patches nothing and shows the server error", async () => {
-    const { deps, patches } = makeDeps({
-      updateExclaveSudo: async () => {
-        throw new ApiError("Sudo gate busy", 409);
-      },
-    });
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: false }) }), deps);
-
-    click(".sudo-switch", container);
-    await settle();
-
-    expect(switchButton(container)?.getAttribute("aria-checked")).toBe("false");
-    expect(patches).toEqual([]);
-    expect(container.querySelector('.form-error[role="alert"]')?.textContent).toContain(
-      "Sudo gate busy",
-    );
-  });
-
-  test("an enabled gate can be switched off while the executor is degraded", async () => {
-    const { deps, updates } = makeDeps({
-      updateExclaveSudo: async (id, patch) => {
-        updates.push({ id, patch });
-        return exclave({ sudo: sudoState({ enabled: false }) });
-      },
-    });
-    const { container } = renderSection(
-      exclave({
-        sudo: sudoState({ enabled: true, posture: posture({ executor: NO_EXECUTOR }) }),
-      }),
-      deps,
-    );
-
-    // Fail-closed blocks enabling on a broken host, not disabling.
-    expect(switchButton(container)?.disabled).toBe(false);
-    click(".sudo-switch", container);
-    await settle();
-
-    // The destructive close asks for confirmation first.
-    expect(updates).toEqual([]);
-    click('[role="alertdialog"] .button--danger');
-    await settle();
-
-    expect(updates).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
-  });
-
-  test("a double click sends a single request", async () => {
-    let release: (record: ExclaveRecord) => void = () => {};
-    const held = new Promise<ExclaveRecord>((resolve) => {
+  test("enabling PATCHes {enabled:true} once per settled run and applies only that field", async () => {
+    let release: (response: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
       release = resolve;
     });
-    const { deps, updates } = makeDeps({
-      updateExclaveSudo: async (id, patch) => {
-        updates.push({ id, patch });
-        return held;
-      },
+    const { container, api } = await mountGate(exclave({ sudo: sudoState({ enabled: false }) }), {
+      patch: () => held,
     });
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: false }) }), deps);
 
+    // A double click cannot stack two mutations (singleFlight).
     click(".sudo-switch", container);
     click(".sudo-switch", container);
-    expect(updates).toHaveLength(1);
+    expect(callsTo(api, "PATCH", "/api/exclaves/ex_1/sudo")).toHaveLength(1);
 
-    release(exclave({ sudo: sudoState({ enabled: true }) }));
+    release(json(exclave({ sudo: sudoState({ enabled: true }) })));
     await settle();
-    expect(updates).toHaveLength(1);
+
+    // Enabling is one click — no confirmation dialog.
+    expect(dialog()).toBeNull();
+    const patches = callsTo(api, "PATCH", "/api/exclaves/ex_1/sudo");
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toEqual({ enabled: true });
+    // The confirmed field landed back through the provider's patchSudo.
+    expect(switchEl(container).getAttribute("aria-checked")).toBe("true");
   });
 
-  test("switching off opens a confirmation; cancel leaves the gate on", async () => {
-    const { deps, updates, patches } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
+  test("a presence frame that lands mid-PATCH is not rolled back by the response", async () => {
+    // The PATCH answer carries a STALE sudo; a fresher posture arrived over
+    // the socket while the request was in flight. Only the mutated field may
+    // be applied — the frame must survive (H29).
+    let release: (response: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const { container } = await mountGate(exclave({ sudo: sudoState({ enabled: false }) }), {
+      patch: () => held,
+    });
+
+    click(".sudo-switch", container);
+    fire({
+      type: "exclave.updated",
+      exclave: exclave({
+        sudo: sudoState({ enabled: false, posture: withHost("host_fresh_0002") }),
+      }),
+    });
+    await settle();
+    expect(container.textContent).toContain("host=host_fresh_0002");
+
+    // The server answers with its own stale view of the record.
+    release(
+      json(exclave({ sudo: sudoState({ enabled: true, posture: withHost("host_stale_0001") }) })),
+    );
+    await settle();
+
+    expect(switchEl(container).getAttribute("aria-checked")).toBe("true");
+    expect(container.textContent).toContain("host=host_fresh_0002");
+    expect(container.textContent).not.toContain("host_stale_0001");
+  });
+
+  test("mutation errors surface honestly: 409, 404 and a failed close", async () => {
+    const busy = await mountGate(exclave({ sudo: sudoState({ enabled: false }) }), {
+      patch: () => json({ error: "Sudo gate busy" }, 409),
+    });
+    click(".sudo-switch", busy.container);
+    await settle();
+    expect(switchEl(busy.container).getAttribute("aria-checked")).toBe("false");
+    expect(busy.container.querySelector('.form-error[role="alert"]')?.textContent).toContain(
+      "Sudo gate busy",
+    );
+
+    const gone = await mountGate(exclave({ sudo: sudoState({ enabled: false }) }), {
+      patch: () => json({ error: "Exclave not found" }, 404),
+    });
+    click(".sudo-switch", gone.container);
+    await settle();
+    expect(gone.container.querySelector('.form-error[role="alert"]')?.textContent).toContain(
+      "This exclave no longer exists.",
+    );
+    expect(switchEl(gone.container).disabled).toBe(true);
+
+    const failed = await mountGate(exclave({ sudo: sudoState({ enabled: true }) }), {
+      patch: () => json({ error: "Hub unreachable" }, 500),
+    });
+    click(".sudo-switch", failed.container);
+    await settle();
+    click('[role="alertdialog"] .button--danger');
+    await settle();
+    expect(dialog()?.querySelector(".form-error")?.textContent).toContain("Hub unreachable");
+    expect(switchEl(failed.container).getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("switching off asks first: cancel sends nothing, confirm PATCHes {enabled:false}", async () => {
+    const { container, api } = await mountGate(exclave({ sudo: sudoState({ enabled: true }) }));
+    const patches = () => callsTo(api, "PATCH", "/api/exclaves/ex_1/sudo");
 
     click(".sudo-switch", container);
     await settle();
-
-    const dialog = document.querySelector('[role="alertdialog"]');
-    expect(dialog?.textContent).toContain("Turn off sudo?");
-    expect(dialog?.textContent).toContain(
-      "This closes the gate now: pending requests are revoked and any running sudo command is killed. You can enable sudo again later.",
-    );
-    // Nothing flies before the confirmation.
-    expect(updates).toEqual([]);
-    expect(patches).toEqual([]);
+    expect(dialog()?.textContent).toContain("Turn off sudo?");
+    expect(patches()).toHaveLength(0);
 
     click('[role="alertdialog"] .button--ghost');
     await settle();
-
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-    expect(updates).toEqual([]);
-    expect(patches).toEqual([]);
-    expect(switchButton(container)?.getAttribute("aria-checked")).toBe("true");
-  });
-
-  test("confirming the close PATCHes {enabled:false} and patches only that field", async () => {
-    const { deps, updates, patches } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
+    expect(dialog()).toBeNull();
+    expect(patches()).toHaveLength(0);
+    expect(switchEl(container).getAttribute("aria-checked")).toBe("true");
 
     click(".sudo-switch", container);
     await settle();
     click('[role="alertdialog"] .button--danger');
     await settle();
-
-    expect(updates).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
-    // Per-field patch: not the full sudo record the server answered with.
-    expect(patches).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(patches()).toHaveLength(1);
+    expect(patches()[0]?.body).toEqual({ enabled: false });
+    expect(dialog()).toBeNull();
+    expect(switchEl(container).getAttribute("aria-checked")).toBe("false");
   });
 
-  test("a failed close keeps the dialog open with the server's wording", async () => {
-    const { deps, patches } = makeDeps({
-      updateExclaveSudo: async () => {
-        throw new ApiError("Hub unreachable", 500);
-      },
+  test("refresh resyncs over the live socket, then falls back to REST when the feed drops", async () => {
+    const fresh = exclave({ sudo: sudoState({ posture: withHost("host_rest_0003") }) });
+    const { container, api } = await mountGate(exclave({ sudo: sudoState() }), {
+      list: () => json([fresh]),
     });
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
+    const socket = lastSocket();
+    const refresh = '.icon-button[aria-label="Refresh posture"]';
 
-    click(".sudo-switch", container);
+    // Feed up: the refresh asks the hub for a resync — no REST read.
+    click(refresh, container);
     await settle();
-    click('[role="alertdialog"] .button--danger');
-    await settle();
+    expect(socket.sentTypes()).toContain("resync");
+    expect(callsTo(api, "GET", "/api/exclaves")).toHaveLength(0);
 
-    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
-    expect(document.querySelector('[role="alertdialog"] .form-error')?.textContent).toContain(
-      "Hub unreachable",
-    );
-    expect(patches).toEqual([]);
+    // Feed down: the table keeps the last snapshot and refresh goes REST.
+    act(() => socket.fireClose());
+    click(refresh, container);
+    await settle();
+    expect(callsTo(api, "GET", "/api/exclaves")).toHaveLength(1);
+    // No second resync frame was sent — the REST answer's sudo was applied.
+    expect(socket.sentTypes().filter((type) => type === "resync")).toHaveLength(1);
+    expect(container.textContent).toContain("host=host_rest_0003");
   });
 
-  test("the refresh button asks for a fresh posture and locks while in flight", async () => {
-    let release: () => void = () => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let refreshCount = 0;
-    const { deps } = makeDeps({
-      refresh: () => {
-        refreshCount += 1;
-        return held;
-      },
-    });
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-    const refresh = (): HTMLButtonElement | null =>
-      container.querySelector<HTMLButtonElement>('.icon-button[aria-label="Refresh posture"]');
-
-    expect(refresh()?.disabled).toBe(false);
-    click('.icon-button[aria-label="Refresh posture"]', container);
-    expect(refreshCount).toBe(1);
-    expect(refresh()?.disabled).toBe(true);
-
-    release();
-    await settle();
-    expect(refresh()?.disabled).toBe(false);
-  });
-});
-
-// --- 3. revoke & kill ---------------------------------------------------------------------------------------------
-
-describe("revoke & kill", () => {
-  test("the button only appears while sudo is enabled", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: false }) }), deps);
-    await settle();
-    expect(container.textContent).not.toContain("Revoke & Kill");
-  });
-
-  test("confirm revokes with kill, patches enabled:false and announces a pushed revocation", async () => {
-    const { deps, revokes, patches } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
+  test("revoke & kill confirms over REST, closes the gate and announces the push", async () => {
+    const { container, api } = await mountGate(exclave({ sudo: sudoState({ enabled: true }) }));
 
     click(".sudo-actions button", container);
     await settle();
-    const dialog = document.querySelector('[role="alertdialog"]');
-    expect(dialog?.textContent).toContain("Revoke sudo for this exclave?");
-
+    expect(dialog()?.textContent).toContain("Revoke sudo for this exclave?");
     click('[role="alertdialog"] .button--danger');
     await settle();
 
-    expect(revokes).toEqual([{ id: "ex_1", killInFlight: true }]);
-    expect(patches).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
-    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+    const revokes = callsTo(api, "POST", "/api/exclaves/ex_1/sudo/revoke");
+    expect(revokes).toHaveLength(1);
+    expect(revokes[0]?.body).toEqual({ killInFlight: true });
+    expect(dialog()).toBeNull();
+    expect(switchEl(container).getAttribute("aria-checked")).toBe("false");
+    expect(container.querySelector('.sudo-notice[role="status"]')?.textContent).toContain(
       "Sudo revoked and kill signal sent to the exclave.",
     );
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   });
 
-  test("a revocation the hub could not push is reported honestly", async () => {
-    const { deps } = makeDeps({
-      revokeExclaveSudo: async () => ({ revoked: true, pushed: false }),
+  test("an unpushed revocation is reported honestly; an error keeps the dialog open", async () => {
+    const offline = await mountGate(exclave({ sudo: sudoState({ enabled: true }) }), {
+      revoke: () => json({ revoked: true, pushed: false }),
     });
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
-
-    click(".sudo-actions button", container);
+    click(".sudo-actions button", offline.container);
     await settle();
     click('[role="alertdialog"] .button--danger');
     await settle();
-
-    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+    expect(offline.container.querySelector('.sudo-notice[role="status"]')?.textContent).toContain(
       "Exclave is offline — in-flight kill could not be delivered.",
     );
-  });
 
-  test("an error keeps the dialog open with the server's wording", async () => {
-    const { deps, patches } = makeDeps({
-      revokeExclaveSudo: async () => {
-        throw new ApiError("Hub unreachable", 500);
-      },
+    const failed = await mountGate(exclave({ sudo: sudoState({ enabled: true }) }), {
+      revoke: () => json({ error: "Hub unreachable" }, 500),
     });
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
-
-    click(".sudo-actions button", container);
+    click(".sudo-actions button", failed.container);
     await settle();
     click('[role="alertdialog"] .button--danger');
     await settle();
-
-    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
-    expect(document.querySelector('[role="alertdialog"] .form-error')?.textContent).toContain(
-      "Hub unreachable",
-    );
-    expect(patches).toEqual([]);
-  });
-});
-
-// --- 4. host setup: the one prefilled command ---------------------------------------------------------------------
-
-describe("host setup", () => {
-  const noExecRecord = (): ExclaveRecord =>
-    exclave({ sudo: sudoState({ posture: posture({ executor: NO_EXECUTOR }) }) });
-
-  test("is collapsed for a ready executor and open for a missing one", async () => {
-    const { deps } = makeDeps();
-    const active = renderSection(exclave({ sudo: sudoState() }), deps);
-    await settle();
-    expect(
-      active.container.querySelector(".sudo-setup-toggle")?.getAttribute("aria-expanded"),
-    ).toBe("false");
-    expect(active.container.querySelector("#sudo-host-setup")).toBeNull();
-
-    const noExec = renderSection(noExecRecord(), deps);
-    await settle();
-    expect(
-      noExec.container.querySelector(".sudo-setup-toggle")?.getAttribute("aria-expanded"),
-    ).toBe("true");
-    expect(noExec.container.querySelector("#sudo-host-setup")).not.toBeNull();
+    expect(dialog()?.querySelector(".form-error")?.textContent).toContain("Hub unreachable");
+    expect(switchEl(failed.container).getAttribute("aria-checked")).toBe("true");
   });
 
-  test("prefills the secret-free command with the posture agent uid", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(noExecRecord(), deps);
-    await settle();
+  test("a revoked exclave drops the mutation controls", async () => {
+    const { container } = await mountGate(exclave({ status: "revoked", sudo: sudoState() }));
 
-    const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
-    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000");
-    // No token anywhere in the setup block.
-    expect(container.querySelector("#sudo-host-setup")?.textContent ?? "").not.toContain("--token");
-    // The old multi-file setup snippets are gone.
-    expect(container.querySelector("#sudo-host-setup")?.textContent ?? "").not.toContain(
-      "grant-keys.json",
-    );
-  });
-
-  test("the hint names the enable-first order, the automatic mTLS mint and the offline fallback", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(noExecRecord(), deps);
-    await settle();
-
-    const hint = container.querySelector("#sudo-host-setup .field__hint")?.textContent ?? "";
-    expect(hint).toContain('Enable "Allow sudo" first');
-    expect(hint).toContain("embedded mTLS credentials");
-    expect(hint).toContain("--execd-file");
-    expect(hint).toContain("--grant-keys-file");
-  });
-
-  test("prefills <uid> when the posture carries no agent uid", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(
-      exclave({ sudo: sudoState({ posture: posture({ agentUid: null, executor: NO_EXECUTOR }) }) }),
-      deps,
-    );
-    await settle();
-
-    const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
-    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>");
-  });
-
-  test("copying copies the secret-free command", async () => {
-    const written: string[] = [];
-    Object.defineProperty(globalThis.navigator, "clipboard", {
-      value: { writeText: async (text: string) => void written.push(text) },
-      configurable: true,
-    });
-    const { deps } = makeDeps();
-    const { container } = renderSection(noExecRecord(), deps);
-    await settle();
-
-    const button = container.querySelector<HTMLButtonElement>(".sudo-snippet button");
-    interact(() => {
-      button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
-    await settle();
-
-    expect(written).toEqual(["sudo ./muzzle-mcp --sudo-gate --allow-uid 1000"]);
-    expect(button?.textContent).toBe("Copied");
-  });
-
-  test("a rejected clipboard falls back to execCommand and still succeeds", async () => {
-    Object.defineProperty(globalThis.navigator, "clipboard", {
-      value: { writeText: () => Promise.reject(new Error("denied")) },
-      configurable: true,
-    });
-    Object.defineProperty(document, "execCommand", { value: () => true, configurable: true });
-    const { deps } = makeDeps();
-    const { container } = renderSection(noExecRecord(), deps);
-
-    const button = container.querySelector<HTMLButtonElement>(".sudo-snippet button");
-    interact(() => {
-      button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
-    await settle();
-
-    expect(button?.textContent).toBe("Copied");
-  });
-
-  test("when both clipboard paths fail the button offers the manual escape", async () => {
-    Object.defineProperty(globalThis.navigator, "clipboard", {
-      value: { writeText: async () => Promise.reject(new Error("denied")) },
-      configurable: true,
-    });
-    Object.defineProperty(document, "execCommand", { value: () => false, configurable: true });
-    const { deps } = makeDeps();
-    const { container } = renderSection(noExecRecord(), deps);
-
-    const button = container.querySelector<HTMLButtonElement>(".sudo-snippet button");
-    interact(() => {
-      button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
-    await settle();
-
-    expect(button?.textContent).toBe("Copy failed — select manually");
-  });
-});
-
-// --- 5. 404 --------------------------------------------------------------------------------------------------------
-
-describe("gone exclave", () => {
-  test("a 404 says the exclave no longer exists and disables the controls", async () => {
-    const { deps } = makeDeps({
-      updateExclaveSudo: async () => {
-        throw new ApiError("Exclave not found", 404);
-      },
-    });
-    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: false }) }), deps);
-
-    click(".sudo-switch", container);
-    await settle();
-
-    expect(container.querySelector('.form-error[role="alert"]')?.textContent).toContain(
-      "This exclave no longer exists.",
-    );
-    expect(switchButton(container)?.disabled).toBe(true);
+    expect(switchEl(container).disabled).toBe(true);
+    expect(container.textContent).not.toContain("Revoke & Kill");
+    expect(container.querySelector(".sudo-setup-toggle")).toBeNull();
   });
 });
