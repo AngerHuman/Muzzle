@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.9.17](https://github.com/AngerHuman/Muzzle/compare/v0.9.16...v0.9.17) (2026-12-27)
+
+
+### Bug Fixes
+
+* **browser:** raise default session caps to 2/exclave, 3/global, 8g limit ([a581636](https://github.com/AngerHuman/Muzzle/commit/a58163632d9f1019ca3d89d49c99aa3bd9208d4c))
+* **browser:** raise session caps to 2/3/8g, factual close wording and profile_in_use recovery ([248c776](https://github.com/AngerHuman/Muzzle/commit/248c7767d52b9adb1b94df7e1d2f3835ea8f16f4))
+* **browser:** return caller-owned sessionId on profile_in_use ([8a772f0](https://github.com/AngerHuman/Muzzle/commit/8a772f04f00cdb6bf5bfc96194fa08077d4d2d6b))
+* **client:** replace imperative close wording with factual session lifecycle ([f04aab2](https://github.com/AngerHuman/Muzzle/commit/f04aab2c75a5a05f8539792757df62c09f23a0d8))
+
 ## [0.9.16](https://github.com/AngerHuman/Muzzle/compare/v0.9.15...v0.9.16) (2026-12-27)
 
 
