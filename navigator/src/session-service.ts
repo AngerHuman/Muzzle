@@ -1708,7 +1708,11 @@ export class SessionService {
       try {
         // Deliberately NO onTimeout taint; see the taint decision above.
         const captured = await withTimeout(
-          runSnapshot(session, sessionId, { mode: options.mode, maxBytes: budget }),
+          runSnapshot(session, sessionId, {
+            mode: options.mode,
+            maxBytes: budget,
+            delivery: "inline",
+          }),
           snapshotOverallTimeoutMs,
           "snapshot timed out",
           "snapshot_timeout",
@@ -2105,11 +2109,16 @@ export class SessionService {
         }
         // 0.9.15 telemetry: the compaction had to fit the output to the budget
         // (pass 2 and/or pass 3 ran) - log the raw/compact/final bytes and the
-        // omitted line count. Metadata only, never page content.
+        // omitted line count. 0.9.16: the effective mode and the delivery path
+        // (inline navigate/act capture vs standalone snapshot) are logged too,
+        // so organic telemetry can distinguish inline compact / standalone
+        // compact / interactive fittings. Metadata only, never page content.
         if (report.fitted) {
           logLine({
             event: "snapshot.compacted_to_budget",
             sessionId,
+            mode: options.mode ?? "full",
+            delivery: options.delivery ?? "standalone",
             rawBytes,
             compactBytes: report.compactBytes,
             finalBytes: report.finalBytes,
