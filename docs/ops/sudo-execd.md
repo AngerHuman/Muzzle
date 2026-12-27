@@ -562,11 +562,14 @@ values. Refusals (including `SO_PEERCRED` drops) are audited too.
 ### Privileged CI: the `e2e-root` job
 
 `.github/workflows/ci.yml` runs the root suite in a separate `e2e-root` job
-(`runs-on: [self-hosted, linux, systemd]`, `MUZZLE_E2E_REQUIRE_ROOT=1 bun run
-test:e2e`). Hosted `ubuntu-latest` does **not** qualify: it has no systemd
-(`/run/systemd/system` is absent and `systemd-run` has no running manager), so
-the root cases would skip — and with `MUZZLE_E2E_REQUIRE_ROOT=1` that skip is a
-failure, not a silent pass.
+(`runs-on: ubuntu-latest`, `MUZZLE_E2E_REQUIRE_ROOT=1 bun run test:e2e`).
+GitHub-hosted `ubuntu-latest` is an ephemeral Linux VM whose systemd
+capabilities are **proven by the job's preflight** rather than assumed: if a
+future image drops passwordless sudo or the working systemd scope, the job
+fails loudly instead of skipping, and `MUZZLE_E2E_REQUIRE_ROOT=1` turns any
+root-case skip into a failure. A trusted self-hosted/dedicated
+`[linux, systemd]` runner can replace `runs-on`, but because Muzzle is public
+it must never execute fork PR code on a privileged long-lived host.
 
 The runner must provide, all as the **unprivileged** runner user:
 
