@@ -17,13 +17,24 @@ import { NoNegativeZero } from "./fields";
 /** Operation messages. `params`/`result`/`details` are opaque JSON. */
 
 /**
- * The wire cap on an `Op`/`OpResult` body: 128 KiB. The codec rejects larger
+ * The wire cap on an `Op` (request) body: 128 KiB. The codec rejects larger
  * bodies regardless of any advertised limit, so hosts (the server's welcome
- * `limits.maxBody`) clamp their configured cap to it.
+ * `limits.maxBody`) clamp their configured cap to it. Requests deliberately
+ * stay at 128 KiB — the inbound DoS boundary for the Hub does not grow with
+ * the result cap below.
  */
-export const OP_FRAME_MAX_BYTES = 128 * 1024;
+export const OP_REQUEST_MAX_BYTES = 128 * 1024;
 
-@WireMessage({ maxBody: OP_FRAME_MAX_BYTES })
+/**
+ * The wire cap on an `OpResult` (result) body: 256 KiB. Results carry browser
+ * snapshots and screenshots, so the Hub -> exclave direction gets a larger
+ * cap than the request direction; still well under the global `WIRE_MAX_BODY`
+ * (512 KiB, packages/wire/src/header.ts), so a maximal `OpResult` frame always
+ * fits the frame layer.
+ */
+export const OP_RESULT_MAX_BYTES = 256 * 1024;
+
+@WireMessage({ maxBody: OP_REQUEST_MAX_BYTES })
 export class Op extends WireMessageBase {
   readonly type = MESSAGE_TYPE.OP;
 
@@ -50,7 +61,7 @@ export class Op extends WireMessageBase {
   idempotencyKey?: string;
 }
 
-@WireMessage({ maxBody: OP_FRAME_MAX_BYTES })
+@WireMessage({ maxBody: OP_RESULT_MAX_BYTES })
 export class OpResult extends WireMessageBase {
   readonly type = MESSAGE_TYPE.RESULT;
 

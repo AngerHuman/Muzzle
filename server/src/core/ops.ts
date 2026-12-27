@@ -8,7 +8,7 @@
  */
 
 import type { OpLogStatus } from "@muzzle/protocol";
-import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { MAX_OP_ID, OP_REQUEST_MAX_BYTES, OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "./config";
 import { recentInWindow } from "./ratelimit";
 import { isRecord } from "./validation";
@@ -221,10 +221,31 @@ export function parseOpId(raw: unknown): number | null {
     : null;
 }
 
+/**
+ * The operator's configured ops frame budget (`MUZZLE_OPS_FRAME_BYTES`)
+ * clamped to the wire cap on an `Op` REQUEST body (exclave -> Hub):
+ * `OP_REQUEST_MAX_BYTES` (128 KiB). The inbound DoS boundary never exceeds
+ * the request cap, no matter how high the operator raises the knob.
+ */
+export function clampOpRequestBytes(opsFrameBytes: number): number {
+  return Math.min(opsFrameBytes, OP_REQUEST_MAX_BYTES);
+}
+
+/**
+ * The operator's configured ops frame budget clamped to the wire cap on an
+ * `OpResult` RESULT body (Hub -> exclave): `OP_RESULT_MAX_BYTES` (256 KiB).
+ * Outbound answers (browser snapshots, vault values, update chunks) are
+ * bounded by this cap; the per-feature budget math subtracts its own
+ * envelope headroom on top.
+ */
+export function clampOpResultBytes(opsFrameBytes: number): number {
+  return Math.min(opsFrameBytes, OP_RESULT_MAX_BYTES);
+}
+
 /** The limits every ops handler advertises: the shared wire-contract slice of the config. */
 export function buildOpsLimits(config: ServerConfig): ExclaveOpsLimits {
   return {
-    maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
+    maxOpFrameBytes: clampOpRequestBytes(config.opsFrameBytes),
     maxConcurrentOps: config.opsMaxConcurrent,
     opsPerWindow: config.opsLimit,
     windowMs: config.opsWindowMs,

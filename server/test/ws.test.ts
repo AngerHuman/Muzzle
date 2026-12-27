@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol";
-import { MESSAGE_TYPE } from "@muzzle/wire";
+import { MESSAGE_TYPE, OP_REQUEST_MAX_BYTES } from "@muzzle/wire";
 import { openDatabase } from "../src/core/db";
 import { PRODUCT_VERSION } from "../src/core/version";
 import type { ExclaveRecord } from "../src/features/exclaves";
@@ -414,7 +414,10 @@ describe("exclave ops", () => {
     // on any transport.
     expect(Object.hasOwn(welcome, "version")).toBe(false);
     expect(welcome.limits).toEqual({
-      maxBody: ctx.instance.config.opsFrameBytes,
+      // The welcome advertises the REQUEST clamp of the config knob (the Op
+      // wire cap), not the raw knob value (which defaults to the larger
+      // OpResult cap).
+      maxBody: Math.min(ctx.instance.config.opsFrameBytes, OP_REQUEST_MAX_BYTES),
       maxInflight: ctx.instance.config.opsMaxConcurrent,
       opsPerWindow: ctx.instance.config.opsLimit,
       windowMs: ctx.instance.config.opsWindowMs,
@@ -947,14 +950,32 @@ describe("exclave ops", () => {
     await connection.closed;
   });
 
-  test("secrets.inject env map answer is refused when it would exceed the ops frame budget", async () => {
-    // Two max-size fields (64 KiB each) make the {values,…} body larger than the
-    // 128 KiB frame cap, so the hub must refuse instead of emitting an
-    // unencodable (or truncated, value-leaking) frame.
-    const big = "b".repeat(64 * 1024);
+  test("secrets.inject env map answer is refused when it would exceed the ops result budget", async () => {
+    // A secret's data is capped at 256 KiB in total (MAX_DATA_BYTES), so the
+    // largest creatable secret sits exactly at that cap; its full inject
+    // answer (the same values plus the sensitiveFields wrapper) then exceeds
+    // the 256 KiB OpResult budget once the 64 B envelope headroom is added,
+    // and the hub must refuse instead of emitting an unencodable (or
+    // truncated, value-leaking) frame.
+    const big = "b".repeat(48 * 1024);
+    const data = {
+      cardholderName: big,
+      brand: big,
+      number: big,
+      expMonth: big,
+      expYear: big,
+      code: "",
+    };
+    // Top the last field up so the stored data JSON (which carries the
+    // redundant "type" key, see validateSecretData) is exactly the 256 KiB
+    // creation cap (accepted: the cap check is strict-greater-than).
+    const stored = () => JSON.stringify({ type: "card", ...data });
+    const baseBytes = Buffer.byteLength(stored(), "utf8");
+    data.code = "b".repeat(256 * 1024 - baseBytes);
+    expect(Buffer.byteLength(stored(), "utf8")).toBe(256 * 1024);
     const key = await createSecret({
-      type: "login",
-      data: { username: big, password: big },
+      type: "card",
+      data,
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
@@ -962,7 +983,14 @@ describe("exclave ops", () => {
 
     sendOp(connection, 58, "secrets.inject", {
       key,
-      env: { U: "username", P: "password" },
+      env: {
+        CARDHOLDER: "cardholderName",
+        BRAND: "brand",
+        NUMBER: "number",
+        EXP_MONTH: "expMonth",
+        EXP_YEAR: "expYear",
+        CODE: "code",
+      },
       command: "sh",
     });
     const frame = await opResponse<ErrFrame>(connection, 58);
@@ -971,11 +999,11 @@ describe("exclave ops", () => {
     expect(frame.details?.reason).toBe("too_large");
     expect(JSON.stringify(frame)).not.toContain(big.slice(0, 64));
 
-    // A single max-size field still fits and is served.
-    sendOp(connection, 59, "secrets.inject", { key, env: { P: "password" }, command: "sh" });
+    // A single field still fits and is served.
+    sendOp(connection, 59, "secrets.inject", { key, env: { NUMBER: "number" }, command: "sh" });
     const ok = await opResponse<OkFrame>(connection, 59);
     expect(ok.type).toBe(MESSAGE_TYPE.RESULT);
-    expect(ok.result.values).toEqual({ password: big });
+    expect(ok.result.values).toEqual({ number: big });
 
     connection.close();
     await connection.closed;

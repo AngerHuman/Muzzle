@@ -15,26 +15,26 @@
  * - sha256 dedup hash cost over representative JPEG sizes (p50/p95)
  * - base64 encode cost over the same sizes (p50/p95)
  * - UTF-8 budget measurement cost of a maximal result object (p50/p95)
- * - wire-budget verification: a maximal inline result (48 KiB base64
+ * - wire-budget verification: a maximal inline result (96 KiB base64
  *   screenshot + included snapshot + wrapper) encoded as the OpResult wire
- *   body stays within OP_FRAME_MAX_BYTES (128 KiB)
+ *   body stays within OP_RESULT_MAX_BYTES (256 KiB)
  * - quality-ladder sizing: base64 length vs raw bytes at the ladder steps
  *
  * The pipeline constants are mirrored here (with their source) because the
  * scripts package deliberately does not depend on the navigator runtime.
  */
 import { createHash } from "node:crypto";
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 
 // Mirrored from navigator/src/sessions.ts (0.9.3 inline visual feedback).
-/** Inline base64 ceiling: 48 KiB base64 ≈ 36 KiB raw JPEG. */
-const INLINE_SCREENSHOT_MAX_BASE64_BYTES = 48 * 1024;
+/** Inline base64 ceiling: 96 KiB base64 ≈ 72 KiB raw JPEG (0.9.15). */
+const INLINE_SCREENSHOT_MAX_BASE64_BYTES = 96 * 1024;
 /** JSON wrapper reserve below the per-result budget (inline capture). */
 const INLINE_SCREENSHOT_RESERVE_BYTES = 128;
 /** Quality ladder (at most 2 captures). */
 const INLINE_VISUAL_QUALITIES = [40, 20];
 // Mirrored from server/src/features/browser/service.ts: the per-result budget
-// is the ops frame cap minus the derived envelope headroom. The headroom
+// is the OpResult wire cap minus the derived envelope headroom. The headroom
 // derivation is reproduced by measuring the worst-case wrapper directly
 // below instead of importing the server module.
 
@@ -103,7 +103,7 @@ for (const size of JPEG_SIZES) {
 }
 
 // --- 3. quality-ladder sizing --------------------------------------------------
-console.log("\n-- quality ladder sizing (base64 length vs the 48 KiB ceiling) --");
+console.log("\n-- quality ladder sizing (base64 length vs the 96 KiB ceiling) --");
 for (const quality of INLINE_VISUAL_QUALITIES) {
   // Representative raw sizes a q=40 / q=20 encode of a standard page produces
   // (measured on the compose e2e target pages; see the benchmark doc).
@@ -111,7 +111,7 @@ for (const quality of INLINE_VISUAL_QUALITIES) {
     const base64Len = fakeJpeg(raw, quality).toString("base64").length;
     const fits = base64Len <= INLINE_SCREENSHOT_MAX_BASE64_BYTES;
     console.log(
-      `q=${String(quality).padStart(2)}  raw=${String(raw).padStart(6)} B  base64=${String(base64Len).padStart(6)} B  fits 48 KiB ceiling: ${fits}`,
+      `q=${String(quality).padStart(2)}  raw=${String(raw).padStart(6)} B  base64=${String(base64Len).padStart(6)} B  fits 96 KiB ceiling: ${fits}`,
     );
   }
 }
@@ -141,9 +141,9 @@ console.log(
 );
 
 // --- 5. wire-budget verification ------------------------------------------------
-console.log("\n-- wire-budget verification (OpResult frame body vs 128 KiB cap) --");
+console.log("\n-- wire-budget verification (OpResult frame body vs 256 KiB cap) --");
 // The navigator measures the result object against session.maxResultBytes =
-// OP_FRAME_MAX_BYTES - envelope headroom, with the 128 B inline reserve on
+// OP_RESULT_MAX_BYTES - envelope headroom, with the 128 B inline reserve on
 // top. Verify the worst case end to end: encode the maximal result as the
 // OpResult wire body ({"opId":<id>,"result":<R>,"durationMs":<ms>}) at the
 // largest op id and a 10-digit duration, and compare against the cap.
@@ -154,17 +154,17 @@ const wireBody = JSON.stringify({
   durationMs: 9_999_999_999,
 });
 const wireBytes = utf8Bytes(wireBody);
-const headroom = OP_FRAME_MAX_BYTES - wireBytes;
-console.log(`OP_FRAME_MAX_BYTES:            ${OP_FRAME_MAX_BYTES} B`);
+const headroom = OP_RESULT_MAX_BYTES - wireBytes;
+console.log(`OP_RESULT_MAX_BYTES:            ${OP_RESULT_MAX_BYTES} B`);
 console.log(`maximal inline wire body:      ${wireBytes} B`);
 console.log(`headroom left under the cap:   ${headroom} B`);
-console.log(`fits the ops frame cap:        ${wireBytes <= OP_FRAME_MAX_BYTES}`);
+console.log(`fits the OpResult wire cap:     ${wireBytes <= OP_RESULT_MAX_BYTES}`);
 
-// The budget rule the navigator enforces: base64Limit = min(48 KiB,
+// The budget rule the navigator enforces: base64Limit = min(96 KiB,
 // maxResultBytes - restBytes - 128). With maxResultBytes derived from the cap
-// minus the measured wrapper headroom, a 48 KiB base64 payload must fit.
+// minus the measured wrapper headroom, a 96 KiB base64 payload must fit.
 const wrapperOverhead = wireBytes - utf8Bytes(JSON.stringify(maximalResult));
-const maxResultBytes = OP_FRAME_MAX_BYTES - wrapperOverhead;
+const maxResultBytes = OP_RESULT_MAX_BYTES - wrapperOverhead;
 const restBytes = utf8Bytes(JSON.stringify({ ...maximalResult, screenshot: undefined }));
 const base64Limit = Math.min(
   INLINE_SCREENSHOT_MAX_BASE64_BYTES,
@@ -173,16 +173,16 @@ const base64Limit = Math.min(
 console.log(`\nderived maxResultBytes:        ${maxResultBytes} B`);
 console.log(`rest bytes (no screenshot):    ${restBytes} B`);
 console.log(`effective base64 limit:        ${base64Limit} B`);
-console.log(`48 KiB payload fits the rule:  ${INLINE_SCREENSHOT_MAX_BASE64_BYTES <= base64Limit}`);
+console.log(`96 KiB payload fits the rule:  ${INLINE_SCREENSHOT_MAX_BASE64_BYTES <= base64Limit}`);
 
 console.log("\nAcceptance checks:");
 console.log(
-  `- wire cap: maximal inline result fits OP_FRAME_MAX_BYTES: ${wireBytes <= OP_FRAME_MAX_BYTES}`,
+  `- wire cap: maximal inline result fits OP_RESULT_MAX_BYTES: ${wireBytes <= OP_RESULT_MAX_BYTES}`,
 );
 // Determinism check: two independent hashes of identical bytes must match.
 const hashA = createHash("sha256").update(fakeJpeg(1024, 1)).digest("hex");
 const hashB = createHash("sha256").update(fakeJpeg(1024, 1)).digest("hex");
 console.log(`- dedup: identical frames hash identically: ${hashA === hashB}`);
 console.log(
-  `- ladder: q=40 standard page (~36 KiB raw) fits the 48 KiB ceiling: ${fakeJpeg(36 * 1024, 40).toString("base64").length <= INLINE_SCREENSHOT_MAX_BASE64_BYTES}`,
+  `- ladder: q=40 standard page (~36 KiB raw) fits the 96 KiB ceiling: ${fakeJpeg(36 * 1024, 40).toString("base64").length <= INLINE_SCREENSHOT_MAX_BASE64_BYTES}`,
 );

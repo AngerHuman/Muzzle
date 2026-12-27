@@ -44,7 +44,14 @@ import {
   Trim,
   Validator,
 } from "@muzzle/validator";
-import { ErrorMessage, OP_FRAME_MAX_BYTES, OpResult, Ready, Welcome } from "@muzzle/wire";
+import {
+  ErrorMessage,
+  OP_REQUEST_MAX_BYTES,
+  OP_RESULT_MAX_BYTES,
+  OpResult,
+  Ready,
+  Welcome,
+} from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
@@ -56,7 +63,7 @@ import type {
   OpAuditRow,
   OpOutcome,
 } from "../../core/ops";
-import { ordinaryAuditRow } from "../../core/ops";
+import { clampOpRequestBytes, ordinaryAuditRow } from "../../core/ops";
 import { isRecord } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
@@ -495,14 +502,19 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     recorder.notifySessionEnd(exclaveId, sessionId, reason);
   });
 
-  // The welcome must not advertise more than the wire carries: `Op`'s body
-  // cap is a codec constant (`OP_FRAME_MAX_BYTES`); an operator-raised
-  // MUZZLE_OPS_FRAME_BYTES above it is clamped for the welcome.
-  if (config.opsFrameBytes > OP_FRAME_MAX_BYTES) {
+  // The welcome must not advertise more than the wire carries: the `Op`
+  // REQUEST body cap is a codec constant (`OP_REQUEST_MAX_BYTES`); an
+  // operator-raised MUZZLE_OPS_FRAME_BYTES above it is clamped for the
+  // welcome. The knob defaults to the RESULT cap (256 KiB), which the
+  // request direction clamps back to 128 KiB — that is the intended stock
+  // behavior, not a misconfiguration, so the warning fires only above the
+  // larger (result) cap.
+  if (config.opsFrameBytes > OP_RESULT_MAX_BYTES) {
     console.warn(
       `[muzzle-server] MUZZLE_OPS_FRAME_BYTES=${config.opsFrameBytes} exceeds the ` +
-        `${OP_FRAME_MAX_BYTES}-byte Op wire cap; the welcome advertises ` +
-        `${OP_FRAME_MAX_BYTES}`,
+        `${OP_RESULT_MAX_BYTES}-byte OpResult wire cap; requests are advertised at ` +
+        `${Math.min(config.opsFrameBytes, OP_REQUEST_MAX_BYTES)} and results clamp to ` +
+        `${OP_RESULT_MAX_BYTES}`,
     );
   }
 
@@ -710,7 +722,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           trustEpoch: 0,
           resume: false,
           limits: {
-            maxBody: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
+            maxBody: clampOpRequestBytes(config.opsFrameBytes),
             maxInflight: config.opsMaxConcurrent,
             opsPerWindow: config.opsLimit,
             windowMs: config.opsWindowMs,

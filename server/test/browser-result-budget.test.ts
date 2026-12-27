@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { encodeWireMessage, MAX_OP_ID, OP_FRAME_MAX_BYTES, OpResult } from "@muzzle/wire";
+import { encodeWireMessage, MAX_OP_ID, OP_RESULT_MAX_BYTES, OpResult } from "@muzzle/wire";
 import {
   browserMaxResultBytes,
   RESULT_ENVELOPE_HEADROOM_BYTES,
@@ -8,7 +8,8 @@ import {
 /**
  * F11 contract: the per-result budget the Hub hands the navigator is derived
  * from the actual OpResult wire envelope, and a worst-case frame built at
- * exactly that budget fits the codec cap — no fixed-guess slack, no overflow.
+ * exactly that budget fits the OpResult codec cap (OP_RESULT_MAX_BYTES,
+ * 256 KiB) — no fixed-guess slack, no overflow.
  */
 
 /** UTF-8 byte length — the measure the wire codec enforces. */
@@ -93,12 +94,12 @@ describe("browser result budget derivation (F11)", () => {
   });
 
   test("the budget is the frame cap minus the derived headroom", () => {
-    expect(browserMaxResultBytes(OP_FRAME_MAX_BYTES)).toBe(
-      OP_FRAME_MAX_BYTES - RESULT_ENVELOPE_HEADROOM_BYTES,
+    expect(browserMaxResultBytes(OP_RESULT_MAX_BYTES)).toBe(
+      OP_RESULT_MAX_BYTES - RESULT_ENVELOPE_HEADROOM_BYTES,
     );
     // A configured cap above the wire cap clamps to the wire cap.
     expect(browserMaxResultBytes(999_999)).toBe(
-      OP_FRAME_MAX_BYTES - RESULT_ENVELOPE_HEADROOM_BYTES,
+      OP_RESULT_MAX_BYTES - RESULT_ENVELOPE_HEADROOM_BYTES,
     );
     // A configured cap below it is honored.
     expect(browserMaxResultBytes(64 * 1024)).toBe(64 * 1024 - RESULT_ENVELOPE_HEADROOM_BYTES);
@@ -114,7 +115,7 @@ describe("browser result budget derivation (F11)", () => {
   });
 
   test("a worst-case Unicode snapshot at exactly the budget fits the wire cap", () => {
-    const cap = OP_FRAME_MAX_BYTES;
+    const cap = OP_RESULT_MAX_BYTES;
     const budget = browserMaxResultBytes(cap);
     // The navigator measures utf8ByteLength(JSON.stringify(raw)) against the
     // budget; build a payload at exactly that many bytes, with CJK, emoji,
@@ -124,7 +125,7 @@ describe("browser result budget derivation (F11)", () => {
   });
 
   test("one byte over the budget overflows the cap — the headroom is exact", () => {
-    const cap = OP_FRAME_MAX_BYTES;
+    const cap = OP_RESULT_MAX_BYTES;
     const budget = browserMaxResultBytes(cap);
     // At budget + 1 the body is cap + 1 bytes: the codec refuses it.
     const text = snapshotTextOfJsonLength(budget + 1);

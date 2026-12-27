@@ -32,7 +32,7 @@ import {
   Validator,
   type ValidatorClass,
 } from "@muzzle/validator";
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS } from "./tls";
 
 type PasswordSource = "env" | "demo" | "generated";
@@ -66,7 +66,14 @@ export interface ServerConfig {
   opsLimit: number;
   /** Sliding window length for the op rate limit. */
   opsWindowMs: number;
-  /** Raw frame cap for exclave messages; larger frames get `bad_request`. */
+  /**
+   * The operator's ops frame budget. Clamped PER DIRECTION to the wire caps
+   * (server/src/core/ops.ts clampOpRequestBytes/clampOpResultBytes): requests
+   * (exclave -> Hub) to `OP_REQUEST_MAX_BYTES` (128 KiB), results (Hub ->
+   * exclave) to `OP_RESULT_MAX_BYTES` (256 KiB). Defaults to the result cap so
+   * a stock Hub hands the navigator the full 256 KiB result budget; lowering
+   * the knob lowers both directions.
+   */
   opsFrameBytes: number;
   /** In-flight ops advertised to and accepted from one connection. */
   opsMaxConcurrent: number;
@@ -786,7 +793,7 @@ export function loadConfig(
     opsLimit: overrides.opsLimit ?? positiveInt(env.MUZZLE_OPS_LIMIT, 20),
     opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
     opsFrameBytes:
-      overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, OP_FRAME_MAX_BYTES),
+      overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, OP_RESULT_MAX_BYTES),
     opsMaxConcurrent:
       overrides.opsMaxConcurrent ??
       positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, DEFAULT_OPS_MAX_CONCURRENT),
