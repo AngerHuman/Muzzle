@@ -31,8 +31,9 @@ reproducible run to run (CPU numbers vary with machine load).
      node actionable and does not block compact transforms.
 - **Metrics**: UTF-8 bytes, estimated tokens (`ceil(chars / 4)`), byte
   reduction vs the `full` baseline, wire-cap pass against
-  `OP_FRAME_MAX_BYTES` (128 KiB, `packages/wire/src/messages/ops.ts`),
-  ref preservation, and compaction CPU (p50/p95 over 200 runs).
+  `OP_RESULT_MAX_BYTES` (256 KiB since 0.9.15; 128 KiB `OP_FRAME_MAX_BYTES`
+  at 0.9.2, `packages/wire/src/messages/ops.ts`), ref preservation, and
+  compaction CPU (p50/p95 over 200 runs).
 - **Ref contract**: no ref in a compacted output may be absent from the full
   output (no fabricated/altered refs), and the missing set must equal the
   fixture's declared per-mode expectation exactly (modal-scoped refs,
