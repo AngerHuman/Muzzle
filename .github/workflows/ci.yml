@@ -69,17 +69,18 @@ jobs:
   e2e-root:
     # Privileged root suite (F89/F90): runs the real root muzzle-execd cases
     # in e2e/sudo.e2e.ts — a root daemon started through `sudo -n`, talked to
-    # by the unprivileged test process over SO_PEERCRED. Hosted ubuntu-latest
-    # does NOT provide systemd (`/run/systemd/system` is absent and
-    # `systemd-run` has no running manager), so this job must target a
-    # self-hosted/dedicated Linux runner with systemd — requirements and
-    # runbook: docs/ops/sudo-execd.md ("Smoke and e2e"). No continue-on-error:
-    # the preflight fails loudly when the runner falls short, and
+    # by the unprivileged test process over SO_PEERCRED. GitHub-hosted
+    # ubuntu-latest is an ephemeral VM with systemd; the preflight below
+    # proves the required capabilities instead of assuming them. If a future
+    # image drops them the job fails loudly; a self-hosted/dedicated
+    # `[linux, systemd]` runner can replace `runs-on` when its host is
+    # trusted (Muzzle is public: never run fork PR code on a privileged
+    # long-lived self-hosted runner). No continue-on-error:
     # MUZZLE_E2E_REQUIRE_ROOT=1 turns any root-suite skip into a failure, so a
     # green job is evidence the root cases actually ran (the suite prints how
     # many ran vs skipped).
     needs: unit
-    runs-on: [self-hosted, linux, systemd]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
