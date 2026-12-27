@@ -65,3 +65,68 @@ jobs:
       # The temp dir holds a token-baked binary; the suite deletes it and
       # nothing from it is uploaded.
       - run: bun run test:e2e
+
+  e2e-root:
+    # Privileged root suite (F89/F90): runs the real root muzzle-execd cases
+    # in e2e/sudo.e2e.ts — a root daemon started through `sudo -n`, talked to
+    # by the unprivileged test process over SO_PEERCRED. Hosted ubuntu-latest
+    # does NOT provide systemd (`/run/systemd/system` is absent and
+    # `systemd-run` has no running manager), so this job must target a
+    # self-hosted/dedicated Linux runner with systemd — requirements and
+    # runbook: docs/ops/sudo-execd.md ("Smoke and e2e"). No continue-on-error:
+    # the preflight fails loudly when the runner falls short, and
+    # MUZZLE_E2E_REQUIRE_ROOT=1 turns any root-suite skip into a failure, so a
+    # green job is evidence the root cases actually ran (the suite prints how
+    # many ran vs skipped).
+    needs: unit
+    runs-on: [self-hosted, linux, systemd]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - name: Preflight (unprivileged user, passwordless sudo, systemd scope)
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::e2e-root preflight: $*"; exit 1; }
+          [ "$(id -u)" -ne 0 ] \
+            || fail "running as uid 0; the suite needs an unprivileged test user (the SO_PEERCRED client)"
+          sudo -n true 2>/dev/null \
+            || fail "passwordless 'sudo -n true' failed; grant this runner user NOPASSWD sudo"
+          [ -d /run/systemd/system ] \
+            || fail "/run/systemd/system is missing; the runner must boot with systemd (hosted ubuntu-latest does not provide it)"
+          sudo -n systemd-run --quiet --collect --scope \
+            --unit=muzzle-e2e-preflight --property=KillMode=control-group \
+            -- /bin/true 2>/dev/null \
+            || fail "'systemd-run --scope' as root failed; the runner needs a working systemd manager"
+      - name: Root e2e (MUZZLE_E2E_REQUIRE_ROOT=1 — any root skip fails the job)
+        run: bun run test:e2e
+        env:
+          MUZZLE_E2E_REQUIRE_ROOT: "1"
+
+  db-downgrade:
+    # Downgrade with the ACTUAL previous-release binary
+    # (e2e/db-downgrade.e2e.ts): builds the pinned old tag (v0.9.13) in a
+    # temporary git worktree from that tag's own sources, runs the old server
+    # against a copy of a current-schema database and asserts the schema and
+    # rows are preserved (byte-identical file on the health-only run), then
+    # that the current binary still opens the same database. Deliberately NOT
+    # part of `bun test` / `bun run test:e2e` — the .e2e.ts suffix keeps it
+    # out of the default suites and CI invokes it by path because it needs
+    # its own worktree and install. Requires full git history (the pinned
+    # tag), hence fetch-depth: 0. No root or systemd needed.
+    needs: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - name: Downgrade e2e against the pinned previous release (v0.9.13)
+        run: bun test ./e2e/db-downgrade.e2e.ts

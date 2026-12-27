@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { SudoSigningKeysResponse } from "@muzzle/protocol/admin";
 import { ExecdError } from "../clients/basic/src/execd/client";
-import { RootExecd, readServerSigningKey, rootAvailable, signTestGrant } from "./helpers/execd";
+import { RootExecd, rootAvailable, socketMarkerPattern, unameGrant } from "./helpers/execd";
 import { McpProcess } from "./helpers/mcp";
 import { type BuiltExclave, E2eServer } from "./helpers/server";
 
@@ -19,8 +19,11 @@ import { type BuiltExclave, E2eServer } from "./helpers/server";
  * - The real-root suite runs only where `sudo -n true` works. It starts the
  *   *compiled* `muzzle-execd` as root with real `0644 root:root` config, so
  *   `SO_PEERCRED`, the `0750`/`0660` socket, grant verification and the
- *   `sudo_exec` pipeline are exercised end to end. The skip is counted and
- *   printed, and `MUZZLE_E2E_REQUIRE_ROOT=1` fails instead of skipping (F89).
+ *   `sudo_exec` pipeline are exercised end to end. Every case goes through
+ *   `rootTest`, which counts registrations, skips and actual executions and
+ *   prints an explicit run/skip summary, so CI evidence cannot look like a
+ *   suite that never loaded; `MUZZLE_E2E_REQUIRE_ROOT=1` fails instead of
+ *   skipping (F89).
  *
  * Replay/policy tests sign grants with the Hub's own key file (the same bytes
  * `server/.../signing.ts` signs) and speak the UDS directly, because a grant
@@ -69,45 +72,6 @@ async function signingKeys(server: E2eServer): Promise<SudoSigningKeysResponse> 
     throw new Error(`signing-keys: ${response.status} ${await response.text()}`);
   }
   return (await response.json()) as SudoSigningKeysResponse;
-}
-
-/** A fresh, correctly signed `uname -a` grant for direct-UDS tests. */
-async function unameGrant(
-  execd: RootExecd,
-  server: E2eServer,
-  keys: SudoSigningKeysResponse,
-  exclaveId: string,
-  overrides: { jti?: string; binarySha256?: string } = {},
-) {
-  const plan = await execd.client.prepare({
-    command: "uname",
-    args: ["-a"],
-    cwd: "/",
-  });
-  const privateKey = await readServerSigningKey(server.dir);
-  const now = Math.floor(Date.now() / 1000);
-  return signTestGrant({
-    privateKeyPem: privateKey,
-    kid: keys.active.kid,
-    alg: keys.active.alg,
-    payload: {
-      jti: overrides.jti ?? crypto.randomUUID(),
-      requestId: `sr_e2e_${now}_${Math.random().toString(16).slice(2, 8)}`,
-      exclaveId,
-      hostId: plan.hostId,
-      callerUid: uid,
-      execPath: plan.execPath,
-      binarySha256: overrides.binarySha256 ?? plan.binarySha256,
-      argv: plan.argv,
-      cwd: plan.cwd,
-      runAsUid: 0,
-      runAsGid: 0,
-      timeoutMs: 10_000,
-      maxOutputBytes: 65_536,
-      iat: now,
-      exp: now + 30,
-    },
-  });
 }
 
 describe("A1: unprivileged client without muzzle-execd", () => {
@@ -215,17 +179,29 @@ function rootReady(): boolean {
   return rootReadyCache;
 }
 
+/** Root-suite cases registered on this host (F89). */
+let registeredRootCases = 0;
 /** Root-suite cases skipped on this host, counted for the run log (F89). */
 let skippedRootCases = 0;
+/** Root-suite cases whose body actually executed — the run evidence (F89). */
+let executedRootCases = 0;
 
 /**
  * One root-suite case: a real test where `sudo -n` + a systemd scope exist,
- * a counted skip where they do not. The counter lets a rootless host tell
+ * a counted skip where they do not. The counters let a rootless host tell
  * "0 of N ran" apart from "the suite never loaded" (F89).
  */
 function rootTest(name: string, fn: () => Promise<void> | void, timeoutMs: number): void {
+  registeredRootCases += 1;
   if (rootReady()) {
-    test(name, fn, timeoutMs);
+    test(
+      name,
+      async () => {
+        executedRootCases += 1;
+        await fn();
+      },
+      timeoutMs,
+    );
   } else {
     skippedRootCases += 1;
     test.skip(name, fn, timeoutMs);
@@ -300,6 +276,12 @@ describe("B: real root muzzle-execd + real Hub", () => {
     if (client) await stopClient(client);
     await execd?.stop();
     await server?.dispose();
+    // F89 run evidence: how many root cases actually executed on this host,
+    // printed after the suite so CI logs cannot mistake a skip for a pass.
+    console.error(
+      `[muzzle-e2e] sudo root suite summary: ${executedRootCases} of ${registeredRootCases} ` +
+        `root case(s) executed, ${skippedRootCases} skipped`,
+    );
   }, SETUP_TIMEOUT);
 
   rootTest(
@@ -355,34 +337,9 @@ describe("B: real root muzzle-execd + real Hub", () => {
   rootTest(
     "a Hub-signed grant is one-shot on the real UDS",
     async () => {
-      const plan = await execd.client.prepare({
-        command: "uname",
-        args: ["-a"],
-        cwd: "/",
-      });
-      const privateKey = await readServerSigningKey(server.dir);
       const now = Math.floor(Date.now() / 1000);
-      const grant = signTestGrant({
-        privateKeyPem: privateKey,
-        kid: keys.active.kid,
-        alg: keys.active.alg,
-        payload: {
-          jti: crypto.randomUUID(),
-          requestId: `sr_e2e_replay_${now}`,
-          exclaveId: built.exclaveId,
-          hostId: plan.hostId,
-          callerUid: uid,
-          execPath: plan.execPath,
-          binarySha256: plan.binarySha256,
-          argv: plan.argv,
-          cwd: plan.cwd,
-          runAsUid: 0,
-          runAsGid: 0,
-          timeoutMs: 10_000,
-          maxOutputBytes: 65_536,
-          iat: now,
-          exp: now + 30,
-        },
+      const grant = await unameGrant(execd, server.dir, keys, built.exclaveId, uid, {
+        requestId: `sr_e2e_replay_${now}`,
       });
 
       const first = await execd.client.exec(grant, 10_000);
@@ -403,35 +360,11 @@ describe("B: real root muzzle-execd + real Hub", () => {
   rootTest(
     "a swapped binary is refused before exec",
     async () => {
-      const plan = await execd.client.prepare({
-        command: "uname",
-        args: ["-a"],
-        cwd: "/",
-      });
-      const privateKey = await readServerSigningKey(server.dir);
       const now = Math.floor(Date.now() / 1000);
-      const grant = signTestGrant({
-        privateKeyPem: privateKey,
-        kid: keys.active.kid,
-        alg: keys.active.alg,
-        payload: {
-          jti: crypto.randomUUID(),
-          requestId: `sr_e2e_changed_${now}`,
-          exclaveId: built.exclaveId,
-          hostId: plan.hostId,
-          callerUid: uid,
-          execPath: plan.execPath,
-          // A hash the file cannot have: the executor must refuse before exec.
-          binarySha256: "0".repeat(64),
-          argv: plan.argv,
-          cwd: plan.cwd,
-          runAsUid: 0,
-          runAsGid: 0,
-          timeoutMs: 10_000,
-          maxOutputBytes: 65_536,
-          iat: now,
-          exp: now + 30,
-        },
+      const grant = await unameGrant(execd, server.dir, keys, built.exclaveId, uid, {
+        requestId: `sr_e2e_changed_${now}`,
+        // A hash the file cannot have: the executor must refuse before exec.
+        binarySha256: "0".repeat(64),
       });
 
       let changed: unknown;
@@ -455,7 +388,7 @@ describe("B: real root muzzle-execd + real Hub", () => {
         allowedUid: uid,
       });
       try {
-        const grant = await unameGrant(scratch, server, keys, built.exclaveId);
+        const grant = await unameGrant(scratch, server.dir, keys, built.exclaveId, uid);
         const first = await scratch.client.exec(grant, 10_000);
         expect(first.stdout).toContain("Linux");
 
@@ -491,6 +424,41 @@ describe("B: real root muzzle-execd + real Hub", () => {
       } finally {
         await refused.stop();
       }
+    },
+    TEST_TIMEOUT,
+  );
+
+  rootTest(
+    "stop() kills the root daemon through the socket-scoped pkill (F90)",
+    async () => {
+      const scratch = await RootExecd.start({
+        grantKeysJson: keys.grantKeysJson,
+        exclaveId: built.exclaveId,
+        allowedUid: uid,
+      });
+      const marker = socketMarkerPattern(scratch.socketPath);
+      const daemonPids = () =>
+        Bun.spawnSync(["sudo", "-n", "pgrep", "-f", marker], {
+          stdout: "pipe",
+          stderr: "ignore",
+        })
+          .stdout.toString()
+          .trim();
+      try {
+        // Positive control: the root daemon's cmdline is visible from this
+        // unprivileged process — without it the "gone" assertion below would
+        // be vacuous on a host that hides other users' processes.
+        expect(daemonPids()).not.toBe("");
+        expect(await scratch.client.probe()).not.toBeNull();
+      } finally {
+        await scratch.stop();
+      }
+      // F90: the daemon ran as root via sudo, where a bare proc.kill from
+      // this uid can EPERM and hang; termination must come from the
+      // socket-scoped `sudo -n pkill`. Assert the process is really gone,
+      // not merely that stop() returned.
+      await waitFor(() => daemonPids() === "", 5_000);
+      expect(await scratch.client.probe()).toBeNull();
     },
     TEST_TIMEOUT,
   );
@@ -547,10 +515,17 @@ describe("B: real root muzzle-execd + real Hub", () => {
     TEST_TIMEOUT,
   );
 
-  // F89: every rootTest above has run — the counter is final here. Bun
-  // defers describe callbacks until after module evaluation, so the skip
-  // log cannot live at module level (it would always read 0).
-  if (!rootReady()) {
+  // F89: every rootTest above has registered — the counters are final here.
+  // Bun defers describe callbacks until after module evaluation, so this log
+  // cannot live at module level (it would always read 0). A rootless run must
+  // not look like a suite that never loaded, and a privileged run must show
+  // how many root cases it executes.
+  if (rootReady()) {
+    console.error(
+      `[muzzle-e2e] sudo root suite: running ${registeredRootCases} root case(s) ` +
+        "(passwordless sudo + systemd scope available)",
+    );
+  } else {
     console.error(
       `[muzzle-e2e] sudo root suite: skipping ${skippedRootCases} root case(s) ` +
         "(no passwordless sudo or no systemd scope); " +

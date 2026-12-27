@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { SudoSigningKeysResponse } from "@muzzle/protocol/admin";
 import { SUDO_GRANT_DOMAIN_PREFIX, type SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import { createExecdClient, type ExecdClient } from "../../clients/basic/src/execd/client";
 
@@ -17,6 +18,9 @@ import { createExecdClient, type ExecdClient } from "../../clients/basic/src/exe
  */
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
+
+/** Grace period between the TERM and KILL signals in `killDaemon` (F90). */
+const KILL_GRACE_MS = 3_000;
 
 export function rootAvailable(): boolean {
   if (process.platform !== "linux") return false;
@@ -66,6 +70,20 @@ export interface RootExecdOptions {
   /** Primary group of the test user; the socket is chowned to it. */
   socketGroup?: string;
   binaryPath?: string;
+}
+
+/**
+ * The `pkill`/`pgrep -f` pattern that matches exactly one instance's daemon:
+ * its socket path, which the daemon's argv carries after `--socket` (the
+ * mkdtemp dir makes it unique per instance). The path is regex-escaped so
+ * the pattern never matches the command line of the very `sudo -n
+ * pkill`/`pgrep` process that carries it — a raw pattern makes pkill signal
+ * its own sudo parent, which can kill pkill before it signals the daemon
+ * (F90). Exported so root-e2e verification can assert no daemon process
+ * survives `stop()`.
+ */
+export function socketMarkerPattern(socketPath: string): string {
+  return socketPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export class RootExecd {
@@ -209,35 +227,44 @@ export class RootExecd {
   }
 
   /**
-   * Kills the daemon and waits for it: SIGTERM, then SIGKILL after 3 s. The
-   * `sudo -n pkill` rides along because the setuid-root wrapper can outlive
-   * the signal on some hosts; the socket path is this instance's unique
-   * marker. Used by `start`'s failure paths, `restart` and `stop`.
+   * Kills the daemon and waits for it: TERM through `sudo -n pkill`, a grace
+   * period, then KILL the same way. The daemon runs as root via `sudo -n`,
+   * so a bare `proc.kill` from this unprivileged process can fail with EPERM
+   * and leave `proc.exited` pending forever — the old code hung on that
+   * unbounded wait and never reached its pkill fallback (F90). Both signals
+   * now go through pkill, scoped to this instance by its socket path, and
+   * every wait is raced with a timeout so a stuck daemon can never hang the
+   * suite. Used by `start`'s failure paths, `restart` and `stop`.
    */
   private async killDaemon(): Promise<void> {
-    try {
-      this.proc.kill("SIGTERM");
-    } catch {
-      // Already gone.
-    }
-    const exited = await Promise.race([
+    const marker = socketMarkerPattern(this.socketPath);
+    const pkill = (signal: "-TERM" | "-KILL"): void => {
+      // pkill exits 1 when nothing matched — the daemon is already gone,
+      // which is fine here. Any real failure stays bounded by the raced
+      // waits below and surfaces as the survival warning after KILL.
+      Bun.spawnSync(["sudo", "-n", "pkill", signal, "-f", marker], {
+        cwd: REPO_ROOT,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+    };
+    pkill("-TERM");
+    if (await this.waitExited()) return;
+    pkill("-KILL");
+    if (await this.waitExited()) return;
+    console.error(
+      `[muzzle-e2e] killDaemon: muzzle-execd for ${this.socketPath} survived SIGKILL ` +
+        "(the host's sudo/pkill path is broken); continuing so the suite fails fast",
+    );
+  }
+
+  /** Races `proc.exited` against the kill grace period; true when gone. */
+  private waitExited(): Promise<boolean> {
+    return Promise.race([
       this.proc.exited.then(() => true),
-      Bun.sleep(3_000).then(() => false),
+      Bun.sleep(KILL_GRACE_MS).then(() => false),
     ]);
-    if (!exited) {
-      try {
-        this.proc.kill("SIGKILL");
-      } catch {
-        // Already gone.
-      }
-      await this.proc.exited;
-    }
-    Bun.spawnSync(["sudo", "-n", "pkill", "-f", this.socketPath], {
-      cwd: REPO_ROOT,
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    });
   }
 
   /** Removes this instance's temp dir; its files are root-owned, so `sudo rm`. */
@@ -299,4 +326,57 @@ export function signTestGrant(input: TestGrantInput): SudoGrantEnvelope {
     input.privateKeyPem,
   );
   return { payloadB64, sigB64: signature.toString("base64url") };
+}
+
+/** Field overrides for {@link unameGrant}. */
+export interface UnameGrantOverrides {
+  jti?: string;
+  requestId?: string;
+  /** A hash the target binary cannot have — drives the `binary_changed` refusal. */
+  binarySha256?: string;
+}
+
+/**
+ * A fresh, correctly signed `uname -a` grant for direct-UDS tests: prepares
+ * the plan against the running daemon and signs it with the Hub's own key
+ * file (the same bytes `server/.../signing.ts` signs). Used where going
+ * through the Hub would spend the jti before the test can replay it.
+ */
+export async function unameGrant(
+  execd: RootExecd,
+  serverDir: string,
+  keys: SudoSigningKeysResponse,
+  exclaveId: string,
+  callerUid: number,
+  overrides: UnameGrantOverrides = {},
+): Promise<SudoGrantEnvelope> {
+  const plan = await execd.client.prepare({
+    command: "uname",
+    args: ["-a"],
+    cwd: "/",
+  });
+  const privateKeyPem = await readServerSigningKey(serverDir);
+  const now = Math.floor(Date.now() / 1000);
+  return signTestGrant({
+    privateKeyPem,
+    kid: keys.active.kid,
+    alg: keys.active.alg,
+    payload: {
+      jti: overrides.jti ?? randomUUID(),
+      requestId: overrides.requestId ?? `sr_e2e_${now}_${Math.random().toString(16).slice(2, 8)}`,
+      exclaveId,
+      hostId: plan.hostId,
+      callerUid,
+      execPath: plan.execPath,
+      binarySha256: overrides.binarySha256 ?? plan.binarySha256,
+      argv: plan.argv,
+      cwd: plan.cwd,
+      runAsUid: 0,
+      runAsGid: 0,
+      timeoutMs: 10_000,
+      maxOutputBytes: 65_536,
+      iat: now,
+      exp: now + 30,
+    },
+  });
 }
