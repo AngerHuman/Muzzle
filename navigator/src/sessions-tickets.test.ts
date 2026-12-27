@@ -2539,9 +2539,9 @@ describe("0.9.2 compact snapshot mode", () => {
   test("navigate inline compact fits a large page to the inline budget instead of omitting (0.9.15)", async () => {
     // Session budget 300_000 (> the 128 KiB inline cap): the inline snapshot
     // must be capped at min(maxResultBytes, 128 KiB) minus the wrapper, so
-    // the ~200 KiB compact output is truncated with an explicit marker and
+    // the ~300 KiB raw page is truncated with an explicit marker and
     // ATTACHED — not omitted with snapshot_too_large.
-    await makeSession(largePageSpec(2000), { maxResultBytes: 300_000 });
+    await makeSession(largePageSpec(3000), { maxResultBytes: 300_000 });
     try {
       const result = await navigate(SESSION, "https://example.com/", {
         includeSnapshot: true,
