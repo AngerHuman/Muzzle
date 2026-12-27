@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.9.16](https://github.com/AngerHuman/Muzzle/compare/v0.9.15...v0.9.16) (2026-12-27)
+
+
+### Bug Fixes
+
+* **client:** browser_snapshot defaults to compact mode at the MCP tool layer ([7a6bc8c](https://github.com/AngerHuman/Muzzle/commit/7a6bc8c955aec21740f14f1581da23f33991831e))
+* **navigator:** actionable hint in the pass-3 snapshot truncation footer ([7d89e60](https://github.com/AngerHuman/Muzzle/commit/7d89e606e36961ea379f494f32dd9044b1071f2d))
+* **navigator:** log mode and delivery in snapshot.compacted_to_budget ([80b51ba](https://github.com/AngerHuman/Muzzle/commit/80b51ba1e251d9accbc8ce5fc266c00f712ed252))
+* **snapshot:** default standalone snapshot to compact, actionable truncation hint and telemetry mode ([b9147b3](https://github.com/AngerHuman/Muzzle/commit/b9147b36770988adefc7a274d34c2bb0ccc1d8b0))
+
 ## [0.9.15](https://github.com/AngerHuman/Muzzle/compare/v0.9.14...v0.9.15) (2026-12-27)
 
 
