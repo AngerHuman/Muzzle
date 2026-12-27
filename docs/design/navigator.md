@@ -619,7 +619,11 @@ shape everywhere) + `challenge`; 0.9.2 compact interactive-only snapshot
 mode: optional `mode` (`"full"` default - byte-identical to pre-0.9.2 -,
 `"compact"`, `"interactive"`) and optional `maxDepth` (1..32, top-level
 nodes are depth 1; clipped children are replaced by a `- ... [truncated]`
-marker line). Compaction runs NAVIGATOR-SIDE on the already-redacted aria
+marker line). 0.9.16: the MCP `browser_snapshot` tool (clients/basic)
+defaults an OMITTED mode to `"compact"` at the client layer, so a follow-up
+snapshot after a truncated navigate fits the budget instead of failing
+`snapshot_too_large`; the Hub/Navigator wire default stays `"full"` and an
+explicit `"full"`/`"interactive"` is passed through unchanged. Compaction runs NAVIGATOR-SIDE on the already-redacted aria
 tree, AFTER every security gate (editable-content clear/scan, reveal scan,
 value redaction, the string-level injected-password backstop on the FULL
 redacted tree), so no gate is skipped in any mode and no unredacted DOM
@@ -654,7 +658,9 @@ output to it instead of failing wholesale — pass 2 tightens (static text
 200 -> 80 chars, listbox/combobox option lists over 20 options collapse to
 the first 20 plus an explicit `- ... [N options omitted to fit budget]`
 marker), and pass 3 truncates the output top-down with a footer marker
-`- ... [truncated: N lines omitted to fit budget]`, always preserving
+`- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]`
+(0.9.16: the marker carries a short actionable hint so the agent knows how to
+recover the omitted tail), always preserving
 ref-carrying iframe subtrees (Turnstile) and `[modal]` dialogs (their cost
 is reserved up front, so a challenge iframe at the very bottom survives
 inside the budget) and never cutting a ref token. `"full"` ignores the
@@ -662,7 +668,11 @@ budget and stays verbatim/strict (`snapshot_too_large` when over). The
 final byte hard guard in the snapshot cycle remains as defense in depth,
 and refusals log `stage: "raw"` (2 MiB OOM guard) vs `stage: "compact"`
 (output budget); a fitted compaction logs `snapshot.compacted_to_budget`
-with raw/compact/final bytes and the omitted line count.
+with raw/compact/final bytes, the omitted line count, and (0.9.16) the
+effective `mode` plus the `delivery` path (`"inline"` for a navigate/act
+included capture, `"standalone"` for a direct browser.snapshot) so organic
+telemetry can distinguish inline compact / standalone compact / interactive
+fittings — metadata only, never page content.
 `browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` →
 `{ok, url, title, urlChanged}` (post-action state) ·
 `browser.act {sessionId, action: click_at, x, y}` → `{ok, url, title, urlChanged}`
@@ -788,17 +798,17 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                    | Args                                                                                                             | Returns                                                                                                                                                             |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser_open`          | `{recordVideo?}`                                                                                                 | `{sessionId}`                                                                                                                                                       |
-| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                              | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                              |
-| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                  | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, default full) |
-| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`          |
-| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                           | `{filled, status?, challenge?}`                                                                                                                                     |
-| `browser_screenshot`    | `{sessionId}`                                                                                                    | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise            |
-| `browser_downloads`     | `{sessionId}`                                                                                                    | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                     |
-| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                  | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                              |
-| `browser_close`         | `{sessionId}`                                                                                                    | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                            |
+| Tool                    | Args                                                                                                             | Returns                                                                                                                                                                                                                                                |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `browser_open`          | `{recordVideo?}`                                                                                                 | `{sessionId}`                                                                                                                                                                                                                                          |
+| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                              | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                                                 |
+| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                  | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, wire default full; 0.9.16 this MCP tool defaults an omitted mode to compact at the client layer) |
+| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                             |
+| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                           | `{filled, status?, challenge?}`                                                                                                                                                                                                                        |
+| `browser_screenshot`    | `{sessionId}`                                                                                                    | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                               |
+| `browser_downloads`     | `{sessionId}`                                                                                                    | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                        |
+| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                  | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                 |
+| `browser_close`         | `{sessionId}`                                                                                                    | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                                                                               |
 
 The `ref?`/`text?`/`key?`/`x?`/`y?` markers in the table above are conditional,
 not freely optional (the companion rule, enforced identically client-side and
