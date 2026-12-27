@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.9.15](https://github.com/AngerHuman/Muzzle/compare/v0.9.14...v0.9.15) (2026-12-27)
+
+
+### Bug Fixes
+
+* **client,docs:** tool descriptions and docs for the 0.9.15 budget behavior ([5007070](https://github.com/AngerHuman/Muzzle/commit/50070707ff5a878d04af9d754e0993eec261201e))
+* **navigator:** budget-aware compact snapshots and per-direction wire limits ([5dfd1fa](https://github.com/AngerHuman/Muzzle/commit/5dfd1fa72a719075ecaee24034d946416babb5c5))
+* **navigator:** budget-aware snapshot compact with maxBytes pass ladder ([3814630](https://github.com/AngerHuman/Muzzle/commit/38146306f0534654d1df168b1fb4e9809988b9c8))
+* **navigator:** wire session snapshot budgets, telemetry, 96 KiB inline screenshots ([95726e7](https://github.com/AngerHuman/Muzzle/commit/95726e79e43c9e745bcadcf07dda46f4c0376bc1))
+* **wire:** split Op request/result body caps (128/256 KiB) with per-direction Hub clamps ([63c7c2a](https://github.com/AngerHuman/Muzzle/commit/63c7c2a510937c384092ab20f75d2ba41bcd381b))
+
 ## [0.9.14](https://github.com/AngerHuman/Muzzle/compare/v0.9.13...v0.9.14) (2026-12-27)
 
 
