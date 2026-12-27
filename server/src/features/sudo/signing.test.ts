@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantAlg,
+  type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
 import { ensureSudoSigningKeys, verifyGrantSignature } from "./index";
@@ -186,51 +187,55 @@ describe("ensureSudoSigningKeys: configured paths", () => {
     expect(existsSync(join(dir, "sudo-grant-pub.pem"))).toBe(false);
   });
 
-  test("only one of the two ENV paths set throws, naming both variables", () => {
-    const dbPath = tmpDbDir();
-    const pair = writePemPair(dirname(dbPath), "custom-key.pem", "custom-pub.pem");
+  test("only one of the two key paths set throws, naming both variables", () => {
+    const variants = [
+      {
+        label: "the ENV paths",
+        keyVar: "MUZZLE_SUDO_SIGNING_KEY_PATH",
+        pubVar: "MUZZLE_SUDO_SIGNING_PUB_PATH",
+        keyOnly: (dbPath: string, keyPath: string) => ({
+          dbPath,
+          sudoSigningKeyPath: keyPath,
+          sudoSigningAlg: "ed25519" as const,
+        }),
+        pubOnly: (dbPath: string, pubPath: string) => ({
+          dbPath,
+          sudoSigningPubPath: pubPath,
+          sudoSigningAlg: "ed25519" as const,
+        }),
+      },
+      {
+        label: "the NEXT paths",
+        keyVar: "MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH",
+        pubVar: "MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH",
+        keyOnly: (dbPath: string, keyPath: string) => ({
+          dbPath,
+          sudoSigningKeyNextPath: keyPath,
+          sudoSigningAlg: "ed25519" as const,
+        }),
+        pubOnly: (dbPath: string, pubPath: string) => ({
+          dbPath,
+          sudoSigningPubNextPath: pubPath,
+          sudoSigningAlg: "ed25519" as const,
+        }),
+      },
+    ];
+    for (const variant of variants) {
+      const dbPath = tmpDbDir();
+      const pair = writePemPair(dirname(dbPath), "custom-key.pem", "custom-pub.pem");
 
-    expect(() =>
-      ensureSudoSigningKeys({
-        dbPath,
-        sudoSigningKeyPath: pair.keyPath,
-        sudoSigningPubPath: undefined,
-        sudoSigningAlg: "ed25519",
-      }),
-    ).toThrow(/MUZZLE_SUDO_SIGNING_PUB_PATH is not set.*MUZZLE_SUDO_SIGNING_KEY_PATH/s);
-    expect(() =>
-      ensureSudoSigningKeys({
-        dbPath,
-        sudoSigningKeyPath: undefined,
-        sudoSigningPubPath: pair.pubPath,
-        sudoSigningAlg: "ed25519",
-      }),
-    ).toThrow(/MUZZLE_SUDO_SIGNING_KEY_PATH is not set.*MUZZLE_SUDO_SIGNING_PUB_PATH/s);
-    // Nothing was generated next to the database.
-    expect(existsSync(join(dirname(dbPath), "sudo-grant-key.pem"))).toBe(false);
-    expect(existsSync(join(dirname(dbPath), "sudo-grant-pub.pem"))).toBe(false);
-  });
-
-  test("only one of the two NEXT paths set throws", () => {
-    const dbPath = tmpDbDir();
-    const pair = writePemPair(dirname(dbPath), "next-key.pem", "next-pub.pem");
-
-    expect(() =>
-      ensureSudoSigningKeys({
-        dbPath,
-        sudoSigningKeyNextPath: pair.keyPath,
-        sudoSigningPubNextPath: undefined,
-        sudoSigningAlg: "ed25519",
-      }),
-    ).toThrow(/MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH is not set.*MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH/s);
-    expect(() =>
-      ensureSudoSigningKeys({
-        dbPath,
-        sudoSigningKeyNextPath: undefined,
-        sudoSigningPubNextPath: pair.pubPath,
-        sudoSigningAlg: "ed25519",
-      }),
-    ).toThrow(/MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH is not set.*MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH/s);
+      expect(
+        () => ensureSudoSigningKeys(variant.keyOnly(dbPath, pair.keyPath)),
+        variant.label,
+      ).toThrow(new RegExp(`${variant.pubVar} is not set.*${variant.keyVar}`, "s"));
+      expect(
+        () => ensureSudoSigningKeys(variant.pubOnly(dbPath, pair.pubPath)),
+        variant.label,
+      ).toThrow(new RegExp(`${variant.keyVar} is not set.*${variant.pubVar}`, "s"));
+      // Nothing was generated next to the database.
+      expect(existsSync(join(dirname(dbPath), "sudo-grant-key.pem"))).toBe(false);
+      expect(existsSync(join(dirname(dbPath), "sudo-grant-pub.pem"))).toBe(false);
+    }
   });
 });
 
@@ -327,84 +332,73 @@ describe("grant signing", () => {
     ).toBe(true);
   });
 
-  test("tampered payloadB64 or sigB64 verifies to null", () => {
+  test("tampered, foreign or malformed grants verify to null through the signer", () => {
     const signer = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
+    const other = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
     const payload = samplePayload(signer.active.kid);
     const envelope = signer.signGrant(payload);
 
-    // Re-encoding the payload with a shifted `exp` changes payloadB64.
-    const tamperedPayload = {
-      ...envelope,
-      payloadB64: Buffer.from(
-        JSON.stringify({ ...payload, exp: payload.exp + 1 }),
-        "utf8",
-      ).toString("base64url"),
-    };
-    expect(signer.verifyGrant(tamperedPayload)).toBeNull();
-
-    const tamperedSig = { ...envelope, sigB64: Buffer.alloc(64, 0x01).toString("base64url") };
-    expect(signer.verifyGrant(tamperedSig)).toBeNull();
-  });
-
-  test("an oversize envelope (payloadB64 + sigB64 over 16 KiB) verifies to null", () => {
-    const signer = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
-    const envelope = signer.signGrant(samplePayload(signer.active.kid));
-
-    const oversizedPayload = { ...envelope, payloadB64: "A".repeat(MAX_GRANT_ENVELOPE_BYTES) };
-    expect(verifyGrantSignature(oversizedPayload, [signer.active])).toBeNull();
-
-    const oversizedSig = { ...envelope, sigB64: "A".repeat(MAX_GRANT_ENVELOPE_BYTES) };
-    expect(verifyGrantSignature(oversizedSig, [signer.active])).toBeNull();
-  });
-
-  test("non-base64url characters in either half verify to null", () => {
-    const signer = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
-    const envelope = signer.signGrant(samplePayload(signer.active.kid));
-
-    // Standard-base64 characters: the lenient decoder dropped them silently.
-    expect(
-      verifyGrantSignature({ ...envelope, payloadB64: `ab+${envelope.payloadB64}` }, [
-        signer.active,
-      ]),
-    ).toBeNull();
-    expect(
-      verifyGrantSignature({ ...envelope, payloadB64: `ab/${envelope.payloadB64}` }, [
-        signer.active,
-      ]),
-    ).toBeNull();
-    // Padding and whitespace: a padded signature used to verify once the
-    // dropped characters were ignored; the strict alphabet rejects it instead.
-    expect(
-      verifyGrantSignature({ ...envelope, sigB64: `${envelope.sigB64}=` }, [signer.active]),
-    ).toBeNull();
-    expect(
-      verifyGrantSignature({ ...envelope, sigB64: `${envelope.sigB64} ` }, [signer.active]),
-    ).toBeNull();
-  });
-
-  test("unknown kid, alg mismatch, v !== 1 and garbage all verify to null", () => {
-    const signer = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
-    const other = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
-
-    // A grant signed by another key: the kid is not in this signer's keys.
-    expect(signer.verifyGrant(other.signGrant(samplePayload(other.active.kid)))).toBeNull();
-
-    // The payload claims the wrong algorithm for its own key.
-    expect(
-      signer.verifyGrant(signer.signGrant(samplePayload(signer.active.kid, "ml-dsa-65"))),
-    ).toBeNull();
-
     // A future payload version the verifier does not know.
-    const v2 = { ...samplePayload(signer.active.kid), v: 2 } as unknown as SudoGrantPayload;
-    expect(signer.verifyGrant(signer.signGrant(v2))).toBeNull();
+    const v2 = { ...payload, v: 2 } as unknown as SudoGrantPayload;
+    const cases: Array<[string, SudoGrantEnvelope]> = [
+      // Re-encoding the payload with a shifted `exp` changes payloadB64.
+      [
+        "a payloadB64 re-encoded with a shifted exp",
+        {
+          ...envelope,
+          payloadB64: Buffer.from(
+            JSON.stringify({ ...payload, exp: payload.exp + 1 }),
+            "utf8",
+          ).toString("base64url"),
+        },
+      ],
+      ["a zeroed sigB64", { ...envelope, sigB64: Buffer.alloc(64, 0x01).toString("base64url") }],
+      // A grant signed by another key: the kid is not in this signer's keys.
+      ["a grant signed by another key", other.signGrant(samplePayload(other.active.kid))],
+      // The payload claims the wrong algorithm for its own key.
+      [
+        "an alg-mismatched payload",
+        signer.signGrant(samplePayload(signer.active.kid, "ml-dsa-65")),
+      ],
+      ["a v: 2 payload", signer.signGrant(v2)],
+      // payloadB64 that is not JSON at all.
+      [
+        "a payloadB64 that is not JSON",
+        {
+          payloadB64: Buffer.from("{not json", "utf8").toString("base64url"),
+          sigB64: envelope.sigB64,
+        },
+      ],
+    ];
+    for (const [label, candidate] of cases) {
+      expect(signer.verifyGrant(candidate), label).toBeNull();
+    }
+  });
 
-    // payloadB64 that is not JSON at all.
-    expect(
-      signer.verifyGrant({
-        payloadB64: Buffer.from("{not json", "utf8").toString("base64url"),
-        sigB64: signer.signGrant(samplePayload(signer.active.kid)).sigB64,
-      }),
-    ).toBeNull();
+  test("oversize or non-base64url envelopes verify to null against an explicit key list", () => {
+    const signer = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
+    const envelope = signer.signGrant(samplePayload(signer.active.kid));
+
+    const cases: Array<[string, SudoGrantEnvelope]> = [
+      ["an oversize payloadB64", { ...envelope, payloadB64: "A".repeat(MAX_GRANT_ENVELOPE_BYTES) }],
+      ["an oversize sigB64", { ...envelope, sigB64: "A".repeat(MAX_GRANT_ENVELOPE_BYTES) }],
+      // Standard-base64 characters: the lenient decoder dropped them silently.
+      [
+        "a standard-base64 + in payloadB64",
+        { ...envelope, payloadB64: `ab+${envelope.payloadB64}` },
+      ],
+      [
+        "a standard-base64 / in payloadB64",
+        { ...envelope, payloadB64: `ab/${envelope.payloadB64}` },
+      ],
+      // Padding and whitespace: a padded signature used to verify once the
+      // dropped characters were ignored; the strict alphabet rejects it instead.
+      ["a padded sigB64", { ...envelope, sigB64: `${envelope.sigB64}=` }],
+      ["a whitespace-suffixed sigB64", { ...envelope, sigB64: `${envelope.sigB64} ` }],
+    ];
+    for (const [label, candidate] of cases) {
+      expect(verifyGrantSignature(candidate, [signer.active]), label).toBeNull();
+    }
   });
 
   test("verifyGrantSignature works standalone with an explicit key list", () => {

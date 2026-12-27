@@ -16,6 +16,9 @@ jobs:
         run: docker build -f server/Dockerfile -t muzzle-smoke .
 
       - name: Boot and probe /api/health
+        # Image hygiene only. This health check is NOT evidence for F84
+        # (production console Sudo gate coverage) — see the explicitly
+        # blocked `sudo-gate-browser` job below.
         run: |
           set -euo pipefail
           docker run -d --name muzzle-smoke \
@@ -97,3 +100,44 @@ jobs:
         run: |
           docker logs muzzle-smoke || true
           docker logs muzzle-navigator-smoke || true
+
+  # F84 (production SudoGateSection container coverage) — explicitly BLOCKED.
+  #
+  # The `smoke` job above (image build, /api/health, artifact build) does NOT
+  # close F84: a Docker health check says nothing about the console's sudo
+  # gate. Driving a real console Sudo gate needs browser automation against
+  # the production image. The only browser runner in the repo is
+  # `bun run test:e2e:browser` (e2e/browser.e2e.ts), and it requires:
+  #   1. the host Camoucat browser cache at ~/.cache/camoucat (pinned build
+  #      v159.0-beta.48, ~2.5 GB) mounted read-only into the navigator
+  #      (CAMOUCAT_CACHE_DIR) — absent on GitHub-hosted runners and not
+  #      downloadable in CI (the navigator smoke above fakes a cache entry
+  #      and deliberately never launches a browser session);
+  #   2. a self-hosted Linux runner with Docker + compose and Bun 1.5.0.
+  # Even with both, the suite today drives the exclave egress login flow
+  # against a test target, not the Hub admin console: a console Sudo-gate
+  # scenario (log in, create/open an exclave, toggle the gate) still has to
+  # be written in e2e/browser.e2e.ts.
+  #
+  # The job therefore stays skipped until a runner labelled `camoucat-cache`
+  # exists AND the repository variable MUZZLE_BROWSER_SMOKE is set to
+  # `enabled`. If it is enabled prematurely it fails loudly instead of
+  # printing a green lie.
+  sudo-gate-browser:
+    name: Console Sudo gate browser smoke (BLOCKED - missing prerequisite)
+    if: ${{ vars.MUZZLE_BROWSER_SMOKE == 'enabled' }}
+    runs-on: [self-hosted, linux, camoucat-cache]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - name: Drive the console Sudo gate in a real browser
+        # Replace this step with the console scenario once it exists in
+        # e2e/browser.e2e.ts; until then fail loudly with the exact blocker.
+        run: |
+          echo "BLOCKED: no Hub-console Sudo-gate scenario exists in e2e/browser.e2e.ts yet."
+          echo "Missing prerequisite: host Camoucat cache (~/.cache/camoucat, pinned build v159.0-beta.48, ~2.5 GB)."
+          echo "The docker-smoke health checks do not close F84."
+          exit 1

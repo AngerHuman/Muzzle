@@ -541,7 +541,16 @@ values. Refusals (including `SO_PEERCRED` drops) are audited too.
   `sudo -n true`); elsewhere it skips, keeping developer runs green. The release
   gate runs it on a Linux/systemd host. It writes a throwaway
   `host.json`/`grant-keys.json` in a temp dir and launches
-  `muzzle-execd --host … --keys … --socket …` (`e2e/helpers/execd.ts`).
+  `muzzle-execd --host … --keys … --socket …` (`e2e/helpers/execd.ts`). Every
+  root case goes through `rootTest`, which prints an explicit summary —
+  `[muzzle-e2e] sudo root suite: running N root case(s)` on a privileged host,
+  `skipping N root case(s)` on a rootless one, and after the suite
+  `sudo root suite summary: X of N root case(s) executed, Y skipped` — so a
+  log can never mistake "never loaded" for "ran". Daemon teardown
+  (`killDaemon`) signals through `sudo -n pkill -TERM/-KILL -f <socketPath>`
+  (the socket path is the instance's unique marker), racing each wait with a
+  timeout: a bare `proc.kill` from the unprivileged test process can EPERM
+  against the root daemon and hang forever (F90).
 - `bun run smoke:execd-root` — the `sudo`-driven smoke harness
   (`scripts/smoke-execd-root.sh` + `scripts/smoke-execd-client.ts`). It writes a
   throwaway `host.json`/`grant-keys.json`, starts
@@ -549,6 +558,51 @@ values. Refusals (including `SO_PEERCRED` drops) are audited too.
   the client as the unprivileged `SMOKE_USER`. Set `SMOKE_USER` to a non-root
   login and `EXECD_BIN` to a built binary (or let the script build
   `dist/muzzle-execd`).
+
+### Privileged CI: the `e2e-root` job
+
+`.github/workflows/ci.yml` runs the root suite in a separate `e2e-root` job
+(`runs-on: ubuntu-latest`, `MUZZLE_E2E_REQUIRE_ROOT=1 bun run test:e2e`).
+GitHub-hosted `ubuntu-latest` is an ephemeral Linux VM whose systemd
+capabilities are **proven by the job's preflight** rather than assumed: if a
+future image drops passwordless sudo or the working systemd scope, the job
+fails loudly instead of skipping, and `MUZZLE_E2E_REQUIRE_ROOT=1` turns any
+root-case skip into a failure. A trusted self-hosted/dedicated
+`[linux, systemd]` runner can replace `runs-on`, but because Muzzle is public
+it must never execute fork PR code on a privileged long-lived host.
+
+The runner must provide, all as the **unprivileged** runner user:
+
+1. a non-root uid (`id -u != 0`) — the suite's client is the unprivileged
+   `SO_PEERCRED` peer; running the job as root invalidates it;
+2. passwordless sudo (`sudo -n true` exits 0, i.e. a NOPASSWD sudoers entry for
+   the runner user) — the suite starts and kills the root daemon through
+   `sudo -n`;
+3. a booted systemd (`/run/systemd/system` exists) and a working
+   `sudo -n systemd-run --quiet --collect --scope --unit=muzzle-e2e-preflight
+   --property=KillMode=control-group -- /bin/true` — root execs run inside a
+   systemd scope and refuse with `scope_required` without one;
+4. a visible process table for the runner user (`pgrep -f` can see the root
+   daemon's cmdline) — the F90 teardown test uses it as a positive control.
+
+The job's preflight step checks 1–3 and fails with a clear `::error::` message
+when any condition is missing; there is no `continue-on-error`.
+
+Runbook — reading the job's evidence:
+
+- Preflight failure: the `::error::e2e-root preflight: …` line names the missing
+  condition; fix the runner, do not re-run blindly.
+- Suite summary lines: `running N root case(s)` at registration, then
+  `sudo root suite summary: X of N root case(s) executed, Y skipped` after the
+  suite. A green job must show `X = N` and `Y = 0`; bun's own `N pass` count
+  covers pass/fail. `Y > 0` on a green job means the runner drifted (re-check
+  the preflight conditions).
+- Loud failure modes: the preflight exits 1; at module load the suite throws
+  when `MUZZLE_E2E_REQUIRE_ROOT=1` but root is unavailable; a daemon that
+  survives `SIGKILL` is reported by `killDaemon` on stderr. None of these is
+  swallowed, so the job goes red instead of passing vacuously.
+- Rootless developer runs stay green and print `skipping N root case(s)` —
+  that line is expected locally and must not appear in the `e2e-root` job log.
 
 ## Uninstall
 

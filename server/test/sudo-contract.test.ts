@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExclavePosture } from "@muzzle/protocol";
-import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
+import type { SudoRequestResult } from "@muzzle/protocol/sudo";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import {
   closeTrackedConnections,
@@ -363,46 +363,11 @@ function jtiOf(grant: { payloadB64: string }): string {
 /**
  * The report lifecycle needs a sequence (request → report → status → report
  * again), so it lives here as explicit tests instead of the JSON; the frame
- * contract below is the same one the matrix asserts.
+ * contract below is the same one the matrix asserts. The happy-path
+ * request → report → status walk is covered end-to-end (including the audit
+ * rows) in `sudo.test.ts`; only the second-report refusal is pinned here.
  */
 describe("sudo.report lifecycle", () => {
-  test("report answers {reported:true}; status then reports it with no grant", async () => {
-    const built = await ctx.buildMockExclave();
-    await seedGateState(ctx, built.exclave.id, {
-      posture: await linuxPosture(ctx),
-      sudoEnabled: 1,
-    });
-    const { connection } = await openExclave(ctx, built.credentials);
-    trackConnection(connection);
-
-    sendOp(connection, 1, "sudo.request", BASE_PARAMS);
-    const requested = (await opResponse<OkFrame>(connection, 1)).result as SudoRequestResult;
-    if (requested.status !== "approved") {
-      throw new Error(`sudo.request answered "${requested.status}", expected "approved"`);
-    }
-
-    sendOp(connection, 2, "sudo.report", {
-      requestId: requested.requestId,
-      jti: jtiOf(requested.grant),
-      exitCode: 0,
-      signal: null,
-      durationMs: 5,
-      stdoutBytes: 3,
-      stderrBytes: 0,
-      truncated: false,
-      outputSha256: "b".repeat(64),
-    });
-    const reported = await opResponse<OkFrame>(connection, 2);
-    expect(reported.result).toEqual({ reported: true });
-
-    sendOp(connection, 3, "sudo.status", { requestId: requested.requestId });
-    const status = (await opResponse<OkFrame>(connection, 3)).result as unknown as SudoStatusResult;
-    expect(status.requestId).toBe(requested.requestId);
-    expect(status.status).toBe("approved");
-    expect(status.reported).toBe(true);
-    expect(status.grant).toBeNull();
-  });
-
   test("a second sudo.report is bad_request/already_reported and the socket survives", async () => {
     const built = await ctx.buildMockExclave();
     await seedGateState(ctx, built.exclave.id, {

@@ -19,7 +19,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ExecdErrorCode, encodeExecdOk, MAX_UDS_RESPONSE_BYTES } from "@muzzle/protocol/execd";
+import {
+  type ExecdErrorCode,
+  type ExecdExecResult,
+  encodeExecdOk,
+  MAX_UDS_RESPONSE_BYTES,
+} from "@muzzle/protocol/execd";
 import type { HostState } from "@muzzle/protocol/host-state";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
@@ -255,6 +260,8 @@ interface Harness {
   swap(next: HostSnapshot): void;
   /** The replay store, so a test can prove a jti was never spent. */
   jti: JtiStore;
+  /** Signs the claim with the harness key and runs it as the test caller. */
+  execClaim(claim: SudoGrantPayload): Promise<ExecdExecResult>;
 }
 
 function setup(
@@ -284,6 +291,7 @@ function setup(
       current = next;
     },
     jti,
+    execClaim: (claim) => executor.exec(signGrant(claim, keys.privateKey), CALLER),
   };
 }
 
@@ -746,7 +754,7 @@ describe("Executor.exec", () => {
       argv: ["hi"],
     });
 
-    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const result = await harness.execClaim(claim);
 
     expect(result.jti).toBe(claim.jti);
     expect(result.requestId).toBe("sr_runner_test");
@@ -771,7 +779,7 @@ describe("Executor.exec", () => {
       argv: ["hi"],
     });
 
-    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const result = await harness.execClaim(claim);
     expect(result.exitCode).toBe(127);
     const line = JSON.parse(harness.auditLines[0] ?? "{}") as { status?: string };
     expect(line.status).toBe("ok");
@@ -851,10 +859,7 @@ describe("Executor.exec", () => {
       argv: ["hi"],
     });
 
-    const error = await expectRunnerError(
-      harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
-      "binary_unsafe",
-    );
+    const error = await expectRunnerError(harness.execClaim(claim), "binary_unsafe");
     expect(error.details).toMatchObject({ directory: parent });
   });
 
@@ -869,10 +874,7 @@ describe("Executor.exec", () => {
       argv: ["-c", "true"],
     });
 
-    const error = await expectRunnerError(
-      harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
-      "binary_unsafe",
-    );
+    const error = await expectRunnerError(harness.execClaim(claim), "binary_unsafe");
     expect(error.details).toMatchObject({ reason: "denylist" });
   });
 
@@ -929,23 +931,14 @@ describe("Executor.exec", () => {
   test("refuses a grant minted for another uid or an unlisted exclave", async () => {
     const wrongUid = setup();
     const uidError = await expectRunnerError(
-      wrongUid.executor.exec(
-        signGrant(
-          grantPayload(wrongUid.keys, { callerUid: CALLER_UID + 1 }),
-          wrongUid.keys.privateKey,
-        ),
-        CALLER,
-      ),
+      wrongUid.execClaim(grantPayload(wrongUid.keys, { callerUid: CALLER_UID + 1 })),
       "peer_unauthorized",
     );
     expect(uidError.details).toMatchObject({ reason: "caller_uid" });
 
     const wrongExclave = setup({ host: { allowedExclaves: ["ex_other"] } });
     const exclaveError = await expectRunnerError(
-      wrongExclave.executor.exec(
-        signGrant(grantPayload(wrongExclave.keys), wrongExclave.keys.privateKey),
-        CALLER,
-      ),
+      wrongExclave.execClaim(grantPayload(wrongExclave.keys)),
       "peer_unauthorized",
     );
     expect(exclaveError.details).toEqual({ reason: "exclave", exclaveId: "ex_test" });
@@ -956,7 +949,7 @@ describe("Executor.exec", () => {
     const claim = sleepClaim(harness, ["5"], { timeoutMs: 1_000 });
 
     const started = Date.now();
-    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const result = await harness.execClaim(claim);
     const elapsed = Date.now() - started;
 
     expect(result.signal).not.toBeNull();
@@ -974,7 +967,7 @@ describe("Executor.exec", () => {
     const harness = setup({ seams: { spawn: gate.spawn } });
     const claim = sleepClaim(harness, ["30"]);
 
-    const running = harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const running = harness.execClaim(claim);
     // Wait for the ACTUAL spawn — a pre-spawn cancel would prove nothing about tree kills.
     await gate.spawned;
     expect(gate.calls.count).toBe(1);
@@ -1011,13 +1004,10 @@ describe("Executor.exec", () => {
   testWithSleep("the second concurrent exec for one uid is executor_busy", async () => {
     const harness = setup();
     const firstClaim = sleepClaim(harness, ["2"]);
-    const first = harness.executor.exec(signGrant(firstClaim, harness.keys.privateKey), CALLER);
+    const first = harness.execClaim(firstClaim);
 
     const secondClaim = sleepClaim(harness, ["1"]);
-    await expectRunnerError(
-      harness.executor.exec(signGrant(secondClaim, harness.keys.privateKey), CALLER),
-      "executor_busy",
-    );
+    await expectRunnerError(harness.execClaim(secondClaim), "executor_busy");
     // The refused call must not have deleted the running call's slot.
     expect(harness.executor.inFlight).toBe(1);
 
@@ -1034,7 +1024,7 @@ describe("Executor.exec", () => {
       maxOutputBytes: 1_048_576,
     });
 
-    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const result = await harness.execClaim(claim);
 
     expect(result.exitCode).toBe(0);
     expect(result.stdoutTruncated).toBe(true);
@@ -1059,7 +1049,7 @@ describe("Executor.exec", () => {
     });
     const claim = headClaim(harness, ["-c", "1", "/dev/zero"], { maxOutputBytes: 1_048_576 });
 
-    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const result = await harness.execClaim(claim);
 
     expect(result.exitCode).toBe(0);
     // Both streams produced their full 1 MiB; both are cut by the budget.
@@ -1088,7 +1078,7 @@ describe("Executor.exec", () => {
       argv: ["hi"],
     });
 
-    await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    await harness.execClaim(claim);
 
     const entries = harness.entries();
     expect(entries).toHaveLength(1);
@@ -1128,7 +1118,7 @@ describe("Executor.exec", () => {
     const harness = setup({ seams: { spawn: gate.spawn } });
     const claim = sleepClaim(harness, ["30"]);
 
-    const running = harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const running = harness.execClaim(claim);
     await gate.spawned;
     await harness.executor.shutdown();
 
@@ -1171,10 +1161,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
         runAsGid: 0,
       });
 
-      const error = await expectRunnerError(
-        harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
-        "exec_failed",
-      );
+      const error = await expectRunnerError(harness.execClaim(claim), "exec_failed");
       expect(error.details).toMatchObject({ reason: "scope_required" });
     },
   );
@@ -1191,7 +1178,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
       argv: ["hi"],
     });
 
-    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const result = await harness.execClaim(claim);
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("hi\n");
@@ -1200,27 +1187,39 @@ describe("spawnProcess fallback on systemd-run failure", () => {
 
 // --- SIGKILL escalation --------------------------------------------------------------------
 
+/**
+ * The SIGKILL-escalation fixture: a harness whose spawn seam runs a
+ * TERM-ignoring child that writes its pid file before sleeping.
+ */
+function trapTermHarness(): { harness: Harness; pidFile: string } {
+  const dir = tempDir();
+  const pidFile = join(dir, "child.pid");
+  const harness = setup({ seams: { spawn: fixtureSpawn(trapTermScript(pidFile)) } });
+  return { harness, pidFile };
+}
+
+/** Asserts the escalation ended the child: a SIGKILL result and a reaped pid. */
+async function expectSigkillResult(result: ExecdExecResult, pidFile: string): Promise<void> {
+  expect(result.signal).toBe("SIGKILL");
+  const childPid = Number((await waitForFile(pidFile)).trim());
+  expect(childPid).toBeGreaterThan(0);
+  expect(processAlive(childPid)).toBe(false);
+}
+
 describe("SIGKILL escalation", () => {
-  /**
-   */
   testWithSleep(
     "timeout escalates SIGTERM to SIGKILL and audits `timeout`",
     async () => {
-      const dir = tempDir();
-      const pidFile = join(dir, "child.pid");
-      const harness = setup({ seams: { spawn: fixtureSpawn(trapTermScript(pidFile)) } });
+      const { harness, pidFile } = trapTermHarness();
       const claim = sleepClaim(harness, ["60"], { timeoutMs: 1_000 });
 
       const started = Date.now();
-      const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+      const result = await harness.execClaim(claim);
       const elapsed = Date.now() - started;
 
       expect(elapsed).toBeGreaterThanOrEqual(1_000 + KILL_GRACE_MS - 500);
       expect(elapsed).toBeLessThan(6_000);
-      expect(result.signal).toBe("SIGKILL");
-      const childPid = Number((await waitForFile(pidFile)).trim());
-      expect(childPid).toBeGreaterThan(0);
-      expect(processAlive(childPid)).toBe(false);
+      await expectSigkillResult(result, pidFile);
       const entry = harness.entries().find((item) => item.event === "timeout");
       expect(entry?.status).toBe("timeout");
       expect(entry?.jti).toBe(claim.jti);
@@ -1231,13 +1230,11 @@ describe("SIGKILL escalation", () => {
   testWithSleep(
     "cancel escalates SIGTERM to SIGKILL against a TERM-ignoring child",
     async () => {
-      const dir = tempDir();
-      const pidFile = join(dir, "child.pid");
-      const harness = setup({ seams: { spawn: fixtureSpawn(trapTermScript(pidFile)) } });
+      const { harness, pidFile } = trapTermHarness();
       const claim = sleepClaim(harness, ["60"]);
 
       const started = Date.now();
-      const running = harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+      const running = harness.execClaim(claim);
       await waitForFile(pidFile);
       expect(harness.executor.cancel(claim.jti, CALLER_UID)).toBe(true);
 
@@ -1245,9 +1242,7 @@ describe("SIGKILL escalation", () => {
       const elapsed = Date.now() - started;
       expect(elapsed).toBeGreaterThanOrEqual(KILL_GRACE_MS - 500);
       expect(elapsed).toBeLessThan(6_000);
-      expect(result.signal).toBe("SIGKILL");
-      const childPid = Number((await waitForFile(pidFile)).trim());
-      expect(processAlive(childPid)).toBe(false);
+      await expectSigkillResult(result, pidFile);
       expect(harness.entries().some((entry) => entry.event === "cancelled")).toBe(true);
       expect(harness.executor.inFlight).toBe(0);
     },
@@ -1257,13 +1252,11 @@ describe("SIGKILL escalation", () => {
   testWithSleep(
     "shutdown escalates SIGTERM to SIGKILL against a TERM-ignoring child",
     async () => {
-      const dir = tempDir();
-      const pidFile = join(dir, "child.pid");
-      const harness = setup({ seams: { spawn: fixtureSpawn(trapTermScript(pidFile)) } });
+      const { harness, pidFile } = trapTermHarness();
       const claim = sleepClaim(harness, ["60"]);
 
       const started = Date.now();
-      const running = harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+      const running = harness.execClaim(claim);
       await waitForFile(pidFile);
       await harness.executor.shutdown();
 
@@ -1271,9 +1264,7 @@ describe("SIGKILL escalation", () => {
       const elapsed = Date.now() - started;
       expect(elapsed).toBeGreaterThanOrEqual(KILL_GRACE_MS - 500);
       expect(elapsed).toBeLessThan(6_000);
-      expect(result.signal).toBe("SIGKILL");
-      const childPid = Number((await waitForFile(pidFile)).trim());
-      expect(processAlive(childPid)).toBe(false);
+      await expectSigkillResult(result, pidFile);
       expect(harness.executor.inFlight).toBe(0);
     },
     10_000,
@@ -1293,7 +1284,7 @@ describe("Executor.exec concurrency ceilings", () => {
         host: { allowedUids: [CALLER_UID, CALLER_UID + 1] },
       });
       const firstClaim = sleepClaim(harness, ["5"]);
-      const first = harness.executor.exec(signGrant(firstClaim, harness.keys.privateKey), CALLER);
+      const first = harness.execClaim(firstClaim);
       expect(harness.executor.inFlight).toBe(1);
 
       const otherCaller = { uid: CALLER_UID + 1, pid: process.pid };
@@ -1463,22 +1454,47 @@ function countingSpawn(counter: { calls: number }): ExecdSpawnFn {
   };
 }
 
+/**
+ * The shared fixture of the hashing-window race tests: a parked sha256, a
+ * counting spawn seam and a correctly-hashed echo claim, so each test only
+ * states the race it drives and the settlement it expects.
+ */
+function hashRaceSetup(
+  options: {
+    configOverrides?: Partial<ExecdRuntimeConfig>;
+    seams?: ExecutorSeams;
+    claimOverrides?: Partial<SudoGrantPayload>;
+  } = {},
+): {
+  target: Target;
+  hash: DeferredHash;
+  spawn: { calls: number };
+  harness: Harness;
+  claim: SudoGrantPayload;
+} {
+  const target = requireTarget(echoTarget, "echo binary");
+  const hash = deferredHash();
+  const spawn = { calls: 0 };
+  const harness = setup({
+    configOverrides: options.configOverrides,
+    seams: { hashFile: hash.hashFile, spawn: countingSpawn(spawn), ...options.seams },
+  });
+  const claim = grantPayload(harness.keys, {
+    execPath: target.execPath,
+    binarySha256: sha256Of(target.execPath),
+    argv: ["hi"],
+    ...options.claimOverrides,
+  });
+  return { target, hash, spawn, harness, claim };
+}
+
 describe("ExecAttempt lifecycle races", () => {
   testWithBinary(
     "cancel during sha256File settles without spending the jti or spawning",
     async () => {
-      const target = requireTarget(echoTarget, "echo binary");
-      const hash = deferredHash();
-      const spawn = { calls: 0 };
-      const harness = setup({ seams: { hashFile: hash.hashFile, spawn: countingSpawn(spawn) } });
-      const claim = grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["hi"],
-      });
-      const envelope = signGrant(claim, harness.keys.privateKey);
+      const { target, hash, spawn, harness, claim } = hashRaceSetup();
 
-      const running = harness.executor.exec(envelope, CALLER);
+      const running = harness.execClaim(claim);
       await hash.started;
       expect(harness.executor.cancel(claim.jti, CALLER_UID)).toBe(true);
       hash.release(sha256Of(target.execPath));
@@ -1491,7 +1507,7 @@ describe("ExecAttempt lifecycle races", () => {
       expect(harness.entries().some((entry) => entry.event === "cancelled")).toBe(true);
       expect(harness.executor.inFlight).toBe(0);
 
-      const retry = await harness.executor.exec(envelope, CALLER);
+      const retry = await harness.execClaim(claim);
       expect(retry.stdout).toBe("hi\n");
       expect(spawn.calls).toBe(1);
     },
@@ -1500,18 +1516,9 @@ describe("ExecAttempt lifecycle races", () => {
   testWithBinary(
     "SIGTERM (shutdown) during hashing settles the attempt without spawning",
     async () => {
-      const target = requireTarget(echoTarget, "echo binary");
-      const hash = deferredHash();
-      const spawn = { calls: 0 };
-      const harness = setup({ seams: { hashFile: hash.hashFile, spawn: countingSpawn(spawn) } });
-      const claim = grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["hi"],
-      });
-      const envelope = signGrant(claim, harness.keys.privateKey);
+      const { target, hash, spawn, harness, claim } = hashRaceSetup();
 
-      const running = harness.executor.exec(envelope, CALLER);
+      const running = harness.execClaim(claim);
       await hash.started;
       const shutdownStarted = Date.now();
       const shutdown = harness.executor.shutdown();
@@ -1529,24 +1536,13 @@ describe("ExecAttempt lifecycle races", () => {
   );
 
   testWithBinary("no root process is spawned after a cancel during hashing", async () => {
-    const target = requireTarget(echoTarget, "echo binary");
-    const hash = deferredHash();
-    const spawn = { calls: 0 };
-    const harness = setup({
+    const { target, hash, spawn, harness, claim } = hashRaceSetup({
       // Root claim past the scope gate: only the state machine stands between cancel and spawn.
       configOverrides: { requireSystemdScopeForRoot: false },
-      seams: { hashFile: hash.hashFile, spawn: countingSpawn(spawn) },
+      claimOverrides: { runAsUid: 0, runAsGid: 0 },
     });
-    const claim = grantPayload(harness.keys, {
-      execPath: target.execPath,
-      binarySha256: sha256Of(target.execPath),
-      argv: ["hi"],
-      runAsUid: 0,
-      runAsGid: 0,
-    });
-    const envelope = signGrant(claim, harness.keys.privateKey);
 
-    const running = harness.executor.exec(envelope, CALLER);
+    const running = harness.execClaim(claim);
     await hash.started;
     expect(harness.executor.cancel(claim.jti, CALLER_UID)).toBe(true);
     hash.release(sha256Of(target.execPath));
@@ -1558,23 +1554,11 @@ describe("ExecAttempt lifecycle races", () => {
   });
 
   testWithBinary("shutdown stays bounded when the hash never settles", async () => {
-    const target = requireTarget(echoTarget, "echo binary");
-    const hash = deferredHash();
-    const spawn = { calls: 0 };
-    const harness = setup({
-      seams: {
-        hashFile: hash.hashFile,
-        spawn: countingSpawn(spawn),
-        shutdownBoundMs: 300,
-      },
-    });
-    const claim = grantPayload(harness.keys, {
-      execPath: target.execPath,
-      binarySha256: sha256Of(target.execPath),
-      argv: ["hi"],
+    const { target, hash, spawn, harness, claim } = hashRaceSetup({
+      seams: { shutdownBoundMs: 300 },
     });
 
-    const running = harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    const running = harness.execClaim(claim);
     void running.catch(() => {});
     await hash.started;
 
@@ -1594,14 +1578,7 @@ describe("ExecAttempt lifecycle races", () => {
   });
 
   testWithBinary("a SIGHUP snapshot swap mid-flight never mixes generations", async () => {
-    const target = requireTarget(echoTarget, "echo binary");
-    const hash = deferredHash();
-    const harness = setup({ seams: { hashFile: hash.hashFile } });
-    const claim = grantPayload(harness.keys, {
-      execPath: target.execPath,
-      binarySha256: sha256Of(target.execPath),
-      argv: ["hi"],
-    });
+    const { target, hash, harness, claim } = hashRaceSetup();
     const envelope = signGrant(claim, harness.keys.privateKey);
 
     const running = harness.executor.exec(envelope, CALLER);
@@ -1670,32 +1647,19 @@ describe("ExecAttempt lifecycle races", () => {
   testWithBinary(
     "an exec admitted while the registry is closing is refused without spawning",
     async () => {
-      const target = requireTarget(echoTarget, "echo binary");
-      const hash = deferredHash();
-      const spawn = { calls: 0 };
-      const harness = setup({
-        seams: { hashFile: hash.hashFile, spawn: countingSpawn(spawn) },
-      });
-      const parkedClaim = grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["hi"],
-      });
+      const { target, hash, spawn, harness, claim: parkedClaim } = hashRaceSetup();
       const lateClaim = grantPayload(harness.keys, {
         execPath: target.execPath,
         binarySha256: sha256Of(target.execPath),
         argv: ["hi"],
       });
 
-      const parked = harness.executor.exec(signGrant(parkedClaim, harness.keys.privateKey), CALLER);
+      const parked = harness.execClaim(parkedClaim);
       void parked.catch(() => {});
       await hash.started;
       const closing = harness.executor.shutdown();
 
-      const error = await expectRunnerError(
-        harness.executor.exec(signGrant(lateClaim, harness.keys.privateKey), CALLER),
-        "executor_busy",
-      );
+      const error = await expectRunnerError(harness.execClaim(lateClaim), "executor_busy");
       expect(error.message).toContain("shutting down");
       expect(spawn.calls).toBe(0);
       expect(harness.jti.claim(lateClaim.jti, lateClaim.exp, Date.now()).ok).toBe(true);
@@ -1722,10 +1686,7 @@ describe("ExecAttempt lifecycle races", () => {
       binarySha256: sha256Of(target.execPath),
       argv: ["hi"],
     });
-    await expectRunnerError(
-      harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
-      "executor_busy",
-    );
+    await expectRunnerError(harness.execClaim(claim), "executor_busy");
     expect(harness.jti.claim(claim.jti, claim.exp, Date.now()).ok).toBe(true);
     expect(harness.executor.inFlight).toBe(0);
   });

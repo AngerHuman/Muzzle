@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { act } from "react";
-import { exclave, exclaveSession, json } from "../../test/fixtures";
+import { act, type ReactElement } from "react";
+import { exclave, exclaveSession, json, sudoState } from "../../test/fixtures";
 import { renderLive } from "../../test/live";
 import { cleanup } from "../../test/render";
 import { installStubWebSocket, lastSocket, restoreStubs } from "../../test/stub-websocket";
+import { useAdminLive } from "../shared/admin-live";
 import type { ExclaveRecord, ExclaveSession } from "../shared/types";
 import { ExclaveDetailDialog } from "./ExclaveDetailDialog";
 
@@ -84,6 +85,25 @@ function open(): void {
   act(() => {
     lastSocket().fireOpen();
   });
+}
+
+/** Feeds the dialog from the shared hub state, the way ExclavesPage does. */
+function LiveDialog(): ReactElement {
+  const live = useAdminLive();
+  const selected = live.exclaves?.find((row) => row.id === "ex_1") ?? null;
+  return (
+    <ExclaveDetailDialog
+      exclave={selected}
+      live={live.isLive()}
+      onClose={() => {}}
+      onDownload={() => {}}
+      downloading={false}
+      onDelete={() => {}}
+      onUpdate={async () => {}}
+      onRollback={async () => {}}
+      updating={false}
+    />
+  );
 }
 
 describe("ExclaveDetailDialog session history", () => {
@@ -167,6 +187,49 @@ describe("ExclaveDetailDialog session history", () => {
     await tick();
 
     expect(sessionRows()).toHaveLength(1);
+  });
+});
+
+describe("ExclaveDetailDialog sudo gate", () => {
+  test("a gate toggle drives the real REST mutation and updates the live record", async () => {
+    installStubWebSocket();
+    const patches: Array<{ url: string; body: unknown }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/sessions")) return json([]);
+      if (init?.method === "PATCH" && url.endsWith("/api/exclaves/ex_1/sudo")) {
+        patches.push({ url, body: JSON.parse(String(init.body)) });
+        return json(record({ sudo: sudoState({ enabled: true }) }));
+      }
+      return json({ error: "not found" }, 404);
+    }) as typeof fetch;
+
+    renderLive(<LiveDialog />);
+    open();
+    act(() => {
+      lastSocket().fireMessage({
+        type: "snapshot",
+        stats: {},
+        exclaves: [record({ sudo: sudoState({ enabled: false }) })],
+        sessions: [],
+      });
+    });
+    await tick();
+
+    const toggle = () => document.querySelector<HTMLButtonElement>('.sudo-switch[role="switch"]');
+    expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      toggle()?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // The real container sent the mutation over REST…
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toEqual({ enabled: true });
+    // …and the confirmed field came back through the provider's patchSudo,
+    // re-rendering the dialog from the shared hub state.
+    expect(toggle()?.getAttribute("aria-checked")).toBe("true");
   });
 });
 

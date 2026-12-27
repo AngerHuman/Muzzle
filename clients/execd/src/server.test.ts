@@ -20,8 +20,13 @@ import { EXECD_VERSION } from "./version";
 /**
  * The UDS server is tested against a stub executor: peer credentials, frame
  * framing, routing and error mapping are this file's contract; the spawn
- * pipeline has its own suite in `runner.test.ts`. Both real halves meet in
- * `clients/basic`'s Phase 3 integration.
+ * pipeline has its own suite in `runner.test.ts`. This file keeps the cases a
+ * real executor cannot express (DTO refusal frames, fault injection, admission
+ * caps, stale sockets, platform refusals); the happy-path op frames — probe,
+ * prepare, exec, cancel and the typical error frames with exact bytes — are
+ * pinned on the REAL client <-> real server <-> real Executor boundary in
+ * `e2e/execd-golden.test.ts`, and the stub happy-path duplicates were removed
+ * once that suite went green (F38/RC8).
  */
 
 const linux = process.platform === "linux";
@@ -208,77 +213,6 @@ function request(
 }
 
 describe("execd UDS server", () => {
-  test("answers probe with the v2 posture and the connected uid", async () => {
-    if (!linux) return;
-    const { socketPath } = await start();
-    const socket = await open(socketPath);
-    const { frame } = await request(socket, { id: 1, op: "probe", params: {} });
-    expect(frame).toMatchObject({
-      id: 1,
-      ok: true,
-      result: {
-        available: true,
-        version: EXECD_VERSION,
-        hostId: "host_test_0001",
-        pinnedGrantKids: [],
-        callerUid: uid,
-      },
-    });
-    // v2 dropped both policy projections: there is no policy to attest.
-    const result = frame.result as Record<string, unknown>;
-    expect("policyHash" in result).toBe(false);
-    expect("profiles" in result).toBe(false);
-  });
-
-  test("routes prepare and maps a RunnerError to its UDS code", async () => {
-    if (!linux) return;
-    const { socketPath, executor } = await start();
-    const socket = await open(socketPath);
-
-    const ok = await request(socket, {
-      id: 2,
-      op: "prepare",
-      params: { command: "echo", args: ["hi"] },
-    });
-    expect(ok.frame).toMatchObject({ id: 2, ok: true, result: PREPARE_RESULT });
-    expect(executor.state.prepareCalls[0]?.callerUid).toBe(uid);
-
-    const refused = await request(socket, {
-      id: 3,
-      op: "prepare",
-      params: { command: "refused" },
-    });
-    expect(refused.frame).toMatchObject({
-      id: 3,
-      ok: false,
-      code: "binary_not_found",
-      retryable: false,
-      details: { command: "refused" },
-    });
-  });
-
-  test("routes exec with the peer uid and pid", async () => {
-    if (!linux) return;
-    const { socketPath, executor } = await start();
-    const socket = await open(socketPath);
-    const envelope: SudoGrantEnvelope = { payloadB64: "abc", sigB64: "def" };
-    const { frame } = await request(socket, {
-      id: 4,
-      op: "exec",
-      params: { grant: envelope },
-    });
-    expect(frame).toMatchObject({ id: 4, ok: true, result: EXEC_RESULT });
-    expect(executor.state.execCalls[0]?.caller.uid).toBe(uid);
-    expect(executor.state.execCalls[0]?.caller.pid).toBe(process.pid);
-
-    const replayed = await request(socket, {
-      id: 5,
-      op: "exec",
-      params: { grant: { payloadB64: "replayed", sigB64: "def" } },
-    });
-    expect(replayed.frame).toMatchObject({ id: 5, ok: false, code: "grant_replayed" });
-  });
-
   test("exec grant gate keeps the exact pre-refactor refusal frames", async () => {
     if (!linux) return;
     const { socketPath, executor } = await start();
@@ -386,19 +320,6 @@ describe("execd UDS server", () => {
     }
     expect(executor.state.prepareCalls).toHaveLength(0);
     expect(executor.state.cancelCalls).toHaveLength(0);
-  });
-
-  test("routes cancel and keeps the peer uid", async () => {
-    if (!linux) return;
-    const { socketPath, executor } = await start();
-    const socket = await open(socketPath);
-    const { frame } = await request(socket, {
-      id: 6,
-      op: "cancel",
-      params: { jti: "jti-1" },
-    });
-    expect(frame).toMatchObject({ id: 6, ok: true, result: { cancelled: true } });
-    expect(executor.state.cancelCalls[0]).toEqual({ jti: "jti-1", callerUid: uid });
   });
 
   test("cancel accepts the client reason string and rejects unknown keys", async () => {

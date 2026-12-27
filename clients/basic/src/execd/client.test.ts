@@ -9,9 +9,14 @@ import { createExecdClient, ExecdError, ExecdUnavailableError } from "./client";
 
 /**
  * The UDS client is tested against a fake execd: a `node:net` server in a
- * temp dir that speaks the Phase 2 NDJSON contract by hand, so frame shape,
- * error mapping, timeouts and the abort/cancel side channel are this file's
- * contract. The real server lives in `clients/execd`.
+ * temp dir that speaks the Phase 2 NDJSON contract by hand. This file keeps
+ * only the cases a real daemon cannot express: fault injection (silent,
+ * malformed, oversized, foreign-id frames), timeouts, the abort/cancel side
+ * channel and OS-level socket errors. The happy-path frame contract — exact
+ * request/response bytes for probe/prepare/exec/cancel and the typical error
+ * frames — is pinned on the REAL client <-> real daemon boundary in
+ * `e2e/execd-golden.test.ts`; the happy-path fake duplicates were removed
+ * once that suite went green (F38/RC8).
  */
 
 const PROBE_RESULT: ExecdProbeResult = {
@@ -154,18 +159,6 @@ function errorFrame(
 }
 
 describe("createExecdClient", () => {
-  test("probe returns the server result over a fresh connection", async () => {
-    const execd = await startFakeExecd((request, socket) => {
-      socket.write(okFrame(request.id, PROBE_RESULT));
-    });
-    const client = createExecdClient({ socketPath: execd.socketPath });
-
-    expect(await client.probe()).toEqual(PROBE_RESULT);
-    // Also pins the frame shape: ids start at 1 and probe carries no params.
-    expect(execd.requests).toEqual([{ id: 1, op: "probe", params: {}, connection: 0 }]);
-    await execd.close();
-  });
-
   test("probe returns null without a server", async () => {
     const client = createExecdClient({ socketPath: join(tempDir(), "exec.sock") });
     expect(await client.probe()).toBeNull();
@@ -188,94 +181,6 @@ describe("createExecdClient", () => {
       await execd.close();
     },
   );
-
-  test("prepare sends exactly the defined params and returns the result", async () => {
-    const execd = await startFakeExecd((request, socket) => {
-      socket.write(okFrame(request.id, PREPARE_RESULT));
-    });
-    const client = createExecdClient({ socketPath: execd.socketPath });
-
-    const result = await client.prepare({
-      command: "systemctl",
-      args: ["restart", "--", "nginx.service"],
-      cwd: "/etc",
-    });
-    expect(result).toEqual(PREPARE_RESULT);
-
-    // Undefined fields stay out of the frame; ids keep growing on one client.
-    await client.prepare({ command: "true" });
-
-    expect(execd.requests).toEqual([
-      {
-        id: 1,
-        op: "prepare",
-        params: {
-          command: "systemctl",
-          args: ["restart", "--", "nginx.service"],
-          cwd: "/etc",
-        },
-        connection: 0,
-      },
-      { id: 2, op: "prepare", params: { command: "true" }, connection: 1 },
-    ]);
-    await execd.close();
-  });
-
-  test("exec returns the validated result", async () => {
-    const execd = await startFakeExecd((request, socket) => {
-      socket.write(okFrame(request.id, EXEC_RESULT));
-    });
-    const client = createExecdClient({ socketPath: execd.socketPath });
-
-    const result = await client.exec(GRANT, 30_000);
-    expect(result).toEqual(EXEC_RESULT);
-    expect(execd.requests).toEqual([
-      { id: 1, op: "exec", params: { grant: GRANT }, connection: 0 },
-    ]);
-    await execd.close();
-  });
-
-  test("an exec error frame becomes an ExecdError", async () => {
-    const execd = await startFakeExecd((request, socket) => {
-      socket.write(
-        errorFrame(request.id, "grant_replayed", "jti jti-1 was already used", { jti: "jti-1" }),
-      );
-    });
-    const client = createExecdClient({ socketPath: execd.socketPath });
-
-    let rejected: unknown;
-    try {
-      await client.exec(GRANT, 30_000);
-    } catch (error) {
-      rejected = error;
-    }
-    expect(rejected).toBeInstanceOf(ExecdError);
-    const execdError = rejected as ExecdError;
-    expect(execdError.code).toBe("grant_replayed");
-    expect(execdError.retryable).toBe(false);
-    expect(execdError.details).toEqual({ jti: "jti-1" });
-    expect(execdError.message).toBe("muzzle: execd: grant_replayed: jti jti-1 was already used");
-    await execd.close();
-  });
-
-  test("executor_busy stays retryable", async () => {
-    const execd = await startFakeExecd((request, socket) => {
-      socket.write(errorFrame(request.id, "executor_busy", "all slots are taken"));
-    });
-    const client = createExecdClient({ socketPath: execd.socketPath });
-
-    let rejected: unknown;
-    try {
-      await client.exec(GRANT, 30_000);
-    } catch (error) {
-      rejected = error;
-    }
-    expect(rejected).toBeInstanceOf(ExecdError);
-    expect((rejected as ExecdError).code).toBe("executor_busy");
-    expect((rejected as ExecdError).retryable).toBe(true);
-    expect((rejected as Error).message).toBe("muzzle: execd: executor_busy: all slots are taken");
-    await execd.close();
-  });
 
   test("prepare without a server throws ExecdUnavailableError", async () => {
     const socketPath = join(tempDir(), "exec.sock");
