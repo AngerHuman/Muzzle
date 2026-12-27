@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.9.14](https://github.com/AngerHuman/Muzzle/compare/v0.9.13...v0.9.14) (2026-12-27)
+
+
+### Bug Fixes
+
+* **ci:** probe e2e-root capabilities on hosted systemd VM ([42cd0a0](https://github.com/AngerHuman/Muzzle/commit/42cd0a0cfe42860bb618bf68bed228757c4c6c79))
+* **e2e:** socket-scoped pkill teardown (F90), root-run evidence (F89), privileged CI ([332b4ce](https://github.com/AngerHuman/Muzzle/commit/332b4ce20d1fe02385d608ca612ad6416f576cb3))
+* **sudo:** complete v2 test-model evidence, property suites, web migration and privileged root CI ([dce7603](https://github.com/AngerHuman/Muzzle/commit/dce7603c749a9a8403dffb8633a5e8dbcc4b6e79))
+* **sudo:** reject non-canonical before cursors (padding and injected noise) ([dfd49be](https://github.com/AngerHuman/Muzzle/commit/dfd49befa359c34c33077634606edb2dc6763598))
+
 ## [0.9.13](https://github.com/AngerHuman/Muzzle/compare/v0.9.12...v0.9.13) (2026-12-26)
 
 
