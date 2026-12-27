@@ -18,6 +18,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import { loadConfig, type ServerConfig } from "../src/core/config";
 import { openDatabase } from "../src/core/db";
+import {
+  BROWSER_ERROR_MESSAGES,
+  browserProfileInUseOwnedMessage,
+} from "../src/features/browser/error-catalog";
 import { NavigatorClient } from "../src/features/browser/navigator-client";
 import { BrowserService, BrowserServiceError } from "../src/features/browser/service";
 import { type FakeNavigator, startFakeNavigator } from "./browser-helpers";
@@ -317,6 +321,68 @@ describe("browser.profiles.list / browser.profile.delete (Phase 1)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 0.9.17: profile_in_use caller-owned sessionId recovery (ops wire level)
+// ---------------------------------------------------------------------------
+
+describe("profile_in_use caller-owned sessionId recovery (0.9.17, ops wire)", () => {
+  /** The err frame's structured details (absent when the frame carries none). */
+  function frameDetails(reply: OpReply): Record<string, unknown> | undefined {
+    return (reply as unknown as Record<string, unknown>).details as
+      | Record<string, unknown>
+      | undefined;
+  }
+
+  test("a duplicate open from the SAME hub session names the owning sessionId in message + details", async () => {
+    const stack = await setupBrowserStack();
+    const first = await callOp(stack.conn, "browser.open", { profile: "work" });
+    expect(first.type).toBe(MESSAGE_TYPE.RESULT);
+    const sessionId = first.result.sessionId as string;
+    const second = await callOp(stack.conn, "browser.open", { profile: "work" });
+    expect(second.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(second.code).toBe("profile_in_use");
+    expect(second.message).toContain(sessionId);
+    expect(second.message).toContain("browser_close");
+    expect(frameDetails(second)?.sessionId).toBe(sessionId);
+  });
+
+  test("a duplicate open while the first is still IN FLIGHT keeps the opaque text (no sessionId)", async () => {
+    // The hub admits one live tunnel session per exclave, so a different
+    // hubSessionId cannot hold the lock concurrently over the wire — the
+    // different-caller predicate is covered at service level below. The
+    // in-flight owner IS reachable on the wire (concurrent ops) and must
+    // stay opaque: an in-flight sessionId cannot be closed with
+    // browser_close yet.
+    const stack = await setupBrowserStack();
+    let releaseOpen: () => void = () => {};
+    stack.navigator.openGate = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const firstPromise = callOp(stack.conn, "browser.open", { profile: "work" });
+    await waitFor(() => stack.navigator.openBodies.length === 1);
+    const second = await callOp(stack.conn, "browser.open", { profile: "work" });
+    expect(second.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(second.code).toBe("profile_in_use");
+    expect(second.message).toBe(BROWSER_ERROR_MESSAGES.profile_in_use);
+    expect(frameDetails(second)?.sessionId).toBeUndefined();
+    releaseOpen();
+    stack.navigator.openGate = null;
+    const first = await firstPromise;
+    expect(first.type).toBe(MESSAGE_TYPE.RESULT);
+  });
+
+  test("profile.delete from the SAME hub session names the owning sessionId in message + details", async () => {
+    const stack = await setupBrowserStack();
+    const open = await callOp(stack.conn, "browser.open", { profile: "work" });
+    const sessionId = open.result.sessionId as string;
+    const del = await callOp(stack.conn, "browser.profile.delete", { profile: "work" });
+    expect(del.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(del.code).toBe("profile_in_use");
+    expect(del.message).toContain(sessionId);
+    expect(frameDetails(del)?.sessionId).toBe(sessionId);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Service-level tests (registry lifecycle, cascades, TTL, startup GC)
 // ---------------------------------------------------------------------------
 
@@ -440,7 +506,7 @@ describe("BrowserService profile registry (Phase 1)", () => {
       await expect(service.open("ex1", "hub1", { profile: "work" })).rejects.toMatchObject({
         code: "profile_storage_disabled",
       });
-      expect(() => service.deleteProfile("ex1", "work")).toThrow(BrowserServiceError);
+      expect(() => service.deleteProfile("ex1", "hub1", "work")).toThrow(BrowserServiceError);
       expect(service.listProfiles("ex1")).toEqual([]);
     } finally {
       await service.stop().catch(() => {});
@@ -526,13 +592,13 @@ describe("BrowserService profile registry (Phase 1)", () => {
 
   test("deleteProfile answers not_found / profile_in_use / ok and drives the navigator", async () => {
     const { service, navigator } = await setupService();
-    expect(() => service.deleteProfile("ex1", "ghost")).toThrow(BrowserServiceError);
+    expect(() => service.deleteProfile("ex1", "hub1", "ghost")).toThrow(BrowserServiceError);
     const { session } = await service.open("ex1", "hub1", { profile: "work" });
-    expect(() => service.deleteProfile("ex1", "work")).toThrow(
+    expect(() => service.deleteProfile("ex1", "hub1", "work")).toThrow(
       expect.objectContaining({ code: "profile_in_use" }),
     );
     await service.close(session.sessionId, "t");
-    service.deleteProfile("ex1", "work");
+    service.deleteProfile("ex1", "hub1", "work");
     await waitFor(() => navigator.deletedProfiles.includes(session.profileId ?? ""));
     expect(navigator.deletedProfiles).toContain(session.profileId as string);
     expect(service.listProfiles("ex1")).toEqual([]);
@@ -656,7 +722,7 @@ describe("BrowserService profile registry (Phase 1)", () => {
       });
     }
     // Free the quota and open normally — proof the cap was not leaked.
-    service.deleteProfile("ex1", "one");
+    service.deleteProfile("ex1", "hub1", "one");
     const second = await service.open("ex1", "hub1", { profile: "two" });
     expect(second.session.profileName).toBe("two");
     await service.close(second.session.sessionId, "t");
@@ -688,6 +754,100 @@ describe("BrowserService profile registry (Phase 1)", () => {
     const again = await service.open("ex1", "hub1", { profile: "work" });
     expect(again.session.profileId).toBe(held.session.profileId);
     await service.close(again.session.sessionId, "t");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.17: profile_in_use caller-owned sessionId recovery (service level)
+// ---------------------------------------------------------------------------
+
+describe("profile_in_use caller-owned sessionId recovery (0.9.17, service level)", () => {
+  /** Runs fn and returns the thrown error; fails the test when nothing throws. */
+  function catchSync(fn: () => unknown): BrowserServiceError {
+    try {
+      fn();
+    } catch (err) {
+      expect(err).toBeInstanceOf(BrowserServiceError);
+      return err as BrowserServiceError;
+    }
+    throw new Error("expected the call to throw");
+  }
+
+  test("a same-caller duplicate open names the owning sessionId in message + details", async () => {
+    const { service } = await setupService();
+    const held = await service.open("ex1", "hub1", { profile: "work" });
+    const err = await service.open("ex1", "hub1", { profile: "work" }).then(
+      () => {
+        throw new Error("expected the duplicate open to reject");
+      },
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(BrowserServiceError);
+    const e = err as BrowserServiceError;
+    expect(e.code).toBe("profile_in_use");
+    expect(e.message).toBe(browserProfileInUseOwnedMessage(held.session.sessionId));
+    expect(e.message).toContain(held.session.sessionId);
+    expect(e.details?.sessionId).toBe(held.session.sessionId);
+    await service.close(held.session.sessionId, "t");
+  });
+
+  test("a different-hubSessionId duplicate open keeps the opaque text with no sessionId", async () => {
+    const { service } = await setupService();
+    const held = await service.open("ex1", "hub1", { profile: "work" });
+    const err = await service.open("ex1", "hub2", { profile: "work" }).then(
+      () => {
+        throw new Error("expected the duplicate open to reject");
+      },
+      (e: unknown) => e,
+    );
+    const e = err as BrowserServiceError;
+    expect(e.code).toBe("profile_in_use");
+    expect(e.message).toBe(BROWSER_ERROR_MESSAGES.profile_in_use);
+    expect(e.message).not.toContain(held.session.sessionId);
+    expect(e.details?.sessionId).toBeUndefined();
+    await service.close(held.session.sessionId, "t");
+  });
+
+  test("an in-flight owner (same caller) keeps the opaque text — only registered sessions are named", async () => {
+    const { service, navigator } = await setupService();
+    let releaseOpen: () => void = () => {};
+    navigator.openGate = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const first = service.open("ex1", "hub1", { profile: "work" });
+    // Let the open take the profile lock and park on the navigator gate.
+    await new Promise((r) => setTimeout(r, 50));
+    const err = await service.open("ex1", "hub1", { profile: "work" }).then(
+      () => {
+        throw new Error("expected the duplicate open to reject");
+      },
+      (e: unknown) => e,
+    );
+    const e = err as BrowserServiceError;
+    expect(e.code).toBe("profile_in_use");
+    expect(e.message).toBe(BROWSER_ERROR_MESSAGES.profile_in_use);
+    expect(e.details?.sessionId).toBeUndefined();
+    releaseOpen();
+    navigator.openGate = null;
+    const { session } = await first;
+    await service.close(session.sessionId, "t");
+  });
+
+  test("deleteProfile names the owning sessionId for the same caller and stays opaque for another hub session", async () => {
+    const { service } = await setupService();
+    const held = await service.open("ex1", "hub1", { profile: "work" });
+    // Same (exclaveId, hubSessionId) caller: recovery message + details.
+    const own = catchSync(() => service.deleteProfile("ex1", "hub1", "work"));
+    expect(own.code).toBe("profile_in_use");
+    expect(own.message).toBe(browserProfileInUseOwnedMessage(held.session.sessionId));
+    expect(own.details?.sessionId).toBe(held.session.sessionId);
+    // A different hub session: opaque text, no sessionId in message/details.
+    const foreign = catchSync(() => service.deleteProfile("ex1", "hub2", "work"));
+    expect(foreign.code).toBe("profile_in_use");
+    expect(foreign.message).toBe(BROWSER_ERROR_MESSAGES.profile_in_use);
+    expect(foreign.message).not.toContain(held.session.sessionId);
+    expect(foreign.details?.sessionId).toBeUndefined();
+    await service.close(held.session.sessionId, "t");
   });
 });
 
@@ -999,7 +1159,7 @@ describe("BrowserService delete-during-open (round-5 finding 4)", () => {
 
     // Delete the profile while the open is in flight — should cancel, not
     // throw profile_in_use.
-    service.deleteProfile("ex1", "work");
+    service.deleteProfile("ex1", "hub1", "work");
     expect(profileRows(db).length).toBe(0);
 
     // Release the navigator gate — the open should fail with session_terminated.
@@ -1027,7 +1187,7 @@ describe("BrowserService delete-during-open (round-5 finding 4)", () => {
     expect(profileRows(db).length).toBe(1);
 
     // Delete while the open is in flight — cancels, not profile_in_use.
-    service.deleteProfile("ex1", "brandnew");
+    service.deleteProfile("ex1", "hub1", "brandnew");
     expect(profileRows(db).length).toBe(0);
 
     // Release the navigator gate — the open fails with session_terminated.
@@ -1041,9 +1201,9 @@ describe("BrowserService delete-during-open (round-5 finding 4)", () => {
     const { service } = await setupService();
     const { session } = await service.open("ex1", "hub1", { profile: "work" });
     // The session is registered and active — delete must fail.
-    expect(() => service.deleteProfile("ex1", "work")).toThrow(BrowserServiceError);
+    expect(() => service.deleteProfile("ex1", "hub1", "work")).toThrow(BrowserServiceError);
     try {
-      service.deleteProfile("ex1", "work");
+      service.deleteProfile("ex1", "hub1", "work");
     } catch (err) {
       expect((err as BrowserServiceError).code).toBe("profile_in_use");
     }
@@ -1059,7 +1219,7 @@ describe("BrowserService delete-during-open (round-5 finding 4)", () => {
     });
     const openPromise = service.open("ex1", "hub1", { profile: "work" });
     await new Promise((r) => setTimeout(r, 50));
-    service.deleteProfile("ex1", "work");
+    service.deleteProfile("ex1", "hub1", "work");
     releaseOpen();
     await expect(openPromise).rejects.toMatchObject({ code: "session_terminated" });
     // Clear the gate so subsequent opens proceed normally.
@@ -1072,7 +1232,7 @@ describe("BrowserService delete-during-open (round-5 finding 4)", () => {
     await service.close(reopen.session.sessionId, "t");
 
     // And delete works on the dormant profile.
-    service.deleteProfile("ex1", "work");
+    service.deleteProfile("ex1", "hub1", "work");
     expect(profileRows(db).length).toBe(0);
   });
 });

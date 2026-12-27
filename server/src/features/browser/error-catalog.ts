@@ -106,6 +106,24 @@ export const BROWSER_ERROR_MESSAGES = {
 } as const;
 
 /**
+ * 0.9.17: the same-caller `profile_in_use` recovery text. When the profile
+ * lock is held by a REGISTERED session owned by the SAME (exclaveId,
+ * hubSessionId) caller, the error names that session id (message +
+ * structured `details.sessionId`) so an agent that lost the id (context
+ * compaction) can reuse it or close it with browser_close instead of
+ * waiting out the idle timeout. Every other owner — a different hub
+ * session/exclave, an unknown id, an in-flight open — keeps the opaque
+ * `BROWSER_ERROR_MESSAGES.profile_in_use` text with no sessionId, so foreign
+ * session ids never leak. Built here, next to the opaque default, so the
+ * wording cannot drift between construction sites;
+ * server/test/browser-error-messages.test.ts scans it against the
+ * dead-transport marker list.
+ */
+export function browserProfileInUseOwnedMessage(sessionId: string): string {
+  return `Profile is in use by your open browser session (${sessionId}); reuse it or close it with browser_close first.`;
+}
+
+/**
  * 0.9.8: the three browser session-cap `rate_limited` texts. The wire code
  * stays `rate_limited` (client compatibility), but the frame `message` carries
  * the cap-specific, Hub-controlled text so the agent can distinguish a busy
