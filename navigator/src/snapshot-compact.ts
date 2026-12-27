@@ -36,6 +36,22 @@
  * level. Modal scoping only
  * applies when a dialog/alertdialog explicitly carries [modal] - non-modal
  * dialogs stay in-tree (a cookie banner must not hide the page).
+ *
+ * Budget-aware fitting (0.9.15): an optional `maxBytes` (the UTF-8 byte
+ * length of `JSON.stringify(output)`, the measure the wire codec enforces)
+ * makes "compact"/"interactive" fit the output to the budget instead of
+ * failing wholesale:
+ * - pass 1: the normal transform; if it fits, it is returned as-is;
+ * - pass 2 (only when over): a tighter transform - static text shortens
+ *   200 -> 80 chars and huge listbox/combobox option lists collapse to the
+ *   first 20 options plus an explicit marker;
+ * - pass 3 (only when still over): top-down line truncation with a footer
+ *   marker `- ... [truncated: N lines omitted to fit budget]`. Ref-carrying
+ *   iframe subtrees and [modal] dialog subtrees are ALWAYS kept (even at the
+ *   bottom of the page); lines are only ever dropped whole, so a ref token
+ *   is never cut in half.
+ * "full" ignores `maxBytes` (verbatim passthrough) - the caller enforces the
+ * budget strictly and answers snapshot_too_large when the output exceeds it.
  */
 import type { BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 
@@ -45,6 +61,27 @@ export interface CompactSnapshotOptions {
   /** Optional depth cap (top-level nodes are depth 1); clipped children are
    *  replaced by a `- ... [truncated]` marker line. */
   maxDepth?: number;
+  /**
+   * Optional output budget: the UTF-8 byte length of `JSON.stringify(output)`
+   * must stay within it. Ignored in "full" mode (the caller enforces the
+   * budget strictly there); "compact"/"interactive" fit the output with the
+   * pass-2/pass-3 ladder described in the module doc.
+   */
+  maxBytes?: number;
+  /** Filled with the budget-fitting report when `maxBytes` is set. */
+  report?: CompactBudgetReport;
+}
+
+/** The budget-fitting report `compactSnapshot` fills via `options.report`. */
+export interface CompactBudgetReport {
+  /** UTF-8 bytes of `JSON.stringify()` of the pass-1 (normal) output. */
+  compactBytes: number;
+  /** UTF-8 bytes of `JSON.stringify()` of the final (fitted) output. */
+  finalBytes: number;
+  /** Lines omitted by the pass-3 truncation (0 when truncation did not run). */
+  omittedLines: number;
+  /** True when the pass-1 output exceeded maxBytes and fitting ran. */
+  fitted: boolean;
 }
 
 /** Roles that make a node actionable on its own (the plan's interactive set). */
@@ -122,10 +159,29 @@ const NO_TRUNCATE_ANCESTOR_ROLES = new Set(["heading", "alert", "status"]);
 
 /** Static-text lines longer than this are truncated in "compact" mode. */
 const MAX_STATIC_TEXT_CHARS = 200;
+/** The pass-2 (tight) static-text limit, used only when fitting to maxBytes. */
+const TIGHT_MAX_STATIC_TEXT_CHARS = 80;
 /** ASCII truncation marker (the repo bans non-Latin characters). */
 const TRUNCATED_SUFFIX = "...";
 /** Marker line emitted when maxDepth clips a node's children. */
 const DEPTH_CLIPPED_MARKER = "- ... [truncated]";
+/**
+ * Pass-2 option-list collapsing: a listbox/combobox with more option
+ * children than this keeps the first OPTION_LIST_KEEP and replaces the rest
+ * with an explicit marker line.
+ */
+const OPTION_LIST_KEEP = 20;
+/** The pass-3 footer marker template (N = omitted line count). */
+const budgetTruncatedMarker = (omitted: number): string =>
+  `- ... [truncated: ${omitted} lines omitted to fit budget]`;
+/** The pass-2 option-collapse marker template (N = omitted option count). */
+const optionsOmittedMarker = (omitted: number): string =>
+  `- ... [${omitted} options omitted to fit budget]`;
+
+/** UTF-8 byte length of a string — the measure the wire codec enforces. */
+function utf8Bytes(s: string): number {
+  return Buffer.byteLength(s, "utf8");
+}
 
 interface SnapshotNode {
   /** Leading spaces of the original line. */
@@ -157,6 +213,12 @@ interface OutNode {
   content: string;
   children: OutNode[];
   actionable: boolean;
+  /**
+   * Budget-truncation protection (0.9.15): ref-carrying iframe subtrees and
+   * [modal] dialog subtrees are always kept by the pass-3 truncation, even
+   * past the budget. Optional so the many plain constructions stay terse.
+   */
+  protected?: boolean;
 }
 
 function leadingSpaces(line: string): number {
@@ -375,8 +437,17 @@ function verbatimSubtree(node: SnapshotNode, emitIndent: number): OutNode {
     content: nodeContent(n),
     children: n.children.map(build),
     actionable: subtreeHasActionable(n),
+    // Challenge safety extends to budget truncation: the whole verbatim
+    // iframe subtree is always kept by the pass-3 truncation.
+    protected: true,
   });
   return build(node);
+}
+
+/** Mark a subtree as budget-truncation protected (the [modal] scope root). */
+function markProtected(node: OutNode): void {
+  node.protected = true;
+  for (const child of node.children) markProtected(child);
 }
 
 /**
@@ -403,9 +474,9 @@ function findModalScope(roots: SnapshotNode[]): SnapshotNode | null {
  * markers (including [ref=eN]) are re-emitted verbatim, so a truncated line
  * keeps its ref exactly. The cut never splits a backslash escape in half.
  */
-function truncateStaticText(node: SnapshotNode, noTruncate: boolean): string {
+function truncateStaticText(node: SnapshotNode, noTruncate: boolean, limit: number): string {
   const content = nodeContent(node);
-  if (noTruncate || content.length <= MAX_STATIC_TEXT_CHARS) return content;
+  if (noTruncate || content.length <= limit) return content;
   if (node.role === null || !STATIC_TEXT_ROLES.has(node.role)) return content;
 
   const markersText = node.markers.map((m) => ` [${m}]`).join("");
@@ -417,7 +488,7 @@ function truncateStaticText(node: SnapshotNode, noTruncate: boolean): string {
     if (colonPos !== -1) value = content.slice(colonPos + 2);
   }
 
-  const excess = content.length - MAX_STATIC_TEXT_CHARS + TRUNCATED_SUFFIX.length;
+  const excess = content.length - limit + TRUNCATED_SUFFIX.length;
   const nameLen = node.name?.length ?? 0;
   const valueLen = value?.length ?? 0;
 
@@ -459,6 +530,37 @@ function findValueColon(content: string): number {
 interface CompactCtx {
   /** Inside a heading/alert/status subtree - never truncate. */
   noTruncate: boolean;
+  /** Pass-2 (tight) fitting: shorter static text, collapsed option lists. */
+  tight: boolean;
+}
+
+/**
+ * Pass-2 option-list collapsing state for one listbox/combobox node: keeps
+ * the first OPTION_LIST_KEEP option children, drops the rest and emits an
+ * explicit marker so the agent knows the list was shortened.
+ */
+interface OptionCollapse {
+  active: boolean;
+  kept: number;
+  omitted: number;
+}
+
+function optionCollapseFor(node: SnapshotNode, tight: boolean): OptionCollapse {
+  const active =
+    tight &&
+    (node.role === "listbox" || node.role === "combobox") &&
+    node.children.filter((c) => c.role === "option").length > OPTION_LIST_KEEP;
+  return { active, kept: 0, omitted: 0 };
+}
+
+/** The marker OutNode replacing collapsed option children. */
+function optionsOmittedNode(emitIndent: number, omitted: number): OutNode {
+  return {
+    indent: emitIndent,
+    content: optionsOmittedMarker(omitted),
+    children: [],
+    actionable: false,
+  };
 }
 
 /**
@@ -481,14 +583,26 @@ function processCompact(
   }
   const childCtx: CompactCtx = {
     noTruncate: ctx.noTruncate || (node.role !== null && NO_TRUNCATE_ANCESTOR_ROLES.has(node.role)),
+    tight: ctx.tight,
   };
+  const collapse = optionCollapseFor(node, ctx.tight);
   const keptChildren: OutNode[] = [];
   let anyChildActionable = false;
   for (const child of node.children) {
+    if (collapse.active && child.role === "option") {
+      collapse.kept++;
+      if (collapse.kept > OPTION_LIST_KEEP) {
+        collapse.omitted++;
+        continue;
+      }
+    }
     for (const e of processCompact(child, emitIndent + 2, childCtx)) {
       keptChildren.push(e);
       if (e.actionable) anyChildActionable = true;
     }
+  }
+  if (collapse.omitted > 0) {
+    keptChildren.push(optionsOmittedNode(emitIndent + 2, collapse.omitted));
   }
   const selfActionable = isActionable(node);
 
@@ -523,7 +637,11 @@ function processCompact(
   return [
     {
       indent: emitIndent,
-      content: truncateStaticText(node, ctx.noTruncate),
+      content: truncateStaticText(
+        node,
+        ctx.noTruncate,
+        ctx.tight ? TIGHT_MAX_STATIC_TEXT_CHARS : MAX_STATIC_TEXT_CHARS,
+      ),
       children: keptChildren,
       actionable: selfActionable || anyChildActionable,
     },
@@ -540,11 +658,13 @@ function processInteractive(
   node: SnapshotNode,
   emitIndent: number,
   parentKept: boolean,
+  tight: boolean,
   forceKeep = false,
 ): OutNode[] {
   if (node.role === "iframe" && subtreeHasRef(node)) {
     return [verbatimSubtree(node, emitIndent)];
   }
+  const collapse = optionCollapseFor(node, tight);
   const keptChildren: OutNode[] = [];
   const rawChildren: SnapshotNode[] = [];
   let childActionable = false;
@@ -553,11 +673,21 @@ function processInteractive(
       rawChildren.push(child);
       continue;
     }
-    const emitted = processInteractive(child, emitIndent + 2, false);
+    if (collapse.active && child.role === "option") {
+      collapse.kept++;
+      if (collapse.kept > OPTION_LIST_KEEP) {
+        collapse.omitted++;
+        continue;
+      }
+    }
+    const emitted = processInteractive(child, emitIndent + 2, false, tight);
     for (const e of emitted) {
       keptChildren.push(e);
       if (e.actionable) childActionable = true;
     }
+  }
+  if (collapse.omitted > 0) {
+    keptChildren.push(optionsOmittedNode(emitIndent + 2, collapse.omitted));
   }
   // Raw lines can hide actionable descendants - count them for the container
   // rule; they surface through promotion when this node is dropped.
@@ -577,7 +707,7 @@ function processInteractive(
     const children = keptChildren;
     let anyActionable = childActionable;
     for (const raw of rawChildren) {
-      for (const e of processInteractive(raw, emitIndent + 2, true)) {
+      for (const e of processInteractive(raw, emitIndent + 2, true, tight)) {
         children.push(e);
         if (e.actionable) anyActionable = true;
       }
@@ -595,7 +725,7 @@ function processInteractive(
   // dropped unless they carry actionable descendants, which surface here.
   const promoted = keptChildren;
   for (const raw of rawChildren) {
-    for (const e of processInteractive(raw, emitIndent + 2, false)) promoted.push(e);
+    for (const e of processInteractive(raw, emitIndent + 2, false, tight)) promoted.push(e);
   }
   return shiftAll(promoted, -2);
 }
@@ -626,6 +756,7 @@ function applyMaxDepth(nodes: OutNode[], maxDepth: number): OutNode[] {
           },
         ],
         actionable: node.actionable,
+        protected: node.protected,
       };
     }
     return {
@@ -633,6 +764,7 @@ function applyMaxDepth(nodes: OutNode[], maxDepth: number): OutNode[] {
       content: node.content,
       children: node.children.map((c) => walk(c, depth + 1)),
       actionable: node.actionable,
+      protected: node.protected,
     };
   };
   return nodes.map((n) => walk(n, 1));
@@ -648,12 +780,107 @@ function serialize(nodes: OutNode[]): string {
   return lines.join("\n");
 }
 
+/** One flattened output line with its JSON-escaped byte cost. */
+interface BudgetLine {
+  /** The full line text (indent included). */
+  text: string;
+  /**
+   * UTF-8 bytes of the line's JSON-escaped content (without the surrounding
+   * quotes). JSON string escaping is character-by-character, so the escaped
+   * length of a joined output is the sum of the per-line costs plus 2 bytes
+   * per `\n` separator plus the 2 surrounding quotes — exact, no re-measure.
+   */
+  cost: number;
+  /** Inside a ref-carrying iframe or [modal] subtree — always kept. */
+  protected: boolean;
+}
+
+/** Flatten an output forest to document-order lines with protection flags. */
+function flattenLines(nodes: OutNode[]): BudgetLine[] {
+  const lines: BudgetLine[] = [];
+  const walk = (node: OutNode, inherited: boolean): void => {
+    const prot = inherited || node.protected === true;
+    const text = " ".repeat(node.indent) + node.content;
+    lines.push({ text, cost: utf8Bytes(JSON.stringify(text)) - 2, protected: prot });
+    for (const child of node.children) walk(child, prot);
+  };
+  for (const node of nodes) walk(node, false);
+  return lines;
+}
+
+/**
+ * Pass-3 budget truncation (0.9.15): keep the output top-down while it fits
+ * the JSON byte budget; once a non-protected line no longer fits, the tail
+ * is omitted (counted) but ref-carrying iframe and [modal] subtrees are
+ * STILL kept wherever they sit (a Turnstile widget at the bottom of the page
+ * survives). Lines are dropped whole — a ref token is never cut. When
+ * anything was omitted, a footer marker `- ... [truncated: N lines omitted
+ * to fit budget]` is appended. If the protected lines alone exceed the
+ * budget the result still exceeds it — the caller's hard guard then refuses
+ * with snapshot_too_large (fail-safe, never a silent overflow).
+ */
+function truncateToBudget(nodes: OutNode[], maxBytes: number): { text: string; omitted: number } {
+  const lines = flattenLines(nodes);
+  const budget = Math.max(0, maxBytes);
+  // Reserve the footer marker up front, sized with the worst-case digit
+  // count (omitted <= lines.length), plus its newline separator. The actual
+  // marker is never larger than the reserve, so the output stays in budget.
+  const worstDigits = String(lines.length).length;
+  const worstMarker = `- ... [truncated: ${"9".repeat(worstDigits)} lines omitted to fit budget]`;
+  const markerReserve = utf8Bytes(JSON.stringify(worstMarker)) - 2 + 2;
+  // Suffix reserve of protected-line costs (each with a conservative +2
+  // separator): protected lines are ALWAYS kept, so the non-protected prefix
+  // must leave room for them wherever they sit in the document — a
+  // Turnstile iframe at the very bottom still survives inside the budget.
+  const protectedSuffix = new Array<number>(lines.length + 1).fill(0);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (line === undefined) continue;
+    protectedSuffix[i] = (protectedSuffix[i + 1] ?? 0) + (line.protected ? line.cost + 2 : 0);
+  }
+
+  const kept: string[] = [];
+  let omitted = 0;
+  let total = 2; // the JSON surrounding quotes
+  let tailMode = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === undefined) continue;
+    const sep = kept.length > 0 ? 2 : 0;
+    if (line.protected) {
+      kept.push(line.text);
+      total += sep + line.cost;
+      continue;
+    }
+    const fits =
+      !tailMode &&
+      total + sep + line.cost + markerReserve + (protectedSuffix[i + 1] ?? 0) <= budget;
+    if (fits) {
+      kept.push(line.text);
+      total += sep + line.cost;
+    } else {
+      tailMode = true;
+      omitted++;
+    }
+  }
+  if (omitted === 0) {
+    // Everything was protected (e.g. one giant challenge iframe): return it
+    // whole and let the caller's hard guard refuse if it exceeds the budget.
+    return { text: lines.map((l) => l.text).join("\n"), omitted: 0 };
+  }
+  kept.push(budgetTruncatedMarker(omitted));
+  return { text: kept.join("\n"), omitted };
+}
+
 /**
  * Compact a REDACTED aria snapshot per the requested mode. Pure and total:
  * malformed input is preserved fail-safe, never echoed into errors.
  *
  * - mode "full" without maxDepth returns the input byte-identical.
  * - mode "interactive" on a page with zero interactive elements returns "".
+ * - with `maxBytes` set, "compact"/"interactive" fit the output to the budget
+ *   (pass 2 tighter, pass 3 top-down truncation with a footer marker);
+ *   "full" ignores maxBytes and stays verbatim.
  */
 export function compactSnapshot(snapshot: string, options: CompactSnapshotOptions = {}): string {
   const mode = options.mode ?? "full";
@@ -694,22 +921,74 @@ export function compactSnapshot(snapshot: string, options: CompactSnapshotOption
   const emitIndentOf = (node: SnapshotNode): number =>
     node === scopeRoot || scopedIframes.includes(node) ? 0 : node.indent;
 
-  let out: OutNode[];
-  if (mode === "full") {
-    out = scoped.map(toOutVerbatim);
-  } else if (mode === "compact") {
-    out = scoped.flatMap((node) =>
-      processCompact(node, emitIndentOf(node), { noTruncate: false }, node === scopeRoot),
-    );
-  } else {
-    // "interactive": a settled page with zero interactive elements compacts
-    // to "" - callers fall back to compact/full to read static content.
-    if (!roots.some(subtreeHasActionable)) return "";
-    out = scoped.flatMap((node) =>
-      processInteractive(node, emitIndentOf(node), false, node === scopeRoot),
-    );
+  // "interactive": a settled page with zero interactive elements compacts
+  // to "" - callers fall back to compact/full to read static content.
+  if (mode === "interactive" && !roots.some(subtreeHasActionable)) return "";
+
+  /** One transform pass; `tight` selects the pass-2 (budget fitting) rules. */
+  const transform = (tight: boolean): OutNode[] => {
+    let out: OutNode[];
+    if (mode === "full") {
+      out = scoped.map(toOutVerbatim);
+    } else if (mode === "compact") {
+      out = scoped.flatMap((node) => {
+        const emitted = processCompact(
+          node,
+          emitIndentOf(node),
+          { noTruncate: false, tight },
+          node === scopeRoot,
+        );
+        // The [modal] scope root subtree is always kept by pass 3.
+        if (node === scopeRoot) for (const e of emitted) markProtected(e);
+        return emitted;
+      });
+    } else {
+      out = scoped.flatMap((node) => {
+        const emitted = processInteractive(
+          node,
+          emitIndentOf(node),
+          false,
+          tight,
+          node === scopeRoot,
+        );
+        if (node === scopeRoot) for (const e of emitted) markProtected(e);
+        return emitted;
+      });
+    }
+    if (maxDepth !== undefined) out = applyMaxDepth(out, maxDepth);
+    return out;
+  };
+
+  const maxBytes = options.maxBytes;
+  if (maxBytes === undefined || mode === "full") {
+    // "full" stays strict/verbatim: the caller enforces the budget and
+    // answers snapshot_too_large when the output exceeds it.
+    return serialize(transform(false));
   }
 
-  if (maxDepth !== undefined) out = applyMaxDepth(out, maxDepth);
-  return serialize(out);
+  // Budget-aware fitting (0.9.15): pass 1 normal, pass 2 tighter, pass 3
+  // top-down truncation with a footer marker.
+  const measure = (nodes: OutNode[]): number => utf8Bytes(JSON.stringify(serialize(nodes)));
+  let out = transform(false);
+  const compactBytes = measure(out);
+  let omittedLines = 0;
+  let finalText: string | null = null;
+  if (compactBytes > maxBytes) {
+    const tight = transform(true);
+    if (measure(tight) <= maxBytes) {
+      out = tight;
+    } else {
+      const truncated = truncateToBudget(tight, maxBytes);
+      finalText = truncated.text;
+      omittedLines = truncated.omitted;
+    }
+  }
+  if (options.report !== undefined) {
+    options.report.compactBytes = compactBytes;
+    options.report.finalBytes =
+      finalText !== null ? utf8Bytes(JSON.stringify(finalText)) : measure(out);
+    options.report.omittedLines = omittedLines;
+    options.report.fitted = compactBytes > maxBytes;
+  }
+  return finalText ?? serialize(out);
 }

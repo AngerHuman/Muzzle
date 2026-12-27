@@ -497,3 +497,196 @@ describe("fail-safe totality", () => {
     );
   });
 });
+
+describe("budget-aware fitting (maxBytes, 0.9.15)", () => {
+  // Multi-byte text is built from code points to keep the repository
+  // Latin-script-only (AGENTS.md) while exercising the UTF-8 byte
+  // measurement: a Cyrillic-range code point is 1 UTF-16 code unit but 2
+  // UTF-8 bytes — the same slope the wire codec measures.
+  const CYR = String.fromCodePoint(0x0410);
+
+  const utf8 = (s: string): number => Buffer.byteLength(s, "utf8");
+  const jsonBytes = (s: string): number => utf8(JSON.stringify(s));
+
+  /**
+   * A rutracker-like tracker page: 60 multi-byte rows, a 300-option
+   * combobox and a ref-carrying Turnstile-like iframe at the very BOTTOM.
+   * No [modal] dialog — modal scoping would hide the rows by design (that
+   * scenario has its own fixture below).
+   */
+  function trackerFixture(): string {
+    const lines: string[] = ['- heading "Tracker search" [level=1]'];
+    lines.push("- main:");
+    for (let i = 1; i <= 60; i++) {
+      lines.push(`  - row "Topic ${i}":`);
+      lines.push(`    - link "${CYR.repeat(40)} topic ${i}" [ref=e${10 + i}]`);
+      lines.push(`    - text "${CYR.repeat(120)} seeds ${i}"`);
+    }
+    lines.push('  - combobox "Forum" [ref=e100]:');
+    for (let i = 1; i <= 300; i++) {
+      lines.push(`    - option "${CYR.repeat(10)} forum ${i}" [ref=e${200 + i}]`);
+    }
+    lines.push('- iframe "Turnstile widget":');
+    lines.push("  - generic:");
+    lines.push('    - checkbox "Verify you are human" [ref=f1e2]');
+    return lines.join("\n");
+  }
+
+  /** A [modal] dialog holding a huge option list, plus outside content and
+   *  a bottom challenge iframe (modal scoping keeps only the dialog and the
+   *  ref-carrying iframe). */
+  function modalFixture(): string {
+    const lines: string[] = ['- heading "Account" [level=1]'];
+    lines.push('- button "Open settings" [ref=e1]');
+    lines.push('- dialog "Confirm deletion" [modal]:');
+    lines.push('  - text "This action cannot be undone."');
+    lines.push('  - listbox "Reason" [ref=e2]:');
+    for (let i = 1; i <= 300; i++) {
+      lines.push(`    - option "${CYR.repeat(10)} reason ${i}" [ref=e${300 + i}]`);
+    }
+    lines.push('  - button "Delete" [ref=e3]');
+    lines.push('  - button "Cancel" [ref=e4]');
+    lines.push('- iframe "Turnstile widget":');
+    lines.push("  - generic:");
+    lines.push('    - checkbox "Verify you are human" [ref=f1e2]');
+    return lines.join("\n");
+  }
+
+  test("pass 1 is returned unchanged when it already fits the budget", () => {
+    const input = trackerFixture();
+    const plain = compactSnapshot(input, { mode: "compact" });
+    const report = { compactBytes: 0, finalBytes: 0, omittedLines: 0, fitted: false };
+    const out = compactSnapshot(input, {
+      mode: "compact",
+      maxBytes: jsonBytes(plain),
+      report,
+    });
+    expect(out).toBe(plain);
+    expect(report.fitted).toBe(false);
+    expect(report.omittedLines).toBe(0);
+    expect(report.compactBytes).toBe(jsonBytes(plain));
+    expect(report.finalBytes).toBe(jsonBytes(plain));
+  });
+
+  test("pass 2 collapses the 300-option list and tightens text, keeping refs and the bottom iframe", () => {
+    const input = trackerFixture();
+    const plain = compactSnapshot(input, { mode: "compact" });
+    const pass1Bytes = jsonBytes(plain);
+    // One byte under the pass-1 size forces the fitting ladder; the pass-2
+    // output (options collapsed 300 -> 20, static text 200 -> 80 chars) is
+    // far smaller, so it fits without line truncation.
+    const budget = pass1Bytes - 1;
+    const report = { compactBytes: 0, finalBytes: 0, omittedLines: 0, fitted: false };
+    const out = compactSnapshot(input, { mode: "compact", maxBytes: budget, report });
+    expect(jsonBytes(out)).toBeLessThanOrEqual(budget);
+    expect(report.fitted).toBe(true);
+    expect(report.compactBytes).toBe(pass1Bytes);
+    expect(report.omittedLines).toBe(0);
+    // Pass 2 ran: the option list collapsed with an explicit marker...
+    expect(out).toContain("[280 options omitted to fit budget]");
+    // ...and no pass-3 footer marker was needed.
+    expect(out).not.toContain("lines omitted to fit budget]");
+    // Refs are preserved: the combobox, the first kept options, the row
+    // links, and the bottom Turnstile iframe all survive.
+    expect(out).toContain('- combobox "Forum" [ref=e100]:');
+    expect(out).toContain("[ref=e201]");
+    expect(out).not.toContain("[ref=e221]");
+    expect(out).toContain("[ref=e11]");
+    expect(out).toContain("[ref=f1e2]");
+    expect(out).toContain('checkbox "Verify you are human"');
+    // Static text tightened to the 80-char pass-2 limit: every static-text
+    // line is now short, where the pass-1 output had ~145-char lines.
+    const textLines = out.split("\n").filter((l) => l.includes("- text "));
+    expect(textLines.length).toBeGreaterThan(0);
+    for (const line of textLines) expect(line.length).toBeLessThanOrEqual(100);
+    const plainTextLines = plain.split("\n").filter((l) => l.includes("- text "));
+    expect(Math.max(...plainTextLines.map((l) => l.length))).toBeGreaterThan(100);
+  });
+
+  test("pass 3 truncates top-down with a footer marker and still keeps the bottom iframe", () => {
+    const input = trackerFixture();
+    const budget = 4000;
+    const report = { compactBytes: 0, finalBytes: 0, omittedLines: 0, fitted: false };
+    const out = compactSnapshot(input, { mode: "compact", maxBytes: budget, report });
+    expect(jsonBytes(out)).toBeLessThanOrEqual(budget);
+    expect(report.fitted).toBe(true);
+    expect(report.omittedLines).toBeGreaterThan(0);
+    expect(report.finalBytes).toBe(jsonBytes(out));
+    // The footer marker names the omitted line count.
+    const marker = out.split("\n").find((l) => l.includes("lines omitted to fit budget"));
+    expect(marker).toMatch(/^- \.\.\. \[truncated: \d+ lines omitted to fit budget\]$/);
+    expect(report.omittedLines).toBe(Number(/truncated: (\d+) lines/.exec(marker ?? "")?.[1]));
+    // The ref-carrying iframe at the very bottom survives the truncation.
+    expect(out).toContain("[ref=f1e2]");
+    expect(out).toContain('checkbox "Verify you are human"');
+    // No ref token is ever cut in half: every "[ref=" opens a well-formed
+    // token that closes on the same line.
+    for (const line of out.split("\n")) {
+      const opens = line.split("[ref=").length - 1;
+      const wellFormed = (line.match(/\[ref=(?:f\d+)?e\d+\]/g) ?? []).length;
+      expect(wellFormed).toBe(opens);
+    }
+  });
+
+  test("the [modal] dialog and its refs survive budget fitting", () => {
+    const input = modalFixture();
+    const plain = compactSnapshot(input, { mode: "compact" });
+    const budget = jsonBytes(plain) - 1;
+    const out = compactSnapshot(input, { mode: "compact", maxBytes: budget });
+    expect(jsonBytes(out)).toBeLessThanOrEqual(budget);
+    // Modal scoping still applies (outside content hidden by design)...
+    expect(out).not.toContain("[ref=e1]");
+    // ...the dialog, its buttons and the collapsed option list survive...
+    expect(out).toContain('- dialog "Confirm deletion" [modal]:');
+    expect(out).toContain("[ref=e3]");
+    expect(out).toContain("[ref=e4]");
+    expect(out).toContain("[280 options omitted to fit budget]");
+    // ...and the outside ref-carrying iframe is still emitted verbatim.
+    expect(out).toContain("[ref=f1e2]");
+  });
+
+  test("full mode ignores maxBytes and stays verbatim (the caller stays strict)", () => {
+    const input = trackerFixture();
+    const out = compactSnapshot(input, { mode: "full", maxBytes: 100 });
+    expect(out).toBe(input);
+  });
+
+  test("the budget is measured in UTF-8 BYTES of JSON.stringify, not code units", () => {
+    // 100 short static-text lines of 40 two-byte code points each: the JSON
+    // is ~5100 UTF-16 code units but ~9200 UTF-8 bytes. Each line is under
+    // the 80-char pass-2 limit, so pass 2 cannot shrink them — a budget
+    // between the two measures must reach pass 3 and truncate. A code-unit
+    // measure would have passed the whole input through.
+    const lines: string[] = [];
+    for (let i = 1; i <= 100; i++) lines.push(`- text "${CYR.repeat(40)} row ${i}"`);
+    const input = lines.join("\n");
+    const budget = 7000;
+    expect(jsonBytes(input)).toBeGreaterThan(budget);
+    expect(JSON.stringify(input).length).toBeLessThan(budget);
+    const out = compactSnapshot(input, { mode: "compact", maxBytes: budget });
+    expect(jsonBytes(out)).toBeLessThanOrEqual(budget);
+    expect(out).toContain("lines omitted to fit budget");
+  });
+
+  test("interactive mode fits to the budget too", () => {
+    const input = trackerFixture();
+    const plain = compactSnapshot(input, { mode: "interactive" });
+    const budget = jsonBytes(plain) - 1;
+    const report = { compactBytes: 0, finalBytes: 0, omittedLines: 0, fitted: false };
+    const out = compactSnapshot(input, { mode: "interactive", maxBytes: budget, report });
+    expect(jsonBytes(out)).toBeLessThanOrEqual(budget);
+    expect(report.fitted).toBe(true);
+    // Interactive keeps actionable nodes; the option list collapsed.
+    expect(out).toContain("[280 options omitted to fit budget]");
+    expect(out).toContain("[ref=f1e2]");
+  });
+
+  test("a budget too small for anything still fails safe (marker only, caller refuses)", () => {
+    const input = trackerFixture();
+    const out = compactSnapshot(input, { mode: "compact", maxBytes: 10 });
+    // No crash, no hang: the output is the marker (or protected lines plus
+    // the marker) and the caller's hard byte guard refuses it.
+    expect(typeof out).toBe("string");
+    expect(out.length).toBeGreaterThan(0);
+  });
+});
