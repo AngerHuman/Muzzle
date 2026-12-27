@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { MESSAGE_TYPE } from "@muzzle/wire";
+import { MESSAGE_TYPE, OP_REQUEST_MAX_BYTES } from "@muzzle/wire";
 import {
   closeTrackedConnections,
   connectExclave,
@@ -138,9 +138,12 @@ describe("op request forms", () => {
     expect(JSON.stringify(frame)).not.toContain("value");
   });
 
-  test("a frame of exactly maxOpFrameBytes is accepted", async () => {
+  test("a frame of exactly the Op request wire cap is accepted", async () => {
     const connection = await connect();
-    const max = ctx.instance.config.opsFrameBytes;
+    // The inbound boundary is the Op REQUEST wire cap (128 KiB), not the
+    // config knob: the knob defaults to the larger OpResult cap and the
+    // request direction clamps to OP_REQUEST_MAX_BYTES.
+    const max = Math.min(ctx.instance.config.opsFrameBytes, OP_REQUEST_MAX_BYTES);
 
     connection.sendRaw(listBodyOfSize(max), MESSAGE_TYPE.OP);
     const frame = await opResponse<OkFrame>(connection, 1);
@@ -148,9 +151,9 @@ describe("op request forms", () => {
     expect(frame.opId).toBe(1);
   });
 
-  test("one byte over maxOpFrameBytes closes the tunnel", async () => {
+  test("one byte over the Op request wire cap closes the tunnel", async () => {
     const connection = await connect();
-    const max = ctx.instance.config.opsFrameBytes;
+    const max = Math.min(ctx.instance.config.opsFrameBytes, OP_REQUEST_MAX_BYTES);
 
     connection.sendRaw(listBodyOfSize(max + 1), MESSAGE_TYPE.OP);
     // The reader's too_large verdict is a hard close: no bye, no op response,

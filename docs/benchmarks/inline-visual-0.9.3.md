@@ -35,24 +35,36 @@ The navigator-side CPU cost of the dedup/hash/budget bookkeeping is
 negligible (< 0.1 ms p95); the capture latency is dominated by the
 Playwright `page.screenshot` call itself (measured live below).
 
-Wire-budget verification (maximal inline result: 48 KiB base64 screenshot +
+> **0.9.15 update.** The wire caps split by direction (`OP_FRAME_MAX_BYTES`
+> replaced by `OP_REQUEST_MAX_BYTES` 128 KiB for `Op` requests and
+> `OP_RESULT_MAX_BYTES` 256 KiB for `OpResult` results), the inline
+> screenshot ceiling rose 48 -> 96 KiB (matching `MAX_SCREENSHOT_BASE64`),
+> and inline snapshots are capped at 128 KiB with budget-aware compact
+> fitting (explicit truncation marker instead of wholesale omission). The
+> table below is re-verified at the new caps with
+> `bun scripts/bench-inline-visual.ts`; the 0.9.3 live measurements further
+> down are historical.
+
+Wire-budget verification (maximal inline result: base64 screenshot +
 included snapshot + wrapper, encoded as the OpResult wire body at the
-largest op id and a 10-digit duration):
+largest op id and a 10-digit duration; re-verified 0.9.15):
 
 | check                                                       | value    |
 | ----------------------------------------------------------- | -------- |
-| `OP_FRAME_MAX_BYTES`                                        | 131072 B |
+| `OP_RESULT_MAX_BYTES`                                       | 262144 B |
 | maximal inline wire body                                    | 56823 B  |
-| headroom left under the cap                                 | 74249 B  |
-| fits the ops frame cap                                      | yes      |
-| derived `maxResultBytes`                                    | 131019 B |
-| effective base64 limit (48 KiB ceiling vs remaining budget) | 49152 B  |
-| 48 KiB payload fits the budget rule                         | yes      |
+| headroom left under the cap                                 | 205321 B |
+| fits the OpResult wire cap                                  | yes      |
+| derived `maxResultBytes`                                    | 262091 B |
+| effective base64 limit (96 KiB ceiling vs remaining budget) | 98304 B  |
+| 96 KiB payload fits the budget rule                         | yes      |
 
-Quality-ladder sizing (base64 length vs the 48 KiB ceiling): a ~36 KiB raw
-JPEG encodes to exactly 49152 base64 chars — the ceiling boundary (fits,
-`<=`); a 60 KiB raw capture (81920 base64 chars) does not fit at either
-ladder step and degrades to `screenshotOmitted: "too_large"`.
+Quality-ladder sizing (base64 length vs the 96 KiB ceiling, 0.9.15): a
+~36 KiB raw JPEG encodes to 49152 base64 chars (fits with room to spare); a
+60 KiB raw capture (81920 base64 chars) also fits now — under the 0.9.3
+48 KiB ceiling it degraded to `screenshotOmitted: "too_large"` at either
+ladder step. Only captures above ~72 KiB raw (> 96 KiB base64) still
+degrade to `too_large`.
 
 ## Live compose-stack results (bun run test:e2e:browser)
 
@@ -99,18 +111,18 @@ Notes on the numbers:
 
 ## Delivery mode comparison (plan section 5.2)
 
-| Mode                            | Latency overhead                                           | Wire bytes                                    | Agent token cost                                      | Privacy / ops risk                                                       |
-| ------------------------------- | ---------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
-| No visual (baseline)            | 0 ms                                                       | 0 B                                           | 0 tokens                                              | Lowest                                                                   |
-| Inline JPEG (0.9.3, measured)   | one bounded capture inside the op (see live numbers above) | <= 48 KiB base64 (28576-44060 chars observed) | ~250-800 vision tokens per attached image; 0 on dedup | Low (opt-in, masked, `sensitive_page` gate)                              |
-| Artifact (`:9444` direct media) | +150-400 ms (extra RTT)                                    | 200 KiB-2 MiB                                 | ~1,000-2,000+ tokens                                  | Low (existing `browser_screenshot` path)                                 |
-| Event / MCP notification stream | N/A (polling)                                              | High (unbounded)                              | Unpredictable                                         | High (poor client support, incompatible with the stateless MCP revision) |
+| Mode                                                      | Latency overhead                                           | Wire bytes                                                     | Agent token cost                                      | Privacy / ops risk                                                       |
+| --------------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
+| No visual (baseline)                                      | 0 ms                                                       | 0 B                                                            | 0 tokens                                              | Lowest                                                                   |
+| Inline JPEG (0.9.3 measured; ceiling 96 KiB since 0.9.15) | one bounded capture inside the op (see live numbers above) | <= 96 KiB base64 (48 KiB at 0.9.3; 28576-44060 chars observed) | ~250-800 vision tokens per attached image; 0 on dedup | Low (opt-in, masked, `sensitive_page` gate)                              |
+| Artifact (`:9444` direct media)                           | +150-400 ms (extra RTT)                                    | 200 KiB-2 MiB                                                  | ~1,000-2,000+ tokens                                  | Low (existing `browser_screenshot` path)                                 |
+| Event / MCP notification stream                           | N/A (polling)                                              | High (unbounded)                                               | Unpredictable                                         | High (poor client support, incompatible with the stateless MCP revision) |
 
 ## Acceptance thresholds (plan section 5.4)
 
 | threshold                                                                                            | result                                                                                                                                                        |
 | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Wire size: 100% of responses <= `OP_FRAME_MAX_BYTES`                                                 | pass (deterministic worst-case encode + full e2e suite, 0 disconnects)                                                                                        |
+| Wire size: 100% of responses <= `OP_RESULT_MAX_BYTES` (0.9.15; `OP_FRAME_MAX_BYTES` at 0.9.3)        | pass (deterministic worst-case encode + full e2e suite, 0 disconnects)                                                                                        |
 | Dedup: identical consecutive frames return `screenshotUnchanged: true` with 0 image bytes            | pass (unit tests + live e2e scenario)                                                                                                                         |
 | Security: 0 `imageBase64` leaks in logs/audit; 100% suppression on `fill_secret` and sensitive pages | pass (leak tests + scenario assertions)                                                                                                                       |
 | Inline capture p50 < 250 ms / p95 < 500 ms                                                           | capture-level distribution not rigorously measured (follow-up); end-to-end op latencies observed at 162-669 ms single-sample across two runs on a loaded host |

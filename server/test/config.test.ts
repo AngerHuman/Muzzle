@@ -108,7 +108,7 @@ describe("configuration", () => {
     expect(config.sessionTimeoutMs).toBe(90_000);
     expect(config.opsLimit).toBe(20);
     expect(config.opsWindowMs).toBe(10_000);
-    expect(config.opsFrameBytes).toBe(131_072);
+    expect(config.opsFrameBytes).toBe(262_144);
     expect(config.corsOrigins).toEqual(["http://localhost:3000", "http://localhost:5173"]);
   });
 
@@ -269,7 +269,7 @@ describe("configuration", () => {
     );
     expect(invalid.opsLimit).toBe(20);
     expect(invalid.opsWindowMs).toBe(10_000);
-    expect(invalid.opsFrameBytes).toBe(131_072);
+    expect(invalid.opsFrameBytes).toBe(262_144);
 
     const override = loadConfig({ opsLimit: 3 }, { MUZZLE_OPS_LIMIT: "99" });
     expect(override.opsLimit).toBe(3);
@@ -384,7 +384,7 @@ describe("configuration", () => {
     expect(fallback.port).toBe(8081);
     expect(fallback.opsLimit).toBe(20);
     expect(fallback.opsWindowMs).toBe(10_000);
-    expect(fallback.opsFrameBytes).toBe(131_072);
+    expect(fallback.opsFrameBytes).toBe(262_144);
     expect(fallback.opsMaxConcurrent).toBe(4);
     expect(fallback.rotationWindowMs).toBe(86_400_000);
 

@@ -260,7 +260,7 @@ idle → open → closing → closed
 - **Single consumer.** `listen()` returns a stream for exactly one reader; a second simultaneous consumer is a programmer error.
 - **Completion.** Iteration ends when the tunnel transitions to `closed` — without throwing on normal close; the code and reason are available via `closed`.
 - **Bounded queue is an invariant.** The incoming buffer is bounded by the **kernel option** `TunnelOptions.inboundQueueBytes` (default ~8 MiB). Limits from `welcome` do not reach here: the kernel does not parse `welcome`, and `maxInflight` is host policy, not buffer size. A slow consumer must not balloon memory: filling the queue past the limit closes with `close(1009, "inbound_overflow", { hard: true })`.
-- **`welcome.limits.maxBody` is advertised honestly.** The `Op`/`OpResult` body cap on the wire is 128 KiB (`OP_FRAME_MAX_BYTES` in `@muzzle/wire`): the codec will not accept more regardless of any advertised limit. The server host therefore clamps `MUZZLE_OPS_FRAME_BYTES` to the wire cap in welcome (a one-time `console.warn` when creating ports); values below the cap are advertised to the client as-is.
+- **`welcome.limits.maxBody` is advertised honestly.** The wire caps split by direction (0.9.15): an `Op` REQUEST body is capped at 128 KiB (`OP_REQUEST_MAX_BYTES`) and an `OpResult` RESULT body at 256 KiB (`OP_RESULT_MAX_BYTES`) in `@muzzle/wire` — the codec will not accept more regardless of any advertised limit, and both stay under the global 512 KiB `WIRE_MAX_BODY`. `welcome.limits.maxBody` advertises the REQUEST cap: the server host clamps `MUZZLE_OPS_FRAME_BYTES` per direction (`clampOpRequestBytes`/`clampOpResultBytes` in `server/src/core/ops.ts`), so the welcome never promises more than the codec accepts (a one-time `console.warn` when the knob exceeds the larger result cap); values below the caps are advertised as-is. The knob defaults to the result cap, so a stock Hub advertises 128 KiB requests and derives ~256 KiB result budgets; lowering it lowers both directions.
 - **Risk we accept.** A host that forgets to read `listen()` gets 1009 after one dead window instead of unbounded memory growth. This is a deliberate trade: a clear failure instead of OOM. In Step 6 a test must cover this path.
 
 ## Dispatch policy (hosts)
@@ -344,7 +344,7 @@ the current wiring, not placeholders. For the historical plan and rationale see
   handles both event kinds.
 - `op sudo.request` / `sudo.status` / `sudo.report` — present in `OPS_METHOD_NAMES`
   (`packages/protocol/src/vocabulary.ts`). The signed grant travels only in
-  `OpResult` (envelope ≤ 16 KiB, frame ≤ 128 KiB), `Event` carries only a nudge;
+  `OpResult` (envelope ≤ 16 KiB, frame ≤ 256 KiB since 0.9.15), `Event` carries only a nudge;
   `approve`/`lease` remain TODO and are not yet available.
 
 ## Prior art

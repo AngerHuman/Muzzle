@@ -391,7 +391,8 @@ export class BrowserNavigateTool extends Tool {
   description =
     "Navigate a browser session to an https:// URL. Returns {url, title, httpStatus} of the final page plus challenge state {detected, kind} when an anti-bot interstitial is showing — on a challenge page, use the returned snapshot refs (or take a browser_snapshot if the snapshot was omitted) and complete the challenge with browser_act instead of retrying. " +
     'By default the result includes a compact post-navigation aria snapshot (includeSnapshot: true with snapshotMode "compact"), so refs arrive in the same round-trip with no separate browser_snapshot call; opt out with includeSnapshot: false, or pass snapshotMode "interactive"/"full" for a different detail level (snapshotMode alone implies includeSnapshot). ' +
-    "includeScreenshot: true attaches a bounded inline JPEG for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly; a snapshot/screenshot problem never fails the navigation (snapshotOmitted/screenshotOmitted carries a reason code). " +
+    "The inline snapshot is capped at ~128 KiB: on very large pages compact/interactive modes fit it to the cap, truncating the tail with an explicit '- ... [truncated: N lines omitted to fit budget]' marker (refs and challenge iframes are preserved) instead of omitting it; mode \"full\" stays strict and can omit with snapshot_too_large. " +
+    "includeScreenshot: true attaches a bounded inline JPEG (<= 96 KiB base64) for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly; a snapshot/screenshot problem never fails the navigation (snapshotOmitted/screenshotOmitted carries a reason code). " +
     "A navigation-triggered file download returns a metadata-only download descriptor (never the bytes) — save it with browser_download_save.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_navigate.inputSchema;
 
@@ -449,7 +450,7 @@ export class BrowserSnapshotTool extends Tool {
     "Get the aria snapshot of the current page: roles, names and refs for browser_act/browser_fill_secret, plus the challenge state {detected, kind}. " +
     "Refs look like e12 and may carry a frame prefix (f1e12 after navigations; fNeN inside an iframe) — accept the f?eN shape everywhere. " +
     "Prefer this over browser_screenshot for reading page content and finding actionable controls — use browser_screenshot only for visual layout or non-ARIA widgets. " +
-    'On large pages the default "full" mode can exceed the size budget and fail with snapshot_too_large — retry with mode "compact" or "interactive" (smaller, refs preserved) instead of falling back to browser_screenshot. ' +
+    'On large pages the default "full" mode is verbatim and stays strict — it can exceed the size budget and fail with snapshot_too_large. Modes "compact" and "interactive" instead FIT the page to the budget (up to ~256 KiB here): they tighten and, when still over, truncate the tail with an explicit "- ... [truncated: N lines omitted to fit budget]" marker, always preserving refs and ref-carrying challenge iframes — prefer them over falling back to browser_screenshot. ' +
     "Input values are redacted and cookies never appear; while a filled password is visible in plain text the snapshot is refused with snapshot_blocked_sensitive (hide it or navigate away first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_snapshot.inputSchema;
 

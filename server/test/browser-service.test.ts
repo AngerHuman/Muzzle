@@ -289,7 +289,24 @@ describe("BrowserService grant expiry", () => {
     }
   });
 
-  test("open passes a per-result budget derived from the ops frame cap", async () => {
+  test("open passes a per-result budget derived from the OpResult wire cap", async () => {
+    const calls = newCalls();
+    const service = new BrowserService({
+      config: makeConfig({ opsFrameBytes: 262_144 }),
+      navigator: makeNavigatorStub(calls),
+      log: () => {},
+    });
+    try {
+      await service.open("ex1", "hub1");
+      const sent = calls.open[0] as Record<string, unknown>;
+      // OpResult wire cap minus the derived envelope headroom (F11).
+      expect(sent.maxResultBytes).toBe(262_144 - RESULT_ENVELOPE_HEADROOM_BYTES);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("an operator-lowered opsFrameBytes bounds the per-result budget", async () => {
     const calls = newCalls();
     const service = new BrowserService({
       config: makeConfig({ opsFrameBytes: 131_072 }),
@@ -299,14 +316,13 @@ describe("BrowserService grant expiry", () => {
     try {
       await service.open("ex1", "hub1");
       const sent = calls.open[0] as Record<string, unknown>;
-      // Wire cap minus the derived envelope headroom (F11).
       expect(sent.maxResultBytes).toBe(131_072 - RESULT_ENVELOPE_HEADROOM_BYTES);
     } finally {
       await service.stop();
     }
   });
 
-  test("the per-result budget is clamped to the wire cap when opsFrameBytes exceeds it", async () => {
+  test("the per-result budget is clamped to the OpResult wire cap when opsFrameBytes exceeds it", async () => {
     const calls = newCalls();
     const service = new BrowserService({
       config: makeConfig({ opsFrameBytes: 999_999 }),
@@ -316,7 +332,7 @@ describe("BrowserService grant expiry", () => {
     try {
       await service.open("ex1", "hub1");
       const sent = calls.open[0] as Record<string, unknown>;
-      expect(sent.maxResultBytes).toBe(128 * 1024 - RESULT_ENVELOPE_HEADROOM_BYTES);
+      expect(sent.maxResultBytes).toBe(256 * 1024 - RESULT_ENVELOPE_HEADROOM_BYTES);
     } finally {
       await service.stop();
     }

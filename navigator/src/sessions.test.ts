@@ -24,7 +24,7 @@ import { SessionService } from "./session-service";
 import {
   DEFAULT_TYPE_BUDGET,
   LAUNCH_TIMEOUT_MS,
-  MAX_SNAPSHOT_BYTES,
+  LOCAL_DEV_MAX_RESULT_BYTES,
   NAVIGATE_TIMEOUT_MS,
   NavigatorError,
   redactSnapshotValues,
@@ -431,8 +431,8 @@ describe("timeout and limit constants", () => {
     expect(NAVIGATE_TIMEOUT_MS).toBeLessThanOrEqual(120_000);
   });
 
-  test("MAX_SNAPSHOT_BYTES is a sane bound (1 MiB)", () => {
-    expect(MAX_SNAPSHOT_BYTES).toBe(1024 * 1024);
+  test("LOCAL_DEV_MAX_RESULT_BYTES is the no-Hub fallback (1 MiB), not a Hub-budget clamp", () => {
+    expect(LOCAL_DEV_MAX_RESULT_BYTES).toBe(1024 * 1024);
   });
 });
 

@@ -25,12 +25,12 @@ import {
   Transform,
   Validator,
 } from "@muzzle/validator";
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
+  clampOpResultBytes,
   createOpsResponder,
   dispatchOpFrame,
 } from "../../core/ops";
@@ -292,7 +292,7 @@ async function opSecretsList(
   return sendOpOk(
     ctx.conn,
     ctx.opId,
-    listVault(db, params.value, Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES)),
+    listVault(db, params.value, clampOpResultBytes(config.opsFrameBytes)),
   );
 }
 
@@ -339,9 +339,9 @@ async function opSecretsInject(
   if ("error" in revealed) return sendRevealFailure(ctx.conn, ctx.opId, revealed);
 
   const result = { values: revealed.values, sensitiveFields: revealed.sensitiveFields };
-  // The answer must fit the ops frame budget like any other result: refuse
+  // The answer must fit the ops result budget like any other result: refuse
   // (without any value) rather than emit a frame the wire would reject.
-  const budget = Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES);
+  const budget = clampOpResultBytes(config.opsFrameBytes);
   // Headroom for the RESULT envelope (opId + durationMs + punctuation).
   if (Buffer.byteLength(JSON.stringify(result), "utf8") + 64 > budget) {
     return sendOpErr(ctx.conn, ctx.opId, "bad_request", { reason: "too_large", maxBytes: budget });

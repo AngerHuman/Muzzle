@@ -590,8 +590,11 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   answering unknown_session. Parked READY
   sockets idle beyond `readyIdleMs` (10 min default) ARE destroyed (the
   exclave refills with backoff); active streams are never killed by an idle
-  timer (TCP keepalive ~30 s handles dead peers). Maximum snapshot size is
-  1 MiB. `killAll` cancels
+  timer (TCP keepalive ~30 s handles dead peers). The per-result snapshot
+  budget comes from the Hub (`browserMaxResultBytes`: the 256 KiB
+  `OP_RESULT_MAX_BYTES` wire cap minus the derived envelope headroom,
+  ~262028 B); only direct control-API access with no Hub in the path falls
+  back to `LOCAL_DEV_MAX_RESULT_BYTES` (1 MiB). `killAll` cancels
   in-flight opens. The control API enforces the 1 MiB body limit while
   streaming, not after buffering.
 
@@ -645,7 +648,21 @@ iframe subtrees (Turnstile-style challenge widgets) are emitted verbatim and
 never pruned - including under modal scoping. The wire byte budget
 (`snapshotByteLimit`) is enforced on the COMPACTED output while an internal
 OOM guard (2 MiB) bounds the raw capture, so a large raw snapshot that
-compacts under the budget succeeds.
+compacts under the budget succeeds. 0.9.15 budget-aware fitting: when an
+optional `maxBytes` budget is set, `"compact"`/`"interactive"` FIT the
+output to it instead of failing wholesale — pass 2 tightens (static text
+200 -> 80 chars, listbox/combobox option lists over 20 options collapse to
+the first 20 plus an explicit `- ... [N options omitted to fit budget]`
+marker), and pass 3 truncates the output top-down with a footer marker
+`- ... [truncated: N lines omitted to fit budget]`, always preserving
+ref-carrying iframe subtrees (Turnstile) and `[modal]` dialogs (their cost
+is reserved up front, so a challenge iframe at the very bottom survives
+inside the budget) and never cutting a ref token. `"full"` ignores the
+budget and stays verbatim/strict (`snapshot_too_large` when over). The
+final byte hard guard in the snapshot cycle remains as defense in depth,
+and refusals log `stage: "raw"` (2 MiB OOM guard) vs `stage: "compact"`
+(output budget); a fitted compaction logs `snapshot.compacted_to_budget`
+with raw/compact/final bytes and the omitted line count.
 `browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` →
 `{ok, url, title, urlChanged}` (post-action state) ·
 `browser.act {sessionId, action: click_at, x, y}` → `{ok, url, title, urlChanged}`
@@ -1056,8 +1073,14 @@ anti-bot stealth contracts:
   an explicit `includeSnapshot: false` with `snapshotMode` remains rejected
   as contradictory.
   Bounded: the whole result object must fit the session's per-result budget
-  (derived from the ops frame cap), with a reserve for the wrapper delta — an
-  over-budget capture is omitted. The capture also runs under the SAME overall
+  (derived from the OpResult wire cap minus envelope headroom), with a
+  reserve for the wrapper delta. 0.9.15: the inline budget is computed
+  BEFORE the capture — `min(session.maxResultBytes, 128 KiB)` minus the
+  result wrapper and the 64 B reserve — and handed to the compaction, so a
+  `compact`/`interactive` capture is ATTACHED (fitted, with an explicit
+  truncation marker when needed) instead of omitted; `full` stays strict and
+  an over-budget capture is still omitted. The standalone `browser_snapshot`
+  keeps the full session budget (~256 KiB via the Hub). The capture also runs under the SAME overall
   timeout as a standalone snapshot (0.9.1): a slow included snapshot degrades
   to the omission instead of hanging the host op past the Hub/client
   deadlines, and (unlike standalone) does not taint the session; the host op
@@ -1101,11 +1124,13 @@ requests nothing gets byte-for-byte the pre-0.9.3 result shape.
   action; a breach degrades to an omission WITHOUT tainting the session) →
   budget check → sha256 frame dedup.
 - **Budget.** The base64 payload must fit
-  `min(48 KiB, maxResultBytes - resultWithoutScreenshot - 128 B reserve)` —
+  `min(96 KiB, maxResultBytes - resultWithoutScreenshot - 128 B reserve)`
+  (0.9.15: the inline ceiling rose from 48 KiB to 96 KiB, matching
+  `MAX_SCREENSHOT_BASE64`) —
   the included snapshot (if any) is already inside the measured result and
   budgeted first. Neither quality fitting answers `screenshotOmitted:
   "too_large"`. The whole result stays within `session.maxResultBytes`
-  (ops frame cap minus envelope headroom), so a valid result can never
+  (OpResult wire cap minus envelope headroom), so a valid result can never
   hard-close the tunnel.
 - **Dedup (auto mode).** The sha256 of the JPEG buffer is compared against
   `session.lastScreenshotSha256`; an unchanged frame answers

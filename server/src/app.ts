@@ -9,7 +9,7 @@ import { isApiPath, requestIp } from "./core/http/body";
 import { crossOrigin } from "./core/http/origin";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
-import { composeExclaveOps, type ExclaveEventPort } from "./core/ops";
+import { clampOpRequestBytes, composeExclaveOps, type ExclaveEventPort } from "./core/ops";
 import type { ProviderRegistry } from "./core/providers/port";
 import { createProviderRegistry } from "./core/providers/registry";
 import { createSingleFlight } from "./core/providers/singleflight";
@@ -480,7 +480,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     serverKeyPem: serverCertificate.keyPem,
     host: config.exclaveTcpHost,
     port: config.exclaveTcpPort,
-    maxOpFrameBytes: config.opsFrameBytes,
+    // The inbound exclave->Hub direction stays bounded by the Op REQUEST
+    // wire cap (128 KiB) even though the config knob defaults to the larger
+    // result cap — the request DoS boundary does not grow.
+    maxOpFrameBytes: clampOpRequestBytes(config.opsFrameBytes),
     sessionStaleMs: config.sessionStaleMs,
     maxConnections: config.exclaveMaxConnections,
     maxPerIp: config.exclaveMaxPerIp,

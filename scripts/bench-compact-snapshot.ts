@@ -9,7 +9,7 @@
  * - UTF-8 bytes and estimated tokens (ceil(chars / 4)) per mode
  * - byte/token reduction vs the "full" baseline
  * - compaction CPU time (p50/p95 over repeated runs)
- * - wire-cap pass against OP_FRAME_MAX_BYTES (128 KiB, the ops frame cap in
+ * - wire-cap pass against OP_RESULT_MAX_BYTES (256 KiB, the OpResult cap in
  *   packages/wire/src/messages/ops.ts - mirrored here because the navigator
  *   does not depend on @muzzle/wire)
  * - ref preservation: every [ref=...] of the full output must appear in the
@@ -25,8 +25,8 @@
  */
 import { compactSnapshot } from "../navigator/src/snapshot-compact";
 
-/** The ops frame cap (packages/wire/src/messages/ops.ts OP_FRAME_MAX_BYTES). */
-const OP_FRAME_MAX_BYTES = 128 * 1024;
+/** The OpResult wire cap (packages/wire/src/messages/ops.ts OP_RESULT_MAX_BYTES). */
+const OP_RESULT_MAX_BYTES = 256 * 1024;
 
 const utf8Bytes = (s: string): number => Buffer.byteLength(s, "utf8");
 const estTokens = (s: string): number => Math.ceil(s.length / 4);
@@ -246,7 +246,7 @@ function benchFixture(
       bytes,
       tokens: estTokens(out),
       reductionPct: full.length === 0 ? 0 : (1 - bytes / utf8Bytes(full)) * 100,
-      wireCapPass: utf8Bytes(JSON.stringify(out)) <= OP_FRAME_MAX_BYTES,
+      wireCapPass: utf8Bytes(JSON.stringify(out)) <= OP_RESULT_MAX_BYTES,
       refsKept: kept,
       refsTotal: fullRefs.length,
       refsFabricated: fabricated,
@@ -303,7 +303,7 @@ for (const [name, snapshot, expectedMissing] of fixtures) {
 }
 
 console.log(
-  "| fixture | full bytes | mode | bytes | est tokens | reduction | wire cap (128 KiB) | refs kept | cpu p50 | cpu p95 |",
+  "| fixture | full bytes | mode | bytes | est tokens | reduction | wire cap (256 KiB) | refs kept | cpu p50 | cpu p95 |",
 );
 console.log("|---|---|---|---|---|---|---|---|---|---|");
 for (const r of results) {
@@ -393,7 +393,7 @@ const checks: Array<[string, boolean]> = [
     ),
   ],
   [
-    "wire cap (128 KiB) pass on every fixture/mode output",
+    "wire cap (256 KiB) pass on every fixture/mode output",
     results.every((r) =>
       ["compact", "interactive"].every((mode) => r.modes[mode]?.wireCapPass === true),
     ),

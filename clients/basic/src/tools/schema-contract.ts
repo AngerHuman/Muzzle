@@ -281,7 +281,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
           type: "string",
           enum: ["off", "on_change"],
           description:
-            'Optional (default "off"): "on_change" attaches a bounded inline JPEG (<= 48 KiB base64, password inputs masked) to navigate/act results — deduplicated by frame hash (screenshotUnchanged) and suppressed with screenshotOmitted "sensitive_page" while a filled password is armed',
+            'Optional (default "off"): "on_change" attaches a bounded inline JPEG (<= 96 KiB base64, password inputs masked) to navigate/act results — deduplicated by frame hash (screenshotUnchanged) and suppressed with screenshotOmitted "sensitive_page" while a filled password is armed',
         },
       },
       additionalProperties: false,
@@ -315,12 +315,12 @@ export const TOOL_SCHEMA_CONTRACTS = {
           type: "string",
           enum: ["full", "compact", "interactive"],
           description:
-            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive" or "full" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). "compact"/"interactive" keep large pages within the result budget; "full" gives the complete tree. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
+            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive" or "full" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB (the standalone browser_snapshot gets the full ~256 KiB result budget); "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit "- ... [truncated: N lines omitted to fit budget]" marker when needed (refs and challenge iframes preserved); "full" gives the complete tree or fails with snapshot_too_large. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
         },
         includeScreenshot: {
           type: "boolean",
           description:
-            "Optional (default false): also attach a bounded inline JPEG (<= 48 KiB base64, password inputs masked) as an image content block — a one-round-trip visual check that suppresses the default compact snapshot unless includeSnapshot: true is passed explicitly. Never fails the navigation — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
+            "Optional (default false): also attach a bounded inline JPEG (<= 96 KiB base64, password inputs masked) as an image content block — a one-round-trip visual check that suppresses the default compact snapshot unless includeSnapshot: true is passed explicitly. Never fails the navigation — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
         },
       },
       required: ["sessionId", "url"],
@@ -340,7 +340,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
           type: "string",
           enum: ["full", "compact", "interactive"],
           description:
-            'Optional snapshot mode (default "full"). "full" can exceed the size budget on large pages (fails with snapshot_too_large) — prefer "compact" (prunes empty wrappers/chains, truncates long static text) or "interactive" (only actionable controls plus minimal named context; empty when the page has no interactive elements — fall back to "compact"/"full" for static content). Refs are preserved verbatim in every mode',
+            'Optional snapshot mode (default "full"). "full" is verbatim and stays strict: on large pages it can exceed the size budget and fail with snapshot_too_large. "compact" (prunes empty wrappers/chains, truncates long static text) and "interactive" (only actionable controls plus minimal named context; empty when the page has no interactive elements — fall back to "compact"/"full" for static content) FIT large pages to the budget: they tighten further and, when still over, truncate the tail with an explicit "- ... [truncated: N lines omitted to fit budget]" marker, always preserving refs and ref-carrying challenge iframes. Refs are preserved verbatim in every mode',
         },
         maxDepth: {
           type: "integer",
@@ -422,12 +422,12 @@ export const TOOL_SCHEMA_CONTRACTS = {
           type: "string",
           enum: ["full", "compact", "interactive"],
           description:
-            'Optional mode for the included snapshot: "full" (default), "compact" or "interactive" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). "compact"/"interactive" keep large pages within the result budget. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
+            'Optional mode for the included snapshot: "full" (default), "compact" or "interactive" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB; "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit "- ... [truncated: N lines omitted to fit budget]" marker when needed (refs and challenge iframes preserved). Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
         },
         includeScreenshot: {
           type: "boolean",
           description:
-            "Optional (default false): also attach a bounded inline JPEG (<= 48 KiB base64, password inputs masked) as an image content block after the final action. Never fails the action — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
+            "Optional (default false): also attach a bounded inline JPEG (<= 96 KiB base64, password inputs masked) as an image content block after the final action. Never fails the action — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
         },
       },
       required: ["sessionId"],

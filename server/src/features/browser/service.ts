@@ -29,9 +29,10 @@ import {
   type EgressGrant,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
-import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { MAX_OP_ID } from "@muzzle/wire";
 import type { BrowserPolicyChangeScope } from "../../core/browser-policy";
 import type { ServerConfig } from "../../core/config";
+import { clampOpResultBytes } from "../../core/ops";
 import {
   BROWSER_ERROR_MESSAGES,
   BROWSER_SESSION_CAP_MESSAGES,
@@ -44,13 +45,13 @@ import { BrowserProfileCoordinator } from "./profile-coordinator";
 import { linkProfileSecret } from "./repository";
 
 /**
- * Headroom subtracted from the ops frame cap when deriving the per-result
- * budget (`maxResultBytes`) the navigator enforces for snapshot/screenshot
- * results — derived from the actual wire envelope (F11) instead of a fixed
- * guess. The cap the codec enforces is the `OpResult` wire message body
- * (`packages/wire/src/messages/ops.ts`): the UTF-8 bytes of
- * `{"opId":<id>,"result":<R>,"durationMs":<ms>}` (the `type` discriminant is
- * stripped before encoding). The headroom is the fixed wrapper around the
+ * Headroom subtracted from the `OpResult` wire cap when deriving the
+ * per-result budget (`maxResultBytes`) the navigator enforces for
+ * snapshot/screenshot results — derived from the actual wire envelope (F11)
+ * instead of a fixed guess. The cap the codec enforces is the `OpResult`
+ * wire message body (`packages/wire/src/messages/ops.ts`): the UTF-8 bytes
+ * of `{"opId":<id>,"result":<R>,"durationMs":<ms>}` (the `type` discriminant
+ * is stripped before encoding). The headroom is the fixed wrapper around the
  * result payload R:
  *
  * - the OpResult envelope: `{"opId":` + up to 10 digits (MAX_OP_ID) +
@@ -89,13 +90,14 @@ function deriveResultEnvelopeHeadroomBytes(): number {
 
 /**
  * The per-result budget the Hub hands the navigator for one browser session:
- * the configured ops frame cap (clamped to the wire cap) minus the derived
+ * the configured ops frame budget clamped to the `OpResult` wire cap
+ * (`OP_RESULT_MAX_BYTES`, 256 KiB — clampOpResultBytes) minus the derived
  * envelope headroom, floored at 1 byte so a tiny cap fails closed — every
  * result refuses with its structured too-large code — instead of a floor
  * that could exceed the cap and hard-close the tunnel.
  */
 export function browserMaxResultBytes(opsFrameBytes: number): number {
-  return Math.max(1, Math.min(opsFrameBytes, OP_FRAME_MAX_BYTES) - RESULT_ENVELOPE_HEADROOM_BYTES);
+  return Math.max(1, clampOpResultBytes(opsFrameBytes) - RESULT_ENVELOPE_HEADROOM_BYTES);
 }
 
 export type BrowserSessionStatus = "active" | "terminated";

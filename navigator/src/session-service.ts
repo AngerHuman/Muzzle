@@ -105,6 +105,7 @@ import {
   INLINE_SCREENSHOT_OMISSION_CODES,
   INLINE_SCREENSHOT_QUALITIES,
   INLINE_SCREENSHOT_RESERVE_BYTES,
+  INLINE_SNAPSHOT_MAX_BYTES,
   INLINE_VISUAL_QUALITIES,
   type InFlightOpen,
   type InlineScreenshotOmittedReason,
@@ -115,11 +116,11 @@ import {
   isPopupCapableAction,
   isVerifiablyBlankPage,
   LAUNCH_TIMEOUT_MS,
+  LOCAL_DEV_MAX_RESULT_BYTES,
   logLine,
   MAX_CLOSED_RECORDINGS,
   MAX_CONCURRENT_DOWNLOADS_PER_SESSION,
   MAX_RAW_SNAPSHOT_BYTES,
-  MAX_SNAPSHOT_BYTES,
   MAX_TIMER_MS,
   NAVIGATE_TIMEOUT_MS,
   type NavigateOptions,
@@ -165,7 +166,7 @@ import {
   withSessionLock,
   withTimeout,
 } from "./sessions";
-import { compactSnapshot } from "./snapshot-compact";
+import { type CompactBudgetReport, compactSnapshot } from "./snapshot-compact";
 
 export interface SessionServiceDeps {
   /** The egress ingress (:9444) — null fails openSession closed. */
@@ -1283,7 +1284,10 @@ export class SessionService {
             exclaveId: input.exclaveId,
             hubBootId: input.hubBootId,
             grantExpiresAt: input.grantExpiresAt,
-            maxResultBytes: input.maxResultBytes ?? MAX_SNAPSHOT_BYTES,
+            // Absent maxResultBytes means local development with no Hub in
+            // the path (no wire cap to protect); the Hub always passes its
+            // browserMaxResultBytes() derivation (~256 KiB).
+            maxResultBytes: input.maxResultBytes ?? LOCAL_DEV_MAX_RESULT_BYTES,
             autoScreenshot: input.autoScreenshot ?? "off",
             lastScreenshotSha256: null,
             grantExpiryTimer: null,
@@ -1691,11 +1695,20 @@ export class SessionService {
       resultWithoutSnapshot: unknown,
       options: { mode?: BrowserSnapshotMode } = {},
     ): Promise<{ snapshot?: string; omitted?: string }> {
+      // 0.9.15: the inline budget is computed BEFORE the capture and handed
+      // to the compaction, so a compact capture FITS (pass ladder, explicit
+      // truncation marker) instead of being omitted wholesale. The inline
+      // snapshot is capped at min(session.maxResultBytes,
+      // INLINE_SNAPSHOT_MAX_BYTES) — the full session budget (~256 KiB via
+      // the Hub) stays available to a standalone browser_snapshot.
+      const restBytes = utf8ByteLength(JSON.stringify(resultWithoutSnapshot));
+      const inlineCap = Math.min(session.maxResultBytes, INLINE_SNAPSHOT_MAX_BYTES);
+      const budget = Math.max(0, inlineCap - restBytes - INCLUDED_SNAPSHOT_RESERVE_BYTES);
       let text: string;
       try {
         // Deliberately NO onTimeout taint; see the taint decision above.
         const captured = await withTimeout(
-          runSnapshot(session, sessionId, { mode: options.mode }),
+          runSnapshot(session, sessionId, { mode: options.mode, maxBytes: budget }),
           snapshotOverallTimeoutMs,
           "snapshot timed out",
           "snapshot_timeout",
@@ -1708,10 +1721,11 @@ export class SessionService {
         logLine({ event: "snapshot.included_omitted", sessionId, reason });
         return { omitted: reason };
       }
-      const restBytes = utf8ByteLength(JSON.stringify(resultWithoutSnapshot));
+      // Defense in depth: the compaction already fitted compact/interactive
+      // output to the budget; this final guard catches full-mode captures
+      // (strict) and any residual overflow.
       const snapshotBytes = utf8ByteLength(JSON.stringify(text));
-      const budget = session.maxResultBytes - restBytes - INCLUDED_SNAPSHOT_RESERVE_BYTES;
-      if (snapshotBytes > Math.max(0, budget)) {
+      if (snapshotBytes > budget) {
         logLine({ event: "snapshot.included_omitted", sessionId, reason: "snapshot_too_large" });
         return { omitted: "snapshot_too_large" };
       }
@@ -2005,7 +2019,15 @@ export class SessionService {
         // compacts under it - the wire budget itself is enforced on the
         // compacted OUTPUT below. Compared against UTF-8 BYTES (the wire codec
         // measures bytes, not UTF-16 code units - ticket T2).
-        if (utf8ByteLength(raw) > MAX_RAW_SNAPSHOT_BYTES) {
+        const rawBytes = utf8ByteLength(raw);
+        if (rawBytes > MAX_RAW_SNAPSHOT_BYTES) {
+          logLine({
+            event: "snapshot.too_large",
+            sessionId,
+            stage: "raw",
+            rawBytes,
+            limitBytes: MAX_RAW_SNAPSHOT_BYTES,
+          });
           throw new NavigatorError("snapshot too large", "snapshot_too_large");
         }
         // Redact form-control values from the snapshot string. The parser
@@ -2031,20 +2053,69 @@ export class SessionService {
         // a settled page with zero interactive elements compacts to "" in
         // interactive mode and must NOT falsely retry snapshot_not_settled.
         const rawEmpty = raw.trim() === "";
+        // 0.9.15: the effective budget is the TIGHTER of the caller's inline
+        // budget (options.maxBytes, set by captureIncludedSnapshot) and the
+        // session's per-result budget. Compact/interactive output is fitted to
+        // it by the compaction pass ladder (tighter pass, then top-down
+        // truncation with an explicit marker); "full" ignores maxBytes and
+        // stays verbatim. The hard guard below remains as defense in depth -
+        // it catches full-mode overflow and protected subtrees (ref-carrying
+        // iframes, [modal]) that alone exceed the budget.
+        const budget = Math.max(
+          1,
+          Math.min(
+            options.maxBytes ?? Number.POSITIVE_INFINITY,
+            snapshotByteLimit(session.maxResultBytes),
+          ),
+        );
         // 0.9.2: optional navigator-side compaction of the REDACTED tree (after
         // every security gate above). "full" without maxDepth is a byte-identical
         // passthrough; refs are preserved verbatim by construction.
+        const report: CompactBudgetReport = {
+          compactBytes: 0,
+          finalBytes: 0,
+          omittedLines: 0,
+          fitted: false,
+        };
         const output =
           (options.mode !== undefined && options.mode !== "full") || options.maxDepth !== undefined
-            ? compactSnapshot(redacted, { mode: options.mode, maxDepth: options.maxDepth })
+            ? compactSnapshot(redacted, {
+                mode: options.mode,
+                maxDepth: options.maxDepth,
+                maxBytes: budget,
+                report,
+              })
             : redacted;
         // Enforce the per-result wire budget on the COMPACTED output - a
         // pathological page must not blow past the ops frame cap on the
         // Hub->exclave wire, while a large raw snapshot that compacts under the
         // budget succeeds. Compared against the UTF-8 BYTE length of the
         // JSON-encoded payload (ticket T2).
-        if (utf8ByteLength(JSON.stringify(output)) > snapshotByteLimit(session.maxResultBytes)) {
+        const outputBytes = utf8ByteLength(JSON.stringify(output));
+        if (outputBytes > budget) {
+          logLine({
+            event: "snapshot.too_large",
+            sessionId,
+            stage: "compact",
+            mode: options.mode ?? "full",
+            outputBytes,
+            limitBytes: budget,
+          });
           throw new NavigatorError("snapshot too large", "snapshot_too_large");
+        }
+        // 0.9.15 telemetry: the compaction had to fit the output to the budget
+        // (pass 2 and/or pass 3 ran) - log the raw/compact/final bytes and the
+        // omitted line count. Metadata only, never page content.
+        if (report.fitted) {
+          logLine({
+            event: "snapshot.compacted_to_budget",
+            sessionId,
+            rawBytes,
+            compactBytes: report.compactBytes,
+            finalBytes: report.finalBytes,
+            omittedLines: report.omittedLines,
+            limitBytes: budget,
+          });
         }
         return { text: output, rawEmpty };
       } finally {
