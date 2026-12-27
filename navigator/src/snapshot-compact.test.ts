@@ -585,7 +585,7 @@ describe("budget-aware fitting (maxBytes, 0.9.15)", () => {
     // Pass 2 ran: the option list collapsed with an explicit marker...
     expect(out).toContain("[280 options omitted to fit budget]");
     // ...and no pass-3 footer marker was needed.
-    expect(out).not.toContain("lines omitted to fit budget]");
+    expect(out).not.toContain("[truncated:");
     // Refs are preserved: the combobox, the first kept options, the row
     // links, and the bottom Turnstile iframe all survive.
     expect(out).toContain('- combobox "Forum" [ref=e100]:');
@@ -612,9 +612,12 @@ describe("budget-aware fitting (maxBytes, 0.9.15)", () => {
     expect(report.fitted).toBe(true);
     expect(report.omittedLines).toBeGreaterThan(0);
     expect(report.finalBytes).toBe(jsonBytes(out));
-    // The footer marker names the omitted line count.
+    // The footer marker names the omitted line count and carries the 0.9.16
+    // actionable hint.
     const marker = out.split("\n").find((l) => l.includes("lines omitted to fit budget"));
-    expect(marker).toMatch(/^- \.\.\. \[truncated: \d+ lines omitted to fit budget\]$/);
+    expect(marker).toMatch(
+      /^- \.\.\. \[truncated: \d+ lines omitted to fit budget; use browser_snapshot\(mode="interactive"\) or maxDepth to narrow\]$/,
+    );
     expect(report.omittedLines).toBe(Number(/truncated: (\d+) lines/.exec(marker ?? "")?.[1]));
     // The ref-carrying iframe at the very bottom survives the truncation.
     expect(out).toContain("[ref=f1e2]");
@@ -626,6 +629,31 @@ describe("budget-aware fitting (maxBytes, 0.9.15)", () => {
       const wellFormed = (line.match(/\[ref=(?:f\d+)?e\d+\]/g) ?? []).length;
       expect(wellFormed).toBe(opens);
     }
+  });
+
+  test("the 0.9.16 footer hint is reserved inside the byte budget (exact marker, exact accounting)", () => {
+    // Ten short static-text lines: pass 2 has nothing to tighten (no long
+    // text, no option lists), so a budget one byte under the pass-1 size
+    // reaches pass 3 directly and the longer 0.9.16 marker (with its
+    // actionable hint) must still fit the budget it was reserved for.
+    const lines: string[] = [];
+    for (let i = 1; i <= 10; i++) lines.push(`- text "row ${i}"`);
+    const input = lines.join("\n");
+    const pass1Bytes = jsonBytes(compactSnapshot(input, { mode: "compact" }));
+    const budget = pass1Bytes - 1;
+    const report = { compactBytes: 0, finalBytes: 0, omittedLines: 0, fitted: false };
+    const out = compactSnapshot(input, { mode: "compact", maxBytes: budget, report });
+    expect(jsonBytes(out)).toBeLessThanOrEqual(budget);
+    expect(report.fitted).toBe(true);
+    expect(report.omittedLines).toBeGreaterThan(0);
+    expect(report.finalBytes).toBe(jsonBytes(out));
+    // The exact 0.9.16 marker, with the omitted count matching the report.
+    const outLines = out.split("\n");
+    expect(outLines[outLines.length - 1]).toBe(
+      `- ... [truncated: ${report.omittedLines} lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]`,
+    );
+    // Exact accounting: kept content lines + omitted lines = the input lines.
+    expect(outLines.length - 1 + report.omittedLines).toBe(10);
   });
 
   test("the [modal] dialog and its refs survive budget fitting", () => {
