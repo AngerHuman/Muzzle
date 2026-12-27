@@ -1513,6 +1513,15 @@ export interface SnapshotOptions {
    * still refuses over-budget output with snapshot_too_large.
    */
   maxBytes?: number;
+  /**
+   * Internal (0.9.16): the delivery path of the capture — "inline" when the
+   * snapshot rides in a navigate/act result (set by captureIncludedSnapshot),
+   * "standalone" for a direct browser.snapshot call. Never accepted from the
+   * control-API DTO, which is strict; read only by the
+   * snapshot.compacted_to_budget telemetry log so organic telemetry can
+   * distinguish inline compact / standalone compact / interactive fittings.
+   */
+  delivery?: "inline" | "standalone";
 }
 
 /**

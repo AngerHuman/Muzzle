@@ -46,7 +46,9 @@
  *   200 -> 80 chars and huge listbox/combobox option lists collapse to the
  *   first 20 options plus an explicit marker;
  * - pass 3 (only when still over): top-down line truncation with a footer
- *   marker `- ... [truncated: N lines omitted to fit budget]`. Ref-carrying
+ *   marker `- ... [truncated: N lines omitted to fit budget; use
+ *   browser_snapshot(mode="interactive") or maxDepth to narrow]` (0.9.16:
+ *   the marker carries a short actionable hint). Ref-carrying
  *   iframe subtrees and [modal] dialog subtrees are ALWAYS kept (even at the
  *   bottom of the page); lines are only ever dropped whole, so a ref token
  *   is never cut in half.
@@ -171,9 +173,15 @@ const DEPTH_CLIPPED_MARKER = "- ... [truncated]";
  * with an explicit marker line.
  */
 const OPTION_LIST_KEEP = 20;
-/** The pass-3 footer marker template (N = omitted line count). */
-const budgetTruncatedMarker = (omitted: number): string =>
-  `- ... [truncated: ${omitted} lines omitted to fit budget]`;
+/**
+ * The pass-3 footer marker template (N = omitted line count). 0.9.16: the
+ * marker carries a short actionable hint so the agent knows how to recover
+ * the omitted tail instead of guessing. The worst-case reserve in
+ * truncateToBudget derives from this same template (worst-case digit count),
+ * so the UTF-8 budget reservation stays exact when the wording changes.
+ */
+const budgetTruncatedMarker = (omitted: number | string): string =>
+  `- ... [truncated: ${omitted} lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]`;
 /** The pass-2 option-collapse marker template (N = omitted option count). */
 const optionsOmittedMarker = (omitted: number): string =>
   `- ... [${omitted} options omitted to fit budget]`;
@@ -815,7 +823,9 @@ function flattenLines(nodes: OutNode[]): BudgetLine[] {
  * STILL kept wherever they sit (a Turnstile widget at the bottom of the page
  * survives). Lines are dropped whole — a ref token is never cut. When
  * anything was omitted, a footer marker `- ... [truncated: N lines omitted
- * to fit budget]` is appended. If the protected lines alone exceed the
+ * to fit budget; use browser_snapshot(mode="interactive") or maxDepth to
+ * narrow]` is appended (0.9.16: the actionable hint tells the agent how to
+ * recover the omitted tail). If the protected lines alone exceed the
  * budget the result still exceeds it — the caller's hard guard then refuses
  * with snapshot_too_large (fail-safe, never a silent overflow).
  */
@@ -823,10 +833,11 @@ function truncateToBudget(nodes: OutNode[], maxBytes: number): { text: string; o
   const lines = flattenLines(nodes);
   const budget = Math.max(0, maxBytes);
   // Reserve the footer marker up front, sized with the worst-case digit
-  // count (omitted <= lines.length), plus its newline separator. The actual
-  // marker is never larger than the reserve, so the output stays in budget.
+  // count (omitted <= lines.length), plus its newline separator. The reserve
+  // derives from the same template as the emitted marker, so the actual
+  // marker is never larger than the reserve and the output stays in budget.
   const worstDigits = String(lines.length).length;
-  const worstMarker = `- ... [truncated: ${"9".repeat(worstDigits)} lines omitted to fit budget]`;
+  const worstMarker = budgetTruncatedMarker("9".repeat(worstDigits));
   const markerReserve = utf8Bytes(JSON.stringify(worstMarker)) - 2 + 2;
   // Suffix reserve of protected-line costs (each with a conservative +2
   // separator): protected lines are ALWAYS kept, so the non-protected prefix

@@ -11,16 +11,23 @@ effective modes and delivery paths. Pre-existing row content is unchanged:
 sanitized whitelists. Producers: `server/src/features/browser/ops-audit.ts`
 (`BrowserResultObservation`, `BrowserAuditPolicy`) and `ops.ts`.
 
+0.9.16 additions: the MCP `browser_snapshot` tool now defaults an omitted
+`mode` to `"compact"` at the client layer (the Hub/Navigator wire default
+stays `"full"`), so `modeEffective` on default MCP calls reads `"compact"`;
+and the navigator emits a `snapshot.compacted_to_budget` stdout log line with
+the effective `mode` and `delivery` whenever a capture had to be fitted to
+its byte budget (see the dedicated section below).
+
 ## Audit params JSON shape (exact SQL paths)
 
-| Op                                                | Path                                                                             | Meaning                                                                                                                                                                                                                                                                                                                                                   |
-| ------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser.navigate`, `browser.act`                 | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective?, delivery: "inline"}` — present when a snapshot capture was requested or rode the result. `bytes` is the UTF-8 byte length of the snapshot text; `omitted` is the structured reason (`snapshot_too_large`, …); `modeEffective` is `"full"\|"compact"\|"interactive"` (the requested mode, `"full"` default). |
-| `browser.navigate`, `browser.act`                 | `$.screenshot`                                                                   | `{screenshotAttached, screenshotBytes?, screenshotOmitted?, screenshotUnchanged?, delivery: "inline"}` — 0.9.3 key names kept for compatibility; `delivery` added in 0.9.13. `screenshotOmitted: "screenshot_failed"` marks the fail-closed post-action URL-policy strip.                                                                                 |
-| `browser.act`                                     | `$.isBatched`, `$.batchLen`                                                      | Top-level batch telemetry on every act row: `isBatched` = whether `actions[]` was used; `batchLen` = item count capped at the protocol limit (`MAX_BATCH_ACTIONS = 16`). `$.actionCount` keeps the raw item count of rejected oversized batches.                                                                                                          |
-| `browser.snapshot`                                | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective, delivery: "standalone"}`. Success rows: `attached: true` with `bytes`. Error rows: `attached: false` plus `modeEffective` when derivable from the raw params (the `error_code` column carries the reason).                                                                                                   |
-| `browser.screenshot`                              | `$.artifact`                                                                     | Direct-media descriptor metadata (`artifactId`, `mimeType`, `byteLength`, `sha256`, `expiresAt`) — unchanged by 0.9.13.                                                                                                                                                                                                                                   |
-| `browser.navigate`, `browser.act`, `browser.open` | `$.includeSnapshot`, `$.snapshotMode`, `$.includeScreenshot`, `$.autoScreenshot` | Request flags (raw params on navigate; sanitized whitelist on act; raw on open) for inline-adoption queries.                                                                                                                                                                                                                                              |
+| Op                                                | Path                                                                             | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser.navigate`, `browser.act`                 | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective?, delivery: "inline"}` — present when a snapshot capture was requested or rode the result. `bytes` is the UTF-8 byte length of the snapshot text; `omitted` is the structured reason (`snapshot_too_large`, …); `modeEffective` is `"full"\|"compact"\|"interactive"` (the requested mode).                                                                                 |
+| `browser.navigate`, `browser.act`                 | `$.screenshot`                                                                   | `{screenshotAttached, screenshotBytes?, screenshotOmitted?, screenshotUnchanged?, delivery: "inline"}` — 0.9.3 key names kept for compatibility; `delivery` added in 0.9.13. `screenshotOmitted: "screenshot_failed"` marks the fail-closed post-action URL-policy strip.                                                                                                                                               |
+| `browser.act`                                     | `$.isBatched`, `$.batchLen`                                                      | Top-level batch telemetry on every act row: `isBatched` = whether `actions[]` was used; `batchLen` = item count capped at the protocol limit (`MAX_BATCH_ACTIONS = 16`). `$.actionCount` keeps the raw item count of rejected oversized batches.                                                                                                                                                                        |
+| `browser.snapshot`                                | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective, delivery: "standalone"}`. Success rows: `attached: true` with `bytes`. Error rows: `attached: false` plus `modeEffective` when derivable from the raw params (the `error_code` column carries the reason). `modeEffective` is the requested mode; the wire default is `"full"`, but the 0.9.16 MCP `browser_snapshot` client sends `"compact"` when the caller omits mode. |
+| `browser.screenshot`                              | `$.artifact`                                                                     | Direct-media descriptor metadata (`artifactId`, `mimeType`, `byteLength`, `sha256`, `expiresAt`) — unchanged by 0.9.13.                                                                                                                                                                                                                                                                                                 |
+| `browser.navigate`, `browser.act`, `browser.open` | `$.includeSnapshot`, `$.snapshotMode`, `$.includeScreenshot`, `$.autoScreenshot` | Request flags (raw params on navigate; sanitized whitelist on act; raw on open) for inline-adoption queries.                                                                                                                                                                                                                                                                                                            |
 
 ## Harness filter (planned `ops_log.traffic_tag`)
 
@@ -156,6 +163,42 @@ WHERE json_extract(params, '$.snapshot') IS NOT NULL
 GROUP BY mode, delivery
 ORDER BY ops DESC;
 ```
+
+## Navigator snapshot fitting log (stdout, 0.9.15/0.9.16)
+
+When a compact/interactive capture had to FIT the output to its byte budget
+(pass 2 and/or pass 3 of the compaction ladder ran), the navigator emits one
+JSON log line on stdout — the navigator host journal, NOT `ops_log`:
+
+```json
+{
+  "ts": "...",
+  "event": "snapshot.compacted_to_budget",
+  "sessionId": "...",
+  "mode": "compact",
+  "delivery": "standalone",
+  "rawBytes": 210000,
+  "compactBytes": 180000,
+  "finalBytes": 149800,
+  "omittedLines": 137,
+  "limitBytes": 150000
+}
+```
+
+- `mode` (0.9.16): the effective capture mode (`"compact"` / `"interactive"`).
+- `delivery` (0.9.16): `"inline"` when the snapshot rode a navigate/act
+  result, `"standalone"` for a direct `browser.snapshot` call.
+- `rawBytes` / `compactBytes` / `finalBytes` / `omittedLines` / `limitBytes`
+  (0.9.15): the raw capture size, the pass-1 compacted size, the final fitted
+  size, the pass-3 omitted line count and the effective budget.
+
+Metadata only — never page content, refs, URLs or secrets. Read it together
+with the `ops_log` `$.snapshot.modeEffective` / `$.snapshot.delivery` queries
+above to measure the share of organic calls (`traffic_tag IS NULL`) that
+needed budget fitting — the input for the rootRef/paged-snapshot decision.
+The pass-3 footer marker the agent sees in a fitted snapshot is
+`- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]`
+(0.9.16 actionable hint).
 
 ## Act batching stats
 

@@ -2536,6 +2536,27 @@ describe("0.9.2 compact snapshot mode", () => {
     };
   };
 
+  /** A large page of interactive controls: interactive mode keeps every
+   *  button, so the compacted output exceeds a tight budget and the fitting
+   *  ladder (and its telemetry) must run in interactive mode too. */
+  const largeInteractiveSpec = (buttons: number): TicketPageSpec => {
+    const lines: string[] = ["- main:"];
+    for (let i = 1; i <= buttons; i++) {
+      lines.push(`  - button "Action ${i}" [ref=e${i}]`);
+    }
+    return {
+      url: "https://example.com/",
+      title: "Fake",
+      snapshotText: lines.join("\n"),
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [{ id: "btn", matches: [], tag: "button", ref: "e1" }],
+        },
+      ],
+    };
+  };
+
   test("navigate inline compact fits a large page to the inline budget instead of omitting (0.9.15)", async () => {
     // Session budget 300_000 (> the 128 KiB inline cap): the inline snapshot
     // must be capped at min(maxResultBytes, 128 KiB) minus the wrapper, so
@@ -2600,7 +2621,7 @@ describe("0.9.2 compact snapshot mode", () => {
     }
   });
 
-  test("snapshot telemetry distinguishes raw/compact stages and logs compacted_to_budget (0.9.15)", async () => {
+  test("snapshot telemetry distinguishes raw/compact stages and logs compacted_to_budget with mode/delivery (0.9.15/0.9.16)", async () => {
     const logged: Array<Record<string, unknown>> = [];
     const original = process.stdout.write;
     process.stdout.write = ((chunk: unknown) => {
@@ -2625,6 +2646,10 @@ describe("0.9.2 compact snapshot mode", () => {
         expect((fitted?.finalBytes as number) <= 150_000).toBe(true);
         expect((fitted?.omittedLines as number) > 0).toBe(true);
         expect(fitted?.limitBytes).toBe(150_000);
+        // 0.9.16: the effective mode and the delivery path are logged, so
+        // organic telemetry can distinguish standalone compact fittings.
+        expect(fitted?.mode).toBe("compact");
+        expect(fitted?.delivery).toBe("standalone");
 
         // Full-mode refusal -> snapshot.too_large with stage "compact".
         logged.length = 0;
@@ -2633,6 +2658,42 @@ describe("0.9.2 compact snapshot mode", () => {
         });
         const compactRefusal = logged.find((l) => l.event === "snapshot.too_large");
         expect(compactRefusal?.stage).toBe("compact");
+      } finally {
+        await closeSession(SESSION);
+      }
+
+      // 0.9.16: an INLINE compact fitting (navigate includeSnapshot) logs
+      // delivery "inline" with the same mode.
+      logged.length = 0;
+      await makeSession(largePageSpec(3000), { maxResultBytes: 300_000 });
+      try {
+        const nav = await navigate(SESSION, "https://example.com/", {
+          includeSnapshot: true,
+          snapshotMode: "compact",
+        });
+        expect(nav.snapshotOmitted).toBeUndefined();
+        expect(nav.snapshot).toBeDefined();
+        const inlineFitted = logged.find((l) => l.event === "snapshot.compacted_to_budget");
+        expect(inlineFitted).toBeDefined();
+        expect(inlineFitted?.mode).toBe("compact");
+        expect(inlineFitted?.delivery).toBe("inline");
+        expect((inlineFitted?.omittedLines as number) > 0).toBe(true);
+      } finally {
+        await closeSession(SESSION);
+      }
+
+      // 0.9.16: an INTERACTIVE standalone fitting logs mode "interactive"
+      // (a page of controls interactive mode cannot shrink below the budget).
+      logged.length = 0;
+      await makeSession(largeInteractiveSpec(2000), { maxResultBytes: 40_000 });
+      try {
+        const { snapshot: text } = await snapshot(SESSION, { mode: "interactive" });
+        expect(jsonBytes(text)).toBeLessThanOrEqual(40_000);
+        const interactiveFitted = logged.find((l) => l.event === "snapshot.compacted_to_budget");
+        expect(interactiveFitted).toBeDefined();
+        expect(interactiveFitted?.mode).toBe("interactive");
+        expect(interactiveFitted?.delivery).toBe("standalone");
+        expect((interactiveFitted?.omittedLines as number) > 0).toBe(true);
       } finally {
         await closeSession(SESSION);
       }
