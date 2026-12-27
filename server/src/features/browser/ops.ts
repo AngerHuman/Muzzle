@@ -166,25 +166,32 @@ const sendErr = respond.err;
 
 function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcome {
   const mapped = asBrowserServiceError(error);
-  // Round-4 finding 6 + 0.9.8 session caps: a BrowserServiceError carries a
-  // Hub-controlled, context-specific message (constructed in the service
-  // layer from the single owned catalog) that can be more precise than the
-  // shared CODE_MESSAGES text for its code — the profile delete's "Profile not
-  // found." vs the generic not_found "Secret not found.", and the 0.9.8
-  // session-cap rate_limited texts vs the generic ops-window "Operation rate
-  // limit exceeded.". When the service error refines the generic text for one
-  // of the contextual codes, the refined message is what the agent should
-  // see; the CODE stays unchanged for client compatibility, and the service's
-  // structured details (e.g. the cap kind/limit) ride the frame's details
-  // alongside reason. Scoped to not_found and rate_limited deliberately:
-  // other service codes either mirror CODE_MESSAGES or carry reason-style
-  // text (browser_disabled) that must stay in details.reason, and the
-  // ops-window rate_limited never comes through this path (the composer's
-  // rate gate answers it directly with the generic text + retryAfterMs).
-  // Navigator-mapped errors keep the whitelisted CODE_MESSAGES text.
+  // Round-4 finding 6 + 0.9.8 session caps + 0.9.17 profile_in_use recovery:
+  // a BrowserServiceError carries a Hub-controlled, context-specific message
+  // (constructed in the service layer from the single owned catalog) that can
+  // be more precise than the shared CODE_MESSAGES text for its code — the
+  // profile delete's "Profile not found." vs the generic not_found "Secret not
+  // found.", the 0.9.8 session-cap rate_limited texts vs the generic ops-window
+  // "Operation rate limit exceeded.", and the 0.9.17 same-caller profile_in_use
+  // recovery text naming the caller's own sessionId vs the opaque catalog
+  // default. When the service error refines the generic text for one of the
+  // contextual codes, the refined message is what the agent should see; the
+  // CODE stays unchanged for client compatibility, and the service's structured
+  // details (e.g. the cap kind/limit, the recovered sessionId) ride the frame's
+  // details alongside reason. Scoped to not_found, rate_limited and
+  // profile_in_use deliberately: other service codes either mirror
+  // CODE_MESSAGES or carry reason-style text (browser_disabled) that must stay
+  // in details.reason, and the ops-window rate_limited never comes through this
+  // path (the composer's rate gate answers it directly with the generic text +
+  // retryAfterMs). The profile_in_use refinement only ever fires for the
+  // same-caller recovery text — the opaque default equals CODE_MESSAGES and
+  // falls through to the generic branch unchanged. Navigator-mapped errors keep
+  // the whitelisted CODE_MESSAGES text.
   if (
     error instanceof BrowserServiceError &&
-    (mapped.code === "not_found" || mapped.code === "rate_limited") &&
+    (mapped.code === "not_found" ||
+      mapped.code === "rate_limited" ||
+      mapped.code === "profile_in_use") &&
     mapped.message !== CODE_MESSAGES[mapped.code]
   ) {
     return sendOpsError(conn, opId, mapped.code, mapped.message, {
@@ -998,7 +1005,15 @@ function buildMethods(
       const params = BrowserProfileNameFieldsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       try {
-        service.deleteProfile(ctx.conn.identity.exclaveId, params.value.profile);
+        // 0.9.17: the calling Hub tunnel session id rides along so a
+        // profile_in_use held by THIS caller's own session can name it
+        // (recovery); a pre-HELLO connection has none ("") and can never
+        // match a registered session's owner — the opaque text answers.
+        service.deleteProfile(
+          ctx.conn.identity.exclaveId,
+          ctx.conn.sessionId ?? "",
+          params.value.profile,
+        );
         return sendOk(ctx.conn, ctx.opId, { ok: true });
       } catch (error) {
         return sendServiceError(ctx.conn, ctx.opId, error);

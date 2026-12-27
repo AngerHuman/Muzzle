@@ -195,9 +195,9 @@ export interface ServerConfig {
   /** Navigator health-check interval; failures mark the navigator's sessions terminated. */
   browserHealthMs: number;
   /**
-   * Global cap on concurrent browser sessions across all exclaves. Default 2
+   * Global cap on concurrent browser sessions across all exclaves. Default 3
    * (DEFAULT_BROWSER_MAX_SESSIONS): sized to fit the compose navigator
-   * mem_limit (6 g) at the documented worst-case budget of 2 GB per
+   * mem_limit (8 g) at the documented worst-case budget of 2 GB per
    * Camoucat+Firefox session plus 2 GB runtime headroom — see
    * navigatorMemoryBytes below. Operators raising this cap MUST raise the
    * navigator mem_limit accordingly (MUZZLE_NAVIGATOR_MEM_LIMIT, or the
@@ -209,16 +209,16 @@ export interface ServerConfig {
    * Derived navigator container memory budget in bytes, computed from
    * `browserMaxSessions` via the shared formula in
    * `@muzzle/protocol/vocabulary`: cap x 2 GB per session + 2 GB headroom.
-   * Default cap 2 => 6 GB (matches the compose `mem_limit` default of 6g).
+   * Default cap 3 => 8 GB (matches the compose `mem_limit` default of 8g).
    * Operators raising `browserMaxSessions` MUST set the compose
    * `MUZZLE_NAVIGATOR_MEM_LIMIT` to at least this value.
    */
   navigatorMemoryBytes: number;
   /**
-   * Per-exclave cap on concurrent browser sessions. Default 1: one browser
-   * session per exclave. Hub policy or credential updates for an exclave
-   * force-terminate its active session (see terminateForPolicyChange), so a
-   * single session per exclave keeps the invalidation surface minimal.
+   * Per-exclave cap on concurrent browser sessions. Default 2: two browser
+   * sessions per exclave. Hub policy or credential updates for an exclave
+   * force-terminate its active sessions (see terminateForPolicyChange), so
+   * the per-exclave cap keeps the invalidation surface bounded.
    */
   browserMaxSessionsPerExclave: number;
   /**
@@ -885,7 +885,7 @@ export function loadConfig(
     navigatorMemoryBytes: navigatorMemoryBytes(browserMaxSessions),
     browserMaxSessionsPerExclave:
       overrides.browserMaxSessionsPerExclave ??
-      positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 1),
+      positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 2),
     browserIgnoreHTTPSErrors,
     browserAutoScreenshot:
       overrides.browserAutoScreenshot ??

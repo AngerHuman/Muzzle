@@ -159,16 +159,19 @@ services:
     # scripts/check-compose.ts, which asserts these values in CI):
     # - shm_size (default 1gb): Firefox's default 64m /dev/shm causes tab
     #   crashes. Override with MUZZLE_NAVIGATOR_SHM_SIZE.
-    # - mem_limit (default 6g): bounds the browser's memory; a runaway page
+    # - mem_limit (default 8g): bounds the browser's memory; a runaway page
     #   cannot exhaust the host. Derived from the Hub's global session cap
-    #   (MUZZLE_BROWSER_MAX_SESSIONS, default 2) using the shared formula
+    #   (MUZZLE_BROWSER_MAX_SESSIONS, default 3) using the shared formula
     #   navigatorMemoryBytes(cap) = cap x 2 GB worst case per Camoucat+Firefox
-    #   session + 2 GB runtime headroom: cap 2 => 6g, cap 3 => 8g. Override
+    #   session + 2 GB runtime headroom: cap 3 => 8g, cap 4 => 10g. Override
     #   directly with MUZZLE_NAVIGATOR_MEM_LIMIT, or raise the session cap and
     #   set MUZZLE_NAVIGATOR_MEM_LIMIT to the computed value (the compose file
     #   cannot evaluate the formula itself; scripts/check-compose.ts verifies
     #   the alignment). If you raise the caps without raising mem_limit, the
     #   kernel OOM-kills the navigator and ALL sessions at once.
+    # - memswap_limit (same value as mem_limit): caps container swap at the
+    #   memory limit, so a heavy spike OOM-kills the navigator cleanly
+    #   instead of thrashing the host disk through swap.
     # - pids_limit (default 512): bounds process count (Firefox spawns many
     #   processes); prevents fork bombs from a compromised page. Override with
     #   MUZZLE_NAVIGATOR_PIDS_LIMIT.
@@ -179,7 +182,8 @@ services:
     #   077 makes its subdirs 0700); the browser child runs as uid 1001 with
     #   zero capabilities. /app is root-owned and read-only for both.
     shm_size: "${MUZZLE_NAVIGATOR_SHM_SIZE:-1gb}"
-    mem_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-6g}"
+    mem_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-8g}"
+    memswap_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-8g}"
     pids_limit: "${MUZZLE_NAVIGATOR_PIDS_LIMIT:-512}"
     volumes:
       # P1-20: TLS certs for the HTTPS control channel. Operator-provisioned:

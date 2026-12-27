@@ -634,10 +634,10 @@ describe("configuration", () => {
     ).toBe(10444);
   });
 
-  test("browser session caps: one session per exclave by default, global cap fits mem_limit", () => {
+  test("browser session caps: two sessions per exclave by default, global cap fits mem_limit", () => {
     const defaults = loadConfig({}, {});
-    expect(defaults.browserMaxSessions).toBe(2);
-    expect(defaults.browserMaxSessionsPerExclave).toBe(1);
+    expect(defaults.browserMaxSessions).toBe(3);
+    expect(defaults.browserMaxSessionsPerExclave).toBe(2);
     expect(
       loadConfig({}, { MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE: "3" }).browserMaxSessionsPerExclave,
     ).toBe(3);
@@ -649,24 +649,24 @@ describe("configuration", () => {
   // F28: the derived navigator memory budget must track the global session cap
   // via the shared formula (cap x 2 GB + 2 GB headroom), so the compose
   // mem_limit default and the Hub config can never drift apart.
-  test("F28: navigatorMemoryBytes derives from the session cap (default 2 => 6g, raised 3 => 8g)", () => {
+  test("F28: navigatorMemoryBytes derives from the session cap (default 3 => 8g, raised 4 => 10g)", () => {
     const defaults = loadConfig({}, {});
     expect(defaults.browserMaxSessions).toBe(DEFAULT_BROWSER_MAX_SESSIONS);
     expect(defaults.navigatorMemoryBytes).toBe(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS));
-    expect(defaults.navigatorMemoryBytes).toBe(6 * 1024 * 1024 * 1024);
-    expect(formatDockerMemory(defaults.navigatorMemoryBytes)).toBe("6g");
+    expect(defaults.navigatorMemoryBytes).toBe(8 * 1024 * 1024 * 1024);
+    expect(formatDockerMemory(defaults.navigatorMemoryBytes)).toBe("8g");
 
-    const raised = loadConfig({}, { MUZZLE_BROWSER_MAX_SESSIONS: "3" });
-    expect(raised.browserMaxSessions).toBe(3);
-    expect(raised.navigatorMemoryBytes).toBe(navigatorMemoryBytes(3));
-    expect(raised.navigatorMemoryBytes).toBe(8 * 1024 * 1024 * 1024);
-    expect(formatDockerMemory(raised.navigatorMemoryBytes)).toBe("8g");
+    const raised = loadConfig({}, { MUZZLE_BROWSER_MAX_SESSIONS: "4" });
+    expect(raised.browserMaxSessions).toBe(4);
+    expect(raised.navigatorMemoryBytes).toBe(navigatorMemoryBytes(4));
+    expect(raised.navigatorMemoryBytes).toBe(10 * 1024 * 1024 * 1024);
+    expect(formatDockerMemory(raised.navigatorMemoryBytes)).toBe("10g");
 
     // Explicit override wins over env, and the derived budget follows it.
-    const override = loadConfig({ browserMaxSessions: 4 }, { MUZZLE_BROWSER_MAX_SESSIONS: "3" });
-    expect(override.browserMaxSessions).toBe(4);
-    expect(override.navigatorMemoryBytes).toBe(navigatorMemoryBytes(4));
-    expect(formatDockerMemory(override.navigatorMemoryBytes)).toBe("10g");
+    const override = loadConfig({ browserMaxSessions: 5 }, { MUZZLE_BROWSER_MAX_SESSIONS: "4" });
+    expect(override.browserMaxSessions).toBe(5);
+    expect(override.navigatorMemoryBytes).toBe(navigatorMemoryBytes(5));
+    expect(formatDockerMemory(override.navigatorMemoryBytes)).toBe("12g");
   });
 
   test("F28: shared port defaults match the config defaults", () => {

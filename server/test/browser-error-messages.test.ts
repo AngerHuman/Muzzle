@@ -12,6 +12,7 @@ import { describe, expect, test } from "bun:test";
 import {
   BROWSER_ERROR_MESSAGES,
   BROWSER_SESSION_CAP_MESSAGES,
+  browserProfileInUseOwnedMessage,
 } from "../src/features/browser/error-catalog";
 import { NavigatorError } from "../src/features/browser/navigator-client";
 import { CODE_MESSAGES } from "../src/features/browser/ops";
@@ -263,6 +264,29 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
         BROWSER_ERROR_MESSAGES[mapped.code as keyof typeof BROWSER_ERROR_MESSAGES];
       expect(mapped.message).toBe(catalogText);
     }
+  });
+
+  test("the 0.9.17 same-caller profile_in_use recovery text is free of marker phrases", () => {
+    // The recovery text rides the frame message for the same-caller case, so
+    // it is scanned like every other agent-facing text — across session-id
+    // shapes so the interpolated id cannot introduce a marker substring.
+    const texts: Record<string, string> = {};
+    for (const sessionId of [
+      "bs_00000000-0000-0000-0000-000000000000",
+      "bs_123e4567-e89b-42d3-a456-556642440000",
+    ]) {
+      texts[`owned(${sessionId})`] = browserProfileInUseOwnedMessage(sessionId);
+    }
+    expect(markerViolations(texts)).toEqual([]);
+    for (const text of Object.values(texts)) {
+      expect(text).toContain("browser_close");
+      expect(text.endsWith(".")).toBe(true);
+    }
+    // The opaque default (different caller / unknown / in-flight owner) is
+    // unchanged and carries no session id.
+    expect(BROWSER_ERROR_MESSAGES.profile_in_use).toBe(
+      "Profile is in use by an open browser session; close that session first.",
+    );
   });
 
   test("the session error texts stay clear and actionable", () => {

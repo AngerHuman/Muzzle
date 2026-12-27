@@ -257,6 +257,12 @@ export class BrowserService {
             : { exclaveId: inFlight.exclaveId, hubSessionId: inFlight.hubSessionId };
         },
         isRegisteredSession: (sessionId) => this.sessions.has(sessionId),
+        sessionOwner: (sessionId) => {
+          const session = this.sessions.get(sessionId);
+          return session === undefined
+            ? undefined
+            : { exclaveId: session.exclaveId, hubSessionId: session.hubSessionId };
+        },
         cancelInFlightOpen: (sessionId) => {
           const inFlight = this.inFlightOpens.get(sessionId);
           if (inFlight !== undefined) inFlight.cancelled = true;
@@ -461,7 +467,7 @@ export class BrowserService {
     // cap errors — the cap error must not mask the profile lock. Read-only,
     // same synchronous block as the cap checks below (no new race window).
     if (opts.profile !== undefined) {
-      this.profiles.assertProfileNotInUse(exclaveId, opts.profile);
+      this.profiles.assertProfileNotInUse(exclaveId, hubSessionId, opts.profile);
     }
 
     // Cap check + reservation in one synchronous block (before any await).
@@ -551,7 +557,12 @@ export class BrowserService {
       // above, so concurrent opens naming the same profile cannot both pass.
       // Any throw here is caught below and releases the cap reservation.
       if (opts.profile !== undefined) {
-        profileLock = this.profiles.resolveProfileForOpen(exclaveId, opts.profile, sessionId);
+        profileLock = this.profiles.resolveProfileForOpen(
+          exclaveId,
+          hubSessionId,
+          opts.profile,
+          sessionId,
+        );
       }
       // Per-session 256-bit egress token (CSPRNG hex). Never logged, never in
       // MCP responses or audit rows — it travels only inside this grant and
@@ -953,11 +964,13 @@ export class BrowserService {
    * session_terminated and its catch releases the reservation/lock cleanly),
    * a best-effort navigator close cancels the launch promptly, and the
    * profile row + bytes are deleted. A profile locked by a REGISTERED active
-   * session still answers profile_in_use. Delegated to the
-   * BrowserProfileCoordinator.
+   * session still answers profile_in_use — 0.9.17: the error names the
+   * owning sessionId (message + details.sessionId) when that session belongs
+   * to the same (exclaveId, hubSessionId) caller, and stays opaque
+   * otherwise. Delegated to the BrowserProfileCoordinator.
    */
-  deleteProfile(exclaveId: string, name: string): void {
-    this.profiles.deleteProfile(exclaveId, name);
+  deleteProfile(exclaveId: string, hubSessionId: string, name: string): void {
+    this.profiles.deleteProfile(exclaveId, hubSessionId, name);
   }
 
   /** Destroys every session bound to one Hub tunnel session (close/evict/shutdown). */

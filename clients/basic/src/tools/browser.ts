@@ -302,7 +302,8 @@ export class BrowserOpenInputDto extends BrowserOpenProfileFieldsDto {
 /**
  * `browser_open` — launch a Hub/Navigator browser session bound to this
  * exclave and Hub tunnel session. Returns the `sessionId` every other
- * browser tool needs. Close the session with `browser_close` when done.
+ * browser tool needs. Sessions stay open across turns until closed with
+ * `browser_close` or reaped after the idle timeout.
  *
  * Agent-facing contract (kept in the MCP description/schema): optional
  * `recordVideo` records the session as a .webm artifact finalized at close
@@ -332,7 +333,7 @@ export class BrowserOpenTool extends Tool {
   } as const;
   description =
     "Open an isolated browser session on the Hub's navigator; returns {sessionId} used by all other browser_* tools (plus profile/profileStatus when a profile is given). " +
-    "Use it once at the start of a browsing task and close the session with browser_close when done. " +
+    "A session stays open across turns until closed with browser_close or automatically reaped after idle timeout. " +
     "Optional profile attaches a named persistent profile whose cookies/storage survive browser_close; optional recordVideo records the session to a .webm artifact whose bytes are never returned over MCP. " +
     'For visual tasks, optional autoScreenshot: "on_change" attaches a bounded inline JPEG to navigate/act results, avoiding a separate browser_screenshot call after every step.';
   // The advertised schema is owned by the contract registry (F16); the DTO
@@ -732,7 +733,7 @@ export class BrowserCloseTool extends Tool {
     openWorldHint: false,
   } as const;
   description =
-    "Close a browser session and destroy its context — always close sessions when done. Returns {ok: true}; a recordVideo session also returns a metadata-only recording descriptor (the video bytes are never fetchable by the agent over MCP). " +
+    "Close a browser session, destroy its context, and free its slot and profile lock. Returns {ok: true}; a recordVideo session also returns a metadata-only recording descriptor (the video bytes are never fetchable by the agent over MCP). " +
     "A profile-bound session returns profileSaved: true when its cookies/storage were saved into the named profile (restored on the next browser_open with the same name); unnamed sessions keep cookies in RAM only, wiped at close.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_close.inputSchema;
 

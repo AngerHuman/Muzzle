@@ -596,9 +596,9 @@ not the restarts.
   The same flag suppresses the `disable_coop` leak warning (accepted
   trade-off: disabling COOP can potentially be detected by sophisticated
   WAFs — required for the interactive Turnstile checkbox click, see above).
-- Session model (Hub side): one browser session per exclave by default
-  (`MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE=1`, global cap 2 against the
-  compose `mem_limit: 6g`). Hub policy or credential changes — secret /
+- Session model (Hub side): two browser sessions per exclave by default
+  (`MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE=2`, global cap 3 against the
+  compose `mem_limit: 8g`). Hub policy or credential changes — secret /
   external-source / binding edits (global scope), exclave revoke, delete,
   update or rollback (exclave scope), fleet update (global) — force-terminate
   the affected sessions so none keeps running under stale policy or

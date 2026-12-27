@@ -195,24 +195,24 @@ describe("navigator memory formula (F28)", () => {
   test("constant sanity", () => {
     expect(BROWSER_SESSION_MEMORY_BYTES).toBe(2 * 1024 * 1024 * 1024);
     expect(BROWSER_RUNTIME_HEADROOM_BYTES).toBe(2 * 1024 * 1024 * 1024);
-    expect(DEFAULT_BROWSER_MAX_SESSIONS).toBe(2);
+    expect(DEFAULT_BROWSER_MAX_SESSIONS).toBe(3);
     expect(BROWSER_SHM_SIZE_BYTES).toBe(1024 * 1024 * 1024);
     expect(BROWSER_PIDS_LIMIT).toBe(512);
   });
 
-  test("default cap 2 => 6 GB", () => {
-    expect(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS)).toBe(6 * 1024 * 1024 * 1024);
-    expect(formatDockerMemory(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS))).toBe("6g");
+  test("default cap 3 => 8 GB", () => {
+    expect(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS)).toBe(8 * 1024 * 1024 * 1024);
+    expect(formatDockerMemory(navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS))).toBe("8g");
   });
 
-  test("raised cap 3 => 8 GB", () => {
-    expect(navigatorMemoryBytes(3)).toBe(8 * 1024 * 1024 * 1024);
-    expect(formatDockerMemory(navigatorMemoryBytes(3))).toBe("8g");
-  });
-
-  test("cap 1 => 4 GB, cap 4 => 10 GB", () => {
-    expect(formatDockerMemory(navigatorMemoryBytes(1))).toBe("4g");
+  test("raised cap 4 => 10 GB", () => {
+    expect(navigatorMemoryBytes(4)).toBe(10 * 1024 * 1024 * 1024);
     expect(formatDockerMemory(navigatorMemoryBytes(4))).toBe("10g");
+  });
+
+  test("cap 1 => 4 GB, cap 2 => 6 GB", () => {
+    expect(formatDockerMemory(navigatorMemoryBytes(1))).toBe("4g");
+    expect(formatDockerMemory(navigatorMemoryBytes(2))).toBe("6g");
   });
 
   test("formatDockerMemory picks the largest exact unit", () => {

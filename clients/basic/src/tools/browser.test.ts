@@ -1504,10 +1504,17 @@ describe("tool metadata", () => {
     expect(tool.description).toContain("human_required");
   });
 
-  test("open/close descriptions warn about closing sessions", () => {
+  test("open/close descriptions state the factual session lifecycle (no close imperative)", () => {
     const api = new MockBrowserApi();
-    expect(new BrowserOpenTool(api).description).toContain("browser_close");
-    expect(new BrowserCloseTool(api).description).toContain("Close");
+    const open = new BrowserOpenTool(api).description;
+    expect(open).toContain("across turns");
+    expect(open).toContain("browser_close");
+    expect(open).toContain("idle timeout");
+    const close = new BrowserCloseTool(api).description;
+    expect(close).toContain("Close");
+    expect(close).toContain("profile lock");
+    expect(close).not.toContain("always close sessions when done");
+    expect(open).not.toContain("always close sessions when done");
   });
 
   test("0.9.13: descriptions document the navigate compact-snapshot default and inline visual options", () => {

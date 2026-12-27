@@ -27,7 +27,11 @@ import type { ServerConfig } from "../../core/config";
 // secret_bindings table); the browser feature already reads external views
 // (fill-policy.ts), so the import is acyclic.
 import { secretKeysForSource } from "../external";
-import { BROWSER_ERROR_MESSAGES, BrowserServiceError } from "./error-catalog";
+import {
+  BROWSER_ERROR_MESSAGES,
+  BrowserServiceError,
+  browserProfileInUseOwnedMessage,
+} from "./error-catalog";
 import type { NavigatorClient } from "./navigator-client";
 import {
   allProfileIds,
@@ -60,6 +64,15 @@ export interface BrowserProfileSessionHooks {
   inFlightOpen(sessionId: string): { exclaveId: string; hubSessionId: string } | undefined;
   /** Whether a session id is a registered session (read-only). */
   isRegisteredSession(sessionId: string): boolean;
+  /**
+   * The (exclaveId, hubSessionId) owning a REGISTERED session (read-only).
+   * Undefined for unknown ids and for in-flight opens — an in-flight owner
+   * is deliberately not resolvable here: the 0.9.17 same-caller
+   * profile_in_use recovery only names registered sessions (an in-flight
+   * sessionId cannot be closed with browser_close yet), so in-flight owners
+   * keep the opaque text.
+   */
+  sessionOwner(sessionId: string): { exclaveId: string; hubSessionId: string } | undefined;
   /** Marks an in-flight open cancelled so its next checkpoint throws session_terminated. */
   cancelInFlightOpen(sessionId: string): void;
 }
@@ -138,6 +151,39 @@ export class BrowserProfileCoordinator {
     return this.activeProfileIds.has(profileId);
   }
 
+  /**
+   * 0.9.17: builds the profile_in_use error for a locked profile. When the
+   * lock is held by a REGISTERED session owned by the same (exclaveId,
+   * hubSessionId) caller — the same ownership predicate as
+   * BrowserService.getForCaller — the error names that session id (message
+   * + structured details.sessionId) so the caller can recover a lost
+   * sessionId instead of waiting out the idle timeout. Every other owner
+   * (different hub session/exclave, unknown id, in-flight open) keeps the
+   * opaque catalog text with no sessionId in message or details — foreign
+   * sessions never leak.
+   */
+  private profileInUseError(
+    profileId: string,
+    caller: { exclaveId: string; hubSessionId: string },
+  ): BrowserServiceError {
+    const ownerSessionId = this.activeProfileIds.get(profileId);
+    if (ownerSessionId !== undefined) {
+      const owner = this.deps.sessions.sessionOwner(ownerSessionId);
+      if (
+        owner !== undefined &&
+        owner.exclaveId === caller.exclaveId &&
+        owner.hubSessionId === caller.hubSessionId
+      ) {
+        return new BrowserServiceError(
+          "profile_in_use",
+          browserProfileInUseOwnedMessage(ownerSessionId),
+          { sessionId: ownerSessionId },
+        );
+      }
+    }
+    return new BrowserServiceError("profile_in_use", BROWSER_ERROR_MESSAGES.profile_in_use);
+  }
+
   /** Whether a profile id carries a revocation tombstone (round-4 finding 3). */
   isRevoked(profileId: string): boolean {
     return this.revokedProfileIds.has(profileId);
@@ -168,12 +214,12 @@ export class BrowserProfileCoordinator {
    * window). Without a registry it defers — resolveProfileForOpen answers
    * profile_storage_disabled.
    */
-  assertProfileNotInUse(exclaveId: string, name: string): void {
+  assertProfileNotInUse(exclaveId: string, hubSessionId: string, name: string): void {
     const db = this.deps.db;
     if (!db) return;
     const existing = findProfileByName(db, exclaveId, name);
     if (existing !== null && this.isProfileLocked(existing.id)) {
-      throw new BrowserServiceError("profile_in_use", BROWSER_ERROR_MESSAGES.profile_in_use);
+      throw this.profileInUseError(existing.id, { exclaveId, hubSessionId });
     }
   }
 
@@ -185,11 +231,13 @@ export class BrowserProfileCoordinator {
    * refreshed here — an existing row's TTL refreshes only after the open
    * actually succeeds (open()), so a failed open of a corrupt profile cannot
    * keep it alive across retries. Throws profile_storage_disabled (no db),
-   * profile_in_use (lock held) or profile_quota_exceeded (per-exclave cap
-   * reached).
+   * profile_in_use (lock held — 0.9.17: naming the owning sessionId when it
+   * belongs to the same (exclaveId, hubSessionId) caller, opaque otherwise)
+   * or profile_quota_exceeded (per-exclave cap reached).
    */
   resolveProfileForOpen(
     exclaveId: string,
+    hubSessionId: string,
     name: string,
     sessionId: string,
   ): { id: string; name: string; createdHere: boolean } {
@@ -205,7 +253,7 @@ export class BrowserProfileCoordinator {
     const existing = findProfileByName(db, exclaveId, name);
     if (existing !== null) {
       if (this.isProfileLocked(existing.id)) {
-        throw new BrowserServiceError("profile_in_use", BROWSER_ERROR_MESSAGES.profile_in_use);
+        throw this.profileInUseError(existing.id, { exclaveId, hubSessionId });
       }
       if (existing.expires_at > now) {
         this.claimProfileLock(existing.id, sessionId);
@@ -372,9 +420,11 @@ export class BrowserProfileCoordinator {
    * session_terminated and its catch releases the reservation/lock cleanly),
    * a best-effort navigator close cancels the launch promptly, and the
    * profile row + bytes are deleted. A profile locked by a REGISTERED active
-   * session still answers profile_in_use.
+   * session still answers profile_in_use — 0.9.17: naming the owning
+   * sessionId when that session belongs to the same (exclaveId, hubSessionId)
+   * caller (see profileInUseError), opaque otherwise.
    */
-  deleteProfile(exclaveId: string, name: string): void {
+  deleteProfile(exclaveId: string, hubSessionId: string, name: string): void {
     const db = this.deps.db;
     if (!db) {
       throw new BrowserServiceError(
@@ -411,8 +461,9 @@ export class BrowserProfileCoordinator {
           .closeSession(ownerSessionId, { saveProfile: false })
           .catch(() => {});
       } else {
-        // Registered active session: the delete must fail.
-        throw new BrowserServiceError("profile_in_use", BROWSER_ERROR_MESSAGES.profile_in_use);
+        // Registered active session: the delete must fail (0.9.17: with the
+        // owning sessionId when it belongs to this same caller).
+        throw this.profileInUseError(row.id, { exclaveId, hubSessionId });
       }
     }
     this.deleteProfileRow(row.id);
