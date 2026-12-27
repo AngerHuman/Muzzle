@@ -446,7 +446,7 @@ export const BROWSER_SESSION_MEMORY_BYTES = 2 * 1024 * 1024 * 1024;
  */
 export const BROWSER_RUNTIME_HEADROOM_BYTES = 2 * 1024 * 1024 * 1024;
 /** Default global cap on concurrent browser sessions (`MUZZLE_BROWSER_MAX_SESSIONS`). */
-export const DEFAULT_BROWSER_MAX_SESSIONS = 2;
+export const DEFAULT_BROWSER_MAX_SESSIONS = 3;
 /** Navigator `/dev/shm` size: Firefox's default 64m causes tab crashes. */
 export const BROWSER_SHM_SIZE_BYTES = 1024 * 1024 * 1024;
 /** Navigator PID cap: bounds process count (Firefox spawns many; fork-bomb guard). */
@@ -456,7 +456,7 @@ export const BROWSER_PIDS_LIMIT = 512;
  * Derives the navigator container `mem_limit` (in bytes) from the global
  * browser session cap using the documented formula:
  *   worst-case 2 GB per session x cap + 2 GB runtime headroom.
- * Default cap 2 => 6 GB; cap 3 => 8 GB. Operators raising
+ * Default cap 3 => 8 GB; cap 4 => 10 GB. Operators raising
  * `MUZZLE_BROWSER_MAX_SESSIONS` MUST raise the compose `mem_limit`
  * accordingly (or set `MUZZLE_NAVIGATOR_MEM_LIMIT` explicitly) or the
  * kernel OOM-kills the navigator and every session at once.

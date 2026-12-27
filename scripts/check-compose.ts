@@ -10,12 +10,14 @@
  *      include the navigator service (the browser feature stays disabled
  *      on a plain `docker compose up`).
  *   1. Root docker-compose.yml, default env (browser profile):
- *      navigator mem_limit = 6g (cap 2 x 2 GB + 2 GB headroom),
- *      shm_size = 1gb, pids_limit = 512; Hub ports 8081/8443, ingress 9444;
+ *      navigator mem_limit = 8g (cap 3 x 2 GB + 2 GB headroom),
+ *      memswap_limit = mem_limit, shm_size = 1gb, pids_limit = 512;
+ *      Hub ports 8081/8443, ingress 9444;
  *      hardening: read_only, cap_drop ALL, no-new-privileges:true.
- *   2. Root compose with a raised session cap (cap 3 => mem_limit 8g):
- *      verifies the MUZZLE_NAVIGATOR_MEM_LIMIT override path and that the
- *      computed value matches navigatorMemoryBytes(3).
+ *   2. Root compose with a raised session cap (cap 4 => mem_limit 10g):
+ *      verifies the MUZZLE_NAVIGATOR_MEM_LIMIT override path, that the
+ *      computed value matches navigatorMemoryBytes(4), and that
+ *      memswap_limit tracks mem_limit.
  *   3. Root + e2e/browser/compose.override.yml with the e2e env from
  *      e2e/browser/stack.ts: published ports 18081/18443/19444, in-container
  *      targets unchanged (8081/8443/9444), memory/PID/SHM limits unchanged.
@@ -58,6 +60,7 @@ interface ComposePort {
 
 interface ComposeService {
   mem_limit?: string;
+  memswap_limit?: string;
   shm_size?: string;
   pids_limit?: number;
   ports?: ComposePort[];
@@ -225,6 +228,14 @@ function checkDefault(): void {
     formatDockerMemory(parseDockerMemory(nav.mem_limit)),
     formatDockerMemory(expectedMemBytes),
   );
+  // 0.9.17: swap is capped at the memory limit (memswap_limit == mem_limit)
+  // so a heavy spike OOM-kills the navigator cleanly instead of swap
+  // thrashing the host disk.
+  check(
+    "navigator memswap_limit equals mem_limit",
+    parseDockerMemory(nav.memswap_limit),
+    parseDockerMemory(nav.mem_limit),
+  );
   check("navigator shm_size (bytes)", parseDockerMemory(nav.shm_size), BROWSER_SHM_SIZE_BYTES);
   check("navigator pids_limit", nav.pids_limit, BROWSER_PIDS_LIMIT);
 
@@ -255,9 +266,9 @@ function checkDefault(): void {
 // --- scenario 2: raised session cap --------------------------------------------------------------------------------
 
 function checkRaisedCap(): void {
-  section("Scenario 2: raised cap (MUZZLE_BROWSER_MAX_SESSIONS=3 => mem_limit 8g)");
+  section("Scenario 2: raised cap (MUZZLE_BROWSER_MAX_SESSIONS=4 => mem_limit 10g)");
 
-  const raisedCap = 3;
+  const raisedCap = 4;
   const expectedMemBytes = navigatorMemoryBytes(raisedCap);
   const expectedMemLimit = formatDockerMemory(expectedMemBytes);
 
@@ -276,8 +287,13 @@ function checkRaisedCap(): void {
   const nav = config.services.navigator;
   if (!nav) throw new CheckFailure("navigator service missing from rendered config");
 
-  check("computed mem_limit string", expectedMemLimit, "8g");
+  check("computed mem_limit string", expectedMemLimit, "10g");
   check("navigator mem_limit (bytes)", parseDockerMemory(nav.mem_limit), expectedMemBytes);
+  check(
+    "navigator memswap_limit equals mem_limit",
+    parseDockerMemory(nav.memswap_limit),
+    parseDockerMemory(nav.mem_limit),
+  );
   check("navigator shm_size (bytes)", parseDockerMemory(nav.shm_size), BROWSER_SHM_SIZE_BYTES);
   check("navigator pids_limit", nav.pids_limit, BROWSER_PIDS_LIMIT);
 }
@@ -323,6 +339,11 @@ function checkE2eOverlay(): void {
   // Memory/PID/SHM limits are unchanged by the overlay.
   const expectedMemBytes = navigatorMemoryBytes(DEFAULT_BROWSER_MAX_SESSIONS);
   check("navigator mem_limit (bytes, e2e)", parseDockerMemory(nav.mem_limit), expectedMemBytes);
+  check(
+    "navigator memswap_limit equals mem_limit (e2e)",
+    parseDockerMemory(nav.memswap_limit),
+    parseDockerMemory(nav.mem_limit),
+  );
   check("navigator shm_size (bytes, e2e)", parseDockerMemory(nav.shm_size), BROWSER_SHM_SIZE_BYTES);
   check("navigator pids_limit (e2e)", nav.pids_limit, BROWSER_PIDS_LIMIT);
 

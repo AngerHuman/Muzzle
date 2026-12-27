@@ -319,13 +319,13 @@ tool. The token never appears in MCP responses, audit rows or logs.
 
 ## Session model and forced termination
 
-One browser session per exclave by default: `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`
-defaults to **1** and the global cap `MUZZLE_BROWSER_MAX_SESSIONS` to **2**,
-sized against the compose navigator `mem_limit` (default `6g`, override with
+Two browser sessions per exclave by default: `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`
+defaults to **2** and the global cap `MUZZLE_BROWSER_MAX_SESSIONS` to **3**,
+sized against the compose navigator `mem_limit` (default `8g`, override with
 `MUZZLE_NAVIGATOR_MEM_LIMIT`) using the shared formula in
 `@muzzle/protocol/vocabulary` (`navigatorMemoryBytes`): worst-case 2 GB per
-Camoucat+Firefox session x the cap + 2 GB runtime headroom — cap 2 => 6g,
-cap 3 => 8g — so the defaults cannot OOM-kill the navigator and every
+Camoucat+Firefox session x the cap + 2 GB runtime headroom — cap 3 => 8g,
+cap 4 => 10g — so the defaults cannot OOM-kill the navigator and every
 session at once. `scripts/check-compose.ts` (CI: `bun run check:compose`)
 asserts the rendered compose limits match this formula.
 
@@ -471,18 +471,18 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   restart — the exact runbook lives in `navigator/README.md`
   ("SPKI pin rotation runbook").
 - **Session caps**: configurable global (`MUZZLE_BROWSER_MAX_SESSIONS`,
-  default 2) and per-exclave (`..._PER_EXCLAVE`, default 1 — one browser
-  session per exclave) limits; beyond the cap, `browser.open` fails with
+  default 3) and per-exclave (`..._PER_EXCLAVE`, default 2 — two browser
+  sessions per exclave) limits; beyond the cap, `browser.open` fails with
   `rate_limited`. 0.9.8: the wire code stays `rate_limited`, but the frame
   `message` names the cap kind and the configured limit (e.g. "Per-exclave
-  browser session limit reached (1); another browser session is active on
+  browser session limit reached (2); another browser session is active on
   this exclave. Close it or retry after it finishes.", with structured
   `details.cap`/`details.limit`) so the agent can tell a busy session slot
   from ops-window throttling — which keeps the generic "Operation rate limit
   exceeded." text and its `retryAfterMs`. The cap texts never name another
   session's id, profile, page or content. The defaults are sized so they
-  cannot OOM the compose navigator `mem_limit` (default `6g`): worst-case
-  budget 2 GB per Camoucat+Firefox session x the global cap 2 + 2 GB runtime
+  cannot OOM the compose navigator `mem_limit` (default `8g`): worst-case
+  budget 2 GB per Camoucat+Firefox session x the global cap 3 + 2 GB runtime
   headroom, per the shared `navigatorMemoryBytes` formula in
   `@muzzle/protocol/vocabulary`). Operators raising the caps MUST raise
   `mem_limit` accordingly — set `MUZZLE_NAVIGATOR_MEM_LIMIT` to the computed
@@ -561,13 +561,16 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   check closed.
 - **Container hardening**: `shm_size` (default `1gb`, override
   `MUZZLE_NAVIGATOR_SHM_SIZE` — Firefox breaks with the 64m default),
-  `mem_limit` (default `6g`, override `MUZZLE_NAVIGATOR_MEM_LIMIT` — derived
+  `mem_limit` (default `8g`, override `MUZZLE_NAVIGATOR_MEM_LIMIT` — derived
   from `MUZZLE_BROWSER_MAX_SESSIONS` via the shared `navigatorMemoryBytes`
-  formula: cap x 2 GB + 2 GB headroom), `pids_limit` (default `512`, override
-  `MUZZLE_NAVIGATOR_PIDS_LIMIT`), `cap_drop: ALL` (only NET_ADMIN survives
-  for the entrypoint), `security_opt: no-new-privileges`, `read_only: true`
-  on the navigator service. The defaults and the formula are enforced in CI
-  by `scripts/check-compose.ts` (`bun run check:compose`).
+  formula: cap x 2 GB + 2 GB headroom), `memswap_limit` (same value as
+  `mem_limit` — swap capped at the memory limit so a heavy spike OOM-kills
+  the navigator cleanly instead of thrashing the host disk), `pids_limit`
+  (default `512`, override `MUZZLE_NAVIGATOR_PIDS_LIMIT`), `cap_drop: ALL`
+  (only NET_ADMIN survives for the entrypoint), `security_opt:
+  no-new-privileges`, `read_only: true` on the navigator service. The
+  defaults and the formula are enforced in CI by `scripts/check-compose.ts`
+  (`bun run check:compose`).
 - **Read-only cache/fpgen mounts**: the Camoucat cache and fpgen
   model are mounted `:ro` (kernel-enforced EROFS). Writable runtime paths
   (fontconfig cache, temp profiles, browser home, wrapper runtime dir, secure
