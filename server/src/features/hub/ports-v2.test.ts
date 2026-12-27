@@ -23,6 +23,7 @@ import type {
 } from "@muzzle/tunnel";
 import { MESSAGE_TYPE } from "@muzzle/tunnel";
 import type { HubAuthPort, PeerIdentity } from "@muzzle/tunnel/hub";
+import { OP_REQUEST_MAX_BYTES } from "@muzzle/wire";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import type { OpAuditPolicy, OpAuditTeardownContext, OpOutcome } from "../../core/ops";
@@ -394,7 +395,10 @@ describe("onHello", () => {
     expect(welcome.trustEpoch).toBe(0);
     expect(welcome.resume).toBe(false);
     expect(welcome.limits).toEqual({
-      maxBody: rig.config.opsFrameBytes,
+      // The welcome advertises the REQUEST clamp of the config knob (the Op
+      // wire cap), not the raw knob value — the knob defaults to the larger
+      // OpResult cap (256 KiB) and the request direction clamps to 128 KiB.
+      maxBody: Math.min(rig.config.opsFrameBytes, OP_REQUEST_MAX_BYTES),
       maxInflight: rig.config.opsMaxConcurrent,
       opsPerWindow: rig.config.opsLimit,
       windowMs: rig.config.opsWindowMs,
@@ -421,10 +425,11 @@ describe("onHello", () => {
     expect(first.welcome.serverNonce).not.toBe(second.welcome.serverNonce);
   });
 
-  test("a configured maxBody above the wire cap is clamped in the welcome", async () => {
-    // 256 KiB of config cannot ride the wire: `Op`'s codec cap is 128 KiB,
-    // so the welcome must advertise the cap, not the lie.
-    const rig = makeRig({ opsFrameBytes: 256 * 1024 });
+  test("a configured maxBody above the wire caps is clamped in the welcome", async () => {
+    // 512 KiB of config cannot ride the wire: the `Op` REQUEST codec cap is
+    // 128 KiB (and the OpResult cap 256 KiB), so the welcome must advertise
+    // the request cap, not the lie.
+    const rig = makeRig({ opsFrameBytes: 512 * 1024 });
 
     const decision = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
     expect(decision.ok).toBe(true);
