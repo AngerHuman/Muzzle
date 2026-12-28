@@ -512,7 +512,9 @@ function buildMethods(
                   ...(result.snapshotOmitted !== undefined
                     ? { omitted: result.snapshotOmitted }
                     : {}),
-                  ...(snapshotRequested ? { modeEffective: snapshotMode ?? "full" } : {}),
+                  ...(snapshotRequested
+                    ? { modeEffective: result.snapshotModeEffective ?? snapshotMode ?? "full" }
+                    : {}),
                   delivery: "inline",
                 }
               : undefined,
@@ -623,7 +625,9 @@ function buildMethods(
                   ...(result.snapshotOmitted !== undefined
                     ? { omitted: result.snapshotOmitted }
                     : {}),
-                  ...(snapshotRequested ? { modeEffective: snapshotMode ?? "full" } : {}),
+                  ...(snapshotRequested
+                    ? { modeEffective: result.snapshotModeEffective ?? snapshotMode ?? "full" }
+                    : {}),
                   delivery: "inline",
                 }
               : undefined,
@@ -673,7 +677,7 @@ function buildMethods(
         outcome.audit = new BrowserResultObservation({
           attached: true,
           bytes: Buffer.byteLength(result.snapshot, "utf8"),
-          modeEffective: params.value.mode ?? "full",
+          modeEffective: result.modeEffective ?? params.value.mode ?? "full",
           delivery: "standalone",
         });
         return outcome;
@@ -834,7 +838,9 @@ function buildMethods(
                   ...(result.snapshotOmitted !== undefined
                     ? { omitted: result.snapshotOmitted }
                     : {}),
-                  ...(snapshotRequested ? { modeEffective: snapshotMode ?? "full" } : {}),
+                  ...(snapshotRequested
+                    ? { modeEffective: result.snapshotModeEffective ?? snapshotMode ?? "full" }
+                    : {}),
                   delivery: "inline",
                 }
               : undefined,

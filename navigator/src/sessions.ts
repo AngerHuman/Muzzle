@@ -655,6 +655,15 @@ export interface Session {
    */
   lastScreenshotSha256: string | null;
   /**
+   * 0.9.21: RAM-only previous compacted snapshot for mode="diff" (<= 256 KiB
+   * UTF-8). Never persisted, never logged, never shared across sessions or
+   * origins. Cleared on navigate/reload (before the navigation runs), popup
+   * adoption, teardown and snapshot_blocked_sensitive; a URL-scope mismatch
+   * at diff time is treated as no baseline (compact fallback) and the slot is
+   * overwritten with the new page's baseline.
+   */
+  lastSnapshotBaseline: SnapshotBaseline | null;
+  /**
    * Grant-expiry close timer. At expiry the navigator session is closed
    * (ingress revoke + browser teardown).
    */
@@ -1168,6 +1177,13 @@ export interface NavigateResult extends InlineScreenshotResultFields {
    */
   snapshotOmitted?: string;
   /**
+   * 0.9.21: the effective mode of the included snapshot — "diff" when a diff
+   * was emitted, "compact" when a requested "diff" fell back (no baseline,
+   * URL change, size ratio, budget), otherwise the requested mode. Present
+   * only when a snapshot rode the result.
+   */
+  snapshotModeEffective?: BrowserSnapshotMode;
+  /**
    * Present when the navigation triggered a browser file download (the
    * response was an attachment, so goto rejected with "Download is starting"
    * — treated as a SUCCESSFUL navigation; the page stays on its previous
@@ -1448,10 +1464,56 @@ export function redactSnapshotValues(snapshot: string): string {
  * non-blank page fails with snapshot_not_settled instead of a silent
  * {snapshot:""} success.
  */
+/**
+ * 0.9.21: the per-session diff baseline — the previous COMPACTED,
+ * already-redacted snapshot text plus the URL scope it was captured under.
+ * RAM-only (Session.lastSnapshotBaseline), never persisted, never logged.
+ */
+export interface SnapshotBaseline {
+  /** Compacted, already-redacted snapshot text (<= MAX_SNAPSHOT_BASELINE_BYTES UTF-8). */
+  text: string;
+  /** Origin + pathname + search (no fragment) of page.url() at capture time. */
+  urlScope: string;
+  /** UTF-8 byte length of `text`. */
+  bytes: number;
+}
+
+/** 0.9.21: hard cap for the RAM-only diff baseline (256 KiB UTF-8). */
+export const MAX_SNAPSHOT_BASELINE_BYTES = 256 * 1024;
+/**
+ * 0.9.21: auto-fallback ratio — a requested "diff" falls back to "compact"
+ * when the diff output would exceed this fraction of the compact output.
+ */
+export const SNAPSHOT_DIFF_FALLBACK_RATIO = 0.6;
+
+/**
+ * 0.9.21: the URL scope a diff baseline is valid under — origin + pathname +
+ * search, fragment stripped (a hash-only change keeps the same document, so
+ * the baseline stays valid; a path/query/origin change invalidates it).
+ * Unparseable URLs fall back to the fragment-stripped raw string.
+ */
+export function urlScopeOf(url: string): string {
+  try {
+    const parsed = new URL(url);
+    // Opaque origins (about:, data:) serialize as "null" — fall back to the
+    // fragment-stripped raw URL so the scope stays readable and distinct.
+    if (parsed.origin === "null") return url.split("#")[0] ?? url;
+    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url.split("#")[0] ?? url;
+  }
+}
+
 export interface SnapshotResult {
   snapshot: string;
   /** Challenge/interstitial state of the page (see challenge.ts). */
   challenge: ChallengeState;
+  /**
+   * 0.9.21: the effective snapshot mode — "diff" when a diff was emitted,
+   * "compact" when a requested "diff" fell back, otherwise the requested
+   * mode (the wire default "full" when omitted).
+   */
+  modeEffective?: BrowserSnapshotMode;
 }
 
 /**
@@ -1533,15 +1595,30 @@ export interface SnapshotCycleResult {
   text: string;
   /** The raw capture was empty — a transient document/render state. */
   rawEmpty: boolean;
+  /**
+   * 0.9.21: the challenge state aggregated from the fused pre-capture prep
+   * op of THIS cycle (challenge detection runs first inside the prep
+   * evaluate, on the real innerText) — runSnapshot uses it directly instead
+   * of a separate post-capture detectChallenge IPC round.
+   */
+  challenge: ChallengeState;
+  /**
+   * 0.9.21: the effective output mode of this cycle — "diff" when a diff was
+   * emitted, "compact" when a requested "diff" fell back, otherwise the
+   * requested mode ("full" when omitted).
+   */
+  modeEffective: BrowserSnapshotMode;
 }
 
 /** 0.9.2: optional snapshot compaction options (default "full" - unchanged). */
 export interface SnapshotOptions {
   /**
    * Snapshot mode: "full" (default, byte-identical to pre-0.9.2),
-   * "compact" or "interactive". Compaction runs navigator-side on the
-   * already-redacted snapshot, AFTER every security gate, and preserves
-   * eN/fNeN refs verbatim.
+   * "compact", "interactive" or "diff" (0.9.21 opt-in: only the lines
+   * changed since the session's previous compact snapshot, with automatic
+   * fallback to "compact" — see snapshot-diff.ts and snapshotCycle).
+   * Compaction runs navigator-side on the already-redacted snapshot, AFTER
+   * every security gate, and preserves eN/fNeN refs verbatim.
    */
   mode?: BrowserSnapshotMode;
   /** Optional depth cap (1..32, validated at the DTO); top-level = depth 1. */
@@ -2007,6 +2084,12 @@ export interface ActResult extends InlineScreenshotResultFields {
    * skipped (a snapshot problem never fails the action itself).
    */
   snapshotOmitted?: string;
+  /**
+   * 0.9.21: the effective mode of the included snapshot — "diff" when a diff
+   * was emitted, "compact" when a requested "diff" fell back, otherwise the
+   * requested mode. Present only when a snapshot rode the result.
+   */
+  snapshotModeEffective?: BrowserSnapshotMode;
   /**
    * Present when the action triggered a browser file download (single-action
    * mode: the download captured during the action; batch mode: the last one
@@ -3180,6 +3263,9 @@ export async function adoptPendingPopup(session: Session): Promise<boolean> {
   }
   if (next.isClosed()) return false;
   session.page = next;
+  // 0.9.21: the page switched to a popup — the previous page's diff baseline
+  // is invalid for the new page (fail-closed, zero cross-page leak).
+  session.lastSnapshotBaseline = null;
   // Cap the context's page count: close the oldest non-active pages.
   try {
     const pages = session.context.pages();

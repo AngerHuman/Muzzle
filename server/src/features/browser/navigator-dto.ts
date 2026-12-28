@@ -18,6 +18,8 @@
 
 import {
   BROWSER_ACT_ACTIONS,
+  BROWSER_SNAPSHOT_MODE_MESSAGE,
+  BROWSER_SNAPSHOT_MODES,
   type BrowserActAction,
   type BrowserAutoScreenshotMode,
   BrowserDragEndpointDto,
@@ -139,6 +141,14 @@ export interface NavigatorNavigateResult extends NavigatorInlineScreenshotFields
    */
   snapshotOmitted?: string;
   /**
+   * 0.9.21: the EFFECTIVE mode of the included snapshot — "diff" when a
+   * diff was emitted, "compact" when a requested diff fell back (no usable
+   * baseline or the diff would exceed the size budget), otherwise the
+   * requested mode. Optional for version skew (an older navigator never
+   * sends it); the Hub records the effective mode in the audit observation.
+   */
+  snapshotModeEffective?: BrowserSnapshotMode;
+  /**
    * Navigator file download support: when the navigation triggered a file
    * download, its metadata-only descriptor (never bytes). The exclave
    * fetches the bytes separately over the direct :9444 media path.
@@ -171,6 +181,13 @@ export interface NavigatorActResult extends NavigatorInlineScreenshotFields {
   snapshot?: string;
   /** SpeedUp Phase 2 (includeSnapshot opt-in): structured omission reason. */
   snapshotOmitted?: string;
+  /**
+   * 0.9.21: the EFFECTIVE mode of the included snapshot — "diff" when a
+   * diff was emitted, "compact" when a requested diff fell back, otherwise
+   * the requested mode. Optional for version skew (an older navigator never
+   * sends it); the Hub records the effective mode in the audit observation.
+   */
+  snapshotModeEffective?: BrowserSnapshotMode;
   /**
    * Navigator file download support: when the action triggered a file
    * download, its metadata-only descriptor (never bytes).
@@ -428,6 +445,15 @@ export class NavigatorNavigateAnswerDto extends Validator {
   @IsOptional()
   snapshotOmitted?: string;
 
+  // 0.9.21: the EFFECTIVE snapshot mode ("diff" when a diff was emitted,
+  // "compact" when a requested diff fell back, otherwise the requested
+  // mode) — optional for version skew; when present it must be a
+  // well-formed mode.
+  @IsIn(BROWSER_SNAPSHOT_MODES, BROWSER_SNAPSHOT_MODE_MESSAGE)
+  @IsString()
+  @IsOptional()
+  snapshotModeEffective?: BrowserSnapshotMode;
+
   // 0.9.3 inline screenshot: optional for version skew; mutually exclusive
   // with screenshotOmitted/screenshotUnchanged by the navigator's contract.
   @ValidateNested()
@@ -472,6 +498,15 @@ export class NavigatorSnapshotAnswerDto extends Validator {
 
   @IsString()
   snapshot: string;
+
+  // 0.9.21: the EFFECTIVE mode of the returned snapshot ("diff" when a diff
+  // was emitted, "compact" when a requested diff fell back, otherwise the
+  // requested mode) — optional for version skew; when present it must be a
+  // well-formed mode.
+  @IsIn(BROWSER_SNAPSHOT_MODES, BROWSER_SNAPSHOT_MODE_MESSAGE)
+  @IsString()
+  @IsOptional()
+  modeEffective?: BrowserSnapshotMode;
 }
 
 export class NavigatorUrlAnswerDto extends Validator {
@@ -532,6 +567,15 @@ export class NavigatorActAnswerDto extends Validator {
   @IsString()
   @IsOptional()
   snapshotOmitted?: string;
+
+  // 0.9.21: the EFFECTIVE snapshot mode ("diff" when a diff was emitted,
+  // "compact" when a requested diff fell back, otherwise the requested
+  // mode) — optional for version skew; when present it must be a
+  // well-formed mode.
+  @IsIn(BROWSER_SNAPSHOT_MODES, BROWSER_SNAPSHOT_MODE_MESSAGE)
+  @IsString()
+  @IsOptional()
+  snapshotModeEffective?: BrowserSnapshotMode;
 
   // 0.9.3 inline screenshot: optional for version skew.
   @ValidateNested()

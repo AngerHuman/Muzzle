@@ -148,8 +148,30 @@ const reloadSpec = (overrides: Partial<TicketPageSpec> = {}): TicketPageSpec => 
   ...overrides,
 });
 
+// ---------------------------------------------------------------------------
+// 0.9.21 fused snapshot cycle: the prep phase identity-compares every frame
+// against page.mainFrame() to set isMainFrame on the fused prep request. The
+// shared fake-browser harness predates that call, so each fake page gets a
+// mainFrame() returning the same cached wrapper page.frames()[0] yields
+// (frame wrappers are cached per frame, so the identity comparison holds).
+// Defensive no-op once the harness grows its own mainFrame.
+// ---------------------------------------------------------------------------
+function patchMainFrame(page: unknown): void {
+  const p = page as { mainFrame?: unknown; frames: () => unknown[] };
+  if (typeof p.mainFrame !== "function") {
+    p.mainFrame = () => p.frames()[0];
+  }
+}
+
 const makeSession = async (pageSpec: TicketPageSpec) => {
   const harness = makeHarness(pageSpec);
+  patchMainFrame(harness.mainPage.page);
+  const openPopup = harness.openPopup;
+  harness.openPopup = (popupSpec: TicketPageSpec) => {
+    const popupRt = openPopup(popupSpec);
+    patchMainFrame(popupRt.page);
+    return popupRt;
+  };
   configureBrowserLaunch({ launcher: async () => harness.browser });
   await openSession(openInput());
   return harness;

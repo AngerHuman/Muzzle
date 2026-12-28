@@ -408,6 +408,10 @@ function makeRound2Browser(spec: Round2Spec): { browser: Browser; state: Round2S
   };
 
   const page = {
+    // 0.9.21: the fused prep phase identity-compares frame === page.mainFrame()
+    // to set isMainFrame — must return the SAME object identity that
+    // page.frames() lists (frames[0] is the main frame in every spec here).
+    mainFrame: () => frames[0]?.wrapper,
     frames: () => attachedFrames().map((rt) => rt.wrapper),
     locator: (selector: string) => {
       if (selector.startsWith("aria-ref=")) {

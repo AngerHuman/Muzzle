@@ -81,6 +81,18 @@ describe("BrowserResultObservation metadata shape (0.9.13)", () => {
   test("an empty observation merges nothing", () => {
     expect(new BrowserResultObservation().metadata()).toEqual({});
   });
+
+  test("a 0.9.21 diff modeEffective rides the observation metadata unchanged", () => {
+    const observation = new BrowserResultObservation({
+      attached: true,
+      bytes: 42,
+      modeEffective: "diff",
+      delivery: "inline",
+    });
+    expect(observation.metadata()).toEqual({
+      snapshot: { attached: true, bytes: 42, modeEffective: "diff", delivery: "inline" },
+    });
+  });
 });
 
 describe("browser.navigate audit rows (0.9.13)", () => {

@@ -67,7 +67,7 @@ export const CHALLENGE_CLEAN: ChallengeState = { detected: false, kind: null };
 export const CHALLENGE_UNVERIFIABLE: ChallengeState = { detected: true, kind: null };
 
 /** Kind priority when several frames match different kinds. */
-const KIND_PRIORITY: ChallengeKind[] = ["cloudflare", "anubis", "generic"];
+export const KIND_PRIORITY: ChallengeKind[] = ["cloudflare", "anubis", "generic"];
 
 /**
  * The in-page half of challenge detection, executed via frame.evaluate in

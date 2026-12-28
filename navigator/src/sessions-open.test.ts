@@ -23,7 +23,7 @@ import vm from "node:vm";
 import type { Browser, BrowserContext, Download, Page } from "playwright-core";
 import { errors as playwrightErrors } from "playwright-core";
 import { ArtifactStore } from "./artifact-store";
-import type { EditableContentRequest } from "./editable-content";
+import type { SnapshotPrepRequest, SnapshotPrepResult } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
 import { ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
@@ -36,6 +36,7 @@ import {
   snapshotByteLimit,
   UnknownSessionError,
 } from "./sessions";
+import { compactSnapshot } from "./snapshot-compact";
 
 // ---------------------------------------------------------------------------
 // SessionService wiring (ticket 6f274): the stateful session operations are
@@ -155,8 +156,8 @@ interface FakeBrowserControls {
 
 interface FakeBrowserOptions {
   /**
-   * Replace the frame's evaluate (default: answers false, i.e. "no editable
-   * content" — the shape the old guard expected). Receives the in-page
+   * Replace the frame's evaluate (default: a clean-page answer dispatching on
+   * the request op — see defaultFrameEvaluate). Receives the in-page
    * function and its argument, like Playwright's frame.evaluate.
    */
   frameEvaluate?: (fn: (arg: unknown) => unknown, arg: unknown) => Promise<unknown>;
@@ -164,28 +165,102 @@ interface FakeBrowserOptions {
   ariaSnapshot?: () => Promise<string>;
   /**
    * Replace the frame's locator (default: an empty object). Used by the
-   * capturability probe (frame.locator("body,frameset").ariaSnapshot) when
+   * capturability probe (frame.locator(":root").ariaSnapshot) when
    * a frame's evaluate persistently fails.
    */
   frameLocator?: (selector: string) => unknown;
+  /** Observe the selector of every page.locator(...) call (the capture root). */
+  onPageLocator?: (selector: string) => void;
+  /**
+   * 0.9.21 diff tests: a mutable page URL (simulates an SPA route change
+   * without a navigate) and a goto stub for the navigate path.
+   */
+  pageUrl?: () => string;
+}
+
+/**
+ * The default frame evaluate (0.9.21): dispatches on the request op.
+ * - "prep" (the fused snapshot prep): a CLEAN page — no editable elements,
+ *   nothing cleared/hidden, no stash, no challenge; the main frame reports
+ *   the "body" capture root.
+ * - "scan" / "verifyHidden": nothing found.
+ * - "restore" / "restoreHidden": nothing to restore.
+ * - anything else (reveal scans carry no op field, detectChallengeInPage is
+ *   called with no argument, ...): the historical default answer `false`.
+ */
+function defaultFrameEvaluate(_fn: (arg: unknown) => unknown, arg: unknown): Promise<unknown> {
+  const request = arg as { op?: string; isMainFrame?: boolean } | undefined;
+  const op = request?.op;
+  if (op === "prep") {
+    const result: SnapshotPrepResult = {
+      cleared: 0,
+      hidden: 0,
+      editableElementsFound: 0,
+      stashed: false,
+      challengeKind: null,
+      ...(request?.isMainFrame === true ? { rootSelector: "body" as const } : {}),
+    };
+    return Promise.resolve(result);
+  }
+  if (op === "scan" || op === "verifyHidden") return Promise.resolve({ found: false });
+  if (op === "restore" || op === "restoreHidden") {
+    return Promise.resolve({ restored: 0, skipped: 0 });
+  }
+  return Promise.resolve(false);
+}
+
+/**
+ * The request shape every snapshot-path frame.evaluate receives (0.9.21):
+ * the fused prep request or a classic editable-content op request.
+ */
+interface AnyFrameOpRequest {
+  op: string;
+  tier?: "clear" | "hide";
+  isMainFrame?: boolean;
+  stashKey?: string;
+}
+
+/**
+ * A canned 0.9.21 prep result for a frame holding ONE non-empty editable
+ * region: the clear tier empties it (cleared 1), the hide tier hides it
+ * (hidden 1); both write a stash, so the phase-3 scan and the phase-4
+ * restore still run.
+ */
+function preppedEditableResult(tier: "clear" | "hide", isMainFrame: boolean): SnapshotPrepResult {
+  return {
+    cleared: tier === "clear" ? 1 : 0,
+    hidden: tier === "hide" ? 1 : 0,
+    editableElementsFound: 1,
+    stashed: true,
+    challengeKind: null,
+    ...(isMainFrame ? { rootSelector: "body" as const } : {}),
+  };
 }
 
 function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOptions = {}): Browser {
   const frame = {
-    evaluate: options.frameEvaluate ?? (async () => false), // no contenteditable content
+    evaluate: options.frameEvaluate ?? defaultFrameEvaluate,
     url: () => "https://example.com/",
     locator: options.frameLocator ?? (() => ({})),
   };
   const page = {
     frames: () => [frame],
-    locator: () => ({
-      ariaSnapshot: options.ariaSnapshot ?? (async () => controls.snapshotText),
-    }),
+    // 0.9.21: the fused prep phase identity-compares frame === page.mainFrame()
+    // to set isMainFrame — must return the SAME object identity frames() lists.
+    mainFrame: () => frame,
+    locator: (selector: string) => {
+      options.onPageLocator?.(selector);
+      return {
+        ariaSnapshot: options.ariaSnapshot ?? (async () => controls.snapshotText),
+      };
+    },
     screenshot: async () => Buffer.alloc(controls.screenshotBytes, 0xab),
     viewportSize: () => ({ width: 1280, height: 720 }),
     setViewportSize: async () => {},
-    url: () => "https://example.com/",
+    url: () => (options.pageUrl !== undefined ? options.pageUrl() : "https://example.com/"),
     title: async () => "Fake",
+    // 0.9.21 diff tests: a no-op goto so the navigate path can run.
+    goto: async () => null,
   } as unknown as Page;
   const context = {
     newPage: async () => page,
@@ -1241,7 +1316,7 @@ describe("snapshot editable-content handling", () => {
     };
   }
 
-  test("snapshot runs clear → capture → scan → restore around the capture", async () => {
+  test("snapshot runs prep → capture → scan → restore around the capture", async () => {
     const ops: string[] = [];
     let capturedAfterClear = false;
     let capturedBeforeRestore = false;
@@ -1249,14 +1324,18 @@ describe("snapshot editable-content handling", () => {
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
-            const request = arg as EditableContentRequest;
+            const request = arg as AnyFrameOpRequest;
             ops.push(request.op);
-            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "prep") {
+              // 0.9.21 fused prep: one non-empty editable region, cleared by
+              // the prep itself (main frame reports the "body" capture root).
+              return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+            }
             if (request.op === "scan") return { found: false };
             return { restored: 1, skipped: 0 };
           },
           ariaSnapshot: async () => {
-            capturedAfterClear = ops.includes("clear");
+            capturedAfterClear = ops.includes("prep");
             capturedBeforeRestore = !ops.includes("restore");
             return '- textbox "Password" [ref=e2]: s3cret';
           },
@@ -1265,7 +1344,7 @@ describe("snapshot editable-content handling", () => {
     await openSession(openInput());
     try {
       const { snapshot: out } = await snapshot(SESSION);
-      expect(ops).toEqual(["clear", "scan", "restore"]);
+      expect(ops).toEqual(["prep", "scan", "restore"]);
       expect(capturedAfterClear).toBe(true);
       expect(capturedBeforeRestore).toBe(true);
       // The string redactor still applies on top of the phase flow.
@@ -1276,16 +1355,16 @@ describe("snapshot editable-content handling", () => {
     }
   });
 
-  test("a clear failure on an attached committed frame refuses the snapshot (fail-closed)", async () => {
+  test("a prep failure on an attached committed frame refuses the snapshot (fail-closed)", async () => {
     const ops: string[] = [];
     let probeCalls = 0;
     configureBrowserLaunch({
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
-            const request = arg as EditableContentRequest;
+            const request = arg as AnyFrameOpRequest;
             ops.push(request.op);
-            // Evaluation error on clear.
+            // Evaluation error on the fused prep op.
             throw new Error("frame detached");
           },
           // The capturability probe must NOT run: the frame's URL is
@@ -1304,10 +1383,10 @@ describe("snapshot editable-content handling", () => {
         code: "snapshot_unredactable",
       });
       // Bounded retries on the transient-failure path (4 attempts per cycle,
-      // 3 cycles — round-2 churn tolerance), then the refusal. The clear
+      // 3 cycles — round-2 churn tolerance), then the refusal. The prep
       // never succeeded, so no stash exists and the restore phase does not
       // attempt the frame.
-      expect(ops).toEqual(Array(12).fill("clear"));
+      expect(ops).toEqual(Array(12).fill("prep"));
       expect(probeCalls).toBe(0);
       // The session survives the refusal (the op failed, the session did not).
       expect(sessionCount()).toBe(1);
@@ -1326,11 +1405,12 @@ describe("snapshot editable-content handling", () => {
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
-            const request = arg as EditableContentRequest;
+            const request = arg as AnyFrameOpRequest;
             ops.push(request.op);
-            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "prep") {
+              return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+            }
             if (request.op === "scan") return { found: true }; // reappeared mid-capture
-            if (request.op === "hide") return { hidden: 1 };
             if (request.op === "verifyHidden") return { found: true }; // still visible
             return { restored: 1, skipped: 0 };
           },
@@ -1344,16 +1424,16 @@ describe("snapshot editable-content handling", () => {
       // 3 clear-tier cycles, then one hidden-fallback cycle — each fully
       // restored in its finally.
       expect(ops).toEqual([
-        "clear",
+        "prep",
         "scan",
         "restore",
-        "clear",
+        "prep",
         "scan",
         "restore",
-        "clear",
+        "prep",
         "scan",
         "restore",
-        "hide",
+        "prep",
         "verifyHidden",
         "restoreHidden",
       ]);
@@ -1372,11 +1452,12 @@ describe("snapshot editable-content handling", () => {
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
-            const request = arg as EditableContentRequest;
+            const request = arg as AnyFrameOpRequest;
             ops.push(request.op);
-            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "prep") {
+              return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+            }
             if (request.op === "scan") return { found: true }; // re-dirtied every cycle
-            if (request.op === "hide") return { hidden: 1 };
             if (request.op === "verifyHidden") return { found: false }; // stayed hidden
             return { restored: 1, skipped: 0 };
           },
@@ -1387,16 +1468,16 @@ describe("snapshot editable-content handling", () => {
       const { snapshot: out } = await snapshot(SESSION);
       expect(out).toContain("Fake");
       expect(ops).toEqual([
-        "clear",
+        "prep",
         "scan",
         "restore",
-        "clear",
+        "prep",
         "scan",
         "restore",
-        "clear",
+        "prep",
         "scan",
         "restore",
-        "hide",
+        "prep",
         "verifyHidden",
         "restoreHidden",
       ]);
@@ -1411,9 +1492,13 @@ describe("snapshot editable-content handling", () => {
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
-            const request = arg as EditableContentRequest;
+            const request = arg as AnyFrameOpRequest;
+            if (request.op === "prep") {
+              // One non-empty editable region, cleared+stashed by the prep so
+              // the phase-4 restore runs (and fails) below.
+              return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+            }
             if (request.op === "restore") throw new Error("wedged frame");
-            if (request.op === "clear") return { cleared: 1 };
             return { found: false };
           },
         }),
@@ -1566,6 +1651,10 @@ describe("snapshot editable-content frame classification", () => {
         built
           .filter(({ spec }) => (spec.attached ? spec.attached() : true))
           .map(({ frame }) => frame),
+      // 0.9.21: the fused prep phase identity-compares frame === page.mainFrame()
+      // to set isMainFrame — must return the SAME object identity frames()
+      // lists (frames[0] is the main frame in every spec here).
+      mainFrame: () => built[0]?.frame,
       locator: () => ({
         ariaSnapshot: typeof capture === "string" ? async () => capture : capture,
       }),
@@ -1587,9 +1676,12 @@ describe("snapshot editable-content frame classification", () => {
     return {
       url,
       evaluate: async (_fn, arg) => {
-        const request = arg as EditableContentRequest;
+        const request = arg as AnyFrameOpRequest;
         ops.push(request.op);
-        if (request.op === "clear") return { cleared: 1 };
+        if (request.op === "prep") {
+          // One non-empty editable region, cleared+stashed by the fused prep.
+          return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+        }
         if (request.op === "scan") return { found: false };
         return { restored: 1, skipped: 0 };
       },
@@ -1608,7 +1700,7 @@ describe("snapshot editable-content frame classification", () => {
       url: "",
       probe: "fail",
       evaluate: async (_fn, arg) => {
-        wedgedOps.push((arg as EditableContentRequest).op);
+        wedgedOps.push((arg as AnyFrameOpRequest).op);
         throw new Error(
           "evaluate: Execution context was destroyed, most likely because of a navigation.",
         );
@@ -1621,23 +1713,23 @@ describe("snapshot editable-content frame classification", () => {
     try {
       const { snapshot: out } = await snapshot(SESSION);
       expect(out).toContain("Fake");
-      // Bounded retries on the wedged frame in the clear and scan phases
+      // Bounded retries on the wedged frame in the prep and scan phases
       // (4 attempts per phase — round-2 growing backoff), then skipped (not
       // refused). The wedged frame never received a stash, so the restore
       // phase does not touch it at all (no false-alarm log, no wedged-
       // evaluate block in the finally).
-      expect(wedgedOps.filter((op) => op === "clear")).toHaveLength(4);
+      expect(wedgedOps.filter((op) => op === "prep")).toHaveLength(4);
       expect(wedgedOps.filter((op) => op === "scan")).toHaveLength(4);
       expect(wedgedOps.filter((op) => op === "restore")).toHaveLength(0);
-      // The healthy frame ran the full clear → scan → restore cycle.
-      expect(mainOps).toEqual(["clear", "scan", "restore"]);
+      // The healthy frame ran the full prep → scan → restore cycle.
+      expect(mainOps).toEqual(["prep", "scan", "restore"]);
       expect(sessionCount()).toBe(1);
     } finally {
       await closeSession(SESSION);
     }
   });
 
-  test("a frame detached mid-op is skipped in the clear phase and the snapshot succeeds", async () => {
+  test("a frame detached mid-op is skipped in the prep phase and the snapshot succeeds", async () => {
     const mainOps: string[] = [];
     const detachedOps: string[] = [];
     // Present in the first page.frames() listing (so the op is attempted and
@@ -1647,7 +1739,7 @@ describe("snapshot editable-content frame classification", () => {
       url: "https://example.com/gone",
       attached: () => listings++ === 0,
       evaluate: async (_fn, arg) => {
-        detachedOps.push((arg as EditableContentRequest).op);
+        detachedOps.push((arg as AnyFrameOpRequest).op);
         throw new Error("frame detached");
       },
     };
@@ -1658,11 +1750,11 @@ describe("snapshot editable-content frame classification", () => {
     try {
       const { snapshot: out } = await snapshot(SESSION);
       expect(out).toContain("Fake");
-      expect(mainOps).toEqual(["clear", "scan", "restore"]);
-      // Clear phase skips the detached frame (4 bounded attempts first); it
-      // never received a stash, so the restore phase does not attempt it
+      expect(mainOps).toEqual(["prep", "scan", "restore"]);
+      // The prep phase skips the detached frame (4 bounded attempts first);
+      // it never received a stash, so the restore phase does not attempt it
       // either.
-      expect(detachedOps).toEqual(["clear", "clear", "clear", "clear"]);
+      expect(detachedOps).toEqual(["prep", "prep", "prep", "prep"]);
     } finally {
       await closeSession(SESSION);
     }
@@ -1680,7 +1772,7 @@ describe("snapshot editable-content frame classification", () => {
         probeCalls += 1;
       },
       evaluate: async (_fn, arg) => {
-        stuckOps.push((arg as EditableContentRequest).op);
+        stuckOps.push((arg as AnyFrameOpRequest).op);
         throw new Error("evaluate: Execution context was destroyed");
       },
     };
@@ -1692,8 +1784,8 @@ describe("snapshot editable-content frame classification", () => {
       await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
       expect(probeCalls).toBe(0); // short-circuited before the probe, every cycle
       // 4 attempts per cycle x 3 cycles (round-2 churn tolerance); no
-      // restore: the clear never succeeded, so no stash exists.
-      expect(stuckOps).toEqual(Array(12).fill("clear"));
+      // restore: the prep never succeeded, so no stash exists.
+      expect(stuckOps).toEqual(Array(12).fill("prep"));
       expect(sessionCount()).toBe(1); // refused, not tainted
     } finally {
       await closeSession(SESSION);
@@ -1745,9 +1837,12 @@ describe("snapshot editable-content frame classification", () => {
       url: "https://example.com/vanishing",
       attached: () => !detached,
       evaluate: async (_fn, arg) => {
-        const request = arg as EditableContentRequest;
+        const request = arg as AnyFrameOpRequest;
         frameOps.push(request.op);
-        if (request.op === "clear") return { cleared: 1 };
+        if (request.op === "prep") {
+          // One non-empty editable region, cleared+stashed by the fused prep.
+          return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+        }
         // Scan phase: the op fails and the frame detaches mid-scan.
         detached = true;
         throw new Error("frame detached");
@@ -1760,10 +1855,10 @@ describe("snapshot editable-content frame classification", () => {
     try {
       const { snapshot: out } = await snapshot(SESSION);
       expect(out).toContain("Fake");
-      // Cycle 1: clear, then 4 bounded scan attempts (the detach fires on
+      // Cycle 1: prep, then 4 bounded scan attempts (the detach fires on
       // the first) — refused. Cycle 2: the frame is absent from the fresh
       // listing, so it receives no further ops and the capture succeeds.
-      expect(frameOps).toEqual(["clear", "scan", "scan", "scan", "scan"]);
+      expect(frameOps).toEqual(["prep", "scan", "scan", "scan", "scan"]);
       expect(sessionCount()).toBe(1);
     } finally {
       await closeSession(SESSION);
@@ -1774,13 +1869,23 @@ describe("snapshot editable-content frame classification", () => {
     // Review fix: the succeeded-set is filled incrementally, so the finally's
     // restore refills the frames cleared so far even when a later frame
     // refuses the snapshot mid-clear.
+    //
+    // 0.9.21: the fused prep phase fills the caller's stashedFrames out-param
+    // incrementally during aggregation, BEFORE a rejection is thrown, and the
+    // cycle's try/finally wraps the prep call — so a prep-phase refusal still
+    // reaches the restore for every frame that prepped successfully (the
+    // pre-0.9.21 invariant: a refused cycle never leaves cleared content
+    // unrestored).
     const goodOps: string[] = [];
     const good: FakeFrameSpec = {
       url: "https://example.com/",
       evaluate: async (_fn, arg) => {
-        const request = arg as EditableContentRequest;
+        const request = arg as AnyFrameOpRequest;
         goodOps.push(request.op);
-        if (request.op === "clear") return { cleared: 1 };
+        if (request.op === "prep") {
+          // One non-empty editable region, cleared+stashed by the fused prep.
+          return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+        }
         if (request.op === "scan") return { found: false };
         return { restored: 1, skipped: 0 };
       },
@@ -1789,7 +1894,7 @@ describe("snapshot editable-content frame classification", () => {
     const bad: FakeFrameSpec = {
       url: "https://example.com/bad",
       evaluate: async (_fn, arg) => {
-        badOps.push((arg as EditableContentRequest).op);
+        badOps.push((arg as AnyFrameOpRequest).op);
         throw new Error("evaluate: Execution context was destroyed");
       },
     };
@@ -1799,11 +1904,11 @@ describe("snapshot editable-content frame classification", () => {
     await openSession(openInput());
     try {
       await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_unredactable" });
-      // The good frame was cleared, then the bad frame refused mid-clear:
-      // the finally still restored the good frame's stash — in every one of
-      // the 3 refused cycles (round-2 retry driver).
-      expect(goodOps).toEqual(["clear", "restore", "clear", "restore", "clear", "restore"]);
-      expect(badOps).toEqual(Array(12).fill("clear")); // no stash, no restore
+      // The good frame was cleared, then the bad frame refused mid-prep:
+      // the finally must still restore the good frame's stash — in every one
+      // of the 3 refused cycles (round-2 retry driver).
+      expect(goodOps).toEqual(["prep", "restore", "prep", "restore", "prep", "restore"]);
+      expect(badOps).toEqual(Array(12).fill("prep")); // no stash, no restore
       expect(sessionCount()).toBe(1);
     } finally {
       await closeSession(SESSION);
@@ -1845,13 +1950,17 @@ describe("snapshot editable-content frame classification", () => {
     const flaky: FakeFrameSpec = {
       url: "https://example.com/flaky",
       evaluate: async (_fn, arg) => {
-        const request = arg as EditableContentRequest;
+        const request = arg as AnyFrameOpRequest;
         ops.push(request.op);
         if (failures > 0) {
           failures -= 1;
           throw new Error("evaluate: Execution context was destroyed");
         }
-        if (request.op === "clear") return { cleared: 0 };
+        if (request.op === "prep") {
+          // One non-empty editable region, cleared+stashed by the fused prep
+          // (so the scan and restore still run around the capture).
+          return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+        }
         if (request.op === "scan") return { found: false };
         return { restored: 0, skipped: 0 };
       },
@@ -1863,8 +1972,8 @@ describe("snapshot editable-content frame classification", () => {
     try {
       const { snapshot: out } = await snapshot(SESSION);
       expect(out).toContain("Fake");
-      // clear failed twice then succeeded; scan and restore succeeded first try.
-      expect(ops).toEqual(["clear", "clear", "clear", "scan", "restore"]);
+      // prep failed twice then succeeded; scan and restore succeeded first try.
+      expect(ops).toEqual(["prep", "prep", "prep", "scan", "restore"]);
     } finally {
       await closeSession(SESSION);
     }
@@ -1875,7 +1984,7 @@ describe("snapshot editable-content frame classification", () => {
     const wedged: FakeFrameSpec = {
       url: "https://example.com/wedged",
       evaluate: async (_fn, arg) => {
-        ops.push((arg as EditableContentRequest).op);
+        ops.push((arg as AnyFrameOpRequest).op);
         // Simulates the withTimeout rejection (a wedged evaluate).
         throw new NavigatorError("snapshot timed out", "snapshot_timeout");
       },
@@ -1886,10 +1995,10 @@ describe("snapshot editable-content frame classification", () => {
     await openSession(openInput());
     try {
       await expect(snapshot(SESSION)).rejects.toMatchObject({ code: "snapshot_timeout" });
-      // The clear phase attempted the frame exactly once (no retry loop on
-      // timeouts); the clear never succeeded, so no stash exists and the
+      // The prep phase attempted the frame exactly once (no retry loop on
+      // timeouts); the prep never succeeded, so no stash exists and the
       // finally's restore does not attempt the frame at all.
-      expect(ops).toEqual(["clear"]);
+      expect(ops).toEqual(["prep"]);
     } finally {
       await closeSession(SESSION);
     }
@@ -3792,15 +3901,17 @@ describe("0.9.2 compact snapshot pipeline", () => {
     }
   });
 
-  test("the editable-content gates run identically in interactive mode (clear/capture/scan/restore + redaction)", async () => {
+  test("the editable-content gates run identically in interactive mode (prep/capture/scan/restore + redaction)", async () => {
     const ops: string[] = [];
     configureBrowserLaunch({
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
-            const request = arg as EditableContentRequest;
+            const request = arg as AnyFrameOpRequest;
             ops.push(request.op);
-            if (request.op === "clear") return { cleared: 1 };
+            if (request.op === "prep") {
+              return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
+            }
             if (request.op === "scan") return { found: false };
             return { restored: 1, skipped: 0 };
           },
@@ -3811,7 +3922,7 @@ describe("0.9.2 compact snapshot pipeline", () => {
     await openSession(openInput());
     try {
       const { snapshot: out } = await snapshot(SESSION, { mode: "interactive" });
-      expect(ops).toEqual(["clear", "scan", "restore"]);
+      expect(ops).toEqual(["prep", "scan", "restore"]);
       // Value redaction still applies; the static text is pruned by the mode.
       expect(out).not.toContain("s3cret");
       expect(out).toContain("[REDACTED]");
@@ -4066,5 +4177,501 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
     expect(options2.locale).toBe("de-DE");
     expect(options2.config).toEqual({ timezone: "Europe/Berlin" });
     await closeSession("bs_open-egress-id-2", { saveProfile: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.21 fused snapshot cycle — fast-path orchestration tests
+//
+// The fused prep (ONE frame.evaluate per frame merging the clear/hide op,
+// the main-frame root selector and the challenge detection) makes a provably
+// clean page cost exactly one evaluate per cycle: the phase-3 scan and the
+// phase-4 restore are skipped, and no separate root-selector or challenge
+// evaluate exists anymore. Every gate stays fail-closed: any editable element
+// (even an empty one), any armed injected password, or a frame that appears
+// in page.frames() only after the prep forces the full phase-3 scan.
+// ---------------------------------------------------------------------------
+
+describe("0.9.21 fused snapshot fast path", () => {
+  const SESSION = "bs_open-test-1";
+
+  function controls(overrides: Partial<FakeBrowserControls> = {}): FakeBrowserControls {
+    return {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: '- heading "Fake"',
+      screenshotBytes: 0,
+      ...overrides,
+    };
+  }
+
+  test("a clean page runs exactly ONE frame.evaluate per cycle (the fused prep) — no scan, no restore, no separate root-selector or challenge evaluate", async () => {
+    const evaluateCalls: Array<{ fn: string; arg: unknown }> = [];
+    const locatorSelectors: string[] = [];
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (fn, arg) => {
+            evaluateCalls.push({ fn: (fn as { name?: string }).name ?? "?", arg });
+            return defaultFrameEvaluate(fn, arg);
+          },
+          onPageLocator: (selector) => locatorSelectors.push(selector),
+        }),
+    });
+    await openSession(openInput());
+    try {
+      // Count only the snapshot cycle itself.
+      evaluateCalls.length = 0;
+      locatorSelectors.length = 0;
+      const result = await snapshot(SESSION);
+      expect(result.snapshot).toContain("Fake");
+      // Exactly one evaluate in the whole cycle: the fused prep op.
+      expect(evaluateCalls).toHaveLength(1);
+      const call = evaluateCalls[0];
+      if (call === undefined) throw new Error("no evaluate recorded");
+      expect(call.fn).toBe("snapshotPrepOp");
+      const request = call.arg as SnapshotPrepRequest;
+      expect(request.op).toBe("prep");
+      expect(request.tier).toBe("clear");
+      expect(request.isMainFrame).toBe(true);
+      // The capture root comes from the prep result — no separate
+      // root-selector evaluate exists anymore.
+      expect(locatorSelectors).toEqual(["body"]);
+      // The challenge state comes from the prep result (a clean page).
+      expect(result.challenge).toEqual({ detected: false, kind: null });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a prep reporting an EMPTY contenteditable (editableElementsFound 1, cleared 0, stashed false) still runs the phase-3 scan (fail-closed) but skips the restore", async () => {
+    const ops: string[] = [];
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as AnyFrameOpRequest;
+            ops.push(request.op);
+            if (request.op === "prep") {
+              // An EMPTY contenteditable: counted in editableElementsFound
+              // (an editor hydrated mid-capture would otherwise evade a
+              // cleared===0-only gate), but nothing to clear, no stash.
+              const prep: SnapshotPrepResult = {
+                cleared: 0,
+                hidden: 0,
+                editableElementsFound: 1,
+                stashed: false,
+                challengeKind: null,
+                rootSelector: "body",
+              };
+              return prep;
+            }
+            if (request.op === "scan") return { found: false };
+            return { restored: 0, skipped: 0 };
+          },
+        }),
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      // The empty editable forces the fail-closed scan; nothing was stashed,
+      // so the restore is skipped entirely.
+      expect(ops).toEqual(["prep", "scan"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an armed injected password runs the phase-3 scan even when the prep reports a clean page", async () => {
+    const PASSWORD = "s3cret-fast-path-pass";
+    const ops: string[] = [];
+    let revealScans = 0;
+    const filledValues: string[] = [];
+    // A fake ElementHandle for the generic password fill.
+    const handle = {
+      evaluate: async () => ({ tag: "input", type: "password", sameOriginWithTop: true }),
+      evaluateHandle: async () => ({ asElement: () => null, dispose: async () => {} }),
+      fill: async (value: string) => {
+        filledValues.push(value);
+      },
+      dispose: async () => {},
+    };
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          frameEvaluate: async (_fn, arg) => {
+            const request = arg as AnyFrameOpRequest & { passwords?: string[] };
+            if (Array.isArray(request.passwords)) {
+              // Reveal scan (pre/post capture) — nothing revealed.
+              revealScans += 1;
+              return { found: false };
+            }
+            ops.push(request.op);
+            if (request.op === "prep") {
+              // A clean page: nothing editable, nothing cleared, no stash.
+              const prep: SnapshotPrepResult = {
+                cleared: 0,
+                hidden: 0,
+                editableElementsFound: 0,
+                stashed: false,
+                challengeKind: null,
+                rootSelector: "body",
+              };
+              return prep;
+            }
+            if (request.op === "scan") return { found: false };
+            return { restored: 0, skipped: 0 };
+          },
+          // The generic fill resolves its candidates through frame.locator.
+          frameLocator: (selector: string) => ({
+            nth: (i: number) => ({
+              isVisible: async () => i === 0 && selector === 'input[type="password"]',
+              elementHandle: async () =>
+                i === 0 && selector === 'input[type="password"]' ? handle : null,
+            }),
+          }),
+        }),
+    });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      expect(fill.status).toBe("filled");
+      expect(filledValues).toEqual([PASSWORD]);
+      ops.length = 0;
+      revealScans = 0;
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      // The prep reports a clean page, but the armed password keeps the
+      // fail-closed phase-3 scan ON; nothing was stashed, so no restore.
+      expect(ops).toEqual(["prep", "scan"]);
+      // The independent reveal backstop still ran pre- and post-capture.
+      expect(revealScans).toBe(2);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a frame appearing in page.frames() only AFTER the prep (mid-capture iframe insertion) forces the phase-3 scan", async () => {
+    const mainOps: string[] = [];
+    const lateOps: string[] = [];
+    let lateAdded = false;
+    const mainFrame = {
+      evaluate: async (_fn: (arg: unknown) => unknown, arg: unknown) => {
+        const request = arg as AnyFrameOpRequest;
+        mainOps.push(request.op);
+        if (request.op === "prep") {
+          // A clean main frame: nothing editable, no stash.
+          const prep: SnapshotPrepResult = {
+            cleared: 0,
+            hidden: 0,
+            editableElementsFound: 0,
+            stashed: false,
+            challengeKind: null,
+            rootSelector: "body",
+          };
+          return prep;
+        }
+        if (request.op === "scan") return { found: false };
+        return { restored: 0, skipped: 0 };
+      },
+      url: () => "https://example.com/",
+      locator: () => ({}),
+    };
+    const lateFrame = {
+      evaluate: async (_fn: (arg: unknown) => unknown, arg: unknown) => {
+        const request = arg as AnyFrameOpRequest;
+        lateOps.push(request.op);
+        // The late frame was never prepped — the fail-closed scan covers it.
+        if (request.op === "scan") return { found: false };
+        return { restored: 0, skipped: 0 };
+      },
+      url: () => "https://example.com/late",
+      locator: () => ({}),
+    };
+    const page = {
+      frames: () => (lateAdded ? [mainFrame, lateFrame] : [mainFrame]),
+      mainFrame: () => mainFrame,
+      locator: () => ({
+        ariaSnapshot: async () => {
+          // The iframe is inserted DURING the capture window.
+          lateAdded = true;
+          return '- heading "Fake"';
+        },
+      }),
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+      screenshot: async () => Buffer.alloc(0),
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+    } as unknown as Page;
+    const context = {
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    configureBrowserLaunch({
+      launcher: async () =>
+        ({
+          newContext: async () => context,
+          close: async () => {},
+        }) as unknown as Browser,
+    });
+    await openSession(openInput());
+    try {
+      const { snapshot: out } = await snapshot(SESSION);
+      expect(out).toContain("Fake");
+      // The frame set grew during the capture, so the phase-3 scan ran on
+      // BOTH frames — including the late frame that was never prepped.
+      expect(mainOps).toEqual(["prep", "scan"]);
+      expect(lateOps).toEqual(["scan"]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.21 diff snapshot mode (opt-in) — baseline lifecycle and fallbacks.
+//
+// The pure diff engine is tested in snapshot-diff.test.ts; these tests pin
+// the session-service integration: when a diff is emitted vs when it falls
+// back to compact, and every baseline reset rule (navigate, URL scope
+// change, mode switch, the 256 KiB RAM cap, cross-session isolation).
+// ---------------------------------------------------------------------------
+
+describe("0.9.21 diff snapshot mode (opt-in)", () => {
+  const SESSION = "bs_open-test-1";
+
+  function controls(overrides: Partial<FakeBrowserControls> = {}): FakeBrowserControls {
+    return {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: '- heading "Fake"',
+      screenshotBytes: 0,
+      ...overrides,
+    };
+  }
+
+  /** A flat 38-line dashboard fixture (compact-stable: short lines, refs). */
+  const DASH_A = [
+    '- heading "Dashboard" [level=1]',
+    '- button "Refresh" [ref=e1]',
+    ...Array.from({ length: 35 }, (_, i) => `- text "Row ${i + 1}: ok"`),
+    '- link "Details" [ref=e2]',
+  ].join("\n");
+  /** Same dashboard with one text line changed and the link ref shifted. */
+  const DASH_B = DASH_A.replace('- text "Row 20: ok"', '- text "Row 20: failed"').replace(
+    '- link "Details" [ref=e2]',
+    '- link "Details" [ref=e3]',
+  );
+  /** A completely different page (every line changed). */
+  const OTHER = [
+    '- heading "Settings" [level=1]',
+    '- button "Save" [ref=e10]',
+    '- text "Option alpha enabled"',
+    '- text "Option beta disabled"',
+    '- text "Option gamma enabled"',
+    '- text "Option delta disabled"',
+    '- text "Option epsilon enabled"',
+    '- text "Option zeta disabled"',
+    '- text "Option eta enabled"',
+    '- link "Back" [ref=e11]',
+  ].join("\n");
+
+  function launchWithText(getText: () => string, pageUrl?: () => string): void {
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          ariaSnapshot: async () => getText(),
+          ...(pageUrl !== undefined ? { pageUrl } : {}),
+        }),
+    });
+  }
+
+  test("a first diff capture falls back to compact and primes the baseline; an identical second capture emits the no-changes header", async () => {
+    const current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      const first = await snapshot(SESSION, { mode: "diff" });
+      // No baseline yet → compact fallback, and the compact output primes
+      // the baseline for the next capture.
+      expect(first.modeEffective).toBe("compact");
+      expect(first.snapshot).toBe(compactSnapshot(DASH_A, { mode: "compact" }));
+
+      const second = await snapshot(SESSION, { mode: "diff" });
+      expect(second.modeEffective).toBe("diff");
+      expect(second.snapshot).toBe("# snapshot diff: no changes since previous snapshot");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a small change emits a collapsed diff with the new refs verbatim and no stale refs", async () => {
+    let current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "diff" }); // primes the baseline (fallback)
+      current = DASH_B;
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("diff");
+      const out = result.snapshot;
+      expect(out).toContain("# snapshot diff (vs previous; unchanged sections collapsed)");
+      // The changed lines are emitted verbatim with their CURRENT refs.
+      expect(out).toContain('- text "Row 20: failed"');
+      expect(out).toContain('- link "Details" [ref=e3]');
+      // Unchanged runs of >= 3 lines collapse to a marker.
+      expect(out).toContain("- ... [21 unchanged lines]");
+      expect(out).toContain("- ... [15 unchanged lines]");
+      // Removed lines never appear verbatim — no stale ref, no old text.
+      expect(out).not.toContain("[ref=e2]");
+      expect(out).not.toContain("Row 20: ok");
+      expect(out).toContain("- ... [1 line removed]");
+      // The diff is much smaller than the compact output.
+      expect(Buffer.byteLength(out, "utf8")).toBeLessThan(
+        Buffer.byteLength(compactSnapshot(DASH_B, { mode: "compact" }), "utf8"),
+      );
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a >60% change falls back to compact with modeEffective compact", async () => {
+    let current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "diff" }); // primes the baseline
+      current = OTHER; // every line changed
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+      expect(result.snapshot).toBe(compactSnapshot(OTHER, { mode: "compact" }));
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a compact capture primes the baseline so a later diff emits a diff on step 1", async () => {
+    let current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      const primed = await snapshot(SESSION, { mode: "compact" });
+      expect(primed.modeEffective).toBe("compact");
+      current = DASH_B;
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("diff");
+      expect(result.snapshot).toContain("Row 20: failed");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate clears the baseline before running, so the next diff falls back", async () => {
+    const current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "compact" }); // primes the baseline
+      await navigate(SESSION, "https://example.com/other");
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+      expect(result.snapshot).toBe(compactSnapshot(DASH_A, { mode: "compact" }));
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a URL scope change without a navigate (SPA route change) falls back to compact", async () => {
+    let current = DASH_A;
+    let url = "https://example.com/page1";
+    launchWithText(
+      () => current,
+      () => url,
+    );
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "compact" }); // primes the baseline at /page1
+      url = "https://example.com/page2"; // SPA route change, same document
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+      // The slot is overwritten with the new scope: the NEXT diff works.
+      current = DASH_B;
+      const second = await snapshot(SESSION, { mode: "diff" });
+      expect(second.modeEffective).toBe("diff");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a full-mode capture clears the baseline (mode switch is fail-safe)", async () => {
+    const current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "compact" }); // primes the baseline
+      await snapshot(SESSION, { mode: "full" }); // clears it
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a compact text over the 256 KiB RAM cap is never stored as a baseline", async () => {
+    // ~355 KiB of compact-stable short lines: fits the 1 MiB result budget
+    // and the 2 MiB raw guard, but exceeds MAX_SNAPSHOT_BASELINE_BYTES.
+    const huge = Array.from(
+      { length: 5000 },
+      (_, i) => `- text "Row ${i} status ok with some padding text to reach the size"`,
+    ).join("\n");
+    expect(Buffer.byteLength(compactSnapshot(huge, { mode: "compact" }), "utf8")).toBeGreaterThan(
+      256 * 1024,
+    );
+    launchWithText(() => huge);
+    await openSession(openInput());
+    try {
+      const first = await snapshot(SESSION, { mode: "diff" });
+      expect(first.modeEffective).toBe("compact");
+      // Identical second capture: if the oversized baseline had been stored,
+      // this would emit the no-changes diff header — it must fall back again.
+      const second = await snapshot(SESSION, { mode: "diff" });
+      expect(second.modeEffective).toBe("compact");
+      expect(second.snapshot).not.toBe("# snapshot diff: no changes since previous snapshot");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("baselines are isolated per session (no cross-session leak)", async () => {
+    // The launcher hands each open its own page text, in open order.
+    const texts = [DASH_A, OTHER];
+    let openCount = 0;
+    configureBrowserLaunch({
+      launcher: async () => {
+        const text = texts[openCount] ?? DASH_A;
+        openCount += 1;
+        return makeFakeBrowser(controls(), { ariaSnapshot: async () => text });
+      },
+    });
+    await openSession(openInput({ sessionId: "bs_diff-a" }));
+    await openSession(openInput({ sessionId: "bs_diff-b" }));
+    try {
+      // Session A primes its baseline with DASH_A.
+      await snapshot("bs_diff-a", { mode: "compact" });
+      // Session B has NEVER captured: its first diff must fall back even
+      // though session A holds a baseline (cross-session isolation).
+      const bFirst = await snapshot("bs_diff-b", { mode: "diff" });
+      expect(bFirst.modeEffective).toBe("compact");
+      expect(bFirst.snapshot).toBe(compactSnapshot(OTHER, { mode: "compact" }));
+      // Session A's own baseline still works for A.
+      const aSecond = await snapshot("bs_diff-a", { mode: "diff" });
+      expect(aSecond.modeEffective).toBe("diff");
+      expect(aSecond.snapshot).toBe("# snapshot diff: no changes since previous snapshot");
+    } finally {
+      await closeSession("bs_diff-a");
+      await closeSession("bs_diff-b");
+    }
   });
 });

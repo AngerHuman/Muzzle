@@ -343,6 +343,10 @@ export class NavigatorClient {
       ...(parsed.value.snapshotOmitted !== undefined
         ? { snapshotOmitted: parsed.value.snapshotOmitted }
         : {}),
+      // 0.9.21: the effective snapshot mode pass-through (audit telemetry).
+      ...(parsed.value.snapshotModeEffective !== undefined
+        ? { snapshotModeEffective: parsed.value.snapshotModeEffective }
+        : {}),
       // 0.9.3: opt-in inline screenshot pass-through.
       ...(parsed.value.screenshot !== undefined ? { screenshot: parsed.value.screenshot } : {}),
       ...(parsed.value.screenshotOmitted !== undefined
@@ -410,6 +414,10 @@ export class NavigatorClient {
       ...(parsed.value.snapshotOmitted !== undefined
         ? { snapshotOmitted: parsed.value.snapshotOmitted }
         : {}),
+      // 0.9.21: the effective snapshot mode pass-through (audit telemetry).
+      ...(parsed.value.snapshotModeEffective !== undefined
+        ? { snapshotModeEffective: parsed.value.snapshotModeEffective }
+        : {}),
       // 0.9.3: opt-in inline screenshot pass-through.
       ...(parsed.value.screenshot !== undefined ? { screenshot: parsed.value.screenshot } : {}),
       ...(parsed.value.screenshotOmitted !== undefined
@@ -429,7 +437,13 @@ export class NavigatorClient {
       /** F05: Hub op-deadline cancellation signal (optional). */
       signal?: AbortSignal;
     } = {},
-  ): Promise<{ ok: boolean; snapshot: string; challenge: NavigatorChallengeState }> {
+  ): Promise<{
+    ok: boolean;
+    snapshot: string;
+    challenge: NavigatorChallengeState;
+    /** 0.9.21: the effective mode of the returned snapshot (audit telemetry). */
+    modeEffective?: BrowserSnapshotMode;
+  }> {
     // 0.9.2: optional compaction fields ride the request; {} remains the
     // backward-compatible "full" capture.
     const raw = await this.call(
@@ -452,7 +466,15 @@ export class NavigatorClient {
         "malformed_response",
       );
     }
-    return { ok: parsed.value.ok, snapshot: parsed.value.snapshot, challenge };
+    return {
+      ok: parsed.value.ok,
+      snapshot: parsed.value.snapshot,
+      challenge,
+      // 0.9.21: the effective mode pass-through (audit telemetry).
+      ...(parsed.value.modeEffective !== undefined
+        ? { modeEffective: parsed.value.modeEffective }
+        : {}),
+    };
   }
 
   /**

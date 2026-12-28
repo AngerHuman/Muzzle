@@ -234,7 +234,7 @@ describe("console Sudo gate browser smoke (production bundle, headless Chromium)
       await page.getByLabel("Six-digit pairing code").fill(code);
       await page.getByRole("button", { name: "Sign in" }).click();
       await page.waitForURL("**/exclaves", { timeout: PAGE_TIMEOUT_MS });
-      await page.getByRole("heading", { name: "Exclaves" }).waitFor({
+      await page.getByRole("heading", { name: "Exclaves", exact: true }).waitFor({
         state: "visible",
         timeout: PAGE_TIMEOUT_MS,
       });

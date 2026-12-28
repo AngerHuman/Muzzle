@@ -649,9 +649,9 @@ refs may carry an `fN` prefix like `f1e12` after navigations/reloads;
 frame-qualified `fNeN` inside iframes — consumers must accept the `f?eN`
 shape everywhere) + `challenge`; 0.9.2 compact interactive-only snapshot
 mode: optional `mode` (`"full"` default - byte-identical to pre-0.9.2 -,
-`"compact"`, `"interactive"`) and optional `maxDepth` (1..32, top-level
-nodes are depth 1; clipped children are replaced by a `- ... [truncated]`
-marker line). 0.9.16: the MCP `browser_snapshot` tool (clients/basic)
+`"compact"`, `"interactive"`, 0.9.21 opt-in `"diff"`) and optional
+`maxDepth` (1..32, top-level nodes are depth 1; clipped children are
+replaced by a `- ... [truncated]` marker line). 0.9.16: the MCP `browser_snapshot` tool (clients/basic)
 defaults an OMITTED mode to `"compact"` at the client layer, so a follow-up
 snapshot after a truncated navigate fits the budget instead of failing
 `snapshot_too_large`; the Hub/Navigator wire default stays `"full"` and an
@@ -705,6 +705,28 @@ effective `mode` plus the `delivery` path (`"inline"` for a navigate/act
 included capture, `"standalone"` for a direct browser.snapshot) so organic
 telemetry can distinguish inline compact / standalone compact / interactive
 fittings — metadata only, never page content.
+0.9.21 opt-in `"diff"` snapshot mode: answers "what changed since the
+previous snapshot" without resending the whole tree. The navigator keeps a
+per-session RAM-only baseline of the previous compact output (<= 256 KiB,
+never persisted, cleared on navigate/reload/popup adoption/session
+teardown and on any security refusal). The diff is a pure line-oriented
+Myers diff (`navigator/src/snapshot-diff.ts`) over the REDACTED compact
+output vs the baseline - every security gate has already run on the full
+tree before the diff sees any line, and refs are compared verbatim (a line
+whose ref changed is a remove+add pair; added lines carry the current
+refs, so every emitted ref stays actionable through `browser_act` /
+`browser_fill_secret`). Unchanged runs of 3+ lines collapse to
+`- ... [N unchanged lines]` (runs of 1-2 stay verbatim as local context);
+removed lines are NEVER emitted verbatim - a removed run collapses to a
+ref-less `- ... [N lines removed]` marker, so a stale baseline ref can
+never leak into the output; byte-identical input short-circuits to
+`# snapshot diff: no changes since previous snapshot`. The mode
+auto-falls back to `"compact"` when there is no usable baseline, the URL
+scope changed, the diff would exceed 60% of the compact bytes or the
+result would be over budget (the Myers search also aborts into the
+fallback when it would exceed its CPU work budget); the mode that actually
+produced the output is recorded as `modeEffective` in `ops_log` (metadata
+only, never snapshot text).
 `browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` →
 `{ok, url, title, urlChanged}` (post-action state) ·
 `browser.act {sessionId, action: click_at, x, y}` → `{ok, url, title, urlChanged}`
@@ -783,7 +805,16 @@ backward-compatible). Items after a fail-fast stop are not executed ·
 `browser.act` also accepts opt-in `includeSnapshot: true` (default false) in
 both modes — the bounded post-op snapshot rides in the result
 (`snapshotOmitted` with a reason code when it cannot be captured; never a
-failure of the action itself).
+failure of the action itself). 0.9.21: the MCP client layer
+(`clients/basic` `browser_act` tool) now defaults `includeSnapshot` to true
+with `snapshotMode: "compact"` when the caller omits both `includeSnapshot`
+and `includeScreenshot` (single-action AND batch mode — the navigator
+captures once after the final action), matching `browser_navigate` /
+`browser_reload`; opt out with `includeSnapshot: false` (zero snapshot
+overhead), `includeScreenshot: true` alone suppresses the default snapshot,
+and `snapshotMode: "diff"` is the 0.9.21 opt-in detail level. The Hub/
+Navigator wire contract keeps `includeSnapshot` opt-in — the default lives
+only in the tool's `execute()`.
 Native browser-UI inputs are refused FAST with structured codes instead of
 wedging for the full action timeout (round-3 findings E02/E04/E23):
 `press` with a browser-chrome shortcut (new/close tab or window, tab
@@ -868,18 +899,18 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                    | Args                                                                                                                                                      | Returns                                                                                                                                                                                                                                                |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `browser_open`          | `{recordVideo?}`                                                                                                                                          | `{sessionId}`                                                                                                                                                                                                                                          |
-| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                                                                       | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                                                 |
-| `browser_reload`        | `{sessionId, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}` (0.9.19 — NO `url`; non-HTTPS current document refused with `not_allowed`) | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?}` — the NavigateResult shape; `page.reload`, cookies/storage survive, document/JS heap new                                   |
-| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                                                           | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, wire default full; 0.9.16 this MCP tool defaults an omitted mode to compact at the client layer) |
-| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, from?, to?, steps?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                      | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                             |
-| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                                                                    | `{filled, status?, challenge?}`                                                                                                                                                                                                                        |
-| `browser_screenshot`    | `{sessionId}`                                                                                                                                             | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                               |
-| `browser_downloads`     | `{sessionId}`                                                                                                                                             | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                        |
-| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                 |
-| `browser_close`         | `{sessionId}`                                                                                                                                             | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                                                                               |
+| Tool                    | Args                                                                                                                                                      | Returns                                                                                                                                                                                                                                                                                    |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `browser_open`          | `{recordVideo?}`                                                                                                                                          | `{sessionId}`                                                                                                                                                                                                                                                                              |
+| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                                                                       | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                                                                                     |
+| `browser_reload`        | `{sessionId, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}` (0.9.19 — NO `url`; non-HTTPS current document refused with `not_allowed`) | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?}` — the NavigateResult shape; `page.reload`, cookies/storage survive, document/JS heap new                                                                       |
+| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                                                           | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, wire default full; 0.9.16 this MCP tool defaults an omitted mode to compact at the client layer; 0.9.21 adds the opt-in `diff` mode) |
+| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, from?, to?, steps?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                      | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                                                                 |
+| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                                                                    | `{filled, status?, challenge?}`                                                                                                                                                                                                                                                            |
+| `browser_screenshot`    | `{sessionId}`                                                                                                                                             | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                                                                   |
+| `browser_downloads`     | `{sessionId}`                                                                                                                                             | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                                                            |
+| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                                                     |
+| `browser_close`         | `{sessionId}`                                                                                                                                             | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                                                                                                                   |
 
 The `ref?`/`text?`/`key?`/`x?`/`y?`/`from?`/`to?`/`steps?` markers in the
 table above are conditional,
@@ -899,11 +930,20 @@ optional at the schema level and the mode rule runs in the shared DTO.
 `browser_fill_secret`'s `ref` is optional but
 requires `field` when present; without `ref` the fill targets the page's login
 form generically. `waitUntil` is `"load"` (default) or `"domcontentloaded"`;
-`includeSnapshot` is opt-in (default false) on `browser_navigate` and
-`browser_act` (flipping the default to true was evaluated for 0.9.7 and
-deferred); when the capture fails or exceeds the ops frame budget the result
-carries `snapshotOmitted` with a structured reason code instead of failing
-the op. 0.9.2: both also accept optional `snapshotMode` (`"full"` default /
+`includeSnapshot` is opt-in (default false) on the `browser_navigate` and
+`browser_act` WIRE contract (flipping the default to true was evaluated for
+0.9.7 and deferred); when the capture fails or exceeds the ops frame budget
+the result carries `snapshotOmitted` with a structured reason code instead
+of failing the op. 0.9.13/0.9.19/0.9.21: the MCP client layer
+(`clients/basic`) nevertheless defaults the TOOLS to a compact inline
+snapshot — `browser_navigate` (0.9.13), `browser_reload` (0.9.19) and
+`browser_act` (0.9.21) each resolve `includeSnapshot: true` with
+`snapshotMode: "compact"` in the tool's `execute()` when the caller omits
+both capture flags (opt-out `includeSnapshot: false`; `includeScreenshot:
+true` alone suppresses the default; `snapshotMode` alone implies
+`includeSnapshot`; 0.9.21 also adds the opt-in `"diff"` mode) — the Hub/
+Navigator wire contract stays opt-in and is untouched. 0.9.2: both also
+accept optional `snapshotMode` (`"full"` default /
 `"compact"` / `"interactive"`) which compacts the included capture
 navigator-side; 0.9.7 relaxed the companion rule — a `snapshotMode` with
 `includeSnapshot` OMITTED implies the snapshot (every DTO surface normalizes
@@ -929,7 +969,10 @@ log — even a rejected (`bad_request`) call records one sanitized row with
 its status/errorCode. 0.9.19: `browser.reload` rows take the same sanitized
 whitelist (sessionId + safe option flags only), and drag rows record the
 action name alone — the nested `from`/`to` refs, endpoint coordinates and
-`steps` NEVER reach the log. Aggregated audit across calls remains out of scope
+`steps` NEVER reach the log. 0.9.21: snapshot rows also record
+`modeEffective` - the mode that actually produced the delivered output
+after the diff-mode fallback chain - metadata only, never snapshot text.
+Aggregated audit across calls remains out of scope
 (see Follow-ups).
 
 `recordVideo` and the close-time recording descriptor are specified in
@@ -1143,6 +1186,29 @@ anti-bot stealth contracts:
   propagates (so a refusing frame can never leave a still-running clear
   unrestored), and the first failure in frame order wins — deterministic error
   semantics, per-frame isolation, same refusal codes.
+- **Fused snapshot cycle (0.9.21).** The snapshot capture cycle's
+  pre-capture work used to cost three IPC rounds per frame (the
+  editable-content clear/hide op, the main-frame aria-capture root
+  selector, the challenge detection). They now run as ONE self-contained
+  `frame.evaluate` per frame (`snapshotPrepOp` in
+  `navigator/src/editable-content.ts`, driven by `runSnapshotPrepPhase`)
+  that merges the phase-1 clear/hide, the main-frame root selector
+  (`body` for HTML documents, `:root` for non-HTML/bodiless documents)
+  and the per-frame challenge detection into a single round; per-frame
+  retry, the fail-closed error mapping (`frame_unverifiable`) and the
+  first-failure-in-frame-order semantics are unchanged, and the preps
+  still run concurrently under `Promise.allSettled`. The phase-3
+  post-capture editable-content scan is SKIPPED only when every fast-path
+  condition proves it cannot find anything the prep did not already
+  handle: tier `clear` (the `hide` tier always re-verifies the hiding),
+  no injected passwords armed, nothing was cleared, NO `isContentEditable`
+  element existed in any frame (not even an empty one - an empty editor
+  hydrated mid-capture would otherwise evade a cleared==0-only gate) and
+  the frame set did not grow during the capture (a mid-capture iframe was
+  never prepped). Any doubt runs the full fail-closed scan exactly as
+  before. The matching restore runs in a `finally` over exactly the frames
+  that stashed content and is skipped entirely (0 IPC) when no frame
+  stashed anything.
 - **Single wire encode (Phase 1).** `clients/basic/src/api/tcp.ts` encoded
   every op twice (once to measure the frame size, once inside the tunnel
   kernel on send). The tunnel `send` chain now accepts the caller's

@@ -44,13 +44,23 @@ import {
 import { type ArtifactStore, ArtifactStoreError, type StoredArtifact } from "./artifact-store";
 import { BROWSER_ENV_ALLOWLIST } from "./browser-env";
 import { classifyNavigationError, isPlaywrightTimeoutError } from "./browser-error-adapter";
-import { detectChallenge } from "./challenge";
+import {
+  CHALLENGE_CLEAN,
+  CHALLENGE_UNVERIFIABLE,
+  type ChallengeKind,
+  type ChallengeState,
+  detectChallenge,
+  KIND_PRIORITY,
+} from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
 import { type ActAction } from "./dto";
 import {
   type EditableContentRequest,
   type EditableContentResult,
   editableContentOp,
+  type SnapshotPrepRequest,
+  type SnapshotPrepResult,
+  snapshotPrepOp,
 } from "./editable-content";
 import { type EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
 import { type PreparedProfile, type ProfileStore, ProfileStoreError } from "./profile-store";
@@ -123,6 +133,7 @@ import {
   MAX_CLOSED_RECORDINGS,
   MAX_CONCURRENT_DOWNLOADS_PER_SESSION,
   MAX_RAW_SNAPSHOT_BYTES,
+  MAX_SNAPSHOT_BASELINE_BYTES,
   MAX_TIMER_MS,
   NAVIGATE_TIMEOUT_MS,
   type NavigateOptions,
@@ -151,6 +162,7 @@ import {
   type Session,
   SNAPSHOT_BLOCKED_MESSAGE,
   SNAPSHOT_CYCLE_RETRY_DELAY_MS,
+  SNAPSHOT_DIFF_FALLBACK_RATIO,
   SNAPSHOT_MAX_CYCLES,
   SNAPSHOT_TIMEOUT_MS,
   type SnapshotCycleResult,
@@ -160,9 +172,9 @@ import {
   settleInlineScreenshot,
   snapshotByteLimit,
   snapshotOverallTimeoutMs,
-  snapshotRootSelector,
   UnknownSessionError,
   UnredactableError,
+  urlScopeOf,
   utf8ByteLength,
   videoDirBase,
   waitForDownload,
@@ -171,6 +183,7 @@ import {
   withTimeout,
 } from "./sessions";
 import { type CompactBudgetReport, compactSnapshot } from "./snapshot-compact";
+import { diffSnapshotLines } from "./snapshot-diff";
 
 export interface SessionServiceDeps {
   /** The egress ingress (:9444) — null fails openSession closed. */
@@ -634,6 +647,8 @@ export class SessionService {
       immediateRevoke: boolean,
       saveProfile: boolean,
     ): Promise<{ recording: MediaArtifactDescriptor | null; profileSaved: boolean }> {
+      // 0.9.21: drop the RAM-only diff baseline reference for GC at teardown.
+      session.lastSnapshotBaseline = null;
       if (session.grantExpiryTimer !== null) {
         clearTimeout(session.grantExpiryTimer);
         session.grantExpiryTimer = null;
@@ -1379,6 +1394,7 @@ export class SessionService {
             maxResultBytes: input.maxResultBytes ?? LOCAL_DEV_MAX_RESULT_BYTES,
             autoScreenshot: input.autoScreenshot ?? "off",
             lastScreenshotSha256: null,
+            lastSnapshotBaseline: null,
             grantExpiryTimer: null,
             lock: Promise.resolve(),
             closed: false,
@@ -1502,6 +1518,10 @@ export class SessionService {
       if (session.closed) throw new UnknownSessionError();
       // Follow a popup a previous action opened (ticket T12).
       await adoptPendingPopup(session);
+      // 0.9.21: clear the diff baseline BEFORE the navigation/reload runs —
+      // even a failed or timed-out navigation must not leave a stale
+      // baseline that a later diff could compare against.
+      session.lastSnapshotBaseline = null;
       const { page } = session;
       const out: NavigationOutcome = {};
       // Round-5 finding 9 follow-up: Firefox can reject the navigation with
@@ -1591,6 +1611,11 @@ export class SessionService {
         });
         if (included.snapshot !== undefined) {
           result.snapshot = included.snapshot;
+          // 0.9.21: the effective mode (a requested "diff" may have fallen
+          // back to "compact") rides along for the Hub's ops_log telemetry.
+          if (included.modeEffective !== undefined) {
+            result.snapshotModeEffective = included.modeEffective;
+          }
         } else {
           result.snapshotOmitted = included.omitted;
         }
@@ -1931,7 +1956,7 @@ export class SessionService {
       sessionId: string,
       resultWithoutSnapshot: unknown,
       options: { mode?: BrowserSnapshotMode; deadlineMs?: number } = {},
-    ): Promise<{ snapshot?: string; omitted?: string }> {
+    ): Promise<{ snapshot?: string; omitted?: string; modeEffective?: BrowserSnapshotMode }> {
       // 0.9.15: the inline budget is computed BEFORE the capture and handed
       // to the compaction, so a compact capture FITS (pass ladder, explicit
       // truncation marker) instead of being omitted wholesale. The inline
@@ -1953,6 +1978,7 @@ export class SessionService {
         overallBoundMs = Math.min(overallBoundMs, remainingMs);
       }
       let text: string;
+      let modeEffective: BrowserSnapshotMode | undefined;
       try {
         // Deliberately NO onTimeout taint; see the taint decision above.
         const captured = await withTimeout(
@@ -1966,6 +1992,7 @@ export class SessionService {
           "snapshot_timeout",
         );
         text = captured.snapshot;
+        modeEffective = captured.modeEffective;
       } catch (err) {
         if (err instanceof UnknownSessionError) throw err;
         const reason =
@@ -1981,7 +2008,7 @@ export class SessionService {
         logLine({ event: "snapshot.included_omitted", sessionId, reason: "snapshot_too_large" });
         return { omitted: "snapshot_too_large" };
       }
-      return { snapshot: text };
+      return { snapshot: text, ...(modeEffective !== undefined ? { modeEffective } : {}) };
     }
 
     /**
@@ -2162,6 +2189,25 @@ export class SessionService {
       sessionId: string,
       options: SnapshotOptions = {},
     ): Promise<SnapshotResult> {
+      try {
+        return await runSnapshotCycles(session, sessionId, options);
+      } catch (err) {
+        // 0.9.21: defense in depth — ANY snapshot_blocked_sensitive refusal
+        // (pre-capture reveal scan, post-capture scan, or the string backstop)
+        // clears the diff baseline, so a refusal never leaves a baseline
+        // primed from a capture the security gates later invalidated.
+        if (err instanceof NavigatorError && err.code === "snapshot_blocked_sensitive") {
+          session.lastSnapshotBaseline = null;
+        }
+        throw err;
+      }
+    }
+
+    async function runSnapshotCycles(
+      session: Session,
+      sessionId: string,
+      options: SnapshotOptions = {},
+    ): Promise<SnapshotResult> {
       if (session.closed) throw new UnknownSessionError();
       // Follow a popup a previous action opened (ticket T12) before touching
       // the page, so every op works on the active page.
@@ -2204,10 +2250,14 @@ export class SessionService {
           logLine({ event: "snapshot.empty_capture", sessionId, attempt });
           continue;
         }
-        // Challenge state is scanned AFTER the restore so the cleared window
-        // stays as short as possible.
-        const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
-        return { snapshot: cycle.text, challenge };
+        // 0.9.21: the challenge state comes from the succeeding cycle's fused
+        // prep op (detected FIRST inside the prep evaluate, on the real
+        // innerText) — no separate post-capture detectChallenge IPC round.
+        return {
+          snapshot: cycle.text,
+          challenge: cycle.challenge,
+          modeEffective: cycle.modeEffective,
+        };
       }
       if (lastRefusal !== null && lastRefusal.reason === "content_redirtied") {
         // Reactive-editor fallback tier (CKEditor and similar): the clear tier
@@ -2217,8 +2267,11 @@ export class SessionService {
         logLine({ event: "snapshot.hidden_fallback", sessionId });
         const cycle = await snapshotCycle(session, sessionId, "hide", options);
         if (!cycle.rawEmpty) {
-          const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
-          return { snapshot: cycle.text, challenge };
+          return {
+            snapshot: cycle.text,
+            challenge: cycle.challenge,
+            modeEffective: cycle.modeEffective,
+          };
         }
         // The fallback also captured empty — fall through to the empty handling.
         lastRefusal = null;
@@ -2231,7 +2284,7 @@ export class SessionService {
       // successful blank snapshot.
       if (sawEmptyCapture && isVerifiablyBlankPage(page)) {
         const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
-        return { snapshot: "", challenge };
+        return { snapshot: "", challenge, modeEffective: options.mode ?? "full" };
       }
       throw new NavigatorError(
         "snapshot empty: the page did not settle into renderable content; retry shortly",
@@ -2240,12 +2293,14 @@ export class SessionService {
     }
 
     /**
-     * One capture cycle: the phase-1 op (clear or hide) across every frame, the
-     * bounded aria capture, the phase-3 verification op (scan or verifyHidden),
-     * the OOM guard, the string redaction, the reveal backstop and (0.9.2) the
-     * optional compaction + wire budget on the compacted output - with the
-     * matching restore in a finally, exactly like the original single-cycle
-     * snapshot.
+     * One capture cycle: the FUSED phase-1 prep (0.9.21 — one evaluate per
+     * frame merging the clear/hide op, the main-frame root selector and the
+     * challenge detection), the bounded aria capture, the phase-3 verification
+     * op (scan or verifyHidden — skippable on provably clean pages, see the
+     * fast-path gate below), the OOM guard, the string redaction, the reveal
+     * backstop and (0.9.2) the optional compaction + wire budget on the
+     * compacted output — with the matching restore in a finally, skipped
+     * entirely when no frame stashed anything.
      */
     async function snapshotCycle(
       session: Session,
@@ -2257,18 +2312,37 @@ export class SessionService {
       // Random per-op key: the stash lives in the page under this key between
       // the phase-1 op and the restore.
       const stashKey = `__muzzle_editable_${randomBytes(8).toString("hex")}`;
-      // Frames whose phase-1 op SUCCEEDED — the only frames holding a stash
-      // under stashKey, hence the only frames the restore may touch.
+      // Frames whose prep SUCCEEDED and wrote a stash — the only frames
+      // holding a stash under stashKey, hence the only frames the restore may
+      // touch. Filled INCREMENTALLY by runSnapshotPrepPhase so a later frame's
+      // refusal still restores the frames prepped so far (the pre-0.9.21
+      // invariant: a refused cycle never leaves cleared content unrestored —
+      // an orphaned stash would keep the region empty into the next cycle).
       const stashedFrames = new Set<Frame>();
       try {
-        await runEditableContentPhase1(page, sessionId, tier, stashKey, stashedFrames);
+        // 0.9.21: the fused prep phase (one IPC round per frame instead of
+        // three). Error mapping matches the old runEditableContentPhase1 wrap:
+        // a NavigatorError keeps its structured code, anything else maps to
+        // frame_unverifiable (fail-closed). The finally below still restores
+        // every frame that prepped successfully before the refusal.
+        let prep: Awaited<ReturnType<typeof runSnapshotPrepPhase>>;
+        try {
+          prep = await runSnapshotPrepPhase(page, sessionId, tier, stashKey, stashedFrames);
+        } catch (err) {
+          if (err instanceof NavigatorError) throw err;
+          throw new UnredactableError(
+            "frame_unverifiable",
+            "snapshot withheld: cannot verify page content",
+          );
+        }
         // Phase 2 — capture. mode "ai" emits [ref=eN] markers for interactable
         // elements (frame-qualified fNeN inside iframes). Bounded snapshot
         // timeout — a wedged page must not hang the control API forever.
         // The capture root is "body" for HTML documents and ":root" for
         // non-HTML/bodiless documents (raw SVG/XML), where a "body" locator
-        // matches nothing and the capture would fail opaquely (ticket T19).
-        const rootSelector = await snapshotRootSelector(page);
+        // matches nothing and the capture would fail opaquely (ticket T19) —
+        // computed inside the fused prep evaluate on the main frame.
+        const rootSelector = prep.rootSelector;
         let raw: string;
         try {
           raw = await withTimeout(
@@ -2288,7 +2362,28 @@ export class SessionService {
         // window (page JS refilling a region, a new iframe) must not slip
         // through. Frames are re-listed, so an iframe added mid-capture is
         // scanned too.
-        await assertNoEditableContentPhase(page, sessionId, tier);
+        //
+        // 0.9.21 fast-path gate: the scan is SKIPPED only when every condition
+        // proves it cannot find anything the prep did not already handle:
+        // - tier "clear" (the hide tier must always re-verify the hiding);
+        // - no injected passwords armed (the reveal backstop stays independent);
+        // - nothing was cleared (no region was emptied for the capture);
+        // - NO isContentEditable element existed in any frame, not even an
+        //   empty one (an empty editor hydrated mid-capture would otherwise
+        //   evade a cleared===0-only gate);
+        // - the frame set did not grow during the capture (an iframe inserted
+        //   mid-capture was never prepped).
+        // Any doubt runs the full fail-closed scan exactly as before.
+        const framesGrew = page.frames().some((frame) => !prep.phase1Frames.has(frame));
+        const skipPhase3 =
+          tier === "clear" &&
+          session.injectedPasswords.size === 0 &&
+          prep.totalCleared === 0 &&
+          prep.totalEditableElementsFound === 0 &&
+          !framesGrew;
+        if (!skipPhase3) {
+          await assertNoEditableContentPhase(page, sessionId, tier);
+        }
         // Post-capture reveal scan (round-3 E38): a password revealed in plain
         // text during the capture window refuses the snapshot closed, exactly
         // like the screenshot TOCTOU scan. The set is stable here — every
@@ -2361,15 +2456,116 @@ export class SessionService {
           omittedLines: 0,
           fitted: false,
         };
-        const output =
-          (options.mode !== undefined && options.mode !== "full") || options.maxDepth !== undefined
-            ? compactSnapshot(redacted, {
-                mode: options.mode,
-                maxDepth: options.maxDepth,
-                maxBytes: budget,
-                report,
-              })
-            : redacted;
+        const requestedMode: BrowserSnapshotMode = options.mode ?? "full";
+        let modeEffective: BrowserSnapshotMode = requestedMode;
+        let output: string;
+        // 0.9.21: the URL scope the diff baseline is valid under (origin +
+        // pathname + search, fragment stripped). Read once, guarded — a URL
+        // read failure must not fail an already-captured snapshot.
+        let urlScope = "";
+        try {
+          urlScope = urlScopeOf(page.url());
+        } catch {
+          urlScope = "";
+        }
+        // The pass-1 compact text (unfitted, no maxDepth) doubles as the diff
+        // input, the compact fallback output when it fits the budget, and the
+        // next baseline candidate. Computed only for compact/diff captures.
+        const diffRequested = requestedMode === "diff" && options.maxDepth === undefined;
+        const pass1Compact =
+          requestedMode === "compact" || diffRequested
+            ? compactSnapshot(redacted, { mode: "compact" })
+            : null;
+        if (diffRequested && pass1Compact !== null) {
+          // 0.9.21 diff mode (opt-in): resolved HERE, strictly after every
+          // security gate above, over the already-redacted compact lines
+          // (refs compared verbatim — a ref shift is a changed line, so a
+          // stale ref can never be emitted as unchanged). The baseline holds
+          // only redacted, backstop-verified text, RAM-only, scoped to this
+          // session and URL scope.
+          const compactBytes = utf8ByteLength(JSON.stringify(pass1Compact));
+          const baseline = session.lastSnapshotBaseline;
+          let diffText: string | null = null;
+          let diffBytes = 0;
+          let fallbackReason: "no_baseline" | "url_changed" | "ratio_exceeded" | "budget_exceeded" =
+            "no_baseline";
+          if (baseline === null) {
+            fallbackReason = "no_baseline";
+          } else if (baseline.urlScope !== urlScope) {
+            // URL scope mismatch (navigation, SPA route change): treat as no
+            // baseline — compact fallback, and the slot is overwritten below.
+            fallbackReason = "url_changed";
+          } else {
+            const diff = diffSnapshotLines(baseline.text, pass1Compact);
+            if (diff.kind === "too_different") {
+              fallbackReason = "ratio_exceeded";
+            } else if (diff.text !== undefined) {
+              diffBytes = utf8ByteLength(JSON.stringify(diff.text));
+              if (
+                diff.kind === "changed" &&
+                diffBytes > Math.floor(compactBytes * SNAPSHOT_DIFF_FALLBACK_RATIO)
+              ) {
+                fallbackReason = "ratio_exceeded";
+              } else if (diffBytes > budget) {
+                fallbackReason = "budget_exceeded";
+              } else {
+                diffText = diff.text;
+              }
+            }
+          }
+          if (diffText !== null) {
+            output = diffText;
+            modeEffective = "diff";
+          } else {
+            // Compact fallback: the pass-1 text when it fits the budget,
+            // otherwise the budget-fitted compact output (pass ladder).
+            output =
+              compactBytes <= budget
+                ? pass1Compact
+                : compactSnapshot(redacted, { mode: "compact", maxBytes: budget, report });
+            modeEffective = "compact";
+            // Metadata only, never snapshot text.
+            logLine({
+              event: "snapshot.diff_fallback",
+              sessionId,
+              reason: fallbackReason,
+              compactBytes,
+              ...(diffBytes > 0 ? { diffBytes } : {}),
+            });
+          }
+        } else if (
+          requestedMode === "compact" &&
+          options.maxDepth === undefined &&
+          pass1Compact !== null
+        ) {
+          // Compact mode: the pass-1 text when it fits the budget (byte-identical
+          // to the single-call path), otherwise the budget-fitted output.
+          const compactBytes = utf8ByteLength(JSON.stringify(pass1Compact));
+          if (compactBytes <= budget) {
+            output = pass1Compact;
+            report.compactBytes = compactBytes;
+            report.finalBytes = compactBytes;
+          } else {
+            output = compactSnapshot(redacted, { mode: "compact", maxBytes: budget, report });
+          }
+        } else {
+          if (requestedMode === "diff") {
+            // diff combined with maxDepth: the baseline is depth-uncapped, so
+            // a depth-capped diff would be meaningless — fail safe to compact.
+            modeEffective = "compact";
+            logLine({ event: "snapshot.diff_fallback", sessionId, reason: "maxdepth" });
+          }
+          output =
+            (options.mode !== undefined && options.mode !== "full") ||
+            options.maxDepth !== undefined
+              ? compactSnapshot(redacted, {
+                  mode: requestedMode === "diff" ? "compact" : requestedMode,
+                  maxDepth: options.maxDepth,
+                  maxBytes: budget,
+                  report,
+                })
+              : redacted;
+        }
         // Enforce the per-result wire budget on the COMPACTED output - a
         // pathological page must not blow past the ops frame cap on the
         // Hub->exclave wire, while a large raw snapshot that compacts under the
@@ -2386,6 +2582,21 @@ export class SessionService {
             limitBytes: budget,
           });
           throw new NavigatorError("snapshot too large", "snapshot_too_large");
+        }
+        // 0.9.21: baseline lifecycle. Updated only after a SUCCESSFUL capture
+        // (every gate plus the budget guard above passed), from the pass-1
+        // compact text when it fits the RAM cap (a compact navigate primes the
+        // baseline so a later diff gets a diff on step 1); cleared for
+        // full/interactive/maxDepth captures so an agent that switched modes
+        // never diffs against a stale-shape baseline. Refusals never reach
+        // this point (runSnapshot clears the slot on any
+        // snapshot_blocked_sensitive refusal).
+        if ((requestedMode === "compact" || requestedMode === "diff") && pass1Compact !== null) {
+          const bytes = utf8ByteLength(pass1Compact);
+          session.lastSnapshotBaseline =
+            bytes <= MAX_SNAPSHOT_BASELINE_BYTES ? { text: pass1Compact, urlScope, bytes } : null;
+        } else {
+          session.lastSnapshotBaseline = null;
         }
         // 0.9.15 telemetry: the compaction had to fit the output to the budget
         // (pass 2 and/or pass 3 ran) - log the raw/compact/final bytes and the
@@ -2406,13 +2617,17 @@ export class SessionService {
             limitBytes: budget,
           });
         }
-        return { text: output, rawEmpty };
+        return { text: output, rawEmpty, challenge: prep.challenge, modeEffective };
       } finally {
         // Phase 4 — restore, best-effort per frame, ONLY in the frames whose
-        // phase-1 op succeeded. A restore failure cannot leak (the capture
-        // already ran on cleared/hidden regions); it can only leave a region
-        // empty or hidden, which is logged without page details.
-        await restoreEditableContentPhase(page, sessionId, tier, stashKey, stashedFrames);
+        // phase-1 op succeeded AND wrote a stash. 0.9.21: when no frame
+        // stashed anything (a clean page — nothing was cleared or hidden) the
+        // restore is skipped entirely (0 IPC). A restore failure cannot leak
+        // (the capture already ran on cleared/hidden regions); it can only
+        // leave a region empty or hidden, which is logged without page details.
+        if (stashedFrames.size > 0) {
+          await restoreEditableContentPhase(page, sessionId, tier, stashKey, stashedFrames);
+        }
       }
     }
 
@@ -2506,21 +2721,24 @@ export class SessionService {
     }
 
     /**
-     * Run the op on ONE frame with bounded retries, then classify a persistent
-     * non-timeout failure (see runEditableContentOp). Returns null when the
-     * frame is skipped as provably unable to contribute content to the capture.
+     * Run ONE in-page evaluate on ONE frame with bounded retries, then
+     * classify a persistent non-timeout failure (see runEditableContentOp).
+     * Returns null when the frame is skipped as provably unable to
+     * contribute content to the capture. Shared by the editable-content ops
+     * and the 0.9.21 fused snapshot prep op — both need the exact same
+     * retry/classification semantics.
      */
-    async function runFrameEditableContentOp(
+    async function runFrameOpWithRetry<T>(
       page: Page,
       sessionId: string,
       frame: Frame,
-      request: EditableContentRequest,
+      evaluate: () => Promise<T>,
       options: EditableOpOptions,
-    ): Promise<EditableContentResult | null> {
+    ): Promise<T | null> {
       for (let attempt = 1; attempt <= FRAME_OP_MAX_ATTEMPTS; attempt++) {
         try {
           return await withTimeout(
-            frame.evaluate(editableContentOp, request),
+            evaluate(),
             SNAPSHOT_TIMEOUT_MS,
             "snapshot timed out",
             "snapshot_timeout",
@@ -2563,6 +2781,27 @@ export class SessionService {
     }
 
     /**
+     * Run the op on ONE frame with bounded retries, then classify a persistent
+     * non-timeout failure (see runFrameOpWithRetry). Returns null when the
+     * frame is skipped as provably unable to contribute content to the capture.
+     */
+    async function runFrameEditableContentOp(
+      page: Page,
+      sessionId: string,
+      frame: Frame,
+      request: EditableContentRequest,
+      options: EditableOpOptions,
+    ): Promise<EditableContentResult | null> {
+      return runFrameOpWithRetry(
+        page,
+        sessionId,
+        frame,
+        () => frame.evaluate(editableContentOp, request),
+        options,
+      );
+    }
+
+    /**
      * Phase 1 of a snapshot cycle (DRY #5 — one parameterized helper for the
      * clear and hide tiers, formerly two near-identical wrappers): run the
      * phase-1 op across every frame — `tier` "clear" empties every non-empty
@@ -2601,6 +2840,135 @@ export class SessionService {
           "snapshot withheld: cannot verify page content",
         );
       }
+    }
+
+    /**
+     * 0.9.21: the FUSED phase 1 of a snapshot cycle — one self-contained
+     * frame.evaluate per frame (snapshotPrepOp in editable-content.ts) that
+     * merges the phase-1 clear/hide op, the main-frame aria-capture root
+     * selector and the per-frame challenge detection into a single IPC round
+     * (previously three separate rounds: runEditableContentPhase1,
+     * snapshotRootSelector, detectChallenge).
+     *
+     * Per-frame retry + failure classification is EXACTLY the editable-content
+     * op's (runFrameOpWithRetry): any attached frame whose content can appear
+     * in the capture but could not be prepped refuses the snapshot; detached
+     * frames and frames that never committed a document are skipped. Every
+     * frame whose prep SUCCEEDED and actually wrote a stash (stashed === true)
+     * is recorded in the caller's `stashedFrames` out-param — filled
+     * incrementally during aggregation, BEFORE a rejection is thrown, so the
+     * caller's finally still restores the frames prepped so far when a later
+     * frame refuses (a refused cycle never leaves cleared content
+     * unrestored). When no frame stashed anything the restore is skipped
+     * entirely (0 IPC).
+     *
+     * Challenge aggregation mirrors detectChallenge: the matched kinds of the
+     * successfully scanned frames resolve by KIND_PRIORITY; when NO frame could
+     * be scanned the state is CHALLENGE_UNVERIFIABLE (fail-closed) rather than
+     * a false "clean". Only the kind crosses the IPC boundary, never page text.
+     *
+     * Error mapping matches runEditableContentPhase1: a NavigatorError (bounded
+     * timeout) keeps its structured code; any other failure maps to
+     * UnredactableError("frame_unverifiable").
+     */
+    async function runSnapshotPrepPhase(
+      page: Page,
+      sessionId: string,
+      tier: "clear" | "hide",
+      stashKey: string,
+      stashedFrames: Set<Frame>,
+    ): Promise<{
+      phase1Frames: Set<Frame>;
+      totalCleared: number;
+      totalHidden: number;
+      totalEditableElementsFound: number;
+      challenge: ChallengeState;
+      rootSelector: string;
+    }> {
+      const frames = page.frames();
+      const phase1Frames = new Set<Frame>(frames);
+      const mainFrame = page.mainFrame();
+      // SpeedUp Phase 1 (carried over): the per-frame preps are INDEPENDENT
+      // (each evaluate runs in its own frame's execution context), so they run
+      // CONCURRENTLY. allSettled preserves the fail-closed invariant: every
+      // frame op SETTLES before any error propagates, and the first failure in
+      // FRAME ORDER wins (the same frame the sequential loop would have failed
+      // on).
+      const settled = await Promise.allSettled(
+        frames.map((frame) => {
+          const request: SnapshotPrepRequest = {
+            op: "prep",
+            tier,
+            stashKey,
+            isMainFrame: frame === mainFrame,
+          };
+          return runFrameOpWithRetry(
+            page,
+            sessionId,
+            frame,
+            () => frame.evaluate(snapshotPrepOp, request),
+            {},
+          );
+        }),
+      );
+      let totalCleared = 0;
+      let totalHidden = 0;
+      let totalEditableElementsFound = 0;
+      let anyScanned = false;
+      const matched = new Set<ChallengeKind>();
+      let rootSelector = "body";
+      let firstRejection: unknown;
+      let hasRejection = false;
+      for (let i = 0; i < settled.length; i++) {
+        const entry = settled[i];
+        if (entry === undefined) continue;
+        if (entry.status === "fulfilled") {
+          const result = entry.value as SnapshotPrepResult | null;
+          if (result === null) continue; // skipped frame — contributes nothing
+          anyScanned = true;
+          totalCleared += result.cleared;
+          totalHidden += result.hidden;
+          totalEditableElementsFound += result.editableElementsFound;
+          if (result.stashed === true) stashedFrames.add(frames[i] as Frame);
+          const kind = result.challengeKind;
+          if (kind === "cloudflare" || kind === "anubis" || kind === "generic") {
+            matched.add(kind);
+          }
+          if (frames[i] === mainFrame && result.rootSelector === ":root") {
+            rootSelector = ":root";
+          }
+        } else if (!hasRejection) {
+          hasRejection = true;
+          firstRejection = entry.reason;
+        }
+      }
+      if (hasRejection) {
+        if (firstRejection instanceof NavigatorError) throw firstRejection;
+        throw new UnredactableError(
+          "frame_unverifiable",
+          "snapshot withheld: cannot verify page content",
+        );
+      }
+      let challenge: ChallengeState;
+      if (!anyScanned) {
+        challenge = CHALLENGE_UNVERIFIABLE;
+      } else {
+        challenge = CHALLENGE_CLEAN;
+        for (const kind of KIND_PRIORITY) {
+          if (matched.has(kind)) {
+            challenge = { detected: true, kind };
+            break;
+          }
+        }
+      }
+      return {
+        phase1Frames,
+        totalCleared,
+        totalHidden,
+        totalEditableElementsFound,
+        challenge,
+        rootSelector,
+      };
     }
 
     /**
@@ -2912,6 +3280,10 @@ export class SessionService {
             });
             if (included.snapshot !== undefined) {
               result.snapshot = included.snapshot;
+              // 0.9.21: the effective mode rides along for ops_log telemetry.
+              if (included.modeEffective !== undefined) {
+                result.snapshotModeEffective = included.modeEffective;
+              }
             } else {
               result.snapshotOmitted = included.omitted;
             }
@@ -3043,6 +3415,10 @@ export class SessionService {
           });
           if (included.snapshot !== undefined) {
             result.snapshot = included.snapshot;
+            // 0.9.21: the effective mode rides along for ops_log telemetry.
+            if (included.modeEffective !== undefined) {
+              result.snapshotModeEffective = included.modeEffective;
+            }
           } else {
             result.snapshotOmitted = included.omitted;
           }

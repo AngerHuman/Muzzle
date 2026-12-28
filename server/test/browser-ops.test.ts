@@ -3358,3 +3358,258 @@ describe("0.9.13 browser result telemetry (ops_log audit rows)", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.21: the audit row records the navigator-reported EFFECTIVE snapshot
+// mode (diff emitted / compact fallback), not merely the requested one.
+// ---------------------------------------------------------------------------
+
+describe("0.9.21 effective snapshot mode telemetry (ops_log audit rows)", () => {
+  const navigateAnswer = (extra: Record<string, unknown>) => ({
+    ok: true,
+    url: "https://login.test/",
+    title: "Fake Title",
+    challenge: { detected: false, kind: null },
+    ...extra,
+  });
+
+  function lastParamsTruncated(stack: BrowserStack, method: string): number {
+    const row = stack.ctx.instance.db
+      .query("SELECT params_truncated FROM ops_log WHERE method = ? ORDER BY id DESC LIMIT 1")
+      .get(method) as { params_truncated: number } | null;
+    return row?.params_truncated ?? -1;
+  }
+
+  test("browser.navigate records modeEffective diff when the navigator emitted a diff", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const diffText = '- heading "Fake" (diff from baseline)';
+    stack.navigator.navigateAnswer = navigateAnswer({
+      snapshot: diffText,
+      snapshotModeEffective: "diff",
+    });
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: true,
+      snapshotMode: "diff",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshot).toBe(diffText);
+    // The effective mode is audit-only: the wire result to the exclave
+    // stays unchanged (no snapshotModeEffective key).
+    expect(res.result.snapshotModeEffective).toBeUndefined();
+
+    const rows = opsLogRows(stack, "browser.navigate");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: true,
+      bytes: Buffer.byteLength(diffText, "utf8"),
+      modeEffective: "diff",
+      delivery: "inline",
+    });
+    expect(lastParamsTruncated(stack, "browser.navigate")).toBe(0);
+  });
+
+  test("browser.navigate records the compact fallback when a requested diff fell back", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.navigateAnswer = navigateAnswer({
+      snapshot: FAKE_SNAPSHOT_TEXT,
+      snapshotModeEffective: "compact",
+    });
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: true,
+      snapshotMode: "diff",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.navigate");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    // The EFFECTIVE mode wins over the requested "diff".
+    expect(params.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "compact",
+      delivery: "inline",
+    });
+  });
+
+  test("browser.navigate records the requested mode when the answer carries no effective field (version skew)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    // An older navigator answer: no snapshotModeEffective key at all.
+    stack.navigator.navigateAnswer = navigateAnswer({ snapshot: FAKE_SNAPSHOT_TEXT });
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+      includeSnapshot: true,
+      snapshotMode: "diff",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.navigate");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "diff",
+      delivery: "inline",
+    });
+  });
+
+  test("browser.reload records the effective mode from the navigator answer", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    stack.navigator.reloadAnswer = navigateAnswer({
+      snapshot: FAKE_SNAPSHOT_TEXT,
+      snapshotModeEffective: "compact",
+    });
+    const res = await callOp(stack.conn, "browser.reload", {
+      sessionId: opened.sessionId,
+      includeSnapshot: true,
+      snapshotMode: "diff",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.snapshotModeEffective).toBeUndefined();
+
+    const rows = opsLogRows(stack, "browser.reload");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "compact",
+      delivery: "inline",
+    });
+  });
+
+  test("browser.act records the effective mode from the navigator answer", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // A diff was emitted for the first act...
+    stack.navigator.actResult = {
+      snapshot: FAKE_SNAPSHOT_TEXT,
+      snapshotModeEffective: "diff",
+    };
+    const diff = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeSnapshot: true,
+      snapshotMode: "diff",
+    });
+    expect(diff.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(diff.result.snapshotModeEffective).toBeUndefined();
+    // ...and a requested diff fell back to compact for the second.
+    stack.navigator.actResult = {
+      snapshot: FAKE_SNAPSHOT_TEXT,
+      snapshotModeEffective: "compact",
+    };
+    const fallback = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "click",
+      ref: "e1",
+      includeSnapshot: true,
+      snapshotMode: "diff",
+    });
+    expect(fallback.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.act");
+    expect(rows).toHaveLength(2);
+    const firstParams = JSON.parse(rows[0]?.params ?? "{}") as Record<string, unknown>;
+    expect(firstParams.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "diff",
+      delivery: "inline",
+    });
+    const secondParams = JSON.parse(rows[1]?.params ?? "{}") as Record<string, unknown>;
+    expect(secondParams.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "compact",
+      delivery: "inline",
+    });
+  });
+
+  test("browser.snapshot records the navigator-reported modeEffective (diff and compact fallback)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const snapshotAnswer = (modeEffective: string) => ({
+      ok: true,
+      snapshot: FAKE_SNAPSHOT_TEXT,
+      challenge: { detected: false, kind: null },
+      modeEffective,
+    });
+    // A diff was emitted...
+    stack.navigator.snapshotAnswer = snapshotAnswer("diff");
+    const diff = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: opened.sessionId,
+      mode: "diff",
+    });
+    expect(diff.type).toBe(MESSAGE_TYPE.RESULT);
+    // ...and a requested diff fell back to compact.
+    stack.navigator.snapshotAnswer = snapshotAnswer("compact");
+    const fallback = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: opened.sessionId,
+      mode: "diff",
+    });
+    expect(fallback.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.snapshot");
+    expect(rows).toHaveLength(2);
+    const firstParams = JSON.parse(rows[0]?.params ?? "{}") as Record<string, unknown>;
+    expect(firstParams.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "diff",
+      delivery: "standalone",
+    });
+    const secondParams = JSON.parse(rows[1]?.params ?? "{}") as Record<string, unknown>;
+    expect(secondParams.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "compact",
+      delivery: "standalone",
+    });
+    // Zero leakage: the snapshot text never reaches the rows.
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain("heading");
+    expect(serialized).not.toContain("textbox");
+  });
+
+  test("browser.snapshot records the requested mode when the answer carries no modeEffective (version skew)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    // An older navigator answer: no modeEffective key at all.
+    stack.navigator.snapshotAnswer = {
+      ok: true,
+      snapshot: FAKE_SNAPSHOT_TEXT,
+      challenge: { detected: false, kind: null },
+    };
+    const res = await callOp(stack.conn, "browser.snapshot", {
+      sessionId: opened.sessionId,
+      mode: "diff",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+
+    const rows = opsLogRows(stack, "browser.snapshot");
+    const params = JSON.parse(rows.at(-1)?.params ?? "{}") as Record<string, unknown>;
+    expect(params.snapshot).toEqual({
+      attached: true,
+      bytes: FAKE_SNAPSHOT_BYTES,
+      modeEffective: "diff",
+      delivery: "standalone",
+    });
+  });
+});

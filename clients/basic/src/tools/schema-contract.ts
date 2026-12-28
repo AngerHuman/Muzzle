@@ -351,9 +351,9 @@ export const TOOL_SCHEMA_CONTRACTS = {
         },
         snapshotMode: {
           type: "string",
-          enum: ["full", "compact", "interactive"],
+          enum: ["full", "compact", "interactive", "diff"],
           description:
-            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive" or "full" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB (the standalone browser_snapshot gets the full ~256 KiB result budget); "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker when needed (refs and challenge iframes preserved); "full" gives the complete tree or fails with snapshot_too_large. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
+            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive", "full" or "diff" (0.9.21 opt-in: only the lines changed since the previous snapshot in this session, auto-falling back to "compact" when no baseline exists or the diff would not save bytes) — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB (the standalone browser_snapshot gets the full ~256 KiB result budget); "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker when needed (refs and challenge iframes preserved); "full" gives the complete tree or fails with snapshot_too_large. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
         },
         includeScreenshot: {
           type: "boolean",
@@ -387,9 +387,9 @@ export const TOOL_SCHEMA_CONTRACTS = {
         },
         snapshotMode: {
           type: "string",
-          enum: ["full", "compact", "interactive"],
+          enum: ["full", "compact", "interactive", "diff"],
           description:
-            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive" or "full" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB (the standalone browser_snapshot gets the full ~256 KiB result budget); "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker when needed (refs and challenge iframes preserved); "full" gives the complete tree or fails with snapshot_too_large. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
+            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive", "full" or "diff" (0.9.21 opt-in: only the lines changed since the previous snapshot in this session, auto-falling back to "compact" when no baseline exists or the diff would not save bytes) — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB (the standalone browser_snapshot gets the full ~256 KiB result budget); "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker when needed (refs and challenge iframes preserved); "full" gives the complete tree or fails with snapshot_too_large. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
         },
         includeScreenshot: {
           type: "boolean",
@@ -412,9 +412,9 @@ export const TOOL_SCHEMA_CONTRACTS = {
         sessionId: SESSION_ID_PROPERTY,
         mode: {
           type: "string",
-          enum: ["full", "compact", "interactive"],
+          enum: ["full", "compact", "interactive", "diff"],
           description:
-            'Optional snapshot mode (default "compact" at this MCP tool layer; the Hub/Navigator wire default remains "full"). "compact" (prunes empty wrappers/chains, truncates long static text) and "interactive" (only actionable controls plus minimal named context; empty when the page has no interactive elements — fall back to "compact"/"full" for static content) FIT large pages to the budget: they tighten further and, when still over, truncate the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker, always preserving refs and ref-carrying challenge iframes. "full" is the verbatim opt-in and stays strict: on large pages it can exceed the size budget and fail with snapshot_too_large. Refs are preserved verbatim in every mode',
+            'Optional snapshot mode (default "compact" at this MCP tool layer; the Hub/Navigator wire default remains "full"). "compact" (prunes empty wrappers/chains, truncates long static text) and "interactive" (only actionable controls plus minimal named context; empty when the page has no interactive elements — fall back to "compact"/"full" for static content) FIT large pages to the budget: they tighten further and, when still over, truncate the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker, always preserving refs and ref-carrying challenge iframes. "full" is the verbatim opt-in and stays strict: on large pages it can exceed the size budget and fail with snapshot_too_large. "diff" (0.9.21, opt-in) returns only the lines changed since the previous snapshot in this session — unchanged runs collapse to \'- ... [N unchanged lines]\', removed lines are never shown (no stale refs), an unchanged page answers a short no-changes header, and it auto-falls back to "compact" on the first capture, after a navigation or URL change, or when the diff would not save bytes. Refs are preserved verbatim in every mode',
         },
         maxDepth: {
           type: "integer",
@@ -505,18 +505,18 @@ export const TOOL_SCHEMA_CONTRACTS = {
         includeSnapshot: {
           type: "boolean",
           description:
-            'Optional (default false): also return the bounded post-op aria snapshot — pass true (or snapshotMode, which implies it) for fresh refs in the same round-trip; pair with snapshotMode "compact"/"interactive" on large pages to stay within the budget. A capture problem never fails the action; the result carries snapshotOmitted with a reason code (snapshot_too_large / snapshot_timeout / snapshot_blocked_sensitive / snapshot_unredactable / snapshot_not_settled / snapshot_capture_failed / snapshot_failed)',
+            'Optional (default true with snapshotMode "compact" when both includeSnapshot and includeScreenshot are omitted): the bounded post-action aria snapshot rides in the result so fresh refs arrive in the same round-trip — opt out with includeSnapshot: false (zero snapshot overhead, e.g. fire-and-forget actions). includeScreenshot: true suppresses the default snapshot unless includeSnapshot: true is passed explicitly; snapshotMode alone implies includeSnapshot. A capture problem never fails the action; the result carries snapshotOmitted with a reason code (snapshot_too_large / snapshot_timeout / snapshot_blocked_sensitive / snapshot_unredactable / snapshot_not_settled / snapshot_capture_failed / snapshot_failed)',
         },
         snapshotMode: {
           type: "string",
-          enum: ["full", "compact", "interactive"],
+          enum: ["full", "compact", "interactive", "diff"],
           description:
-            'Optional mode for the included snapshot: "full" (default), "compact" or "interactive" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB; "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker when needed (refs and challenge iframes preserved). Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
+            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive", "full" or "diff" (0.9.21 opt-in: only the lines changed since the previous snapshot in this session, auto-falling back to "compact" when no baseline exists or the diff would not save bytes) — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB; "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker when needed (refs and challenge iframes preserved). Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
         },
         includeScreenshot: {
           type: "boolean",
           description:
-            "Optional (default false): also attach a bounded inline JPEG (<= 96 KiB base64, password inputs masked) as an image content block after the final action. Never fails the action — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
+            "Optional (default false): also attach a bounded inline JPEG (<= 96 KiB base64, password inputs masked) as an image content block after the final action — a one-round-trip visual check that suppresses the default compact snapshot unless includeSnapshot: true is passed explicitly. Never fails the action — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
         },
       },
       required: ["sessionId"],
@@ -524,7 +524,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
     },
     unknownKeys: "reject",
     outOfRange: "reject",
-    note: "Strict DTO over the shared BrowserActInputDto. Rules the flat schema cannot express, all enforced by the DTO: exactly one of action/actions (the mode rule), the per-action companion rules (click needs ref and no x/y; fill/type need ref+text; press needs ref+key; click_at needs x+y only; drag needs from+to endpoints with exactly one of ref or x+y each, plus no top-level ref/text/key/x/y; every other action forbids from/to/steps), the 1..MAX_BATCH_ACTIONS batch cap, the 0..MAX_CLICK_COORD coordinate bounds and the 1..MAX_DRAG_STEPS steps bound (the coordinate/steps bounds are advertised as schema minimum/maximum on the nested endpoint/steps properties but not on the top-level x/y).",
+    note: "Strict DTO over the shared BrowserActInputDto. Rules the flat schema cannot express, all enforced by the DTO: exactly one of action/actions (the mode rule), the per-action companion rules (click needs ref and no x/y; fill/type need ref+text; press needs ref+key; click_at needs x+y only; drag needs from+to endpoints with exactly one of ref or x+y each, plus no top-level ref/text/key/x/y; every other action forbids from/to/steps), the 1..MAX_BATCH_ACTIONS batch cap, the 0..MAX_CLICK_COORD coordinate bounds and the 1..MAX_DRAG_STEPS steps bound (the coordinate/steps bounds are advertised as schema minimum/maximum on the nested endpoint/steps properties but not on the top-level x/y). The compact-snapshot default (0.9.21) is resolved in the tool's execute() on the MCP client layer only — the DTO and the Hub/Navigator wire contract keep includeSnapshot opt-in.",
   }),
 
   browser_fill_secret: defineToolContract({
