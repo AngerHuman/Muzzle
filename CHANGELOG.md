@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.9.22](https://github.com/AngerHuman/Muzzle/compare/v0.9.21...v0.9.22) (2026-12-28)
+
+
+### Bug Fixes
+
+* **navigator:** flush active pages to about:blank before persistent profile save ([f9a440c](https://github.com/AngerHuman/Muzzle/commit/f9a440cde3bbae69cdcd8221a8e26cb5fd6ea33f))
+* **navigator:** flush active pages to about:blank before persistent profile save ([c3c2434](https://github.com/AngerHuman/Muzzle/commit/c3c2434335097b7af48a15f9f528159bbd3129ac))
+
 ## [0.9.21](https://github.com/AngerHuman/Muzzle/compare/v0.9.20...v0.9.21) (2026-12-28)
 
 
