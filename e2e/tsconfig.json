@@ -1,7 +1,10 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
-    "types": ["bun"]
+    "types": ["bun"],
+    // DOM lib for the playwright-core page.evaluate callbacks in
+    // console-sudo-gate.e2e.ts (they run in the browser, not in Bun).
+    "lib": ["ESNext", "DOM"]
   },
   "include": ["**/*.ts"]
 }
