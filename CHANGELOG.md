@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.9.19](https://github.com/AngerHuman/Muzzle/compare/v0.9.18...v0.9.19) (2026-12-28)
+
+
+### Bug Fixes
+
+* **browser:** add drag action to browser_act and a separate browser.reload op (0.9.19) ([bcf7b01](https://github.com/AngerHuman/Muzzle/commit/bcf7b014e585d3d4ed3320576c81c6a19d1738b5))
+* **browser:** add drag action to browser_act and a separate browser.reload op (0.9.19) ([24da54e](https://github.com/AngerHuman/Muzzle/commit/24da54e1e69638c4bf59a6fbbd7e355b7bd35bf1))
+
 ## [0.9.18](https://github.com/AngerHuman/Muzzle/compare/v0.9.17...v0.9.18) (2026-12-28)
 
 
