@@ -1722,6 +1722,149 @@ revoke it exactly like a live session:
   uid split (supervisor 1000 / browser 1001), read-only rootfs, egress
   lockdown and tini reaping are unchanged.
 
+## Egress identity: per-session locale/timezone (0.9.18)
+
+With `geoip: false` and no explicit `locale`/`config.timezone`, camoucore
+hardcodes `intl.locale.requested = "en-US"` and the browser inherits the
+container `TZ` (unset → UTC) — regardless of the region the exclave
+actually dials from. 0.9.18 closes that gap: the **exclave** (the only
+party that really dials targets, through its policy dialer) resolves its
+own egress region in a background worker and attaches the resolved
+identity to every `browser.open`; the Hub and the navigator re-validate
+and forward it per session; Camoucat launches with
+`geoip: false, locale, config: { timezone }`.
+
+### The exclave worker (`clients/basic/src/egress/egress-identity.ts`)
+
+- **Zero-config, in-memory only**: no env knobs, no Hub DB columns, no
+  disk cache. The endpoint list and the country→locale table are built-in
+  constants; a process restart is a cold start by design (muzzle-mcp is
+  spawned on demand — the first `browser_open` of each process either
+  waits the bounded probe or falls back with a warning; accepted
+  trade-off).
+- **Starts inside `getState()`** (after the `--version` / `--self-check` /
+  `--sudo-gate` early exits, before the stdin read loop), so the initial
+  probe overlaps the MCP `initialize` and the tunnel handshake. Stops on
+  stdin EOF and inside `tryActivate()` before the self-update `execve`
+  (clear timer + destroy the in-flight probe socket WITH an explicit
+  error, so the in-flight dial/TLS/HTTP stage settles on the resulting
+  error/close events immediately instead of hanging until its stage
+  timer; no probe starts after stop). All timers `.unref()`'d.
+- **Probe path** (every outbound byte passes the egress gate): the
+  `dialTarget` policy dialer with worker-owned `{ allowedPorts: [443] }`
+  and a per-attempt dial-timeout override (~1.5 s, not the 10 s default)
+  returns a raw TCP socket to a validated public IP; the worker upgrades
+  it with `tls.connect({ socket, servername: host, rejectUnauthorized:
+  true })` (SNI + WebPKI hostname verification against the endpoint
+  HOSTNAME, never the dialed IP), then issues a bounded HTTP/1.1 `GET`
+  via `http.request({ createConnection })` (the artifact-fetch pattern):
+  **no redirect following** (any non-200 fails the attempt), content-type
+  must be JSON, hard body cap 64 KiB. The geo-JSON answer is parsed
+  through the shared `@muzzle/protocol` `EgressGeoJsonDto`
+  (`ip` + `timezone` + `country_code`; untrusted third-party input,
+  never typeof checks).
+- **Endpoints**: 2–3 fixed built-in HTTPS geo-JSON endpoints
+  (`ipapi.co/json/`, `get.geojs.io/v1/ip/geo.json`, `api.ip.sb/geoip`),
+  tried in order as failover inside ONE absolute deadline: **total probe
+  budget 4 s < the 5 s `browser_open` wait bound**. The remaining budget
+  is recomputed before EVERY stage (dial, TLS handshake, HTTP read), so
+  slow stages cannot compound past the deadline; a stage that finds the
+  budget exhausted fails immediately.
+- **Resolution**: `country_code` → primary BCP-47 locale via a curated
+  built-in table (deliberately approximate for multilingual countries —
+  CH/BE/CA/IN have no single "correct" locale); the IANA timezone comes
+  from the geo answer directly. A country absent from the table yields
+  NO locale (the timezone still applies) — the worker never guesses and
+  **never falls back to the host `LANG`/`TZ`** (that would reintroduce
+  the host-identity leak this feature removes).
+- **State machine**: `resolving` / `ready` / `failed` (`failed` = no
+  value has EVER been resolved). A scheduled refresh failure **never
+  downgrades a ready cache** — the last-known value keeps being served.
+  The network probe runs on every refresh tick (30–60 min base + jitter;
+  failures back off exponentially — first retry after 1 min, doubling per
+  consecutive failure, with base + jitter together capped at 30 min) so an
+  egress IP change is detectable; "IP unchanged" skips
+  only the country→locale re-map. IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+  is normalized before the comparison.
+- **Privacy**: the raw public IP is never logged, never returned to
+  callers and never leaves the exclave process — only the derived
+  locale/timezone do. Probe failures are logged by fixed machine-readable
+  CLASS only (`ProbeError.kind`): stack/TLS/HTTP error texts and
+  validator issue messages can echo peer-controlled content (and dialer
+  errors name IPs), so none of that reaches the log. (Weighed and
+  accepted: the exclave reveals its IP to the probe endpoint at every
+  process start and every refresh, even when no browser session is ever
+  opened.)
+
+### Hybrid `browser_open` (`clients/basic/src/api/tcp.ts`)
+
+- `ready` cache → the values ride the op params immediately, zero wait;
+  a background refresh (successful or failed) never blocks the open and
+  never drops the last-known value (it applies to the NEXT sessions).
+- In-flight probe with no ready value → all concurrent opens await the
+  ONE shared single-flight promise, each with its own bounded timeout
+  (**5 s**) and its own `AbortSignal` (forwarded from
+  `Tool.execute`); a caller timeout/abort never cancels the shared probe,
+  and a late completion warms the cache so the NEXT open uses the values
+  without a warning. The open path **never starts a new probe**.
+- `failed` / timeout / backoff (no in-flight probe) → the session opens
+  **WITHOUT** `egressLocale`/`egressTimezone` (Camoucat's en-US/UTC
+  defaults apply — the fields are deliberately NOT sent as explicit
+  defaults, so a profile created during an outage does not freeze them)
+  and the result carries
+  `egressIdentityWarning: { code: "egress_identity_unavailable",
+  locale: "en-US", timezone: "UTC", message }` — **suppressed when
+  `profileStatus === "restored"`** (a restored profile launches with its
+  own frozen identity, not the live fallback). No raw IP, no secrets.
+
+### Wire path and validation
+
+`egressLocale`/`egressTimezone` (exclave → Hub op params, attached in
+`TcpApi.browserOpen` when building opParams — NOT via the agent-facing
+input DTO) → Hub `OpenParamsDto` (STRICT, Hub-local fields) →
+`BrowserService.open` opts → `navigator.openSession` as
+`locale`/`timezone` (`NavigatorSessionOpen`) → navigator `OpenSessionDto`
+(STRICT) → Camoucat launch options. The shared BCP-47 regex +
+`Intl.DateTimeFormat` IANA check + length caps (35/64) live in
+`@muzzle/protocol/src/browser-dto.ts` and are reused at every hop and in
+the profile meta, so a malformed value is rejected as
+`bad_request`/422 at the boundary — never surfacing as a camoucore
+`launch_failed`. The agent-facing `browser_open` MCP schema is
+**unchanged** (`additionalProperties: false`, exactly `recordVideo` /
+`profile` / `autoScreenshot`); the egress fields are exclave
+infrastructure assertions, not agent choices. `ops_log.params` records
+the two values (coarse, non-secret — consistent with the already-logged
+`url`; accepted deliberately).
+
+### Persistent profiles
+
+Resolved values are frozen **additively** into `meta.json`
+(`locale`/`timezone`, no `schemaVersion` bump — old meta files without
+the fields still restore) at create/commit; the session carries its
+EFFECTIVE values so every subsequent commit re-writes them (a repeat
+close never erases them). Restore precedence: stored values **win** over
+the incoming per-open ones (a restored profile keeps one coherent
+identity — frozen UA/screen must not flap with a changed egress region).
+A profile created during a fallback stores no fields and adopts the live
+values on its next restore, freezing them at that commit; an old
+pre-0.9.18 profile behaves the same. Ephemeral sessions always use the
+live values.
+
+### Known limitations (accepted)
+
+- Mid-session IP changes cannot be applied (Camoucat reads prefs at
+  launch); two sessions opened across a worker refresh may carry
+  different identities.
+- The probe measures the same host/source-address selection as browser
+  CONNECTs, but per-destination variance remains (IPv6 vs IPv4 answers,
+  NAT/CDN steering) — best-effort, not exact.
+- The country→locale table is inherently lossy for multilingual
+  countries and wrong for expats/VPN/datacenter IPs; unmapped countries
+  get no locale.
+- Cold start: every muzzle-mcp process start re-probes (no disk cache),
+  so the first `browser_open` of a process may wait up to 5 s or fall
+  back with the warning.
+
 ## Follow-ups (explicitly NOT in this change)
 
 - Capability-gated MCP `tools/list` (tools are statically listed; calls are

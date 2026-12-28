@@ -11,19 +11,27 @@
  */
 
 import {
+  BROWSER_LOCALE_MESSAGE,
   BROWSER_REF_RE,
+  BROWSER_TIMEZONE_MESSAGE,
   BrowserActInputDto,
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserSnapshotFieldsDto,
+  isValidIanaTimezone,
+  LOCALE_BCP47_RE,
+  MAX_LOCALE_LENGTH,
+  MAX_TIMEZONE_LENGTH,
 } from "@muzzle/protocol/browser-dto";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
+  Custom,
   IsBoolean,
   IsIn,
   IsOptional,
   IsString,
   Matches,
+  MaxLength,
   STRICT_VALIDATE_OPTIONS,
   Transform,
   Validator,
@@ -68,11 +76,32 @@ export class SnapshotParamsDto extends BrowserSnapshotFieldsDto {
  * contract (@muzzle/protocol/browser-dto BrowserOpenProfileFieldsDto) this
  * class extends, so the Hub and the exclave client tool cannot drift. Absent
  * fields keep the existing browser_open({}) behavior unchanged.
+ *
+ * 0.9.18: optional `egressLocale` / `egressTimezone` — the exclave's resolved
+ * egress identity, attached by the exclave client when building the opParams
+ * (NOT agent-settable: the shared agent-facing base class and the pinned MCP
+ * tool schema deliberately do NOT carry these fields). Declared Hub-locally
+ * because this DTO is STRICT — an undeclared field would answer bad_request.
+ * Validated with the shared @muzzle/protocol BCP-47 / IANA helpers so a
+ * malformed value is rejected HERE as bad_request, never surfacing later as
+ * a navigator launch_failed.
  */
 export class OpenParamsDto extends BrowserOpenProfileFieldsDto {
   @IsBoolean()
   @IsOptional()
   recordVideo?: boolean;
+
+  @Matches(LOCALE_BCP47_RE, BROWSER_LOCALE_MESSAGE)
+  @MaxLength(MAX_LOCALE_LENGTH, BROWSER_LOCALE_MESSAGE)
+  @IsString(BROWSER_LOCALE_MESSAGE)
+  @IsOptional()
+  egressLocale?: string;
+
+  @Custom(isValidIanaTimezone, BROWSER_TIMEZONE_MESSAGE)
+  @MaxLength(MAX_TIMEZONE_LENGTH, BROWSER_TIMEZONE_MESSAGE)
+  @IsString(BROWSER_TIMEZONE_MESSAGE)
+  @IsOptional()
+  egressTimezone?: string;
 }
 
 /** `browser.profiles.list` params: none (strict empty object). */

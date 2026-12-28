@@ -2,14 +2,24 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import {
+  BROWSER_LOCALE_MESSAGE,
+  BROWSER_TIMEZONE_MESSAGE,
+  isValidIanaTimezone,
+  LOCALE_BCP47_RE,
+  MAX_LOCALE_LENGTH,
+  MAX_TIMEZONE_LENGTH,
+} from "@muzzle/protocol/browser-dto";
 import { ID_SEGMENT_RE, ID_SEGMENT_SOURCE } from "@muzzle/protocol/wire-shapes";
 import {
   Custom,
   IsIn,
   IsInt,
+  IsOptional,
   IsString,
   isAbsolutePath,
   Matches,
+  MaxLength,
   Validator,
 } from "@muzzle/validator";
 
@@ -24,7 +34,8 @@ import {
  *
  *   <rootDir>/<profileId>/            saved profile dir, mode 0700
  *   <rootDir>/<profileId>/profile/    the Firefox user-data dir
- *   <rootDir>/<profileId>/meta.json   { schemaVersion, browserVersion, fingerprint }
+ *   <rootDir>/<profileId>/meta.json   { schemaVersion, browserVersion, fingerprint,
+ *                                       locale?, timezone? (0.9.18 additive) }
  *   <rootDir>/.staging/               mode 0711 (traverse-only for non-owners)
  *   <rootDir>/.staging/<sessionId>/   active session's user-data dir
  *
@@ -93,6 +104,16 @@ export interface PreparedProfile {
    */
   fingerprint: Record<string, unknown>;
   status: "created" | "restored";
+  /**
+   * 0.9.18 egress identity: the profile's FROZEN locale/timezone from
+   * meta.json. Present on "restored" when the profile was created/committed
+   * with resolved values; absent on "created" (nothing stored yet) and on
+   * profiles saved before 0.9.18 or during an exclave fallback (they adopt
+   * the live values on the next open and freeze them at that commit). On
+   * restore these values win over the incoming per-open ones.
+   */
+  locale?: string;
+  timezone?: string;
 }
 
 /**
@@ -175,6 +196,26 @@ class ProfileMetaDto extends Validator {
     return true;
   })
   fingerprint: Record<string, unknown>;
+
+  /**
+   * 0.9.18 egress identity: the profile's FROZEN resolved locale/timezone,
+   * written additively at commit (no schemaVersion bump — unknown keys are
+   * stripped by older readers, and old meta.json without these fields still
+   * restores and adopts live values on its next open). Validated with the
+   * shared @muzzle/protocol helpers; a malformed stored value fails the
+   * restore closed (profile_unrestorable).
+   */
+  @Matches(LOCALE_BCP47_RE, BROWSER_LOCALE_MESSAGE)
+  @MaxLength(MAX_LOCALE_LENGTH, BROWSER_LOCALE_MESSAGE)
+  @IsString(BROWSER_LOCALE_MESSAGE)
+  @IsOptional()
+  locale?: string;
+
+  @Custom(isValidIanaTimezone, BROWSER_TIMEZONE_MESSAGE)
+  @MaxLength(MAX_TIMEZONE_LENGTH, BROWSER_TIMEZONE_MESSAGE)
+  @IsString(BROWSER_TIMEZONE_MESSAGE)
+  @IsOptional()
+  timezone?: string;
 }
 
 function assertProfileId(profileId: string): void {
@@ -463,7 +504,15 @@ export class ProfileStore {
       throw new ProfileStoreError("profile copy failed", "profile_io");
     }
     this.log({ event: "profile.prepared", profileId, sessionId, status: "restored" });
-    return { stagingDir, fingerprint: meta.fingerprint, status: "restored" };
+    return {
+      stagingDir,
+      fingerprint: meta.fingerprint,
+      status: "restored",
+      // 0.9.18: the frozen egress identity rides back to the session so a
+      // restore prefers it over the incoming per-open values.
+      ...(meta.locale !== undefined ? { locale: meta.locale } : {}),
+      ...(meta.timezone !== undefined ? { timezone: meta.timezone } : {}),
+    };
   }
 
   /**
@@ -480,7 +529,19 @@ export class ProfileStore {
   commit(
     profileId: string,
     sessionId: string,
-    meta: { browserVersion: string; fingerprint: Record<string, unknown> },
+    meta: {
+      browserVersion: string;
+      fingerprint: Record<string, unknown>;
+      /**
+       * 0.9.18 egress identity: the session's EFFECTIVE resolved
+       * locale/timezone, frozen additively into meta.json. Absent (a
+       * fallback open carried none) writes nothing — the profile is not
+       * poisoned with the en-US/UTC defaults and adopts live values on its
+       * next restore.
+       */
+      locale?: string;
+      timezone?: string;
+    },
   ): void {
     assertProfileId(profileId);
     assertSessionId(sessionId);
@@ -555,6 +616,9 @@ export class ProfileStore {
             schemaVersion: PROFILE_SCHEMA_VERSION,
             browserVersion: meta.browserVersion,
             fingerprint: meta.fingerprint,
+            // 0.9.18: additive frozen egress identity (absent -> not written).
+            ...(meta.locale !== undefined ? { locale: meta.locale } : {}),
+            ...(meta.timezone !== undefined ? { timezone: meta.timezone } : {}),
           },
           null,
           2,

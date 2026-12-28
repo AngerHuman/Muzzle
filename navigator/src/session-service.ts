@@ -706,6 +706,15 @@ export class SessionService {
               store.commit(session.profileId, sessionId, {
                 browserVersion: store.browserVersion,
                 fingerprint: session.profileFingerprint ?? {},
+                // 0.9.18: freeze the session's EFFECTIVE egress identity
+                // (resolved values only — a fallback open carried none, so
+                // nothing is written and the profile adopts live values on
+                // its next restore). On a restore these equal the stored
+                // values, so every subsequent commit preserves them.
+                ...(session.effectiveLocale !== null ? { locale: session.effectiveLocale } : {}),
+                ...(session.effectiveTimezone !== null
+                  ? { timezone: session.effectiveTimezone }
+                  : {}),
               });
               profileSaved = true;
               logLine({ event: "session.profile_saved", sessionId, profileId: session.profileId });
@@ -960,6 +969,16 @@ export class SessionService {
         let preparedProfile: PreparedProfile | null = null;
         /** The prepare() status, captured before ownership moves to the session. */
         let profileStatus: "created" | "restored" | null = null;
+        /**
+         * 0.9.18 egress identity: the EFFECTIVE locale/timezone, resolved
+         * after prepare() (a restored profile's frozen values win over the
+         * incoming per-open ones) and carried into the session record so
+         * every later commit re-writes them. Declared here (doOpen scope)
+         * because the launch options and the session record live in
+         * different try blocks.
+         */
+        let effectiveLocale: string | undefined;
+        let effectiveTimezone: string | undefined;
         const dropStaging = (): void => {
           if (preparedProfile === null) return;
           profileStore?.discardStaging(input.sessionId);
@@ -1113,6 +1132,18 @@ export class SessionService {
               throw new NavigatorError("profile staging failed", "profile_io");
             }
           }
+          // 0.9.18 egress identity: resolve the EFFECTIVE locale/timezone
+          // for this session. Restore precedence: a restored persistent
+          // profile's frozen meta.json values win over the incoming per-open
+          // values (the profile keeps one coherent identity — frozen UA /
+          // screen must not flap with a changed egress region); a created
+          // profile or an ephemeral session uses the incoming live values;
+          // absent incoming values (exclave fallback) mean the Camoucat
+          // geoip:false defaults apply and NOTHING is frozen into the
+          // profile (a profile created during an outage adopts the resolved
+          // values on its next restore and freezes them at that commit).
+          effectiveLocale = preparedProfile?.locale ?? input.locale;
+          effectiveTimezone = preparedProfile?.timezone ?? input.timezone;
           const launch = browserLaunch.launcher ?? Camoucat;
           const launchPromise = launch({
             headless: "virtual",
@@ -1131,6 +1162,12 @@ export class SessionService {
             // createDownloadsDir). Camoucat forwards it through to
             // playwright-core's launch options, which honor downloadsPath.
             downloadsPath,
+            // 0.9.18 egress identity: explicit per-session locale/timezone
+            // win cleanly over anything the persisted fingerprint carries
+            // (camoucore applies the explicit locale AFTER the fingerprint
+            // merge). Absent both -> the geoip:false en-US/UTC defaults.
+            ...(effectiveLocale !== undefined ? { locale: effectiveLocale } : {}),
+            ...(effectiveTimezone !== undefined ? { config: { timezone: effectiveTimezone } } : {}),
             ...(browserLaunch.executablePath !== undefined
               ? { executable_path: browserLaunch.executablePath }
               : {}),
@@ -1313,6 +1350,10 @@ export class SessionService {
             profileId: preparedProfile !== null ? (input.profileId as string) : null,
             profileStagingDir: preparedProfile !== null ? preparedProfile.stagingDir : null,
             profileFingerprint: preparedProfile !== null ? preparedProfile.fingerprint : null,
+            // 0.9.18: the effective egress identity, carried so every later
+            // profile commit re-writes it (repeat closes never erase it).
+            effectiveLocale: effectiveLocale ?? null,
+            effectiveTimezone: effectiveTimezone ?? null,
           };
           sessions.set(input.sessionId, session);
           // Ownership of the staging dir moves into the session record HERE:

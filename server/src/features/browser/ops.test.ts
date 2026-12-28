@@ -275,3 +275,84 @@ describe("browser.act snapshotMode (0.9.2)", () => {
     expect(calls).toEqual([]);
   });
 });
+
+// --- 0.9.18 egress identity on browser.open -----------------------------------
+
+describe("browser.open egress identity params (0.9.18)", () => {
+  interface OpenCall {
+    exclaveId: string;
+    hubSessionId: string;
+    opts: Record<string, unknown>;
+  }
+
+  function makeOpenHandler(openCalls: OpenCall[]) {
+    const service = {
+      ready: () => ({ ok: true }),
+      open: async (exclaveId: string, hubSessionId: string, opts: Record<string, unknown>) => {
+        openCalls.push({ exclaveId, hubSessionId, opts });
+        return {
+          session: { sessionId: SESSION_ID },
+          grant: { sessionId: SESSION_ID, token: "t".repeat(64) },
+          profileStatus: undefined,
+        };
+      },
+    } as unknown as BrowserService;
+    return createBrowserOpsHandler(
+      null as unknown as Database,
+      null as unknown as ServerConfig,
+      service,
+    );
+  }
+
+  test("forwards valid egressLocale/egressTimezone into the service.open opts", async () => {
+    const openCalls: OpenCall[] = [];
+    const handler = makeOpenHandler(openCalls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.open", {
+      egressLocale: "pl-PL",
+      egressTimezone: "Europe/Warsaw",
+    });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("ok");
+    expect(openCalls).toHaveLength(1);
+    expect(openCalls[0]?.opts.egressLocale).toBe("pl-PL");
+    expect(openCalls[0]?.opts.egressTimezone).toBe("Europe/Warsaw");
+  });
+
+  test("keeps the backward-compatible shape when the fields are absent", async () => {
+    const openCalls: OpenCall[] = [];
+    const handler = makeOpenHandler(openCalls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.open", {});
+    expect(lastFrame(peer).type).toBe("ok");
+    expect(openCalls).toHaveLength(1);
+    expect(openCalls[0]?.opts.egressLocale).toBeUndefined();
+    expect(openCalls[0]?.opts.egressTimezone).toBeUndefined();
+  });
+
+  test("rejects malformed egressLocale/egressTimezone with bad_request (service.open never called)", async () => {
+    const openCalls: OpenCall[] = [];
+    const handler = makeOpenHandler(openCalls);
+    for (const params of [
+      { egressLocale: "" },
+      { egressLocale: "EN-US" },
+      { egressLocale: "en_US" },
+      { egressLocale: "../etc" },
+      { egressLocale: "x".repeat(36) },
+      { egressLocale: 42 },
+      { egressTimezone: "Mars/Olympus" },
+      { egressTimezone: "Invalid/Zone" },
+      { egressTimezone: "../etc" },
+      { egressTimezone: "" },
+      { egressTimezone: "x".repeat(65) },
+      { egressTimezone: 42 },
+    ]) {
+      const peer = makePeer();
+      await call(handler, peer, "browser.open", params);
+      const frame = lastFrame(peer);
+      expect(frame.type).toBe("err");
+      expect(frame.code).toBe("bad_request");
+    }
+    expect(openCalls).toEqual([]);
+  });
+});

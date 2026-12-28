@@ -46,6 +46,7 @@ import {
   readBrowserSnapshotResult,
   readInjectResult,
 } from "./tcp-browser-results";
+import type { EgressIdentityProvider, EgressIdentityValue } from "./tcp-egress-lifecycle";
 import { TcpEgressCoordinator, type TcpEgressCoordinatorOptions } from "./tcp-egress-lifecycle";
 import { TcpOpsTransport } from "./tcp-ops-transport";
 
@@ -96,11 +97,33 @@ export interface TcpApiOptions {
    * seam: the real EgressManager dials the navigator ingress over TLS.
    */
   egress?: TcpEgressCoordinatorOptions;
+  /**
+   * 0.9.18 egress-identity provider (the background worker constructed in
+   * getState()). Absent keeps the pre-0.9.18 behavior: no egressLocale /
+   * egressTimezone fields on browser.open and no fallback warning. Test seam:
+   * a fake provider drives the hybrid open semantics without any network.
+   */
+  egressIdentity?: EgressIdentityProvider;
 }
+
+/**
+ * 0.9.18: the per-caller bound on the egress-identity wait inside
+ * browser_open. Strictly above the worker's total probe budget (4 s) so a
+ * healthy cold-start probe resolves inside the wait instead of deterministically
+ * timing out into the fallback.
+ */
+export const EGRESS_IDENTITY_OPEN_WAIT_MS = 5_000;
+
+/** The 0.9.18 fallback notice text (no raw IP, no secrets). */
+const EGRESS_IDENTITY_WARNING_MESSAGE =
+  "Egress locale/timezone could not be resolved (background probe failed, timed out or is backing off); " +
+  "this session opened with the Camoucat geoip:false defaults (locale en-US, timezone UTC). " +
+  "A later browser_open uses the resolved egress identity once the background probe succeeds.";
 
 export class TcpApi extends Api implements UpdateTransport {
   private readonly transport: TcpOpsTransport;
   private readonly egress: TcpEgressCoordinator;
+  private readonly egressIdentity: EgressIdentityProvider | undefined;
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
   /**
    * The gate state the hub pushed over the live session (`sudo.state` events),
@@ -127,6 +150,7 @@ export class TcpApi extends Api implements UpdateTransport {
       },
     });
     this.egress = new TcpEgressCoordinator(this.transport, options.egress);
+    this.egressIdentity = options.egressIdentity;
 
     session.onMessage((answer) => this.transport.handleOpAnswer(answer));
     session.onEvent((event) => this.handleEvent(event));
@@ -210,22 +234,69 @@ export class TcpApi extends Api implements UpdateTransport {
 
   // --- browser (navigator) ops ---------------------------------------------------
 
-  async browserOpen(params: BrowserOpenParams = {}): Promise<BrowserOpenResult> {
+  async browserOpen(
+    params: BrowserOpenParams = {},
+    signal?: AbortSignal,
+  ): Promise<BrowserOpenResult> {
     // Browser launch can take many seconds on the navigator side; the open
     // wait is aligned above the Hub's open timeout. `recordVideo` (Phase 1)
     // and `profile` (persistent sessions, Phase 1) are the optional params;
     // absent keeps browser_open({}) unchanged.
+    //
+    // 0.9.18 hybrid egress identity (the fields are exclave infrastructure
+    // assertions, attached HERE when building opParams — never via the
+    // agent-facing input DTO):
+    // - ready cache -> used immediately, zero wait (a background refresh,
+    //   successful or failed, never blocks the open and never drops the
+    //   last-known value);
+    // - in-flight probe with no ready value -> await the ONE shared
+    //   single-flight promise with this caller's bounded timeout (5 s) and
+    //   AbortSignal; a timeout/abort never cancels the shared probe, and a
+    //   late completion warms the cache for the NEXT open;
+    // - failed/timeout/backoff (no in-flight probe) -> open WITHOUT the
+    //   fields (Camoucat defaults en-US/UTC apply) and answer the structured
+    //   egressIdentityWarning — suppressed on profileStatus "restored"
+    //   (the profile launches with its own frozen identity);
+    // - the open path NEVER starts a new probe.
+    let identity: EgressIdentityValue | null = null;
+    const provider = this.egressIdentity;
+    if (provider !== undefined) {
+      identity = provider.currentIdentity();
+      if (identity === null) {
+        identity = await provider.waitForIdentity(EGRESS_IDENTITY_OPEN_WAIT_MS, signal);
+      }
+    }
     const opParams: Record<string, unknown> = {};
     if (params.recordVideo === true) opParams.recordVideo = true;
     if (params.profile !== undefined) opParams.profile = params.profile;
     // 0.9.3: explicit autoScreenshot rides the open op; absent lets the Hub
     // resolve its configured default.
     if (params.autoScreenshot !== undefined) opParams.autoScreenshot = params.autoScreenshot;
+    // 0.9.18: resolved egress identity (absent on fallback — the fields are
+    // NOT sent as explicit en-US/UTC, so a profile created during an outage
+    // does not freeze the fallback defaults into meta.json).
+    if (identity?.locale !== undefined) opParams.egressLocale = identity.locale;
+    if (identity?.timezone !== undefined) opParams.egressTimezone = identity.timezone;
     // F05: the per-method matrix deadline (180 s for browser.open) applies.
     const result = await this.transport.request("browser.open", opParams);
     // The egress half — grant validation, fail-closed tunnel startup and the
     // grant-secrecy boundary — lives in the coordinator.
-    return this.egress.open(result, this.config.exclaveId);
+    const openResult = await this.egress.open(result, this.config.exclaveId);
+    // 0.9.18: the fallback notice rides the MCP-facing result only when no
+    // identity was attached AND the session did not restore a profile with
+    // its own frozen identity.
+    if (identity === null && provider !== undefined && openResult.profileStatus !== "restored") {
+      return {
+        ...openResult,
+        egressIdentityWarning: {
+          code: "egress_identity_unavailable",
+          locale: "en-US",
+          timezone: "UTC",
+          message: EGRESS_IDENTITY_WARNING_MESSAGE,
+        },
+      };
+    }
+    return openResult;
   }
 
   async browserNavigate(

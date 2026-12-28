@@ -76,7 +76,7 @@ class MockBrowserApi extends Api {
     if (this.browserError !== undefined) throw this.browserError;
   }
 
-  async browserOpen(params?: BrowserOpenParams): Promise<BrowserOpenResult> {
+  async browserOpen(params?: BrowserOpenParams, _signal?: AbortSignal): Promise<BrowserOpenResult> {
     this.record("browserOpen", [params ?? {}]);
     // Echo the profile back like the Hub does (created on first use).
     return {
@@ -2102,5 +2102,30 @@ describe("0.9.3 inline visual feedback (client tools)", () => {
     expect(content[0]?.type).toBe("text");
     expect(content[0]?.text ?? "").not.toContain("aGVsbG8=");
     expect(content[1]).toEqual({ type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" });
+  });
+});
+
+// --- 0.9.18 egress identity: the tool forwards the cancellation signal --------
+
+describe("browser_open tool egress identity plumbing (0.9.18)", () => {
+  test("execute forwards the AbortSignal to api.browserOpen", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    const original = api.browserOpen.bind(api);
+    api.browserOpen = (params?: BrowserOpenParams, signal?: AbortSignal) => {
+      seenSignal = signal;
+      return original(params, signal);
+    };
+    await tool.execute({}, controller.signal);
+    expect(seenSignal).toBe(controller.signal);
+  });
+
+  test("execute without a signal keeps the pre-0.9.18 call shape", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    await tool.execute({ profile: "work" });
+    expect(api.calls).toEqual([{ method: "browserOpen", args: [{ profile: "work" }] }]);
   });
 });

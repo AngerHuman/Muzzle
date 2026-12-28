@@ -340,16 +340,21 @@ export class BrowserOpenTool extends Tool {
   // above remains the validation boundary.
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_open.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     // Default behavior unchanged: no arguments → no recording, no profile.
     const validated = BrowserOpenInputDto.validate(input ?? {});
     if (!validated.ok) throw firstIssue(validated);
     const { recordVideo, profile, autoScreenshot } = validated.value;
-    return await this.api.browserOpen({
-      ...(recordVideo === true ? { recordVideo: true } : {}),
-      ...(profile !== undefined ? { profile } : {}),
-      ...(autoScreenshot !== undefined ? { autoScreenshot } : {}),
-    });
+    // 0.9.18: the cancellation signal rides into TcpApi.browserOpen — it
+    // aborts the bounded egress-identity wait only, never the shared probe.
+    return await this.api.browserOpen(
+      {
+        ...(recordVideo === true ? { recordVideo: true } : {}),
+        ...(profile !== undefined ? { profile } : {}),
+        ...(autoScreenshot !== undefined ? { autoScreenshot } : {}),
+      },
+      signal,
+    );
   }
 }
 

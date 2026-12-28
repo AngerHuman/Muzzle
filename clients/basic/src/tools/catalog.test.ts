@@ -569,3 +569,42 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     expect(contract.note).toContain("client layer");
   });
 });
+
+// --- 0.9.18 egress identity: the agent-facing browser_open schema is unchanged ---
+
+describe("browser_open schema contract parity (0.9.18 egress identity)", () => {
+  test("the advertised browser_open inputSchema keeps additionalProperties: false and exposes NO egress fields", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.browser_open;
+    expect(contract.inputSchema.additionalProperties).toBe(false);
+    const props = Object.keys(
+      (contract.inputSchema.properties ?? {}) as Record<string, unknown>,
+    ).sort();
+    // Exactly the pre-0.9.18 agent-facing properties — the exclave's
+    // egressLocale/egressTimezone are infrastructure assertions attached to
+    // the internal op params, never agent-settable via the MCP schema.
+    expect(props).toEqual(["autoScreenshot", "profile", "recordVideo"]);
+    for (const leaked of ["egressLocale", "egressTimezone", "locale", "timezone"]) {
+      expect(props).not.toContain(leaked);
+    }
+  });
+
+  test("the browser_open tool DTO rejects the egress fields as unknown keys (strict)", () => {
+    // The agent cannot set the egress identity through the tool input: the
+    // STRICT DTO (inherited from the shared BrowserOpenProfileFieldsDto base)
+    // refuses the infrastructure fields as unknown keys.
+    for (const input of [
+      { egressLocale: "pl-PL" },
+      { egressTimezone: "Europe/Warsaw" },
+      { locale: "pl-PL" },
+      { timezone: "Europe/Warsaw" },
+      { recordVideo: true, egressLocale: "pl-PL", egressTimezone: "Europe/Warsaw" },
+    ]) {
+      expect(BrowserOpenInputDto.validate(input).ok).toBe(false);
+    }
+    // The legitimate agent-facing shape still validates.
+    expect(
+      BrowserOpenInputDto.validate({ recordVideo: true, profile: "work", autoScreenshot: "off" })
+        .ok,
+    ).toBe(true);
+  });
+});

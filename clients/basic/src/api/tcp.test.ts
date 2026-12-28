@@ -22,6 +22,7 @@ import type { ExclaveOutboundMessage } from "@muzzle/tunnel/exclave";
 import type { Op } from "@muzzle/wire";
 import { ErrorMessage, encodeWireMessage, OpResult } from "@muzzle/wire";
 import type { Config } from "../config";
+import type { EgressIdentityProvider, EgressIdentityValue } from "../egress/egress-identity";
 import type {
   ExclaveEvent,
   ExclaveLimits,
@@ -31,7 +32,7 @@ import type {
   ExclaveSessionStateChange,
 } from "../exclave/session";
 import { ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
-import { isRetryableOp, TcpApi } from "./tcp";
+import { EGRESS_IDENTITY_OPEN_WAIT_MS, isRetryableOp, TcpApi } from "./tcp";
 
 /**
  * `TcpApi` against a fake `ExclaveSession`: the sudo ops, the event plane
@@ -3175,3 +3176,299 @@ const F05_GRANT = {
   ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
   allowedPorts: [443],
 };
+
+// ---------------------------------------------------------------------------
+// 0.9.18 browser_open hybrid egress identity
+// ---------------------------------------------------------------------------
+
+describe("TcpApi browser_open egress identity (0.9.18)", () => {
+  const makeGrant = (sessionId: string) => ({
+    sessionId,
+    exclaveId: "ex_test",
+    token: "a".repeat(64),
+    grantExpiresAt: 1_800_000_000_000,
+    hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+    ingressHost: "navigator.example",
+    ingressPort: 9444,
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+    allowedPorts: [443],
+  });
+
+  class FakeManager {
+    started = false;
+    constructor(private readonly readyResult: boolean) {}
+    start(): void {
+      this.started = true;
+    }
+    waitReady(): Promise<boolean> {
+      return Promise.resolve(this.readyResult);
+    }
+    stop(): void {}
+  }
+
+  function browserSession(): FakeExclaveSession {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = ["browser.open", "browser.close"];
+    return session;
+  }
+
+  class FakeIdentityProvider implements EgressIdentityProvider {
+    ready: EgressIdentityValue | null = null;
+    waitCalls = 0;
+    /** The timeoutMs of the last waitForIdentity call (bounds assertion). */
+    lastTimeoutMs: number | null = null;
+    waitImpl: (timeoutMs: number, signal?: AbortSignal) => Promise<EgressIdentityValue | null> =
+      () => Promise.resolve(null);
+
+    currentIdentity(): EgressIdentityValue | null {
+      return this.ready;
+    }
+
+    waitForIdentity(timeoutMs: number, signal?: AbortSignal): Promise<EgressIdentityValue | null> {
+      this.waitCalls += 1;
+      this.lastTimeoutMs = timeoutMs;
+      return this.waitImpl(timeoutMs, signal);
+    }
+  }
+
+  function makeApi(session: FakeExclaveSession, provider?: FakeIdentityProvider) {
+    const manager = new FakeManager(true);
+    const api = new TcpApi(CONFIG, session, {
+      egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+      ...(provider !== undefined ? { egressIdentity: provider } : {}),
+    });
+    return { api, manager };
+  }
+
+  function answerOpen(
+    session: FakeExclaveSession,
+    sessionId: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    answerOpAt(session, session.sentOps.length - 1, sessionId, extra);
+  }
+
+  function answerOpAt(
+    session: FakeExclaveSession,
+    index: number,
+    sessionId: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    const op = session.sentOps[index];
+    if (op === undefined) throw new Error(`no op at index ${index}`);
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { sessionId, grant: makeGrant(sessionId), ...extra },
+      }),
+    );
+  }
+
+  test("a ready identity rides the op params immediately, with no wait and no warning", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    provider.ready = { locale: "pl-PL", timezone: "Europe/Warsaw" };
+    const { api } = makeApi(session, provider);
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.open");
+    expect(op.params).toEqual({ egressLocale: "pl-PL", egressTimezone: "Europe/Warsaw" });
+    // The ready cache never enters the bounded wait.
+    expect(provider.waitCalls).toBe(0);
+    answerOpen(session, "bs_1");
+    expect(await pending).toEqual({ sessionId: "bs_1" });
+  });
+
+  test("a partial identity (timezone only, unmapped country) sends only egressTimezone, no warning", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    // Unmapped country: the worker resolved a timezone but no locale.
+    provider.ready = { timezone: "Antarctica/McMurdo" };
+    const { api } = makeApi(session, provider);
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    expect(op.params).toEqual({ egressTimezone: "Antarctica/McMurdo" });
+    expect("egressLocale" in (op.params as Record<string, unknown>)).toBe(false);
+    expect(provider.waitCalls).toBe(0);
+    answerOpen(session, "bs_1");
+    // An identity WAS attached (partially), so no fallback warning.
+    expect(await pending).toEqual({ sessionId: "bs_1" });
+  });
+
+  test("an in-flight probe wait defers the op, then attaches the resolved identity", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    provider.waitImpl = async () => {
+      await gate;
+      return { locale: "de-DE", timezone: "Europe/Berlin" };
+    };
+    const { api } = makeApi(session, provider);
+
+    const pending = api.browserOpen();
+    // The open waits on the in-flight probe: no op has left yet.
+    await Bun.sleep(10);
+    expect(session.sentOps).toHaveLength(0);
+    // The per-caller bound is the exported 5 s open-wait constant (strictly
+    // above the worker's 4 s total probe budget).
+    expect(provider.lastTimeoutMs).toBe(EGRESS_IDENTITY_OPEN_WAIT_MS);
+    expect(EGRESS_IDENTITY_OPEN_WAIT_MS).toBe(5000);
+    release();
+    await waitForOp(session);
+    const op = session.lastOp();
+    expect(op.params).toEqual({ egressLocale: "de-DE", egressTimezone: "Europe/Berlin" });
+    answerOpen(session, "bs_1");
+    expect(await pending).toEqual({ sessionId: "bs_1" });
+  });
+
+  test("failed/timeout wait opens WITHOUT the fields and answers the structured warning", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    provider.waitImpl = () => Promise.resolve(null);
+    const { api } = makeApi(session, provider);
+
+    const pending = api.browserOpen();
+    await waitForOp(session);
+    const op = session.lastOp();
+    expect(op.params).toEqual({});
+    answerOpen(session, "bs_1");
+    const result = await pending;
+    expect(result.sessionId).toBe("bs_1");
+    const warning = result.egressIdentityWarning;
+    expect(warning).toBeDefined();
+    expect(warning?.code).toBe("egress_identity_unavailable");
+    expect(warning?.locale).toBe("en-US");
+    expect(warning?.timezone).toBe("UTC");
+    expect(typeof warning?.message).toBe("string");
+    // No raw IP and no secrets in the warning.
+    expect(warning?.message).not.toMatch(/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/);
+  });
+
+  test("the warning is suppressed when the open restored a profile (frozen identity)", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    provider.waitImpl = () => Promise.resolve(null);
+    const { api } = makeApi(session, provider);
+
+    const pending = api.browserOpen({ profile: "work" });
+    await waitForOp(session);
+    answerOpen(session, "bs_1", { profile: "work", profileStatus: "restored" });
+    const result = await pending;
+    expect(result.profileStatus).toBe("restored");
+    expect(result.egressIdentityWarning).toBeUndefined();
+  });
+
+  test("the warning IS present for a profile created during the fallback", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    provider.waitImpl = () => Promise.resolve(null);
+    const { api } = makeApi(session, provider);
+
+    const pending = api.browserOpen({ profile: "work" });
+    await waitForOp(session);
+    answerOpen(session, "bs_1", { profile: "work", profileStatus: "created" });
+    const result = await pending;
+    expect(result.profileStatus).toBe("created");
+    expect(result.egressIdentityWarning?.code).toBe("egress_identity_unavailable");
+  });
+
+  test("an aborted wait rejects the open immediately without sending the op", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    provider.waitImpl = (_timeoutMs, signal) =>
+      new Promise((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("wait cancelled")));
+      });
+    const { api } = makeApi(session, provider);
+
+    const controller = new AbortController();
+    const pending = api.browserOpen({}, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toThrow("wait cancelled");
+    expect(session.sentOps).toHaveLength(0);
+  });
+
+  test("concurrent opens during the wait share the single-flight and both attach the identity", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    provider.waitImpl = async () => {
+      await gate;
+      return { locale: "pl-PL", timezone: "Europe/Warsaw" };
+    };
+    const { api } = makeApi(session, provider);
+
+    const first = api.browserOpen();
+    const second = api.browserOpen();
+    await Bun.sleep(10);
+    expect(session.sentOps).toHaveLength(0);
+    release();
+    await waitForOps(session, 2);
+    for (const op of session.sentOps) {
+      expect(op.params).toEqual({ egressLocale: "pl-PL", egressTimezone: "Europe/Warsaw" });
+    }
+    answerOpAt(session, 0, "bs_1");
+    answerOpAt(session, 1, "bs_2");
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1.egressIdentityWarning).toBeUndefined();
+    expect(r2.egressIdentityWarning).toBeUndefined();
+  });
+
+  test("a late probe completion warms the next open (no warning, fields attached)", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    provider.waitImpl = () => Promise.resolve(null);
+    const { api } = makeApi(session, provider);
+
+    // First open falls back (the wait answered null).
+    const firstPending = api.browserOpen();
+    await waitForOp(session);
+    answerOpen(session, "bs_1");
+    const first = await firstPending;
+    expect(first.egressIdentityWarning?.code).toBe("egress_identity_unavailable");
+
+    // The probe completed late and warmed the cache: the next open uses the
+    // ready value immediately, without entering the wait again.
+    provider.ready = { locale: "pl-PL", timezone: "Europe/Warsaw" };
+    const waitsBefore = provider.waitCalls;
+    const secondPending = api.browserOpen();
+    const op = session.lastOp();
+    expect(op.params).toEqual({ egressLocale: "pl-PL", egressTimezone: "Europe/Warsaw" });
+    expect(provider.waitCalls).toBe(waitsBefore);
+    answerOpen(session, "bs_2");
+    const second = await secondPending;
+    expect(second.egressIdentityWarning).toBeUndefined();
+  });
+
+  test("no provider keeps the pre-0.9.18 wire shape (no egress fields, no warning)", async () => {
+    const session = browserSession();
+    const { api } = makeApi(session);
+    const pending = api.browserOpen({ recordVideo: true });
+    const op = session.lastOp();
+    expect(op.params).toEqual({ recordVideo: true });
+    answerOpen(session, "bs_1");
+    expect(await pending).toEqual({ sessionId: "bs_1" });
+  });
+});
+
+async function waitForOp(session: FakeExclaveSession): Promise<void> {
+  await waitForOps(session, 1);
+}
+
+async function waitForOps(session: FakeExclaveSession, count: number): Promise<void> {
+  const deadline = Date.now() + 5000;
+  while (session.sentOps.length < count) {
+    if (Date.now() > deadline)
+      throw new Error(`expected ${count} ops, got ${session.sentOps.length}`);
+    await Bun.sleep(5);
+  }
+}

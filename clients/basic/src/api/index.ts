@@ -150,6 +150,25 @@ export interface BrowserOpenResult {
    * existing saved profile was loaded. Absent on older Hubs / unnamed opens.
    */
   profileStatus?: BrowserProfileStatus;
+  /**
+   * 0.9.18 egress identity fallback notice: present when the session opened
+   * WITHOUT the exclave's resolved egress locale/timezone (probe failed,
+   * timed out or is backing off), so Camoucat's geoip:false defaults
+   * (locale en-US, timezone UTC) are in effect for THIS session. Suppressed
+   * on profileStatus "restored" (a restored profile launches with its own
+   * frozen identity, not the live fallback). Never carries the raw IP.
+   */
+  egressIdentityWarning?: BrowserEgressIdentityWarning;
+}
+
+/** The structured 0.9.18 egress-identity fallback notice on BrowserOpenResult. */
+export interface BrowserEgressIdentityWarning {
+  code: "egress_identity_unavailable";
+  /** The Camoucat default locale in effect for the fallback session. */
+  locale: "en-US";
+  /** The Camoucat default timezone in effect for the fallback session. */
+  timezone: "UTC";
+  message: string;
 }
 
 /**
@@ -429,8 +448,15 @@ export abstract class Api {
   // locally (`server does not support …`), and a disabled feature answers
   // `browser_disabled`.
 
-  /** `browser.open`: launch a session bound to this exclave + Hub tunnel. */
-  abstract browserOpen(params?: BrowserOpenParams): Promise<BrowserOpenResult>;
+  /**
+   * `browser.open`: launch a session bound to this exclave + Hub tunnel.
+   * `signal` (0.9.18) aborts the bounded egress-identity wait only — the
+   * shared background probe is never cancelled by a caller.
+   */
+  abstract browserOpen(
+    params?: BrowserOpenParams,
+    signal?: AbortSignal,
+  ): Promise<BrowserOpenResult>;
 
   /** `browser.navigate`: HTTPS URL shape validated Hub-side; port 443 + SSRF enforced by the exclave dialer. */
   abstract browserNavigate(

@@ -987,3 +987,126 @@ describe("ProfileStore revocation tombstones (round-4 finding 3)", () => {
     expectStoreError(() => store.prepare("prof-1", "sess-1"), "profile_unrestorable");
   });
 });
+
+// --- 0.9.18 egress identity: additive locale/timezone in meta.json -------------
+
+describe("profile-store egress identity (0.9.18)", () => {
+  test("commit freezes the resolved locale/timezone additively into meta.json", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    const prepared = store.prepare("bp_1", "bs_1");
+    expect(prepared.status).toBe("created");
+    expect(prepared.locale).toBeUndefined();
+    expect(prepared.timezone).toBeUndefined();
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// fake");
+    store.commit("bp_1", "bs_1", {
+      browserVersion: "b1",
+      fingerprint: FAKE_FINGERPRINT,
+      locale: "pl-PL",
+      timezone: "Europe/Warsaw",
+    });
+    const meta = readMeta(rootDir, "bp_1") as SavedMeta & { locale?: string; timezone?: string };
+    expect(meta.locale).toBe("pl-PL");
+    expect(meta.timezone).toBe("Europe/Warsaw");
+    expect(meta.schemaVersion).toBe(PROFILE_SCHEMA_VERSION);
+  });
+
+  test("a restore returns the frozen values and they win over nothing else (prepare only reads)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    // Re-commit WITH the identity (the creating session had resolved values).
+    const preparedAgain = store.prepare("bp_1", "bs_2");
+    fs.writeFileSync(path.join(preparedAgain.stagingDir, "prefs.js"), "// fake2");
+    store.commit("bp_1", "bs_2", {
+      browserVersion: "b1",
+      fingerprint: FAKE_FINGERPRINT,
+      locale: "pl-PL",
+      timezone: "Europe/Warsaw",
+    });
+    const restored = store.prepare("bp_1", "bs_3");
+    expect(restored.status).toBe("restored");
+    expect(restored.locale).toBe("pl-PL");
+    expect(restored.timezone).toBe("Europe/Warsaw");
+  });
+
+  test("a re-commit preserves the frozen values (a repeat close never erases them)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    const prepared = store.prepare("bp_1", "bs_1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// fake");
+    store.commit("bp_1", "bs_1", {
+      browserVersion: "b1",
+      fingerprint: FAKE_FINGERPRINT,
+      locale: "pl-PL",
+      timezone: "Europe/Warsaw",
+    });
+    // Second session: restore, then commit again carrying the effective
+    // (stored) values — exactly what teardownSession does.
+    const restored = store.prepare("bp_1", "bs_2");
+    expect(restored.locale).toBe("pl-PL");
+    fs.writeFileSync(path.join(restored.stagingDir, "prefs.js"), "// fake2");
+    store.commit("bp_1", "bs_2", {
+      browserVersion: "b1",
+      fingerprint: restored.fingerprint,
+      ...(restored.locale !== undefined ? { locale: restored.locale } : {}),
+      ...(restored.timezone !== undefined ? { timezone: restored.timezone } : {}),
+    });
+    const meta = readMeta(rootDir, "bp_1") as SavedMeta & { locale?: string; timezone?: string };
+    expect(meta.locale).toBe("pl-PL");
+    expect(meta.timezone).toBe("Europe/Warsaw");
+    const restoredAgain = store.prepare("bp_1", "bs_3");
+    expect(restoredAgain.locale).toBe("pl-PL");
+    expect(restoredAgain.timezone).toBe("Europe/Warsaw");
+  });
+
+  test("a commit WITHOUT the fields (fallback create) writes no locale/timezone — nothing is poisoned", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    const meta = readMeta(rootDir, "bp_1");
+    expect("locale" in meta).toBe(false);
+    expect("timezone" in meta).toBe(false);
+    // The profile still restores cleanly and carries no frozen identity, so
+    // the next open adopts the live values.
+    const restored = store.prepare("bp_1", "bs_2");
+    expect(restored.status).toBe("restored");
+    expect(restored.locale).toBeUndefined();
+    expect(restored.timezone).toBeUndefined();
+  });
+
+  test("an OLD meta.json without the fields (pre-0.9.18) still restores", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    // Rewrite meta.json in the old shape (no locale/timezone keys at all).
+    const metaPath = path.join(rootDir, "bp_1", "meta.json");
+    const old = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    delete old.locale;
+    delete old.timezone;
+    fs.writeFileSync(metaPath, JSON.stringify(old, null, 2));
+    const restored = store.prepare("bp_1", "bs_2");
+    expect(restored.status).toBe("restored");
+    expect(restored.locale).toBeUndefined();
+    expect(restored.timezone).toBeUndefined();
+    // commitProfile's default fingerprint rode through unchanged.
+    expect(restored.fingerprint).toEqual({ seed: "s" });
+  });
+
+  test("a malformed stored locale/timezone fails the restore closed (profile_unrestorable)", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir);
+    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    const metaPath = path.join(rootDir, "bp_1", "meta.json");
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    meta.locale = "../etc";
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+    expectStoreError(() => store.prepare("bp_1", "bs_2"), "profile_unrestorable");
+
+    const meta2 = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    meta2.locale = "pl-PL";
+    meta2.timezone = "Mars/Olympus";
+    fs.writeFileSync(metaPath, JSON.stringify(meta2, null, 2));
+    expectStoreError(() => store.prepare("bp_1", "bs_3"), "profile_unrestorable");
+  });
+});

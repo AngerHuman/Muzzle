@@ -421,6 +421,14 @@ export class BrowserService {
       profile?: string;
       autoScreenshot?: BrowserAutoScreenshotMode;
       /**
+       * 0.9.18: the exclave's resolved egress identity (BCP-47 locale /
+       * IANA timezone), validated by the Hub's OpenParamsDto at the op
+       * boundary. Forwarded per-session to the navigator as `locale` /
+       * `timezone`; absent keeps the Camoucat geoip:false defaults.
+       */
+      egressLocale?: string;
+      egressTimezone?: string;
+      /**
        * F05: the Hub op-deadline cancellation signal (optional). Forwarded
        * to the navigator openSession call so a Hub-enforced browser.open
        * deadline aborts the in-flight launch instead of orphaning it.
@@ -626,6 +634,13 @@ export class BrowserService {
             // STRICT open DTO would reject the unknown key, and "off" is
             // its default anyway (version-skew safe).
             ...(autoScreenshot !== "off" ? { autoScreenshot } : {}),
+            // 0.9.18: the exclave's resolved egress identity, per session
+            // (one navigator serves many exclaves in different regions, so
+            // these are NEVER navigator-global defaults). Absent on fallback
+            // — the navigator then launches with the Camoucat geoip:false
+            // defaults and does not freeze anything into a profile.
+            ...(opts.egressLocale !== undefined ? { locale: opts.egressLocale } : {}),
+            ...(opts.egressTimezone !== undefined ? { timezone: opts.egressTimezone } : {}),
             // Phase 1: persistent profile binding (opaque id only — the
             // agent-facing name never leaves the Hub).
             ...(profileLock !== null ? { profileId: profileLock.id } : {}),

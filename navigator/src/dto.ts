@@ -1,11 +1,17 @@
 import {
   BROWSER_AUTO_SCREENSHOT_MESSAGE,
   BROWSER_AUTO_SCREENSHOT_MODES,
+  BROWSER_LOCALE_MESSAGE,
   BROWSER_REF_RE,
+  BROWSER_TIMEZONE_MESSAGE,
   BrowserActInputDto,
   type BrowserAutoScreenshotMode,
   BrowserNavigateFieldsDto,
   BrowserSnapshotFieldsDto,
+  isValidIanaTimezone,
+  LOCALE_BCP47_RE,
+  MAX_LOCALE_LENGTH,
+  MAX_TIMEZONE_LENGTH,
 } from "@muzzle/protocol/browser-dto";
 import { EgressGrantIdentityDto } from "@muzzle/protocol/egress-dto";
 import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
@@ -136,6 +142,35 @@ export class OpenSessionDto extends EgressGrantIdentityDto {
   @IsString()
   @IsOptional()
   profileId?: string;
+
+  /**
+   * 0.9.18 egress identity: the calling exclave's resolved BCP-47 locale for
+   * THIS session (one navigator serves many exclaves in different regions,
+   * so these are per-session, never navigator-global). Passed to Camoucat at
+   * geoip: false as `locale`; on a restored persistent profile the profile's
+   * own frozen meta.json value wins over this incoming one. Absent keeps the
+   * Camoucat en-US default. Validated with the shared @muzzle/protocol
+   * helpers so a malformed value is refused HERE (422), never surfacing as a
+   * camoucore launch_failed.
+   */
+  @Matches(LOCALE_BCP47_RE, BROWSER_LOCALE_MESSAGE)
+  @MaxLength(MAX_LOCALE_LENGTH, BROWSER_LOCALE_MESSAGE)
+  @IsString(BROWSER_LOCALE_MESSAGE)
+  @IsOptional()
+  locale?: string;
+
+  /**
+   * 0.9.18 egress identity: the calling exclave's resolved IANA timezone for
+   * THIS session, passed to Camoucat at geoip: false as
+   * `config: { timezone }`. Same restore-precedence and absent-semantics as
+   * `locale` above. Validated as a real IANA zone via Intl.DateTimeFormat
+   * (the shared helper) — a shape regex alone would accept "Mars/Olympus".
+   */
+  @Custom(isValidIanaTimezone, BROWSER_TIMEZONE_MESSAGE)
+  @MaxLength(MAX_TIMEZONE_LENGTH, BROWSER_TIMEZONE_MESSAGE)
+  @IsString(BROWSER_TIMEZONE_MESSAGE)
+  @IsOptional()
+  timezone?: string;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }

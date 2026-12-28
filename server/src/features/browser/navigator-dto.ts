@@ -78,6 +78,15 @@ export interface NavigatorSessionOpen {
    * against an older navigator's STRICT open DTO).
    */
   autoScreenshot?: BrowserAutoScreenshotMode;
+  /**
+   * 0.9.18: the calling exclave's resolved egress identity, per session
+   * (BCP-47 locale / IANA timezone — validated by the navigator's
+   * OpenSessionDto with the shared @muzzle/protocol helpers). The navigator
+   * passes them to Camoucat at geoip: false; absent keeps the en-US/UTC
+   * defaults and freezes nothing into a persistent profile.
+   */
+  locale?: string;
+  timezone?: string;
 }
 
 /**
