@@ -498,3 +498,51 @@ Hub) so `posture_mismatch` also covers a malicious execd; `ApprovalsPage` and
 per-token `argv` rendering; `fexecve`/`execveat` hardening; macOS executor
 (`launchd`, `getpeereid`); live ML-DSA-65 verification in `node:crypto`;
 grant-blob retention policy if audit requires it.
+
+---
+
+## 11. Verification coverage (0.9.20)
+
+**Downgrade refusal guard.** `openDatabase` (`server/src/core/db.ts`) reads
+`PRAGMA user_version` before any migration and refuses a database stamped
+newer than `DB_SCHEMA_VERSION` (currently 1) with the stable message
+`Refusing to open database: schema version <N> is newer than supported version
+<M> (downgrade not supported)` — the process exits non-zero and the file is
+left byte-identical, so an older binary can never run its migrations over a
+newer layout (the v0.9.12 `DROP TABLE ops_log` hazard). Databases this build
+migrates up or creates fresh are stamped `user_version = DB_SCHEMA_VERSION`
+after migrations. Releases up to v0.9.13 never read or wrote `user_version`
+(their schema code was byte-identical to the pre-guard tree), so an old binary
+cannot emit this refusal itself; the guard protects every database opened by
+this and later builds. Evidence: `bun test ./e2e/db-downgrade.e2e.ts` — the
+three pinned v0.9.13 (`6854b76e`) compatibility tests (health, authenticated
+read, byte-identical file, current-binary reopen) plus the future-stamp refusal
+test (`user_version = 999`: non-zero exit, exact stderr message, sha256 and
+full schema/row snapshot unchanged).
+
+**Console Sudo gate browser smoke (F84).** `bun run test:e2e:console` runs
+`e2e/console-sudo-gate.e2e.ts`: headless Chromium via `playwright-core`
+(pinned 1.62.0) against the production console bundle — the same bundle the
+`muzzle-smoke` image serves. This is deliberately not `e2e/browser.e2e.ts`
+(that suite tests the navigator egress product and needs the ~2.5 GB Camoucat
+cache on a self-hosted runner); the Hub admin console needs only a stock
+Chromium. Environment: `MUZZLE_CONSOLE_URL` (default
+`http://127.0.0.1:18081`), `MUZZLE_WEB_PASSWORD` (default `smoke-test`, used
+to mint a pairing code through `POST /api/auth/pair` exactly like
+`bun run pair`), `MUZZLE_SCREENSHOT_DIR`. The scenario signs in through the
+real pairing-code form, builds a `bun-linux-x64` exclave through the Build
+dialog, opens its detail dialog and drives the production `SudoGateSection`
+under `AdminLiveProvider`: `section[aria-labelledby="sudo-gate-heading"]`, the
+`Allow sudo` switch (`aria-checked` false → true → false), `Refresh posture`,
+`Revoke & Kill` visibility, and the disable `ConfirmDialog` (`alertdialog`);
+the ON state is verified to survive a page reload (SQLite persistence). Every
+rendered `<svg>` glyph on the touched pages is audited for non-zero bounding
+box and non-empty SVG primitives (deterministic DOM/geometry assertions, no
+font-dependent pixel-diff goldens), key glyphs (lock, server, terminal,
+shield, refresh) are asserted individually, screenshots (`sudo-gate-off.png`,
+`sudo-gate-on.png`, `sudo-gate-confirm.png`, `console-exclaves-glyphs.png`)
+are saved, and any uncaught `pageerror` fails the suite. CI: the `smoke` job
+of `.github/workflows/docker-smoke.yml` runs it on every `pull_request` and
+`workflow_dispatch` on GitHub-hosted `ubuntu-latest` against the running
+`muzzle-smoke` container (port 18081), caching `~/.cache/ms-playwright` and
+uploading the screenshots as the `console-sudo-gate-screenshots` artifact.

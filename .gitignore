@@ -47,3 +47,6 @@ secrets.json
 # Navigator browser runtime:
 # the browser e2e suite's runtime state (certs, grants, fpgen model, test Hub data)
 e2e/.browser-state/
+
+# Console smoke screenshots (default MUZZLE_SCREENSHOT_DIR of test:e2e:console)
+e2e/.console-screenshots/
