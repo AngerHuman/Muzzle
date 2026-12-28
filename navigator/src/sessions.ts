@@ -374,6 +374,43 @@ export function setProfileFlushGraceMsForTest(ms: number | null): void {
 }
 
 /**
+ * 0.9.22 localStorage (LSNG) regression fix bounds. Firefox flushes the
+ * content process's localStorage datastore to
+ * storage/default/<origin>/ls/data.sqlite on a ~5 s cadence measured from
+ * the last WRITE (measured on the pinned camoucat build: the db file
+ * appeared ~5.0 s after the write, whether the page stayed open or was
+ * navigated away). Navigating the open pages to about:blank before the
+ * close triggers the document unload (pagehide) and BOUNDS the last
+ * possible page-JS write to the unload moment, but the cadence flush
+ * itself still needs up to ~5 s to reach disk.
+ *
+ * teardownSession merges this settle with the round-4 flush grace into ONE
+ * bounded wait window on the clean save path (never two sequential
+ * sleeps): the window is max(profileFlushGraceMs,
+ * profilePostUnloadSettleMs) — both 6 s in production — measured from
+ * max(lastMutationAt, flushCompletedAt) when pages were unloaded (the
+ * unload bounds every page-JS write; flushCompletedAt is always >=
+ * lastMutationAt), and from lastMutationAt alone when no pages were open
+ * (no page-JS write is possible then — the round-4 idle-aware behavior is
+ * preserved). Every bound is fail-safe: a wedged page or a beforeunload
+ * dialog must never wedge closeSession.
+ */
+export const PROFILE_FLUSH_PAGE_GOTO_TIMEOUT_MS = 2_000;
+export const PROFILE_FLUSH_PAGES_TOTAL_TIMEOUT_MS = 3_000;
+export const PROFILE_POST_UNLOAD_SETTLE_MS = 6_000;
+/** Effective post-unload settle (test-seam override, see below). */
+export let profilePostUnloadSettleMs = PROFILE_POST_UNLOAD_SETTLE_MS;
+
+/**
+ * Test seam: override the post-unload settle window (null restores the
+ * production default). Unit tests use a short override instead of sleeping
+ * out the real 6 s; production behavior is unchanged.
+ */
+export function setProfilePostUnloadSettleMsForTest(ms: number | null): void {
+  profilePostUnloadSettleMs = ms ?? PROFILE_POST_UNLOAD_SETTLE_MS;
+}
+
+/**
  * SpeedUp Phase 2: the REMAINING flush grace for a clean persistent-profile
  * close. Firefox flushes profile storage on a ~5 s cadence measured from the
  * last WRITE, so the time since the session's last profile-mutating activity

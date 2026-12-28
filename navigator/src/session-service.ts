@@ -144,9 +144,12 @@ import {
   type OpenSessionResult,
   PAGE_META_TIMEOUT_MS,
   POPUP_SETTLE_GRACE_MS,
+  PROFILE_FLUSH_PAGE_GOTO_TIMEOUT_MS,
+  PROFILE_FLUSH_PAGES_TOTAL_TIMEOUT_MS,
   PROXY_STOP_TIMEOUT_MS,
   probeFrameCapturable,
   profileFlushGraceMs,
+  profilePostUnloadSettleMs,
   pushDownloadDescriptor,
   RECORD_VIDEO_SIZE,
   reconcileInjectedPasswords,
@@ -626,6 +629,74 @@ export class SessionService {
     }
 
     /**
+     * 0.9.22 localStorage (LSNG) regression fix: flush the open pages to
+     * about:blank before a persistent-profile save. Firefox keeps the
+     * content process's localStorage datastore in memory and flushes it to
+     * storage/default/<origin>/ls/data.sqlite on a ~5 s cadence measured
+     * from the last WRITE (measured on the pinned camoucat build); a close
+     * that kills the browser before that flush lands commits a profile
+     * WITHOUT the localStorage data while cookies/IndexedDB (written by the
+     * parent process at write time) survive. Navigating every open page to
+     * about:blank triggers the document unload (pagehide) and bounds the
+     * last possible page-JS write to the unload moment, so the single
+     * bounded wait window that follows (measured from this flush's
+     * completion) deterministically covers the cadence flush of the final
+     * datastore state.
+     *
+     * Fail-safe by construction: every page navigation is individually
+     * bounded and swallowed, the whole flush is bounded in total, and a
+     * wedged page / beforeunload dialog can never wedge closeSession — the
+     * save simply proceeds without that page's flush. page.close() is
+     * deliberately NOT called (Playwright issue #24021): context.close()
+     * tears the pages down natively. Runs on the clean normal-save path
+     * ONLY (the caller gates it); forced/no-save/taint/revoked paths never
+     * flush and keep their base close latency.
+     *
+     * Returns the flush completion timestamp (the effective unload time
+     * the wait window is measured from), or null when there were no pages
+     * to flush — in that case no page-JS write is possible and the wait
+     * window stays measured from session.lastMutationAt (the round-4
+     * idle-aware grace).
+     */
+    async function flushPagesBeforeProfileSave(
+      context: BrowserContext,
+      sessionId: string,
+      profileId: string,
+    ): Promise<number | null> {
+      let pages: Page[];
+      try {
+        pages = context.pages();
+      } catch {
+        return null; // context already gone — nothing to flush
+      }
+      if (pages.length === 0) return null;
+      logLine({
+        event: "session.profile_flush_pages",
+        sessionId,
+        profileId,
+        pageCount: pages.length,
+      });
+      await withTimeout(
+        Promise.all(
+          pages.map((page) =>
+            Promise.resolve()
+              .then(() =>
+                page.goto("about:blank", {
+                  waitUntil: "commit",
+                  timeout: PROFILE_FLUSH_PAGE_GOTO_TIMEOUT_MS,
+                }),
+              )
+              .catch(() => {}),
+          ),
+        ).then(() => undefined),
+        PROFILE_FLUSH_PAGES_TOTAL_TIMEOUT_MS,
+        "profile page flush timed out",
+        "profile_flush_timeout",
+      ).catch(() => {});
+      return Date.now();
+    }
+
+    /**
      * Teardown shared by closeSession and taintSession. Order matters: the
      * ingress comes FIRST — it kills the READY pool and every active stream the
      * loopback proxy may be waiting on, so the proxy stop and the browser close
@@ -676,50 +747,101 @@ export class SessionService {
         artifactStore?.wipeSession(sessionId);
         egressIngress?.revokeSession(sessionId, reason);
       }
+      // The clean normal-save path: the ONLY path that commits the staging
+      // dir back to the saved profile. The 0.9.22 page flush and the single
+      // wait window below run on this path ONLY — forced/no-save/
+      // taint/expiry/crash paths and revoked profiles skip both (they never
+      // save, and a revoked profile's staging dir is discarded either way),
+      // so their base close latency is unchanged.
+      const graceStore = profileStore;
+      const cleanSavePath =
+        saveProfile &&
+        session.profileId !== null &&
+        session.profileStagingDir !== null &&
+        graceStore !== null &&
+        !graceStore.isProfileRevoked(session.profileId);
+      // 0.9.22: flush the open pages to about:blank BEFORE the proxy stop
+      // and the context close (see flushPagesBeforeProfileSave). about:blank
+      // needs no network, so running it before the proxy stop cannot
+      // deadlock on a tunnel. flushCompletedAt is the effective unload
+      // time the single wait window below is measured from (null when no
+      // pages were open — no page-JS write is possible then).
+      let flushCompletedAt: number | null = null;
+      if (cleanSavePath && session.profileId !== null) {
+        flushCompletedAt = await flushPagesBeforeProfileSave(
+          session.context,
+          sessionId,
+          session.profileId,
+        );
+      }
       await withTimeout(
         session.proxy.stop(),
         PROXY_STOP_TIMEOUT_MS,
         "proxy stop timed out",
         "proxy_stop_timeout",
       ).catch(() => {});
-      // Round-4 finding 1 (live): the flush grace window. Firefox buffers
-      // profile storage writes and flushes them to the user-data dir on a ~5 s
-      // cadence (see PROFILE_FLUSH_GRACE_MS), so on the clean normal-save path
-      // ONLY we wait a bounded grace BEFORE closing the context — otherwise the
-      // close kills the browser before the pending writes reach the staging dir
+      // Round-4 finding 1 (live) + 0.9.22 LSNG fix, MERGED INTO ONE bounded
+      // wait window (review must-fix: never two sequential sleeps). Firefox
+      // flushes buffered profile storage to the user-data dir on a ~5 s
+      // cadence measured from the last WRITE, so on the clean normal-save
+      // path ONLY we wait BEFORE closing the context — otherwise the close
+      // kills the browser before the pending writes reach the staging dir
       // and the commit would persist a stale tree while answering
-      // profileSaved:true. Forced/no-save/taint/expiry/crash paths never wait
-      // (they never save), and a revoked profile skips the wait (finding 3: its
-      // staging dir is discarded either way).
+      // profileSaved:true. Forced/no-save/taint/expiry/crash paths never
+      // wait (they never save), and a revoked profile skips the wait
+      // (finding 3: its staging dir is discarded either way).
       //
-      // SpeedUp Phase 2: the wait is IDLE-AWARE — only the REMAINING grace is
-      // slept (remainingFlushGraceMs): the cadence runs from the last write, so
-      // idle time since the last profile-mutating op already counts toward it.
-      // Note (Playwright issue #24021): page.close() is deliberately NOT called
-      // before context.close() on persistent contexts — it can disrupt the final
-      // profile write sequence; context.close() tears the pages down natively.
-      const graceStore = profileStore;
+      // The math — two write sources, one cadence, one window:
+      //  - Navigator-op writes are tracked by session.lastMutationAt
+      //    (round-4 grace; SpeedUp Phase 2 made the wait idle-aware from
+      //    it: only the REMAINING window is slept).
+      //  - Page-JS writes (localStorage etc.) are INVISIBLE to
+      //    lastMutationAt and can happen until the about:blank unload, so
+      //    once pages were flushed the window must be measured from
+      //    flushCompletedAt (which is always >= lastMutationAt — the flush
+      //    runs at teardown, after every op). With no pages open, no
+      //    page-JS write is possible and the origin stays lastMutationAt,
+      //    preserving the round-4 idle-aware behavior.
+      // A write at time W lands on disk at ~W + 5 s, so waiting until
+      // origin + window covers every write at or before the origin. The
+      // window is max(profileFlushGraceMs, profilePostUnloadSettleMs) —
+      // both 6 s in production (>= the measured ~5 s cadence) — so ONE
+      // sleep of at most ~6 s covers both the round-4 grace and the 0.9.22
+      // post-unload settle; time already spent in the flush/proxy stop
+      // counts toward it (remainingFlushGraceMs).
+      // Note (Playwright issue #24021): page.close() is deliberately NOT
+      // called before context.close() on persistent contexts — it can
+      // disrupt the final profile write sequence; context.close() tears
+      // the pages down natively.
+      const flushWaitWindowMs = Math.max(profileFlushGraceMs, profilePostUnloadSettleMs);
       if (
-        saveProfile &&
+        cleanSavePath &&
         session.profileId !== null &&
-        session.profileStagingDir !== null &&
         graceStore !== null &&
-        !graceStore.isProfileRevoked(session.profileId) &&
-        profileFlushGraceMs > 0
+        flushWaitWindowMs > 0
       ) {
-        const remainingGraceMs = remainingFlushGraceMs(
-          session.lastMutationAt,
-          Date.now(),
-          profileFlushGraceMs,
-        );
-        if (remainingGraceMs > 0) {
-          logLine({
-            event: "session.profile_flush_grace",
-            sessionId,
-            profileId: session.profileId,
-            graceMs: remainingGraceMs,
-          });
-          await delay(remainingGraceMs);
+        // 0.9.22 review must-fix: re-check revocation IMMEDIATELY BEFORE
+        // the wait. cleanSavePath snapshotted the check before the flush
+        // (<= 3 s) and the proxy stop; a profile revoked mid-teardown must
+        // skip the wait — its staging dir is discarded either way, so
+        // sleeping would only add close latency.
+        if (!graceStore.isProfileRevoked(session.profileId)) {
+          const waitOriginMs =
+            flushCompletedAt !== null
+              ? Math.max(session.lastMutationAt, flushCompletedAt)
+              : session.lastMutationAt;
+          const waitMs = remainingFlushGraceMs(waitOriginMs, Date.now(), flushWaitWindowMs);
+          if (waitMs > 0) {
+            logLine({
+              event: "session.profile_flush_grace",
+              sessionId,
+              profileId: session.profileId,
+              graceMs: waitMs,
+              windowMs: flushWaitWindowMs,
+              waitOrigin: flushCompletedAt !== null ? "page_unload" : "last_mutation",
+            });
+            await delay(waitMs);
+          }
         }
       }
       // Phase 1 persistent profile: the profile is committed ONLY when the

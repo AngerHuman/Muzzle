@@ -126,6 +126,19 @@
  *                    marker on ODD visits and 404 on EVEN visits
  *                    (counter-based) so a reload test can assert the
  *                    post-reload result reflects the new status
+ *  - GET  /profile-probe
+ *                    0.9.22 persistent-profile storage probe: the page READS
+ *                    localStorage ("muzzle_ls_probe") and an IndexedDB record
+ *                    BEFORE writing them, and the server sets a persistent
+ *                    probe cookie, rendering whether the REQUEST carried it.
+ *                    The first visit therefore renders every store as
+ *                    "absent" (and performs the writes); a visit after a
+ *                    profile save/restore renders "present". "probe-writes:
+ *                    done" is rendered only once the IndexedDB transaction
+ *                    has committed, giving the driver a deterministic signal
+ *                    that all three writes have landed before it issues a
+ *                    zero-wait browser.close (the 0.9.21 localStorage
+ *                    regression shape).
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
@@ -711,6 +724,54 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
         res.writeHead(odd ? 200 : 404, { "content-type": "text/html" });
         res.end(
           `<html><body><p id="reload-404-marker">reload-404-visit: ${reload404Counter} status ${odd ? "ok" : "missing"}</p></body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/profile-probe") {
+        // 0.9.22 persistent-profile storage probe (see the header comment):
+        // read-before-write for localStorage and IndexedDB, a server-set
+        // persistent probe cookie rendered from the request headers, and a
+        // "probe-writes: done" marker rendered only after the IndexedDB
+        // transaction commits. The cookie value is a fixed non-secret token,
+        // never a session credential.
+        const cookie = req.headers.cookie ?? "";
+        const hasProbeCookie = cookie.includes("probe_cookie=");
+        res.setHeader("set-cookie", "probe_cookie=v1; Path=/; Max-Age=3600");
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><body>` +
+            `<h1>Profile probe</h1>` +
+            `<p id="cookie-probe">cookie-probe: ${hasProbeCookie ? "present" : "absent"}</p>` +
+            `<p id="ls-probe">ls-probe: pending</p>` +
+            `<p id="idb-probe">idb-probe: pending</p>` +
+            `<p id="probe-writes">probe-writes: pending</p>` +
+            `<script>` +
+            `var lsState = "absent";` +
+            `try { if (localStorage.getItem("muzzle_ls_probe") === "v1") lsState = "present"; } catch (e) {}` +
+            `document.getElementById("ls-probe").textContent = "ls-probe: " + lsState;` +
+            `try { localStorage.setItem("muzzle_ls_probe", "v1"); } catch (e) {}` +
+            `var idbState = "absent";` +
+            `var openReq = indexedDB.open("muzzle_probe_db", 1);` +
+            `openReq.onupgradeneeded = function () { openReq.result.createObjectStore("probe"); };` +
+            `openReq.onsuccess = function () {` +
+            `  var db = openReq.result;` +
+            `  var tx = db.transaction("probe", "readwrite");` +
+            `  var store = tx.objectStore("probe");` +
+            `  var getReq = store.get("muzzle_idb_probe");` +
+            `  getReq.onsuccess = function () {` +
+            `    if (getReq.result === "v1") idbState = "present";` +
+            `    document.getElementById("idb-probe").textContent = "idb-probe: " + idbState;` +
+            `    store.put("v1", "muzzle_idb_probe");` +
+            `  };` +
+            `  tx.oncomplete = function () {` +
+            `    document.getElementById("probe-writes").textContent = "probe-writes: done";` +
+            `    db.close();` +
+            `  };` +
+            `};` +
+            `openReq.onerror = function () {` +
+            `  document.getElementById("idb-probe").textContent = "idb-probe: error";` +
+            `  document.getElementById("probe-writes").textContent = "probe-writes: done";` +
+            `};` +
+            `</script>` +
+            `</body></html>`,
         );
       } else {
         res.writeHead(404);
