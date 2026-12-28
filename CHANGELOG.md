@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.9.20](https://github.com/AngerHuman/Muzzle/compare/v0.9.19...v0.9.20) (2026-12-28)
+
+
+### Bug Fixes
+
+* **console:** add headless-Chromium console Sudo gate smoke with CI coverage ([e755719](https://github.com/AngerHuman/Muzzle/commit/e755719e4a68d265fa7a26f5dafe84053e808d20))
+* **server:** refuse databases stamped with a newer schema version ([013ce75](https://github.com/AngerHuman/Muzzle/commit/013ce750208b5dd4ce0207b1eceb90a78a639a87))
+* **sudo:** finish Sudo v2 — schema downgrade guard and console Sudo gate browser smoke (0.9.20) ([b123c6e](https://github.com/AngerHuman/Muzzle/commit/b123c6e8bfdcf9ab0c740c2d6f2aea77a68f78ef))
+
 ## [0.9.19](https://github.com/AngerHuman/Muzzle/compare/v0.9.18...v0.9.19) (2026-12-28)
 
 
