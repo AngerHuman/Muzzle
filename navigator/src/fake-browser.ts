@@ -18,7 +18,7 @@
  * the sole composition root; test files wire those themselves).
  */
 import vm from "node:vm";
-import type { Browser, BrowserContext, Page } from "playwright-core";
+import type { Browser, BrowserContext, Frame, Page } from "playwright-core";
 
 // ---------------------------------------------------------------------------
 // Fake browser harness
@@ -444,6 +444,10 @@ export function makeHarness(spec: TicketPageSpec): Harness {
 
     const page = {
       frames: () => frameObjects(),
+      // 0.9.21: the fused snapshot prep phase identity-compares each frame
+      // against page.mainFrame() to set isMainFrame — the wrapper cache
+      // above keeps the identity stable across frames()/mainFrame() calls.
+      mainFrame: () => frameObjects()[0] as unknown as Frame,
       locator: (selector: string) => {
         if (selector.startsWith("aria-ref=")) {
           const ref = selector.slice("aria-ref=".length);

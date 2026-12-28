@@ -16,7 +16,8 @@
  * mapping, restore-in-finally) is tested in sessions-open.test.ts.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { editableContentOp } from "./editable-content";
+import { detectChallengeInPage } from "./challenge";
+import { editableContentOp, snapshotPrepOp } from "./editable-content";
 
 // ---------------------------------------------------------------------------
 // Minimal fake DOM — exactly the surface the in-page op touches.
@@ -755,6 +756,462 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     const plain = new FakeDocument();
     withDocument(plain, () => {
       expect(() => editableContentOp({ op: "hide" })).toThrow("stash key");
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.21 fused snapshot prep op (snapshotPrepOp)
+//
+// The fused pre-capture evaluate merges the phase-1 clear/hide op, the
+// main-frame root selector and the per-frame challenge detection into one
+// self-contained frame.evaluate. These tests pin its contract directly (the
+// same code path the browser runs); the snapshot() orchestration around it
+// is tested in sessions-open.test.ts.
+// ---------------------------------------------------------------------------
+
+describe("snapshotPrepOp (0.9.21 fused pre-capture op)", () => {
+  const PREP = (overrides: Partial<Parameters<typeof snapshotPrepOp>[0]> = {}) => ({
+    op: "prep" as const,
+    tier: "clear" as const,
+    stashKey: STASH,
+    isMainFrame: false,
+    ...overrides,
+  });
+
+  test("a clean page preps nothing, allocates NO stash and reports zero editables", () => {
+    const doc = new FakeDocument();
+    doc.append(el({ text: "static" }));
+    withDocument(doc, () => {
+      expect(snapshotPrepOp(PREP())).toEqual({
+        cleared: 0,
+        hidden: 0,
+        editableElementsFound: 0,
+        stashed: false,
+        challengeKind: null,
+      });
+      // No stash key was written — the caller skips the phase-4 restore (0 IPC).
+      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeUndefined();
+    });
+  });
+
+  test("a non-empty editable is cleared with a stash written, and the classic restore round-trips it", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret typed text" });
+    doc.append(editable, el({ text: "ordinary page text" }));
+    withDocument(doc, () => {
+      const result = snapshotPrepOp(PREP());
+      expect(result).toEqual({
+        cleared: 1,
+        hidden: 0,
+        editableElementsFound: 1,
+        stashed: true,
+        challengeKind: null,
+      });
+      expect(editable.textContent).toBe("");
+      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeDefined();
+      // The stash stays compatible with the classic phase-4 restore op.
+      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+        restored: 1,
+        skipped: 0,
+      });
+      expect(editable.textContent).toBe("secret typed text");
+    });
+  });
+
+  test("an EMPTY contenteditable counts in editableElementsFound but is not cleared and allocates no stash", () => {
+    // The fast-path gate relies on this count: an empty editor hydrated
+    // mid-capture must disable the phase-3 skip even though cleared === 0.
+    const doc = new FakeDocument();
+    const empty = el({ editable: true });
+    const whitespace = el({ editable: true, text: "   \n\t " });
+    doc.append(empty, whitespace, el({ text: "static" }));
+    withDocument(doc, () => {
+      const result = snapshotPrepOp(PREP());
+      expect(result.cleared).toBe(0);
+      expect(result.editableElementsFound).toBe(2);
+      expect(result.stashed).toBe(false);
+      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeUndefined();
+      // Nothing was mutated.
+      expect(whitespace.textContent).toBe("   \n\t ");
+    });
+  });
+
+  test("the hide tier hides non-empty regions, reports hidden+stashed and restoreHidden round-trips", () => {
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret" });
+    doc.append(editable);
+    withDocument(doc, () => {
+      const result = snapshotPrepOp(PREP({ tier: "hide" }));
+      expect(result).toEqual({
+        cleared: 0,
+        hidden: 1,
+        editableElementsFound: 1,
+        stashed: true,
+        challengeKind: null,
+      });
+      expect(editable.style.display).toBe("none");
+      expect(editable.textContent).toBe("secret"); // hide never mutates content
+      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+        restored: 1,
+        skipped: 0,
+      });
+      expect(editable.style.display).toBe("");
+    });
+  });
+
+  test("rootSelector is computed only for the main frame: body for HTML, :root for bodiless documents", () => {
+    // HTML document with a body → "body" (main frame only).
+    const htmlDoc = new FakeDocument();
+    const root = new FakeEl();
+    root.tagName = "html";
+    htmlDoc.documentElement = root;
+    htmlDoc.append(root);
+    const bodyHolder = { innerText: "" };
+    Object.assign(htmlDoc, { body: bodyHolder, title: "" });
+    withDocument(htmlDoc, () => {
+      expect(snapshotPrepOp(PREP({ isMainFrame: true })).rootSelector).toBe("body");
+      expect(snapshotPrepOp(PREP({ isMainFrame: false })).rootSelector).toBeUndefined();
+    });
+    // Bodiless non-HTML document (raw SVG/XML, ticket T19) → ":root".
+    const svgDoc = new FakeDocument();
+    const svgRoot = new FakeEl();
+    svgRoot.tagName = "svg";
+    svgDoc.documentElement = svgRoot;
+    svgDoc.append(svgRoot);
+    Object.assign(svgDoc, { body: null, title: "" });
+    withDocument(svgDoc, () => {
+      expect(snapshotPrepOp(PREP({ isMainFrame: true })).rootSelector).toBe(":root");
+    });
+  });
+
+  test("fail-closed shapes: no document and designMode refuse BEFORE any mutation", () => {
+    withDocument(undefined, () => {
+      expect(() => snapshotPrepOp(PREP())).toThrow("no document");
+    });
+    const designModeDoc = new FakeDocument();
+    designModeDoc.designMode = "on";
+    const editable = el({ editable: true, text: "secret" });
+    designModeDoc.append(editable);
+    withDocument(designModeDoc, () => {
+      expect(() => snapshotPrepOp(PREP())).toThrow("designMode document");
+      // No mutation happened before the refusal.
+      expect(editable.textContent).toBe("secret");
+      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeUndefined();
+    });
+  });
+
+  test("challenge detection runs on the REAL innerText, before the clear mutation", () => {
+    // The marker text lives inside the editable region that the clear tier
+    // empties: detection must see it (kind cloudflare) even though the region
+    // is cleared in the same atomic turn. body.innerText derives from the
+    // live DOM text, so a post-clear detection would read "" and miss it.
+    const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "verify you are human" });
+    doc.append(editable);
+    const challengeDoc = Object.assign(doc, {
+      title: "",
+      get body() {
+        return {
+          get innerText() {
+            return doc.textContent;
+          },
+        };
+      },
+      querySelector: () => ({}),
+      querySelectorAll: () => [],
+    });
+    withDocument(challengeDoc, () => {
+      const result = snapshotPrepOp(PREP());
+      expect(result.challengeKind).toBe("cloudflare");
+      expect(result.cleared).toBe(1);
+      expect(editable.textContent).toBe("");
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Challenge parity: snapshotPrepOp's inline detection vs detectChallengeInPage
+//
+// Playwright serializes each in-page function standalone, so the challenge
+// logic is duplicated inside snapshotPrepOp. This matrix runs BOTH functions
+// over the same fixture set (mirroring challenge.test.ts) and asserts
+// identical kinds — the sync guarantee between the two copies.
+// ---------------------------------------------------------------------------
+
+interface ParityDocSpec {
+  title?: string;
+  innerText?: string;
+  /** Whether an interactive element exists (default: true). */
+  interactive?: boolean;
+  /** Script srcs the page loads (default: none). */
+  scriptSrcs?: string[];
+  /** When true, the body getter throws (the scan must not crash on it). */
+  throwingBody?: boolean;
+}
+
+/** Materialize a spec into the combined surface BOTH in-page functions read. */
+function materializeParityDoc(spec: ParityDocSpec): unknown {
+  const interactive = spec.interactive !== false;
+  const scriptSrcs = spec.scriptSrcs ?? [];
+  return {
+    // Editable-walk surface (snapshotPrepOp refuses without childNodes).
+    childNodes: [],
+    designMode: "off",
+    documentElement: null,
+    // Challenge surface (getters, so a throwing body stays lazy).
+    get title() {
+      return spec.title;
+    },
+    get body() {
+      if (spec.throwingBody === true) throw new Error("layout exploded");
+      // biome-ignore lint/performance/useDomNodeTextContent: the fake mirrors the real innerText surface the in-page scan reads
+      return { innerText: spec.innerText ?? "" };
+    },
+    querySelector: () => (interactive ? {} : null),
+    querySelectorAll: () => scriptSrcs.map((src) => ({ src })),
+  };
+}
+
+describe("snapshotPrepOp challenge parity with detectChallengeInPage", () => {
+  const ruChallenge = String.fromCodePoint(
+    0x043f,
+    0x0440,
+    0x043e,
+    0x0432,
+    0x0435,
+    0x0440,
+    0x044f,
+    0x0435,
+    0x043c,
+    0x002c,
+    0x0020,
+    0x0447,
+    0x0442,
+    0x043e,
+    0x0020,
+    0x0432,
+    0x044b,
+    0x0020,
+    0x043d,
+    0x0435,
+    0x0020,
+    0x0431,
+    0x043e,
+    0x0442,
+  );
+  const ruDenied = String.fromCodePoint(
+    0x0434,
+    0x043e,
+    0x0441,
+    0x0442,
+    0x0443,
+    0x043f,
+    0x0020,
+    0x0437,
+    0x0430,
+    0x043f,
+    0x0440,
+    0x0435,
+    0x0449,
+    0x0451,
+    0x043d,
+  );
+  const longArticle = `Skip to content search header body ${"lorem ipsum ".repeat(600)}`;
+
+  const cases: Array<{ name: string; spec: ParityDocSpec; expected: string | null }> = [
+    {
+      name: "no markers",
+      spec: { title: "Welcome", innerText: "ordinary page content" },
+      expected: null,
+    },
+    {
+      name: "Cloudflare interstitial title",
+      spec: { title: "Just a moment...", innerText: "" },
+      expected: "cloudflare",
+    },
+    {
+      name: "Cloudflare block page title",
+      spec: { title: "Attention Required! | Cloudflare", innerText: "" },
+      expected: "cloudflare",
+    },
+    {
+      name: "Turnstile widget text",
+      spec: { title: "", innerText: "Verify you are human" },
+      expected: "cloudflare",
+    },
+    {
+      name: "case-insensitive matching",
+      spec: { title: "JUST A MOMENT...", innerText: "VERIFY YOU ARE HUMAN" },
+      expected: "cloudflare",
+    },
+    {
+      name: "Anubis English challenge",
+      spec: { title: "Making sure you're not a bot!", innerText: "Why am I seeing this?" },
+      expected: "anubis",
+    },
+    {
+      name: "Anubis Russian-locale challenge",
+      spec: { title: "", innerText: ruChallenge },
+      expected: "anubis",
+    },
+    {
+      name: "Anubis Russian-locale denial",
+      spec: { title: "", innerText: ruDenied },
+      expected: "anubis",
+    },
+    {
+      name: "generic wall: checking your browser",
+      spec: { title: "", innerText: "Checking your browser before accessing the site" },
+      expected: "generic",
+    },
+    {
+      name: "generic wall: confirm you are human",
+      spec: { title: "", innerText: "Please confirm you are human" },
+      expected: "generic",
+    },
+    {
+      name: "generic wall: are you a robot",
+      spec: { title: "", innerText: "Are you a robot?" },
+      expected: "generic",
+    },
+    {
+      name: "generic wall: complete the security check",
+      spec: { title: "", innerText: "Complete the security check to continue" },
+      expected: "generic",
+    },
+    {
+      name: "marker past the 4096-char scan window",
+      spec: { title: "", innerText: `${"x".repeat(100_000)}verify you are human` },
+      expected: null,
+    },
+    { name: "throwing body getter", spec: { title: "", throwingBody: true }, expected: null },
+    {
+      name: "long article whose title quotes a marker (0.7.14)",
+      spec: {
+        title: 'Cloudflare Turnstile: the "verify you are human" box',
+        innerText: longArticle,
+      },
+      expected: null,
+    },
+    {
+      name: "long prose containing a marker",
+      spec: {
+        title: "Docs",
+        innerText: `Learn how to add verify you are human to your login form. ${"more text ".repeat(300)}`,
+      },
+      expected: null,
+    },
+    {
+      name: "short marker prose with NO interactive element",
+      spec: { title: "", innerText: "are you a robot", interactive: false },
+      expected: null,
+    },
+    {
+      name: "documented residual: short marker prose WITH a control",
+      spec: { title: "", innerText: "verify you are human", interactive: true },
+      expected: "cloudflare",
+    },
+    {
+      name: "strong title marker stays unconditional on long pages",
+      spec: { title: "Just a moment...", innerText: "x".repeat(10_000) },
+      expected: "cloudflare",
+    },
+    {
+      name: "Cloudflare vendor script on a wall-shaped page",
+      spec: {
+        title: "Welcome",
+        innerText: "Please verify to continue",
+        scriptSrcs: ["https://challenges.cloudflare.com/turnstile/v0/api.js"],
+      },
+      expected: "cloudflare",
+    },
+    {
+      name: "Cloudflare vendor script on a LONG page (0.9.5)",
+      spec: {
+        title: "Welcome",
+        innerText: "x".repeat(10_000),
+        scriptSrcs: ["https://challenges.cloudflare.com/turnstile/v0/api.js"],
+      },
+      expected: null,
+    },
+    {
+      name: "hCaptcha wall reports generic",
+      spec: { title: "", innerText: "", scriptSrcs: ["https://js.hcaptcha.com/1/api.js"] },
+      expected: "generic",
+    },
+    {
+      name: "reCAPTCHA wall reports generic",
+      spec: { title: "", innerText: "", scriptSrcs: ["https://www.google.com/recaptcha/api.js"] },
+      expected: "generic",
+    },
+    {
+      name: "DataDome wall reports generic",
+      spec: { title: "", innerText: "", scriptSrcs: ["https://tags.datadome.co/tags.js"] },
+      expected: "generic",
+    },
+    {
+      name: "captcha-delivery wall reports generic",
+      spec: {
+        title: "",
+        innerText: "",
+        scriptSrcs: ["https://cdn.captcha-delivery.com/captcha.js"],
+      },
+      expected: "generic",
+    },
+    {
+      name: "vendor scripts on a LONG normal page (0.9.5 Reddit)",
+      spec: {
+        title: "Welcome",
+        innerText: "x".repeat(74_000),
+        scriptSrcs: ["https://www.google.com/recaptcha/api.js", "https://example.com/app.js"],
+      },
+      expected: null,
+    },
+    {
+      name: "vendor script on a sparse page with NO interactive element",
+      spec: {
+        title: "",
+        innerText: "short page",
+        interactive: false,
+        scriptSrcs: ["https://www.google.com/recaptcha/api.js"],
+      },
+      expected: null,
+    },
+    {
+      name: "ordinary scripts do not trigger the vendor signal",
+      spec: {
+        title: "Welcome",
+        innerText: "ordinary page",
+        scriptSrcs: ["https://example.com/app.js", "https://cdn.example.com/lib.js"],
+      },
+      expected: null,
+    },
+  ];
+
+  for (const { name, spec, expected } of cases) {
+    test(`parity: ${name}`, () => {
+      withDocument(materializeParityDoc(spec) as FakeDocument, () => {
+        const classic = detectChallengeInPage();
+        const fused = snapshotPrepOp({
+          op: "prep",
+          tier: "clear",
+          stashKey: STASH,
+          isMainFrame: false,
+        });
+        expect(classic.kind).toBe(expected);
+        expect(fused.challengeKind).toBe(expected);
+        expect(fused.challengeKind).toBe(classic.kind);
+      });
+    });
+  }
+
+  test("parity: no document — the classic scan answers null while the fused op refuses (fail-closed)", () => {
+    withDocument(undefined, () => {
+      expect(detectChallengeInPage()).toEqual({ kind: null });
+      expect(() =>
+        snapshotPrepOp({ op: "prep", tier: "clear", stashKey: STASH, isMainFrame: false }),
+      ).toThrow("no document");
     });
   });
 });

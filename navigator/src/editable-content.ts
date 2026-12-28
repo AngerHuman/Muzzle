@@ -166,6 +166,292 @@ interface EditableStashEntry {
 }
 
 /**
+ * 0.9.21: the fused pre-capture op. Merges what used to be three separate
+ * IPC rounds into ONE self-contained frame.evaluate per frame:
+ * - challenge detection (the detectChallengeInPage logic from challenge.ts,
+ *   duplicated inline because Playwright serializes this function standalone
+ *   — editable-content.test.ts runs BOTH functions over the same fixture
+ *   matrix and asserts identical kinds, keeping the copies in sync);
+ * - the main-frame aria-capture root selector ("body" / ":root", the
+ *   snapshotRootSelector logic from sessions.ts);
+ * - the phase-1 editable-content op (clear / hide) with one addition: it
+ *   counts EVERY isContentEditable element (even currently empty ones) in
+ *   editableElementsFound, so the caller can prove the post-capture scan
+ *   fast-path is safe (an empty editor hydrated mid-capture would otherwise
+ *   evade a cleared===0-only gate).
+ *
+ * Execution order inside the single atomic JS turn per frame:
+ * 1. challenge detection FIRST, on the real innerText — running it after the
+ *   clear/hide mutation would read the mutated text;
+ * 2. root selector (main frame only);
+ * 3. designMode refusal (fail-closed, before any mutation);
+ * 4. the editable walk + phase-1 mutation. When no non-empty editable region
+ *   exists, NO stash is allocated (stashed: false) and the caller skips the
+ *   phase-4 restore entirely (0 IPC).
+ *
+ * SELF-CONTAINED BY CONTRACT — same rule as editableContentOp: only the
+ * parameter and globalThis may be referenced. Keep every helper inline.
+ */
+export interface SnapshotPrepRequest {
+  /** Discriminator (always "prep") — distinguishes this request from an EditableContentRequest in per-frame hooks and tests. */
+  op: "prep";
+  tier: "clear" | "hide";
+  /** Page-global key the clear/hide stash lives under (random per op). */
+  stashKey: string;
+  /** True only for page.mainFrame() — computes rootSelector. */
+  isMainFrame: boolean;
+}
+
+export interface SnapshotPrepResult {
+  /** clear tier: how many editable regions were emptied. */
+  cleared: number;
+  /** hide tier: how many editable regions were hidden from the capture. */
+  hidden: number;
+  /** Total elements with isContentEditable === true (even if empty). */
+  editableElementsFound: number;
+  /** True only when a stash was actually written to globalThis[stashKey]. */
+  stashed: boolean;
+  /** Challenge kind detected in THIS frame ("cloudflare" | "anubis" | "generic" | null). */
+  challengeKind: string | null;
+  /** Populated when isMainFrame === true: "body" | ":root". */
+  rootSelector?: "body" | ":root";
+}
+
+/** Document-level shape the fused prep op reads (walk + challenge scan). */
+interface PrepDomDocument extends EditableDomDocument {
+  title?: string;
+  body?: { innerText?: string } | null;
+  querySelector?: (selector: string) => unknown;
+  querySelectorAll?: (selector: string) => ArrayLike<unknown>;
+}
+
+export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const doc = g.document as PrepDomDocument | undefined;
+  if (doc === undefined || doc.childNodes === undefined) {
+    // Detached frame / no document — fail closed like the phase-1 op; the
+    // caller's per-frame classification decides skip vs refuse.
+    throw new Error("snapshot prep op: no document");
+  }
+
+  const asArray = (list: ArrayLike<unknown> | undefined): unknown[] => {
+    const out: unknown[] = [];
+    if (list !== undefined) {
+      for (let i = 0; i < list.length; i++) out.push(list[i]);
+    }
+    return out;
+  };
+
+  // --- 1. Challenge detection FIRST (real innerText, before any mutation).
+  // Mirror of detectChallengeInPage (challenge.ts) — see the parity test in
+  // editable-content.test.ts that keeps the two copies in sync. Only the
+  // matched kind crosses into the navigator process, never page text.
+  let challengeKind: string | null = null;
+  {
+    const title = (doc.title ?? "").toLowerCase();
+    let fullText = "";
+    try {
+      // innerText (rendered, visible text) is deliberate: challenge markers
+      // must match what the user sees, not hidden DOM text.
+      // biome-ignore lint/performance/useDomNodeTextContent: visible rendered text is the detection signal, not raw DOM text
+      fullText = doc.body?.innerText ?? "";
+    } catch {
+      fullText = "";
+    }
+    const text = fullText.slice(0, 4096).toLowerCase();
+
+    if (title.includes("just a moment") || title.includes("attention required")) {
+      challengeKind = "cloudflare";
+    } else {
+      const WALL_TEXT_MAX_CHARS = 2000;
+      let interactive = false;
+      if (typeof doc.querySelector === "function") {
+        try {
+          interactive =
+            doc.querySelector(
+              "input, button, select, textarea, form, [role=checkbox], [role=button]",
+            ) != null;
+        } catch {
+          interactive = false;
+        }
+      }
+      const wallShaped = fullText.length <= WALL_TEXT_MAX_CHARS && interactive;
+
+      if (wallShaped && typeof doc.querySelectorAll === "function") {
+        const vendorNeedles: Array<[string, string]> = [
+          ["cloudflare", "challenges.cloudflare.com"],
+          ["cloudflare", "turnstile/v0"],
+          ["generic", "hcaptcha.com"],
+          ["generic", "recaptcha/api.js"],
+          ["generic", "google.com/recaptcha"],
+          ["generic", "captcha-delivery.com"],
+          ["generic", "datadome"],
+        ];
+        let nodes: ArrayLike<unknown>;
+        try {
+          nodes = doc.querySelectorAll("script[src], link[href]");
+        } catch {
+          nodes = [];
+        }
+        for (let i = 0; i < nodes.length && challengeKind === null; i++) {
+          const node = nodes[i] as { src?: unknown; href?: unknown };
+          const url =
+            `${typeof node.src === "string" ? node.src : ""} ${typeof node.href === "string" ? node.href : ""}`.toLowerCase();
+          for (const [kind, needle] of vendorNeedles) {
+            if (url.includes(needle)) {
+              challengeKind = kind;
+              break;
+            }
+          }
+        }
+      }
+
+      if (challengeKind === null && wallShaped) {
+        // Marker table: [kind, needle], lowercase needles over lowercased
+        // haystacks; first match wins within a frame. The Anubis
+        // Russian-locale markers stay \u escapes (Latin-only repo text).
+        const markers: Array<[string, string]> = [
+          ["cloudflare", "verify you are human"],
+          ["cloudflare", "verify that you are human"],
+          ["anubis", "making sure you're not a bot"],
+          [
+            "anubis",
+            "\u043f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u043c, \u0447\u0442\u043e \u0432\u044b \u043d\u0435 \u0431\u043e\u0442",
+          ],
+          [
+            "anubis",
+            "\u0434\u043e\u0441\u0442\u0443\u043f \u0437\u0430\u043f\u0440\u0435\u0449\u0451\u043d",
+          ],
+          ["generic", "checking your browser"],
+          ["generic", "confirm you are human"],
+          ["generic", "are you a robot"],
+          ["generic", "complete the security check"],
+        ];
+        for (const [kind, needle] of markers) {
+          if (title.includes(needle) || text.includes(needle)) {
+            challengeKind = kind;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // --- 2. Root selector (main frame only): "body" for HTML documents with a
+  // body, ":root" for non-HTML/bodiless documents (raw SVG/XML) — the
+  // snapshotRootSelector logic (ticket T19).
+  let rootSelector: "body" | ":root" | undefined;
+  if (request.isMainFrame === true) {
+    const rootEl = doc.documentElement ?? null;
+    const tag = (((rootEl as EditableDomEl | null)?.tagName ?? "") as string).toLowerCase();
+    rootSelector = tag === "html" && doc.body != null ? "body" : ":root";
+  }
+
+  // --- 3. designMode documents: every element reports isContentEditable, so
+  // the walk would choose the document root as an editable host. Refuse
+  // BEFORE mutating anything (fail-closed; the caller maps the throw to
+  // snapshot_unredactable).
+  if (doc.designMode === "on") {
+    throw new Error("snapshot prep op: designMode document");
+  }
+
+  // --- 4. The editable walk (same choosing walk as editableContentOp) plus
+  // the editableElementsFound count: every isContentEditable element counts,
+  // even one whose textContent is currently empty — the caller needs the
+  // count to prove the post-capture scan fast-path is safe.
+  const rootEl = doc.documentElement ?? null;
+  const isHeadEl = (el: EditableDomEl): boolean => (el.tagName ?? "").toLowerCase() === "head";
+  const chosen: EditableDomEl[] = [];
+  let editableElementsFound = 0;
+  {
+    const stack: EditableDomNode[] = [doc];
+    while (stack.length > 0) {
+      const node = stack.pop() as EditableDomNode;
+      const children = asArray(node.childNodes);
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i] as EditableDomEl;
+        if (child.nodeType !== 1) continue;
+        if (rootEl !== null && child === rootEl) {
+          // Document root: descend without an editability test (never a
+          // target — emptying it would detach <head>/<body>).
+          if (child.shadowRoot != null) stack.push(child.shadowRoot);
+          stack.push(child);
+          continue;
+        }
+        if (isHeadEl(child)) continue; // head content is never captured
+        if (child.isContentEditable === true) {
+          editableElementsFound += 1;
+          if (((child.textContent ?? "") as string).trim() !== "") {
+            // Outermost non-empty editable region: chosen exactly once, never
+            // descended into (nested editables go away with it).
+            chosen.push(child);
+            continue;
+          }
+        }
+        if (child.shadowRoot != null) stack.push(child.shadowRoot);
+        stack.push(child);
+      }
+    }
+  }
+
+  const base: SnapshotPrepResult = {
+    cleared: 0,
+    hidden: 0,
+    editableElementsFound,
+    stashed: false,
+    challengeKind,
+    ...(rootSelector !== undefined ? { rootSelector } : {}),
+  };
+
+  // No non-empty editable region: do NOT allocate the stash — the caller
+  // skips the phase-4 restore entirely (0 IPC) on stashed === false.
+  if (chosen.length === 0) return base;
+
+  // Publish the stash BEFORE mutating anything: the entries array is captured
+  // by reference, so even a mid-mutation throw leaves a restorable stash.
+  const stashKey = request.stashKey;
+  const stash: { entries: EditableStashEntry[] } = { entries: [] };
+  g[stashKey] = stash;
+
+  if (request.tier === "hide") {
+    // Reactive-editor fallback tier: never mutate editable content — remove
+    // the regions from the capture via display:none (computed-display:none
+    // subtrees are excluded from the aria capture in every mode).
+    for (let i = 0; i < chosen.length; i++) {
+      const el = chosen[i] as EditableDomEl;
+      const style = el.style;
+      if (style == null) {
+        throw new Error("snapshot prep op: style unavailable");
+      }
+      stash.entries.push({ target: el, display: style.display ?? "" });
+      style.display = "none";
+    }
+    return { ...base, hidden: chosen.length, stashed: true };
+  }
+
+  // clear tier: empty the chosen regions, stashing the ORIGINAL child nodes.
+  for (let i = 0; i < chosen.length; i++) {
+    const el = chosen[i] as EditableDomEl;
+    if (typeof el.replaceChildren !== "function") {
+      throw new Error("snapshot prep op: replaceChildren unavailable");
+    }
+    stash.entries.push({ target: el, nodes: asArray(el.childNodes) });
+    el.replaceChildren();
+    // A shadow root's content is NOT removed by emptying the host's light
+    // DOM — empty it too.
+    const shadow = el.shadowRoot;
+    if (shadow != null) {
+      if (typeof shadow.replaceChildren !== "function") {
+        throw new Error("snapshot prep op: replaceChildren unavailable");
+      }
+      stash.entries.push({ target: shadow, nodes: asArray(shadow.childNodes) });
+      shadow.replaceChildren();
+    }
+  }
+  return { ...base, cleared: chosen.length, stashed: true };
+}
+
+/**
  * The in-page half of the editable-content handling, executed via
  * frame.evaluate in every frame of the page.
  *

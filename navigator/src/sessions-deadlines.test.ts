@@ -18,7 +18,7 @@ import {
   opHubDeadlineMs,
 } from "@muzzle/protocol/op-deadlines";
 import { EgressIngress } from "./egress-ingress";
-import { makeHarness, type TicketPageSpec } from "./fake-browser";
+import { makeHarness, type PageRuntime, type TicketPageSpec } from "./fake-browser";
 import { SessionService } from "./session-service";
 import {
   ACT_TIMEOUT_MS,
@@ -200,8 +200,40 @@ const budgetSpec = (overrides: Partial<TicketPageSpec> = {}): TicketPageSpec => 
   ...overrides,
 });
 
+/**
+ * 0.9.21: the fused snapshot prep phase calls page.mainFrame() and
+ * identity-compares frame === mainFrame to set the prep request's
+ * isMainFrame. The shared fake-browser harness predates that call, so patch
+ * mainFrame onto its pages from THIS file (fake-browser.ts is migrated
+ * separately; the guard keeps this a no-op once the harness gains
+ * mainFrame). The patch returns the SAME wrapper identity page.frames()
+ * yields for the main frame — the fake caches one wrapper per frame and
+ * index 0 is the main frame by construction, so the production
+ * identity comparison holds. The frame evaluates still run the REAL
+ * snapshotPrepOp inside the harness's vm contexts (its fake document
+ * already carries title/body/querySelector/querySelectorAll/
+ * documentElement/designMode/childNodes), so the fused op flow is exercised
+ * for real, not stubbed.
+ */
+const patchMainFrame = (pageRt: PageRuntime): void => {
+  const page = pageRt.page;
+  if (typeof page.mainFrame === "function") return;
+  page.mainFrame = () => {
+    const frame = page.frames()[0];
+    if (frame === undefined) throw new Error("fake page has no main frame");
+    return frame;
+  };
+};
+
 const makeSession = async (pageSpec: TicketPageSpec) => {
   const harness = makeHarness(pageSpec);
+  patchMainFrame(harness.mainPage);
+  const openPopup = harness.openPopup;
+  harness.openPopup = (popupSpec) => {
+    const popupRt = openPopup(popupSpec);
+    patchMainFrame(popupRt);
+    return popupRt;
+  };
   configureBrowserLaunch({ launcher: async () => harness.browser });
   await openSession(openInput());
   return harness;

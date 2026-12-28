@@ -1533,6 +1533,13 @@ export interface SnapshotCycleResult {
   text: string;
   /** The raw capture was empty — a transient document/render state. */
   rawEmpty: boolean;
+  /**
+   * 0.9.21: the challenge state aggregated from the fused pre-capture prep
+   * op of THIS cycle (challenge detection runs first inside the prep
+   * evaluate, on the real innerText) — runSnapshot uses it directly instead
+   * of a separate post-capture detectChallenge IPC round.
+   */
+  challenge: ChallengeState;
 }
 
 /** 0.9.2: optional snapshot compaction options (default "full" - unchanged). */
