@@ -64,7 +64,16 @@ export interface SecretListPaging {
 // --- browser (navigator) ops ---------------------------------------------------
 
 /** The action-only whitelist the Hub accepts on `browser.act`. */
-export type BrowserAction = "click" | "fill" | "type" | "press" | "click_at";
+export type BrowserAction = "click" | "fill" | "type" | "press" | "click_at" | "drag";
+
+/**
+ * One drag endpoint (`from`/`to`, 0.9.19): exactly one of `ref` (aria
+ * snapshot ref, frame-qualified `fNeN` allowed) or `x`+`y` (integer CSS
+ * viewport pixels, wire-capped at MAX_CLICK_COORD; the navigator fail-closes
+ * against the live viewport at runtime). Validated by the shared
+ * BrowserDragEndpointDto at every surface.
+ */
+export type BrowserDragEndpoint = { ref: string } | { x: number; y: number };
 
 /** One action of a batched `browser.act` call (SpeedUp Phase 2). */
 export interface BrowserActActionItem {
@@ -76,6 +85,12 @@ export interface BrowserActActionItem {
   x?: number;
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
+  /** Drag source endpoint (drag only, 0.9.19). */
+  from?: BrowserDragEndpoint;
+  /** Drag destination endpoint (drag only, 0.9.19). */
+  to?: BrowserDragEndpoint;
+  /** Optional drag trajectory hint, 1..64 (drag only, 0.9.19; runtime default 8). */
+  steps?: number;
 }
 
 /**
@@ -93,6 +108,12 @@ export interface BrowserActParams {
   x?: number;
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
+  /** Drag source endpoint (drag only, 0.9.19). */
+  from?: BrowserDragEndpoint;
+  /** Drag destination endpoint (drag only, 0.9.19). */
+  to?: BrowserDragEndpoint;
+  /** Optional drag trajectory hint, 1..64 (drag only, 0.9.19; runtime default 8). */
+  steps?: number;
   /** SpeedUp Phase 2: batched actions, one round-trip, fail-fast. */
   actions?: BrowserActActionItem[];
   /** SpeedUp Phase 2: opt-in post-op snapshot in the result (default false). */
@@ -241,6 +262,20 @@ export interface BrowserSnapshotOptions {
   mode?: BrowserSnapshotMode;
   /** Optional depth cap (1..32); clipped children get a truncation marker. */
   maxDepth?: number;
+}
+
+/**
+ * 0.9.19 `browser.reload` options: the SpeedUp Phase 2 navigation options
+ * WITHOUT a target `url` — the reload re-fetches the CURRENT document
+ * (page.reload, never goto(currentUrl)). Validated by the shared
+ * BrowserReloadFieldsDto at every surface; `url` is deliberately NOT a
+ * reload field (strict unknown-key rejection).
+ */
+export interface BrowserReloadParams {
+  waitUntil?: "load" | "domcontentloaded";
+  includeSnapshot?: boolean;
+  snapshotMode?: BrowserSnapshotMode;
+  includeScreenshot?: boolean;
 }
 
 /** One executed item of a batched `browser.act` call (SpeedUp Phase 2). */
@@ -470,13 +505,26 @@ export abstract class Api {
     },
   ): Promise<BrowserNavigateResult>;
 
+  /**
+   * `browser.reload` (0.9.19): reload the CURRENT page (page.reload — never
+   * goto(currentUrl), never a navigate flag). Cookies/storage survive; the
+   * document and JS heap are fresh. The Hub rejects a non-HTTPS current
+   * document (about:blank, about:srcdoc, data:, file:, http) with
+   * not_allowed BEFORE reloading. Returns the same result shape as
+   * `browser.navigate`. NOT retryable: a timeout may mean the reload applied.
+   */
+  abstract browserReload(
+    sessionId: string,
+    options?: BrowserReloadParams,
+  ): Promise<BrowserNavigateResult>;
+
   /** `browser.snapshot`: aria snapshot with `eN` refs, password values masked. */
   abstract browserSnapshot(
     sessionId: string,
     options?: BrowserSnapshotOptions,
   ): Promise<BrowserSnapshotResult>;
 
-  /** `browser.act`: one whitelisted action (click/fill/type/press) by ref. */
+  /** `browser.act`: one whitelisted action (click/fill/type/press by ref, click_at by coordinates, drag by from/to endpoints). */
   abstract browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult>;
 
   /**

@@ -2,7 +2,7 @@
  * Browser tools — the MCP face of the action-only `browser.*` ops plane
  * (`docs/design/navigator.md`).
  *
- * Eleven tools: ten wrap the ten Hub ops one-to-one, and
+ * Twelve tools: eleven wrap the eleven Hub ops one-to-one, and
  * `browser_download_save` is client-local (no Hub op — the downloaded bytes
  * move over the direct :9444 media path, never through the Hub). The Hub owns
  * the session lifecycle, target URL shape (HTTPS scheme) and the secret
@@ -34,6 +34,7 @@ import {
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
+  BrowserReloadFieldsDto,
   BrowserSnapshotFieldsDto,
   type BrowserSnapshotMode,
   normalizeSnapshotCompanion,
@@ -55,7 +56,13 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
-import type { BrowserProfilesListResult, BrowserScreenshotResult } from "../api";
+import type {
+  BrowserActActionItem,
+  BrowserAction,
+  BrowserDragEndpoint,
+  BrowserProfilesListResult,
+  BrowserScreenshotResult,
+} from "../api";
 import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
 import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
@@ -102,6 +109,28 @@ export class NavigateDto extends BrowserNavigateFieldsDto {
 }
 
 /**
+ * `browser_reload` input (0.9.19): the SHARED browser_reload contract
+ * (@muzzle/protocol/browser-dto BrowserReloadFieldsDto — the SpeedUp Phase 2
+ * navigation options WITHOUT a target `url`: optional `waitUntil`, opt-in
+ * `includeSnapshot`, the 0.9.2 `snapshotMode` companion rule and the 0.9.3
+ * opt-in `includeScreenshot`) plus this surface's sessionId. `url` is
+ * deliberately NOT a reload field — the strict unknown-key policy rejects
+ * it; the reload re-fetches the CURRENT document. The MCP tool layer applies
+ * the same capture defaults as browser_navigate (resolveNavigateSnapshotDefaults
+ * in execute()); the wire contract keeps includeSnapshot opt-in.
+ */
+export class ReloadDto extends BrowserReloadFieldsDto {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  static override readonly validateOptions: CompileOptions = {
+    ...STRICT_VALIDATE_OPTIONS,
+    rootMessage: ROOT_MESSAGE,
+  };
+}
+
+/**
  * `browser_snapshot` input (0.9.2): the SHARED browser_snapshot contract
  * (@muzzle/protocol/browser-dto BrowserSnapshotFieldsDto - optional `mode`
  * ("full" wire default / "compact" / "interactive") and optional `maxDepth`
@@ -125,7 +154,8 @@ export class SnapshotDto extends BrowserSnapshotFieldsDto {
 /**
  * `browser_act` input: the SHARED browser_act contract
  * (@muzzle/protocol/browser-dto BrowserActInputDto — action whitelist, ref
- * shape, coordinate caps, text/key caps, the companion rule, the
+ * shape, coordinate caps, text/key caps, the 0.9.19 drag from/to/steps
+ * fields with their endpoint and companion rules, the companion rule, the
  * single-or-batch mode rule for actions[] and the opt-in includeSnapshot)
  * plus this surface's sessionId. The companion and mode rules run inside the
  * shared DTO, so a missing/conflicting companion or a mixed single+batch
@@ -212,17 +242,65 @@ export class BrowserDownloadSaveDto extends Validator {
 }
 
 /**
- * Domain logic note: the act companion rule (which of ref/text/key/x/y must
- * be present or absent per action) is NOT re-checked here — it lives in the
- * shared BrowserActFieldsDto this tool's ActDto extends (one contract across
- * the client tool, the Hub op params and the navigator control DTO).
+ * Domain logic note: the act companion rule (which of ref/text/key/x/y/
+ * from/to/steps must be present or absent per action) is NOT re-checked
+ * here — it lives in the shared BrowserActFieldsDto this tool's ActDto
+ * extends (one contract across the client tool, the Hub op params and the
+ * navigator control DTO).
  * click_at is the coordinate fallback for elements rendered but absent from
  * the aria snapshot (shadow-DOM / unevaluable challenge widgets): it needs
- * x+y and no ref/text/key. The ref actions must not carry x/y (they were
- * unknown keys — rejected by the strict options — before click_at existed).
+ * x+y and no ref/text/key. drag (0.9.19) needs from+to endpoint objects
+ * (each exactly one of ref or x+y) and no top-level ref/text/key/x/y; every
+ * other action forbids from/to/steps. The ref actions must not carry x/y
+ * (they were unknown keys — rejected by the strict options — before
+ * click_at existed).
  */
 function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Error {
   return new Error(result.issues?.[0]?.message ?? "Invalid input.");
+}
+
+/**
+ * Rebuild one validated drag endpoint (a nested BrowserDragEndpointDto
+ * instance) as the plain wire shape for the op params — nothing beyond the
+ * validated fields rides the op. Post-validation the shared DTO guarantees
+ * exactly one of ref or x+y, so the fallthrough is unreachable; it fails
+ * closed anyway rather than silently sending a partial endpoint.
+ */
+function dragEndpointWire(endpoint: { ref?: string; x?: number; y?: number }): BrowserDragEndpoint {
+  const { ref, x, y } = endpoint;
+  if (ref !== undefined) return { ref };
+  if (x !== undefined && y !== undefined) return { x, y };
+  throw new Error("muzzle: a validated drag endpoint carries neither ref nor x+y");
+}
+
+/**
+ * Rebuild one validated batch item (a BrowserActFieldsDto instance) as the
+ * plain BrowserActActionItem wire shape, converting the nested drag
+ * endpoints (0.9.19) the same way — field-by-field, so no DTO instance
+ * itself rides the op params.
+ */
+function actActionItemWire(item: {
+  action: BrowserAction;
+  ref?: string;
+  text?: string;
+  key?: string;
+  x?: number;
+  y?: number;
+  from?: { ref?: string; x?: number; y?: number };
+  to?: { ref?: string; x?: number; y?: number };
+  steps?: number;
+}): BrowserActActionItem {
+  return {
+    action: item.action,
+    ...(item.ref !== undefined ? { ref: item.ref } : {}),
+    ...(item.text !== undefined ? { text: item.text } : {}),
+    ...(item.key !== undefined ? { key: item.key } : {}),
+    ...(item.x !== undefined ? { x: item.x } : {}),
+    ...(item.y !== undefined ? { y: item.y } : {}),
+    ...(item.from !== undefined ? { from: dragEndpointWire(item.from) } : {}),
+    ...(item.to !== undefined ? { to: dragEndpointWire(item.to) } : {}),
+    ...(item.steps !== undefined ? { steps: item.steps } : {}),
+  };
 }
 
 function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
@@ -252,7 +330,7 @@ function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
   };
 }
 
-// --- the eleven tools --------------------------------------------------------
+// --- the twelve tools -------------------------------------------------------
 
 /**
  * 0.9.13 client-layer `browser_navigate` snapshot defaults (MCP tool layer
@@ -425,6 +503,63 @@ export class BrowserNavigateTool extends Tool {
 }
 
 /**
+ * `browser_reload` (0.9.19) — reload the CURRENT page of a session
+ * (page.reload — never goto(currentUrl), never a navigate flag). Cookies and
+ * storage survive; the document and JS heap are fresh. There is NO `url`
+ * field: the strict DTO rejects it as an unknown key, and the Hub rejects a
+ * non-HTTPS current document (about:blank, about:srcdoc, data:, file:, http)
+ * with not_allowed BEFORE reloading.
+ *
+ * The options and the MCP capture defaults mirror `browser_navigate`
+ * (resolveNavigateSnapshotDefaults): both includeSnapshot/includeScreenshot
+ * omitted -> includeSnapshot: true with snapshotMode "compact"; an explicit
+ * includeSnapshot: false opts out; includeScreenshot: true alone suppresses
+ * the default snapshot; snapshotMode implies includeSnapshot (an explicit
+ * false + mode is rejected by the shared DTO). The Hub/Navigator wire
+ * contract keeps includeSnapshot opt-in — the defaults live only in this
+ * tool's execute().
+ *
+ * NOT retryable: a timeout may mean the reload already applied — take a
+ * fresh browser_snapshot (or pass includeSnapshot on the retry) before
+ * retrying. A reload-triggered file download returns a metadata-only
+ * download descriptor, same contract as navigate/act.
+ */
+export class BrowserReloadTool extends Tool {
+  name = "browser_reload";
+  override readonly annotations = {
+    title: "Reload current page",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  } as const;
+  description =
+    "Reload the current page of a browser session (like pressing F5): cookies and storage survive, but the document and JavaScript heap are fresh. Returns {url, title, httpStatus} of the reloaded page plus challenge state {detected, kind} — same result shape as browser_navigate. " +
+    "There is no url argument: the reload re-fetches the CURRENT document, and a non-HTTPS page (about:blank, data:, file:, http) is refused with not_allowed before reloading. " +
+    'By default the result includes a compact post-reload aria snapshot (includeSnapshot: true with snapshotMode "compact"), so fresh refs arrive in the same round-trip; opt out with includeSnapshot: false, or pass snapshotMode "interactive"/"full" (snapshotMode alone implies includeSnapshot). includeScreenshot: true attaches a bounded inline JPEG and suppresses the default snapshot unless includeSnapshot: true is passed explicitly. ' +
+    "A reload is NOT safely retryable after a timeout — the timed-out attempt may have applied; take a fresh browser_snapshot before retrying.";
+  inputSchema = TOOL_SCHEMA_CONTRACTS.browser_reload.inputSchema;
+
+  async execute(input: unknown) {
+    const validated = ReloadDto.validate(input);
+    if (!validated.ok) throw firstIssue(validated);
+    // Same capture defaults as browser_navigate (0.9.13), resolved on the
+    // MCP client layer only — the wire contract keeps includeSnapshot
+    // opt-in. An explicit false + mode was already rejected by the DTO.
+    const { sessionId, waitUntil, includeScreenshot } = validated.value;
+    const { includeSnapshot, snapshotMode } = resolveNavigateSnapshotDefaults(validated.value);
+    const result = await this.api.browserReload(sessionId, {
+      ...(waitUntil !== undefined ? { waitUntil } : {}),
+      ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+      ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+      ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+    });
+    // 0.9.3: mixed [text, image] content when an inline screenshot rode along.
+    return withInlineScreenshotContent(result as unknown as Record<string, unknown>);
+  }
+}
+
+/**
  * `browser_snapshot` — the aria snapshot of the current page with `eN` refs
  * (main-frame refs may carry an `fN` prefix like `f1e12` after navigations;
  * iframe refs are frame-qualified `fNeN`) for `browser_act` /
@@ -483,8 +618,9 @@ export class BrowserSnapshotTool extends Tool {
 
 /**
  * `browser_act` — one whitelisted action (click/fill/type/press on a snapshot
- * ref, or click_at at viewport pixel coordinates), or a BATCH of actions in
- * one call. No arbitrary selectors, no evaluate, no raw CDP.
+ * ref, click_at at viewport pixel coordinates, or drag between two
+ * endpoints), or a BATCH of actions in one call. No arbitrary selectors, no
+ * evaluate, no raw CDP.
  * When the action triggers a file download, the result carries a
  * metadata-only `download` descriptor (see `browser_downloads` /
  * `browser_download_save`).
@@ -497,8 +633,12 @@ export class BrowserSnapshotTool extends Tool {
  * fast with act_target_unresolvable instead of waiting out the full action
  * timeout. click_at is the coordinate fallback for elements rendered but
  * absent from the aria snapshot (shadow-DOM / unevaluable challenge
- * widgets). A click-initiated navigation may still be in flight when
- * urlChanged is read — take a browser_snapshot to observe the result.
+ * widgets). drag (0.9.19) takes from/to endpoint objects — each exactly one
+ * of {ref} or {x, y} — plus an optional steps hint (1..64, runtime default
+ * 8); it forbids the top-level ref/text/key/x/y companions, and every other
+ * action forbids from/to/steps. A click-initiated navigation may still be
+ * in flight when urlChanged is read — take a browser_snapshot to observe
+ * the result.
  */
 export class BrowserActTool extends Tool {
   name = "browser_act";
@@ -510,11 +650,12 @@ export class BrowserActTool extends Tool {
     openWorldHint: true,
   } as const;
   description =
-    "Perform one whitelisted action on a browser session — click/fill/type/press on a snapshot ref from browser_snapshot, or click_at at viewport pixel coordinates — or a batch of 1-16 actions via actions[] in one round-trip. " +
-    'Example: {action: "click", ref: "e12"}; batch: {actions: [{action: "fill", ref: "e3", text: "alice"}, {action: "press", ref: "e3", key: "Enter"}]}. ' +
+    "Perform one whitelisted action on a browser session — click/fill/type/press on a snapshot ref from browser_snapshot, click_at at viewport pixel coordinates, or drag from one endpoint to another — or a batch of 1-16 actions via actions[] in one round-trip. " +
+    'Example: {action: "click", ref: "e12"}; drag: {action: "drag", from: {ref: "e3"}, to: {x: 400, y: 300}, steps: 12}; batch: {actions: [{action: "fill", ref: "e3", text: "alice"}, {action: "press", ref: "e3", key: "Enter"}]}. ' +
     "No arbitrary selectors or JavaScript evaluation; complete anti-bot challenges yourself (e.g. click the Turnstile checkbox) — there is no human-takeover flow. " +
     "Returns {ok, url, title, urlChanged} plus per-action statuses in batch mode; a stale ref fails fast with act_target_unresolvable (take a fresh browser_snapshot and retry). " +
     "Prefer ref clicks; use click_at only for elements rendered but absent from the aria snapshot (e.g. shadow-DOM challenge widgets) — read its position from a browser_screenshot. " +
+    "drag takes from/to endpoint objects, each exactly one of {ref} (preferred) or {x, y} viewport pixels read from a browser_screenshot for canvas/closed shadow-DOM content, plus an optional steps hint (1-64, default 8); drag forbids top-level ref/text/key/x/y and every other action forbids from/to/steps. After a stale ref or a drag timeout, take a fresh browser_snapshot before retrying. " +
     'includeSnapshot stays opt-in on browser_act (unlike browser_navigate): pass includeSnapshot: true with snapshotMode "interactive" or "compact" (snapshotMode alone implies includeSnapshot) for fresh refs in the same round-trip instead of a separate browser_snapshot call; includeScreenshot: true attaches a bounded inline JPEG for a one-round-trip visual check.';
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_act.inputSchema;
 
@@ -532,6 +673,9 @@ export class BrowserActTool extends Tool {
       key,
       x,
       y,
+      from,
+      to,
+      steps,
       actions,
       includeSnapshot,
       snapshotMode,
@@ -544,7 +688,12 @@ export class BrowserActTool extends Tool {
       ...(key !== undefined ? { key } : {}),
       ...(x !== undefined ? { x } : {}),
       ...(y !== undefined ? { y } : {}),
-      ...(actions !== undefined ? { actions } : {}),
+      // 0.9.19: drag endpoints + the optional steps hint ride the same op
+      // (rebuilt as plain wire shapes — no DTO instance rides the params).
+      ...(from !== undefined ? { from: dragEndpointWire(from) } : {}),
+      ...(to !== undefined ? { to: dragEndpointWire(to) } : {}),
+      ...(steps !== undefined ? { steps } : {}),
+      ...(actions !== undefined ? { actions: actions.map(actActionItemWire) } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
       ...(snapshotMode !== undefined ? { snapshotMode } : {}),
       ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
@@ -829,10 +978,11 @@ export class BrowserProfileDeleteTool extends Tool {
   }
 }
 
-/** All eleven browser tools, in wire order (browser_download_save is client-local). */
+/** All twelve browser tools, in wire order (browser_download_save is client-local). */
 export const BROWSER_TOOLS = [
   BrowserOpenTool,
   BrowserNavigateTool,
+  BrowserReloadTool,
   BrowserSnapshotTool,
   BrowserActTool,
   BrowserFillSecretTool,

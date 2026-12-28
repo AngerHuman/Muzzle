@@ -57,11 +57,13 @@ import { type PreparedProfile, type ProfileStore, ProfileStoreError } from "./pr
 import { installClosedShadowRegistry, textContainsInjectedPassword } from "./reveal-scan";
 import {
   ACT_DIALOG_MESSAGE,
-  ACT_TIMEOUT_MS,
   type ActActionStatus,
   type ActBlockage,
   type ActInput,
   type ActResult,
+  type ActRunCodes,
+  actBackstopMs,
+  actOpCaptureBudgetMs,
   actTimeoutMessage,
   adoptPendingPopup,
   applyInlineScreenshot,
@@ -126,6 +128,7 @@ import {
   type NavigateOptions,
   type NavigateResult,
   NavigatorError,
+  navigateBackstopMs,
   type OpenSessionInput,
   type OpenSessionResult,
   PAGE_META_TIMEOUT_MS,
@@ -137,6 +140,7 @@ import {
   RECORD_VIDEO_SIZE,
   reconcileInjectedPasswords,
   redactSnapshotValues,
+  reloadOpCaptureBudgetMs,
   remainingFlushGraceMs,
   restoreEditableContentPhase,
   SCREENSHOT_ARTIFACT_QUALITY,
@@ -178,6 +182,52 @@ export interface SessionServiceDeps {
 }
 
 /**
+ * 0.9.19: the outcome a navigation start records into the shared pipeline
+ * (response status/URL, captured download).
+ */
+interface NavigationOutcome {
+  httpStatus?: number;
+  effectiveUrl?: string;
+  download?: DownloadArtifactDescriptor;
+}
+
+/**
+ * 0.9.19: hooks adapting one navigation op (navigate / reload) to the shared
+ * runNavigationOp pipeline in session-service.ts.
+ */
+interface NavigationOpHooks {
+  /**
+   * The START CALLBACK: performs the actual navigation (page.goto for
+   * navigate, page.reload for reload) under its own withTimeout backstop
+   * (op-specific timeout code + taint on a wedged backstop) and records the
+   * response status/URL and any captured download into `out`. NavigatorError
+   * propagates unchanged; raw errors go to `classify`.
+   */
+  start: (page: Page, out: NavigationOutcome, waiter: DownloadWaiter) => Promise<void>;
+  /**
+   * Maps a raw (non-NavigatorError) start failure onto the op's structured
+   * outcome: either throws the op's coded NavigatorError or records a
+   * success-shaped outcome into `out` (navigate's captured error-page and
+   * download branches). `captured` is the main-frame response the shared
+   * listener recorded before the rejection.
+   */
+  classify: (
+    err: unknown,
+    out: NavigationOutcome,
+    captured: { status: number; url: string; attachment: boolean } | undefined,
+    waiter: DownloadWaiter,
+  ) => Promise<void>;
+  /** Structured code for the bounded title read (the op's timeout code). */
+  timeoutCode: string;
+  /**
+   * 0.9.19: absolute op-deadline timestamp (epoch ms) capping the opt-in
+   * captures to the REMAINING op budget (reload). Absent keeps the standalone
+   * capture bounds (navigate).
+   */
+  captureDeadlineMs?: number;
+}
+
+/**
  * One navigator session surface: the registries plus every stateful operation
  * control-api.ts and main.ts need. Constructed once per process (main.ts) or
  * per test (navigator test files) with injected dependencies.
@@ -194,6 +244,8 @@ export class SessionService {
     url: string,
     options?: NavigateOptions,
   ) => Promise<NavigateResult>;
+  /** 0.9.19: browser.reload — same result shape and options as navigate. */
+  readonly reload: (sessionId: string, options?: NavigateOptions) => Promise<NavigateResult>;
   readonly getCurrentUrl: (sessionId: string) => string;
   readonly listDownloads: (sessionId: string) => DownloadArtifactDescriptor[];
   readonly snapshot: (sessionId: string, options?: SnapshotOptions) => Promise<SnapshotResult>;
@@ -1431,225 +1483,361 @@ export class SessionService {
       }
     }
 
+    /**
+     * The shared navigate/reload pipeline (0.9.19): everything around the
+     * START CALLBACK — popup adoption, the main-frame response listener, the
+     * per-op download waiter, the bounded title read, challenge detection,
+     * the injected-password reconcile, the mutation timestamp and the opt-in
+     * snapshot/screenshot captures. The caller owns the session lock.
+     * navigate keeps its exact current behavior and error codes through its
+     * hooks; reload (0.9.19) supplies its own start callback and error
+     * classification.
+     */
+    async function runNavigationOp(
+      session: Session,
+      sessionId: string,
+      options: NavigateOptions,
+      hooks: NavigationOpHooks,
+    ): Promise<NavigateResult> {
+      if (session.closed) throw new UnknownSessionError();
+      // Follow a popup a previous action opened (ticket T12).
+      await adoptPendingPopup(session);
+      const { page } = session;
+      const out: NavigationOutcome = {};
+      // Round-5 finding 9 follow-up: Firefox can reject the navigation with
+      // NS_ERROR_NET_EMPTY_RESPONSE (and Chromium with
+      // net::ERR_HTTP_RESPONSE_CODE_FAILURE) for a 4xx/5xx response whose body
+      // is empty, even though the response WAS received and the browser renders
+      // its error page. The response event fired before the rejection carries
+      // the real HTTP status and URL, so listen for the main-frame navigation
+      // response and treat that exact shape as a successful error-page
+      // navigation instead of flattening it to generic navigator_error. The
+      // listener also records (best-effort) whether the captured response is
+      // an attachment, for the 4xx/5xx attachment case handled by the
+      // caller's classify hook.
+      let capturedNavigation: { status: number; url: string; attachment: boolean } | undefined;
+      const onResponse = (response: Response): void => {
+        try {
+          if (!response.request().isNavigationRequest()) return;
+          if (response.frame() !== page.mainFrame()) return;
+          // Own try/catch around the header read: a headers() failure must not
+          // lose the status/URL capture or fail the navigation.
+          let attachment = false;
+          try {
+            const cd = response.headers()["content-disposition"];
+            // Anchored disposition-type match: a filename merely CONTAINING
+            // "attachment" (e.g. inline; filename="myattachment.txt") must not
+            // flag the response as an attachment.
+            attachment = typeof cd === "string" && /^\s*attachment\b/i.test(cd);
+          } catch {
+            // Best-effort header read - never let it fail navigation.
+          }
+          capturedNavigation = { status: response.status(), url: response.url(), attachment };
+        } catch {
+          // Best-effort listener — never let a status read fail navigation.
+        }
+      };
+      // Arm the per-op download waiter BEFORE the start: a navigation whose
+      // response is a file download rejects the start call ("Download is
+      // starting") and is treated as a SUCCESSFUL navigation carrying the
+      // descriptor.
+      const downloadWaiter = armDownloadWaiter(session);
+      page.on?.("response", onResponse);
+      try {
+        await hooks.start(page, out, downloadWaiter);
+      } catch (err) {
+        // Structured failures are NEVER swallowed by the captured-response
+        // handling below: a NavigatorError (timeout, taint, download failure)
+        // keeps its own code and the proxy-forbidden egress refusal keeps its
+        // structured not_allowed mapping, even when a main-frame response was
+        // captured before the rejection.
+        if (err instanceof NavigatorError) throw err;
+        await hooks.classify(err, out, capturedNavigation, downloadWaiter);
+      } finally {
+        page.off?.("response", onResponse);
+        disarmDownloadWaiter(session, downloadWaiter);
+      }
+      // The title read is bounded too — a wedged title() must not hang the
+      // session lock (and with it every queued op and closeSession).
+      const title = await withTimeout(
+        page.title(),
+        PAGE_META_TIMEOUT_MS,
+        "page title read timed out",
+        hooks.timeoutCode,
+        () => taintSession(sessionId, "title read timeout"),
+      );
+      // Challenge state of the final page, so an interstitial is surfaced as
+      // an explicit state instead of looking like a failed navigation.
+      const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
+      // A completed navigation may have loaded a new document — drop any
+      // injected passwords from the previous document (hash-only navigations
+      // keep the same document and marker, so they do not clear).
+      await reconcileInjectedPasswords(session);
+      // SpeedUp Phase 2: a completed navigation is profile-mutating activity
+      // (cookies/storage may have been written) — it starts the flush-grace
+      // idle clock for the close path.
+      session.lastMutationAt = Date.now();
+      const result: NavigateResult = {
+        url: out.effectiveUrl ?? page.url(),
+        title,
+        challenge,
+        ...(out.httpStatus !== undefined ? { httpStatus: out.httpStatus } : {}),
+        ...(out.download !== undefined ? { download: out.download } : {}),
+      };
+      if (options.includeSnapshot === true) {
+        const included = await captureIncludedSnapshot(session, sessionId, result, {
+          mode: options.snapshotMode,
+          deadlineMs: hooks.captureDeadlineMs,
+        });
+        if (included.snapshot !== undefined) {
+          result.snapshot = included.snapshot;
+        } else {
+          result.snapshotOmitted = included.omitted;
+        }
+      }
+      // 0.9.3: opt-in inline screenshot (explicit includeScreenshot, or the
+      // session's autoScreenshot "on_change" mode) — captured AFTER the
+      // included snapshot so the snapshot is budgeted first; a capture
+      // problem never fails the navigation.
+      applyInlineScreenshot(
+        result,
+        await captureInlineScreenshot(
+          session,
+          sessionId,
+          result,
+          options.includeScreenshot === true,
+          hooks.captureDeadlineMs,
+        ),
+      );
+      return result;
+    }
+
     async function navigate(
       sessionId: string,
       url: string,
       options: NavigateOptions = {},
     ): Promise<NavigateResult> {
       const session = getSession(sessionId);
-      return withSessionLock(session, async () => {
-        if (session.closed) throw new UnknownSessionError();
-        // Follow a popup a previous action opened (ticket T12).
-        await adoptPendingPopup(session);
-        const { page } = session;
-        let httpStatus: number | undefined;
-        let effectiveUrl: string | undefined;
-        let download: DownloadArtifactDescriptor | undefined;
-        // Round-5 finding 9 follow-up: Firefox can reject page.goto with
-        // NS_ERROR_NET_EMPTY_RESPONSE (and Chromium with
-        // net::ERR_HTTP_RESPONSE_CODE_FAILURE) for a 4xx/5xx response whose body
-        // is empty, even though the response WAS received and the browser renders
-        // its error page. The response event fired before the rejection carries
-        // the real HTTP status and URL, so listen for the main-frame navigation
-        // response and treat that exact shape as a successful error-page
-        // navigation instead of flattening it to generic navigator_error. The
-        // listener also records (best-effort) whether the captured response is
-        // an attachment, for the 4xx/5xx attachment case handled below.
-        let capturedNavigation: { status: number; url: string; attachment: boolean } | undefined;
-        const onResponse = (response: Response): void => {
-          try {
-            if (!response.request().isNavigationRequest()) return;
-            if (response.frame() !== page.mainFrame()) return;
-            // Own try/catch around the header read: a headers() failure must not
-            // lose the status/URL capture or fail the navigation.
-            let attachment = false;
-            try {
-              const cd = response.headers()["content-disposition"];
-              // Anchored disposition-type match: a filename merely CONTAINING
-              // "attachment" (e.g. inline; filename="myattachment.txt") must not
-              // flag the response as an attachment.
-              attachment = typeof cd === "string" && /^\s*attachment\b/i.test(cd);
-            } catch {
-              // Best-effort header read - never let it fail navigation.
-            }
-            capturedNavigation = { status: response.status(), url: response.url(), attachment };
-          } catch {
-            // Best-effort listener — never let a status read fail navigation.
-          }
-        };
-        // Arm the per-op download waiter BEFORE the goto: a navigation whose
-        // response is a file download rejects goto ("Download is starting") and
-        // is treated as a SUCCESSFUL navigation carrying the descriptor.
-        const downloadWaiter = armDownloadWaiter(session);
-        page.on?.("response", onResponse);
-        try {
-          // The backstop races the goto above its native timeout — a
-          // navigation wedged past both taints the session so a late completion
-          // cannot mutate a session the caller already saw fail.
-          // Round-5 finding 9: capture the response — page.goto resolves with
-          // the Response for ANY HTTP status (including 4xx/5xx error pages);
-          // only network errors/timeouts throw. A rendered error page is a
-          // successful navigation, not a navigator failure.
-          const response = await withTimeout(
-            page.goto(url, {
-              timeout: NAVIGATE_TIMEOUT_MS,
-              // SpeedUp Phase 2: configurable waitUntil — default "load" keeps
-              // the backward-compatible behavior; "domcontentloaded" is opt-in.
-              waitUntil: options.waitUntil ?? "load",
-            }),
-            NAVIGATE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
-            "navigation timed out",
-            "navigate_timeout",
-            () => taintSession(sessionId, "navigate timeout"),
-          );
-          if (response !== null) {
-            try {
-              httpStatus = response.status();
-              effectiveUrl = response.url();
-            } catch {
-              // Best-effort: a status read failure must not fail the navigation.
-            }
-          }
-          // A download can fire while goto still RESOLVES (e.g. a meta refresh
-          // or JS-triggered download during the load wait): attach its descriptor
-          // instead of silently omitting it. Downloads firing after this point
-          // are the async case — the session ring buffer records them.
-          if (downloadWaiter.captured) {
-            download = await withTimeout(
-              waitForDownload(downloadWaiter),
-              DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
-              "download timed out",
-              "download_timeout",
+      return withSessionLock(session, () =>
+        runNavigationOp(session, sessionId, options, {
+          timeoutCode: "navigate_timeout",
+          start: async (page, out, waiter) => {
+            // The backstop races the goto above its native timeout — a
+            // navigation wedged past both taints the session so a late
+            // completion cannot mutate a session the caller already saw fail.
+            // Round-5 finding 9: capture the response — page.goto resolves with
+            // the Response for ANY HTTP status (including 4xx/5xx error pages);
+            // only network errors/timeouts throw. A rendered error page is a
+            // successful navigation, not a navigator failure.
+            const response = await withTimeout(
+              page.goto(url, {
+                timeout: NAVIGATE_TIMEOUT_MS,
+                // SpeedUp Phase 2: configurable waitUntil — default "load" keeps
+                // the backward-compatible behavior; "domcontentloaded" is opt-in.
+                waitUntil: options.waitUntil ?? "load",
+              }),
+              navigateBackstopMs,
+              "navigation timed out",
+              "navigate_timeout",
+              () => taintSession(sessionId, "navigate timeout"),
             );
-          }
-        } catch (err) {
-          // Structured failures are NEVER swallowed by the captured-response
-          // handling below: a NavigatorError (timeout, taint, download failure)
-          // keeps its own code and the proxy-forbidden egress refusal keeps its
-          // structured not_allowed mapping, even when a main-frame response was
-          // captured before the rejection.
-          if (err instanceof NavigatorError) throw err;
-          // F23: the raw engine-string matching lives in the compatibility
-          // adapter (browser-error-adapter.ts) — this switch only applies the
-          // fixed, sanitized outcome per classified kind. Precedence and branch
-          // conditions are behavior-identical to the pre-adapter inline checks.
-          const kind = classifyNavigationError(err, {
-            captured: capturedNavigation,
-            downloadCaptured: downloadWaiter.captured,
-          });
-          switch (kind) {
-            case "proxy_forbidden": {
-              // Structured code: the Hub maps "not_allowed" onto its own
-              // not_allowed error instead of the generic navigator_error.
-              throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
+            if (response !== null) {
+              try {
+                out.httpStatus = response.status();
+                out.effectiveUrl = response.url();
+              } catch {
+                // Best-effort: a status read failure must not fail the navigation.
+              }
             }
-            case "empty_http_error":
-            case "attachment_aborted": {
-              // A captured 4xx/5xx error page (empty-body rejection, or a 4xx/5xx
-              // attachment aborting with no download event — 0.9.6) is a
-              // SUCCESSFUL error-page navigation with the real status/URL; the
-              // attachment shape carries NO download descriptor (nothing was
-              // ingested, the ring buffer stays unchanged). Timeouts,
-              // target-closed and arbitrary errors after a captured 404
-              // attachment are NOT converted into fake successes (they classify
-              // as unknown below).
-              httpStatus = capturedNavigation?.status;
-              effectiveUrl = capturedNavigation?.url;
-              break;
-            }
-            case "download_starting": {
-              // A navigation that triggers a file download rejects goto with
-              // "Download is starting" (the response is an attachment, not a
-              // document) — or the download event already fired during the goto.
-              // Treat it as a SUCCESSFUL navigation carrying the download
-              // descriptor (structured download support replaces the generic
-              // navigator_error for attachment navigation); a failed ingestion
-              // surfaces its own structured download error instead.
-              download = await withTimeout(
-                waitForDownload(downloadWaiter),
+            // A download can fire while goto still RESOLVES (e.g. a meta refresh
+            // or JS-triggered download during the load wait): attach its descriptor
+            // instead of silently omitting it. Downloads firing after this point
+            // are the async case — the session ring buffer records them.
+            if (waiter.captured) {
+              out.download = await withTimeout(
+                waitForDownload(waiter),
                 DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
                 "download timed out",
                 "download_timeout",
               );
-              // Surface the URL that was actually requested (post-redirect): the
-              // page stays on its previous URL, but the result must describe the
-              // attachment URL — the Hub re-validates it as HTTPS before passing
-              // the descriptor through, and a fresh session would otherwise
-              // report the previous about:blank page and fail final_url_not_https.
-              // Prefer the captured response URL, then the Download's own URL
-              // (set at event time), then the requested URL as last resort.
-              if (capturedNavigation !== undefined) {
-                httpStatus = capturedNavigation.status;
-                effectiveUrl = capturedNavigation.url;
-              } else if (downloadWaiter.downloadUrl !== null) {
-                effectiveUrl = downloadWaiter.downloadUrl;
-              } else {
-                effectiveUrl = url;
+            }
+          },
+          classify: async (err, out, captured, waiter) => {
+            // F23: the raw engine-string matching lives in the compatibility
+            // adapter (browser-error-adapter.ts) — this switch only applies the
+            // fixed, sanitized outcome per classified kind. Precedence and branch
+            // conditions are behavior-identical to the pre-adapter inline checks.
+            const kind = classifyNavigationError(err, {
+              captured,
+              downloadCaptured: waiter.captured,
+            });
+            switch (kind) {
+              case "proxy_forbidden": {
+                // Structured code: the Hub maps "not_allowed" onto its own
+                // not_allowed error instead of the generic navigator_error.
+                throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
               }
-              break;
+              case "empty_http_error":
+              case "attachment_aborted": {
+                // A captured 4xx/5xx error page (empty-body rejection, or a 4xx/5xx
+                // attachment aborting with no download event — 0.9.6) is a
+                // SUCCESSFUL error-page navigation with the real status/URL; the
+                // attachment shape carries NO download descriptor (nothing was
+                // ingested, the ring buffer stays unchanged). Timeouts,
+                // target-closed and arbitrary errors after a captured 404
+                // attachment are NOT converted into fake successes (they classify
+                // as unknown below).
+                out.httpStatus = captured?.status;
+                out.effectiveUrl = captured?.url;
+                break;
+              }
+              case "download_starting": {
+                // A navigation that triggers a file download rejects goto with
+                // "Download is starting" (the response is an attachment, not a
+                // document) — or the download event already fired during the goto.
+                // Treat it as a SUCCESSFUL navigation carrying the download
+                // descriptor (structured download support replaces the generic
+                // navigator_error for attachment navigation); a failed ingestion
+                // surfaces its own structured download error instead.
+                out.download = await withTimeout(
+                  waitForDownload(waiter),
+                  DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+                  "download timed out",
+                  "download_timeout",
+                );
+                // Surface the URL that was actually requested (post-redirect): the
+                // page stays on its previous URL, but the result must describe the
+                // attachment URL — the Hub re-validates it as HTTPS before passing
+                // the descriptor through, and a fresh session would otherwise
+                // report the previous about:blank page and fail final_url_not_https.
+                // Prefer the captured response URL, then the Download's own URL
+                // (set at event time), then the requested URL as last resort.
+                if (captured !== undefined) {
+                  out.httpStatus = captured.status;
+                  out.effectiveUrl = captured.url;
+                } else if (waiter.downloadUrl !== null) {
+                  out.effectiveUrl = waiter.downloadUrl;
+                } else {
+                  out.effectiveUrl = url;
+                }
+                break;
+              }
+              case "unknown": {
+                // Sanitized generic failure — the raw engine string (which can
+                // echo page content or input values) is never propagated.
+                throw new NavigatorError("navigation failed");
+              }
             }
-            case "unknown": {
-              // Sanitized generic failure — the raw engine string (which can
-              // echo page content or input values) is never propagated.
-              throw new NavigatorError("navigation failed");
+          },
+        }),
+      );
+    }
+
+    /**
+     * 0.9.19: whether the live document URL is reloadable — HTTPS documents
+     * only. about:blank / about:srcdoc / data: / file: / http: (and any other
+     * non-HTTPS scheme) are refused with not_allowed BEFORE the reload. This
+     * is runtime domain state (the live page URL), not DTO-shaped wire input
+     * — the same category as isVerifiablyBlankPage.
+     */
+    function isReloadableDocumentUrl(url: string): boolean {
+      return url.startsWith("https:");
+    }
+
+    /**
+     * 0.9.19: browser.reload — reload the current HTTPS document in place
+     * (page.reload, NOT a goto of the current URL, NOT a navigate flag).
+     * The current document is checked BEFORE reloading: a non-HTTPS document
+     * (about:blank, about:srcdoc, data:, file:, http:) is refused with the
+     * structured not_allowed code. Returns the same NavigateResult shape as
+     * navigate. Error contract: a wedged backstop taints the session and maps
+     * to reload_timeout (mirroring navigate); a Playwright-native timeout maps
+     * to reload_timeout WITHOUT tainting (the native timeout aborted inside
+     * Playwright); any other failure maps to a sanitized reload_failed without
+     * tainting. Reload is NOT retryable — a timeout may mean the reload
+     * applied. The opt-in captures get only the REMAINING op budget (see
+     * captureIncludedSnapshot).
+     */
+    async function reload(
+      sessionId: string,
+      options: NavigateOptions = {},
+    ): Promise<NavigateResult> {
+      // 0.9.19: the op entry timestamp bounds the post-reload captures to the
+      // REMAINING op budget (NAVIGATE_TIMEOUT_MS from reload entry).
+      const opEnteredAt = Date.now();
+      const session = getSession(sessionId);
+      return withSessionLock(session, () =>
+        runNavigationOp(session, sessionId, options, {
+          timeoutCode: "reload_timeout",
+          captureDeadlineMs: opEnteredAt + reloadOpCaptureBudgetMs,
+          start: async (page, out, waiter) => {
+            // Refuse a non-HTTPS current document BEFORE reloading.
+            let currentUrl: string;
+            try {
+              currentUrl = page.url();
+            } catch {
+              throw new NavigatorError(
+                "reload requires an HTTPS page; the current document URL could not be read",
+                "not_allowed",
+              );
             }
-          }
-        } finally {
-          page.off?.("response", onResponse);
-          disarmDownloadWaiter(session, downloadWaiter);
-        }
-        // The title read is bounded too — a wedged title() must not hang the
-        // session lock (and with it every queued op and closeSession).
-        const title = await withTimeout(
-          page.title(),
-          PAGE_META_TIMEOUT_MS,
-          "page title read timed out",
-          "navigate_timeout",
-          () => taintSession(sessionId, "title read timeout"),
-        );
-        // Challenge state of the final page, so an interstitial is surfaced as
-        // an explicit state instead of looking like a failed navigation.
-        const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
-        // A completed goto may have loaded a new document — drop any injected
-        // passwords from the previous document (hash-only navigations keep the
-        // same document and marker, so they do not clear).
-        await reconcileInjectedPasswords(session);
-        // SpeedUp Phase 2: a completed navigation is profile-mutating activity
-        // (cookies/storage may have been written) — it starts the flush-grace
-        // idle clock for the close path.
-        session.lastMutationAt = Date.now();
-        const result: NavigateResult = {
-          url: effectiveUrl ?? page.url(),
-          title,
-          challenge,
-          ...(httpStatus !== undefined ? { httpStatus } : {}),
-          ...(download !== undefined ? { download } : {}),
-        };
-        if (options.includeSnapshot === true) {
-          const included = await captureIncludedSnapshot(session, sessionId, result, {
-            mode: options.snapshotMode,
-          });
-          if (included.snapshot !== undefined) {
-            result.snapshot = included.snapshot;
-          } else {
-            result.snapshotOmitted = included.omitted;
-          }
-        }
-        // 0.9.3: opt-in inline screenshot (explicit includeScreenshot, or the
-        // session's autoScreenshot "on_change" mode) — captured AFTER the
-        // included snapshot so the snapshot is budgeted first; a capture
-        // problem never fails the navigation.
-        applyInlineScreenshot(
-          result,
-          await captureInlineScreenshot(
-            session,
-            sessionId,
-            result,
-            options.includeScreenshot === true,
-          ),
-        );
-        return result;
-      });
+            if (!isReloadableDocumentUrl(currentUrl)) {
+              throw new NavigatorError(
+                "reload requires an HTTPS page; the current document is not reloadable",
+                "not_allowed",
+              );
+            }
+            // The backstop races the reload above its native timeout — a reload
+            // wedged past both taints the session so a late completion cannot
+            // mutate a session the caller already saw fail.
+            const response = await withTimeout(
+              page.reload({
+                timeout: NAVIGATE_TIMEOUT_MS,
+                waitUntil: options.waitUntil ?? "load",
+              }),
+              navigateBackstopMs,
+              "reload timed out",
+              "reload_timeout",
+              () => taintSession(sessionId, "reload timeout"),
+            );
+            if (response !== null) {
+              try {
+                out.httpStatus = response.status();
+                out.effectiveUrl = response.url();
+              } catch {
+                // Best-effort: a status read failure must not fail the reload.
+              }
+            }
+            if (waiter.captured) {
+              out.download = await withTimeout(
+                waitForDownload(waiter),
+                DOWNLOAD_SETTLE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+                "download timed out",
+                "download_timeout",
+              );
+            }
+          },
+          classify: async (err, _out, captured, waiter) => {
+            // An egress-proxy refusal keeps its structured not_allowed mapping;
+            // a Playwright-native timeout maps to reload_timeout WITHOUT
+            // tainting (the native timeout aborted inside Playwright, so no
+            // late mutation is possible — the backstop wedge in start is the
+            // only tainting path); every other failure is a sanitized
+            // reload_failed. The raw engine string is never propagated.
+            const kind = classifyNavigationError(err, {
+              captured,
+              downloadCaptured: waiter.captured,
+            });
+            if (kind === "proxy_forbidden") {
+              throw new NavigatorError("reload blocked by egress policy", "not_allowed");
+            }
+            if (isPlaywrightTimeoutError(err)) {
+              throw new NavigatorError("reload timed out", "reload_timeout");
+            }
+            throw new NavigatorError("reload failed", "reload_failed");
+          },
+        }),
+      );
     }
 
     /**
@@ -1729,12 +1917,20 @@ export class SessionService {
      * "interactive", companion-ruled to require includeSnapshot: true at every
      * DTO surface) compacts the included capture navigator-side; the whole-result
      * budget check below then measures the COMPACTED text automatically.
+     *
+     * 0.9.19: an optional absolute `deadlineMs` (epoch ms) caps the capture to
+     * the REMAINING budget of the host op's deadline (drag act / reload): the
+     * overall bound becomes min(snapshotOverallTimeoutMs, remaining), and an
+     * already-exhausted budget degrades immediately to the structured omission
+     * snapshotOmitted:"snapshot_timeout" instead of letting the 60 s capture
+     * bound outlive the 30 s op deadline. Absent keeps the exact previous
+     * behavior (navigate and non-drag act ops).
      */
     async function captureIncludedSnapshot(
       session: Session,
       sessionId: string,
       resultWithoutSnapshot: unknown,
-      options: { mode?: BrowserSnapshotMode } = {},
+      options: { mode?: BrowserSnapshotMode; deadlineMs?: number } = {},
     ): Promise<{ snapshot?: string; omitted?: string }> {
       // 0.9.15: the inline budget is computed BEFORE the capture and handed
       // to the compaction, so a compact capture FITS (pass ladder, explicit
@@ -1745,6 +1941,17 @@ export class SessionService {
       const restBytes = utf8ByteLength(JSON.stringify(resultWithoutSnapshot));
       const inlineCap = Math.min(session.maxResultBytes, INLINE_SNAPSHOT_MAX_BYTES);
       const budget = Math.max(0, inlineCap - restBytes - INCLUDED_SNAPSHOT_RESERVE_BYTES);
+      // 0.9.19: cap the overall bound to the REMAINING host-op budget when an
+      // op deadline was threaded through (drag act / reload).
+      let overallBoundMs = snapshotOverallTimeoutMs;
+      if (options.deadlineMs !== undefined) {
+        const remainingMs = options.deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          logLine({ event: "snapshot.included_omitted", sessionId, reason: "snapshot_timeout" });
+          return { omitted: "snapshot_timeout" };
+        }
+        overallBoundMs = Math.min(overallBoundMs, remainingMs);
+      }
       let text: string;
       try {
         // Deliberately NO onTimeout taint; see the taint decision above.
@@ -1754,7 +1961,7 @@ export class SessionService {
             maxBytes: budget,
             delivery: "inline",
           }),
-          snapshotOverallTimeoutMs,
+          overallBoundMs,
           "snapshot timed out",
           "snapshot_timeout",
         );
@@ -1814,12 +2021,20 @@ export class SessionService {
      * omission reason. A screenshot timeout does NOT taint the session (the
      * host op already succeeded — see the captureIncludedSnapshot taint
      * decision). Metadata only is logged — never imageBase64.
+     *
+     * 0.9.19: an optional absolute `deadlineMs` (epoch ms) caps the whole
+     * capture phase to the REMAINING budget of the host op's deadline (drag
+     * act / reload): an already-exhausted budget degrades immediately to
+     * screenshotOmitted:"screenshot_timeout", and the phase is raced against
+     * the remaining budget so a wedged capture cannot outlive the op
+     * deadline. Absent keeps the exact previous behavior.
      */
     async function captureInlineScreenshot(
       session: Session,
       sessionId: string,
       resultWithoutScreenshot: unknown,
       explicit: boolean,
+      deadlineMs?: number,
     ): Promise<{
       screenshot?: InlineScreenshotPayload;
       omitted?: InlineScreenshotOmittedReason;
@@ -1848,31 +2063,55 @@ export class SessionService {
         logLine({ event: "screenshot.inline_omitted", sessionId, reason: "too_large" });
         return { omitted: "too_large" };
       }
+      // 0.9.19: remaining host-op budget (drag act / reload) — exhaustion
+      // degrades to a structured omission without touching pixels.
+      let remainingMs: number | null = null;
+      if (deadlineMs !== undefined) {
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) {
+          logLine({ event: "screenshot.inline_omitted", sessionId, reason: "screenshot_timeout" });
+          return { omitted: "screenshot_timeout" };
+        }
+        remainingMs = remaining;
+      }
       try {
         // Bounded visual settle (advisory; never fails or taints the host op).
-        await settleInlineScreenshot(session.page);
-        const captured = await withScreenshotProtection(
-          session,
-          sessionId,
-          async (capture) => {
-            // Quality ladder: step down until the base64 result fits. Each step
-            // is a real capture (Playwright re-encodes), bounded by the short
-            // inline timeout (no session taint on breach).
-            for (const quality of INLINE_VISUAL_QUALITIES) {
-              const buf = await capture(quality);
-              const base64 = buf.toString("base64");
-              if (base64.length <= base64Limit) {
-                return { buf, base64 };
+        const capturePhase = async () => {
+          await settleInlineScreenshot(session.page);
+          return await withScreenshotProtection(
+            session,
+            sessionId,
+            async (capture) => {
+              // Quality ladder: step down until the base64 result fits. Each step
+              // is a real capture (Playwright re-encodes), bounded by the short
+              // inline timeout (no session taint on breach).
+              for (const quality of INLINE_VISUAL_QUALITIES) {
+                const buf = await capture(quality);
+                const base64 = buf.toString("base64");
+                if (base64.length <= base64Limit) {
+                  return { buf, base64 };
+                }
               }
-            }
-            return null;
-          },
-          {
-            timeoutMs: inlineScreenshotTimeoutMs,
-            backstopMarginMs: inlineScreenshotBackstopMarginMs,
-            taintOnTimeout: false,
-          },
-        );
+              return null;
+            },
+            {
+              timeoutMs: inlineScreenshotTimeoutMs,
+              backstopMarginMs: inlineScreenshotBackstopMarginMs,
+              taintOnTimeout: false,
+            },
+          );
+        };
+        // 0.9.19: race the whole phase against the remaining op budget when
+        // one was threaded through (no taint — the host op already succeeded).
+        const captured =
+          remainingMs === null
+            ? await capturePhase()
+            : await withTimeout(
+                capturePhase(),
+                remainingMs,
+                "inline screenshot timed out",
+                "screenshot_timeout",
+              );
         if (captured === null) {
           logLine({ event: "screenshot.inline_omitted", sessionId, reason: "too_large" });
           return { omitted: "too_large" };
@@ -2477,6 +2716,10 @@ export class SessionService {
      * a bare {ok:true}.
      */
     async function act(sessionId: string, input: ActInput): Promise<ActResult> {
+      // 0.9.19: the op entry timestamp bounds the post-op captures of a drag
+      // op to the REMAINING op budget (ACT_TIMEOUT_MS from act entry) — see
+      // captureIncludedSnapshot/captureInlineScreenshot.
+      const opEnteredAt = Date.now();
       const session = getSession(sessionId);
       return withSessionLock(session, async () => {
         if (session.closed) throw new UnknownSessionError();
@@ -2490,7 +2733,10 @@ export class SessionService {
             input.text !== undefined ||
             input.key !== undefined ||
             input.x !== undefined ||
-            input.y !== undefined
+            input.y !== undefined ||
+            input.from !== undefined ||
+            input.to !== undefined ||
+            input.steps !== undefined
           ) {
             throw new NavigatorError("actions is mutually exclusive with the single-action fields");
           }
@@ -2500,6 +2746,13 @@ export class SessionService {
         } else if (input.action === undefined) {
           throw new NavigatorError("act requires action or actions");
         }
+        // 0.9.19: a drag op's post-op captures get only the REMAINING op
+        // budget (ACT_TIMEOUT_MS from act entry) and degrade to structured
+        // omission markers on exhaustion instead of outliving the op
+        // deadline; non-drag ops keep the standalone capture bounds.
+        const dragInvolved =
+          input.action === "drag" || input.actions?.some((item) => item.action === "drag") === true;
+        const captureDeadlineMs = dragInvolved ? opEnteredAt + actOpCaptureBudgetMs : undefined;
         const urlBefore = session.page.url();
         const target = (ref: string): Locator => session.page.locator(`aria-ref=${ref}`);
         /**
@@ -2517,21 +2770,25 @@ export class SessionService {
           action: string,
           fn: () => Promise<void>,
           classify?: () => Promise<ActBlockage | null>,
+          codes?: ActRunCodes,
         ): Promise<void> =>
           withTimeout(
             fn(),
-            ACT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+            actBackstopMs,
             `action ${action} timed out`,
-            "act_timeout",
+            codes?.timeoutCode ?? "act_timeout",
             () => taintSession(sessionId, "act timeout"),
           ).catch(async (err) => {
             if (err instanceof NavigatorError) throw err;
             if (isPlaywrightTimeoutError(err)) {
               const blockage = classify ? await classify().catch(() => null) : null;
-              throw new NavigatorError(actTimeoutMessage(action, blockage), "act_timeout");
+              throw new NavigatorError(
+                actTimeoutMessage(action, blockage),
+                codes?.timeoutCode ?? "act_timeout",
+              );
             }
             // Playwright action errors can echo input values or page content.
-            throw new NavigatorError(`action ${action} failed`);
+            throw new NavigatorError(`action ${action} failed`, codes?.failureCode);
           });
         /**
          * Read the post-action page state (Phase 0 feedback). The URL read is
@@ -2651,6 +2908,7 @@ export class SessionService {
           if (input.includeSnapshot === true) {
             const included = await captureIncludedSnapshot(session, sessionId, result, {
               mode: input.snapshotMode,
+              deadlineMs: captureDeadlineMs,
             });
             if (included.snapshot !== undefined) {
               result.snapshot = included.snapshot;
@@ -2667,6 +2925,7 @@ export class SessionService {
               sessionId,
               result,
               input.includeScreenshot === true,
+              captureDeadlineMs,
             ),
           );
           return result;
@@ -2780,6 +3039,7 @@ export class SessionService {
         if (input.includeSnapshot === true) {
           const included = await captureIncludedSnapshot(session, sessionId, result, {
             mode: input.snapshotMode,
+            deadlineMs: captureDeadlineMs,
           });
           if (included.snapshot !== undefined) {
             result.snapshot = included.snapshot;
@@ -2796,6 +3056,7 @@ export class SessionService {
             sessionId,
             result,
             input.includeScreenshot === true,
+            captureDeadlineMs,
           ),
         );
         return result;
@@ -3156,6 +3417,13 @@ export class SessionService {
               timeout: timeoutMs,
               mask,
               maskColor: "#000000",
+              // 0.9.19: one screenshot pixel per CSS pixel at any
+              // devicePixelRatio, so captures share the CSS-pixel coordinate
+              // space page.mouse and the drag endpoints use. Visual change on
+              // high-DPI displays: captures now carry DPR-times FEWER pixels
+              // than the previous "device"-scale default (Playwright's
+              // default), i.e. smaller images at the same CSS framing.
+              scale: "css",
             }),
             timeoutMs + backstopMarginMs,
             "screenshot timed out",
@@ -3396,6 +3664,7 @@ export class SessionService {
     this.sessionCount = sessionCount;
     this.openSession = openSession;
     this.navigate = navigate;
+    this.reload = reload;
     this.getCurrentUrl = getCurrentUrl;
     this.listDownloads = listDownloads;
     this.snapshot = snapshot;

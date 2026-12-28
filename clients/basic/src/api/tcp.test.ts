@@ -1815,6 +1815,72 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     });
   });
 
+  test("0.9.19: browserAct sends drag from/to/steps on the op params (and omits absent companions)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", {
+      action: "drag",
+      from: { ref: "e3" },
+      to: { x: 400, y: 300 },
+      steps: 12,
+    });
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.act");
+    expect(op.params).toEqual({
+      sessionId: "sess-1",
+      action: "drag",
+      from: { ref: "e3" },
+      to: { x: 400, y: 300 },
+      steps: 12,
+    });
+    expect(op.params).not.toHaveProperty("ref");
+    expect(op.params).not.toHaveProperty("text");
+    expect(op.params).not.toHaveProperty("key");
+    expect(op.params).not.toHaveProperty("x");
+    expect(op.params).not.toHaveProperty("y");
+    answerResult(session, { ok: true, url: "https://login.test/", title: "t", urlChanged: false });
+    await expect(pending).resolves.toEqual({
+      ok: true,
+      url: "https://login.test/",
+      title: "t",
+      urlChanged: false,
+    });
+  });
+
+  test("0.9.19: browserAct sends a batched drag item inside actions[]", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserAct("sess-1", {
+      actions: [
+        { action: "drag", from: { x: 1, y: 2 }, to: { ref: "f1e2" }, steps: 4 },
+        { action: "click", ref: "e5" },
+      ],
+    });
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.act");
+    expect(op.params).toEqual({
+      sessionId: "sess-1",
+      actions: [
+        { action: "drag", from: { x: 1, y: 2 }, to: { ref: "f1e2" }, steps: 4 },
+        { action: "click", ref: "e5" },
+      ],
+    });
+    expect(op.params).not.toHaveProperty("action");
+    expect(op.params).not.toHaveProperty("from");
+    answerResult(session, {
+      ok: true,
+      actions: [
+        { action: "drag", ok: true },
+        { action: "click", ok: true },
+      ],
+    });
+    await expect(pending).resolves.toEqual({
+      ok: true,
+      actions: [
+        { action: "drag", ok: true },
+        { action: "click", ok: true },
+      ],
+    });
+  });
+
   test("browserAct tolerates an older Hub answer ({ok} only)", async () => {
     const { session, api } = apiWithBrowserOps();
     const pending = api.browserAct("sess-1", { action: "click", ref: "e1" });
@@ -2029,6 +2095,122 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     const pending = api.browserFillSecret("sess-1", "poc-login");
     answerResult(session, { filled: [], status: "maybe" });
     await expect(pending).rejects.toThrow("malformed result");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.19 browser.reload: a plain op like browser.navigate (NOT the
+// egress-coordinator pattern browser.close uses), the navigate result shape,
+// the browser-op deadline group and the non-retryable classification.
+// ---------------------------------------------------------------------------
+
+describe("0.9.19 browser.reload op", () => {
+  function apiWithReload() {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [...session.advertisedCapabilities, "browser.reload"];
+    const api = new TcpApi(CONFIG, session);
+    return { session, api };
+  }
+
+  function answerResult(session: FakeExclaveSession, result: Record<string, unknown>): void {
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+  }
+
+  test("browserReload sends the browser.reload op with sessionId only when no options are given", async () => {
+    const { session, api } = apiWithReload();
+    const pending = api.browserReload("sess-1");
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.reload");
+    expect(op.params).toEqual({ sessionId: "sess-1" });
+    answerResult(session, { url: "https://login.test/", title: "T" });
+    await expect(pending).resolves.toEqual({ url: "https://login.test/", title: "T" });
+  });
+
+  test("browserReload forwards waitUntil/includeSnapshot/snapshotMode/includeScreenshot", async () => {
+    const { session, api } = apiWithReload();
+    const pending = api.browserReload("sess-1", {
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: true,
+    });
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.reload");
+    expect(op.params).toEqual({
+      sessionId: "sess-1",
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: true,
+    });
+    // No url field ever rides the reload op.
+    expect(op.params).not.toHaveProperty("url");
+    answerResult(session, {
+      url: "https://login.test/",
+      title: "T",
+      snapshot: '- heading "Fake"',
+      screenshot: { imageBase64: "aGVsbG8=", mimeType: "image/jpeg", bytes: 5 },
+    });
+    await expect(pending).resolves.toEqual({
+      url: "https://login.test/",
+      title: "T",
+      snapshot: '- heading "Fake"',
+      screenshot: { imageBase64: "aGVsbG8=", mimeType: "image/jpeg", bytes: 5 },
+    });
+  });
+
+  test("browserReload parses the navigate-shaped result (challenge/httpStatus/omission markers)", async () => {
+    const { session, api } = apiWithReload();
+    const pending = api.browserReload("sess-1", { includeSnapshot: true });
+    answerResult(session, {
+      url: "https://login.test/",
+      title: "Just a moment...",
+      challenge: { detected: true, kind: "cloudflare" },
+      httpStatus: 503,
+      snapshotOmitted: "snapshot_too_large",
+      screenshotOmitted: "sensitive_page",
+      screenshotUnchanged: true,
+    });
+    await expect(pending).resolves.toEqual({
+      url: "https://login.test/",
+      title: "Just a moment...",
+      challenge: { detected: true, kind: "cloudflare" },
+      httpStatus: 503,
+      snapshotOmitted: "snapshot_too_large",
+      screenshotOmitted: "sensitive_page",
+      screenshotUnchanged: true,
+    });
+  });
+
+  test("browserReload rejects a malformed result with the reload op wording (fail closed)", async () => {
+    const { session, api } = apiWithReload();
+    for (const result of [{ url: 42, title: "T" }, { title: "T" }]) {
+      const pending = api.browserReload("sess-1");
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow("muzzle: browser.reload returned a malformed result");
+    }
+    // The nested challenge keeps its specific wording (same contract as navigate).
+    for (const challenge of [
+      { detected: true, kind: "bogus" },
+      { detected: "yes", kind: null },
+    ]) {
+      const pending = api.browserReload("sess-1");
+      answerResult(session, { url: "https://x.test/", title: "T", challenge });
+      await expect(pending).rejects.toThrow("malformed challenge state");
+    }
+  });
+
+  test("browserReload resolves to the browser-op deadline group and is NOT retryable", async () => {
+    const { session, api } = apiWithReload();
+    const pending = api.browserReload("sess-1");
+    // The shared protocol matrix: browser.reload joins the 40 s client /
+    // 35 s Hub browser-op group, so the wire carries the Hub-safe 35 s cap.
+    expect(session.lastOp().deadlineMs).toBe(35_000);
+    answerResult(session, { url: "https://login.test/", title: "T" });
+    await pending;
+    // A timeout may mean the reload already applied — never auto-retry.
+    expect(isRetryableOp("browser.reload")).toBe(false);
   });
 });
 
@@ -2698,6 +2880,48 @@ describe("TcpApi browser downloads (navigator file download support)", () => {
     });
     expect(saved.sha256).toBe(DESCRIPTOR.sha256);
     expect(readFileSync(destPath).equals(PAYLOAD)).toBe(true);
+  });
+
+  test("0.9.19: a browserReload result exposes the download descriptor and caches it", async () => {
+    const session = dlSession(["browser.open", "browser.reload"]);
+    const manager = new FetchManager(PAYLOAD);
+    const api = makeApi(session, manager);
+    await openSession(session, api);
+
+    const reload = api.browserReload(GRANT.sessionId);
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.reload");
+    answerResult(session, {
+      url: "https://example.com/report",
+      title: "Report",
+      download: DESCRIPTOR,
+    });
+    const reloadResult = await reload;
+    expect(reloadResult.download).toEqual(DESCRIPTOR);
+
+    // Cached from the reload result: save without any downloads call.
+    const destPath = join(dir, "from-reload.bin");
+    const saved = await api.browserDownloadSave({
+      sessionId: GRANT.sessionId,
+      artifactId: DESCRIPTOR.artifactId,
+      destPath,
+    });
+    expect(saved.sha256).toBe(DESCRIPTOR.sha256);
+    expect(readFileSync(destPath).equals(PAYLOAD)).toBe(true);
+  });
+
+  test("0.9.19: a malformed download descriptor on reload fails closed with the reload wording", async () => {
+    const session = dlSession(["browser.reload"]);
+    const api = new TcpApi(CONFIG, session);
+    const pending = api.browserReload("sess-1");
+    answerResult(session, {
+      url: "https://example.com/",
+      title: "T",
+      download: { ...DESCRIPTOR, filename: "../evil.sh" },
+    });
+    await expect(pending).rejects.toThrow(
+      "muzzle: browser.reload returned a malformed download descriptor",
+    );
   });
 
   test("a navigate answer without a download field stays clean (version skew)", async () => {

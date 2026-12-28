@@ -1274,6 +1274,16 @@ const STRUCTURED_NAVIGATOR_ERROR_CODES: Record<string, BrowserServiceErrorCode> 
   act_native_shortcut: "act_native_shortcut",
   act_native_control: "act_native_control",
   act_target_unresolvable: "act_target_unresolvable",
+  // 0.9.19 drag / browser.reload: the navigator's structured drag and reload
+  // failure codes pass through with Hub-controlled text (a fixed whitelist —
+  // arbitrary navigator strings are never echoed). drag/reload are NOT
+  // idempotent, so their timeout codes keep their own structured meaning
+  // instead of flattening to navigator_timeout.
+  drag_out_of_viewport: "drag_out_of_viewport",
+  drag_timeout: "drag_timeout",
+  drag_failed: "drag_failed",
+  reload_timeout: "reload_timeout",
+  reload_failed: "reload_failed",
   fill_cross_origin_target: "fill_cross_origin_target",
   fill_target_unresolvable: "fill_target_unresolvable",
   // Phase 1 persistent profiles: the navigator's structured profile codes

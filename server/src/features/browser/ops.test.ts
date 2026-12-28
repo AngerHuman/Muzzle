@@ -67,6 +67,15 @@ function makeService(calls: NavigatorCall[]): BrowserService {
       calls.push({ method: "act", args });
       return { ok: true, url: "https://example.com/", title: "Fake", urlChanged: false };
     },
+    reload: async (...args: unknown[]) => {
+      calls.push({ method: "reload", args });
+      return {
+        ok: true,
+        url: "https://example.com/",
+        title: "Fake",
+        challenge: { detected: false, kind: null },
+      };
+    },
   };
   return {
     ready: () => ({ ok: true }),
@@ -273,6 +282,197 @@ describe("browser.act snapshotMode (0.9.2)", () => {
     expect(frame.type).toBe("err");
     expect(frame.code).toBe("bad_request");
     expect(calls).toEqual([]);
+  });
+});
+
+// --- 0.9.19 drag on browser.act --------------------------------------------
+
+describe("browser.act drag params (0.9.19)", () => {
+  test("forwards the from/to endpoints and the steps hint to the navigator", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.act", {
+      sessionId: SESSION_ID,
+      action: "drag",
+      from: { ref: "e5" },
+      to: { x: 350, y: 175 },
+      steps: 12,
+    });
+    expect(lastFrame(peer).type).toBe("ok");
+    expect(calls).toEqual([
+      {
+        method: "act",
+        args: [
+          SESSION_ID,
+          { action: "drag", from: { ref: "e5" }, to: { x: 350, y: 175 }, steps: 12 },
+        ],
+      },
+    ]);
+  });
+
+  test("forwards coordinate endpoints and omits an absent steps hint", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.act", {
+      sessionId: SESSION_ID,
+      action: "drag",
+      from: { x: 0, y: 0 },
+      to: { ref: "f1e12" },
+    });
+    expect(lastFrame(peer).type).toBe("ok");
+    expect(calls).toEqual([
+      {
+        method: "act",
+        args: [SESSION_ID, { action: "drag", from: { x: 0, y: 0 }, to: { ref: "f1e12" } }],
+      },
+    ]);
+  });
+
+  test("rejects invalid drag shapes with bad_request (navigator not called)", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    for (const params of [
+      { action: "drag", from: { ref: "e5" } }, // to missing
+      { action: "drag", to: { ref: "e5" } }, // from missing
+      { action: "drag", from: { ref: "e5" }, to: { ref: "e6" }, ref: "e7" }, // top-level ref
+      { action: "drag", from: { ref: "e5" }, to: { ref: "e6" }, x: 1, y: 2 }, // top-level x/y
+      { action: "click", ref: "e5", from: { ref: "e1" }, to: { ref: "e2" } }, // drag fields on click
+      { action: "click", ref: "e5", steps: 4 }, // steps on a non-drag action
+      { action: "drag", from: { ref: "e5", x: 1, y: 2 }, to: { ref: "e6" } }, // ref+x+y mixed
+      { action: "drag", from: { x: 1 }, to: { ref: "e6" } }, // partial coordinate endpoint
+      { action: "drag", from: { ref: "e5" }, to: { ref: "e6" }, steps: 0 }, // steps under range
+      { action: "drag", from: { ref: "e5" }, to: { ref: "e6" }, steps: 65 }, // steps over cap
+      { action: "drag", from: { ref: "e5" }, to: { ref: "e6" }, steps: 1.5 }, // steps float
+      { action: "drag", from: { ref: "e5", extra: 1 }, to: { ref: "e6" } }, // unknown endpoint key
+      { action: "drag", from: { ref: "not-a-ref" }, to: { ref: "e6" } }, // bad ref shape
+      {
+        action: "drag",
+        from: { ref: "e5" },
+        to: { ref: "e6" },
+        actions: [{ action: "click", ref: "e1" }],
+      }, // single+batch mode conflict
+    ]) {
+      const peer = makePeer();
+      await call(handler, peer, "browser.act", { sessionId: SESSION_ID, ...params });
+      const frame = lastFrame(peer);
+      expect(frame.type).toBe("err");
+      expect(frame.code).toBe("bad_request");
+    }
+    expect(calls).toEqual([]);
+  });
+});
+
+// --- 0.9.19 browser.reload ---------------------------------------------------
+
+describe("browser.reload params (0.9.19)", () => {
+  test("forwards waitUntil/includeSnapshot/snapshotMode to the navigator", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.reload", {
+      sessionId: SESSION_ID,
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("ok");
+    expect((frame.result as Record<string, unknown>).url).toBe("https://example.com/");
+    expect(calls).toEqual([
+      {
+        method: "reload",
+        args: [
+          SESSION_ID,
+          { waitUntil: "domcontentloaded", includeSnapshot: true, snapshotMode: "compact" },
+        ],
+      },
+    ]);
+  });
+
+  test("keeps the backward-compatible {sessionId} shape (no options forwarded)", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.reload", { sessionId: SESSION_ID });
+    expect(lastFrame(peer).type).toBe("ok");
+    expect(calls).toEqual([{ method: "reload", args: [SESSION_ID, {}] }]);
+  });
+
+  test("0.9.7: normalizes snapshotMode without includeSnapshot to includeSnapshot: true", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.reload", {
+      sessionId: SESSION_ID,
+      snapshotMode: "interactive",
+    });
+    expect(lastFrame(peer).type).toBe("ok");
+    expect(calls).toEqual([
+      {
+        method: "reload",
+        args: [SESSION_ID, { includeSnapshot: true, snapshotMode: "interactive" }],
+      },
+    ]);
+  });
+
+  test("rejects a url key, invalid options and companion conflicts with bad_request (navigator not called)", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    for (const params of [
+      { sessionId: SESSION_ID, url: "https://example.com/" }, // reload takes no url
+      { sessionId: SESSION_ID, waitUntil: "networkidle" },
+      { sessionId: SESSION_ID, includeSnapshot: "yes" },
+      { sessionId: SESSION_ID, includeSnapshot: false, snapshotMode: "compact" },
+      { sessionId: SESSION_ID, snapshotMode: "minimal" },
+      { sessionId: SESSION_ID, timeoutMs: 5000 }, // no public timeout
+      { sessionId: "not a valid id" },
+    ]) {
+      const peer = makePeer();
+      await call(handler, peer, "browser.reload", params);
+      const frame = lastFrame(peer);
+      expect(frame.type).toBe("err");
+      expect(frame.code).toBe("bad_request");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("binds the session gate: an unknown session answers session_not_found (navigator not called)", async () => {
+    const calls: NavigatorCall[] = [];
+    const handler = makeHandler(calls);
+    const peer = makePeer();
+    await call(handler, peer, "browser.reload", { sessionId: "bs_unknown-1" });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("session_not_found");
+    expect(calls).toEqual([]);
+  });
+
+  test("answers not_allowed when the final URL after the reload is not HTTPS", async () => {
+    const calls: NavigatorCall[] = [];
+    const service = makeService(calls);
+    // The navigator answers a non-HTTPS post-reload URL (about:blank,
+    // about:srcdoc, data:, file:, http are all refused fail-closed).
+    (service.navigator as unknown as { reload: unknown }).reload = async (...args: unknown[]) => {
+      calls.push({ method: "reload", args });
+      return {
+        ok: true,
+        url: "about:blank",
+        title: "Fake",
+        challenge: { detected: false, kind: null },
+      };
+    };
+    const handler = createBrowserOpsHandler(
+      null as unknown as Database,
+      null as unknown as ServerConfig,
+      service,
+    );
+    const peer = makePeer();
+    await call(handler, peer, "browser.reload", { sessionId: SESSION_ID });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("not_allowed");
   });
 });
 

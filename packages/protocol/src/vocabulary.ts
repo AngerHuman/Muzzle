@@ -65,6 +65,9 @@ export const OPS_METHOD_NAMES = [
   // browser feature disabled — the handler then answers browser_disabled.
   "browser.open",
   "browser.navigate",
+  // 0.9.19: reload the CURRENT document (page.reload) without re-validating a
+  // URL as new user input — a separate op, not a navigate flag.
+  "browser.reload",
   "browser.snapshot",
   "browser.act",
   "browser.fill_secret",

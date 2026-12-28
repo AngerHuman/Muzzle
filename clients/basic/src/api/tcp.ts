@@ -27,6 +27,7 @@ import {
   type BrowserOpenParams,
   type BrowserOpenResult,
   type BrowserProfilesListResult,
+  type BrowserReloadParams,
   type BrowserScreenshotResult,
   type BrowserSnapshotOptions,
   type BrowserSnapshotResult,
@@ -42,6 +43,7 @@ import {
   readBrowserNavigateResult,
   readBrowserProfileDeleteResult,
   readBrowserProfilesListResult,
+  readBrowserReloadResult,
   readBrowserScreenshotResult,
   readBrowserSnapshotResult,
   readInjectResult,
@@ -330,6 +332,37 @@ export class TcpApi extends Api implements UpdateTransport {
     return parsed;
   }
 
+  /**
+   * `browser.reload` (0.9.19): reload the CURRENT document (page.reload —
+   * never goto(currentUrl)). Plain op like browser.navigate (NOT the
+   * egress-coordinator pattern browser.close uses); the wire contract keeps
+   * the capture fields opt-in — the MCP tool layer owns the defaults. The
+   * matrix's browser-op deadline (40 s client / 35 s Hub) applies; NOT
+   * retryable (a timeout may mean the reload applied).
+   */
+  async browserReload(
+    sessionId: string,
+    options: BrowserReloadParams = {},
+  ): Promise<BrowserNavigateResult> {
+    const result = await this.transport.request("browser.reload", {
+      sessionId,
+      ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+      ...(options.includeSnapshot !== undefined
+        ? { includeSnapshot: options.includeSnapshot }
+        : {}),
+      ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+      ...(options.includeScreenshot !== undefined
+        ? { includeScreenshot: options.includeScreenshot }
+        : {}),
+    });
+    const parsed = readBrowserReloadResult(result);
+    // Navigator file download support: same descriptor caching as navigate.
+    if (parsed.download !== undefined) {
+      this.egress.cacheDownloadDescriptor(sessionId, parsed.download);
+    }
+    return parsed;
+  }
+
   async browserSnapshot(
     sessionId: string,
     options: BrowserSnapshotOptions = {},
@@ -351,6 +384,10 @@ export class TcpApi extends Api implements UpdateTransport {
     if (params.key !== undefined) opParams.key = params.key;
     if (params.x !== undefined) opParams.x = params.x;
     if (params.y !== undefined) opParams.y = params.y;
+    // 0.9.19: drag endpoints + the optional steps hint ride the same op.
+    if (params.from !== undefined) opParams.from = params.from;
+    if (params.to !== undefined) opParams.to = params.to;
+    if (params.steps !== undefined) opParams.steps = params.steps;
     // SpeedUp Phase 2: batched actions[] and the opt-in includeSnapshot ride
     // the same op (one round-trip for many actions); 0.9.2: snapshotMode.
     if (params.actions !== undefined) opParams.actions = params.actions;

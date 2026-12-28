@@ -215,6 +215,7 @@ describe("compiled binary against a separate server process", () => {
         "browser_close",
         "browser_profiles_list",
         "browser_profile_delete",
+        "browser_reload",
         // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();
@@ -525,6 +526,7 @@ describe("compiled binary against a separate server process", () => {
         "browser_close",
         "browser_profiles_list",
         "browser_profile_delete",
+        "browser_reload",
         // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();

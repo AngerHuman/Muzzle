@@ -34,25 +34,42 @@ import {
   BROWSER_WAIT_UNTIL_VALUES,
   BrowserActFieldsDto,
   BrowserActInputDto,
+  BrowserDragEndpointDto,
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
+  BrowserReloadFieldsDto,
   BrowserSnapshotFieldsDto,
   type BrowserSnapshotMode,
   CLICK_COORD_MESSAGE,
+  DRAG_ENDPOINT_MESSAGE,
+  DRAG_FROM_MESSAGE,
+  DRAG_STEPS_COMPANION_MESSAGE,
+  DRAG_STEPS_MESSAGE,
+  DRAG_TO_MESSAGE,
+  dragEndpointOk,
+  dragFieldOk,
   EgressGeoJsonDto,
   isValidIanaTimezone,
   LOCALE_BCP47_RE,
   MAX_BATCH_ACTIONS,
   MAX_CLICK_COORD,
+  MAX_DRAG_STEPS,
   MAX_SNAPSHOT_DEPTH,
   normalizeSnapshotCompanion,
   snapshotModeCompanionOk,
 } from "./browser-dto";
 
 describe("browser-act contract constants", () => {
-  test("the action whitelist is exactly the five whitelisted actions", () => {
-    expect([...BROWSER_ACT_ACTIONS]).toEqual(["click", "fill", "type", "press", "click_at"]);
+  test("the action whitelist is exactly the six whitelisted actions", () => {
+    expect([...BROWSER_ACT_ACTIONS]).toEqual([
+      "click",
+      "fill",
+      "type",
+      "press",
+      "click_at",
+      "drag",
+    ]);
   });
 
   test("the ref shape accepts main-frame and frame-qualified refs only", () => {
@@ -871,5 +888,298 @@ describe("0.9.18 egress identity validators (locale/timezone/geo-JSON)", () => {
     ]) {
       expect(EgressGeoJsonDto.validate(bad).ok).toBe(false);
     }
+  });
+});
+
+describe("browser-act drag action (0.9.19)", () => {
+  const refFrom = { ref: "e1" };
+  const refTo = { ref: "f2e3" };
+  const coordFrom = { x: 100, y: 200 };
+  const coordTo = { x: 300, y: 400 };
+
+  test("accepts all four endpoint combinations in single-action mode", () => {
+    for (const [from, to] of [
+      [refFrom, refTo],
+      [refFrom, coordTo],
+      [coordFrom, refTo],
+      [coordFrom, coordTo],
+    ]) {
+      expect(BrowserActFieldsDto.validate({ action: "drag", from, to }).ok).toBe(true);
+      expect(BrowserActInputDto.validate({ action: "drag", from, to }).ok).toBe(true);
+    }
+  });
+
+  test("accepts drag inside an actions[] batch", () => {
+    const r = BrowserActInputDto.validate({
+      actions: [
+        { action: "click", ref: "e1" },
+        { action: "drag", from: refFrom, to: coordTo, steps: 12 },
+      ],
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  test("accepts the optional steps hint within 1..64 and rejects out-of-range shapes", () => {
+    expect(
+      BrowserActFieldsDto.validate({ action: "drag", from: refFrom, to: refTo, steps: 1 }).ok,
+    ).toBe(true);
+    expect(
+      BrowserActFieldsDto.validate({
+        action: "drag",
+        from: refFrom,
+        to: refTo,
+        steps: MAX_DRAG_STEPS,
+      }).ok,
+    ).toBe(true);
+    for (const steps of [0, MAX_DRAG_STEPS + 1, 1.5, "8", -3]) {
+      const r = BrowserActFieldsDto.validate({ action: "drag", from: refFrom, to: refTo, steps });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(DRAG_STEPS_MESSAGE);
+    }
+  });
+
+  test("rejects drag without from or without to (absent endpoints cannot short-circuit the rule)", () => {
+    const noFrom = BrowserActFieldsDto.validate({ action: "drag", to: refTo });
+    expect(noFrom.ok).toBe(false);
+    if (!noFrom.ok) expect(noFrom.issues[0]?.message).toBe(DRAG_FROM_MESSAGE);
+    const noTo = BrowserActFieldsDto.validate({ action: "drag", from: refFrom });
+    expect(noTo.ok).toBe(false);
+    if (!noTo.ok) expect(noTo.issues[0]?.message).toBe(DRAG_TO_MESSAGE);
+    const neither = BrowserActInputDto.validate({ action: "drag" });
+    expect(neither.ok).toBe(false);
+    if (!neither.ok) expect(neither.issues[0]?.message).toBe(DRAG_FROM_MESSAGE);
+  });
+
+  test("rejects drag carrying top-level ref/text/key/x/y", () => {
+    for (const extra of [
+      { ref: "e1" },
+      { text: "a" },
+      { key: "Enter" },
+      { x: 1 },
+      { y: 2 },
+      { x: 1, y: 2 },
+    ]) {
+      const r = BrowserActFieldsDto.validate({
+        action: "drag",
+        from: refFrom,
+        to: refTo,
+        ...extra,
+      });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_COMPANIONS_MESSAGE);
+    }
+  });
+
+  test("rejects from/to/steps on every non-drag action", () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ action: "click", ref: "e1", from: refFrom }, DRAG_FROM_MESSAGE],
+      [{ action: "click", ref: "e1", to: refTo }, DRAG_TO_MESSAGE],
+      [{ action: "click", ref: "e1", steps: 4 }, DRAG_STEPS_COMPANION_MESSAGE],
+      [{ action: "fill", ref: "e1", text: "a", from: refFrom }, DRAG_FROM_MESSAGE],
+      [{ action: "press", ref: "e1", key: "Enter", to: coordTo }, DRAG_TO_MESSAGE],
+      [{ action: "click_at", x: 1, y: 2, steps: 4 }, DRAG_STEPS_COMPANION_MESSAGE],
+    ];
+    for (const [body, message] of cases) {
+      const r = BrowserActFieldsDto.validate(body);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(message);
+    }
+  });
+
+  test("rejects actions[] combined with top-level drag fields (mode rule)", () => {
+    for (const extra of [{ from: refFrom }, { to: refTo }, { steps: 4 }]) {
+      const r = BrowserActInputDto.validate({
+        actions: [{ action: "click", ref: "e1" }],
+        ...extra,
+      });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(ACT_MODE_MESSAGE);
+    }
+  });
+
+  test("endpoint rule: exactly one of ref or x+y per endpoint", () => {
+    expect(dragEndpointOk({ ref: "e1" })).toBe(true);
+    expect(dragEndpointOk({ x: 1, y: 2 })).toBe(true);
+    expect(dragEndpointOk({ ref: "e1", x: 1, y: 2 })).toBe(false);
+    expect(dragEndpointOk({ ref: "e1", x: 1 })).toBe(false);
+    expect(dragEndpointOk({ x: 1 })).toBe(false);
+    expect(dragEndpointOk({ y: 2 })).toBe(false);
+    expect(dragEndpointOk({})).toBe(false);
+    for (const endpoint of [
+      { ref: "e1", x: 1, y: 2 },
+      { x: 1 },
+      { y: 2 },
+      {},
+      { ref: "e1", y: 2 },
+    ]) {
+      const r = BrowserDragEndpointDto.validate(endpoint);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.issues[0]?.message).toBe(DRAG_ENDPOINT_MESSAGE);
+    }
+  });
+
+  test("endpoint field shapes: ref regex, coordinate caps, strict unknown keys", () => {
+    const badRef = BrowserActFieldsDto.validate({
+      action: "drag",
+      from: { ref: "#btn" },
+      to: refTo,
+    });
+    expect(badRef.ok).toBe(false);
+    if (!badRef.ok) expect(badRef.issues[0]?.message).toBe(BROWSER_REF_MESSAGE);
+
+    const badCoord = BrowserActFieldsDto.validate({
+      action: "drag",
+      from: coordFrom,
+      to: { x: MAX_CLICK_COORD + 1, y: 1 },
+    });
+    expect(badCoord.ok).toBe(false);
+    if (!badCoord.ok) expect(badCoord.issues[0]?.message).toBe(CLICK_COORD_MESSAGE);
+
+    const nonInteger = BrowserActFieldsDto.validate({
+      action: "drag",
+      from: { x: 1.5, y: 2 },
+      to: refTo,
+    });
+    expect(nonInteger.ok).toBe(false);
+    if (!nonInteger.ok) expect(nonInteger.issues[0]?.message).toBe(CLICK_COORD_MESSAGE);
+
+    const unknownKey = BrowserActFieldsDto.validate({
+      action: "drag",
+      from: { ref: "e1", bogus: 1 },
+      to: refTo,
+    });
+    expect(unknownKey.ok).toBe(false);
+    if (!unknownKey.ok) expect(unknownKey.issues[0]?.code).toBe("unknownKey");
+
+    const nonObject = BrowserActFieldsDto.validate({ action: "drag", from: "e1", to: refTo });
+    expect(nonObject.ok).toBe(false);
+  });
+
+  test("dragFieldOk encodes the per-field companion rule", () => {
+    expect(dragFieldOk({ action: "drag", from: { ref: "e1" } }, "from")).toBe(true);
+    expect(dragFieldOk({ action: "drag" }, "from")).toBe(false);
+    expect(dragFieldOk({ action: "drag" }, "steps")).toBe(true);
+    expect(dragFieldOk({ action: "click", from: { ref: "e1" } }, "from")).toBe(false);
+    expect(dragFieldOk({ action: "click" }, "from")).toBe(true);
+    // Action absent: the mode rule (actModeOk) reports the conflict instead.
+    expect(dragFieldOk({ actions: [], from: { ref: "e1" } }, "from")).toBe(true);
+  });
+
+  test("actCompanionsOk encodes the drag case and forbids drag fields elsewhere", () => {
+    expect(
+      actCompanionsOk(
+        "drag",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { ref: "e1" },
+        { x: 1, y: 2 },
+      ),
+    ).toBe(true);
+    expect(
+      actCompanionsOk("drag", undefined, undefined, undefined, undefined, undefined, undefined, {
+        x: 1,
+        y: 2,
+      }),
+    ).toBe(false);
+    expect(
+      actCompanionsOk(
+        "drag",
+        "e1",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { ref: "e1" },
+        { ref: "e2" },
+      ),
+    ).toBe(false);
+    expect(actCompanionsOk("click", "e1", undefined, undefined, undefined, undefined)).toBe(true);
+    expect(
+      actCompanionsOk(
+        "click",
+        "e1",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { ref: "e1" },
+        undefined,
+      ),
+    ).toBe(false);
+    expect(
+      actCompanionsOk(
+        "click",
+        "e1",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        4,
+      ),
+    ).toBe(false);
+  });
+
+  test("actModeOk treats from/to/steps as single-action fields", () => {
+    expect(actModeOk({ actions: [{ action: "click", ref: "e1" }], from: { ref: "e1" } })).toBe(
+      false,
+    );
+    expect(actModeOk({ actions: [{ action: "click", ref: "e1" }], steps: 4 })).toBe(false);
+    expect(actModeOk({ action: "drag", from: { ref: "e1" }, to: { ref: "e2" } })).toBe(true);
+  });
+
+  test("old action inputs stay valid without any drag fields", () => {
+    expect(BrowserActInputDto.validate({ action: "click", ref: "e1" }).ok).toBe(true);
+    expect(BrowserActInputDto.validate({ action: "click_at", x: 1, y: 2 }).ok).toBe(true);
+    expect(
+      BrowserActInputDto.validate({ actions: [{ action: "press", ref: "e1", key: "Enter" }] }).ok,
+    ).toBe(true);
+  });
+});
+
+describe("browser-reload shared fields (0.9.19)", () => {
+  test("accepts an empty options object (every field optional)", () => {
+    expect(BrowserReloadFieldsDto.validate({}).ok).toBe(true);
+  });
+
+  test("accepts the whitelisted waitUntil values and rejects others", () => {
+    for (const waitUntil of BROWSER_WAIT_UNTIL_VALUES) {
+      expect(BrowserReloadFieldsDto.validate({ waitUntil }).ok).toBe(true);
+    }
+    const r = BrowserReloadFieldsDto.validate({ waitUntil: "networkidle" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_WAIT_UNTIL_MESSAGE);
+  });
+
+  test("enforces the boolean capture flags", () => {
+    expect(
+      BrowserReloadFieldsDto.validate({ includeSnapshot: true, includeScreenshot: false }).ok,
+    ).toBe(true);
+    const r = BrowserReloadFieldsDto.validate({ includeSnapshot: "yes" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_INCLUDE_SNAPSHOT_MESSAGE);
+  });
+
+  test("keeps the snapshotMode companion rule (mode implies the snapshot)", () => {
+    expect(BrowserReloadFieldsDto.validate({ snapshotMode: "compact" }).ok).toBe(true);
+    const r = BrowserReloadFieldsDto.validate({ snapshotMode: "compact", includeSnapshot: false });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE);
+    const bad = BrowserReloadFieldsDto.validate({ snapshotMode: "verbose" });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE);
+  });
+
+  test("rejects url and unknown keys (STRICT — reload takes no target URL)", () => {
+    const withUrl = BrowserReloadFieldsDto.validate({ url: "https://example.com/" });
+    expect(withUrl.ok).toBe(false);
+    if (!withUrl.ok) expect(withUrl.issues[0]?.code).toBe("unknownKey");
+    const bogus = BrowserReloadFieldsDto.validate({ timeoutMs: 5000 });
+    expect(bogus.ok).toBe(false);
+    if (!bogus.ok) expect(bogus.issues[0]?.code).toBe("unknownKey");
   });
 });

@@ -21,7 +21,10 @@
  * - click      : ref required, no x/y (text/key are ignored companions);
  * - fill/type   : ref + text required, no x/y;
  * - press       : ref + key required, no x/y;
- * - click_at    : x + y required, no ref/text/key.
+ * - click_at    : x + y required, no ref/text/key;
+ * - drag        : from + to required (nested endpoint objects, 0.9.19), no
+ *                top-level ref/text/key/x/y; every other action forbids
+ *                from/to/steps.
  * The ref actions must not carry x/y (before click_at existed, x/y were
  * unknown keys and rejected by the strict options — this keeps that).
  * The navigator additionally fail-closes against the LIVE viewport in
@@ -40,8 +43,10 @@ import {
   MaxLength,
   Min,
   STRICT_VALIDATE_OPTIONS,
+  Type,
   ValidateBy,
   ValidateIf,
+  ValidateNested,
   type ValidationArguments,
   Validator,
 } from "@muzzle/validator";
@@ -393,11 +398,51 @@ export class BrowserNavigateFieldsDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-/** The whitelisted browser actions — no evaluate, no selectors, no CDP. */
-export const BROWSER_ACT_ACTIONS = ["click", "fill", "type", "press", "click_at"] as const;
+/**
+ * The shared `browser_reload` fields (0.9.19): the SpeedUp Phase 2 navigation
+ * options WITHOUT the target `url` — optional `waitUntil` (default "load"),
+ * opt-in `includeSnapshot` (default false at the wire; the MCP tool layer
+ * applies the navigate capture defaults), the 0.9.2 optional `snapshotMode`
+ * for that included capture (same companion rule as navigate: the mode
+ * implies the snapshot, an explicit includeSnapshot: false with the mode is
+ * rejected) and the 0.9.3 opt-in `includeScreenshot`. Declared as its own
+ * class (not a refactor of BrowserNavigateFieldsDto) so the navigate
+ * contract's field order and error precedence stay byte-identical. Every
+ * surface (the exclave client's MCP tool input, the Hub's `browser.reload`
+ * op params and the navigator's control-API reload body) extends this class,
+ * adding only its own transport fields. STRICT options: unknown keys are
+ * rejected, not stripped — `url` is deliberately NOT a reload field.
+ */
+export class BrowserReloadFieldsDto extends Validator {
+  @IsIn(BROWSER_WAIT_UNTIL_VALUES, BROWSER_WAIT_UNTIL_MESSAGE)
+  @IsString(BROWSER_WAIT_UNTIL_MESSAGE)
+  @IsOptional()
+  waitUntil?: BrowserWaitUntil;
+
+  @IsBoolean(BROWSER_INCLUDE_SNAPSHOT_MESSAGE)
+  @IsOptional()
+  includeSnapshot?: boolean;
+
+  @IsBoolean(BROWSER_INCLUDE_SCREENSHOT_MESSAGE)
+  @IsOptional()
+  includeScreenshot?: boolean;
+
+  @ValidateBy({
+    name: "snapshotModeCompanion",
+    validator: snapshotModeCompanionPredicate,
+    defaultMessage: BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE,
+  })
+  @IsIn(BROWSER_SNAPSHOT_MODES, BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE)
+  @IsString(BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE)
+  @IsOptional()
+  snapshotMode?: BrowserSnapshotMode;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+export const BROWSER_ACT_ACTIONS = ["click", "fill", "type", "press", "click_at", "drag"] as const;
 export type BrowserActAction = (typeof BROWSER_ACT_ACTIONS)[number];
 export const BROWSER_ACT_ACTIONS_MESSAGE =
-  "action must be one of click, fill, type, press, click_at";
+  "action must be one of click, fill, type, press, click_at, drag";
 
 /**
  * Aria snapshot ref, e.g. "e12". Refs inside a (cross-origin) iframe are
@@ -435,20 +480,133 @@ export const ACT_KEY_MAX_LENGTH = 64;
 export const ACT_KEY_MAX_LENGTH_MESSAGE = `key must be at most ${ACT_KEY_MAX_LENGTH} characters`;
 export const ACT_KEY_TYPE_MESSAGE = "key must be a string";
 
+// --- 0.9.19 drag endpoints (browser_act action "drag") ---------------------------
+
+/** Optional drag `steps` hint cap (wire shape); the runtime default is 8. */
+export const MAX_DRAG_STEPS = 64;
+export const DRAG_STEPS_MESSAGE = `steps must be an integer between 1 and ${MAX_DRAG_STEPS}`;
+
+/**
+ * The drag endpoint rule message: each `from`/`to` endpoint takes EXACTLY one
+ * of `ref` (frame-qualified refs allowed) or `x`+`y` (integer viewport
+ * coordinates) — mixing both in one endpoint is rejected.
+ */
+export const DRAG_ENDPOINT_MESSAGE =
+  "drag endpoints take exactly one of ref or x+y (integer viewport coordinates)";
+
+/** The `from` companion-rule message (required for drag, forbidden otherwise). */
+export const DRAG_FROM_MESSAGE =
+  "from is required for the drag action (an endpoint object with exactly one of ref or x+y) and forbidden for every other action";
+
+/** The `to` companion-rule message (required for drag, forbidden otherwise). */
+export const DRAG_TO_MESSAGE =
+  "to is required for the drag action (an endpoint object with exactly one of ref or x+y) and forbidden for every other action";
+
+/** The `steps` companion-rule message (drag-only optional hint). */
+export const DRAG_STEPS_COMPANION_MESSAGE =
+  "steps is an optional hint for the drag action only and forbidden for every other action";
+
+/**
+ * The drag endpoint cross-field rule (domain logic on top of the DTO shapes):
+ * exactly one of `ref` or `x`+`y` per endpoint. Raw values are compared by
+ * presence only — type/shape errors are the field-level decorators' job.
+ */
+export function dragEndpointOk(raw: Record<string, unknown>): boolean {
+  const hasRef = raw.ref !== undefined;
+  const hasX = raw.x !== undefined;
+  const hasY = raw.y !== undefined;
+  if (hasRef) return !hasX && !hasY;
+  return hasX && hasY;
+}
+
+/**
+ * The endpoint-rule predicate over the raw endpoint object, attached to the
+ * endpoint DTO's `ref` field BELOW @IsOptional (TC39 bottom-up: it runs
+ * first, unconditionally) so an empty or partial endpoint cannot
+ * short-circuit the rule via an absent field.
+ */
+function dragEndpointPredicate(_value: unknown, args?: ValidationArguments): boolean {
+  const raw = (args?.object ?? {}) as Record<string, unknown>;
+  return dragEndpointOk(raw);
+}
+
+/**
+ * One drag endpoint (`from` or `to`, 0.9.19): exactly one of `ref` (aria
+ * snapshot ref, frame-qualified `fNeN` allowed) or `x`+`y` (integer CSS
+ * viewport pixels, wire-capped at MAX_CLICK_COORD; the navigator fail-closes
+ * against the live viewport at runtime). STRICT options: unknown keys are
+ * rejected, not stripped.
+ */
+export class BrowserDragEndpointDto extends Validator {
+  @Matches(BROWSER_REF_RE, BROWSER_REF_MESSAGE)
+  @IsString(BROWSER_REF_MESSAGE)
+  @IsOptional()
+  @ValidateBy({
+    name: "dragEndpoint",
+    validator: dragEndpointPredicate,
+    defaultMessage: DRAG_ENDPOINT_MESSAGE,
+  })
+  ref?: string;
+
+  @Max(MAX_CLICK_COORD, CLICK_COORD_MESSAGE)
+  @Min(0, CLICK_COORD_MESSAGE)
+  @IsInt(CLICK_COORD_MESSAGE)
+  @IsOptional()
+  x?: number;
+
+  @Max(MAX_CLICK_COORD, CLICK_COORD_MESSAGE)
+  @Min(0, CLICK_COORD_MESSAGE)
+  @IsInt(CLICK_COORD_MESSAGE)
+  @IsOptional()
+  y?: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * The drag companion rule for one top-level field (`from`/`to`/`steps`),
+ * shared by every surface through the @ValidateBy predicates below. Policy:
+ * - action "drag": `from` and `to` are REQUIRED, `steps` optional;
+ * - any other known action: all three are FORBIDDEN;
+ * - action absent (single-or-batch mode decision pending): the field-level
+ *   rule stays silent and the mode rule (actModeOk) reports the conflict.
+ * Raw values are compared by presence only.
+ */
+export function dragFieldOk(raw: Record<string, unknown>, field: "from" | "to" | "steps"): boolean {
+  const action = raw.action;
+  if (action === "drag") return field === "steps" ? true : raw[field] !== undefined;
+  if (action === undefined) return true;
+  return raw[field] === undefined;
+}
+
+function dragFromPredicate(_value: unknown, args?: ValidationArguments): boolean {
+  return dragFieldOk((args?.object ?? {}) as Record<string, unknown>, "from");
+}
+
+function dragToPredicate(_value: unknown, args?: ValidationArguments): boolean {
+  return dragFieldOk((args?.object ?? {}) as Record<string, unknown>, "to");
+}
+
+function dragStepsPredicate(_value: unknown, args?: ValidationArguments): boolean {
+  return dragFieldOk((args?.object ?? {}) as Record<string, unknown>, "steps");
+}
+
 /**
  * The companion-rule failure message. Surface tests match on its substrings
  * ("ref is required", "fill/type need ref+text", "press needs ref+key",
  * "click_at needs x+y and no ref/text/key") — keep them intact when editing.
  */
 export const ACT_COMPANIONS_MESSAGE =
-  "action companion fields are missing or conflicting: ref is required for click/fill/type/press (click_at takes x/y instead); fill/type need ref+text; press needs ref+key; click_at needs x+y and no ref/text/key";
+  "action companion fields are missing or conflicting: ref is required for click/fill/type/press (click_at takes x/y instead); fill/type need ref+text; press needs ref+key; click_at needs x+y and no ref/text/key; drag needs from+to and no top-level ref/text/key/x/y";
 
 /**
- * The cross-field companion rule (which of ref/text/key/x/y must be present
- * or absent for the action). Domain logic on top of the DTO shapes, shared by
- * every surface through BrowserActFieldsDto's @ValidateBy below. Raw values
- * are compared by presence only — type/shape errors are the field-level
- * decorators' job, so a non-string ref still fails closed there.
+ * The cross-field companion rule (which of ref/text/key/x/y/from/to/steps must
+ * be present or absent for the action). Domain logic on top of the DTO shapes,
+ * shared by every surface through BrowserActFieldsDto's @ValidateBy below. Raw
+ * values are compared by presence only — type/shape errors are the field-level
+ * decorators' job, so a non-string ref still fails closed there. The drag
+ * endpoint objects themselves are validated as nested DTOs; this rule only
+ * checks their presence.
  */
 export function actCompanionsOk(
   action: unknown,
@@ -457,22 +615,45 @@ export function actCompanionsOk(
   key: unknown,
   x: unknown,
   y: unknown,
+  from?: unknown,
+  to?: unknown,
+  steps?: unknown,
 ): boolean {
+  const noDragFields = from === undefined && to === undefined && steps === undefined;
   switch (action) {
     case "click":
-      return ref !== undefined && x === undefined && y === undefined;
+      return ref !== undefined && x === undefined && y === undefined && noDragFields;
     case "fill":
     case "type":
-      return ref !== undefined && text !== undefined && x === undefined && y === undefined;
+      return (
+        ref !== undefined &&
+        text !== undefined &&
+        x === undefined &&
+        y === undefined &&
+        noDragFields
+      );
     case "press":
-      return ref !== undefined && key !== undefined && x === undefined && y === undefined;
+      return (
+        ref !== undefined && key !== undefined && x === undefined && y === undefined && noDragFields
+      );
     case "click_at":
       return (
         x !== undefined &&
         y !== undefined &&
         ref === undefined &&
         text === undefined &&
-        key === undefined
+        key === undefined &&
+        noDragFields
+      );
+    case "drag":
+      return (
+        from !== undefined &&
+        to !== undefined &&
+        ref === undefined &&
+        text === undefined &&
+        key === undefined &&
+        x === undefined &&
+        y === undefined
       );
     default:
       return false;
@@ -537,6 +718,65 @@ export class BrowserActCompanionFieldsDto extends Validator {
 }
 
 /**
+ * The shared browser_act DRAG field constraints (from/to/steps, 0.9.19) —
+ * extracted as a base class between BrowserActCompanionFieldsDto and the
+ * single-action / single-or-batch contracts so both declare the drag fields
+ * exactly once.
+ *
+ * REQUIRED/FORBIDDEN per action is enforced by the raw-object @ValidateBy
+ * predicates placed BELOW @IsOptional on each field (TC39 bottom-up: they run
+ * first, unconditionally), so an absent `from`/`to` cannot short-circuit the
+ * "drag needs from+to" rule and a present `from`/`to` on a non-drag action
+ * fails with the drag-specific message before the generic companion rule.
+ * The endpoint objects themselves are validated as nested strict DTOs.
+ */
+export class BrowserActDragFieldsDto extends BrowserActCompanionFieldsDto {
+  /**
+   * Drag source endpoint (0.9.19): REQUIRED for drag, FORBIDDEN for every
+   * other action (dragFieldOk). Nested strict endpoint DTO.
+   */
+  @ValidateNested({ unknownKeys: "reject" })
+  @Type(() => BrowserDragEndpointDto)
+  @IsOptional()
+  @ValidateBy({
+    name: "dragFrom",
+    validator: dragFromPredicate,
+    defaultMessage: DRAG_FROM_MESSAGE,
+  })
+  from?: BrowserDragEndpointDto;
+
+  /** Drag destination endpoint — same rules as `from`. */
+  @ValidateNested({ unknownKeys: "reject" })
+  @Type(() => BrowserDragEndpointDto)
+  @IsOptional()
+  @ValidateBy({
+    name: "dragTo",
+    validator: dragToPredicate,
+    defaultMessage: DRAG_TO_MESSAGE,
+  })
+  to?: BrowserDragEndpointDto;
+
+  /**
+   * Optional drag trajectory hint (0.9.19): integer 1..64, runtime default 8.
+   * A hint only — the humanized mouse.move may not emit exactly this many
+   * events; the hard bound is the operation deadline. FORBIDDEN for every
+   * non-drag action (dragFieldOk).
+   */
+  @Max(MAX_DRAG_STEPS, DRAG_STEPS_MESSAGE)
+  @Min(1, DRAG_STEPS_MESSAGE)
+  @IsInt(DRAG_STEPS_MESSAGE)
+  @IsOptional()
+  @ValidateBy({
+    name: "dragSteps",
+    validator: dragStepsPredicate,
+    defaultMessage: DRAG_STEPS_COMPANION_MESSAGE,
+  })
+  steps?: number;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
  * The companion-rule predicate over the raw object, shared by the
  * single-action contract and the single-or-batched input contract. Raw
  * values are compared by presence only — type/shape errors are the
@@ -544,7 +784,17 @@ export class BrowserActCompanionFieldsDto extends Validator {
  */
 function actCompanionsPredicate(_value: unknown, args?: ValidationArguments): boolean {
   const raw = (args?.object ?? {}) as Record<string, unknown>;
-  return actCompanionsOk(raw.action, raw.ref, raw.text, raw.key, raw.x, raw.y);
+  return actCompanionsOk(
+    raw.action,
+    raw.ref,
+    raw.text,
+    raw.key,
+    raw.x,
+    raw.y,
+    raw.from,
+    raw.to,
+    raw.steps,
+  );
 }
 
 /**
@@ -564,7 +814,7 @@ function actCompanionsPredicate(_value: unknown, args?: ValidationArguments): bo
  * fields this version does not know is malformed input, never a silently
  * partial one.
  */
-export class BrowserActFieldsDto extends BrowserActCompanionFieldsDto {
+export class BrowserActFieldsDto extends BrowserActDragFieldsDto {
   @ValidateBy({
     name: "actCompanions",
     // The second parameter matters: ValidateBy's wrapper declares two params,
@@ -591,15 +841,16 @@ export const ACT_BATCH_ITEM_MESSAGE = "actions items must be action objects";
  * substrings ("exactly one of", "actions") — keep them intact when editing.
  */
 export const ACT_MODE_MESSAGE =
-  "browser_act takes exactly one of action (a single action with its companion fields) or actions (a non-empty array of action objects); actions cannot be combined with action, ref, text, key, x or y";
+  "browser_act takes exactly one of action (a single action with its companion fields) or actions (a non-empty array of action objects); actions cannot be combined with action, ref, text, key, x, y, from, to or steps";
 
 /**
  * The single-or-batch mode rule (domain logic on top of the DTO shapes,
  * shared by every surface through BrowserActInputDto's @ValidateBy below).
  * Exactly one of `action` / `actions` must be present; `actions` is mutually
- * exclusive with every single-action field (action/ref/text/key/x/y) and
- * must be a non-empty array (the item shapes themselves are @IsArrayOf's
- * job). Raw values are compared by presence only.
+ * exclusive with every single-action field (action/ref/text/key/x/y and the
+ * 0.9.19 drag fields from/to/steps) and must be a non-empty array (the item
+ * shapes themselves are @IsArrayOf's job). Raw values are compared by
+ * presence only.
  */
 export function actModeOk(raw: Record<string, unknown>): boolean {
   const hasAction = raw.action !== undefined;
@@ -611,7 +862,10 @@ export function actModeOk(raw: Record<string, unknown>): boolean {
       raw.text !== undefined ||
       raw.key !== undefined ||
       raw.x !== undefined ||
-      raw.y !== undefined
+      raw.y !== undefined ||
+      raw.from !== undefined ||
+      raw.to !== undefined ||
+      raw.steps !== undefined
     ) {
       return false;
     }
@@ -647,7 +901,7 @@ export function actModeOk(raw: Record<string, unknown>): boolean {
  * STRICT options: unknown keys are rejected, not stripped; batch items
  * inherit the strict unknown-key policy through @IsArrayOf.
  */
-export class BrowserActInputDto extends BrowserActCompanionFieldsDto {
+export class BrowserActInputDto extends BrowserActDragFieldsDto {
   @ValidateBy({
     name: "actCompanions",
     validator: actCompanionsPredicate,

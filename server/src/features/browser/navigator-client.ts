@@ -50,6 +50,7 @@ import {
   NavigatorNavigateAnswerDto,
   type NavigatorNavigateResult,
   NavigatorOpenAnswerDto,
+  NavigatorReloadAnswerDto,
   NavigatorRemovedAnswerDto,
   NavigatorRevokedAnswerDto,
   type NavigatorScreenshot,
@@ -81,6 +82,7 @@ export type {
   NavigatorActItem,
   NavigatorActResult,
   NavigatorChallengeState,
+  NavigatorDragEndpointDto,
   NavigatorFillSecret,
   NavigatorFillSecretResult,
   NavigatorFillStatus,
@@ -326,6 +328,73 @@ export class NavigatorClient {
     if (!parsed.ok || !isNavigatorChallengeState(challenge)) {
       throw new NavigatorError(
         "navigator answered a malformed navigate answer",
+        502,
+        "malformed_response",
+      );
+    }
+    return {
+      ok: parsed.value.ok,
+      url: parsed.value.url,
+      title: parsed.value.title,
+      challenge,
+      ...(parsed.value.httpStatus !== undefined ? { httpStatus: parsed.value.httpStatus } : {}),
+      // SpeedUp Phase 2: opt-in includeSnapshot pass-through.
+      ...(parsed.value.snapshot !== undefined ? { snapshot: parsed.value.snapshot } : {}),
+      ...(parsed.value.snapshotOmitted !== undefined
+        ? { snapshotOmitted: parsed.value.snapshotOmitted }
+        : {}),
+      // 0.9.3: opt-in inline screenshot pass-through.
+      ...(parsed.value.screenshot !== undefined ? { screenshot: parsed.value.screenshot } : {}),
+      ...(parsed.value.screenshotOmitted !== undefined
+        ? { screenshotOmitted: parsed.value.screenshotOmitted }
+        : {}),
+      ...(parsed.value.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+      // Navigator file download support: metadata-only descriptor pass-through.
+      ...(parsed.value.download !== undefined ? { download: parsed.value.download } : {}),
+    };
+  }
+
+  /**
+   * 0.9.19: reload the session's CURRENT page (POST /sessions/:id/reload —
+   * page.reload navigator-side, NOT a navigate to the current URL). No url
+   * field rides the request; the answer is the same NavigateResult shape as
+   * navigate() (the post-reload page state). The navigator refuses a
+   * non-HTTPS current document with not_allowed BEFORE reloading; the Hub
+   * re-checks the final URL after the call.
+   */
+  async reload(
+    sessionId: string,
+    options: {
+      waitUntil?: "load" | "domcontentloaded";
+      includeSnapshot?: boolean;
+      snapshotMode?: BrowserSnapshotMode;
+      includeScreenshot?: boolean;
+      /** F05: Hub op-deadline cancellation signal (optional). */
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ ok: boolean } & NavigatorNavigateResult> {
+    const raw = await this.call(
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/reload`,
+      {
+        ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+        ...(options.includeSnapshot !== undefined
+          ? { includeSnapshot: options.includeSnapshot }
+          : {}),
+        ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+        ...(options.includeScreenshot !== undefined
+          ? { includeScreenshot: options.includeScreenshot }
+          : {}),
+      },
+      undefined,
+      options.signal,
+    );
+    const record = isRecord(raw) ? raw : {};
+    const parsed = NavigatorReloadAnswerDto.validate(record);
+    const challenge = record.challenge;
+    if (!parsed.ok || !isNavigatorChallengeState(challenge)) {
+      throw new NavigatorError(
+        "navigator answered a malformed reload answer",
         502,
         "malformed_response",
       );

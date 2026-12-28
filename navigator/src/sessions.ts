@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import type { BrowserAutoScreenshotMode, BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
+import {
+  type BrowserAutoScreenshotMode,
+  type BrowserSnapshotMode,
+  MAX_DRAG_STEPS,
+} from "@muzzle/protocol/browser-dto";
 import {
   type DownloadArtifactDescriptor,
   type MediaArtifactDescriptor,
@@ -1834,6 +1838,21 @@ export async function restoreEditableContentPhase(
   );
 }
 
+/**
+ * 0.9.19: one drag endpoint (`from` / `to`). Exactly one of `ref` (aria
+ * snapshot ref, frame-qualified allowed) or `x`+`y` (integer CSS viewport
+ * pixels) — the shared DTO enforces the shape on every wire surface and the
+ * drag runtime re-checks it fail-closed for direct callers.
+ */
+export interface ActDragEndpoint {
+  ref?: string;
+  x?: number;
+  y?: number;
+}
+
+/** 0.9.19: default drag movement steps when the wire hint is absent. */
+export const DEFAULT_DRAG_STEPS = 8;
+
 export interface ActInput {
   /**
    * The single action to perform. Optional at the type level because a
@@ -1850,11 +1869,28 @@ export interface ActInput {
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
   /**
+   * 0.9.19: drag source endpoint (drag only) — exactly one of `ref` or
+   * `x`+`y`. Resolved and validated BEFORE any mouse event is dispatched.
+   */
+  from?: ActDragEndpoint;
+  /**
+   * 0.9.19: drag destination endpoint (drag only) — exactly one of `ref` or
+   * `x`+`y`. A ref destination is resolved AFTER mouse.down (drop zones may
+   * appear during the drag); a coordinates destination is validated before
+   * any input dispatch.
+   */
+  to?: ActDragEndpoint;
+  /**
+   * 0.9.19: optional drag movement-steps hint (1..MAX_DRAG_STEPS, default
+   * DEFAULT_DRAG_STEPS). Drag only; forbidden for every other action.
+   */
+  steps?: number;
+  /**
    * SpeedUp Phase 2: batched actions — multiple whitelisted actions executed
    * in ONE MCP -> Hub -> Navigator round-trip, in order, fail-fast on the
    * first error/dialog/popup. Mutually exclusive with the single-action
-   * fields (action/ref/text/key/x/y). Each item is a full single-action
-   * shape and keeps every per-action safety check.
+   * fields (action/ref/text/key/x/y/from/to/steps). Each item is a full
+   * single-action shape and keeps every per-action safety check.
    */
   actions?: ActInput[];
   /**
@@ -2005,6 +2041,9 @@ export function actTimeoutMessage(action: string, blockage: ActBlockage | null):
   if (action === "click") {
     return "action click timed out; the click may already have been dispatched — take a snapshot before retrying";
   }
+  if (action === "drag") {
+    return "action drag timed out; the drag may already have been partially applied — take a snapshot before retrying";
+  }
   return `action ${action} timed out`;
 }
 
@@ -2035,6 +2074,58 @@ export function setActTargetResolutionTimeoutMsForTests(ms: number | null): void
 }
 
 /**
+ * Effective act backstop bound (the withTimeout race above the native action
+ * timeout). Production value: ACT_TIMEOUT_MS + BACKSTOP_MARGIN_MS.
+ */
+export let actBackstopMs = ACT_TIMEOUT_MS + BACKSTOP_MARGIN_MS;
+
+/**
+ * Test seam: override the act backstop bound (null restores the production
+ * value). Unit tests shrink it instead of sleeping out the real 35 s;
+ * production behavior is unchanged.
+ */
+export function setActBackstopMsForTests(ms: number | null): void {
+  actBackstopMs = ms ?? ACT_TIMEOUT_MS + BACKSTOP_MARGIN_MS;
+}
+
+/**
+ * Effective navigate/reload backstop bound (the withTimeout race above the
+ * native navigation timeout). Production value: NAVIGATE_TIMEOUT_MS +
+ * BACKSTOP_MARGIN_MS.
+ */
+export let navigateBackstopMs = NAVIGATE_TIMEOUT_MS + BACKSTOP_MARGIN_MS;
+
+/**
+ * Test seam: override the navigate/reload backstop bound (null restores the
+ * production value). Unit tests shrink it instead of sleeping out the real
+ * 35 s; production behavior is unchanged.
+ */
+export function setNavigateBackstopMsForTests(ms: number | null): void {
+  navigateBackstopMs = ms ?? NAVIGATE_TIMEOUT_MS + BACKSTOP_MARGIN_MS;
+}
+
+/**
+ * 0.9.19: the op-deadline budget threaded into the post-op captures of a
+ * drag act op (from act entry) and of a reload op (from reload entry). The
+ * included-snapshot capture owns a 60 s overall bound that could otherwise
+ * outlive the 30 s navigator op bound; with this budget the capture phase
+ * gets only the REMAINING op budget and degrades to a structured omission
+ * on exhaustion. Production values mirror the op bounds.
+ */
+export let actOpCaptureBudgetMs = ACT_TIMEOUT_MS;
+export let reloadOpCaptureBudgetMs = NAVIGATE_TIMEOUT_MS;
+
+/**
+ * Test seam: override the 0.9.19 op capture budgets (null restores the
+ * production values). Unit tests shrink them instead of sleeping out the
+ * real 30 s; production behavior is unchanged.
+ */
+export function setOpCaptureBudgetMsForTests(ms: number | null): void {
+  actOpCaptureBudgetMs = ms ?? ACT_TIMEOUT_MS;
+  reloadOpCaptureBudgetMs = ms ?? NAVIGATE_TIMEOUT_MS;
+}
+
+/**
  * Resolve an act target locator to an element handle under the resolution
  * bound (0.9.1 fail-fast, see ACT_TARGET_RESOLUTION_TIMEOUT_MS). Returns
  * null on EVERY failure mode: stale/missing ref, detached frame, native
@@ -2060,6 +2151,77 @@ async function resolveBoundedHandle(locator: Locator): Promise<ElementHandle | n
  */
 function actTargetUnresolvableMessage(action: string): string {
   return `action ${action} target could not be resolved on the page; the ref is stale or missing; take a fresh snapshot and retry`;
+}
+
+/**
+ * 0.9.19: per-call structured code overrides for the shared act `run`
+ * wrapper. The drag action maps its wedged backstop / native timeout to
+ * drag_timeout and any other failure to drag_failed instead of the default
+ * act_timeout / codeless failure.
+ */
+export interface ActRunCodes {
+  timeoutCode?: string;
+  failureCode?: string;
+}
+
+/**
+ * 0.9.19: bounded boundingBox read for a drag ref endpoint. Playwright
+ * returns the box in MAIN-FRAME CSS viewport pixels (no manual DPR, scroll
+ * or iframe offsets needed — the same coordinate space page.mouse uses).
+ * Returns null on EVERY failure mode (stale/missing ref, invisible element,
+ * detached frame, native timeout, wedged driver backstop), exactly like
+ * resolveBoundedHandle — the caller maps all of them to the single
+ * structured act_target_unresolvable error. Best-effort read: no page
+ * content crosses into the navigator, and a resolution failure never taints
+ * the session.
+ */
+async function resolveBoundedBox(
+  locator: Locator,
+): Promise<{ x: number; y: number; width: number; height: number } | null> {
+  return await withTimeout(
+    locator.boundingBox({ timeout: actTargetResolutionTimeoutMs }),
+    actTargetResolutionTimeoutMs + 1_000,
+    "drag endpoint resolution timed out",
+    "act_target_unresolvable",
+  ).catch(() => null);
+}
+
+/**
+ * 0.9.19: fail-closed live-viewport check for one drag point (the same
+ * domain rule as click_at: the viewport is runtime state, not DTO shape).
+ * Throws the structured drag_out_of_viewport NavigatorError when the bounds
+ * cannot be read or the point falls outside them — a drag must never start
+ * or end on an unintended target. `message` is the fixed sanitized text.
+ */
+async function assertDragPointInViewport(
+  page: Page,
+  x: number,
+  y: number,
+  message: string,
+): Promise<void> {
+  const bounds = await viewportBounds(page);
+  if (
+    bounds === null ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    x < 0 ||
+    y < 0 ||
+    x >= bounds.width ||
+    y >= bounds.height
+  ) {
+    throw new NavigatorError(message, "drag_out_of_viewport");
+  }
+}
+
+/**
+ * 0.9.19: the uncertain-outcome message when a drag REF destination cannot
+ * be resolved AFTER mouse.down — the source was already pressed and the
+ * button is released best-effort at the current cursor position, so the
+ * agent must observe the page before retrying. Fixed text only; never the
+ * ref or page content.
+ */
+function dragDestinationUnresolvableMessage(): string {
+  return "action drag destination could not be resolved after the drag source was pressed; the button was released — take a fresh snapshot before retrying";
 }
 
 /**
@@ -2334,7 +2496,7 @@ export const ACT_DIALOG_MESSAGE =
 
 /** Actions that can open a popup page (fill/type target form fields and cannot). */
 export function isPopupCapableAction(action: ActAction): boolean {
-  return action === "click" || action === "click_at" || action === "press";
+  return action === "click" || action === "click_at" || action === "press" || action === "drag";
 }
 
 /**
@@ -2358,6 +2520,7 @@ export async function executeActAction(
     action: string,
     fn: () => Promise<void>,
     classify?: () => Promise<ActBlockage | null>,
+    codes?: ActRunCodes,
   ) => Promise<void>,
 ): Promise<boolean> {
   switch (input.action) {
@@ -2494,6 +2657,119 @@ export async function executeActAction(
       // timeout option; the shared `run` wrapper bounds it with
       // ACT_TIMEOUT_MS + the backstop taint like every other action.
       await run("click_at", () => session.page.mouse.click(x, y));
+      return false;
+    }
+    case "drag": {
+      const from = input.from;
+      const to = input.to;
+      if (from === undefined || to === undefined) {
+        throw new NavigatorError("drag requires from and to endpoints");
+      }
+      if (
+        input.ref !== undefined ||
+        input.text !== undefined ||
+        input.key !== undefined ||
+        input.x !== undefined ||
+        input.y !== undefined
+      ) {
+        throw new NavigatorError("drag takes no ref/text/key/x/y — from/to endpoints only");
+      }
+      const steps = input.steps ?? DEFAULT_DRAG_STEPS;
+      // Runtime defense in depth (the shared DTO already enforces 1..64 on
+      // every wire surface): domain logic on the runtime value, not wire
+      // input parsing.
+      if (!Number.isInteger(steps) || steps < 1 || steps > MAX_DRAG_STEPS) {
+        throw new NavigatorError(`drag steps must be an integer between 1 and ${MAX_DRAG_STEPS}`);
+      }
+      const { page } = session;
+      // --- SOURCE endpoint: resolved and validated BEFORE any mouse event,
+      // so a bad source dispatches nothing at all. ---
+      let fromPoint: { x: number; y: number };
+      if (from.ref !== undefined) {
+        if (from.x !== undefined || from.y !== undefined) {
+          throw new NavigatorError("drag from endpoint takes exactly one of ref or x+y");
+        }
+        const box = await resolveBoundedBox(target(from.ref));
+        if (box === null) {
+          throw new NavigatorError(actTargetUnresolvableMessage("drag"), "act_target_unresolvable");
+        }
+        fromPoint = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      } else {
+        if (from.x === undefined || from.y === undefined) {
+          throw new NavigatorError("drag from endpoint takes exactly one of ref or x+y");
+        }
+        if (!Number.isInteger(from.x) || !Number.isInteger(from.y)) {
+          throw new NavigatorError("drag coordinates must be integer viewport pixels");
+        }
+        fromPoint = { x: from.x, y: from.y };
+      }
+      await assertDragPointInViewport(
+        page,
+        fromPoint.x,
+        fromPoint.y,
+        "drag source is outside the viewport",
+      );
+      // --- COORDINATES destination: validated BEFORE any input dispatch. A
+      // ref destination is deliberately resolved later, after mouse.down. ---
+      let toCoords: { x: number; y: number } | null = null;
+      if (to.ref === undefined) {
+        if (to.x === undefined || to.y === undefined) {
+          throw new NavigatorError("drag to endpoint takes exactly one of ref or x+y");
+        }
+        if (!Number.isInteger(to.x) || !Number.isInteger(to.y)) {
+          throw new NavigatorError("drag coordinates must be integer viewport pixels");
+        }
+        toCoords = { x: to.x, y: to.y };
+        await assertDragPointInViewport(
+          page,
+          toCoords.x,
+          toCoords.y,
+          "drag destination is outside the viewport",
+        );
+      } else if (to.x !== undefined || to.y !== undefined) {
+        throw new NavigatorError("drag to endpoint takes exactly one of ref or x+y");
+      }
+      // --- The raw page.mouse sequence. Camoucat humanizes mouse.move
+      // driver-side; Locator.dragTo / dispatchEvent are deliberately NOT
+      // used (they would bypass the humanized input channel). ---
+      await run(
+        "drag",
+        async () => {
+          await page.mouse.move(fromPoint.x, fromPoint.y);
+          await page.mouse.down();
+          try {
+            let toPoint = toCoords;
+            if (toPoint === null) {
+              // REF destination resolved AFTER mouse.down: drop zones may
+              // appear during the drag. A resolution failure here leaves the
+              // outcome UNCERTAIN (the source was pressed) — the finally
+              // releases the button best-effort and the structured
+              // act_target_unresolvable error tells the agent to observe
+              // before retrying. It never taints a healthy session.
+              const box = await resolveBoundedBox(target(to.ref as string));
+              if (box === null) {
+                throw new NavigatorError(
+                  dragDestinationUnresolvableMessage(),
+                  "act_target_unresolvable",
+                );
+              }
+              toPoint = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+              await assertDragPointInViewport(
+                page,
+                toPoint.x,
+                toPoint.y,
+                "drag destination is outside the viewport; the drag source was already pressed and released — take a fresh snapshot before retrying",
+              );
+            }
+            await page.mouse.move(toPoint.x, toPoint.y, { steps });
+          } finally {
+            // Always release the button — best-effort, never masks the outcome.
+            await page.mouse.up().catch(() => {});
+          }
+        },
+        undefined,
+        { timeoutCode: "drag_timeout", failureCode: "drag_failed" },
+      );
       return false;
     }
     default:

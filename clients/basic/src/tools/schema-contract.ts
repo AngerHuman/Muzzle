@@ -1,5 +1,5 @@
 /**
- * F16 — the single owner of the MCP input-schema contract for all 15
+ * F16 — the single owner of the MCP input-schema contract for all 16
  * agent-facing tools (SSOT/DRY).
  *
  * Every tool's advertised `inputSchema` lives in TOOL_SCHEMA_CONTRACTS below;
@@ -27,7 +27,7 @@
  *   SUDO_REQUEST_LIMITS is REJECTED at the DTO (@Min/@Max); an in-range value
  *   above the host's budget is CLAMPED to the host budget in
  *   clients/basic/src/tools/sudo.ts execute(). Unknown keys are rejected.
- * - get_plain_secret, inject_secret and all 11 browser tools (strict):
+ * - get_plain_secret, inject_secret and all 12 browser tools (strict):
  *   unknown keys are rejected (STRICT_VALIDATE_OPTIONS) and out-of-range or
  *   malformed values are rejected at the DTO. Documented exceptions:
  *   inject_secret.env is an open string map (arbitrary names and values; the
@@ -42,7 +42,12 @@
  * undefined for every tool.
  */
 
-import { BROWSER_PROFILE_NAME_MESSAGE, MAX_SNAPSHOT_DEPTH } from "@muzzle/protocol/browser-dto";
+import {
+  BROWSER_PROFILE_NAME_MESSAGE,
+  MAX_CLICK_COORD,
+  MAX_DRAG_STEPS,
+  MAX_SNAPSHOT_DEPTH,
+} from "@muzzle/protocol/browser-dto";
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import { MAX_INJECT_ENV_FIELDS, MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
 
@@ -99,7 +104,7 @@ export function defineToolContract<const C extends ToolSchemaContract>(contract:
   return contract;
 }
 
-/** The 15 agent-facing tool names; the registry must cover every one. */
+/** The 16 agent-facing tool names; the registry must cover every one. */
 export const CATALOG_TOOL_NAMES = [
   "get_plain_secret",
   "list_secrets",
@@ -107,6 +112,7 @@ export const CATALOG_TOOL_NAMES = [
   "sudo_exec",
   "browser_open",
   "browser_navigate",
+  "browser_reload",
   "browser_snapshot",
   "browser_act",
   "browser_fill_secret",
@@ -134,6 +140,38 @@ function sessionIdOnlyInputSchema() {
     properties: { sessionId: SESSION_ID_PROPERTY },
     required: ["sessionId"],
     additionalProperties: false,
+  } as const;
+}
+
+/**
+ * One drag endpoint property (`from`/`to`, 0.9.19): an object taking EXACTLY
+ * one of `ref` or `x`+`y` (the exactly-one-of rule is enforced by the shared
+ * BrowserDragEndpointDto beyond what the flat schema can express).
+ */
+function dragEndpointProperty(description: string) {
+  return {
+    type: "object",
+    properties: {
+      ref: {
+        type: "string",
+        description:
+          "Snapshot ref from browser_snapshot (e12, possibly frame-qualified like f1e2); exactly one of ref or x+y per endpoint",
+      },
+      x: {
+        type: "integer",
+        minimum: 0,
+        maximum: MAX_CLICK_COORD,
+        description: "Viewport pixel x (top-left origin); exactly one of ref or x+y per endpoint",
+      },
+      y: {
+        type: "integer",
+        minimum: 0,
+        maximum: MAX_CLICK_COORD,
+        description: "Viewport pixel y (top-left origin); exactly one of ref or x+y per endpoint",
+      },
+    },
+    additionalProperties: false,
+    description,
   } as const;
 }
 
@@ -331,6 +369,42 @@ export const TOOL_SCHEMA_CONTRACTS = {
     note: "Strict DTO over the shared BrowserNavigateFieldsDto: unknown keys rejected; the snapshotMode companion rule (an explicit includeSnapshot:false with a mode) is rejected by the shared DTO. The compact-snapshot default (0.9.13) is resolved in the tool's execute() on the MCP client layer only — the DTO and the Hub/Navigator wire contract keep includeSnapshot opt-in.",
   }),
 
+  browser_reload: defineToolContract({
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: SESSION_ID_PROPERTY,
+        waitUntil: {
+          type: "string",
+          enum: ["load", "domcontentloaded"],
+          description:
+            'Optional wait condition: "load" (default) or "domcontentloaded" (faster on heavy pages — resolves when the HTML is parsed)',
+        },
+        includeSnapshot: {
+          type: "boolean",
+          description:
+            'Optional (default true with snapshotMode "compact" when both includeSnapshot and includeScreenshot are omitted): the post-reload aria snapshot rides in the result so refs arrive in the same round-trip — opt out with includeSnapshot: false (zero snapshot overhead). includeScreenshot: true suppresses the default snapshot unless includeSnapshot: true is passed explicitly; snapshotMode alone implies includeSnapshot. If the capture fails, the result carries snapshotOmitted with a reason code (snapshot_too_large / snapshot_timeout / snapshot_blocked_sensitive / snapshot_unredactable / snapshot_not_settled / snapshot_capture_failed / snapshot_failed) instead of failing the reload',
+        },
+        snapshotMode: {
+          type: "string",
+          enum: ["full", "compact", "interactive"],
+          description:
+            'Optional mode for the included snapshot: "compact" (the default for both the default capture and an explicit includeSnapshot: true), "interactive" or "full" — same values as the standalone browser_snapshot mode parameter (maxDepth is standalone-only). The inline snapshot is capped at ~128 KiB (the standalone browser_snapshot gets the full ~256 KiB result budget); "compact"/"interactive" fit large pages to that cap, truncating the tail with an explicit \'- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]\' marker when needed (refs and challenge iframes preserved); "full" gives the complete tree or fails with snapshot_too_large. Implies includeSnapshot when omitted; rejects an explicit includeSnapshot: false',
+        },
+        includeScreenshot: {
+          type: "boolean",
+          description:
+            "Optional (default false): also attach a bounded inline JPEG (<= 96 KiB base64, password inputs masked) as an image content block — a one-round-trip visual check that suppresses the default compact snapshot unless includeSnapshot: true is passed explicitly. Never fails the reload — screenshotOmitted carries a reason code (too_large / sensitive_page / screenshot_blocked_sensitive / screenshot_unmaskable / screenshot_timeout / screenshot_failed)",
+        },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+    unknownKeys: "reject",
+    outOfRange: "reject",
+    note: "Strict DTO over the shared BrowserReloadFieldsDto (0.9.19): unknown keys rejected — url is deliberately NOT a reload field (the reload re-fetches the CURRENT document; the Hub rejects a non-HTTPS current document with not_allowed before reloading). The snapshotMode companion rule (an explicit includeSnapshot:false with a mode) is rejected by the shared DTO. The compact-snapshot default mirrors browser_navigate (0.9.13) and is resolved in the tool's execute() on the MCP client layer only — the DTO and the Hub/Navigator wire contract keep includeSnapshot opt-in. NOT retryable: a timeout may mean the reload already applied — take a fresh snapshot before retrying.",
+  }),
+
   browser_snapshot: defineToolContract({
     inputSchema: {
       type: "object",
@@ -365,14 +439,14 @@ export const TOOL_SCHEMA_CONTRACTS = {
         sessionId: SESSION_ID_PROPERTY,
         action: {
           type: "string",
-          enum: ["click", "fill", "type", "press", "click_at"],
+          enum: ["click", "fill", "type", "press", "click_at", "drag"],
           description:
             "The action to perform (single-action mode; mutually exclusive with actions[]). Browser-chrome shortcuts are refused with act_native_shortcut, native picker controls with act_native_control",
         },
         ref: {
           type: "string",
           description:
-            "Snapshot ref from browser_snapshot (e12, possibly frame-qualified like f1e2); required for click/fill/type/press, not allowed for click_at",
+            "Snapshot ref from browser_snapshot (e12, possibly frame-qualified like f1e2); required for click/fill/type/press, not allowed for click_at or drag",
         },
         text: {
           type: "string",
@@ -392,22 +466,37 @@ export const TOOL_SCHEMA_CONTRACTS = {
           description:
             "Viewport pixel y for click_at (top-left origin); required for click_at only",
         },
+        from: dragEndpointProperty(
+          "Drag source endpoint (drag action only, 0.9.19): an object with exactly one of ref or x+y; forbidden for every other action",
+        ),
+        to: dragEndpointProperty(
+          "Drag destination endpoint (drag action only, 0.9.19): an object with exactly one of ref or x+y; forbidden for every other action",
+        ),
+        steps: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_DRAG_STEPS,
+          description: `Optional drag trajectory hint (drag action only, 0.9.19), 1..${MAX_DRAG_STEPS} (runtime default 8); forbidden for every other action`,
+        },
         actions: {
           type: "array",
           description:
-            "Batched mode (mutually exclusive with the single-action fields): 1-16 actions executed in order in one round-trip, stopping at the first error, dialog or popup; the result carries per-action statuses plus the final page state. Items follow the single-action companion rules (click needs ref; fill/type need ref+text; press needs ref+key; click_at needs x+y only)",
+            "Batched mode (mutually exclusive with the single-action fields): 1-16 actions executed in order in one round-trip, stopping at the first error, dialog or popup; the result carries per-action statuses plus the final page state. Items follow the single-action companion rules (click needs ref; fill/type need ref+text; press needs ref+key; click_at needs x+y only; drag needs from+to and no top-level ref/text/key/x/y)",
           items: {
             type: "object",
             properties: {
               action: {
                 type: "string",
-                enum: ["click", "fill", "type", "press", "click_at"],
+                enum: ["click", "fill", "type", "press", "click_at", "drag"],
               },
               ref: { type: "string" },
               text: { type: "string" },
               key: { type: "string" },
               x: { type: "integer" },
               y: { type: "integer" },
+              from: dragEndpointProperty("Drag source endpoint (drag items only)"),
+              to: dragEndpointProperty("Drag destination endpoint (drag items only)"),
+              steps: { type: "integer", minimum: 1, maximum: MAX_DRAG_STEPS },
             },
             required: ["action"],
             additionalProperties: false,
@@ -435,7 +524,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
     },
     unknownKeys: "reject",
     outOfRange: "reject",
-    note: "Strict DTO over the shared BrowserActInputDto. Rules the flat schema cannot express, all enforced by the DTO: exactly one of action/actions (the mode rule), the per-action companion rules (click needs ref and no x/y; fill/type need ref+text; press needs ref+key; click_at needs x+y only), the 1..MAX_BATCH_ACTIONS batch cap and the 0..MAX_CLICK_COORD coordinate bounds (not advertised as schema minimum/maximum).",
+    note: "Strict DTO over the shared BrowserActInputDto. Rules the flat schema cannot express, all enforced by the DTO: exactly one of action/actions (the mode rule), the per-action companion rules (click needs ref and no x/y; fill/type need ref+text; press needs ref+key; click_at needs x+y only; drag needs from+to endpoints with exactly one of ref or x+y each, plus no top-level ref/text/key/x/y; every other action forbids from/to/steps), the 1..MAX_BATCH_ACTIONS batch cap, the 0..MAX_CLICK_COORD coordinate bounds and the 1..MAX_DRAG_STEPS steps bound (the coordinate/steps bounds are advertised as schema minimum/maximum on the nested endpoint/steps properties but not on the top-level x/y).",
   }),
 
   browser_fill_secret: defineToolContract({

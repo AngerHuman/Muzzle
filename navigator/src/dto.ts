@@ -7,6 +7,7 @@ import {
   BrowserActInputDto,
   type BrowserAutoScreenshotMode,
   BrowserNavigateFieldsDto,
+  BrowserReloadFieldsDto,
   BrowserSnapshotFieldsDto,
   isValidIanaTimezone,
   LOCALE_BCP47_RE,
@@ -185,6 +186,18 @@ export class OpenSessionDto extends EgressGrantIdentityDto {
  * path.
  */
 export class NavigateDto extends BrowserNavigateFieldsDto {}
+
+/**
+ * The control-API reload body (0.9.19): the SHARED browser_reload contract
+ * (@muzzle/protocol/browser-dto BrowserReloadFieldsDto — optional waitUntil,
+ * opt-in includeSnapshot/includeScreenshot and the snapshotMode companion
+ * rule, WITHOUT the target url), so the navigator cannot drift from the
+ * Hub's op params and the exclave client's tool input. STRICT options:
+ * unknown keys are rejected, not stripped — `url` is deliberately NOT a
+ * reload field (reload reloads the CURRENT document in place). No local
+ * fields: the session id comes from the URL path.
+ */
+export class ReloadDto extends BrowserReloadFieldsDto {}
 
 /**
  * The control-API snapshot body (0.9.2): the SHARED browser_snapshot contract

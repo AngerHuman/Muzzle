@@ -27,6 +27,8 @@ export interface FakeNavigator {
   actBodies: Array<Record<string, unknown>>;
   /** Bodies the navigate route received (SpeedUp Phase 2 option pass-through). */
   navigateBodies: Array<Record<string, unknown>>;
+  /** 0.9.19: bodies the reload route received (option pass-through). */
+  reloadBodies: Array<Record<string, unknown>>;
   closeCalls: string[];
   failHealth: boolean;
   /**
@@ -71,6 +73,17 @@ export interface FakeNavigator {
    * succeeding (structured navigator error-code mapping tests).
    */
   failNavigateCode: string | null;
+  /**
+   * 0.9.19: when set, the reload route answers 500 {error: <code>} instead
+   * of succeeding (structured navigator error-code mapping tests, e.g.
+   * reload_timeout / reload_failed).
+   */
+  failReloadCode: string | null;
+  /**
+   * 0.9.19: when set, the reload route answers 200 with this body instead
+   * of the well-formed default (final-URL policy / malformed answer tests).
+   */
+  reloadAnswer: Record<string, unknown> | null;
   /**
    * When set, the snapshot route answers 500 {error: <code>} instead of
    * succeeding (structured navigator error-code mapping tests, e.g.
@@ -197,6 +210,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const openBodies: Array<Record<string, unknown>> = [];
   const actBodies: Array<Record<string, unknown>> = [];
   const navigateBodies: Array<Record<string, unknown>> = [];
+  const reloadBodies: Array<Record<string, unknown>> = [];
   const closeCalls: string[] = [];
   const artifactIndex = new Map<
     string,
@@ -207,6 +221,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     openGate: null as Promise<void> | null,
     closeGate: null as Promise<void> | null,
     failNavigateCode: null as string | null,
+    failReloadCode: null as string | null,
+    reloadAnswer: null as Record<string, unknown> | null,
     failSnapshotCode: null as string | null,
     failActCode: null as string | null,
     failScreenshotCode: null as string | null,
@@ -385,7 +401,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         );
       }
       const m =
-        /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|screenshot-artifact|downloads|close|url)$/.exec(
+        /^\/sessions\/([^/]+)\/(navigate|reload|snapshot|act|fill-secret|screenshot|screenshot-artifact|downloads|close|url)$/.exec(
           url.pathname,
         );
       if (m) {
@@ -417,6 +433,25 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               ok: true,
               url: sessionUrls.get(sessionId) ?? "about:blank",
             });
+          case "reload": {
+            // 0.9.19: reload answers the post-reload page state — the
+            // session's current URL (tests set it via navigate or directly
+            // on sessionUrls), the same NavigateResult shape as navigate.
+            reloadBodies.push(body as Record<string, unknown>);
+            if (state.reloadAnswer !== null) return Response.json(state.reloadAnswer);
+            if (state.failReloadCode !== null) {
+              return Response.json(
+                { error: state.failReloadCode, message: "reload failed" },
+                { status: 500 },
+              );
+            }
+            return Response.json({
+              ok: true,
+              url: sessionUrls.get(sessionId) ?? "about:blank",
+              title: "Fake Title",
+              challenge: state.challengeState ?? { detected: false, kind: null },
+            });
+          }
           case "snapshot":
             if (state.failSnapshotCode !== null) {
               return Response.json(
@@ -559,6 +594,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     openBodies,
     actBodies,
     navigateBodies,
+    reloadBodies,
     closeCalls,
     closeBodies,
     deletedProfiles,
@@ -676,6 +712,18 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failNavigateCode(v: string | null) {
       state.failNavigateCode = v;
+    },
+    get failReloadCode() {
+      return state.failReloadCode;
+    },
+    set failReloadCode(v: string | null) {
+      state.failReloadCode = v;
+    },
+    get reloadAnswer() {
+      return state.reloadAnswer;
+    },
+    set reloadAnswer(v: Record<string, unknown> | null) {
+      state.reloadAnswer = v;
     },
     get failSnapshotCode() {
       return state.failSnapshotCode;
