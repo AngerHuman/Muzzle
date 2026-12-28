@@ -370,6 +370,14 @@ function buildMethods(
             ...(openParams.value.autoScreenshot !== undefined
               ? { autoScreenshot: openParams.value.autoScreenshot }
               : {}),
+            // 0.9.18: the exclave's resolved egress identity (validated by
+            // OpenParamsDto above) rides into the per-session open opts.
+            ...(openParams.value.egressLocale !== undefined
+              ? { egressLocale: openParams.value.egressLocale }
+              : {}),
+            ...(openParams.value.egressTimezone !== undefined
+              ? { egressTimezone: openParams.value.egressTimezone }
+              : {}),
             // F05: the Hub op-deadline signal cancels the in-flight open.
             signal: ctx.signal,
           },

@@ -998,3 +998,48 @@ describe("BrowserService profile lock exclusivity (Phase 1)", () => {
     }
   });
 });
+
+describe("BrowserService.open egress identity forwarding (0.9.18)", () => {
+  test("forwards egressLocale/egressTimezone to the navigator as locale/timezone", async () => {
+    const calls = newCalls();
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls),
+      log: () => {},
+    });
+    service.start();
+    try {
+      const { session } = await service.open("ex1", "hub1", {
+        egressLocale: "pl-PL",
+        egressTimezone: "Europe/Warsaw",
+      });
+      expect(calls.open).toHaveLength(1);
+      const input = calls.open[0] as Record<string, unknown>;
+      expect(input.locale).toBe("pl-PL");
+      expect(input.timezone).toBe("Europe/Warsaw");
+      await service.close(session.sessionId, "done");
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("omits locale/timezone when the exclave sent no egress identity (fallback)", async () => {
+    const calls = newCalls();
+    const service = new BrowserService({
+      config: makeConfig(),
+      navigator: makeNavigatorStub(calls),
+      log: () => {},
+    });
+    service.start();
+    try {
+      const { session } = await service.open("ex1", "hub1", {});
+      expect(calls.open).toHaveLength(1);
+      const input = calls.open[0] as Record<string, unknown>;
+      expect("locale" in input).toBe(false);
+      expect("timezone" in input).toBe(false);
+      await service.close(session.sessionId, "done");
+    } finally {
+      await service.stop();
+    }
+  });
+});

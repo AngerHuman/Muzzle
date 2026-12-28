@@ -14,6 +14,15 @@ import type {
   BrowserDownloadSaveResult,
   BrowserOpenResult,
 } from ".";
+
+// 0.9.18: the egress-identity provider contract is defined inside the
+// self-contained egress tree (egress/egress-identity.ts); re-exported here so
+// the api -> egress import edge stays concentrated in THIS module
+// (architecture.test.ts: "the api -> egress edge lives only in
+// tcp-egress-lifecycle.ts"). TcpApi.browserOpen consumes the provider through
+// this re-export.
+export type { EgressIdentityProvider, EgressIdentityValue } from "../egress/egress-identity";
+
 import {
   readBrowserCloseResult,
   readBrowserDownloadsResult,

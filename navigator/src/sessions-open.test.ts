@@ -15,7 +15,7 @@
  *   launcher-failure path.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -3838,5 +3838,233 @@ describe("0.9.2 compact snapshot pipeline", () => {
     } finally {
       await closeSession(SESSION);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.18 egress identity: per-session locale/timezone into the Camoucat
+// launch (geoip: false) and the persistent-profile freeze/restore precedence.
+// ---------------------------------------------------------------------------
+
+describe("egress identity launch options and profile freeze (0.9.18)", () => {
+  const SESSION = "bs_open-egress-id";
+  const PROFILE_ID = "bp_open-egress-id";
+  let profilesDir: string;
+  let store: ProfileStore;
+
+  beforeEach(() => {
+    profilesDir = mkdtempSync(join(tmpdir(), "muzzle-navigator-open-egress-"));
+    store = new ProfileStore({
+      rootDir: profilesDir,
+      browserVersion: "test-browser-1",
+      generateFingerprint: () => ({ navigator: { userAgent: "Fake/1.0" } }),
+    });
+    useService(new SessionService({ egressIngress: ingress, artifactStore, profileStore: store }));
+    setProfileFlushGraceMsForTest(0);
+  });
+
+  afterEach(async () => {
+    await killAll().catch(() => {});
+    useService(defaultService);
+    setProfileFlushGraceMsForTest(null);
+    rmSync(profilesDir, { recursive: true, force: true });
+  });
+
+  /** A persistent-context fake (camoucore returns the BrowserContext directly). */
+  function makePersistentContext(): BrowserContext {
+    const page = {
+      frames: () => [
+        { evaluate: async () => false, url: () => "https://example.com/", locator: () => ({}) },
+      ],
+      locator: () => ({ ariaSnapshot: async () => '- heading "Fake"' }),
+      screenshot: async () => Buffer.alloc(0),
+      viewportSize: () => ({ width: 1280, height: 720 }),
+      setViewportSize: async () => {},
+      url: () => "https://example.com/",
+      title: async () => "Fake",
+    } as unknown as Page;
+    return {
+      pages: () => [page],
+      newPage: async () => page,
+      close: async () => {},
+    } as unknown as BrowserContext;
+  }
+
+  /** Capture the launch options; write fake profile data like a real browser. */
+  function captureLaunch(): { options: () => CamoucatLaunchOptions | null } {
+    let captured: CamoucatLaunchOptions | null = null;
+    configureBrowserLaunch({
+      launcher: async (options) => {
+        captured = options;
+        const context = makePersistentContext();
+        if (options.user_data_dir !== undefined) {
+          // Persistent launch: camoucore returns the BrowserContext directly.
+          writeFileSync(join(options.user_data_dir, "prefs.js"), "// fake profile data");
+          return context as unknown as Browser;
+        }
+        // Ephemeral launch: a Browser whose newContext yields the context.
+        return {
+          newContext: async () => context,
+          close: async () => {},
+        } as unknown as Browser;
+      },
+    });
+    return {
+      options: () => captured,
+    };
+  }
+
+  function readSavedMeta(): Record<string, unknown> {
+    return JSON.parse(readFileSync(join(profilesDir, PROFILE_ID, "meta.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+  }
+
+  /** Seed a saved profile directly through the store (frozen identity optional). */
+  function seedProfile(identity: { locale?: string; timezone?: string } = {}): void {
+    const prepared = store.prepare(PROFILE_ID, "bs_seed");
+    writeFileSync(join(prepared.stagingDir, "prefs.js"), "// seeded");
+    store.commit(PROFILE_ID, "bs_seed", {
+      browserVersion: "test-browser-1",
+      fingerprint: prepared.fingerprint,
+      ...identity,
+    });
+  }
+
+  test("an ephemeral open passes locale + config.timezone to the launcher at geoip: false", async () => {
+    const launch = captureLaunch();
+    await openSession(
+      openInput({
+        sessionId: SESSION,
+        locale: "pl-PL",
+        timezone: "Europe/Warsaw",
+      }),
+    );
+    try {
+      const options = launch.options();
+      if (options === null) throw new Error("launcher was not called");
+      expect(options.geoip).toBe(false);
+      expect(options.locale).toBe("pl-PL");
+      expect(options.config).toEqual({ timezone: "Europe/Warsaw" });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("an open without egress identity omits locale/config entirely (Camoucat defaults apply)", async () => {
+    const launch = captureLaunch();
+    await openSession(openInput({ sessionId: SESSION }));
+    try {
+      const options = launch.options();
+      if (options === null) throw new Error("launcher was not called");
+      expect(options.geoip).toBe(false);
+      expect("locale" in options).toBe(false);
+      expect("config" in options).toBe(false);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a profile created with resolved values freezes them into meta.json at the save close", async () => {
+    const launch = captureLaunch();
+    const opened = await openSession(
+      openInput({
+        sessionId: SESSION,
+        profileId: PROFILE_ID,
+        locale: "pl-PL",
+        timezone: "Europe/Warsaw",
+      }),
+    );
+    expect(opened.profileStatus).toBe("created");
+    const options = launch.options();
+    if (options === null) throw new Error("launcher was not called");
+    expect(options.locale).toBe("pl-PL");
+    expect(options.config).toEqual({ timezone: "Europe/Warsaw" });
+    const closed = await closeSession(SESSION, { saveProfile: true });
+    expect(closed.profileSaved).toBe(true);
+    const meta = readSavedMeta();
+    expect(meta.locale).toBe("pl-PL");
+    expect(meta.timezone).toBe("Europe/Warsaw");
+  });
+
+  test("a restore prefers the profile's frozen values over the incoming per-open ones", async () => {
+    seedProfile({ locale: "pl-PL", timezone: "Europe/Warsaw" });
+    const launch = captureLaunch();
+    // The exclave now resolves a DIFFERENT region (VPN flip): the incoming
+    // values must NOT flap the restored profile's frozen identity.
+    const opened = await openSession(
+      openInput({
+        sessionId: SESSION,
+        profileId: PROFILE_ID,
+        locale: "de-DE",
+        timezone: "Europe/Berlin",
+      }),
+    );
+    expect(opened.profileStatus).toBe("restored");
+    const options = launch.options();
+    if (options === null) throw new Error("launcher was not called");
+    expect(options.locale).toBe("pl-PL");
+    expect(options.config).toEqual({ timezone: "Europe/Warsaw" });
+    // The re-commit preserves the frozen values (a repeat close never erases).
+    const closed = await closeSession(SESSION, { saveProfile: true });
+    expect(closed.profileSaved).toBe(true);
+    const meta = readSavedMeta();
+    expect(meta.locale).toBe("pl-PL");
+    expect(meta.timezone).toBe("Europe/Warsaw");
+  });
+
+  test("an old profile without frozen fields adopts the live values and freezes them at commit", async () => {
+    seedProfile(); // pre-0.9.18 meta: no locale/timezone keys
+    const launch = captureLaunch();
+    const opened = await openSession(
+      openInput({
+        sessionId: SESSION,
+        profileId: PROFILE_ID,
+        locale: "pl-PL",
+        timezone: "Europe/Warsaw",
+      }),
+    );
+    expect(opened.profileStatus).toBe("restored");
+    const options = launch.options();
+    if (options === null) throw new Error("launcher was not called");
+    // No frozen value -> the incoming live values apply.
+    expect(options.locale).toBe("pl-PL");
+    expect(options.config).toEqual({ timezone: "Europe/Warsaw" });
+    await closeSession(SESSION, { saveProfile: true });
+    // ...and the commit freezes them for the next restore.
+    const meta = readSavedMeta();
+    expect(meta.locale).toBe("pl-PL");
+    expect(meta.timezone).toBe("Europe/Warsaw");
+  });
+
+  test("a profile created during the fallback freezes NOTHING (no en-US/UTC poisoning)", async () => {
+    const launch = captureLaunch();
+    const opened = await openSession(openInput({ sessionId: SESSION, profileId: PROFILE_ID }));
+    expect(opened.profileStatus).toBe("created");
+    const options = launch.options();
+    if (options === null) throw new Error("launcher was not called");
+    expect("locale" in options).toBe(false);
+    expect("config" in options).toBe(false);
+    await closeSession(SESSION, { saveProfile: true });
+    const meta = readSavedMeta();
+    expect("locale" in meta).toBe(false);
+    expect("timezone" in meta).toBe(false);
+    // The next restore (worker recovered) adopts the live values again.
+    const launch2 = captureLaunch();
+    const reopened = await openSession(
+      openInput({
+        sessionId: "bs_open-egress-id-2",
+        profileId: PROFILE_ID,
+        locale: "de-DE",
+        timezone: "Europe/Berlin",
+      }),
+    );
+    expect(reopened.profileStatus).toBe("restored");
+    const options2 = launch2.options();
+    if (options2 === null) throw new Error("launcher was not called");
+    expect(options2.locale).toBe("de-DE");
+    expect(options2.config).toEqual({ timezone: "Europe/Berlin" });
+    await closeSession("bs_open-egress-id-2", { saveProfile: true });
   });
 });

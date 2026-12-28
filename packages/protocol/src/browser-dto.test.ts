@@ -40,6 +40,9 @@ import {
   BrowserSnapshotFieldsDto,
   type BrowserSnapshotMode,
   CLICK_COORD_MESSAGE,
+  EgressGeoJsonDto,
+  isValidIanaTimezone,
+  LOCALE_BCP47_RE,
   MAX_BATCH_ACTIONS,
   MAX_CLICK_COORD,
   MAX_SNAPSHOT_DEPTH,
@@ -763,5 +766,110 @@ describe("0.9.3 inline visual feedback fields", () => {
     const r = BrowserActInputDto.validate({ action: "click", ref: "e1", includeScreenshot: 1 });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.issues[0]?.message).toBe(BROWSER_INCLUDE_SCREENSHOT_MESSAGE);
+  });
+});
+
+// --- 0.9.18 egress identity: shared locale/timezone validators + geo-JSON DTO ---
+
+describe("0.9.18 egress identity validators (locale/timezone/geo-JSON)", () => {
+  test("LOCALE_BCP47_RE accepts common BCP-47 tags and rejects malformed ones", () => {
+    for (const good of [
+      "en-US",
+      "pl-PL",
+      "zh-Hans-CN",
+      "de-CH",
+      "pt-BR",
+      "nb-NO",
+      "en",
+      "fil-PH",
+    ]) {
+      expect(LOCALE_BCP47_RE.test(good)).toBe(true);
+    }
+    for (const bad of [
+      "",
+      "EN-US",
+      "en_US",
+      "en-",
+      "-US",
+      "english-US",
+      "en-USA-XYZTOOLONG",
+      "../etc",
+      "en US",
+      "x".repeat(36),
+    ]) {
+      expect(LOCALE_BCP47_RE.test(bad)).toBe(false);
+    }
+  });
+
+  test("isValidIanaTimezone accepts real IANA zones and rejects bogus ones", () => {
+    for (const good of ["Europe/Warsaw", "America/New_York", "UTC", "Asia/Tokyo", "Etc/UTC"]) {
+      expect(isValidIanaTimezone(good)).toBe(true);
+    }
+    // A shape regex alone would accept these — the Intl check must not.
+    for (const bad of [
+      "Mars/Olympus",
+      "Invalid/Zone",
+      "../etc",
+      "",
+      "   ",
+      "Europe/Warsaw/Extra",
+      123,
+      null,
+      undefined,
+    ]) {
+      expect(isValidIanaTimezone(bad)).toBe(false);
+    }
+  });
+
+  test("EgressGeoJsonDto accepts a well-formed geo answer and strips extra keys", () => {
+    const r = EgressGeoJsonDto.validate({
+      ip: "203.0.113.7",
+      timezone: "Europe/Warsaw",
+      country_code: "PL",
+      city: "Gdansk",
+      latitude: 54.35,
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.ip).toBe("203.0.113.7");
+      expect(r.value.timezone).toBe("Europe/Warsaw");
+      expect(r.value.country_code).toBe("PL");
+      expect("city" in r.value).toBe(false);
+    }
+    // IPv6 answers (dual-stack egress) are valid too.
+    expect(
+      EgressGeoJsonDto.validate({
+        ip: "2a02:a312:c280:4c00:a21e:bff:fe15:c70c",
+        timezone: "Europe/Warsaw",
+        country_code: "PL",
+      }).ok,
+    ).toBe(true);
+    // IPv4-mapped IPv6 literal shape passes the DTO (the worker normalizes).
+    expect(
+      EgressGeoJsonDto.validate({
+        ip: "::ffff:203.0.113.7",
+        timezone: "UTC",
+        country_code: "US",
+      }).ok,
+    ).toBe(true);
+  });
+
+  test("EgressGeoJsonDto rejects malformed geo answers (untrusted third-party input)", () => {
+    const base = { ip: "203.0.113.7", timezone: "Europe/Warsaw", country_code: "PL" };
+    for (const bad of [
+      { ...base, ip: "not-an-ip" },
+      { ...base, ip: 123 },
+      { ...base, timezone: "Mars/Olympus" },
+      { ...base, timezone: "../etc" },
+      { ...base, timezone: "x".repeat(65) },
+      { ...base, country_code: "POL" },
+      { ...base, country_code: "P1" },
+      { ...base, country_code: 42 },
+      { timezone: "Europe/Warsaw", country_code: "PL" },
+      { ip: "203.0.113.7", country_code: "PL" },
+      { ip: "203.0.113.7", timezone: "Europe/Warsaw" },
+    ]) {
+      expect(EgressGeoJsonDto.validate(bad).ok).toBe(false);
+    }
   });
 });

@@ -83,6 +83,36 @@ describe("OpenSessionDto", () => {
     expect(OpenSessionDto.validate(noToken).ok).toBe(false);
   });
 
+  test("0.9.18: accepts valid egress locale/timezone and rejects malformed ones (422, never launch_failed)", () => {
+    // Valid per-session egress identity rides the open body.
+    expect(
+      OpenSessionDto.validate({ ...validBody, locale: "pl-PL", timezone: "Europe/Warsaw" }).ok,
+    ).toBe(true);
+    expect(OpenSessionDto.validate({ ...validBody, locale: "zh-Hans-CN" }).ok).toBe(true);
+    expect(OpenSessionDto.validate({ ...validBody, timezone: "UTC" }).ok).toBe(true);
+    expect(OpenSessionDto.validate({ ...validBody, timezone: "America/New_York" }).ok).toBe(true);
+    // Absent both keeps the backward-compatible body.
+    expect(OpenSessionDto.validate(validBody).ok).toBe(true);
+    // Malformed values are refused HERE at the control-API boundary — a bad
+    // locale/timezone must never reach camoucore and surface as launch_failed.
+    for (const bad of [
+      { ...validBody, locale: "" },
+      { ...validBody, locale: "EN-US" },
+      { ...validBody, locale: "en_US" },
+      { ...validBody, locale: "../etc" },
+      { ...validBody, locale: "x".repeat(36) },
+      { ...validBody, locale: 42 },
+      { ...validBody, timezone: "Mars/Olympus" },
+      { ...validBody, timezone: "Invalid/Zone" },
+      { ...validBody, timezone: "../etc" },
+      { ...validBody, timezone: "" },
+      { ...validBody, timezone: "x".repeat(65) },
+      { ...validBody, timezone: 42 },
+    ]) {
+      expect(OpenSessionDto.validate(bad).ok).toBe(false);
+    }
+  });
+
   test("F04: identity-field parity with the shared @muzzle/protocol grant DTO", () => {
     // OpenSessionDto inherits the identity fields from the shared
     // EgressGrantIdentityDto — every identity shape must be accepted or

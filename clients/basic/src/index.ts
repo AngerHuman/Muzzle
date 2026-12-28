@@ -4,7 +4,9 @@ import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS } from "@muzzle/tunnel";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig, trafficTagCapabilityFromEnv } from "./config";
+import { EgressIdentityWorker } from "./egress/egress-identity";
 import { egressOptionsFromEnv } from "./egress/manager";
+import { dialTarget } from "./egress/policy-dialer";
 import { messageOf } from "./egress/utils";
 import { collectPosture } from "./exclave/posture";
 import { createExclaveSession, type ExclaveSession } from "./exclave/session";
@@ -102,6 +104,8 @@ interface State {
   config: Config;
   session: ExclaveSession;
   tools: Tool[];
+  /** 0.9.18: the background egress-identity worker (browser locale/timezone). */
+  egressIdentity: EgressIdentityWorker;
   /** Present only when the binary carries an exclave id (a self-updating build). */
   updater?: SelfUpdater;
   /** Runtime layout of the user-owned binary, same condition. */
@@ -224,7 +228,24 @@ function getState() {
         }),
       },
     });
-    const api = new TcpApi(config, session);
+    // 0.9.18 egress-identity worker: resolves this exclave's own egress
+    // region (locale/timezone) in the background so browser.open can carry a
+    // per-session identity matching the region the exclave actually dials
+    // from. Started HERE — inside getState(), after the --version /
+    // --self-check / --sudo-gate early exits above, before the stdin read
+    // loop — so the initial probe overlaps the MCP initialize and the tunnel
+    // handshake. Zero-config and in-memory only: the probe dials the fixed
+    // built-in HTTPS geo-JSON endpoints through the policy dialer
+    // (allowedPorts [443], per-attempt dial timeout override); the raw public
+    // IP never leaves the worker. A probe failure never blocks or breaks any
+    // other tool — browser_open falls back with a structured warning.
+    const egressIdentity = new EgressIdentityWorker({
+      dial: (host, port, dialTimeoutMs) =>
+        dialTarget({ allowedPorts: [443], dialTimeoutMs }, host, port),
+      log,
+    });
+    egressIdentity.start();
+    const api = new TcpApi(config, session, { egressIdentity });
     const tools: Tool[] = [
       new GetPlainSecretTool(api),
       new ListSecretsTool(api),
@@ -249,7 +270,15 @@ function getState() {
             isReady: () => session.isReady(),
             log,
           });
-    state = { api, config, session, tools, updater, ...(runtime ? { runtime } : {}) };
+    state = {
+      api,
+      config,
+      session,
+      tools,
+      egressIdentity,
+      updater,
+      ...(runtime ? { runtime } : {}),
+    };
   }
 
   return state;
@@ -257,7 +286,7 @@ function getState() {
 
 // Bootstrap: the WS session connects (and retries) in the background while
 // stdio stays free to answer initialize/tools immediately.
-const { api, config, session, tools, updater, runtime } = getState();
+const { api, config, session, tools, updater, runtime, egressIdentity } = getState();
 const handler: McpHandler = createMcpHandler({
   tools,
   log,
@@ -313,7 +342,10 @@ async function tryActivate(): Promise<void> {
         .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
         .map((tool) => tool.drainPendingReports()),
     stopSession: () => {
-      // Self-update: no egress tunnel may outlive this image.
+      // Self-update: no egress tunnel may outlive this image, and the
+      // egress-identity worker stops too (clear timer + abort the in-flight
+      // probe socket; no probe starts after this).
+      egressIdentity.stop("self-update");
       api.stopAllEgress?.("self-update");
       return session.stop();
     },
@@ -453,6 +485,7 @@ for await (const line of readLines(Bun.stdin.stream(), {
 try {
   clearInterval(activationTimer);
   updater?.stop();
+  egressIdentity.stop("stdin_closed");
   api.stopAllEgress?.("stdin_closed");
   handler.abortAll("stdin_closed");
   // The grace matches the executor's own SIGTERM→SIGKILL window plus the

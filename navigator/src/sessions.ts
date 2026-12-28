@@ -506,6 +506,19 @@ export interface CamoucatLaunchOptions {
    * Playwright's default artifacts dir does not work under the uid split.
    */
   downloadsPath?: string;
+  /**
+   * 0.9.18 egress identity: the session's effective BCP-47 locale, passed
+   * through to camoucore's `locale` launch option (applied AFTER the
+   * fingerprint merge, so it wins over anything the persisted fingerprint
+   * carries). Absent keeps the geoip:false en-US default.
+   */
+  locale?: string;
+  /**
+   * 0.9.18 egress identity: the session's effective IANA timezone, passed
+   * through to camoucore's `config.timezone`. Absent keeps the container
+   * default (UTC).
+   */
+  config?: { timezone?: string };
 }
 
 /**
@@ -758,6 +771,16 @@ export interface Session {
   profileStagingDir: string | null;
   /** The fingerprint object passed at launch (persisted on commit). */
   profileFingerprint: Record<string, unknown> | null;
+  /**
+   * 0.9.18 egress identity: the EFFECTIVE locale/timezone this session
+   * launched with (on a restored profile: the frozen meta.json values; on a
+   * created/ephemeral session: the incoming per-open values; null when the
+   * open carried none — the Camoucat defaults applied and nothing is
+   * frozen). Carried on the session so every subsequent profile commit
+   * re-writes them (a repeat close never erases them).
+   */
+  effectiveLocale: string | null;
+  effectiveTimezone: string | null;
   /**
    * Per-session downloadsPath dir the browser writes downloaded files into
    * (createDownloadsDir). Removed at teardown like the video dir.
@@ -1055,6 +1078,21 @@ export interface OpenSessionInput {
    * with profile_storage_disabled when no profile volume is configured.
    */
   profileId?: string;
+  /**
+   * 0.9.18 egress identity: the calling exclave's resolved BCP-47 locale for
+   * this session (validated by OpenSessionDto). Passed to Camoucat at
+   * geoip: false as `locale`. On a restored persistent profile the profile's
+   * frozen meta.json value wins over this incoming one; absent keeps the
+   * Camoucat en-US default and freezes nothing into the profile.
+   */
+  locale?: string;
+  /**
+   * 0.9.18 egress identity: the calling exclave's resolved IANA timezone for
+   * this session, passed to Camoucat at geoip: false as
+   * `config: { timezone }`. Same restore-precedence / absent semantics as
+   * `locale`.
+   */
+  timezone?: string;
 }
 
 export interface OpenSessionResult {

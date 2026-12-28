@@ -28,6 +28,7 @@
  * sessions.ts act() — runtime domain state, not wire shape.
  */
 import {
+  Custom,
   IsArrayOf,
   IsBoolean,
   IsIn,
@@ -46,6 +47,78 @@ import {
 } from "@muzzle/validator";
 
 import { ID_SEGMENT_RE, NAVIGATE_URL_RE } from "./wire-shapes";
+
+// --- 0.9.18 egress identity: shared locale/timezone validators ------------------
+//
+// The exclave resolves its egress region (locale/timezone) in a background
+// worker and attaches the resolved values to every browser.open; the Hub and
+// the navigator re-validate them at their own boundaries. The SHAPES are
+// declared ONCE here as exported helpers (regex / predicate / message
+// constants) — NOT as fields on a shared DTO class: the agent-facing
+// BrowserOpenProfileFieldsDto must NOT carry these infrastructure fields (the
+// MCP tool schema is pinned with additionalProperties: false), while the Hub's
+// OpenParamsDto (egressLocale/egressTimezone), the navigator's OpenSessionDto
+// (locale/timezone) and the profile meta each declare their own fields with
+// these helpers, so the hops cannot drift.
+
+/**
+ * BCP-47 language-tag shape: a 2-3 letter primary language subtag followed by
+ * optional 2-8 char subtags (region/script/variants) — "en-US", "pl-PL",
+ * "zh-Hans-CN". Deliberately NOT the full BCP-47 grammar (no grandfathered/
+ * private-use tags): the curated country->locale table only emits this shape.
+ */
+export const LOCALE_BCP47_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+export const MAX_LOCALE_LENGTH = 35;
+export const BROWSER_LOCALE_MESSAGE =
+  "locale must be a BCP-47 language tag (e.g. en-US, pl-PL, zh-Hans-CN), at most 35 chars";
+
+export const MAX_TIMEZONE_LENGTH = 64;
+export const BROWSER_TIMEZONE_MESSAGE =
+  "timezone must be a valid IANA time zone name (e.g. Europe/Warsaw, America/New_York, UTC), at most 64 chars";
+
+/**
+ * IANA time zone check via the runtime's own tz database: a shape regex alone
+ * would accept bogus zones ("Mars/Olympus"), so the value must be accepted by
+ * Intl.DateTimeFormat. Domain-logic predicate for @Custom — not a DTO shape.
+ */
+export function isValidIanaTimezone(value: unknown): boolean {
+  if (typeof value !== "string" || value === "") return false;
+  try {
+    // Throws RangeError for anything the tz database does not know.
+    new Intl.DateTimeFormat(undefined, { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Loose IP-literal shape for the geo-JSON `ip` field (v4 dotted or v6 hex/colons). */
+export const GEO_IP_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:.]+)$/;
+export const GEO_IP_MESSAGE = "ip must be an IPv4 or IPv6 literal";
+export const GEO_COUNTRY_CODE_RE = /^[A-Za-z]{2}$/;
+export const GEO_COUNTRY_CODE_MESSAGE = "country_code must be a 2-letter ISO 3166 code";
+
+/**
+ * The geo-JSON answer of the exclave worker's built-in HTTPS probe endpoints
+ * (0.9.18): every endpoint returns `ip` + `timezone` (IANA) + `country_code`
+ * (ISO 3166 alpha-2) in ONE response; extra endpoint-specific keys are
+ * stripped (default tolerant options). Untrusted third-party input — parsed
+ * through this DTO, never handwritten typeof checks (AGENTS.md).
+ */
+export class EgressGeoJsonDto extends Validator {
+  @Matches(GEO_IP_RE, GEO_IP_MESSAGE)
+  @IsString(GEO_IP_MESSAGE)
+  ip: string;
+
+  @Custom(isValidIanaTimezone, BROWSER_TIMEZONE_MESSAGE)
+  @MaxLength(MAX_TIMEZONE_LENGTH, BROWSER_TIMEZONE_MESSAGE)
+  @IsString(BROWSER_TIMEZONE_MESSAGE)
+  timezone: string;
+
+  @Matches(GEO_COUNTRY_CODE_RE, GEO_COUNTRY_CODE_MESSAGE)
+  @IsString(GEO_COUNTRY_CODE_MESSAGE)
+  country_code: string;
+}
 
 // --- persistent browser profiles (Phase 1) -------------------------------------
 //
