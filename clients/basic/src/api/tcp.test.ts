@@ -32,7 +32,7 @@ import type {
   ExclaveSessionStateChange,
 } from "../exclave/session";
 import { ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
-import { isRetryableOp, TcpApi } from "./tcp";
+import { EGRESS_IDENTITY_OPEN_WAIT_MS, isRetryableOp, TcpApi } from "./tcp";
 
 /**
  * `TcpApi` against a fake `ExclaveSession`: the sudo ops, the event plane
@@ -3215,6 +3215,8 @@ describe("TcpApi browser_open egress identity (0.9.18)", () => {
   class FakeIdentityProvider implements EgressIdentityProvider {
     ready: EgressIdentityValue | null = null;
     waitCalls = 0;
+    /** The timeoutMs of the last waitForIdentity call (bounds assertion). */
+    lastTimeoutMs: number | null = null;
     waitImpl: (timeoutMs: number, signal?: AbortSignal) => Promise<EgressIdentityValue | null> =
       () => Promise.resolve(null);
 
@@ -3224,6 +3226,7 @@ describe("TcpApi browser_open egress identity (0.9.18)", () => {
 
     waitForIdentity(timeoutMs: number, signal?: AbortSignal): Promise<EgressIdentityValue | null> {
       this.waitCalls += 1;
+      this.lastTimeoutMs = timeoutMs;
       return this.waitImpl(timeoutMs, signal);
     }
   }
@@ -3278,6 +3281,23 @@ describe("TcpApi browser_open egress identity (0.9.18)", () => {
     expect(await pending).toEqual({ sessionId: "bs_1" });
   });
 
+  test("a partial identity (timezone only, unmapped country) sends only egressTimezone, no warning", async () => {
+    const session = browserSession();
+    const provider = new FakeIdentityProvider();
+    // Unmapped country: the worker resolved a timezone but no locale.
+    provider.ready = { timezone: "Antarctica/McMurdo" };
+    const { api } = makeApi(session, provider);
+
+    const pending = api.browserOpen();
+    const op = session.lastOp();
+    expect(op.params).toEqual({ egressTimezone: "Antarctica/McMurdo" });
+    expect("egressLocale" in (op.params as Record<string, unknown>)).toBe(false);
+    expect(provider.waitCalls).toBe(0);
+    answerOpen(session, "bs_1");
+    // An identity WAS attached (partially), so no fallback warning.
+    expect(await pending).toEqual({ sessionId: "bs_1" });
+  });
+
   test("an in-flight probe wait defers the op, then attaches the resolved identity", async () => {
     const session = browserSession();
     const provider = new FakeIdentityProvider();
@@ -3295,6 +3315,10 @@ describe("TcpApi browser_open egress identity (0.9.18)", () => {
     // The open waits on the in-flight probe: no op has left yet.
     await Bun.sleep(10);
     expect(session.sentOps).toHaveLength(0);
+    // The per-caller bound is the exported 5 s open-wait constant (strictly
+    // above the worker's 4 s total probe budget).
+    expect(provider.lastTimeoutMs).toBe(EGRESS_IDENTITY_OPEN_WAIT_MS);
+    expect(EGRESS_IDENTITY_OPEN_WAIT_MS).toBe(5000);
     release();
     await waitForOp(session);
     const op = session.lastOp();

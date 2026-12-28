@@ -35,16 +35,22 @@
  *
  * Timing (all timers .unref()'d):
  * - total probe budget 4 s across all endpoint attempts (failover inside
- *   the one deadline) — strictly below the 5 s browser_open wait bound;
+ *   the one absolute deadline; the remaining budget is recomputed before
+ *   EVERY stage — dial, TLS handshake, HTTP read — so the stages cannot
+ *   compound past the deadline) — strictly below the 5 s browser_open
+ *   wait bound;
  * - per-attempt dial timeout ~1.5 s, TLS+read bounded by the remaining
  *   budget;
- * - refresh every 30-60 min (base + jitter); on failure a capped exponential
- *   backoff (1 min doubling to a 30 min cap) with jitter.
+ * - refresh every 30-60 min (base + jitter); on failure a capped
+ *   exponential backoff (first retry after 1 min, doubling per
+ *   consecutive failure; base + jitter together capped at 30 min).
  *
  * Lifecycle: start() kicks the initial probe (called from getState(), after
  * the early CLI exits, overlapping the MCP initialize/handshake); stop()
- * clears the timer, destroys any in-flight probe socket and forbids new
- * probes (stdin EOF, self-update execve). In-memory only: no disk cache, no
+ * clears the timer, destroys any in-flight probe socket WITH an explicit
+ * error (so the in-flight dial/TLS/HTTP stage promises settle immediately
+ * instead of hanging until their stage timers fire) and forbids new probes
+ * (stdin EOF, self-update execve). In-memory only: no disk cache, no
  * external config — a process restart is a cold start by design.
  */
 
@@ -53,7 +59,24 @@ import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
 import { EgressGeoJsonDto } from "@muzzle/protocol/browser-dto";
-import { messageOf } from "./utils";
+
+/**
+ * A probe failure with a fixed machine-readable KIND. The kind — never the
+ * underlying message — is what gets logged: stack/TLS/HTTP error messages
+ * and validator issue texts can echo arbitrary peer-controlled content
+ * (and dialer errors name IPs), so none of that may reach the log.
+ */
+class ProbeError extends Error {
+  constructor(readonly kind: string) {
+    super(`egress-identity probe failed: ${kind}`);
+    this.name = "ProbeError";
+  }
+}
+
+/** The log-safe classification of a probe failure (never echoes content). */
+function probeFailureClass(error: unknown): string {
+  return error instanceof ProbeError ? error.kind : "unexpected";
+}
 
 /** One built-in HTTPS geo-JSON endpoint (host + path; port is always 443). */
 export interface GeoEndpoint {
@@ -193,9 +216,9 @@ export interface EgressIdentityWorkerOptions {
   refreshBaseMs?: number;
   /** Refresh jitter range ms (default 30 min -> 30-60 min overall). */
   refreshJitterMs?: number;
-  /** Backoff base ms after a failed probe (default 1 min). */
+  /** Backoff base ms after a failed probe (default 1 min; first retry). */
   backoffBaseMs?: number;
-  /** Backoff cap ms (default 30 min). */
+  /** Backoff cap ms bounding base + jitter together (default 30 min). */
   backoffCapMs?: number;
   /** Total probe budget across ALL endpoint attempts (default 4 s). */
   probeBudgetMs?: number;
@@ -214,7 +237,7 @@ export const PROBE_BODY_CAP_BYTES = 64 * 1024;
 /** Refresh base interval (30 min) + jitter (up to 30 min) = 30-60 min. */
 export const REFRESH_BASE_MS = 30 * 60_000;
 export const REFRESH_JITTER_MS = 30 * 60_000;
-/** Failure backoff: 1 min doubling to a 30 min cap, plus jitter. */
+/** Failure backoff: first retry after 1 min, doubling; base + jitter capped at 30 min. */
 export const BACKOFF_BASE_MS = 60_000;
 export const BACKOFF_CAP_MS = 30 * 60_000;
 
@@ -292,8 +315,11 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
 
   /**
    * Stop the worker: clear the refresh timer, destroy any in-flight probe
-   * socket and forbid new probes. Idempotent. Called on stdin EOF and
-   * before the self-update execve.
+   * socket WITH an explicit error (the in-flight dial/TLS/HTTP stage
+   * promises settle on the resulting error/close events immediately
+   * instead of hanging until their stage timers fire) and forbid new
+   * probes. Idempotent. Called on stdin EOF and before the self-update
+   * execve.
    */
   stop(reason = "stopped"): void {
     if (this.stopped) return;
@@ -304,7 +330,7 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
     }
     for (const sock of this.activeSockets) {
       try {
-        sock.destroy();
+        sock.destroy(new Error("egress-identity worker stopped"));
       } catch {
         // Best-effort: the socket is already broken.
       }
@@ -409,8 +435,13 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
   }
 
   private backoffDelayMs(): number {
-    const base = Math.min(this.backoffBaseMs * 2 ** this.consecutiveFailures, this.backoffCapMs);
-    return base + Math.floor(this.random() * this.backoffBaseMs);
+    // First failure retries after backoffBaseMs (2^0), doubling per
+    // consecutive failure; the cap bounds base + jitter TOGETHER so the
+    // schedule can never exceed backoffCapMs.
+    const exponent = Math.max(0, this.consecutiveFailures - 1);
+    const base = Math.min(this.backoffBaseMs * 2 ** exponent, this.backoffCapMs);
+    const jitter = Math.floor(this.random() * this.backoffBaseMs);
+    return Math.min(base + jitter, this.backoffCapMs);
   }
 
   // -------------------------------------------------------------------------
@@ -418,13 +449,15 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
   // -------------------------------------------------------------------------
 
   private async runProbe(): Promise<void> {
+    // ONE absolute deadline for the whole probe (all endpoints, all
+    // stages). probeEndpoint recomputes the remaining budget before every
+    // stage, so dial + TLS + HTTP cannot compound past it.
     const deadline = this.now() + this.probeBudgetMs;
     for (const endpoint of this.endpoints) {
       if (this.stopped) return;
-      const remaining = deadline - this.now();
-      if (remaining <= 0) break;
+      if (deadline - this.now() <= 0) break;
       try {
-        const geo = await this.probeEndpoint(endpoint, remaining);
+        const geo = await this.probeEndpoint(endpoint, deadline);
         if (this.stopped) return;
         this.applyResolution(geo);
         this.consecutiveFailures = 0;
@@ -432,9 +465,12 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
         return;
       } catch (error) {
         if (this.stopped) return;
-        // Failover to the next endpoint inside the same budget. Log the
-        // error CLASS only — never the IP, never the response body.
-        this.log(`egress-identity: probe attempt failed (${endpoint.host}): ${messageOf(error)}`);
+        // Failover to the next endpoint inside the same deadline. Log the
+        // failure CLASS only — never the IP, never response content, never
+        // stack error text (which can echo peer-controlled data).
+        this.log(
+          `egress-identity: probe attempt failed (${endpoint.host}): ${probeFailureClass(error)}`,
+        );
       }
     }
     if (this.stopped) return;
@@ -481,45 +517,63 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
     );
   }
 
+  /**
+   * One endpoint attempt inside the shared absolute DEADLINE. The remaining
+   * budget is recomputed before EVERY stage (dial, TLS handshake, HTTP
+   * read) — a slow stage can never hand its stale budget to the next one,
+   * so the stages cannot compound past the deadline. Any stage that finds
+   * the budget exhausted fails immediately.
+   */
   private async probeEndpoint(
     endpoint: GeoEndpoint,
-    budgetMs: number,
+    deadline: number,
   ): Promise<{ ip: string; timezone: string; countryCode: string }> {
-    const dialBudget = Math.max(1, Math.min(this.dialTimeoutMs, budgetMs));
-    const sock = await this.dial(endpoint.host, 443, dialBudget);
+    let remaining = deadline - this.now();
+    if (remaining <= 0) throw new ProbeError("budget_exhausted");
+    const dialBudget = Math.max(1, Math.min(this.dialTimeoutMs, remaining));
+    let sock: net.Socket;
+    try {
+      sock = await this.dial(endpoint.host, 443, dialBudget);
+    } catch {
+      // The dialer's own error text names IPs — never propagate it.
+      throw new ProbeError("dial_failed");
+    }
     // A stop() that landed while the dial was in flight must abort the
     // probe here — the socket is not yet registered for the stop() sweep.
     if (this.stopped) {
       try {
-        sock.destroy();
+        sock.destroy(new Error("egress-identity worker stopped"));
       } catch {
         // Best-effort.
       }
-      throw new Error("egress-identity worker stopped");
+      throw new ProbeError("stopped");
     }
     this.activeSockets.add(sock);
     try {
-      const secure = await this.connectTls(sock, endpoint.host, budgetMs);
+      remaining = deadline - this.now();
+      if (remaining <= 0) throw new ProbeError("budget_exhausted");
+      const secure = await this.connectTls(sock, endpoint.host, remaining);
       if (this.stopped) {
         try {
-          secure.destroy();
+          secure.destroy(new Error("egress-identity worker stopped"));
         } catch {
           // Best-effort.
         }
-        throw new Error("egress-identity worker stopped");
+        throw new ProbeError("stopped");
       }
-      const body = await this.httpGetJson(secure, endpoint, budgetMs);
+      remaining = deadline - this.now();
+      if (remaining <= 0) throw new ProbeError("budget_exhausted");
+      const body = await this.httpGetJson(secure, endpoint, remaining);
       let raw: unknown;
       try {
         raw = JSON.parse(body.toString("utf8"));
       } catch {
-        throw new Error("geo response is not valid JSON");
+        throw new ProbeError("bad_json");
       }
       const parsed = EgressGeoJsonDto.validate(raw);
       if (!parsed.ok) {
-        throw new Error(
-          `geo response failed validation: ${parsed.issues[0]?.message ?? "invalid shape"}`,
-        );
+        // The validator's issue text can echo raw input — classify only.
+        throw new ProbeError("dto_invalid");
       }
       return {
         ip: parsed.value.ip,
@@ -539,12 +593,15 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
   /**
    * TLS over the policy-dialed raw socket: SNI + WebPKI hostname
    * verification (rejectUnauthorized stays true; the endpoint HOSTNAME is
-   * verified, never the dialed IP). Bounded by the remaining budget.
+   * verified, never the dialed IP). Bounded by the remaining budget, and
+   * settles on socket close/error as well — a stop() that destroys the
+   * underlying socket aborts the handshake immediately instead of hanging
+   * until the stage timer fires.
    */
   private connectTls(sock: net.Socket, host: string, budgetMs: number): Promise<tls.TLSSocket> {
     return new Promise((resolve, reject) => {
       let settled = false;
-      const fail = (error: Error): void => {
+      const fail = (error: ProbeError): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -553,11 +610,11 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
       const timer = setTimeout(
         () => {
           try {
-            sock.destroy();
+            sock.destroy(new Error("egress-identity TLS handshake timed out"));
           } catch {
             // Best-effort.
           }
-          fail(new Error("TLS handshake timed out"));
+          fail(new ProbeError("tls_timeout"));
         },
         Math.max(1, budgetMs),
       );
@@ -574,9 +631,10 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
         clearTimeout(timer);
         resolve(secure);
       });
-      secure.once("error", (error) =>
-        fail(error instanceof Error ? error : new Error(String(error))),
-      );
+      secure.once("error", () => fail(new ProbeError("tls_failed")));
+      // The underlying socket being destroyed (stop(), peer reset) surfaces
+      // as close — settle immediately rather than waiting out the timer.
+      secure.once("close", () => fail(new ProbeError("tls_closed")));
     });
   }
 
@@ -584,7 +642,10 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
    * Bounded HTTP/1.1 GET over the TLS socket (the artifact-fetch.ts
    * createConnection pattern): NO redirect following (any non-200 fails the
    * attempt), content-type must be JSON, hard body cap. Bounded by the
-   * remaining budget.
+   * remaining budget, and settles on request/response close, abort and
+   * error events as well — a stop() that destroys the underlying socket
+   * aborts the read immediately instead of hanging until the stage timer
+   * fires.
    */
   private httpGetJson(
     secure: tls.TLSSocket,
@@ -593,7 +654,7 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
   ): Promise<Buffer> {
     return new Promise((resolve, reject) => {
       let settled = false;
-      const fail = (error: Error): void => {
+      const fail = (error: ProbeError): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -620,10 +681,7 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
         },
         createConnection: () => secure,
       });
-      const timer = setTimeout(
-        () => fail(new Error("geo HTTP read timed out")),
-        Math.max(1, budgetMs),
-      );
+      const timer = setTimeout(() => fail(new ProbeError("http_timeout")), Math.max(1, budgetMs));
       timer.unref?.();
       req.on("response", (res) => {
         const status = res.statusCode ?? 0;
@@ -631,13 +689,13 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
         // the failover moves to the next endpoint.
         if (status !== 200) {
           res.resume();
-          fail(new Error(`geo endpoint answered HTTP ${status}`));
+          fail(new ProbeError("http_status"));
           return;
         }
         const contentType = res.headers["content-type"];
         if (typeof contentType !== "string" || !contentType.toLowerCase().includes("json")) {
           res.resume();
-          fail(new Error("geo endpoint answered a non-JSON content-type"));
+          fail(new ProbeError("bad_content_type"));
           return;
         }
         const chunks: Buffer[] = [];
@@ -646,7 +704,7 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
           if (settled) return;
           total += chunk.length;
           if (total > this.bodyCapBytes) {
-            fail(new Error("geo response exceeded the body cap"));
+            fail(new ProbeError("body_cap"));
             return;
           }
           chunks.push(chunk);
@@ -657,9 +715,14 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
           clearTimeout(timer);
           resolve(Buffer.concat(chunks));
         });
-        res.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
+        // A response that closes or aborts without ending (peer reset,
+        // stop() destroying the socket) fails the attempt immediately.
+        res.on("aborted", () => fail(new ProbeError("http_aborted")));
+        res.on("close", () => fail(new ProbeError("http_closed")));
+        res.on("error", () => fail(new ProbeError("http_failed")));
       });
-      req.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
+      req.on("error", () => fail(new ProbeError("http_failed")));
+      req.on("close", () => fail(new ProbeError("http_closed")));
       req.end();
     });
   }

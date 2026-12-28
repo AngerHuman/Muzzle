@@ -1746,8 +1746,10 @@ and forward it per session; Camoucat launches with
   `--sudo-gate` early exits, before the stdin read loop), so the initial
   probe overlaps the MCP `initialize` and the tunnel handshake. Stops on
   stdin EOF and inside `tryActivate()` before the self-update `execve`
-  (clear timer + destroy the in-flight probe socket; no probe starts
-  after stop). All timers `.unref()`'d.
+  (clear timer + destroy the in-flight probe socket WITH an explicit
+  error, so the in-flight dial/TLS/HTTP stage settles on the resulting
+  error/close events immediately instead of hanging until its stage
+  timer; no probe starts after stop). All timers `.unref()`'d.
 - **Probe path** (every outbound byte passes the egress gate): the
   `dialTarget` policy dialer with worker-owned `{ allowedPorts: [443] }`
   and a per-attempt dial-timeout override (~1.5 s, not the 10 s default)
@@ -1763,8 +1765,11 @@ and forward it per session; Camoucat launches with
   never typeof checks).
 - **Endpoints**: 2–3 fixed built-in HTTPS geo-JSON endpoints
   (`ipapi.co/json/`, `get.geojs.io/v1/ip/geo.json`, `api.ip.sb/geoip`),
-  tried in order as failover inside ONE shared budget: **total probe
-  budget 4 s < the 5 s `browser_open` wait bound**.
+  tried in order as failover inside ONE absolute deadline: **total probe
+  budget 4 s < the 5 s `browser_open` wait bound**. The remaining budget
+  is recomputed before EVERY stage (dial, TLS handshake, HTTP read), so
+  slow stages cannot compound past the deadline; a stage that finds the
+  budget exhausted fails immediately.
 - **Resolution**: `country_code` → primary BCP-47 locale via a curated
   built-in table (deliberately approximate for multilingual countries —
   CH/BE/CA/IN have no single "correct" locale); the IANA timezone comes
@@ -1776,15 +1781,20 @@ and forward it per session; Camoucat launches with
   value has EVER been resolved). A scheduled refresh failure **never
   downgrades a ready cache** — the last-known value keeps being served.
   The network probe runs on every refresh tick (30–60 min base + jitter;
-  failures back off exponentially, 1 min doubling to a 30 min cap, with
-  jitter) so an egress IP change is detectable; "IP unchanged" skips
+  failures back off exponentially — first retry after 1 min, doubling per
+  consecutive failure, with base + jitter together capped at 30 min) so an
+  egress IP change is detectable; "IP unchanged" skips
   only the country→locale re-map. IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
   is normalized before the comparison.
 - **Privacy**: the raw public IP is never logged, never returned to
   callers and never leaves the exclave process — only the derived
-  locale/timezone do. (Weighed and accepted: the exclave reveals its IP
-  to the probe endpoint at every process start and every refresh, even
-  when no browser session is ever opened.)
+  locale/timezone do. Probe failures are logged by fixed machine-readable
+  CLASS only (`ProbeError.kind`): stack/TLS/HTTP error texts and
+  validator issue messages can echo peer-controlled content (and dialer
+  errors name IPs), so none of that reaches the log. (Weighed and
+  accepted: the exclave reveals its IP to the probe endpoint at every
+  process start and every refresh, even when no browser session is ever
+  opened.)
 
 ### Hybrid `browser_open` (`clients/basic/src/api/tcp.ts`)
 
