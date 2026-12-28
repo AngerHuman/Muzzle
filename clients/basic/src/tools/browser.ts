@@ -116,7 +116,7 @@ export class NavigateDto extends BrowserNavigateFieldsDto {
  * opt-in `includeScreenshot`) plus this surface's sessionId. `url` is
  * deliberately NOT a reload field — the strict unknown-key policy rejects
  * it; the reload re-fetches the CURRENT document. The MCP tool layer applies
- * the same capture defaults as browser_navigate (resolveNavigateSnapshotDefaults
+ * the same capture defaults as browser_navigate (resolveInlineSnapshotDefaults
  * in execute()); the wire contract keeps includeSnapshot opt-in.
  */
 export class ReloadDto extends BrowserReloadFieldsDto {
@@ -133,9 +133,9 @@ export class ReloadDto extends BrowserReloadFieldsDto {
 /**
  * `browser_snapshot` input (0.9.2): the SHARED browser_snapshot contract
  * (@muzzle/protocol/browser-dto BrowserSnapshotFieldsDto - optional `mode`
- * ("full" wire default / "compact" / "interactive") and optional `maxDepth`
- * 1..32) plus this surface's sessionId. 0.9.16: the TOOL layer (execute()
- * below) defaults an omitted mode to "compact" - the shared DTO and the
+ * ("full" wire default / "compact" / "interactive" / 0.9.21 opt-in "diff")
+ * and optional `maxDepth` 1..32) plus this surface's sessionId. 0.9.16: the
+ * TOOL layer (execute() below) defaults an omitted mode to "compact" - the shared DTO and the
  * Hub/Navigator wire contract keep "full" as their default. The compaction
  * runs navigator-side on the already-redacted snapshot, so the client cannot
  * drift from the Hub's op params and the navigator's control-API body.
@@ -160,7 +160,10 @@ export class SnapshotDto extends BrowserSnapshotFieldsDto {
  * plus this surface's sessionId. The companion and mode rules run inside the
  * shared DTO, so a missing/conflicting companion or a mixed single+batch
  * body fails here with the shared message instead of a late Hub/navigator
- * error.
+ * error. 0.9.21: the MCP tool layer resolves the capture defaults in
+ * execute() (resolveInlineSnapshotDefaults — the same compact-snapshot
+ * default browser_navigate/browser_reload use); the shared DTO and the
+ * Hub/Navigator wire contract keep includeSnapshot opt-in.
  */
 export class ActDto extends BrowserActInputDto {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
@@ -333,11 +336,12 @@ function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
 // --- the twelve tools -------------------------------------------------------
 
 /**
- * 0.9.13 client-layer `browser_navigate` snapshot defaults (MCP tool layer
- * only — the Hub/Navigator wire contract keeps `includeSnapshot` opt-in and
- * is untouched). Runs AFTER NavigateDto.validate, so the shared DTO's
- * rejection of `includeSnapshot: false` + `snapshotMode` still fires first.
- * Resolution:
+ * Client-layer inline-snapshot capture defaults (MCP tool layer only — the
+ * Hub/Navigator wire contract keeps `includeSnapshot` opt-in and is
+ * untouched). Shared by browser_navigate (0.9.13), browser_reload (0.9.19)
+ * and browser_act (0.9.21). Runs AFTER the tool's DTO validate, so the shared
+ * DTO's rejection of `includeSnapshot: false` + `snapshotMode` still fires
+ * first. Resolution:
  * - both `includeSnapshot` and `includeScreenshot` omitted (no mode): send
  *   `includeSnapshot: true, snapshotMode: "compact"` — refs arrive in the
  *   same round-trip;
@@ -350,7 +354,7 @@ function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
  * - `snapshotMode` without `includeSnapshot`: normalizeSnapshotCompanion
  *   semantics preserved (`includeSnapshot: true` + the given mode).
  */
-function resolveNavigateSnapshotDefaults(value: {
+function resolveInlineSnapshotDefaults(value: {
   includeSnapshot?: boolean;
   snapshotMode?: BrowserSnapshotMode;
   includeScreenshot?: boolean;
@@ -457,7 +461,7 @@ export class BrowserOpenTool extends Tool {
  * snapshot (`includeSnapshot: true` + `snapshotMode: "compact"`) when the
  * caller omits both `includeSnapshot` and `includeScreenshot` — the
  * Hub/Navigator wire contract keeps `includeSnapshot` opt-in; the default
- * lives only in `resolveNavigateSnapshotDefaults` below (execute()).
+ * lives only in `resolveInlineSnapshotDefaults` below (execute()).
  *
  * Navigator file download support: when the navigation triggers a file
  * download, the result carries a metadata-only `download` descriptor
@@ -490,7 +494,7 @@ export class BrowserNavigateTool extends Tool {
     // resolve the compact default / opt-out / screenshot suppression (an
     // explicit false + mode was already rejected by the DTO).
     const { sessionId, url, waitUntil, includeScreenshot } = validated.value;
-    const { includeSnapshot, snapshotMode } = resolveNavigateSnapshotDefaults(validated.value);
+    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
     const result = await this.api.browserNavigate(sessionId, url, {
       ...(waitUntil !== undefined ? { waitUntil } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
@@ -511,7 +515,7 @@ export class BrowserNavigateTool extends Tool {
  * with not_allowed BEFORE reloading.
  *
  * The options and the MCP capture defaults mirror `browser_navigate`
- * (resolveNavigateSnapshotDefaults): both includeSnapshot/includeScreenshot
+ * (resolveInlineSnapshotDefaults): both includeSnapshot/includeScreenshot
  * omitted -> includeSnapshot: true with snapshotMode "compact"; an explicit
  * includeSnapshot: false opts out; includeScreenshot: true alone suppresses
  * the default snapshot; snapshotMode implies includeSnapshot (an explicit
@@ -547,7 +551,7 @@ export class BrowserReloadTool extends Tool {
     // MCP client layer only — the wire contract keeps includeSnapshot
     // opt-in. An explicit false + mode was already rejected by the DTO.
     const { sessionId, waitUntil, includeScreenshot } = validated.value;
-    const { includeSnapshot, snapshotMode } = resolveNavigateSnapshotDefaults(validated.value);
+    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
     const result = await this.api.browserReload(sessionId, {
       ...(waitUntil !== undefined ? { waitUntil } : {}),
       ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
@@ -580,6 +584,12 @@ export class BrowserReloadTool extends Tool {
  *   disambiguates duplicate controls; drops static text and unnamed
  *   wrappers. A page with zero interactive elements returns an empty
  *   snapshot - fall back to "compact" or "full" to read static content.
+ * - "diff" (0.9.21, opt-in): only the lines changed since the previous
+ *   snapshot in this session; unchanged runs collapse to a
+ *   `- ... [N unchanged lines]` marker, removed lines are never shown (no
+ *   stale refs), an unchanged page answers a short no-changes header, and
+ *   the mode auto-falls back to "compact" on the first capture, after a
+ *   navigation or URL change, or when the diff would not save bytes.
  * Optional `maxDepth` (1..32) caps the emitted tree depth; clipped children
  * are replaced by a `- ... [truncated]` marker line.
  */
@@ -597,6 +607,7 @@ export class BrowserSnapshotTool extends Tool {
     "Refs look like e12 and may carry a frame prefix (f1e12 after navigations; fNeN inside an iframe) — accept the f?eN shape everywhere. " +
     "Prefer this over browser_screenshot for reading page content and finding actionable controls — use browser_screenshot only for visual layout or non-ARIA widgets. " +
     'The default mode is "compact": it fits large pages to the budget (up to ~256 KiB here), truncating the tail with an explicit "- ... [truncated: N lines omitted to fit budget; use browser_snapshot(mode="interactive") or maxDepth to narrow]" marker while always preserving refs and ref-carrying challenge iframes — prefer it over falling back to browser_screenshot. Mode "interactive" keeps only actionable controls plus minimal named context; mode "full" is the verbatim opt-in and stays strict — on large pages it can exceed the size budget and fail with snapshot_too_large. ' +
+    'Mode "diff" (0.9.21, opt-in) returns only the lines changed since the previous snapshot in this session: unchanged runs collapse to \'- ... [N unchanged lines]\', removed lines are never shown (no stale refs), an unchanged page answers a short no-changes header, and it auto-falls back to "compact" on the first capture, after a navigation or URL change, or when the diff would not save bytes. ' +
     "Input values are redacted and cookies never appear; while a filled password is visible in plain text the snapshot is refused with snapshot_blocked_sensitive (hide it or navigate away first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_snapshot.inputSchema;
 
@@ -639,6 +650,16 @@ export class BrowserSnapshotTool extends Tool {
  * action forbids from/to/steps. A click-initiated navigation may still be
  * in flight when urlChanged is read — take a browser_snapshot to observe
  * the result.
+ *
+ * 0.9.21: the MCP capture defaults mirror `browser_navigate` /
+ * `browser_reload` (resolveInlineSnapshotDefaults in execute()) — both
+ * includeSnapshot/includeScreenshot omitted -> includeSnapshot: true with
+ * snapshotMode "compact" (single-action AND batch mode; the navigator
+ * captures once after the final action); an explicit includeSnapshot: false
+ * opts out; includeScreenshot: true alone suppresses the default snapshot;
+ * snapshotMode implies includeSnapshot. The Hub/Navigator wire contract
+ * keeps includeSnapshot opt-in — the defaults live only in this tool's
+ * execute().
  */
 export class BrowserActTool extends Tool {
   name = "browser_act";
@@ -656,31 +677,23 @@ export class BrowserActTool extends Tool {
     "Returns {ok, url, title, urlChanged} plus per-action statuses in batch mode; a stale ref fails fast with act_target_unresolvable (take a fresh browser_snapshot and retry). " +
     "Prefer ref clicks; use click_at only for elements rendered but absent from the aria snapshot (e.g. shadow-DOM challenge widgets) — read its position from a browser_screenshot. " +
     "drag takes from/to endpoint objects, each exactly one of {ref} (preferred) or {x, y} viewport pixels read from a browser_screenshot for canvas/closed shadow-DOM content, plus an optional steps hint (1-64, default 8); drag forbids top-level ref/text/key/x/y and every other action forbids from/to/steps. After a stale ref or a drag timeout, take a fresh browser_snapshot before retrying. " +
-    'includeSnapshot stays opt-in on browser_act (unlike browser_navigate): pass includeSnapshot: true with snapshotMode "interactive" or "compact" (snapshotMode alone implies includeSnapshot) for fresh refs in the same round-trip instead of a separate browser_snapshot call; includeScreenshot: true attaches a bounded inline JPEG for a one-round-trip visual check.';
+    'By default the result includes a compact post-action aria snapshot (includeSnapshot: true with snapshotMode "compact", matching browser_navigate/browser_reload), so fresh refs arrive in the same round-trip instead of a separate browser_snapshot call; opt out with includeSnapshot: false (zero snapshot overhead, e.g. fire-and-forget actions). ' +
+    'includeScreenshot: true alone attaches a bounded inline JPEG for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly. snapshotMode "interactive"/"full"/"diff" selects a different detail level ("diff" returns only the lines changed since the previous snapshot in this session, auto-falling back to "compact"); snapshotMode alone implies includeSnapshot. A capture problem never fails the action — snapshotOmitted carries a reason code.';
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_act.inputSchema;
 
   async execute(input: unknown) {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
-    // snapshot — normalize to includeSnapshot: true so the mode reaches the
-    // capture (an explicit false + mode was already rejected by the DTO).
-    const {
-      sessionId,
-      action,
-      ref,
-      text,
-      key,
-      x,
-      y,
-      from,
-      to,
-      steps,
-      actions,
-      includeSnapshot,
-      snapshotMode,
-      includeScreenshot,
-    } = normalizeSnapshotCompanion(validated.value);
+    // 0.9.7 + 0.9.21: a snapshotMode with includeSnapshot omitted implies the
+    // snapshot (normalizeSnapshotCompanion, applied inside the shared
+    // resolver), then the client-layer capture defaults resolve the compact
+    // default / opt-out / screenshot suppression exactly like
+    // browser_navigate/browser_reload (an explicit false + mode was already
+    // rejected by the DTO). Batch mode resolves the same way — the navigator
+    // captures once after the final action.
+    const { sessionId, action, ref, text, key, x, y, from, to, steps, actions, includeScreenshot } =
+      validated.value;
+    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
     const result = await this.api.browserAct(sessionId, {
       ...(action !== undefined ? { action } : {}),
       ...(ref !== undefined ? { ref } : {}),

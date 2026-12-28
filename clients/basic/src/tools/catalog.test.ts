@@ -631,6 +631,56 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     ).toBe(false);
     expect(ReloadDto.validate({ sessionId: "s1", waitUntil: "networkidle" }).ok).toBe(false);
   });
+
+  test("browser_act schema descriptions document the 0.9.21 compact-snapshot default (shape unchanged)", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.browser_act;
+    const props = contract.inputSchema.properties as unknown as Record<
+      string,
+      { description?: string; enum?: readonly string[] }
+    >;
+    // The advertised wire shape is untouched: same properties, same enums,
+    // same required keys — only the description wording changed.
+    expect(contract.inputSchema.required).toEqual(["sessionId"]);
+    expect(contract.inputSchema.additionalProperties).toBe(false);
+    // Mirror of the navigate assertion: the act snapshotMode enum includes
+    // the 0.9.21 opt-in "diff" mode.
+    expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
+
+    const includeSnapshot = props.includeSnapshot?.description ?? "";
+    expect(includeSnapshot).toContain('snapshotMode "compact"');
+    expect(includeSnapshot).toContain("includeSnapshot: false");
+    expect(includeSnapshot).toContain("includeScreenshot: true");
+    expect(includeSnapshot).toContain("suppresses the default snapshot");
+    expect(includeSnapshot).toContain("snapshotMode alone implies includeSnapshot");
+    // The reason-code list is unchanged.
+    expect(includeSnapshot).toContain("snapshot_too_large");
+    expect(includeSnapshot).toContain("snapshot_capture_failed");
+
+    const snapshotMode = props.snapshotMode?.description ?? "";
+    expect(snapshotMode).toContain('"compact"');
+    expect(snapshotMode).toContain("default");
+    expect(snapshotMode).toContain('"diff"');
+
+    const includeScreenshot = props.includeScreenshot?.description ?? "";
+    expect(includeScreenshot).toContain("suppresses the default compact snapshot");
+    expect(includeScreenshot).toContain("includeSnapshot: true");
+
+    // The contract note pins the default to the client layer (the DTO and
+    // the Hub/Navigator wire contract keep includeSnapshot opt-in).
+    expect(contract.note).toContain("client layer");
+    expect(contract.note).toContain("opt-in");
+
+    // The DTO still enforces the companion rule: false + mode is rejected.
+    expect(
+      ActDto.validate({
+        sessionId: "s1",
+        action: "click",
+        ref: "e12",
+        includeSnapshot: false,
+        snapshotMode: "compact",
+      }).ok,
+    ).toBe(false);
+  });
 });
 
 // --- 0.9.18 egress identity: the agent-facing browser_open schema is unchanged ---

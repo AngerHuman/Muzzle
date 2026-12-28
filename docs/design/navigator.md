@@ -805,7 +805,16 @@ backward-compatible). Items after a fail-fast stop are not executed ·
 `browser.act` also accepts opt-in `includeSnapshot: true` (default false) in
 both modes — the bounded post-op snapshot rides in the result
 (`snapshotOmitted` with a reason code when it cannot be captured; never a
-failure of the action itself).
+failure of the action itself). 0.9.21: the MCP client layer
+(`clients/basic` `browser_act` tool) now defaults `includeSnapshot` to true
+with `snapshotMode: "compact"` when the caller omits both `includeSnapshot`
+and `includeScreenshot` (single-action AND batch mode — the navigator
+captures once after the final action), matching `browser_navigate` /
+`browser_reload`; opt out with `includeSnapshot: false` (zero snapshot
+overhead), `includeScreenshot: true` alone suppresses the default snapshot,
+and `snapshotMode: "diff"` is the 0.9.21 opt-in detail level. The Hub/
+Navigator wire contract keeps `includeSnapshot` opt-in — the default lives
+only in the tool's `execute()`.
 Native browser-UI inputs are refused FAST with structured codes instead of
 wedging for the full action timeout (round-3 findings E02/E04/E23):
 `press` with a browser-chrome shortcut (new/close tab or window, tab
@@ -921,11 +930,20 @@ optional at the schema level and the mode rule runs in the shared DTO.
 `browser_fill_secret`'s `ref` is optional but
 requires `field` when present; without `ref` the fill targets the page's login
 form generically. `waitUntil` is `"load"` (default) or `"domcontentloaded"`;
-`includeSnapshot` is opt-in (default false) on `browser_navigate` and
-`browser_act` (flipping the default to true was evaluated for 0.9.7 and
-deferred); when the capture fails or exceeds the ops frame budget the result
-carries `snapshotOmitted` with a structured reason code instead of failing
-the op. 0.9.2: both also accept optional `snapshotMode` (`"full"` default /
+`includeSnapshot` is opt-in (default false) on the `browser_navigate` and
+`browser_act` WIRE contract (flipping the default to true was evaluated for
+0.9.7 and deferred); when the capture fails or exceeds the ops frame budget
+the result carries `snapshotOmitted` with a structured reason code instead
+of failing the op. 0.9.13/0.9.19/0.9.21: the MCP client layer
+(`clients/basic`) nevertheless defaults the TOOLS to a compact inline
+snapshot — `browser_navigate` (0.9.13), `browser_reload` (0.9.19) and
+`browser_act` (0.9.21) each resolve `includeSnapshot: true` with
+`snapshotMode: "compact"` in the tool's `execute()` when the caller omits
+both capture flags (opt-out `includeSnapshot: false`; `includeScreenshot:
+true` alone suppresses the default; `snapshotMode` alone implies
+`includeSnapshot`; 0.9.21 also adds the opt-in `"diff"` mode) — the Hub/
+Navigator wire contract stays opt-in and is untouched. 0.9.2: both also
+accept optional `snapshotMode` (`"full"` default /
 `"compact"` / `"interactive"`) which compacts the included capture
 navigator-side; 0.9.7 relaxed the companion rule — a `snapshotMode` with
 `includeSnapshot` OMITTED implies the snapshot (every DTO surface normalizes
