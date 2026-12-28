@@ -2708,6 +2708,111 @@ test("profile: a saved profile restores the session cookie on reopen (Phase 1)",
 });
 
 // ---------------------------------------------------------------------------
+// 0.9.22 regression: localStorage (LSNG) loss on a zero-wait persistent-
+// profile close. Cookie + localStorage + IndexedDB must ALL survive an
+// immediate browser.close -> browser.open(profile) round-trip.
+// ---------------------------------------------------------------------------
+
+test("profile: cookie, localStorage and IndexedDB survive a zero-wait close/reopen", async () => {
+  const profileName = "e2e-persistent-storage";
+  // Best-effort cleanup of a profile left behind by an interrupted previous
+  // run (not_found is fine) so the first open below is always a fresh create.
+  await callOp(ctx.conn, "browser.profile.delete", { profile: profileName });
+
+  // --- Session one: open with the profile, write all three stores, close
+  // with ZERO wait after the writes (the 0.9.21 regression shape: the LSNG
+  // flush must not depend on idle time before the close). ---
+  const open1 = await callOp(ctx.conn, "browser.open", { profile: profileName });
+  ctx.opResponses.push(open1.raw);
+  expect(open1.ok).toBe(true);
+  expect(open1.result?.profileStatus).toBe("created");
+  const session1 = open1.result?.sessionId as string;
+  writeGrant(session1, open1.result?.grant);
+  await waitForTunnelReady(session1, 90_000);
+
+  const nav1 = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: session1,
+    url: "https://login.poc.test/profile-probe",
+  });
+  ctx.opResponses.push(nav1.raw);
+  expect(nav1.ok).toBe(true);
+
+  // Wait (bounded) only for the page's OWN writes to complete — the probe
+  // page renders "probe-writes: done" once the IndexedDB transaction has
+  // committed. No artificial settle: the close below is issued immediately
+  // after the writes land, which is exactly the regression window.
+  await waitFor(
+    async () => {
+      const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
+      return String(snap.result?.snapshot ?? "").includes("probe-writes: done");
+    },
+    30_000,
+    "probe page writes",
+  );
+
+  // Sanity: on the first visit every store reads ABSENT (the page renders
+  // the pre-write read; nothing has been restored yet).
+  const snap1 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
+  ctx.opResponses.push(snap1.raw);
+  const text1 = String(snap1.result?.snapshot ?? "");
+  expect(text1).toContain("cookie-probe: absent");
+  expect(text1).toContain("ls-probe: absent");
+  expect(text1).toContain("idb-probe: absent");
+
+  // Zero-wait close: no sleep between the writes and the close.
+  const close1 = await callOp(ctx.conn, "browser.close", { sessionId: session1 });
+  ctx.opResponses.push(close1.raw);
+  expect(close1.ok).toBe(true);
+  expect(close1.result?.profileSaved).toBe(true);
+  removeGrant(session1);
+  await waitForTunnelDown(session1, 60_000);
+
+  // --- Session two: reopen the same profile — all three stores must
+  // restore from the saved profile, not from a fresh write. ---
+  const open2 = await callOp(ctx.conn, "browser.open", { profile: profileName });
+  ctx.opResponses.push(open2.raw);
+  expect(open2.ok).toBe(true);
+  expect(open2.result?.profileStatus).toBe("restored");
+  const session2 = open2.result?.sessionId as string;
+  writeGrant(session2, open2.result?.grant);
+  await waitForTunnelReady(session2, 90_000);
+
+  const nav2 = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: session2,
+    url: "https://login.poc.test/profile-probe",
+  });
+  ctx.opResponses.push(nav2.raw);
+  expect(nav2.ok).toBe(true);
+  // The read-back renders asynchronously (IndexedDB); wait for the page's
+  // write cycle to finish before asserting the rendered state.
+  await waitFor(
+    async () => {
+      const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
+      return String(snap.result?.snapshot ?? "").includes("probe-writes: done");
+    },
+    30_000,
+    "probe page read-back",
+  );
+  const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
+  ctx.opResponses.push(snap2.raw);
+  const text2 = String(snap2.result?.snapshot ?? "");
+  expect(text2).toContain("cookie-probe: present");
+  expect(text2).toContain("ls-probe: present");
+  expect(text2).toContain("idb-probe: present");
+
+  const close2 = await callOp(ctx.conn, "browser.close", { sessionId: session2 });
+  ctx.opResponses.push(close2.raw);
+  expect(close2.ok).toBe(true);
+  removeGrant(session2);
+  await waitForTunnelDown(session2, 60_000);
+
+  // Leave no profile behind for the next run.
+  const del = await callOp(ctx.conn, "browser.profile.delete", { profile: profileName });
+  ctx.opResponses.push(del.raw);
+  expect(del.ok).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
 // 0.9.2 compact interactive-only snapshot mode (live, through the full
 // agent->Hub->navigator contour): modes stay actionable, smaller and
 // redaction-safe; snapshotMode rides includeSnapshot on navigate.

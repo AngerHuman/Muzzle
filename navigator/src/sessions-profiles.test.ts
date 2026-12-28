@@ -23,6 +23,7 @@ import {
   HUMANIZE_SETTINGS,
   NavigatorError,
   setProfileFlushGraceMsForTest,
+  setProfilePostUnloadSettleMsForTest,
 } from "./sessions";
 
 // ---------------------------------------------------------------------------
@@ -130,6 +131,9 @@ beforeEach(() => {
   // save-path close past the test timeout; existing tests run with the grace
   // disabled and the dedicated grace tests set their own short override.
   setProfileFlushGraceMsForTest(0);
+  // Same for the 0.9.22 post-unload settle (6 s production): disabled here,
+  // the dedicated settle tests set their own short override.
+  setProfilePostUnloadSettleMsForTest(0);
 });
 
 afterEach(async () => {
@@ -137,6 +141,7 @@ afterEach(async () => {
   configureBrowserLaunch({});
   useService(defaultService);
   setProfileFlushGraceMsForTest(null);
+  setProfilePostUnloadSettleMsForTest(null);
   rmSync(profilesDir, { recursive: true, force: true });
 });
 
@@ -161,13 +166,25 @@ interface FakeControls {
   failContextClose?: boolean;
   /** Files the fake "browser" writes into the user_data_dir at launch. */
   writeOnLaunch?: (userDataDir: string) => void;
+  /** URLs the fake pages were navigated to (0.9.22 flush seam). */
+  pageGotos?: string[];
+  /** Ordered teardown events ("page.goto" / "context.close") for order asserts. */
+  events?: string[];
+  /** When true, the fake page's goto() rejects (fail-safe seam). */
+  failPageGoto?: boolean;
+  /** When true, the fake page's goto() never resolves (wedged-page seam). */
+  wedgePageGoto?: boolean;
+  /** Delay before the fake page's goto() resolves (mid-flush revocation seam). */
+  pageGotoDelayMs?: number;
+  /** When true, the fake context reports NO open pages (no-pages seam). */
+  noPages?: boolean;
 }
 
 interface CapturedLaunch {
   options: CamoucatLaunchOptions | null;
 }
 
-function makeFakePage(): Page {
+function makeFakePage(controls: FakeControls): Page {
   return {
     frames: () => [
       {
@@ -182,15 +199,31 @@ function makeFakePage(): Page {
     setViewportSize: async () => {},
     url: () => "https://example.com/",
     title: async () => "Fake",
+    goto: async (url: string) => {
+      controls.pageGotos?.push(url);
+      controls.events?.push("page.goto");
+      if (controls.failPageGoto === true) {
+        throw new Error("fake page goto failure");
+      }
+      if (controls.pageGotoDelayMs !== undefined) {
+        await sleep(controls.pageGotoDelayMs);
+      }
+      if (controls.wedgePageGoto === true) {
+        // Never resolves — the flush's total bound must fire.
+        await new Promise(() => {});
+      }
+      return null;
+    },
   } as unknown as Page;
 }
 
 function makeFakeContext(controls: FakeControls): BrowserContext {
-  const page = makeFakePage();
+  const page = makeFakePage(controls);
   return {
     newPage: async () => page,
-    pages: () => [page],
+    pages: () => (controls.noPages === true ? [] : [page]),
     close: async () => {
+      controls.events?.push("context.close");
       if (controls.failContextClose === true) {
         throw new Error("fake context close failure");
       }
@@ -764,10 +797,26 @@ describe("profile flush grace before context close (round-4 finding 1)", () => {
     expect(Date.now() - started).toBeLessThan(2_500);
   });
 
-  test("SpeedUp Phase 2: a close after idle past the grace sleeps nothing (idle-aware flush)", async () => {
-    // The flush cadence runs from the last WRITE, so idle time since the
-    // last profile-mutating op already counts toward the window: a session
-    // that has been idle longer than the grace closes without any sleep.
+  test("SpeedUp Phase 2: a close after idle past the grace sleeps nothing when NO pages are open (idle-aware flush)", async () => {
+    // Round-4 idle-aware grace, no-pages case: with no page to unload, no
+    // page-JS write is possible, so the wait window stays measured from
+    // lastMutationAt and idle time already counts toward it.
+    setProfileFlushGraceMsForTest(400);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false, noPages: true };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    // Idle past the grace window (no mutating ops in between).
+    await sleep(450);
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(Date.now() - started).toBeLessThan(300);
+  });
+
+  test("0.9.22: with pages open, idle before the close does NOT skip the wait (measured from the unload)", async () => {
+    // Page-JS writes are invisible to lastMutationAt, so once the pages
+    // are flushed to about:blank the single wait window is measured from
+    // the unload (flushCompletedAt) — prior idle does not count toward it.
     setProfileFlushGraceMsForTest(400);
     const controls: FakeControls = { browserClosed: false, contextClosed: false };
     captureLaunch(controls);
@@ -777,7 +826,9 @@ describe("profile flush grace before context close (round-4 finding 1)", () => {
     const started = Date.now();
     const result = await closeSession("bs_profile-test-1", { saveProfile: true });
     expect(result.profileSaved).toBe(true);
-    expect(Date.now() - started).toBeLessThan(300);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(350);
+    expect(elapsed).toBeLessThan(2_000);
   });
 
   test("SpeedUp Phase 2: an immediate close after open still sleeps the remaining grace", async () => {
@@ -793,11 +844,12 @@ describe("profile flush grace before context close (round-4 finding 1)", () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(350);
   });
 
-  test("SpeedUp Phase 2: a close after partial idle sleeps only the remaining grace", async () => {
-    // Half the grace window has already elapsed since the last mutation, so
+  test("SpeedUp Phase 2: a close after partial idle sleeps only the remaining grace when NO pages are open", async () => {
+    // No-pages case: the window stays measured from lastMutationAt, so
+    // half the grace window having elapsed since the last mutation means
     // only the remainder is slept.
     setProfileFlushGraceMsForTest(600);
-    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    const controls: FakeControls = { browserClosed: false, contextClosed: false, noPages: true };
     captureLaunch(controls);
     await openSession(openInput({ profileId: PROFILE_ID }));
     await sleep(400);
@@ -894,5 +946,242 @@ describe("profile revocation refuses a late commit (round-4 finding 3)", () => {
     const result = await closeSession("bs_profile-test-1", { saveProfile: true });
     expect(result.profileSaved).toBe(true);
     expect(fs.existsSync(join(savedProfileDir(), "profile", "prefs.js"))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.22: the about:blank page flush + post-unload settle before a
+// persistent profile save (localStorage/LSNG regression fix)
+// ---------------------------------------------------------------------------
+
+describe("page flush before persistent profile save (0.9.22 LSNG fix)", () => {
+  test("the clean save path flushes open pages to about:blank BEFORE the context close", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+      events: [],
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(controls.pageGotos).toEqual(["about:blank"]);
+    // Order: the flush navigation happens before context.close().
+    expect(controls.events).toEqual(["page.goto", "context.close"]);
+  });
+
+  test("a forced close (saveProfile:false) skips the flush", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: false });
+    expect(result.profileSaved).toBe(false);
+    expect(controls.pageGotos).toEqual([]);
+  });
+
+  test("an immediate revoke skips the flush", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { immediateRevoke: true });
+    expect(result.profileSaved).toBe(false);
+    expect(controls.pageGotos).toEqual([]);
+  });
+
+  test("an absent saveProfile flag skips the flush (fail closed)", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1");
+    expect(result.profileSaved).toBe(false);
+    expect(controls.pageGotos).toEqual([]);
+  });
+
+  test("an ephemeral session (no profile) skips the flush", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+    };
+    captureLaunch(controls);
+    await openSession(openInput());
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(false);
+    expect(controls.pageGotos).toEqual([]);
+  });
+
+  test("a revoked profile skips the flush", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    // The Hub revokes the profile before the close (cascade / explicit
+    // delete) — the flush is skipped and the commit is refused either way.
+    deleteSavedProfile(PROFILE_ID);
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(false);
+    expect(controls.pageGotos).toEqual([]);
+  });
+
+  test("a failing page goto is swallowed and the save still commits (fail-safe)", async () => {
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+      failPageGoto: true,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    expect(result.profileSaved).toBe(true);
+    expect(controls.contextClosed).toBe(true);
+  });
+
+  test("a wedged page goto cannot wedge the close (bounded total flush)", async () => {
+    // The fake page's goto never resolves; the flush's total bound
+    // (PROFILE_FLUSH_PAGES_TOTAL_TIMEOUT_MS, 3 s) must fire and the close
+    // must still complete and commit.
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+      wedgePageGoto: true,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    const elapsed = Date.now() - started;
+    expect(result.profileSaved).toBe(true);
+    expect(controls.contextClosed).toBe(true);
+    // The 3 s total bound fired; nothing wedged past it (generous margin
+    // for CI scheduling noise).
+    expect(elapsed).toBeGreaterThanOrEqual(2_500);
+    expect(elapsed).toBeLessThan(10_000);
+  }, 20_000);
+
+  test("0.9.22 review: a zero-wait save close sleeps ONE bounded window, never two", async () => {
+    // Both seams set: the merged window is max(grace, settle) measured
+    // from the unload — ONE sleep of ~500 ms, not grace + settle
+    // sequentially (~1000 ms), which is the double-sleep regression this
+    // test pins.
+    setProfileFlushGraceMsForTest(500);
+    setProfilePostUnloadSettleMsForTest(500);
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: true });
+    const elapsed = Date.now() - started;
+    expect(result.profileSaved).toBe(true);
+    expect(controls.contextClosed).toBe(true);
+    expect(elapsed).toBeGreaterThanOrEqual(450);
+    expect(elapsed).toBeLessThan(900);
+  });
+
+  test("0.9.22 review: a revocation landing during the flush skips the wait and the commit", async () => {
+    // The Hub revokes the profile while the about:blank flush is in flight
+    // (slow fake goto). The revocation re-check immediately before the
+    // wait must skip the 5 s window, and the commit must be refused — no
+    // resurrection of the deleted bytes.
+    setProfileFlushGraceMsForTest(5_000);
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      pageGotos: [],
+      pageGotoDelayMs: 300,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const closing = closeSession("bs_profile-test-1", { saveProfile: true });
+    await sleep(100); // mid-flush (the goto takes 300 ms), before the wait re-check
+    expect(deleteSavedProfile(PROFILE_ID)).toBe(false); // no saved bytes yet; tombstones the id
+    const result = await closing;
+    expect(result.profileSaved).toBe(false);
+    // The flush ran, but the 5 s wait was skipped after the re-check.
+    expect(controls.pageGotos).toEqual(["about:blank"]);
+    expect(Date.now() - started).toBeLessThan(2_500);
+    expect(fs.existsSync(savedProfileDir())).toBe(false);
+    expect(fs.existsSync(stagingDir("bs_profile-test-1"))).toBe(false);
+  });
+
+  test("the clean save path sleeps the single wait window BEFORE closing the context", async () => {
+    setProfilePostUnloadSettleMsForTest(400);
+    const controls: FakeControls = {
+      browserClosed: false,
+      contextClosed: false,
+      writeOnLaunch: (dir) => {
+        fs.writeFileSync(join(dir, "prefs.js"), "// fake profile data");
+      },
+    };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const closing = closeSession("bs_profile-test-1", { saveProfile: true });
+    // Mid-settle the context must still be open (the cadence flush is
+    // landing in the staging dir), and the close must not have completed.
+    await sleep(150);
+    expect(controls.contextClosed).toBe(false);
+    const result = await closing;
+    expect(result.profileSaved).toBe(true);
+    expect(controls.contextClosed).toBe(true);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+  });
+
+  test("a forced close (saveProfile:false) does not sleep the wait window", async () => {
+    setProfilePostUnloadSettleMsForTest(5_000);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { saveProfile: false });
+    expect(result.profileSaved).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_500);
+  });
+
+  test("an immediate revoke does not sleep the wait window", async () => {
+    setProfilePostUnloadSettleMsForTest(5_000);
+    const controls: FakeControls = { browserClosed: false, contextClosed: false };
+    captureLaunch(controls);
+    await openSession(openInput({ profileId: PROFILE_ID }));
+    const started = Date.now();
+    const result = await closeSession("bs_profile-test-1", { immediateRevoke: true });
+    expect(result.profileSaved).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_500);
   });
 });

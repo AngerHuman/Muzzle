@@ -33,6 +33,7 @@ import {
   NavigatorError,
   screenshotBase64Limit,
   setProfileFlushGraceMsForTest,
+  setProfilePostUnloadSettleMsForTest,
   snapshotByteLimit,
   UnknownSessionError,
 } from "./sessions";
@@ -1039,6 +1040,8 @@ describe("closeSession(saveProfile) racing killAll and a duplicate close", () =>
     // The production flush grace (6 s) would stall the save-path close past
     // the test timeout; the race under test is the commit, not the grace.
     setProfileFlushGraceMsForTest(0);
+    // Same for the 0.9.22 post-unload settle (6 s production).
+    setProfilePostUnloadSettleMsForTest(0);
   });
 
   afterEach(async () => {
@@ -1047,6 +1050,7 @@ describe("closeSession(saveProfile) racing killAll and a duplicate close", () =>
     await killAll().catch(() => {});
     useService(defaultService);
     setProfileFlushGraceMsForTest(null);
+    setProfilePostUnloadSettleMsForTest(null);
     rmSync(profilesDir, { recursive: true, force: true });
   });
 
@@ -3972,12 +3976,14 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
     });
     useService(new SessionService({ egressIngress: ingress, artifactStore, profileStore: store }));
     setProfileFlushGraceMsForTest(0);
+    setProfilePostUnloadSettleMsForTest(0);
   });
 
   afterEach(async () => {
     await killAll().catch(() => {});
     useService(defaultService);
     setProfileFlushGraceMsForTest(null);
+    setProfilePostUnloadSettleMsForTest(null);
     rmSync(profilesDir, { recursive: true, force: true });
   });
 
