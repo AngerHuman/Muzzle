@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.9.21](https://github.com/AngerHuman/Muzzle/compare/v0.9.20...v0.9.21) (2026-12-28)
+
+
+### Bug Fixes
+
+* **browser:** add opt-in diff snapshot mode with per-session baseline and compact fallback ([fd690ad](https://github.com/AngerHuman/Muzzle/commit/fd690ad89ab3a7f81fe26765a80c9d564543d7bb))
+* **client:** default browser_act includeSnapshot to true with compact mode ([f7491be](https://github.com/AngerHuman/Muzzle/commit/f7491bea0ef23343c725c172bde8012948a76d15))
+* **console:** make Exclaves heading selector exact in console smoke ([6469b5d](https://github.com/AngerHuman/Muzzle/commit/6469b5dbd19067a4375e551063d323473bb18352))
+* **navigator:** fuse snapshot cycle pre-capture evaluate and fast-path clean pages ([439cbd8](https://github.com/AngerHuman/Muzzle/commit/439cbd8f1eb651e903a4eeb1cb571f79fe85d07a))
+* **navigator:** fuse snapshot cycle, add opt-in diff snapshots and default browser_act includeSnapshot (0.9.21) ([c60bb39](https://github.com/AngerHuman/Muzzle/commit/c60bb397de82066bfaa24623585bf2e33059507e))
+
 ## [0.9.20](https://github.com/AngerHuman/Muzzle/compare/v0.9.19...v0.9.20) (2026-12-28)
 
 
