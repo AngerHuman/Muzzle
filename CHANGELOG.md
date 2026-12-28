@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.9.18](https://github.com/AngerHuman/Muzzle/compare/v0.9.17...v0.9.18) (2026-12-28)
+
+
+### Bug Fixes
+
+* **browser:** bound probe stages by one absolute deadline, harden worker teardown and logging ([19be31b](https://github.com/AngerHuman/Muzzle/commit/19be31b9f7f10ca9c6b36bd6985281fa0c9d6a71))
+* **browser:** resolve egress locale/timezone per session (exclave worker + fallback notice) ([488f298](https://github.com/AngerHuman/Muzzle/commit/488f298f4a81652b2f78e08887cd67009e213715))
+* **browser:** resolve egress locale/timezone per session (exclave worker + fallback notice) ([d49a330](https://github.com/AngerHuman/Muzzle/commit/d49a3308c1e362bc0cec15ec3c3727c2e30aeffd))
+
 ## [0.9.17](https://github.com/AngerHuman/Muzzle/compare/v0.9.16...v0.9.17) (2026-12-27)
 
 
