@@ -93,6 +93,9 @@ class MockApi extends Api {
   async browserNavigate(): Promise<never> {
     throw new Error("muzzle: not wired");
   }
+  async browserReload(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
   async browserSnapshot(): Promise<never> {
     throw new Error("muzzle: not wired");
   }

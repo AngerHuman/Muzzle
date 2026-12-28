@@ -1,7 +1,7 @@
 /**
  * Browser feature: agent-facing browser ops on the exclave ops plane.
  *
- * Action-only surface: open / navigate / snapshot / act / fill_secret /
+ * Action-only surface: open / navigate / reload / snapshot / act / fill_secret /
  * screenshot / close. No raw cookies, no CDP, no evaluate, no network
  * interception, no file://, no arbitrary browser commands — the navigator API
  * itself only accepts this whitelist, and the Hub re-checks policy
@@ -49,6 +49,7 @@ import {
   NavigateParamsDto,
   OpenParamsDto,
   ProfilesListParamsDto,
+  ReloadParamsDto,
   SessionParamsDto,
   SnapshotParamsDto,
 } from "./ops-validation";
@@ -107,6 +108,11 @@ type BrowserErrorCode =
   | "act_native_shortcut"
   | "act_native_control"
   | "act_target_unresolvable"
+  | "drag_out_of_viewport"
+  | "drag_timeout"
+  | "drag_failed"
+  | "reload_timeout"
+  | "reload_failed"
   | "fill_cross_origin_target"
   | "fill_target_unresolvable"
   | "upstream_unavailable"
@@ -311,6 +317,7 @@ function buildDisabledMethods(service: BrowserService | null): Record<BrowserMet
   return {
     "browser.open": disabled,
     "browser.navigate": disabled,
+    "browser.reload": disabled,
     "browser.snapshot": disabled,
     "browser.act": disabled,
     "browser.fill_secret": disabled,
@@ -528,6 +535,117 @@ function buildMethods(
       }
     },
 
+    "browser.reload": async (_db, ctx) => {
+      // 0.9.19: reload the session's CURRENT page (page.reload navigator-
+      // side) — a separate op from browser.navigate with NO url field (the
+      // shared BrowserReloadFieldsDto is STRICT: a url key answers
+      // bad_request). The pre-reload current-document policy (a non-HTTPS
+      // document — about:blank, about:srcdoc, data:, file:, http — is
+      // refused with not_allowed BEFORE the reload) is enforced navigator-
+      // side, which knows the live URL; the Hub re-checks the FINAL URL
+      // after the reload/redirects below, mirroring browser.navigate.
+      const params = ReloadParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      // 0.9.7 companion normalization, same as navigate/act: a snapshotMode
+      // with includeSnapshot omitted implies the snapshot (an explicit
+      // false + mode was rejected by the shared DTO above).
+      const { sessionId, waitUntil, includeSnapshot, snapshotMode, includeScreenshot } =
+        normalizeSnapshotCompanion(params.value);
+      const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
+      if (!gate.ok) return gate.outcome;
+      // Navigator file download support: same direct-media gate as navigate —
+      // a client without the capability cannot fetch the bytes, so a download
+      // descriptor in the answer fails the op explicitly.
+      const directMedia =
+        ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
+      try {
+        const result = await service.navigator.reload(sessionId, {
+          ...(waitUntil !== undefined ? { waitUntil } : {}),
+          ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+          ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+          ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+          signal: ctx.signal,
+        });
+        // The final URL after the reload/redirects must be a well-formed
+        // HTTPS URL — the same fail-closed post-check browser.navigate runs
+        // (a reload can land on a redirected non-HTTPS target). A non-HTTPS
+        // or unparseable final URL CLEARS the cached host (no fallback that
+        // would fail open).
+        const finalHost = urlHost(result.url);
+        if (finalHost === null) {
+          service.touch(gate.session, null);
+          return sendErr(ctx.conn, ctx.opId, "not_allowed", {
+            reason: "final_url_not_https",
+          });
+        }
+        service.recordNavigation(gate.session, finalHost);
+        if (result.download !== undefined && !directMedia) {
+          return sendErr(ctx.conn, ctx.opId, "download_unsupported");
+        }
+        // NavigateResult-shaped pass-through, same fields as browser.navigate.
+        const outcome = sendOk(ctx.conn, ctx.opId, {
+          url: result.url,
+          title: result.title,
+          challenge: result.challenge,
+          ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          ...(result.snapshotOmitted !== undefined
+            ? { snapshotOmitted: result.snapshotOmitted }
+            : {}),
+          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
+          ...(result.screenshotOmitted !== undefined
+            ? { screenshotOmitted: result.screenshotOmitted }
+            : {}),
+          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+          // Navigator file download support: metadata-only descriptor (never
+          // bytes) for direct-media clients.
+          ...(result.download !== undefined ? { download: result.download } : {}),
+        });
+        // 0.9.13: when a snapshot/screenshot capture was requested or rode
+        // the result, attach the metadata-only observation so the audit row
+        // records safe result telemetry — never snapshot text or imageBase64.
+        const snapshotRequested = includeSnapshot === true;
+        const screenshotRequested = includeScreenshot === true;
+        const hasSnapshotResult =
+          result.snapshot !== undefined || result.snapshotOmitted !== undefined;
+        const hasScreenshotResult =
+          result.screenshot !== undefined ||
+          result.screenshotOmitted !== undefined ||
+          result.screenshotUnchanged === true;
+        if (snapshotRequested || screenshotRequested || hasSnapshotResult || hasScreenshotResult) {
+          outcome.audit = new BrowserResultObservation(
+            snapshotRequested || hasSnapshotResult
+              ? {
+                  attached: result.snapshot !== undefined,
+                  ...(result.snapshot !== undefined
+                    ? { bytes: Buffer.byteLength(result.snapshot, "utf8") }
+                    : {}),
+                  ...(result.snapshotOmitted !== undefined
+                    ? { omitted: result.snapshotOmitted }
+                    : {}),
+                  ...(snapshotRequested ? { modeEffective: snapshotMode ?? "full" } : {}),
+                  delivery: "inline",
+                }
+              : undefined,
+            screenshotRequested || hasScreenshotResult
+              ? {
+                  attached: result.screenshot !== undefined,
+                  ...(result.screenshot !== undefined ? { bytes: result.screenshot.bytes } : {}),
+                  ...(result.screenshotOmitted !== undefined
+                    ? { omitted: result.screenshotOmitted }
+                    : {}),
+                  ...(result.screenshotUnchanged === true ? { unchanged: true } : {}),
+                  delivery: "inline",
+                }
+              : undefined,
+          );
+        }
+        return outcome;
+      } catch (error) {
+        return failOp(ctx, gate.session, error);
+      }
+    },
+
     "browser.snapshot": async (_db, ctx) => {
       const params = SnapshotParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
@@ -585,6 +703,9 @@ function buildMethods(
         key,
         x,
         y,
+        from,
+        to,
+        steps,
         actions,
         includeSnapshot,
         snapshotMode,
@@ -601,11 +722,13 @@ function buildMethods(
         // click_at coordinates are viewport pixels, not sensitive content —
         // they ride the op params to the navigator like ref/text/key do.
         // The audit row records metadata only (sessionId + action name via
-        // actSnapshotAuditParams): coordinates, text, key and ref never
-        // reach a log row.
+        // actSnapshotAuditParams): coordinates, text, key, ref and the 0.9.19
+        // drag from/to/steps never reach a log row.
         // SpeedUp Phase 2: a batched actions[] rides the same op (one
         // round-trip for many actions); includeSnapshot is opt-in; 0.9.3:
-        // includeScreenshot requests the bounded inline JPEG.
+        // includeScreenshot requests the bounded inline JPEG. 0.9.19: the
+        // drag action's from/to endpoints and optional steps hint ride the
+        // same body (validated by the shared DTO above).
         const result = await service.navigator.act(
           sessionId,
           {
@@ -615,6 +738,9 @@ function buildMethods(
             ...(key !== undefined ? { key } : {}),
             ...(x !== undefined ? { x } : {}),
             ...(y !== undefined ? { y } : {}),
+            ...(from !== undefined ? { from } : {}),
+            ...(to !== undefined ? { to } : {}),
+            ...(steps !== undefined ? { steps } : {}),
             ...(actions !== undefined ? { actions } : {}),
             ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
             ...(snapshotMode !== undefined ? { snapshotMode } : {}),

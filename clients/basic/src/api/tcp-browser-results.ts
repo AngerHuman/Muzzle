@@ -1,4 +1,5 @@
 import {
+  BROWSER_ACT_ACTIONS,
   BROWSER_PROFILE_NAME_RE,
   BROWSER_PROFILE_STATUSES,
   type BrowserProfileStatus,
@@ -299,6 +300,26 @@ class BrowserNavigateResultDto extends Validator {
 export function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
   const parsed = BrowserNavigateResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("navigate", parsed.issues);
+  return navigateShapeResult(parsed.value);
+}
+
+/**
+ * Map a validated navigate-shape result (navigate AND 0.9.19 reload share
+ * the BrowserNavigateResultDto shape) field-by-field into the public result
+ * — nothing beyond the validated shape rides into the MCP tool result.
+ */
+function navigateShapeResult(value: {
+  url: string;
+  title: string;
+  challenge?: BrowserChallengeState;
+  httpStatus?: number;
+  snapshot?: string;
+  snapshotOmitted?: string;
+  screenshot?: BrowserInlineScreenshot;
+  screenshotOmitted?: BrowserScreenshotOmittedReason;
+  screenshotUnchanged?: boolean;
+  download?: DownloadArtifactDescriptor;
+}): BrowserNavigateResult {
   const {
     url,
     title,
@@ -310,7 +331,7 @@ export function readBrowserNavigateResult(result: Record<string, unknown>): Brow
     screenshotOmitted,
     screenshotUnchanged,
     download,
-  } = parsed.value;
+  } = value;
   return {
     url,
     title,
@@ -323,6 +344,19 @@ export function readBrowserNavigateResult(result: Record<string, unknown>): Brow
     ...(screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
     ...(download !== undefined ? { download } : {}),
   };
+}
+
+/**
+ * 0.9.19 `browser.reload` result reader: the reload answer carries the SAME
+ * shape as the navigate answer (url/title/httpStatus/challenge/snapshot/
+ * screenshot/download + the omission markers), so it reuses
+ * BrowserNavigateResultDto — only the op wording in the malformed-result
+ * error differs ("browser.reload", not "browser.navigate").
+ */
+export function readBrowserReloadResult(result: Record<string, unknown>): BrowserNavigateResult {
+  const parsed = BrowserNavigateResultDto.validate(result);
+  if (!parsed.ok) throw malformedBrowserResult("reload", parsed.issues);
+  return navigateShapeResult(parsed.value);
 }
 
 class BrowserSnapshotResultDto extends Validator {
@@ -348,7 +382,9 @@ export function readBrowserSnapshotResult(result: Record<string, unknown>): Brow
 
 /** One executed item of a batched act result (SpeedUp Phase 2). */
 class BrowserActActionStatusDto extends Validator {
-  @IsIn(["click", "fill", "type", "press", "click_at"])
+  // The shared action whitelist (0.9.19 adds "drag") — one author, so the
+  // result parser cannot drift from the input contract.
+  @IsIn(BROWSER_ACT_ACTIONS)
   @IsString()
   action: BrowserAction;
 

@@ -245,6 +245,161 @@ describe("browser.act audit rows (0.9.13)", () => {
   });
 });
 
+describe("browser.act drag audit rows (0.9.19)", () => {
+  test("a drag row records the action name only — from/to refs, coordinates and steps never appear", () => {
+    const row = runPolicy(
+      makeCtx("browser.act", {
+        sessionId: SESSION_ID,
+        action: "drag",
+        from: { ref: "e77" },
+        to: { x: 353, y: 179 },
+        steps: 13,
+      }),
+    );
+    expect(rowParams(row)).toEqual({
+      sessionId: SESSION_ID,
+      action: "drag",
+      isBatched: false,
+      batchLen: 1,
+    });
+    const serialized = JSON.stringify(row.params);
+    // The nested endpoint refs, the coordinates and the steps hint are
+    // content — none of them may reach the log row.
+    expect(serialized).not.toContain("e77");
+    expect(serialized).not.toContain("353");
+    expect(serialized).not.toContain("179");
+    expect(serialized).not.toContain("steps");
+    expect(serialized).not.toContain("from");
+    expect(serialized).not.toContain("to");
+    const params = rowParams(row);
+    expect(params.from).toBeUndefined();
+    expect(params.to).toBeUndefined();
+    expect(params.steps).toBeUndefined();
+  });
+
+  test("a rejected drag call with arbitrary endpoint payloads records a sanitized row", () => {
+    const row = runPolicy(
+      makeCtx(
+        "browser.act",
+        {
+          sessionId: SESSION_ID,
+          action: "drag",
+          from: { ref: "e77", bogus: "arbitrary-s3cret-payload" },
+          to: { x: 353, y: 179 },
+          steps: 9999,
+        },
+        { status: "err", errorCode: "bad_request" },
+      ),
+    );
+    expect(rowParams(row)).toEqual({
+      sessionId: SESSION_ID,
+      action: "drag",
+      isBatched: false,
+      batchLen: 1,
+    });
+    const serialized = JSON.stringify(row.params);
+    expect(serialized).not.toContain("arbitrary-s3cret-payload");
+    expect(serialized).not.toContain("bogus");
+    expect(serialized).not.toContain("e77");
+    expect(serialized).not.toContain("9999");
+  });
+
+  test("a batched drag item's endpoints never appear in the row", () => {
+    const row = runPolicy(
+      makeCtx("browser.act", {
+        sessionId: SESSION_ID,
+        actions: [
+          { action: "drag", from: { ref: "e77" }, to: { x: 353, y: 179 }, steps: 13 },
+          { action: "click", ref: "e1" },
+        ],
+      }),
+    );
+    expect(rowParams(row)).toEqual({
+      sessionId: SESSION_ID,
+      actions: ["drag", "click"],
+      actionCount: 2,
+      isBatched: true,
+      batchLen: 2,
+    });
+    const serialized = JSON.stringify(row.params);
+    expect(serialized).not.toContain("e77");
+    expect(serialized).not.toContain("353");
+    expect(serialized).not.toContain("179");
+  });
+});
+
+describe("browser.reload audit rows (0.9.19)", () => {
+  test("records only the whitelisted flags — never raw params, URLs or arbitrary keys", () => {
+    const row = runPolicy(
+      makeCtx("browser.reload", {
+        sessionId: SESSION_ID,
+        waitUntil: "domcontentloaded",
+        includeSnapshot: true,
+        snapshotMode: "compact",
+        includeScreenshot: true,
+        url: "https://evil.example/",
+        bogus: "arbitrary-s3cret-payload",
+      }),
+    );
+    expect(rowParams(row)).toEqual({
+      sessionId: SESSION_ID,
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+      includeScreenshot: true,
+    });
+    const serialized = JSON.stringify(row.params);
+    expect(serialized).not.toContain("evil.example");
+    expect(serialized).not.toContain("arbitrary-s3cret-payload");
+    expect(serialized).not.toContain("bogus");
+    expect(serialized).not.toContain("url");
+  });
+
+  test("merges the result observation metadata (never snapshot text or imageBase64)", () => {
+    const row = runPolicy(
+      makeCtx(
+        "browser.reload",
+        { sessionId: SESSION_ID, includeSnapshot: true, includeScreenshot: true },
+        {
+          audit: new BrowserResultObservation(
+            { attached: true, bytes: 42, modeEffective: "full", delivery: "inline" },
+            { attached: false, omitted: "sensitive_page", delivery: "inline" },
+          ),
+        },
+      ),
+    );
+    expect(rowParams(row)).toEqual({
+      sessionId: SESSION_ID,
+      includeSnapshot: true,
+      includeScreenshot: true,
+      snapshot: { attached: true, bytes: 42, modeEffective: "full", delivery: "inline" },
+      screenshot: {
+        screenshotAttached: false,
+        screenshotOmitted: "sensitive_page",
+        delivery: "inline",
+      },
+    });
+  });
+
+  test("an error row stays sanitized and a malformed sessionId is never echoed", () => {
+    const maliciousId = "not a valid id: secret-value";
+    const row = runPolicy(
+      makeCtx(
+        "browser.reload",
+        { sessionId: maliciousId, waitUntil: "networkidle", includeSnapshot: "yes" },
+        { status: "err", errorCode: "bad_request" },
+      ),
+    );
+    // The invalid waitUntil / non-boolean includeSnapshot are omitted; the
+    // malformed sessionId is not echoed.
+    expect(rowParams(row)).toEqual({});
+    const serialized = JSON.stringify(row.params);
+    expect(serialized).not.toContain(maliciousId);
+    expect(serialized).not.toContain("secret-value");
+    expect(serialized).not.toContain("networkidle");
+  });
+});
+
 describe("browser.snapshot audit rows (0.9.13)", () => {
   test("a success row merges the standalone observation", () => {
     const row = runPolicy(

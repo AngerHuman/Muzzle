@@ -73,6 +73,19 @@ export const BROWSER_ERROR_MESSAGES = {
     "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
   act_target_unresolvable:
     "Action target could not be resolved on the page; the ref is stale or missing. Take a fresh snapshot and retry.",
+  // 0.9.19 drag: structured drag failure codes. The timeout texts warn that
+  // the action may already have been applied (drag/reload are NOT idempotent,
+  // so a timeout is not a safe-retry signal) and direct the agent to take a
+  // fresh snapshot before retrying.
+  drag_out_of_viewport: "Drag endpoint coordinates are outside the current page viewport.",
+  drag_timeout:
+    "Drag action timed out; it may already have been applied — take a fresh snapshot before retrying.",
+  drag_failed: "Drag action failed on the page; take a fresh snapshot and retry.",
+  // 0.9.19 browser.reload: structured reload failure codes (same
+  // may-have-been-applied semantics as the drag timeout).
+  reload_timeout:
+    "Page reload timed out; it may already have been applied — take a fresh snapshot before retrying.",
+  reload_failed: "Page reload failed; take a fresh snapshot and retry.",
   fill_cross_origin_target: "Fill target is in a cross-origin frame.",
   fill_target_unresolvable: "Fill target could not be resolved on the page.",
   upstream_unavailable: "External secret source is unavailable.",
@@ -187,6 +200,11 @@ export type BrowserServiceErrorCode =
   | "act_native_shortcut"
   | "act_native_control"
   | "act_target_unresolvable"
+  | "drag_out_of_viewport"
+  | "drag_timeout"
+  | "drag_failed"
+  | "reload_timeout"
+  | "reload_failed"
   | "fill_cross_origin_target"
   | "fill_target_unresolvable"
   | "upstream_unavailable"

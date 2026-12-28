@@ -881,3 +881,74 @@ describe("0.9.2 snapshot mode DTO validation", () => {
     expect(valid.status).toBe(404);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.19: the reload route (POST /sessions/:id/reload)
+// ---------------------------------------------------------------------------
+
+describe("reload route (0.9.19)", () => {
+  const post = (path: string, body: unknown) =>
+    fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  test("reload on an unknown session returns 404 unknown_session", async () => {
+    const res = await post("/sessions/bs_nonexistent/reload", {});
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("wrong method on the reload route returns 405", async () => {
+    const res = await fetch(`${baseUrl}/sessions/s1/reload`, { headers: auth() });
+    expect(res.status).toBe(405);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("method_not_allowed");
+  });
+
+  test("reload body violations return 422 (never reach the session)", async () => {
+    const badBodies = [
+      { url: "https://example.com/" }, // url is NOT a reload field (STRICT)
+      { waitUntil: "networkidle" },
+      { waitUntil: "commit" },
+      { includeSnapshot: "yes" },
+      { includeScreenshot: 1 },
+      { snapshotMode: "minimal" },
+      { bogus: 1 },
+      { timeoutMs: 5000 }, // no public timeoutMs on reload
+    ];
+    for (const body of badBodies) {
+      const res = await post("/sessions/s1/reload", body);
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
+  test("reload enforces the snapshotMode companion rule with 422", async () => {
+    // A mode with includeSnapshot omitted is accepted (the mode implies the
+    // snapshot; the surface normalizes it to true) — the request passes the
+    // DTO and fails only on the unknown session (404).
+    const withoutInclude = await post("/sessions/bs_nonexistent/reload", {
+      snapshotMode: "compact",
+    });
+    expect(withoutInclude.status).toBe(404);
+    // An explicit includeSnapshot: false with the mode stays contradictory.
+    const explicitFalse = await post("/sessions/bs_nonexistent/reload", {
+      includeSnapshot: false,
+      snapshotMode: "compact",
+    });
+    expect(explicitFalse.status).toBe(422);
+    // Valid companion shape passes the DTO (404 on the unknown session).
+    const valid = await post("/sessions/bs_nonexistent/reload", {
+      includeSnapshot: true,
+      snapshotMode: "interactive",
+    });
+    expect(valid.status).toBe(404);
+    // An empty body is valid (404 on the unknown session).
+    const empty = await post("/sessions/bs_nonexistent/reload", {});
+    expect(empty.status).toBe(404);
+  });
+});

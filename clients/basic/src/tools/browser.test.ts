@@ -30,6 +30,7 @@ import {
   BrowserOpenTool,
   BrowserProfileDeleteTool,
   BrowserProfilesListTool,
+  BrowserReloadTool,
   BrowserScreenshotTool,
   BrowserSnapshotTool,
 } from "./browser";
@@ -51,6 +52,8 @@ class MockBrowserApi extends Api {
   browserError?: Error;
   /** 0.9.3: when set, browserNavigate answers this instead of the default. */
   navigateResult?: BrowserNavigateResult;
+  /** 0.9.19: when set, browserReload answers this instead of the default. */
+  reloadResult?: BrowserNavigateResult;
   /** 0.9.3: when set, browserAct answers this instead of { ok: true }. */
   actResult?: BrowserActResult;
   /** When set, browserNavigate/browserAct answers carry this download descriptor. */
@@ -101,6 +104,25 @@ class MockBrowserApi extends Api {
     return (
       this.navigateResult ?? {
         url,
+        title: "Login page",
+        ...(this.downloadDescriptor !== undefined ? { download: this.downloadDescriptor } : {}),
+      }
+    );
+  }
+
+  async browserReload(
+    sessionId: string,
+    options?: {
+      waitUntil?: "load" | "domcontentloaded";
+      includeSnapshot?: boolean;
+      snapshotMode?: "full" | "compact" | "interactive";
+      includeScreenshot?: boolean;
+    },
+  ): Promise<BrowserNavigateResult> {
+    this.record("browserReload", [sessionId, options ?? {}]);
+    return (
+      this.reloadResult ?? {
+        url: "https://example.com/",
         title: "Login page",
         ...(this.downloadDescriptor !== undefined ? { download: this.downloadDescriptor } : {}),
       }
@@ -554,6 +576,123 @@ describe("browser_navigate", () => {
       url: "https://example.com/login",
     })) as BrowserNavigateResult;
     expect(Object.hasOwn(result, "download")).toBe(false);
+  });
+});
+
+describe("browser_reload", () => {
+  test("0.9.19: reloads the current page with the navigate capture defaults (0.9.13 mirror)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserReloadTool(api);
+    const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserNavigateResult;
+    expect(result).toEqual({ url: "https://example.com/", title: "Login page" });
+    // Both capture flags omitted -> the compact inline snapshot default,
+    // resolved on the MCP client layer only (the wire stays opt-in).
+    expect(api.calls).toEqual([
+      {
+        method: "browserReload",
+        args: ["sess-1", { includeSnapshot: true, snapshotMode: "compact" }],
+      },
+    ]);
+  });
+
+  test("0.9.19: reload snapshot default truth table (client layer only, wire contract untouched)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserReloadTool(api);
+    const reload = (extra: Record<string, unknown>) =>
+      tool.execute({ sessionId: "sess-1", ...extra });
+    const optionsOf = (callIndex: number) =>
+      (api.calls[callIndex]?.args[1] ?? {}) as Record<string, unknown>;
+
+    // opt-out: includeSnapshot: false -> sent as-is, NO snapshotMode added
+    await reload({ includeSnapshot: false });
+    expect(optionsOf(0)).toEqual({ includeSnapshot: false });
+    expect(Object.hasOwn(optionsOf(0), "snapshotMode")).toBe(false);
+    // includeScreenshot: true with includeSnapshot omitted -> NO default snapshot
+    await reload({ includeScreenshot: true });
+    expect(optionsOf(1)).toEqual({ includeScreenshot: true });
+    expect(Object.hasOwn(optionsOf(1), "includeSnapshot")).toBe(false);
+    // snapshotMode without includeSnapshot -> normalized to true + given mode
+    await reload({ snapshotMode: "interactive" });
+    expect(optionsOf(2)).toEqual({ includeSnapshot: true, snapshotMode: "interactive" });
+    // explicit includeSnapshot: true without a mode -> mode defaults to compact
+    await reload({ includeSnapshot: true });
+    expect(optionsOf(3)).toEqual({ includeSnapshot: true, snapshotMode: "compact" });
+    // waitUntil rides along
+    await reload({ waitUntil: "domcontentloaded" });
+    expect(optionsOf(4)).toEqual({
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+      snapshotMode: "compact",
+    });
+    // the shared DTO rejection still fires BEFORE the defaults: false + mode
+    await expect(reload({ includeSnapshot: false, snapshotMode: "compact" })).rejects.toThrow(
+      "snapshotMode cannot be combined with includeSnapshot: false",
+    );
+    expect(api.calls).toHaveLength(5);
+  });
+
+  test("0.9.19: rejects a url key, unknown keys and malformed values before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserReloadTool(api);
+    // url is deliberately NOT a reload field (strict unknown-key rejection).
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://example.com/" }),
+    ).rejects.toThrow('Unknown key "url".');
+    await expect(tool.execute({ sessionId: "sess-1", bogus: 1 })).rejects.toThrow(
+      'Unknown key "bogus".',
+    );
+    await expect(tool.execute({ sessionId: "sess-1", waitUntil: "networkidle" })).rejects.toThrow(
+      "waitUntil must be one of",
+    );
+    await expect(tool.execute({ sessionId: "sess-1", includeSnapshot: "yes" })).rejects.toThrow(
+      "includeSnapshot must be a boolean",
+    );
+    await expect(tool.execute({ sessionId: "bad session!" })).rejects.toThrow(
+      "sessionId must be 1-64 chars",
+    );
+    await expect(tool.execute({})).rejects.toThrow("sessionId");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("0.9.19: surfaces not_allowed for a non-HTTPS current document", async () => {
+    const api = new MockBrowserApi();
+    api.browserError = new Error(
+      "muzzle: not_allowed: Reload refused: the current document is not an HTTPS page.",
+    );
+    const tool = new BrowserReloadTool(api);
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("not_allowed");
+  });
+
+  test("0.9.19: exposes the download descriptor when the reload triggered a file download", async () => {
+    const api = new MockBrowserApi();
+    api.downloadDescriptor = DOWNLOAD_DESCRIPTOR;
+    const tool = new BrowserReloadTool(api);
+    const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserNavigateResult;
+    expect(result.download).toEqual(DOWNLOAD_DESCRIPTOR);
+  });
+
+  test("0.9.19: assembles mixed [text, image] content when a screenshot is attached", async () => {
+    const api = new MockBrowserApi();
+    api.reloadResult = {
+      url: "https://example.com/",
+      title: "Login page",
+      screenshot: { imageBase64: "aGVsbG8=", mimeType: "image/jpeg", bytes: 5 },
+    };
+    const tool = new BrowserReloadTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      includeScreenshot: true,
+    })) as Record<string, unknown>;
+    const blocks = result.$mcpContent as {
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }[];
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]?.type).toBe("text");
+    expect(blocks[0]?.text ?? "").not.toContain("aGVsbG8=");
+    expect(blocks[1]).toEqual({ type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" });
   });
 });
 
@@ -1016,6 +1155,209 @@ describe("browser_act", () => {
     expect(api.calls).toEqual([]);
   });
 
+  test("0.9.19: drag passes from/to endpoints and the steps hint", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      action: "drag",
+      from: { ref: "e3" },
+      to: { x: 400, y: 300 },
+      steps: 12,
+    })) as BrowserActResult;
+    expect(result.ok).toBe(true);
+    expect(api.calls).toEqual([
+      {
+        method: "browserAct",
+        args: [
+          "sess-1",
+          { action: "drag", from: { ref: "e3" }, to: { x: 400, y: 300 }, steps: 12 },
+        ],
+      },
+    ]);
+  });
+
+  test("0.9.19: drag accepts frame-qualified refs, boundary coordinates and boundary steps", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      action: "drag",
+      from: { ref: "f1e2" },
+      to: { ref: "e9" },
+    });
+    await tool.execute({
+      sessionId: "sess-1",
+      action: "drag",
+      from: { x: 0, y: 0 },
+      to: { x: 100000, y: 100000 },
+      steps: 1,
+    });
+    await tool.execute({
+      sessionId: "sess-1",
+      action: "drag",
+      from: { x: 1, y: 2 },
+      to: { x: 3, y: 4 },
+      steps: 64,
+    });
+    expect(api.calls[0]?.args[1]).toEqual({
+      action: "drag",
+      from: { ref: "f1e2" },
+      to: { ref: "e9" },
+    });
+    expect(api.calls[1]?.args[1]).toEqual({
+      action: "drag",
+      from: { x: 0, y: 0 },
+      to: { x: 100000, y: 100000 },
+      steps: 1,
+    });
+    expect(api.calls[2]?.args[1]).toMatchObject({ steps: 64 });
+  });
+
+  test("0.9.19: drag requires from+to and forbids the top-level ref/text/key/x/y companions", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    // Missing endpoints fail with the drag-specific wording.
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "drag", to: { ref: "e2" } }),
+    ).rejects.toThrow("from is required for the drag action");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "drag", from: { ref: "e1" } }),
+    ).rejects.toThrow("to is required for the drag action");
+    // The top-level companions are forbidden for drag (the shared companion rule).
+    for (const extra of [{ ref: "e1" }, { text: "a" }, { key: "Enter" }, { x: 1, y: 2 }]) {
+      await expect(
+        tool.execute({
+          sessionId: "sess-1",
+          action: "drag",
+          from: { ref: "e1" },
+          to: { ref: "e2" },
+          ...extra,
+        }),
+      ).rejects.toThrow("drag needs from+to and no top-level ref/text/key/x/y");
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("0.9.19: every other action forbids from/to/steps", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "e1", from: { ref: "e2" } }),
+    ).rejects.toThrow("forbidden for every other action");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "e1", to: { x: 1, y: 2 } }),
+    ).rejects.toThrow("forbidden for every other action");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "e1", steps: 4 }),
+    ).rejects.toThrow("forbidden for every other action");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click_at", x: 1, y: 2, steps: 4 }),
+    ).rejects.toThrow("forbidden for every other action");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("0.9.19: drag endpoints take exactly one of ref or x+y (strict nested DTO)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    const drag = (from: unknown, to: unknown) =>
+      tool.execute({ sessionId: "sess-1", action: "drag", from, to });
+    // Mixing ref with coordinates in one endpoint.
+    await expect(drag({ ref: "e1", x: 1, y: 2 }, { ref: "e2" })).rejects.toThrow(
+      "drag endpoints take exactly one of ref or x+y",
+    );
+    await expect(drag({ ref: "e1" }, { ref: "e2", x: 1 })).rejects.toThrow(
+      "drag endpoints take exactly one of ref or x+y",
+    );
+    // An empty or partial endpoint.
+    await expect(drag({}, { ref: "e2" })).rejects.toThrow(
+      "drag endpoints take exactly one of ref or x+y",
+    );
+    await expect(drag({ x: 1 }, { ref: "e2" })).rejects.toThrow(
+      "drag endpoints take exactly one of ref or x+y",
+    );
+    // A malformed ref or out-of-range/non-integer coordinates.
+    await expect(drag({ ref: "#btn" }, { ref: "e2" })).rejects.toThrow("ref must look like e12");
+    await expect(drag({ x: -1, y: 2 }, { ref: "e2" })).rejects.toThrow();
+    await expect(drag({ x: 100001, y: 2 }, { ref: "e2" })).rejects.toThrow();
+    await expect(drag({ x: 1.5, y: 2 }, { ref: "e2" })).rejects.toThrow();
+    // Unknown keys inside an endpoint are rejected (strict nested DTO).
+    await expect(drag({ ref: "e1", bogus: 1 }, { ref: "e2" })).rejects.toThrow();
+    // steps bounds: 1..64 integers only.
+    for (const steps of [0, 65, 1.5, "8"]) {
+      await expect(
+        tool.execute({
+          sessionId: "sess-1",
+          action: "drag",
+          from: { ref: "e1" },
+          to: { ref: "e2" },
+          steps,
+        }),
+      ).rejects.toThrow("steps must be an integer between 1 and 64");
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("0.9.19: a batched drag item rides actions[] and keeps the drag rules", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      actions: [
+        { action: "drag", from: { ref: "e1" }, to: { x: 5, y: 5 }, steps: 4 },
+        { action: "click", ref: "e2" },
+      ],
+    });
+    expect(api.calls).toEqual([
+      {
+        method: "browserAct",
+        args: [
+          "sess-1",
+          {
+            actions: [
+              { action: "drag", from: { ref: "e1" }, to: { x: 5, y: 5 }, steps: 4 },
+              { action: "click", ref: "e2" },
+            ],
+          },
+        ],
+      },
+    ]);
+    // A batch item missing its drag endpoint fails with the drag wording.
+    await expect(
+      tool.execute({ sessionId: "sess-1", actions: [{ action: "drag", from: { ref: "e1" } }] }),
+    ).rejects.toThrow("to is required for the drag action");
+    // A non-drag batch item carrying from fails too.
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        actions: [{ action: "click", ref: "e1", from: { ref: "e2" } }],
+      }),
+    ).rejects.toThrow("forbidden for every other action");
+    expect(api.calls).toHaveLength(1);
+  });
+
+  test("0.9.19: actions[] is mutually exclusive with the drag fields", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        actions: [{ action: "click", ref: "e1" }],
+        from: { ref: "e2" },
+      }),
+    ).rejects.toThrow("exactly one of");
+    await expect(
+      tool.execute({
+        sessionId: "sess-1",
+        action: "drag",
+        from: { ref: "e1" },
+        to: { ref: "e2" },
+        actions: [{ action: "click", ref: "e3" }],
+      }),
+    ).rejects.toThrow("exactly one of");
+    expect(api.calls).toEqual([]);
+  });
+
   test("exposes the download descriptor when the action triggered a file download", async () => {
     const api = new MockBrowserApi();
     api.downloadDescriptor = DOWNLOAD_DESCRIPTOR;
@@ -1402,11 +1744,12 @@ describe("browser_profile_delete", () => {
 });
 
 describe("tool metadata", () => {
-  test("all eleven tools have distinct names and non-empty descriptions", () => {
+  test("all twelve tools have distinct names and non-empty descriptions", () => {
     const api = new MockBrowserApi();
     const tools = [
       new BrowserOpenTool(api),
       new BrowserNavigateTool(api),
+      new BrowserReloadTool(api),
       new BrowserSnapshotTool(api),
       new BrowserActTool(api),
       new BrowserFillSecretTool(api),
@@ -1421,6 +1764,7 @@ describe("tool metadata", () => {
     expect(names).toEqual([
       "browser_open",
       "browser_navigate",
+      "browser_reload",
       "browser_snapshot",
       "browser_act",
       "browser_fill_secret",
@@ -1431,7 +1775,7 @@ describe("tool metadata", () => {
       "browser_profiles_list",
       "browser_profile_delete",
     ]);
-    expect(new Set(names).size).toBe(11);
+    expect(new Set(names).size).toBe(12);
     for (const tool of tools) {
       expect(tool.description.length).toBeGreaterThan(20);
       expect(tool.inputSchema).toBeDefined();
@@ -1443,6 +1787,7 @@ describe("tool metadata", () => {
     const tools = [
       new BrowserOpenTool(api),
       new BrowserNavigateTool(api),
+      new BrowserReloadTool(api),
       new BrowserSnapshotTool(api),
       new BrowserActTool(api),
       new BrowserFillSecretTool(api),
@@ -1465,7 +1810,7 @@ describe("tool metadata", () => {
       for (const word of banned) {
         expect(schemaStr).not.toContain(word.toLowerCase());
       }
-      // The only string enums are action (click/fill/type/press/click_at),
+      // The only string enums are action (click/fill/type/press/click_at/drag),
       // field (username/password), the navigation waitUntil condition
       // (load/domcontentloaded), the 0.9.2 snapshot modes
       // (full/compact/interactive) and the 0.9.3 autoScreenshot modes
@@ -1482,6 +1827,7 @@ describe("tool metadata", () => {
               "type",
               "press",
               "click_at",
+              "drag",
               "username",
               "password",
               "load",
@@ -1562,6 +1908,31 @@ describe("tool metadata", () => {
     const act = new BrowserActTool(api).description;
     expect(act).toContain("includeSnapshot stays opt-in");
   });
+
+  test("0.9.19: the browser_act description documents drag and the browser_reload description documents the reload contract", () => {
+    const api = new MockBrowserApi();
+    // browser_act documents the drag action: from/to endpoints, ref
+    // preferred, coordinates from screenshots, the steps hint and the
+    // fresh-snapshot-after-timeout guidance.
+    const act = new BrowserActTool(api).description;
+    expect(act).toContain("drag");
+    expect(act).toContain("from/to endpoint objects");
+    expect(act).toContain("{ref}");
+    expect(act).toContain("{x, y}");
+    expect(act).toContain("browser_screenshot");
+    expect(act).toContain("steps");
+    expect(act).toContain("take a fresh browser_snapshot before retrying");
+    // browser_reload documents: reloads the current page (no url), preserves
+    // cookies/storage with a fresh document/JS heap, rejects non-HTTPS pages,
+    // and is not safely retryable after a timeout.
+    const reload = new BrowserReloadTool(api).description;
+    expect(reload).toContain("Reload the current page");
+    expect(reload).toContain("cookies and storage survive");
+    expect(reload).toContain("no url argument");
+    expect(reload).toContain("not_allowed");
+    expect(reload).toContain("NOT safely retryable");
+    expect(reload).toContain("browser_snapshot");
+  });
 });
 
 // --- MCP-level: tools/list + tools/call through the real handler -----------------
@@ -1570,6 +1941,7 @@ function allBrowserTools(api: Api) {
   return [
     new BrowserOpenTool(api),
     new BrowserNavigateTool(api),
+    new BrowserReloadTool(api),
     new BrowserSnapshotTool(api),
     new BrowserActTool(api),
     new BrowserFillSecretTool(api),
@@ -1601,7 +1973,7 @@ function errorOf(response: McpResponse | undefined): { code: number; message: st
 }
 
 describe("MCP tools/list", () => {
-  test("lists all eleven browser tools with action-only schemas", async () => {
+  test("lists all twelve browser tools with action-only schemas", async () => {
     const handler = makeMcpHandler(new MockBrowserApi());
     // Legacy handshake first.
     await handler.handle({ id: 1, method: "initialize", params: {} });
@@ -1617,6 +1989,7 @@ describe("MCP tools/list", () => {
     expect(tools.map((t) => t.name)).toEqual([
       "browser_open",
       "browser_navigate",
+      "browser_reload",
       "browser_snapshot",
       "browser_act",
       "browser_fill_secret",
@@ -1636,7 +2009,7 @@ describe("MCP tools/list", () => {
     };
     const act = byName("browser_act");
     const actProps = act.inputSchema.properties as Record<string, { enum?: string[] }>;
-    expect(actProps?.action?.enum).toEqual(["click", "fill", "type", "press", "click_at"]);
+    expect(actProps?.action?.enum).toEqual(["click", "fill", "type", "press", "click_at", "drag"]);
     // ref is required for click/fill/type/press but forbidden for click_at,
     // and action itself is optional at the schema level because a batched
     // call carries actions[] instead — so only sessionId stays in `required`
@@ -1659,6 +2032,13 @@ describe("MCP tools/list", () => {
     // browser_navigate requires sessionId+url.
     const nav = byName("browser_navigate");
     expect((nav.inputSchema.required as string[]).sort()).toEqual(["sessionId", "url"]);
+
+    // browser_reload (0.9.19) requires only the sessionId — no url field.
+    const reload = byName("browser_reload");
+    expect((reload.inputSchema.required as string[]).sort()).toEqual(["sessionId"]);
+    expect(Object.keys(reload.inputSchema.properties as Record<string, unknown>).sort()).toEqual(
+      ["includeScreenshot", "includeSnapshot", "sessionId", "snapshotMode", "waitUntil"].sort(),
+    );
 
     // browser_open takes no required args; profile is an optional string.
     const open = byName("browser_open");
@@ -1847,7 +2227,7 @@ describe("MCP tools/call", () => {
     const list = await handler.handle({ id: 2, method: "tools/list", params: {} });
     expect(resultOf(list).resultType).toBe("complete");
     const tools = JSON.parse(JSON.stringify(resultOf(list).tools)) as { name: string }[];
-    expect(tools).toHaveLength(11);
+    expect(tools).toHaveLength(12);
 
     const call = await handler.handle({
       id: 3,
@@ -1866,6 +2246,7 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
   const EXPECTED: ReadonlyArray<readonly [string, string]> = [
     ["browser_open", "browser.open"],
     ["browser_navigate", "browser.navigate"],
+    ["browser_reload", "browser.reload"],
     ["browser_snapshot", "browser.snapshot"],
     ["browser_act", "browser.act"],
     ["browser_fill_secret", "browser.fill_secret"],
@@ -1885,6 +2266,7 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
   const EXPECTED_NAMES = [
     "browser_open",
     "browser_navigate",
+    "browser_reload",
     "browser_snapshot",
     "browser_act",
     "browser_fill_secret",
@@ -1896,7 +2278,7 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
     "browser_profile_delete",
   ];
 
-  test("the catalog instantiates exactly the eleven browser tools in wire order", () => {
+  test("the catalog instantiates exactly the twelve browser tools in wire order", () => {
     // The constructor only stores the api; no call is made.
     const stub = {} as Api;
     const tools = BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(stub));

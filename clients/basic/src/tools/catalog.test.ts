@@ -21,6 +21,7 @@ import {
   BrowserProfilesListInputDto,
   FillSecretDto,
   NavigateDto,
+  ReloadDto,
   SessionIdDto,
   SnapshotDto,
 } from "./browser";
@@ -130,6 +131,20 @@ const PARITY: Record<CatalogToolName, ToolParityFixture> = {
       { sessionId: "s1", action: "fill", ref: "e3", text: "alice" },
       { sessionId: "s1", action: "press", ref: "e3", key: "Enter" },
       { sessionId: "s1", action: "click_at", x: 10, y: 20 },
+      // 0.9.19 drag: ref endpoints, coordinate endpoints + the steps hint,
+      // and a batched drag item.
+      { sessionId: "s1", action: "drag", from: { ref: "e1" }, to: { ref: "e2" } },
+      {
+        sessionId: "s1",
+        action: "drag",
+        from: { x: 10, y: 20 },
+        to: { x: 30, y: 40 },
+        steps: 8,
+      },
+      {
+        sessionId: "s1",
+        actions: [{ action: "drag", from: { ref: "e1" }, to: { x: 5, y: 5 }, steps: 4 }],
+      },
       { sessionId: "s1", actions: [{ action: "click", ref: "e12" }] },
       {
         sessionId: "s1",
@@ -137,6 +152,19 @@ const PARITY: Record<CatalogToolName, ToolParityFixture> = {
         ref: "e12",
         includeSnapshot: true,
         snapshotMode: "interactive",
+        includeScreenshot: true,
+      },
+    ],
+  },
+  browser_reload: {
+    dto: ReloadDto,
+    validInputs: [
+      { sessionId: "s1" },
+      {
+        sessionId: "s1",
+        waitUntil: "domcontentloaded",
+        includeSnapshot: true,
+        snapshotMode: "compact",
         includeScreenshot: true,
       },
     ],
@@ -210,7 +238,7 @@ const PROBE_UNIVERSE = [
 ];
 
 describe("tool catalog serialization (0.9.7)", () => {
-  test("the catalog is the 15 agent-facing tools", () => {
+  test("the catalog is the 16 agent-facing tools", () => {
     expect(ALL_TOOLS.map((t) => t.name).sort()).toEqual(
       [
         "browser_act",
@@ -222,6 +250,7 @@ describe("tool catalog serialization (0.9.7)", () => {
         "browser_open",
         "browser_profile_delete",
         "browser_profiles_list",
+        "browser_reload",
         "browser_snapshot",
         "browser_screenshot",
         "get_plain_secret",
@@ -307,7 +336,7 @@ describe("tool catalog serialization (0.9.7)", () => {
 });
 
 describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
-  test("the registry covers exactly the 15 catalog tools and each tool advertises its entry", () => {
+  test("the registry covers exactly the 16 catalog tools and each tool advertises its entry", () => {
     expect(Object.keys(TOOL_SCHEMA_CONTRACTS).sort()).toEqual([...CATALOG_TOOL_NAMES].sort());
     const byName = new Map(ALL_TOOLS.map((tool) => [tool.name, tool]));
     for (const name of CATALOG_TOOL_NAMES) {
@@ -567,6 +596,37 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     // The contract note pins the default to the client layer (the DTO and
     // the Hub/Navigator wire contract keep "full" as their default).
     expect(contract.note).toContain("client layer");
+  });
+
+  test("browser_reload schema (0.9.19) mirrors navigate WITHOUT a url field", () => {
+    const contract = TOOL_SCHEMA_CONTRACTS.browser_reload;
+    const props = contract.inputSchema.properties as unknown as Record<
+      string,
+      { description?: string; enum?: readonly string[] }
+    >;
+    // Exactly the navigate options minus the target url — the reload
+    // re-fetches the CURRENT document, so url is not a reload field.
+    expect(Object.keys(props).sort()).toEqual(
+      ["includeScreenshot", "includeSnapshot", "sessionId", "snapshotMode", "waitUntil"].sort(),
+    );
+    expect(props).not.toHaveProperty("url");
+    expect(contract.inputSchema.required).toEqual(["sessionId"]);
+    expect(contract.inputSchema.additionalProperties).toBe(false);
+    expect(props.waitUntil?.enum).toEqual(["load", "domcontentloaded"]);
+    expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive"]);
+    // The compact-snapshot default is documented as a client-layer default,
+    // same wording contract as browser_navigate.
+    expect(props.includeSnapshot?.description ?? "").toContain('snapshotMode "compact"');
+    expect(contract.note).toContain("client layer");
+    expect(contract.note).toContain("not_allowed");
+
+    // The DTO enforces the same shape: a url key is an unknown key, and the
+    // snapshotMode companion rule (false + mode) is rejected.
+    expect(ReloadDto.validate({ sessionId: "s1", url: "https://example.com/" }).ok).toBe(false);
+    expect(
+      ReloadDto.validate({ sessionId: "s1", includeSnapshot: false, snapshotMode: "compact" }).ok,
+    ).toBe(false);
+    expect(ReloadDto.validate({ sessionId: "s1", waitUntil: "networkidle" }).ok).toBe(false);
   });
 });
 

@@ -17,6 +17,7 @@ import {
   BrowserActInputDto,
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
+  BrowserReloadFieldsDto,
   BrowserSnapshotFieldsDto,
   isValidIanaTimezone,
   LOCALE_BCP47_RE,
@@ -117,6 +118,22 @@ export class ProfilesListParamsDto extends Validator {
  * surface's sessionId, so the Hub and the exclave client tool cannot drift.
  */
 export class NavigateParamsDto extends BrowserNavigateFieldsDto {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
+}
+
+/**
+ * `browser.reload` params (0.9.19): the SHARED browser_reload contract
+ * (@muzzle/protocol/browser-dto BrowserReloadFieldsDto — the SpeedUp Phase 2
+ * navigation options WITHOUT the target url: optional waitUntil, opt-in
+ * includeSnapshot, the 0.9.2 snapshotMode companion rule and the 0.9.3
+ * opt-in includeScreenshot) plus this surface's sessionId, so the Hub and
+ * the exclave client tool cannot drift. STRICT like the shared base: a
+ * `url` key (or any other unknown key) answers bad_request — reload targets
+ * the session's CURRENT page, never an agent-supplied URL.
+ */
+export class ReloadParamsDto extends BrowserReloadFieldsDto {
   @Matches(SESSION_ID_RE)
   @IsString()
   sessionId: string;

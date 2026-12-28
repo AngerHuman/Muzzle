@@ -48,6 +48,7 @@ describe("op deadline matrix", () => {
   test("the other browser ops are 40s client / 35s Hub over the 30s navigator bound", () => {
     for (const method of [
       "browser.navigate",
+      "browser.reload",
       "browser.act",
       "browser.snapshot",
       "browser.fill_secret",
@@ -111,6 +112,7 @@ describe("isRetryableOp", () => {
       "sudo.execdDownloadToken",
       "browser.open",
       "browser.navigate",
+      "browser.reload",
       "browser.act",
       "browser.fill_secret",
       "browser.profile.delete",

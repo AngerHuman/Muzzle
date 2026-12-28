@@ -80,6 +80,52 @@
  *                    1.5 s AFTER the click (setTimeout) — the async download
  *                    case: the act result cannot carry the descriptor, the
  *                    session ring buffer / browser.downloads must
+ *  - GET  /drag-slider  0.9.19 drag fixture: a custom div-based slider at a
+ *                    deterministic absolute position (track left:100px
+ *                    top:200px 400x24, 24px thumb, MAX marker at
+ *                    left:520px top:200px 60x24). Plain mouse-event
+ *                    handlers (mousedown/mousemove/mouseup) move the thumb
+ *                    and recompute the value, so BOTH ref-based and
+ *                    coordinate-based browser.act drags work; the thumb
+ *                    (role=slider) and the MAX marker (role=button) carry
+ *                    aria refs, and the light-DOM state line shows
+ *                    "slider-value: N"
+ *  - GET  /drag-drop    0.9.19 drag fixture: a draggable chip and a drop
+ *                    zone driven by MOUSE events, not HTML5 dnd (raw
+ *                    CDP/Playwright mouse events — what the navigator's
+ *                    drag action uses — do not synthesize a native HTML5
+ *                    drag session in Firefox, so draggable=true /
+ *                    dragstart / drop would never fire; custom
+ *                    mouse-event widgets are also what real-world sliders
+ *                    and kanban boards use). Dropping the chip inside the
+ *                    zone flips the light-DOM #drop-state line to
+ *                    "drop-state: dropped"
+ *  - GET  /drag-shadow  0.9.19 coordinate-drag fixture shaped like /coords:
+ *                    the draggable knob and its drop pad live in a CLOSED
+ *                    shadow root (absent from the aria snapshot by design)
+ *                    at a deterministic position (host left:200px top:300px
+ *                    300x60; knob center (230,330), pad center (470,330));
+ *                    a light-DOM state line flips to
+ *                    "shadow-widget-dragged" when the knob is dragged onto
+ *                    the pad
+ *  - GET  /frame-drag   0.9.19 iframe-drag fixture: parent page with a
+ *                    light-DOM state line and a same-origin child iframe
+ *                    (/frame-drag-child) carrying a draggable element and
+ *                    a drop target (frame-qualified fNeN refs); a drop
+ *                    inside the child updates the PARENT state line
+ *                    directly to "frame-drag-dropped"
+ *  - GET  /reload-counter
+ *                    0.9.19 reload fixture: a counter incremented per
+ *                    request, rendered into the page ("reload-count: N"),
+ *                    plus a persistent marker cookie set on the first
+ *                    visit; the page renders whether the REQUEST carried
+ *                    the cookie ("reload-cookie: present|absent") — proves
+ *                    browser.reload re-requests the document while
+ *                    cookies survive
+ *  - GET  /reload-404   0.9.19 reload fixture: serves 200 with a visit
+ *                    marker on ODD visits and 404 on EVEN visits
+ *                    (counter-based) so a reload test can assert the
+ *                    post-reload result reflects the new status
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
@@ -100,6 +146,25 @@ export const DOWNLOAD_PAYLOAD = Buffer.from(
   "muzzle-e2e-download-payload: navigator file download support\n",
   "utf8",
 );
+
+/**
+ * Deterministic geometry of the 0.9.19 drag fixtures (default 1280x720
+ * viewport, body margin 0, CSS pixels). The e2e tests assert against these
+ * constants so a fixture layout change fails loudly instead of silently
+ * dragging at the wrong point.
+ */
+/** /drag-slider: thumb center at value 0 (left end of the track). */
+export const DRAG_SLIDER_THUMB_START = { x: 112, y: 212 } as const;
+/** /drag-slider: MAX marker center (the ref-drag destination). */
+export const DRAG_SLIDER_MAX_MARKER = { x: 550, y: 212 } as const;
+/** /drag-drop: chip center (ref-drag source). */
+export const DRAG_DROP_CHIP = { x: 160, y: 420 } as const;
+/** /drag-drop: drop-zone center (coordinate-drag destination). */
+export const DRAG_DROP_ZONE = { x: 500, y: 460 } as const;
+/** /drag-shadow: closed-shadow knob center (coordinate-drag source). */
+export const DRAG_SHADOW_KNOB = { x: 230, y: 330 } as const;
+/** /drag-shadow: closed-shadow drop-pad center (coordinate-drag destination). */
+export const DRAG_SHADOW_PAD = { x: 470, y: 330 } as const;
 
 export interface TargetOptions {
   host?: string; // bind address (default 0.0.0.0)
@@ -123,6 +188,11 @@ export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
   // Sockets held open by /hang — destroyed on stop() so teardown cannot
   // hang on a never-answered request.
   const hangingSockets = new Set<net.Socket>();
+
+  // 0.9.19 reload fixtures: per-server-start visit counters (the target
+  // container is fresh per suite run, so the first hit of a run is visit 1).
+  let reloadCounter = 0;
+  let reload404Counter = 0;
 
   // One JSON line per request — greppable proof of the observed peer address.
   const record = (req: http.IncomingMessage) => {
@@ -439,6 +509,209 @@ document.getElementById("login-form").addEventListener("submit", function (e) {
             res.end(JSON.stringify({ ok: false }));
           }
         });
+      } else if (req.method === "GET" && req.url === "/drag-slider") {
+        // 0.9.19 drag fixture: a custom div-based slider at a deterministic
+        // absolute position (body margin 0, default 1280x720 viewport).
+        // Plain mouse-event handlers move the thumb and recompute the
+        // value, so BOTH ref-based and coordinate-based browser.act drags
+        // work; the thumb (role=slider) and the MAX marker (role=button)
+        // carry aria refs. Geometry: track left:100 top:200 400x24; thumb
+        // 24x24 with center (112,212) at value 0; MAX marker 60x24 at
+        // left:520 top:200 with center (550,212). The thumb clamps at the
+        // track ends, so a drag past the MAX marker still lands on 100.
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><head><style>body{margin:0}</style></head><body>` +
+            `<h1>Drag slider</h1>` +
+            `<div id="slider-track" style="position:absolute;left:100px;top:200px;width:400px;height:24px;background:#ddd">` +
+            `<div id="slider-thumb" role="slider" aria-label="Slider thumb" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0" style="position:absolute;left:0;top:0;width:24px;height:24px;background:#36c"></div>` +
+            `</div>` +
+            `<div id="slider-max" role="button" aria-label="Slider maximum" style="position:absolute;left:520px;top:200px;width:60px;height:24px;background:#ccc;text-align:center">MAX</div>` +
+            `<div id="slider-state">slider-value: 0</div>` +
+            `<script>` +
+            `var thumb = document.getElementById("slider-thumb");` +
+            `var state = document.getElementById("slider-state");` +
+            `var TRACK_LEFT = 100, TRACK_WIDTH = 400, THUMB = 24;` +
+            `var dragging = false;` +
+            `function setFromCursor(cx) {` +
+            `  var left = Math.max(0, Math.min(TRACK_WIDTH - THUMB, cx - TRACK_LEFT - THUMB / 2));` +
+            `  thumb.style.left = left + "px";` +
+            `  var v = Math.round((left / (TRACK_WIDTH - THUMB)) * 100);` +
+            `  thumb.setAttribute("aria-valuenow", String(v));` +
+            `  state.textContent = "slider-value: " + v;` +
+            `}` +
+            `thumb.addEventListener("mousedown", function (e) { dragging = true; e.preventDefault(); });` +
+            `document.addEventListener("mousemove", function (e) { if (dragging) setFromCursor(e.clientX); });` +
+            `document.addEventListener("mouseup", function () { dragging = false; });` +
+            `</script>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/drag-drop") {
+        // 0.9.19 drag fixture: a draggable chip + drop zone driven by plain
+        // MOUSE events, NOT HTML5 drag-and-drop. Raw CDP/Playwright mouse
+        // events (what the navigator's drag action uses) do not synthesize
+        // a native HTML5 drag session in Firefox — draggable=true /
+        // dragstart / dragover / drop would never fire — so the fixture
+        // uses mousedown/mousemove/mouseup like real-world custom widgets
+        // (sliders, kanban chips). Chip 120x40 at left:100 top:400, center
+        // (160,420); zone 200x120 at left:400 top:400, center (500,460).
+        // Dropping the chip inside the zone flips the light-DOM state line
+        // to "drop-state: dropped".
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><head><style>body{margin:0}</style></head><body>` +
+            `<h1>Drag drop</h1>` +
+            `<div id="drag-chip" role="button" aria-label="Draggable chip" style="position:absolute;left:100px;top:400px;width:120px;height:40px;background:#fc6">Drag me</div>` +
+            `<div id="drop-zone" role="button" aria-label="Drop zone" style="position:absolute;left:400px;top:400px;width:200px;height:120px;border:2px dashed #666">Drop here</div>` +
+            `<div id="drop-state">drop-state: idle</div>` +
+            `<script>` +
+            `var chip = document.getElementById("drag-chip");` +
+            `var zone = document.getElementById("drop-zone");` +
+            `var state = document.getElementById("drop-state");` +
+            `var dragging = false;` +
+            `chip.addEventListener("mousedown", function (e) { dragging = true; e.preventDefault(); });` +
+            `document.addEventListener("mousemove", function (e) {` +
+            `  if (!dragging) return;` +
+            `  chip.style.left = (e.clientX - 60) + "px";` +
+            `  chip.style.top = (e.clientY - 20) + "px";` +
+            `});` +
+            `document.addEventListener("mouseup", function (e) {` +
+            `  if (!dragging) return;` +
+            `  dragging = false;` +
+            `  var inside = e.clientX >= 400 && e.clientX <= 600 && e.clientY >= 400 && e.clientY <= 520;` +
+            `  if (inside) {` +
+            `    state.textContent = "drop-state: dropped";` +
+            `    zone.textContent = "Dropped!";` +
+            `  }` +
+            `  chip.style.left = "100px";` +
+            `  chip.style.top = "400px";` +
+            `});` +
+            `</script>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/drag-shadow") {
+        // 0.9.19 coordinate-drag fixture shaped like /coords: the draggable
+        // knob and its drop pad live in a CLOSED shadow root, which the aria
+        // snapshot does NOT pierce — so no ref exists for them and only a
+        // coordinate-mode drag can reach them. Deterministic geometry (body
+        // margin 0): host left:200 top:300 300x60; knob 60x60 at the left
+        // end, center (230,330); pad 60x60 at the right end, center
+        // (470,330). Mouse-event based; dragging the knob onto the pad
+        // flips the light-DOM state line to "shadow-widget-dragged".
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><head><style>body{margin:0}</style></head><body>` +
+            `<h1>Shadow drag</h1>` +
+            `<div id="drag-shadow-host" style="position:absolute;left:200px;top:300px;width:300px;height:60px"></div>` +
+            `<div id="drag-shadow-state">shadow-drag-pending</div>` +
+            `<script>` +
+            `var host = document.getElementById("drag-shadow-host");` +
+            `var root = host.attachShadow({ mode: "closed" });` +
+            `var knob = document.createElement("div");` +
+            `knob.style.cssText = "position:absolute;left:0;top:0;width:60px;height:60px;background:#36c";` +
+            `var pad = document.createElement("div");` +
+            `pad.style.cssText = "position:absolute;left:240px;top:0;width:60px;height:60px;background:#ccc";` +
+            `root.appendChild(knob);` +
+            `root.appendChild(pad);` +
+            `var dragging = false;` +
+            `knob.addEventListener("mousedown", function (e) { dragging = true; e.preventDefault(); });` +
+            `document.addEventListener("mousemove", function (e) {` +
+            `  if (!dragging) return;` +
+            `  var rect = host.getBoundingClientRect();` +
+            `  knob.style.left = Math.max(0, Math.min(240, e.clientX - rect.left - 30)) + "px";` +
+            `});` +
+            `document.addEventListener("mouseup", function (e) {` +
+            `  if (!dragging) return;` +
+            `  dragging = false;` +
+            `  var rect = host.getBoundingClientRect();` +
+            `  var kx = e.clientX - rect.left, ky = e.clientY - rect.top;` +
+            `  if (kx >= 240 && kx <= 300 && ky >= 0 && ky <= 60) {` +
+            `    document.getElementById("drag-shadow-state").textContent = "shadow-widget-dragged";` +
+            `  }` +
+            `});` +
+            `</script>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/frame-drag") {
+        // 0.9.19 iframe-drag fixture: parent page with a light-DOM state
+        // line and a same-origin child iframe (/frame-drag-child) carrying
+        // a draggable element and a drop target (frame-qualified fNeN
+        // refs). A drop inside the child updates the PARENT state line
+        // directly (same-origin) to "frame-drag-dropped".
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><body>` +
+            `<h1>Frame drag</h1>` +
+            `<div id="frame-drag-state">frame-drag-pending</div>` +
+            `<iframe src="/frame-drag-child" style="border:0;width:400px;height:200px"></iframe>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/frame-drag-child") {
+        // Child page for /frame-drag: mouse-event based drag (same reason
+        // as /drag-drop — no HTML5 dnd under raw CDP mouse events). The
+        // source and target sit fully inside the 400x200 iframe so the
+        // whole drag stays within the child document. Dropping the source
+        // on the target updates the parent page's state line.
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<!doctype html><html><head><style>body{margin:0}</style></head><body>` +
+            `<p>frame drag child</p>` +
+            `<div id="child-drag-source" role="button" aria-label="Child drag source" style="position:absolute;left:20px;top:60px;width:100px;height:40px;background:#fc6">Drag me</div>` +
+            `<div id="child-drop-target" role="button" aria-label="Child drop target" style="position:absolute;left:220px;top:60px;width:120px;height:80px;border:2px dashed #666">Drop here</div>` +
+            `<script>` +
+            `var src = document.getElementById("child-drag-source");` +
+            `var dragging = false;` +
+            `src.addEventListener("mousedown", function (e) { dragging = true; e.preventDefault(); });` +
+            `document.addEventListener("mousemove", function (e) {` +
+            `  if (!dragging) return;` +
+            `  src.style.left = (e.clientX - 50) + "px";` +
+            `  src.style.top = (e.clientY - 20) + "px";` +
+            `});` +
+            `document.addEventListener("mouseup", function (e) {` +
+            `  if (!dragging) return;` +
+            `  dragging = false;` +
+            `  var inside = e.clientX >= 220 && e.clientX <= 340 && e.clientY >= 60 && e.clientY <= 140;` +
+            `  if (inside) {` +
+            `    window.parent.document.getElementById("frame-drag-state").textContent = "frame-drag-dropped";` +
+            `  }` +
+            `  src.style.left = "20px";` +
+            `  src.style.top = "60px";` +
+            `});` +
+            `</script>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/reload-counter") {
+        // 0.9.19 reload fixture: a counter incremented per request and
+        // rendered into the page, plus a persistent marker cookie set on
+        // the first visit. The page renders whether the REQUEST carried
+        // the cookie, so a test can prove browser.reload re-requested the
+        // document (count incremented) while cookies survived (present).
+        reloadCounter += 1;
+        const cookie = req.headers.cookie ?? "";
+        const hasMarker = cookie.includes("reload_marker=");
+        if (!hasMarker) {
+          // Persistent (Max-Age) marker cookie; the value is a fixed
+          // non-secret token, never a session credential.
+          res.setHeader("set-cookie", "reload_marker=v1; Path=/; Max-Age=3600");
+        }
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<html><body><h1>Reload counter</h1>` +
+            `<p id="reload-count">reload-count: ${reloadCounter}</p>` +
+            `<p id="reload-cookie">reload-cookie: ${hasMarker ? "present" : "absent"}</p>` +
+            `</body></html>`,
+        );
+      } else if (req.method === "GET" && req.url === "/reload-404") {
+        // 0.9.19 reload fixture: 200 with a visit marker on ODD visits, 404
+        // on EVEN visits (counter-based), so a reload test can assert the
+        // post-reload result reflects the NEW status (NavigateResult
+        // httpStatus) instead of the pre-reload one.
+        reload404Counter += 1;
+        const odd = reload404Counter % 2 === 1;
+        res.writeHead(odd ? 200 : 404, { "content-type": "text/html" });
+        res.end(
+          `<html><body><p id="reload-404-marker">reload-404-visit: ${reload404Counter} status ${odd ? "ok" : "missing"}</p></body></html>`,
+        );
       } else {
         res.writeHead(404);
         res.end("nope");

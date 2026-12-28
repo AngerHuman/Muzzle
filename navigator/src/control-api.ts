@@ -18,12 +18,13 @@ import {
   NavigateDto,
   OpenSessionDto,
   ProfilePathDto,
+  ReloadDto,
   RevokeStaleDto,
   SessionPathDto,
   SnapshotDto,
 } from "./dto";
 import type { SessionService } from "./session-service";
-import { logLine, NavigatorError, UnknownSessionError } from "./sessions";
+import { logLine, type NavigateResult, NavigatorError, UnknownSessionError } from "./sessions";
 import { NAVIGATOR_VERSION } from "./version";
 
 /**
@@ -42,6 +43,7 @@ import { NAVIGATOR_VERSION } from "./version";
 type GlobalRouteName = "health" | "openSession" | "killAll" | "revokeStale" | "gcProfiles";
 type SessionRouteName =
   | "navigate"
+  | "reload"
   | "snapshot"
   | "act"
   | "fillSecret"
@@ -66,6 +68,7 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   health: "GET",
   openSession: "POST",
   navigate: "POST",
+  reload: "POST",
   snapshot: "POST",
   act: "POST",
   fillSecret: "POST",
@@ -83,6 +86,7 @@ const ROUTE_METHODS: Record<RouteName, string> = {
 
 const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
   navigate: "navigate",
+  reload: "reload",
   snapshot: "snapshot",
   act: "act",
   "fill-secret": "fillSecret",
@@ -187,6 +191,37 @@ function navigatorErrorResponse(err: unknown): Response {
   return json(500, { error: "navigator_error", message: "internal error" });
 }
 
+/**
+ * Serialize a NavigateResult-shaped answer — shared by the navigate and
+ * reload (0.9.19) routes, which return the same result shape.
+ */
+function navigationResultJson(result: NavigateResult): Response {
+  return json(200, {
+    ok: true,
+    url: result.url,
+    title: result.title,
+    challenge: result.challenge,
+    // Round-5 finding 9: surface the HTTP status of the main-frame
+    // response (a 4xx/5xx error page is a successful navigation).
+    ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+    // SpeedUp Phase 2: opt-in includeSnapshot — the bounded post-op
+    // snapshot, or a structured omission reason (never a failure of
+    // the navigation itself).
+    ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+    ...(result.snapshotOmitted !== undefined ? { snapshotOmitted: result.snapshotOmitted } : {}),
+    // 0.9.3: opt-in inline screenshot — the bounded inline JPEG, its
+    // structured omission reason, or the auto-mode dedup marker.
+    ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
+    ...(result.screenshotOmitted !== undefined
+      ? { screenshotOmitted: result.screenshotOmitted }
+      : {}),
+    ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+    // A navigation that triggered a file download carries its
+    // metadata-only descriptor (bytes over the direct :9444 path).
+    ...(result.download !== undefined ? { download: result.download } : {}),
+  });
+}
+
 async function handle(
   req: Request,
   url: URL,
@@ -253,32 +288,33 @@ async function handle(
             ? { includeScreenshot: navigateInput.includeScreenshot }
             : {}),
         });
-        return json(200, {
-          ok: true,
-          url: result.url,
-          title: result.title,
-          challenge: result.challenge,
-          // Round-5 finding 9: surface the HTTP status of the main-frame
-          // response (a 4xx/5xx error page is a successful navigation).
-          ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
-          // SpeedUp Phase 2: opt-in includeSnapshot — the bounded post-op
-          // snapshot, or a structured omission reason (never a failure of
-          // the navigation itself).
-          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-          ...(result.snapshotOmitted !== undefined
-            ? { snapshotOmitted: result.snapshotOmitted }
+        return navigationResultJson(result);
+      }
+      case "reload": {
+        // 0.9.19: browser.reload — reloads the CURRENT document in place
+        // (page.reload). The body is the shared browser_reload contract
+        // WITHOUT a url (STRICT: a url key is rejected with 422); the
+        // navigator refuses a non-HTTPS current document with not_allowed
+        // before reloading.
+        const body = await readValidatedBody(req, ReloadDto);
+        if (!body.ok) return body.response;
+        // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
+        // snapshot — normalize to includeSnapshot: true so the mode reaches
+        // the capture (an explicit false + mode was rejected by the DTO).
+        const reloadInput = normalizeSnapshotCompanion(body.value);
+        const result = await service.reload(route.sessionId, {
+          ...(reloadInput.waitUntil !== undefined ? { waitUntil: reloadInput.waitUntil } : {}),
+          ...(reloadInput.includeSnapshot !== undefined
+            ? { includeSnapshot: reloadInput.includeSnapshot }
             : {}),
-          // 0.9.3: opt-in inline screenshot — the bounded inline JPEG, its
-          // structured omission reason, or the auto-mode dedup marker.
-          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
-          ...(result.screenshotOmitted !== undefined
-            ? { screenshotOmitted: result.screenshotOmitted }
+          ...(reloadInput.snapshotMode !== undefined
+            ? { snapshotMode: reloadInput.snapshotMode }
             : {}),
-          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-          // A navigation that triggered a file download carries its
-          // metadata-only descriptor (bytes over the direct :9444 path).
-          ...(result.download !== undefined ? { download: result.download } : {}),
+          ...(reloadInput.includeScreenshot !== undefined
+            ? { includeScreenshot: reloadInput.includeScreenshot }
+            : {}),
         });
+        return navigationResultJson(result);
       }
       case "snapshot": {
         // 0.9.2: the body carries the shared snapshot fields (optional mode

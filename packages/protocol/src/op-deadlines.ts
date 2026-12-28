@@ -27,7 +27,7 @@
  *   margin). A client timeout below the Hub deadline would abandon an open
  *   the Hub still completes — an orphan browser session.
  * - browser.screenshot: navigator 60 s, Hub 65 s (+5 s), client 70 s (+5 s).
- * - the other browser ops (navigate/act/snapshot/fill_secret/downloads/
+ * - the other browser ops (navigate/reload/act/snapshot/fill_secret/downloads/
  *   close/profiles): navigator 30 s, Hub 35 s (+5 s), client 40 s (+5 s).
  * - update.fetch: no navigator bound (a Hub-side chunk read); Hub 25 s,
  *   client 30 s (+5 s each side).
@@ -80,8 +80,10 @@ export const OP_DEADLINE_BROWSER_SCREENSHOT: OpDeadlineSpec = {
 };
 
 /**
- * The other navigator-driven browser ops (navigate/act/snapshot/fill_secret/
- * downloads/close/profiles): each is bounded navigator-side at 30 s.
+ * The other navigator-driven browser ops (navigate/reload/act/snapshot/
+ * fill_secret/downloads/close/profiles): each is bounded navigator-side at
+ * 30 s. 0.9.19: browser.reload joins this group; like navigate it is NOT in
+ * RETRYABLE_OPS (a timeout may mean the reload already applied).
  */
 export const OP_DEADLINE_BROWSER_OP: OpDeadlineSpec = {
   clientMs: 40_000,
@@ -95,6 +97,7 @@ export const OP_DEADLINE_UPDATE_FETCH: OpDeadlineSpec = { clientMs: 30_000, hubM
 /** The browser ops that share the 30 s navigator bound group. */
 const BROWSER_OP_GROUP: readonly OpsMethodName[] = [
   "browser.navigate",
+  "browser.reload",
   "browser.act",
   "browser.snapshot",
   "browser.fill_secret",
@@ -163,8 +166,9 @@ const RETRYABLE_OPS: ReadonlySet<string> = new Set<string>([
  * Whether a timed-out op of this method may be retried. Unknown methods are
  * NOT retryable (fail-closed): an unlisted method's side effects are
  * unknown, so a blind retry is refused. Non-idempotent ops (browser.open,
- * browser.navigate, browser.act, browser.fill_secret, browser.profile.delete,
- * secrets.inject, sudo.request, sudo.report, sudo.execdDownloadToken) are
+ * browser.navigate, browser.reload, browser.act, browser.fill_secret,
+ * browser.profile.delete, secrets.inject, sudo.request, sudo.report,
+ * sudo.execdDownloadToken) are
  * never auto-retried on timeout — the timed-out attempt may still complete
  * server-side. An `idempotencyKey` makes a safe retry explicit; it never
  * makes a non-idempotent op safe.

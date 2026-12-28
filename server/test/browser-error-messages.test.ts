@@ -96,6 +96,12 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
       ["act_native_shortcut", new NavigatorError("boom", 500, "act_native_shortcut")],
       ["act_native_control", new NavigatorError("boom", 500, "act_native_control")],
       ["act_target_unresolvable", new NavigatorError("boom", 500, "act_target_unresolvable")],
+      // 0.9.19 drag / browser.reload structured codes.
+      ["drag_out_of_viewport", new NavigatorError("boom", 500, "drag_out_of_viewport")],
+      ["drag_timeout", new NavigatorError("boom", 500, "drag_timeout")],
+      ["drag_failed", new NavigatorError("boom", 500, "drag_failed")],
+      ["reload_timeout", new NavigatorError("boom", 500, "reload_timeout")],
+      ["reload_failed", new NavigatorError("boom", 500, "reload_failed")],
       ["snapshot_blocked_sensitive", new NavigatorError("boom", 500, "snapshot_blocked_sensitive")],
       ["fill_cross_origin_target", new NavigatorError("boom", 500, "fill_cross_origin_target")],
       ["fill_target_unresolvable", new NavigatorError("boom", 500, "fill_target_unresolvable")],
@@ -209,6 +215,43 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
     );
   });
 
+  test("0.9.19 drag/reload codes map through asBrowserServiceError with the catalog texts", () => {
+    // The navigator-thrown drag and reload codes keep their structured
+    // meaning (never flatten to navigator_error or navigator_timeout —
+    // drag/reload are NOT idempotent, so their timeouts are not safe-retry
+    // signals) and answer the single owned catalog text.
+    const cases = [
+      ["drag_out_of_viewport", "drag_out_of_viewport"],
+      ["drag_timeout", "drag_timeout"],
+      ["drag_failed", "drag_failed"],
+      ["reload_timeout", "reload_timeout"],
+      ["reload_failed", "reload_failed"],
+    ] as const;
+    for (const [navigatorCode, catalogCode] of cases) {
+      const mapped = asBrowserServiceError(
+        new NavigatorError("raw navigator text", 500, navigatorCode),
+      );
+      expect(mapped.code).toBe(catalogCode);
+      expect(mapped.message).toBe(BROWSER_ERROR_MESSAGES[catalogCode]);
+      // The navigator's raw message is never echoed to the agent.
+      expect(mapped.message).not.toContain("raw navigator text");
+    }
+    // The timeout texts warn that the action may already have been applied
+    // and direct the agent to take a fresh snapshot before retrying.
+    expect(BROWSER_ERROR_MESSAGES.drag_timeout).toContain("may already have been applied");
+    expect(BROWSER_ERROR_MESSAGES.drag_timeout).toContain("snapshot");
+    expect(BROWSER_ERROR_MESSAGES.reload_timeout).toContain("may already have been applied");
+    expect(BROWSER_ERROR_MESSAGES.reload_timeout).toContain("snapshot");
+    // The drag/reload timeouts are NOT remapped to the generic
+    // navigator_timeout (unlike the open/lifecycle timeout codes).
+    expect(asBrowserServiceError(new NavigatorError("boom", 500, "drag_timeout")).code).toBe(
+      "drag_timeout",
+    );
+    expect(asBrowserServiceError(new NavigatorError("boom", 500, "reload_timeout")).code).toBe(
+      "reload_timeout",
+    );
+  });
+
   test("the profile delete not_found message is profile-appropriate (round-4 finding 6)", () => {
     const mapped = asBrowserServiceError(
       new BrowserServiceError("not_found", "Profile not found."),
@@ -244,6 +287,11 @@ describe("browser error messages avoid dead-transport marker substrings", () => 
       "act_native_shortcut",
       "act_native_control",
       "act_target_unresolvable",
+      "drag_out_of_viewport",
+      "drag_timeout",
+      "drag_failed",
+      "reload_timeout",
+      "reload_failed",
       "fill_cross_origin_target",
       "fill_target_unresolvable",
       "profile_unrestorable",

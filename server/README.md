@@ -406,7 +406,10 @@ gateway's capability descriptor, the ops log and the console's method filter:
 `sudo.report`, `sudo.execdDownloadToken` (the installer's one-shot mint over
 the ephemeral pre-HELLO path), `update.check` / `update.fetch` (self-update,
 docs/design/self-update.md), and the browser feature's `browser.open` /
-`browser.navigate` / `browser.snapshot` / `browser.act` / `browser.fill_secret`
+`browser.navigate` / `browser.reload` (0.9.19 — `page.reload` of the current
+HTTPS document, no `url` input) / `browser.snapshot` / `browser.act`
+(0.9.19 adds the `drag` action with `from`/`to` endpoints) /
+`browser.fill_secret`
 / `browser.screenshot` / `browser.close` (absent from a Hub with the browser
 feature disabled — the handler then answers `browser_disabled`).
 `secrets.inject` is env-map only: `env` is a plain object of

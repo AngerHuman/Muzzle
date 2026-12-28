@@ -16,6 +16,7 @@
 import {
   BROWSER_ACT_ACTIONS,
   BROWSER_SNAPSHOT_MODES,
+  BROWSER_WAIT_UNTIL_VALUES,
   type BrowserSnapshotMode,
   MAX_BATCH_ACTIONS,
   MAX_SNAPSHOT_DEPTH,
@@ -213,6 +214,39 @@ function actSnapshotAuditParams(method: string, raw: unknown): Record<string, un
 }
 
 /**
+ * 0.9.19: metadata-only audit params for browser.reload — the FACT of the
+ * op (sessionId + the safe option flags), never content. Constructed
+ * explicitly from the RAW wire params, never copied wholesale (the ordinary
+ * row would echo arbitrary keys a rejected request carried): only
+ * whitelisted, shape-gated fields (session id wire shape, the waitUntil /
+ * snapshotMode enums, the boolean flags) are re-derived for the log row.
+ * Reload carries no URL and no coordinates by contract; nothing else is
+ * whitelisted.
+ */
+function reloadAuditParams(raw: unknown): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  if (!isRecord(raw)) return params;
+  if (typeof raw.sessionId === "string" && SESSION_ID_RE.test(raw.sessionId)) {
+    params.sessionId = raw.sessionId;
+  }
+  if (
+    typeof raw.waitUntil === "string" &&
+    (BROWSER_WAIT_UNTIL_VALUES as readonly string[]).includes(raw.waitUntil)
+  ) {
+    params.waitUntil = raw.waitUntil;
+  }
+  if (typeof raw.includeSnapshot === "boolean") params.includeSnapshot = raw.includeSnapshot;
+  if (typeof raw.includeScreenshot === "boolean") params.includeScreenshot = raw.includeScreenshot;
+  if (
+    typeof raw.snapshotMode === "string" &&
+    (BROWSER_SNAPSHOT_MODES as readonly string[]).includes(raw.snapshotMode)
+  ) {
+    params.snapshotMode = raw.snapshotMode;
+  }
+  return params;
+}
+
+/**
  * 0.9.13: the safe snapshot telemetry a browser.snapshot ERROR row carries
  * when no result observation was attached (the op settled before a capture
  * rode the result): `attached: false` plus the standalone delivery path,
@@ -247,6 +281,11 @@ function snapshotErrorAuditParams(raw: unknown): Record<string, unknown> {
  *   BrowserResultObservation metadata (nested snapshot/screenshot objects)
  *   when the handler attached one — never text/key/ref/coordinates, typed
  *   values or snapshot content;
+ * - browser.reload (0.9.19) records the ordinary row shape with explicitly
+ *   sanitized params (sessionId + the safe waitUntil/includeSnapshot/
+ *   includeScreenshot/snapshotMode flags via reloadAuditParams) plus the
+ *   0.9.13 result telemetry when attached — never raw params, snapshot
+ *   text or imageBase64;
  * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
  *   the ordinary row — their params carry sessionId/secretKey/url only,
  *   never secret or cookie values;
@@ -295,6 +334,19 @@ export class BrowserAuditPolicy implements OpAuditPolicy {
     // recording — alongside the sessionId params, before the exclave
     // fetches the artifact. The method must match the observation's key so a
     // stray observation can never leak into another op's row.
+    // 0.9.19: browser.reload records the ordinary row shape with explicitly
+    // sanitized params (never the raw params: a rejected request may carry
+    // arbitrary keys/content) plus the 0.9.13 result telemetry when the
+    // handler attached a BrowserResultObservation — metadata only, never
+    // snapshot text or imageBase64.
+    if (ctx.method === "browser.reload") {
+      const row = ordinaryAuditRow(ctx);
+      const params = reloadAuditParams(ctx.params);
+      if (observation instanceof BrowserResultObservation) {
+        Object.assign(params, observation.metadata());
+      }
+      return [{ ...row, params }];
+    }
     // 0.9.13: browser.navigate with a requested snapshot/inline screenshot
     // attaches a BrowserResultObservation — merge its METADATA ONLY into
     // the ordinary row (never snapshot text or imageBase64).

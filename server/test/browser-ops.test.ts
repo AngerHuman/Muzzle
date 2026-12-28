@@ -720,6 +720,216 @@ describe("browser.act click_at (viewport coordinate click)", () => {
   });
 });
 
+describe("browser.act drag (0.9.19)", () => {
+  test("drag passes the validated from/to endpoints and steps hint to the navigator", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "drag",
+      from: { ref: "e1" },
+      to: { x: 350, y: 175 },
+      steps: 12,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.ok).toBe(true);
+    // The navigator received exactly the drag body (undefined companions are
+    // dropped by JSON, like for the other actions).
+    expect(stack.navigator.actBodies).toEqual([
+      { action: "drag", from: { ref: "e1" }, to: { x: 350, y: 175 }, steps: 12 },
+    ]);
+  });
+
+  test("drag accepts coordinate endpoints and a frame-qualified ref endpoint", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const res = await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "drag",
+      from: { x: 0, y: 0 },
+      to: { ref: "f1e12" },
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(stack.navigator.actBodies).toEqual([
+      { action: "drag", from: { x: 0, y: 0 }, to: { ref: "f1e12" } },
+    ]);
+  });
+
+  test("drag rejects invalid endpoint shapes and companion conflicts with bad_request before any navigator call", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const badParams: Record<string, unknown>[] = [
+      { action: "drag", from: { ref: "e1" } }, // to missing
+      { action: "drag", to: { ref: "e1" } }, // from missing
+      { action: "drag", from: { ref: "e1" }, to: { ref: "e2" }, ref: "e3" }, // top-level ref
+      { action: "drag", from: { ref: "e1" }, to: { ref: "e2" }, text: "a" }, // top-level text
+      { action: "drag", from: { ref: "e1" }, to: { ref: "e2" }, x: 1, y: 2 }, // top-level x/y
+      { action: "click", ref: "e1", from: { ref: "e1" }, to: { ref: "e2" } }, // drag fields on click
+      { action: "click", ref: "e1", steps: 4 }, // steps on a non-drag action
+      { action: "drag", from: { ref: "e1", x: 1, y: 2 }, to: { ref: "e2" } }, // ref+x+y mixed
+      { action: "drag", from: { x: 1 }, to: { ref: "e2" } }, // partial coordinate endpoint
+      { action: "drag", from: { ref: "e1" }, to: { x: 1, y: 100_001 } }, // coordinate over cap
+      { action: "drag", from: { ref: "e1" }, to: { ref: "e2" }, steps: 0 }, // steps under range
+      { action: "drag", from: { ref: "e1" }, to: { ref: "e2" }, steps: 65 }, // steps over cap
+      { action: "drag", from: { ref: "e1" }, to: { ref: "e2" }, steps: 1.5 }, // steps float
+      { action: "drag", from: { ref: "e1", extra: 1 }, to: { ref: "e2" } }, // unknown endpoint key
+      { action: "drag", from: { ref: "not-a-ref" }, to: { ref: "e2" } }, // bad ref shape
+      {
+        action: "drag",
+        from: { ref: "e1" },
+        to: { ref: "e2" },
+        actions: [{ action: "click", ref: "e1" }],
+      }, // single+batch mode conflict
+      { actions: [{ action: "drag", from: { ref: "e1" } }] }, // batch item missing to
+    ];
+    for (const params of badParams) {
+      const res = await callOp(stack.conn, "browser.act", {
+        sessionId: opened.sessionId,
+        ...params,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("bad_request");
+    }
+    // None of the rejected calls reached the navigator.
+    expect(stack.navigator.actBodies).toEqual([]);
+  });
+
+  test("drag records exactly one metadata-only audit row (endpoints, coordinates and steps never appear)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.act", {
+      sessionId: opened.sessionId,
+      action: "drag",
+      from: { ref: "e1" },
+      to: { x: 353, y: 179 },
+      steps: 13,
+    });
+    const rows = opsLogRows(stack, "browser.%");
+    const actRows = rows.filter((r) => r.method === "browser.act");
+    expect(actRows).toHaveLength(1);
+    expect(actRows[0]?.status).toBe("ok");
+    expect(actRows[0]?.error_code).toBeNull();
+    // Metadata only: sessionId + action name + batch telemetry — no from/to,
+    // no coordinates, no steps, no arbitrary keys.
+    expect(JSON.parse(actRows[0]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      action: "drag",
+      isBatched: false,
+      batchLen: 1,
+    });
+    // The drag payload appears nowhere in any audit row.
+    for (const row of rows) {
+      const params = JSON.parse(row.params) as Record<string, unknown>;
+      expect(params.from).toBeUndefined();
+      expect(params.to).toBeUndefined();
+      expect(params.steps).toBeUndefined();
+      expect(paramsContainNumber(params, [353, 179, 13])).toBe(false);
+    }
+  });
+});
+
+describe("browser.reload (0.9.19)", () => {
+  test("reloads the current page and passes the options to the navigator", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    // Navigate first so the session's current URL is HTTPS (the fake
+    // navigator answers the reload with the session's current URL).
+    const nav = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    expect(nav.type).toBe(MESSAGE_TYPE.RESULT);
+    const res = await callOp(stack.conn, "browser.reload", {
+      sessionId: opened.sessionId,
+      waitUntil: "domcontentloaded",
+      includeSnapshot: true,
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.url).toBe("https://login.test/");
+    expect(res.result.title).toBe("Fake Title");
+    // No url field rides the reload request — only the options.
+    expect(stack.navigator.reloadBodies).toEqual([
+      { waitUntil: "domcontentloaded", includeSnapshot: true },
+    ]);
+  });
+
+  test("reload rejects a url key, invalid options and companion conflicts with bad_request before any navigator call", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    const before = stack.navigator.requests.length;
+    const badParams: Record<string, unknown>[] = [
+      { url: "https://login.test/" }, // reload takes no url
+      { waitUntil: "networkidle" },
+      { includeSnapshot: "yes" },
+      { includeSnapshot: false, snapshotMode: "compact" },
+      { snapshotMode: "minimal" },
+      { timeoutMs: 5000 }, // no public timeout
+      { bogus: 1 },
+    ];
+    for (const params of badParams) {
+      const res = await callOp(stack.conn, "browser.reload", {
+        sessionId: opened.sessionId,
+        ...params,
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("bad_request");
+    }
+    expect(stack.navigator.requests.length).toBe(before);
+    expect(stack.navigator.reloadBodies).toEqual([]);
+  });
+
+  test("reload binds the session gate: an unknown session answers session_not_found", async () => {
+    const stack = await setupBrowserStack();
+    const res = await callOp(stack.conn, "browser.reload", { sessionId: "bs_unknown-1" });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("session_not_found");
+    expect(stack.navigator.reloadBodies).toEqual([]);
+  });
+
+  test("reload answers not_allowed when the final URL after the reload is not HTTPS", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // Simulate a downgrade landing after the reload (e.g. a redirect to
+    // plain HTTP): the fake navigator answers the reload with it.
+    stack.navigator.sessionUrls.set(opened.sessionId, "http://login.test/");
+    const res = await callOp(stack.conn, "browser.reload", { sessionId: opened.sessionId });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("not_allowed");
+    // Fail-closed: the denied final URL clears the cached host.
+    const session = stack.ctx.instance.browserService
+      ?.listSessions()
+      .find((s) => s.sessionId === opened.sessionId);
+    expect(session?.currentHost).toBeNull();
+  });
+
+  test("reload records one sanitized metadata-only audit row", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    await callOp(stack.conn, "browser.reload", {
+      sessionId: opened.sessionId,
+      waitUntil: "load",
+    });
+    const rows = opsLogRows(stack, "browser.reload");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("ok");
+    expect(rows[0]?.error_code).toBeNull();
+    // Metadata only: sessionId + the whitelisted flags — never a URL or
+    // page content.
+    expect(JSON.parse(rows[0]?.params ?? "{}")).toEqual({
+      sessionId: opened.sessionId,
+      waitUntil: "load",
+    });
+  });
+});
+
 describe("SpeedUp Phase 2: navigate options and batched act pass-through", () => {
   test("browser.navigate passes waitUntil/includeSnapshot to the navigator and passes the snapshot through", async () => {
     const stack = await setupBrowserStack();
@@ -2249,6 +2459,51 @@ describe("navigator error-code mapping", () => {
     }
   });
 
+  test("0.9.19: navigator drag_* answers keep their structured codes through the Hub", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    try {
+      for (const code of ["drag_out_of_viewport", "drag_timeout", "drag_failed"]) {
+        stack.navigator.failActCode = code;
+        const res = await callOp(stack.conn, "browser.act", {
+          sessionId: opened.sessionId,
+          action: "drag",
+          from: { ref: "e1" },
+          to: { ref: "e2" },
+        });
+        expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+        expect(res.code).toBe(code);
+        expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+      }
+    } finally {
+      stack.navigator.failActCode = null;
+    }
+  });
+
+  test("0.9.19: navigator reload_timeout / reload_failed answers keep their structured codes through the Hub", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    try {
+      stack.navigator.failReloadCode = "reload_timeout";
+      const timeout = await callOp(stack.conn, "browser.reload", {
+        sessionId: opened.sessionId,
+      });
+      expect(timeout.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(timeout.code).toBe("reload_timeout");
+      expect(JSON.stringify(timeout)).not.toContain(SECRET_PASSWORD);
+
+      stack.navigator.failReloadCode = "reload_failed";
+      const failed = await callOp(stack.conn, "browser.reload", {
+        sessionId: opened.sessionId,
+      });
+      expect(failed.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(failed.code).toBe("reload_failed");
+      expect(JSON.stringify(failed)).not.toContain(SECRET_PASSWORD);
+    } finally {
+      stack.navigator.failReloadCode = null;
+    }
+  });
+
   test("asBrowserServiceError maps structured codes and defaults to navigator_error", () => {
     const notAllowed = asBrowserServiceError(
       new NavigatorError("navigation blocked by egress policy", 500, "not_allowed"),
@@ -2277,6 +2532,12 @@ describe("navigator error-code mapping", () => {
       "act_native_shortcut",
       "act_native_control",
       "act_target_unresolvable",
+      // 0.9.19 drag / browser.reload structured codes.
+      "drag_out_of_viewport",
+      "drag_timeout",
+      "drag_failed",
+      "reload_timeout",
+      "reload_failed",
       "fill_cross_origin_target",
       "fill_target_unresolvable",
       // Navigator file download support: structured download failure codes.

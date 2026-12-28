@@ -14,6 +14,7 @@ import {
   FillSecretDto,
   NavigateDto,
   OpenSessionDto,
+  ReloadDto,
   SessionPathDto,
   SnapshotDto,
 } from "./dto";
@@ -632,5 +633,179 @@ describe("NavigateDto/ActDto snapshotMode companion rule (0.9.2, relaxed 0.9.7)"
         snapshotMode: "full",
       }).ok,
     ).toBe(false);
+  });
+});
+
+describe("ActDto drag cases (0.9.19 shared browser_act contract)", () => {
+  test("accepts all four endpoint combinations", () => {
+    expect(ActDto.validate({ action: "drag", from: { ref: "e1" }, to: { ref: "e2" } }).ok).toBe(
+      true,
+    );
+    expect(
+      ActDto.validate({ action: "drag", from: { ref: "e1" }, to: { x: 700, y: 500 } }).ok,
+    ).toBe(true);
+    expect(
+      ActDto.validate({ action: "drag", from: { x: 100, y: 100 }, to: { ref: "e2" } }).ok,
+    ).toBe(true);
+    expect(
+      ActDto.validate({
+        action: "drag",
+        from: { x: 100, y: 100 },
+        to: { x: 700, y: 500 },
+        steps: 3,
+      }).ok,
+    ).toBe(true);
+    // Frame-qualified refs are allowed in endpoints.
+    expect(ActDto.validate({ action: "drag", from: { ref: "f1e2" }, to: { ref: "e3" } }).ok).toBe(
+      true,
+    );
+  });
+
+  test("requires from and to for drag", () => {
+    expect(ActDto.validate({ action: "drag", from: { ref: "e1" } }).ok).toBe(false);
+    expect(ActDto.validate({ action: "drag", to: { ref: "e2" } }).ok).toBe(false);
+    expect(ActDto.validate({ action: "drag" }).ok).toBe(false);
+  });
+
+  test("an endpoint takes exactly one of ref or x+y", () => {
+    // Both ref and coordinates in one endpoint.
+    expect(
+      ActDto.validate({
+        action: "drag",
+        from: { ref: "e1", x: 1, y: 2 },
+        to: { ref: "e2" },
+      }).ok,
+    ).toBe(false);
+    // Neither.
+    expect(ActDto.validate({ action: "drag", from: {}, to: { ref: "e2" } }).ok).toBe(false);
+    // Only x without y.
+    expect(ActDto.validate({ action: "drag", from: { x: 1 }, to: { ref: "e2" } }).ok).toBe(false);
+    // Unknown key inside an endpoint (STRICT nested DTO).
+    expect(
+      ActDto.validate({
+        action: "drag",
+        from: { ref: "e1", button: "left" },
+        to: { ref: "e2" },
+      }).ok,
+    ).toBe(false);
+    // Bad ref shape / non-integer / out-of-cap coordinates.
+    expect(ActDto.validate({ action: "drag", from: { ref: "nope" }, to: { ref: "e2" } }).ok).toBe(
+      false,
+    );
+    expect(ActDto.validate({ action: "drag", from: { x: 1.5, y: 2 }, to: { ref: "e2" } }).ok).toBe(
+      false,
+    );
+    expect(
+      ActDto.validate({ action: "drag", from: { x: 100_001, y: 2 }, to: { ref: "e2" } }).ok,
+    ).toBe(false);
+    expect(ActDto.validate({ action: "drag", from: { x: -1, y: 2 }, to: { ref: "e2" } }).ok).toBe(
+      false,
+    );
+  });
+
+  test("steps is an integer 1..64 and drag-only", () => {
+    expect(
+      ActDto.validate({
+        action: "drag",
+        from: { ref: "e1" },
+        to: { ref: "e2" },
+        steps: 1,
+      }).ok,
+    ).toBe(true);
+    expect(
+      ActDto.validate({
+        action: "drag",
+        from: { ref: "e1" },
+        to: { ref: "e2" },
+        steps: 64,
+      }).ok,
+    ).toBe(true);
+    for (const steps of [0, 65, 1.5, "8"]) {
+      expect(
+        ActDto.validate({ action: "drag", from: { ref: "e1" }, to: { ref: "e2" }, steps }).ok,
+      ).toBe(false);
+    }
+    // Forbidden for every other action.
+    expect(ActDto.validate({ action: "click", ref: "e1", steps: 8 }).ok).toBe(false);
+    expect(ActDto.validate({ action: "click_at", x: 1, y: 2, steps: 8 }).ok).toBe(false);
+  });
+
+  test("from/to are forbidden for every non-drag action", () => {
+    expect(ActDto.validate({ action: "click", ref: "e1", from: { ref: "e2" } }).ok).toBe(false);
+    expect(ActDto.validate({ action: "click", ref: "e1", to: { x: 1, y: 2 } }).ok).toBe(false);
+    expect(
+      ActDto.validate({
+        action: "fill",
+        ref: "e1",
+        text: "a",
+        from: { x: 1, y: 2 },
+        to: { x: 3, y: 4 },
+      }).ok,
+    ).toBe(false);
+  });
+
+  test("drag forbids the top-level single-action fields", () => {
+    for (const extra of [{ ref: "e1" }, { text: "a" }, { key: "Enter" }, { x: 1 }, { y: 2 }]) {
+      expect(
+        ActDto.validate({
+          action: "drag",
+          from: { ref: "e1" },
+          to: { ref: "e2" },
+          ...extra,
+        }).ok,
+      ).toBe(false);
+    }
+  });
+
+  test("actions[] stays mutually exclusive with from/to/steps", () => {
+    expect(
+      ActDto.validate({
+        actions: [{ action: "drag", from: { ref: "e1" }, to: { ref: "e2" } }],
+        from: { ref: "e1" },
+      }).ok,
+    ).toBe(false);
+    expect(
+      ActDto.validate({
+        actions: [{ action: "click", ref: "e1" }],
+        steps: 8,
+      }).ok,
+    ).toBe(false);
+    // A drag item inside a batch is valid.
+    expect(
+      ActDto.validate({
+        actions: [{ action: "drag", from: { ref: "e1" }, to: { x: 5, y: 5 } }],
+      }).ok,
+    ).toBe(true);
+    // A batch item missing its endpoints is rejected.
+    expect(ActDto.validate({ actions: [{ action: "drag", from: { ref: "e1" } }] }).ok).toBe(false);
+  });
+});
+
+describe("ReloadDto (0.9.19 shared browser_reload contract)", () => {
+  test("accepts an empty body and the optional fields", () => {
+    expect(ReloadDto.validate({}).ok).toBe(true);
+    expect(ReloadDto.validate({ waitUntil: "load" }).ok).toBe(true);
+    expect(ReloadDto.validate({ waitUntil: "domcontentloaded" }).ok).toBe(true);
+    expect(ReloadDto.validate({ includeSnapshot: true }).ok).toBe(true);
+    expect(ReloadDto.validate({ includeScreenshot: true }).ok).toBe(true);
+    expect(ReloadDto.validate({ includeSnapshot: true, snapshotMode: "compact" }).ok).toBe(true);
+    // 0.9.7: the mode implies the snapshot when includeSnapshot is omitted.
+    expect(ReloadDto.validate({ snapshotMode: "interactive" }).ok).toBe(true);
+  });
+
+  test("rejects url and any other unknown key (STRICT)", () => {
+    expect(ReloadDto.validate({ url: "https://example.com/" }).ok).toBe(false);
+    expect(ReloadDto.validate({ bogus: 1 }).ok).toBe(false);
+    expect(ReloadDto.validate({ timeoutMs: 5000 }).ok).toBe(false);
+  });
+
+  test("rejects invalid field values", () => {
+    expect(ReloadDto.validate({ waitUntil: "networkidle" }).ok).toBe(false);
+    expect(ReloadDto.validate({ includeSnapshot: "yes" }).ok).toBe(false);
+    expect(ReloadDto.validate({ includeScreenshot: 1 }).ok).toBe(false);
+    expect(ReloadDto.validate({ snapshotMode: "minimal" }).ok).toBe(false);
+    // The snapshotMode companion rule matches navigate: an explicit
+    // includeSnapshot: false with the mode is contradictory.
+    expect(ReloadDto.validate({ includeSnapshot: false, snapshotMode: "compact" }).ok).toBe(false);
   });
 });

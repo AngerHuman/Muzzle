@@ -545,7 +545,7 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   capabilities, browser uid cannot read the key or /proc/1/environ, and the
   browser child env carries no control token.
 - **Per-session operation serialization**: every page operation
-  (navigate/snapshot/act/fill_secret/screenshot) runs under a per-session
+  (navigate/reload/snapshot/act/fill_secret/screenshot) runs under a per-session
   lock; closeSession marks the session closed and removes it from the
   registry FIRST (queued ops abort), waits briefly for in-flight ops
   (bounded), then tears down in kill order — ingress revoke first (kills the
@@ -576,7 +576,9 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   (fontconfig cache, temp profiles, browser home, wrapper runtime dir, secure
   TLS copies) are provided via tmpfs overlays (the rootfs is read-only).
 - **Bounded timeouts**: Camoucat launch (120s), aria snapshot (30s),
-  screenshot (60s per attempt), navigate (30s), act actions (30s), fill_secret
+  screenshot (60s per attempt), navigate (30s), reload (30s, 0.9.19 — the
+  same fixed navigate bound, no public timeout override), act actions (30s,
+  drag included), fill_secret
   (30s), phase-1 header deadline (5s), CONNECT negotiation (10s), target dial
   (10s), ingress dial + TLS handshake (10s), closeSession teardown steps
   (proxy 10s / context 10s / browser 15s) all have bounded timeouts. Each page
@@ -599,7 +601,19 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   ~262028 B); only direct control-API access with no Hub in the path falls
   back to `LOCAL_DEV_MAX_RESULT_BYTES` (1 MiB). `killAll` cancels
   in-flight opens. The control API enforces the 1 MiB body limit while
-  streaming, not after buffering.
+  streaming, not after buffering. 0.9.19 capture-budget rule: an included
+  capture on drag/reload (or any op) gets only the REMAINING op-deadline
+  budget — when the capture cannot finish inside it, the result degrades to
+  the structured omission markers (`snapshotOmitted` / `screenshotOmitted`)
+  instead of failing the action, and the action's own result still stands.
+  Batch-wide timeout caveat: there is NO batch-wide deadline refactor in this
+  release — a batched `actions[]` run draws every item (drag included) from
+  the same per-op backstop, so a long batch can exhaust the op deadline
+  mid-batch and answer `act_timeout` with the per-action statuses of the
+  items that already ran. 0.9.19 retry rule: drag and reload are NOT
+  auto-retried anywhere on the path (they are non-idempotent — a timeout may
+  mean the action applied); only the explicitly idempotent read-only ops keep
+  the idempotency-key retry.
 
 ## Agent-facing ops (action-only)
 
@@ -615,6 +629,21 @@ deliberately not offered — it flakes on polling/WebSocket apps), and
 aria snapshot ride in the result — a snapshot failure or an over-budget
 capture NEVER fails the navigation, the result carries a structured
 `snapshotOmitted` reason code instead ·
+`browser.reload {sessionId, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}` ->
+`{url, title, challenge, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, ...}`
+(0.9.19) — a SEPARATE op (not a navigate flag, not `goto(currentUrl)`): the
+navigator runs `page.reload` on the current document under the fixed
+navigate timeout. The input is the SpeedUp Phase 2 navigation option set
+WITHOUT `url` (STRICT DTO — a `url` key is an unknown-key `bad_request`, and
+there is no public `timeoutMs`). The current document must be HTTPS:
+`about:blank`, `about:srcdoc`, `data:`, `file:` and plain-http documents are
+refused with `not_allowed` BEFORE any reload happens. The result carries the
+same NavigateResult shape as navigate (a 4xx/5xx error page is a SUCCESSFUL
+reload carrying `httpStatus`, exactly like navigate). Cookies and storage
+survive (same browser context); the document and JS heap are new. Failures
+answer `reload_timeout` / `reload_failed`. Reload is NOT auto-retried
+(non-idempotent — a timeout may mean the reload already applied); the agent
+re-reads state with a fresh snapshot before deciding to retry ·
 `browser.snapshot {sessionId, mode?, maxDepth?}` -> aria snapshot with `eN` refs (main-frame
 refs may carry an `fN` prefix like `f1e12` after navigations/reloads;
 frame-qualified `fNeN` inside iframes — consumers must accept the `f?eN`
@@ -697,13 +726,51 @@ issue #150 — without it the humanized mouse moves over the widget but clicks
 never activate the checkbox). Trade-off: camoucore warns disabling COOP can
 potentially be detected by sophisticated WAFs; accepted deliberately (the
 warning is suppressed by `i_know_what_im_doing: true`) ·
+`browser.act {sessionId, action: "drag", from: {ref}|{x,y}, to: {ref}|{x,y}, steps?}` →
+`{ok, url, title, urlChanged}` (0.9.19) — the drag action. Each `from`/`to`
+endpoint takes EXACTLY one of `ref` (aria snapshot ref, frame-qualified
+`fNeN` allowed) or `x`+`y` (integer CSS viewport pixels, wire-capped at
+100000 and fail-closed against the live viewport at runtime with
+`drag_out_of_viewport`); mixing `ref` with `x`/`y` inside one endpoint is a
+`bad_request`. `steps` is an optional hint (integer 1..64, runtime default 8)
+for the intermediate mouse moves. Drag forbids the top-level
+`ref`/`text`/`key`/`x`/`y` fields, and every other action forbids
+`from`/`to`/`steps` (enforced identically by the shared DTO on every
+surface). Runtime sequence: the source endpoint is resolved BEFORE
+`mouse.down` (a stale ref source answers `act_target_unresolvable` within the
+bounded resolution timeout); a ref destination is resolved AFTER
+`mouse.down`, so a source-triggered DOM change cannot invalidate it; the move
+runs as raw `page.mouse` with Camoucat humanization in `steps` increments;
+`mouse.up` is best-effort in a `finally`, so a failed move never leaves the
+button pressed. Error codes: `drag_out_of_viewport` (an endpoint outside the
+live viewport), `drag_timeout` (the act timeout/backstop expired mid-drag),
+`drag_failed` (the mouse sequence itself failed), plus
+`act_target_unresolvable` for an unresolvable ref endpoint. All drag errors
+carry UNCERTAIN-OUTCOME semantics — the drag may have partially applied — so
+the agent must take a FRESH snapshot before any retry, and there is NO
+auto-retry (drag is non-idempotent, like reload). In batched `actions[]` mode
+a drag item follows the same endpoint rules and the batch stays fail-fast on
+the first error ·
+
+Deferred OUT of 0.9.19 (deliberately not implemented, recorded here so a
+future ticket can pick them up): a generic `computer_use` tool (any future
+version must be a thin client adapter over the existing ops, with no new
+runtime command language and no raw evaluate); a dedicated `browser_drag`
+tool/op or convenience alias (drag stays an action inside `browser_act`);
+`durationMs`, a public `timeoutMs`, right/middle mouse buttons, modifiers and
+touch input for drag; drag-to-scroll/wheel, `drag_scroll_changed` and an
+exact-step raw input channel; first-class Camoucat drag humanization;
+`browser_navigate({reload:true})` consolidation; `networkidle`/`commit`
+reload `waitUntil` values; richer screenshot viewport/DPR metadata beyond the
+`scale: "css"` contract; automatic retry of drag/reload; and a batch-wide
+deadline refactor ·
 `browser.act {sessionId, actions: [...], includeSnapshot?}` — SpeedUp Phase 2
 BATCHED mode: 1-16 action objects (each shaped exactly like a single action
 with its companion rules) executed in order in ONE round-trip under one
 session lock, fail-fast on the first error, JS dialog or popup. `actions[]`
 is mutually exclusive with the single-action fields (`action`/`ref`/`text`/
-`key`/`x`/`y` — enforced identically by the shared DTO on every surface and
-re-checked at runtime navigator-side). Every item keeps ALL per-action safety
+`key`/`x`/`y`/`from`/`to`/`steps` — enforced identically by the shared DTO on
+every surface and re-checked at runtime navigator-side). Every item keeps ALL per-action safety
 checks (native-control fast refusal, hidden-checkbox fallback, fill gates,
 browser-chrome shortcut refusal, click_at viewport bounds, humanized input,
 session lock). The result carries per-action statuses of the executed items
@@ -801,23 +868,31 @@ one op over the same mTLS ops plane — no control traffic reaches the navigator
 outside the Hub's own control API (the only client->navigator traffic is the
 granted per-stream TLS egress data path dialed by the EgressManager):
 
-| Tool                    | Args                                                                                                             | Returns                                                                                                                                                                                                                                                |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `browser_open`          | `{recordVideo?}`                                                                                                 | `{sessionId}`                                                                                                                                                                                                                                          |
-| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                              | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                                                 |
-| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                  | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, wire default full; 0.9.16 this MCP tool defaults an omitted mode to compact at the client layer) |
-| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}` | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                             |
-| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                           | `{filled, status?, challenge?}`                                                                                                                                                                                                                        |
-| `browser_screenshot`    | `{sessionId}`                                                                                                    | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                               |
-| `browser_downloads`     | `{sessionId}`                                                                                                    | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                        |
-| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                  | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                 |
-| `browser_close`         | `{sessionId}`                                                                                                    | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                                                                               |
+| Tool                    | Args                                                                                                                                                      | Returns                                                                                                                                                                                                                                                |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `browser_open`          | `{recordVideo?}`                                                                                                                                          | `{sessionId}`                                                                                                                                                                                                                                          |
+| `browser_navigate`      | `{sessionId, url, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                                                                       | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                                                 |
+| `browser_reload`        | `{sessionId, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}` (0.9.19 — NO `url`; non-HTTPS current document refused with `not_allowed`) | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?}` — the NavigateResult shape; `page.reload`, cookies/storage survive, document/JS heap new                                   |
+| `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                                                           | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, wire default full; 0.9.16 this MCP tool defaults an omitted mode to compact at the client layer) |
+| `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, from?, to?, steps?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                      | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                             |
+| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                                                                    | `{filled, status?, challenge?}`                                                                                                                                                                                                                        |
+| `browser_screenshot`    | `{sessionId}`                                                                                                                                             | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                               |
+| `browser_downloads`     | `{sessionId}`                                                                                                                                             | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                        |
+| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                 |
+| `browser_close`         | `{sessionId}`                                                                                                                                             | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                                                                               |
 
-The `ref?`/`text?`/`key?`/`x?`/`y?` markers in the table above are conditional,
+The `ref?`/`text?`/`key?`/`x?`/`y?`/`from?`/`to?`/`steps?` markers in the
+table above are conditional,
 not freely optional (the companion rule, enforced identically client-side and
 Hub-side): `browser_act` `click` requires `ref` and no `x`/`y`; `fill`/`type`
 require `ref`+`text`; `press` requires `ref`+`key`; `click_at` requires `x`+`y`
-with no `ref`/`text`/`key`. `browser_act` takes exactly one of `action`
+with no `ref`/`text`/`key`; 0.9.19 `drag` requires `from`+`to` (endpoint
+objects taking exactly one of `ref` or `x`+`y` each, frame-qualified refs
+allowed) with no top-level `ref`/`text`/`key`/`x`/`y`, plus optional `steps`
+(1..64 hint, default 8) — and every other action forbids `from`/`to`/`steps`.
+0.9.19 `browser_reload` takes the navigate option set WITHOUT `url` (a `url`
+key is an unknown-key `bad_request`) and refuses a non-HTTPS current document
+with `not_allowed` before any reload. `browser_act` takes exactly one of `action`
 (single-action mode) or `actions[]` (batched mode, 1-16 items, each with the
 same companion rules) — never both, never neither; `action` is therefore
 optional at the schema level and the mode rule runs in the shared DTO.
@@ -851,7 +926,10 @@ action-name list plus `actionCount` (batch mode), and safe option flags
 raw request params, so `text`, `key`, `ref`, `x`/`y` coordinates, typed
 values, snapshot body/ARIA content and arbitrary extra keys never reach the
 log — even a rejected (`bad_request`) call records one sanitized row with
-its status/errorCode. Aggregated audit across calls remains out of scope
+its status/errorCode. 0.9.19: `browser.reload` rows take the same sanitized
+whitelist (sessionId + safe option flags only), and drag rows record the
+action name alone — the nested `from`/`to` refs, endpoint coordinates and
+`steps` NEVER reach the log. Aggregated audit across calls remains out of scope
 (see Follow-ups).
 
 `recordVideo` and the close-time recording descriptor are specified in
@@ -873,13 +951,17 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   before the tunnel handshake completes.
 - **Input validation** uses `@muzzle/validator` DTOs (AGENTS.md) mirroring the
   Hub's op param DTOs: sessionId shape, https-only URL, action enum
-  (`click|fill|type|press|click_at`), ref shape (`eN`, or `fNeN` — main-frame
+  (`click|fill|type|press|click_at|drag`), ref shape (`eN`, or `fNeN` — main-frame
   refs may carry an `fN` prefix after navigations/reloads, so consumers must
   accept `f?eN`, not parse `^e\d+$` only), secretKey shape, field
   enum (`username|password`), and `x`/`y` as non-negative integer viewport
-  coordinates (0..100000). Bad input returns a tool error and never reaches
+  coordinates (0..100000), plus 0.9.19 drag endpoints (`from`/`to` objects
+  taking exactly one of `ref` or `x`+`y`, optional `steps` 1..64). Bad input
+  returns a tool error and never reaches
   the Hub. Companion-field rules (click needs ref; fill/type need ref+text;
-  press needs ref+key; click_at needs x+y and no ref/text/key; ref actions
+  press needs ref+key; click_at needs x+y and no ref/text/key; 0.9.19 drag
+  needs from+to and no top-level ref/text/key/x/y, and every other action
+  forbids from/to/steps; ref actions
   take no x/y; ref needs field) are enforced client-side identically to the
   Hub.
 - **Errors** preserve the Hub's codes verbatim in the tool error message
@@ -895,6 +977,10 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   `screenshot_unmaskable`, `click_at_out_of_viewport`, `act_timeout`,
   `act_fill_disabled`, `act_fill_not_fillable`, `act_dialog_auto_dismissed`,
   `act_native_shortcut`, `act_native_control`, `act_target_unresolvable`,
+  0.9.19 `drag_out_of_viewport`, `drag_timeout`, `drag_failed`,
+  `reload_timeout`, `reload_failed` (drag/reload errors carry
+  uncertain-outcome semantics — the action may have partially applied; take a
+  fresh snapshot before any retry, there is no auto-retry),
   `fill_cross_origin_target`, `fill_target_unresolvable`, plus the file
   download codes `download_too_large`, `download_timeout`, `download_failed`,
   `artifact_quota_exceeded` and `download_unsupported` (a client without the
@@ -917,6 +1003,11 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   Binary streaming Phase 0 (ticket
   `bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq`): the navigator
   captures ONE bounded-quality JPEG (no resize ladder, no viewport downscale),
+  0.9.19 at `scale: "css"` — 1 screenshot pixel = 1 CSS pixel at ANY device
+  pixel ratio, so pixel coordinates read off an image match the viewport CSS
+  pixels used by `click_at` and drag endpoints (the accepted risk is a visual
+  change on high-DPI displays, where captures are less dense than the old
+  device-pixel output),
   stores it in the session-scoped RAM ArtifactStore (hard ~25 MiB/session quota,
   short expiry, wipe on close/teardown/revoke, 128-bit id bound to
   (sessionId, exclaveId, hubBootId, expiresAt)) and answers a metadata-only

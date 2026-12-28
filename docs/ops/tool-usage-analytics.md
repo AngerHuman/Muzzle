@@ -8,7 +8,14 @@ secrets — only attached flags, byte counts, structured omission reasons,
 effective modes and delivery paths. Pre-existing row content is unchanged:
 `browser.navigate` ordinary rows have always carried the raw request params
 (including `params.url`), while `browser.act` / `browser.snapshot` rows are
-sanitized whitelists. Producers: `server/src/features/browser/ops-audit.ts`
+sanitized whitelists. 0.9.19: `browser.reload` rows are sanitized whitelists
+like `browser.act` — `sessionId` plus safe option flags only
+(`waitUntil`/`includeSnapshot`/`snapshotMode`/`includeScreenshot`), never
+snapshot text, image base64, refs, endpoint coordinates or drag `steps`
+(the server implements the sanitizer; the rule is stated here as the
+contract). Likewise 0.9.19 drag rows on `browser.act` record the action name
+alone — the nested `from`/`to` refs, coordinates and `steps` never reach
+`params`. Producers: `server/src/features/browser/ops-audit.ts`
 (`BrowserResultObservation`, `BrowserAuditPolicy`) and `ops.ts`.
 
 0.9.16 additions: the MCP `browser_snapshot` tool now defaults an omitted
@@ -20,14 +27,15 @@ its byte budget (see the dedicated section below).
 
 ## Audit params JSON shape (exact SQL paths)
 
-| Op                                                | Path                                                                             | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser.navigate`, `browser.act`                 | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective?, delivery: "inline"}` — present when a snapshot capture was requested or rode the result. `bytes` is the UTF-8 byte length of the snapshot text; `omitted` is the structured reason (`snapshot_too_large`, …); `modeEffective` is `"full"\|"compact"\|"interactive"` (the requested mode).                                                                                 |
-| `browser.navigate`, `browser.act`                 | `$.screenshot`                                                                   | `{screenshotAttached, screenshotBytes?, screenshotOmitted?, screenshotUnchanged?, delivery: "inline"}` — 0.9.3 key names kept for compatibility; `delivery` added in 0.9.13. `screenshotOmitted: "screenshot_failed"` marks the fail-closed post-action URL-policy strip.                                                                                                                                               |
-| `browser.act`                                     | `$.isBatched`, `$.batchLen`                                                      | Top-level batch telemetry on every act row: `isBatched` = whether `actions[]` was used; `batchLen` = item count capped at the protocol limit (`MAX_BATCH_ACTIONS = 16`). `$.actionCount` keeps the raw item count of rejected oversized batches.                                                                                                                                                                        |
-| `browser.snapshot`                                | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective, delivery: "standalone"}`. Success rows: `attached: true` with `bytes`. Error rows: `attached: false` plus `modeEffective` when derivable from the raw params (the `error_code` column carries the reason). `modeEffective` is the requested mode; the wire default is `"full"`, but the 0.9.16 MCP `browser_snapshot` client sends `"compact"` when the caller omits mode. |
-| `browser.screenshot`                              | `$.artifact`                                                                     | Direct-media descriptor metadata (`artifactId`, `mimeType`, `byteLength`, `sha256`, `expiresAt`) — unchanged by 0.9.13.                                                                                                                                                                                                                                                                                                 |
-| `browser.navigate`, `browser.act`, `browser.open` | `$.includeSnapshot`, `$.snapshotMode`, `$.includeScreenshot`, `$.autoScreenshot` | Request flags (raw params on navigate; sanitized whitelist on act; raw on open) for inline-adoption queries.                                                                                                                                                                                                                                                                                                            |
+| Op                                                                  | Path                                                                             | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser.navigate`, `browser.act`, `browser.reload`                 | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective?, delivery: "inline"}` — present when a snapshot capture was requested or rode the result. `bytes` is the UTF-8 byte length of the snapshot text; `omitted` is the structured reason (`snapshot_too_large`, …); `modeEffective` is `"full"\|"compact"\|"interactive"` (the requested mode).                                                                                 |
+| `browser.navigate`, `browser.act`, `browser.reload`                 | `$.screenshot`                                                                   | `{screenshotAttached, screenshotBytes?, screenshotOmitted?, screenshotUnchanged?, delivery: "inline"}` — 0.9.3 key names kept for compatibility; `delivery` added in 0.9.13. `screenshotOmitted: "screenshot_failed"` marks the fail-closed post-action URL-policy strip.                                                                                                                                               |
+| `browser.act`                                                       | `$.isBatched`, `$.batchLen`                                                      | Top-level batch telemetry on every act row: `isBatched` = whether `actions[]` was used; `batchLen` = item count capped at the protocol limit (`MAX_BATCH_ACTIONS = 16`). `$.actionCount` keeps the raw item count of rejected oversized batches.                                                                                                                                                                        |
+| `browser.act` (0.9.19 `drag`)                                       | — (sanitized whitelist)                                                          | Drag rows record the action name and safe option flags only — the nested `from`/`to` endpoint refs, endpoint coordinates and `steps` NEVER reach `params` (same rule as `text`/`key`/`ref`/`x`/`y` on other actions).                                                                                                                                                                                                   |
+| `browser.snapshot`                                                  | `$.snapshot`                                                                     | `{attached, bytes?, omitted?, modeEffective, delivery: "standalone"}`. Success rows: `attached: true` with `bytes`. Error rows: `attached: false` plus `modeEffective` when derivable from the raw params (the `error_code` column carries the reason). `modeEffective` is the requested mode; the wire default is `"full"`, but the 0.9.16 MCP `browser_snapshot` client sends `"compact"` when the caller omits mode. |
+| `browser.screenshot`                                                | `$.artifact`                                                                     | Direct-media descriptor metadata (`artifactId`, `mimeType`, `byteLength`, `sha256`, `expiresAt`) — unchanged by 0.9.13.                                                                                                                                                                                                                                                                                                 |
+| `browser.navigate`, `browser.act`, `browser.reload`, `browser.open` | `$.includeSnapshot`, `$.snapshotMode`, `$.includeScreenshot`, `$.autoScreenshot` | Request flags (raw params on navigate; sanitized whitelist on act and 0.9.19 reload; raw on open) for inline-adoption queries.                                                                                                                                                                                                                                                                                          |
 
 ## Harness filter (planned `ops_log.traffic_tag`)
 
@@ -53,15 +61,17 @@ All queries below assume SQLite with JSON1 (`json_extract`); `ts` is an ISO
 ## Two-step waste rate (navigate -> standalone screenshot)
 
 Share of standalone `browser.screenshot` ops that follow a `browser.navigate`
-in the same browser session within 60 seconds — the round-trip the inline
-`includeScreenshot` exists to eliminate. The browser session id rides in
+(or a 0.9.19 `browser.reload`) in the same browser session within 60 seconds
+— the round-trip the inline `includeScreenshot` exists to eliminate. The browser session id rides in
 `params.sessionId` (`ops_log.session_id` is the Hub tunnel session).
 
 ```sql
 WITH nav AS (
   SELECT exclave_id, json_extract(params, '$.sessionId') AS browser_session, ts
   FROM ops_log
-  WHERE method = 'browser.navigate' AND status = 'ok' AND traffic_tag IS NULL
+  -- 0.9.19: a browser.reload followed by a standalone screenshot is the same
+  -- waste pattern as navigate -> screenshot, so reload counts as a "nav".
+  WHERE method IN ('browser.navigate', 'browser.reload') AND status = 'ok' AND traffic_tag IS NULL
 ),
 shot AS (
   SELECT exclave_id, json_extract(params, '$.sessionId') AS browser_session, ts
@@ -94,10 +104,10 @@ presence).
 
 ```sql
 SELECT
-  SUM(CASE WHEN method IN ('browser.navigate', 'browser.act')
+  SUM(CASE WHEN method IN ('browser.navigate', 'browser.act', 'browser.reload')
             AND json_extract(params, '$.screenshot.screenshotAttached') = 1
            THEN 1 ELSE 0 END) AS inline_screenshots_attached,
-  SUM(CASE WHEN method IN ('browser.navigate', 'browser.act')
+  SUM(CASE WHEN method IN ('browser.navigate', 'browser.act', 'browser.reload')
             AND json_extract(params, '$.includeScreenshot') = 1
            THEN 1 ELSE 0 END) AS inline_screenshot_requested,
   SUM(CASE WHEN method = 'browser.screenshot' THEN 1 ELSE 0 END) AS standalone_screenshots,

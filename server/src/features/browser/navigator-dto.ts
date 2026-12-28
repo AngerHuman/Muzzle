@@ -20,6 +20,7 @@ import {
   BROWSER_ACT_ACTIONS,
   type BrowserActAction,
   type BrowserAutoScreenshotMode,
+  BrowserDragEndpointDto,
   type BrowserSnapshotMode,
 } from "@muzzle/protocol/browser-dto";
 import { DownloadArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
@@ -185,6 +186,18 @@ export interface NavigatorActActionStatus {
   message?: string;
 }
 
+/**
+ * 0.9.19: one drag endpoint (`from` / `to`) on the navigator act body. This
+ * is the SHARED @muzzle/protocol BrowserDragEndpointDto contract (STRICT;
+ * exactly one of `ref` — frame-qualified `fNeN` allowed — or `x`+`y`,
+ * integer viewport pixels wire-capped at MAX_CLICK_COORD; the navigator
+ * fail-closes against the live viewport at runtime), declared under the
+ * navigator contract's own name so the Hub client and the navigator cannot
+ * drift. The Hub validates the shape with this same shared DTO at the op
+ * input surface (ActParamsDto) before forwarding.
+ */
+export class NavigatorDragEndpointDto extends BrowserDragEndpointDto {}
+
 /** One item of a batched browser_act actions[] array (SpeedUp Phase 2). */
 export interface NavigatorActItem {
   action: BrowserActAction;
@@ -195,6 +208,12 @@ export interface NavigatorActItem {
   x?: number;
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
+  /** 0.9.19 drag source endpoint (drag only; exactly one of ref or x+y). */
+  from?: NavigatorDragEndpointDto;
+  /** 0.9.19 drag destination endpoint (drag only; exactly one of ref or x+y). */
+  to?: NavigatorDragEndpointDto;
+  /** 0.9.19 optional drag trajectory hint, integer 1..64 (runtime default 8). */
+  steps?: number;
 }
 
 export type NavigatorFillStatus = "filled" | "no_form" | "challenge";
@@ -219,6 +238,12 @@ export interface NavigatorAct {
   x?: number;
   /** Viewport pixel y coordinate (click_at only). */
   y?: number;
+  /** 0.9.19 drag source endpoint (drag only; exactly one of ref or x+y). */
+  from?: NavigatorDragEndpointDto;
+  /** 0.9.19 drag destination endpoint (drag only; exactly one of ref or x+y). */
+  to?: NavigatorDragEndpointDto;
+  /** 0.9.19 optional drag trajectory hint, integer 1..64 (runtime default 8). */
+  steps?: number;
   /**
    * SpeedUp Phase 2: batched actions — mutually exclusive with the
    * single-action fields; executed in order, fail-fast on the first
@@ -430,6 +455,16 @@ export class NavigatorNavigateAnswerDto extends Validator {
   @IsOptional()
   download?: DownloadArtifactDescriptor;
 }
+
+/**
+ * 0.9.19: the POST /sessions/:id/reload answer — the same NavigateResult
+ * shape as the navigate answer (a reload returns the post-reload page
+ * state: url/title/challenge/httpStatus plus the opt-in snapshot/screenshot
+ * fields and the download descriptor). Declared as a subclass of
+ * NavigatorNavigateAnswerDto so the two answer contracts cannot drift;
+ * tolerant (default) options like the other answer DTOs.
+ */
+export class NavigatorReloadAnswerDto extends NavigatorNavigateAnswerDto {}
 
 export class NavigatorSnapshotAnswerDto extends Validator {
   @IsBoolean()

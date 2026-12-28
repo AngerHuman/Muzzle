@@ -77,7 +77,12 @@ import {
   waitForTunnelReady,
   writeGrant,
 } from "./browser/stack";
-import { DOWNLOAD_PAYLOAD } from "./browser/target/target";
+import {
+  DOWNLOAD_PAYLOAD,
+  DRAG_DROP_ZONE,
+  DRAG_SHADOW_KNOB,
+  DRAG_SHADOW_PAD,
+} from "./browser/target/target";
 import {
   callOp,
   connectExclave,
@@ -531,6 +536,327 @@ test("op: browser.act click_at clicks a closed-shadow-DOM widget by viewport coo
   const finalSnap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
   ctx.opResponses.push(finalSnap.raw);
   expect(String(finalSnap.result?.snapshot ?? "")).toContain("shadow-widget-clicked");
+  // Restore the login page for the following tests.
+  const back = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(back.raw);
+  expect(back.ok).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.19: browser.act drag (from/to endpoints) + browser.reload
+// ---------------------------------------------------------------------------
+
+test("op: browser.act drag ref->ref moves the slider thumb to the maximum", async () => {
+  // /drag-slider is a custom div-based slider at a deterministic position
+  // (track left:100 top:200 400x24, 24px thumb centered at (112,212) at
+  // value 0, MAX marker centered at (550,212)). Dragging the thumb ref onto
+  // the MAX marker ref clamps the thumb at the track's right end, so the
+  // light-DOM state line reads "slider-value: 100".
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/drag-slider",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(true);
+  const text = String(snap.result?.snapshot ?? "");
+  expect(text).toContain("slider-value: 0");
+  const thumbRef = /slider "Slider thumb"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(text)?.[1];
+  const maxRef = /button "Slider maximum"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(text)?.[1];
+  expect(thumbRef).toBeDefined();
+  expect(maxRef).toBeDefined();
+  const drag = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { ref: thumbRef },
+    to: { ref: maxRef },
+  });
+  ctx.opResponses.push(drag.raw);
+  expect(drag.ok).toBe(true);
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(true);
+  expect(String(after.result?.snapshot ?? "")).toContain("slider-value: 100");
+});
+
+test("op: browser.act drag coords->coords drags a closed-shadow-DOM widget", async () => {
+  // /drag-shadow is the drag analogue of /coords: the knob and its drop pad
+  // live in a CLOSED shadow root (absent from the aria snapshot — no refs
+  // exist), at deterministic centers (230,330) -> (470,330) on the default
+  // 1280x720 viewport. Only a coordinate-mode drag can reach them.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/drag-shadow",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(before.raw);
+  expect(before.ok).toBe(true);
+  expect(String(before.result?.snapshot ?? "")).toContain("shadow-drag-pending");
+  const drag = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { x: DRAG_SHADOW_KNOB.x, y: DRAG_SHADOW_KNOB.y },
+    to: { x: DRAG_SHADOW_PAD.x, y: DRAG_SHADOW_PAD.y },
+  });
+  ctx.opResponses.push(drag.raw);
+  expect(drag.ok).toBe(true);
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(true);
+  expect(String(after.result?.snapshot ?? "")).toContain("shadow-widget-dragged");
+});
+
+test("op: browser.act drag with steps and a mixed ref->coords endpoint drops the chip", async () => {
+  // /drag-drop is mouse-event based (HTML5 dnd never fires under raw CDP
+  // mouse events): the chip ref is the source, the drop-zone center
+  // (500,460) is the coordinate destination, and steps is the optional
+  // 1..64 hint.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/drag-drop",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(true);
+  const text = String(snap.result?.snapshot ?? "");
+  expect(text).toContain("drop-state: idle");
+  const chipRef = /button "Draggable chip"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(text)?.[1];
+  expect(chipRef).toBeDefined();
+  const drag = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { ref: chipRef },
+    to: { x: DRAG_DROP_ZONE.x, y: DRAG_DROP_ZONE.y },
+    steps: 12,
+  });
+  ctx.opResponses.push(drag.raw);
+  expect(drag.ok).toBe(true);
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(true);
+  expect(String(after.result?.snapshot ?? "")).toContain("drop-state: dropped");
+});
+
+test("op: browser.act drag inside an iframe with frame-qualified refs", async () => {
+  // /frame-drag carries a same-origin child iframe (/frame-drag-child) with
+  // a draggable source and a drop target; their refs are frame-qualified
+  // (fNeN). A drop inside the child updates the PARENT page's state line
+  // directly (same-origin) to "frame-drag-dropped".
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/frame-drag",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(true);
+  const text = String(snap.result?.snapshot ?? "");
+  expect(text).toContain("frame-drag-pending");
+  const srcRef = /button "Child drag source"[^\n]*\[ref=(f\d+e\d+)\]/.exec(text)?.[1];
+  const dstRef = /button "Child drop target"[^\n]*\[ref=(f\d+e\d+)\]/.exec(text)?.[1];
+  expect(srcRef).toBeDefined();
+  expect(dstRef).toBeDefined();
+  const drag = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { ref: srcRef },
+    to: { ref: dstRef },
+  });
+  ctx.opResponses.push(drag.raw);
+  expect(drag.ok).toBe(true);
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(true);
+  expect(String(after.result?.snapshot ?? "")).toContain("frame-drag-dropped");
+});
+
+test("op: browser.act drag rejects malformed endpoint and companion combinations", async () => {
+  // The session currently sits on /frame-drag; every refusal below is a
+  // Hub-DTO bad_request (never reaches the navigator) except the
+  // out-of-viewport case, which the navigator fail-closes against the live
+  // viewport with drag_out_of_viewport.
+  const noTo = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { x: 10, y: 10 },
+  });
+  ctx.opResponses.push(noTo.raw);
+  expect(noTo.ok).toBe(false);
+  expect(noTo.code).toBe("bad_request");
+
+  // One endpoint mixing ref + x/y.
+  const mixed = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { ref: "e1", x: 10, y: 10 },
+    to: { x: 20, y: 20 },
+  });
+  ctx.opResponses.push(mixed.raw);
+  expect(mixed.ok).toBe(false);
+  expect(mixed.code).toBe("bad_request");
+
+  // Negative endpoint coordinates are refused by the DTO (0..100000 wire cap).
+  const negative = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { x: -5, y: 10 },
+    to: { x: 20, y: 20 },
+  });
+  ctx.opResponses.push(negative.raw);
+  expect(negative.ok).toBe(false);
+  expect(negative.code).toBe("bad_request");
+
+  // Out-of-viewport coordinates pass the DTO cap but fail the navigator's
+  // live viewport check.
+  const outside = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    from: { x: 99_999, y: 99_999 },
+    to: { x: 10, y: 10 },
+  });
+  ctx.opResponses.push(outside.raw);
+  expect(outside.ok).toBe(false);
+  expect(outside.code).toBe("drag_out_of_viewport");
+
+  // from/to on a non-drag action.
+  const onClick = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "click",
+    ref: "e1",
+    from: { x: 10, y: 10 },
+    to: { x: 20, y: 20 },
+  });
+  ctx.opResponses.push(onClick.raw);
+  expect(onClick.ok).toBe(false);
+  expect(onClick.code).toBe("bad_request");
+
+  // steps on a non-drag action.
+  const stepsOnClick = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "click",
+    ref: "e1",
+    steps: 5,
+  });
+  ctx.opResponses.push(stepsOnClick.raw);
+  expect(stepsOnClick.ok).toBe(false);
+  expect(stepsOnClick.code).toBe("bad_request");
+
+  // drag with a top-level ref (drag forbids ref/text/key/x/y).
+  const topRef = await callOp(ctx.conn, "browser.act", {
+    sessionId: ctx.sessionId,
+    action: "drag",
+    ref: "e1",
+    from: { x: 10, y: 10 },
+    to: { x: 20, y: 20 },
+  });
+  ctx.opResponses.push(topRef.raw);
+  expect(topRef.ok).toBe(false);
+  expect(topRef.code).toBe("bad_request");
+});
+
+test("op: browser.reload re-requests the document, increments the counter and preserves cookies", async () => {
+  // /reload-counter increments a server-side counter per request and renders
+  // it, plus whether the REQUEST carried the persistent marker cookie set on
+  // the first visit — so the test proves both the re-request and cookie
+  // survival across browser.reload.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/reload-counter",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(before.raw);
+  expect(before.ok).toBe(true);
+  const beforeText = String(before.result?.snapshot ?? "");
+  const countBefore = Number(/reload-count: (\d+)/.exec(beforeText)?.[1]);
+  expect(Number.isInteger(countBefore)).toBe(true);
+  expect(beforeText).toMatch(/reload-cookie: (absent|present)/);
+
+  const reload = await callOp(ctx.conn, "browser.reload", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(reload.raw);
+  expect(reload.ok).toBe(true);
+
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(true);
+  const afterText = String(after.result?.snapshot ?? "");
+  // The reload re-requested the document (counter incremented) ...
+  expect(afterText).toContain(`reload-count: ${countBefore + 1}`);
+  // ... and the persistent marker cookie survived (sent on the new request).
+  expect(afterText).toContain("reload-cookie: present");
+
+  // includeSnapshot rides the post-reload capture in the result.
+  const reloadSnap = await callOp(ctx.conn, "browser.reload", {
+    sessionId: ctx.sessionId,
+    includeSnapshot: true,
+  });
+  ctx.opResponses.push(reloadSnap.raw);
+  expect(reloadSnap.ok).toBe(true);
+  expect(String(reloadSnap.result?.snapshot ?? "")).toContain(`reload-count: ${countBefore + 2}`);
+});
+
+test("op: browser.reload on a fresh about:blank session is refused with not_allowed", async () => {
+  // A session that never navigated sits on about:blank — a non-HTTPS
+  // document. Reload must be refused with not_allowed BEFORE any
+  // page.reload happens (no goto(currentUrl) fallback either).
+  const { sessionId: sid } = await openSession();
+  try {
+    const reload = await callOp(ctx.conn, "browser.reload", { sessionId: sid });
+    ctx.opResponses.push(reload.raw);
+    expect(reload.ok).toBe(false);
+    expect(reload.code).toBe("not_allowed");
+  } finally {
+    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
+    ctx.opResponses.push(close.raw);
+    removeGrant(sid);
+    await waitForTunnelDown(sid, 60_000);
+  }
+});
+
+test("op: browser.reload of the /reload-404 fixture reflects the post-reload status", async () => {
+  // /reload-404 answers 200 on odd visits and 404 on even visits, so the
+  // reload lands on the OPPOSITE status of the initial navigation. A 4xx
+  // error page is a SUCCESSFUL navigation/reload carrying httpStatus (the
+  // round-5 contract), not a generic navigator error.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/reload-404",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(before.raw);
+  expect(before.ok).toBe(true);
+  const beforeText = String(before.result?.snapshot ?? "");
+  const first = /reload-404-visit: (\d+) status (ok|missing)/.exec(beforeText);
+  expect(first).not.toBeNull();
+  const visit = Number(first?.[1]);
+  const expectedStatus = first?.[2] === "ok" ? 404 : 200;
+  const expectedMarker = expectedStatus === 404 ? "missing" : "ok";
+
+  const reload = await callOp(ctx.conn, "browser.reload", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(reload.raw);
+  expect(reload.ok).toBe(true);
+  // The result reflects the POST-reload response, not the pre-reload one.
+  expect(reload.result?.httpStatus).toBe(expectedStatus);
+
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(true);
+  expect(String(after.result?.snapshot ?? "")).toContain(
+    `reload-404-visit: ${visit + 1} status ${expectedMarker}`,
+  );
   // Restore the login page for the following tests.
   const back = await callOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
