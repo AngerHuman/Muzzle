@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase } from "../server/src/core/db";
+import { DB_SCHEMA_VERSION, openDatabase } from "../server/src/core/db";
 import { drainStream, OutputTail } from "./helpers/io";
 
 /**
@@ -26,14 +26,17 @@ import { drainStream, OutputTail } from "./helpers/io";
  *
  * - OLD_TAG / OLD_COMMIT pin the previous release, v0.9.13. Verified with
  *   `git show v0.9.13:server/src/core/db.ts` and
- *   `git diff v0.9.13 -- server/src/core/db.ts` (empty diff): the previous
- *   release's schema code is byte-identical to this tree's, so the old binary
- *   CANNOT emit an explicit refusal against a current-schema database — there
- *   is no schema divergence for it to refuse on. It opens the database through
- *   the supported compatibility path instead. The explicit-refusal variant the
- *   ticket prefers is therefore unattainable with this tag; the proposed
- *   supported compatibility guard (a server-source change, outside this
- *   slice's write scope) is described in the report accompanying this file.
+ *   `git diff v0.9.13 -- server/src/core/db.ts` (empty diff at the time of
+ *   pinning): the previous release's schema code was byte-identical to this
+ *   tree's, so the old binary CANNOT emit an explicit refusal against a
+ *   current-schema database — there is no schema divergence for it to refuse
+ *   on, and it never reads or writes `PRAGMA user_version`. It opens the
+ *   database through the supported compatibility path instead. The explicit
+ *   refusal the ticket prefers is therefore unattainable with this tag; the
+ *   supported guard now lives in THIS build (`DB_SCHEMA_VERSION` in
+ *   server/src/core/db.ts) and is proven by the future-stamp refusal test
+ *   below, while these v0.9.13 tests remain the actual old-binary
+ *   compatibility proof.
  * - EXPECTED_OLD_VERSION / the assertions below pin the expected result: the
  *   old server starts against a copy of a current-schema database, serves
  *   /api/health and the authenticated secrets read path, exits 0 on SIGTERM,
@@ -59,6 +62,12 @@ const OLD_TAG = "v0.9.13";
 const OLD_COMMIT = "6854b76ed66cb9961bd849f3f048dfaa20305e7f";
 /** Must equal the pinned tag's root version.txt; verified in beforeAll. */
 const EXPECTED_OLD_VERSION = "0.9.13";
+/**
+ * A schema stamp far above DB_SCHEMA_VERSION, the state a newer binary would
+ * leave behind. The refusal test below pins the exact stable message against
+ * this value.
+ */
+const FUTURE_SCHEMA_VERSION = 999;
 
 const STARTUP_TIMEOUT_MS = 60_000;
 const HOOK_TIMEOUT_MS = 300_000;
@@ -258,6 +267,20 @@ interface RunningServer {
   stop(): Promise<number>;
 }
 
+/** The launcher environment, shared by the readiness wait and the refusal test. */
+function launcherEnv(dbPath: string, password: string, home: string): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: home,
+    E2E_DB_PATH: dbPath,
+    E2E_ARTIFACT_DIR: join(home, "artifacts"),
+    E2E_STATIC_DIR: join(home, "static"),
+    E2E_PASSWORD: password,
+    E2E_PORT: "0",
+    E2E_EXCLAVE_TCP_PORT: "0",
+  };
+}
+
 /**
  * Spawns a server tree's own e2e launcher against the given database and waits
  * for its explicit readiness line. A launcher that refuses the database exits
@@ -271,16 +294,7 @@ async function startServer(
   home: string,
 ): Promise<RunningServer> {
   const proc = Bun.spawn([process.execPath, launcher], {
-    env: {
-      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-      HOME: home,
-      E2E_DB_PATH: dbPath,
-      E2E_ARTIFACT_DIR: join(home, "artifacts"),
-      E2E_STATIC_DIR: join(home, "static"),
-      E2E_PASSWORD: password,
-      E2E_PORT: "0",
-      E2E_EXCLAVE_TCP_PORT: "0",
-    },
+    env: launcherEnv(dbPath, password, home),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -452,6 +466,64 @@ describe("downgrade with the actual previous-release binary", () => {
       const token = await login(current.baseUrl, password);
       expect(await listSecretKeys(current.baseUrl, token)).toContain("fixture_key");
       expect(await current.stop()).toBe(0);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "current binary refuses a future-stamped DB with the stable message, non-zero exit, and a byte-identical file",
+    async () => {
+      // A copy of the current-schema fixture, stamped the way a NEWER binary
+      // would leave it. The stamp is checkpointed into the main file so the
+      // sha256 below covers it on its own.
+      const futurePath = join(dir, "future.db");
+      copyFileSync(fixturePath, futurePath);
+      const stamp = new Database(futurePath);
+      try {
+        stamp.exec(`PRAGMA user_version = ${FUTURE_SCHEMA_VERSION}`);
+        stamp.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } finally {
+        stamp.close();
+      }
+      const shaBefore = sha256File(futurePath);
+      const snapshotBeforeRefusal = snapshotDb(futurePath);
+
+      const proc = Bun.spawn([process.execPath, CURRENT_LAUNCHER], {
+        env: launcherEnv(futurePath, password, dir),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      children.add(proc);
+      const stderr = new OutputTail();
+      void drainStream(proc.stderr, (text) => stderr.push(text));
+      // Drain stdout as well so a chatty launcher can never block on a full pipe.
+      void drainStream(proc.stdout, () => {});
+
+      const outcome = await Promise.race([
+        proc.exited.then((code) => ({ kind: "exited" as const, code })),
+        Bun.sleep(STARTUP_TIMEOUT_MS).then(() => ({ kind: "timeout" as const })),
+      ]);
+      if (outcome.kind === "timeout") {
+        proc.kill("SIGKILL");
+        children.delete(proc);
+        throw new Error(
+          `launcher did not exit within ${STARTUP_TIMEOUT_MS}ms against a future-stamped DB`,
+        );
+      }
+      children.delete(proc);
+
+      // The refusal fires before readiness: non-zero exit, and the exact
+      // stable message on stderr (the launcher prints the thrown error).
+      expect(outcome.code).not.toBe(0);
+      expect(stderr.text()).toContain(
+        `Refusing to open database: schema version ${FUTURE_SCHEMA_VERSION} is newer than supported version ${DB_SCHEMA_VERSION} (downgrade not supported)`,
+      );
+
+      // The guard reads the stamp before anything that writes: the file and
+      // its full schema + rows are exactly what the "newer binary" left.
+      expect(sha256File(futurePath)).toBe(shaBefore);
+      expect(snapshotDb(futurePath)).toEqual(snapshotBeforeRefusal);
     },
     TEST_TIMEOUT_MS,
   );

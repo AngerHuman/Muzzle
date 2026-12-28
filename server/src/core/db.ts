@@ -766,12 +766,39 @@ export function isSqliteConstraintError(
   return (SQLITE_CONSTRAINT_CODES[kind] as readonly string[]).includes(code);
 }
 
+/**
+ * The schema version this build understands, stamped into `PRAGMA
+ * user_version` of every database it opens. A database stamped with a HIGHER
+ * version was last written by a newer binary: opening it here would run this
+ * build's older migrations over a newer layout (the v0.9.12 `DROP TABLE
+ * ops_log` hazard, documented in e2e/db-downgrade.e2e.ts), so the open is
+ * refused before anything writes.
+ *
+ * Releases up to v0.9.13 never read or wrote `user_version` — their schema
+ * code is byte-identical to the pre-guard tree — so an old binary cannot emit
+ * this refusal itself; the guard protects every database opened by THIS and
+ * later builds, while the actual old-binary compatibility path stays covered
+ * by the v0.9.13 tests in e2e/db-downgrade.e2e.ts (the old binary ignores
+ * the stamp, so its runs still leave the file byte-identical).
+ */
+export const DB_SCHEMA_VERSION = 1;
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
   }
 
   const db = new Database(path, { create: true });
+  // Read the stamp before any pragma or migration that could write: a
+  // newer-stamped database is refused with the file left untouched.
+  const currentVersion = (db.query("PRAGMA user_version").get() as { user_version: number })
+    .user_version;
+  if (currentVersion > DB_SCHEMA_VERSION) {
+    db.close();
+    throw new Error(
+      `Refusing to open database: schema version ${currentVersion} is newer than supported version ${DB_SCHEMA_VERSION} (downgrade not supported)`,
+    );
+  }
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
@@ -791,6 +818,11 @@ export function openDatabase(path: string): Database {
   migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);
   db.exec("INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '1');");
+  // Stamp databases this build migrated up (or created fresh) so a future
+  // binary can refuse a downgrade instead of guessing from column shape.
+  if (currentVersion < DB_SCHEMA_VERSION) {
+    db.exec(`PRAGMA user_version = ${DB_SCHEMA_VERSION}`);
+  }
   return db;
 }
 
