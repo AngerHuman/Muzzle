@@ -133,6 +133,7 @@ import {
   MAX_CLOSED_RECORDINGS,
   MAX_CONCURRENT_DOWNLOADS_PER_SESSION,
   MAX_RAW_SNAPSHOT_BYTES,
+  MAX_SNAPSHOT_BASELINE_BYTES,
   MAX_TIMER_MS,
   NAVIGATE_TIMEOUT_MS,
   type NavigateOptions,
@@ -161,6 +162,7 @@ import {
   type Session,
   SNAPSHOT_BLOCKED_MESSAGE,
   SNAPSHOT_CYCLE_RETRY_DELAY_MS,
+  SNAPSHOT_DIFF_FALLBACK_RATIO,
   SNAPSHOT_MAX_CYCLES,
   SNAPSHOT_TIMEOUT_MS,
   type SnapshotCycleResult,
@@ -172,6 +174,7 @@ import {
   snapshotOverallTimeoutMs,
   UnknownSessionError,
   UnredactableError,
+  urlScopeOf,
   utf8ByteLength,
   videoDirBase,
   waitForDownload,
@@ -180,6 +183,7 @@ import {
   withTimeout,
 } from "./sessions";
 import { type CompactBudgetReport, compactSnapshot } from "./snapshot-compact";
+import { diffSnapshotLines } from "./snapshot-diff";
 
 export interface SessionServiceDeps {
   /** The egress ingress (:9444) — null fails openSession closed. */
@@ -643,6 +647,8 @@ export class SessionService {
       immediateRevoke: boolean,
       saveProfile: boolean,
     ): Promise<{ recording: MediaArtifactDescriptor | null; profileSaved: boolean }> {
+      // 0.9.21: drop the RAM-only diff baseline reference for GC at teardown.
+      session.lastSnapshotBaseline = null;
       if (session.grantExpiryTimer !== null) {
         clearTimeout(session.grantExpiryTimer);
         session.grantExpiryTimer = null;
@@ -1388,6 +1394,7 @@ export class SessionService {
             maxResultBytes: input.maxResultBytes ?? LOCAL_DEV_MAX_RESULT_BYTES,
             autoScreenshot: input.autoScreenshot ?? "off",
             lastScreenshotSha256: null,
+            lastSnapshotBaseline: null,
             grantExpiryTimer: null,
             lock: Promise.resolve(),
             closed: false,
@@ -1511,6 +1518,10 @@ export class SessionService {
       if (session.closed) throw new UnknownSessionError();
       // Follow a popup a previous action opened (ticket T12).
       await adoptPendingPopup(session);
+      // 0.9.21: clear the diff baseline BEFORE the navigation/reload runs —
+      // even a failed or timed-out navigation must not leave a stale
+      // baseline that a later diff could compare against.
+      session.lastSnapshotBaseline = null;
       const { page } = session;
       const out: NavigationOutcome = {};
       // Round-5 finding 9 follow-up: Firefox can reject the navigation with
@@ -1600,6 +1611,11 @@ export class SessionService {
         });
         if (included.snapshot !== undefined) {
           result.snapshot = included.snapshot;
+          // 0.9.21: the effective mode (a requested "diff" may have fallen
+          // back to "compact") rides along for the Hub's ops_log telemetry.
+          if (included.modeEffective !== undefined) {
+            result.snapshotModeEffective = included.modeEffective;
+          }
         } else {
           result.snapshotOmitted = included.omitted;
         }
@@ -1940,7 +1956,7 @@ export class SessionService {
       sessionId: string,
       resultWithoutSnapshot: unknown,
       options: { mode?: BrowserSnapshotMode; deadlineMs?: number } = {},
-    ): Promise<{ snapshot?: string; omitted?: string }> {
+    ): Promise<{ snapshot?: string; omitted?: string; modeEffective?: BrowserSnapshotMode }> {
       // 0.9.15: the inline budget is computed BEFORE the capture and handed
       // to the compaction, so a compact capture FITS (pass ladder, explicit
       // truncation marker) instead of being omitted wholesale. The inline
@@ -1962,6 +1978,7 @@ export class SessionService {
         overallBoundMs = Math.min(overallBoundMs, remainingMs);
       }
       let text: string;
+      let modeEffective: BrowserSnapshotMode | undefined;
       try {
         // Deliberately NO onTimeout taint; see the taint decision above.
         const captured = await withTimeout(
@@ -1975,6 +1992,7 @@ export class SessionService {
           "snapshot_timeout",
         );
         text = captured.snapshot;
+        modeEffective = captured.modeEffective;
       } catch (err) {
         if (err instanceof UnknownSessionError) throw err;
         const reason =
@@ -1990,7 +2008,7 @@ export class SessionService {
         logLine({ event: "snapshot.included_omitted", sessionId, reason: "snapshot_too_large" });
         return { omitted: "snapshot_too_large" };
       }
-      return { snapshot: text };
+      return { snapshot: text, ...(modeEffective !== undefined ? { modeEffective } : {}) };
     }
 
     /**
@@ -2171,6 +2189,25 @@ export class SessionService {
       sessionId: string,
       options: SnapshotOptions = {},
     ): Promise<SnapshotResult> {
+      try {
+        return await runSnapshotCycles(session, sessionId, options);
+      } catch (err) {
+        // 0.9.21: defense in depth — ANY snapshot_blocked_sensitive refusal
+        // (pre-capture reveal scan, post-capture scan, or the string backstop)
+        // clears the diff baseline, so a refusal never leaves a baseline
+        // primed from a capture the security gates later invalidated.
+        if (err instanceof NavigatorError && err.code === "snapshot_blocked_sensitive") {
+          session.lastSnapshotBaseline = null;
+        }
+        throw err;
+      }
+    }
+
+    async function runSnapshotCycles(
+      session: Session,
+      sessionId: string,
+      options: SnapshotOptions = {},
+    ): Promise<SnapshotResult> {
       if (session.closed) throw new UnknownSessionError();
       // Follow a popup a previous action opened (ticket T12) before touching
       // the page, so every op works on the active page.
@@ -2216,7 +2253,11 @@ export class SessionService {
         // 0.9.21: the challenge state comes from the succeeding cycle's fused
         // prep op (detected FIRST inside the prep evaluate, on the real
         // innerText) — no separate post-capture detectChallenge IPC round.
-        return { snapshot: cycle.text, challenge: cycle.challenge };
+        return {
+          snapshot: cycle.text,
+          challenge: cycle.challenge,
+          modeEffective: cycle.modeEffective,
+        };
       }
       if (lastRefusal !== null && lastRefusal.reason === "content_redirtied") {
         // Reactive-editor fallback tier (CKEditor and similar): the clear tier
@@ -2226,7 +2267,11 @@ export class SessionService {
         logLine({ event: "snapshot.hidden_fallback", sessionId });
         const cycle = await snapshotCycle(session, sessionId, "hide", options);
         if (!cycle.rawEmpty) {
-          return { snapshot: cycle.text, challenge: cycle.challenge };
+          return {
+            snapshot: cycle.text,
+            challenge: cycle.challenge,
+            modeEffective: cycle.modeEffective,
+          };
         }
         // The fallback also captured empty — fall through to the empty handling.
         lastRefusal = null;
@@ -2239,7 +2284,7 @@ export class SessionService {
       // successful blank snapshot.
       if (sawEmptyCapture && isVerifiablyBlankPage(page)) {
         const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
-        return { snapshot: "", challenge };
+        return { snapshot: "", challenge, modeEffective: options.mode ?? "full" };
       }
       throw new NavigatorError(
         "snapshot empty: the page did not settle into renderable content; retry shortly",
@@ -2411,15 +2456,116 @@ export class SessionService {
           omittedLines: 0,
           fitted: false,
         };
-        const output =
-          (options.mode !== undefined && options.mode !== "full") || options.maxDepth !== undefined
-            ? compactSnapshot(redacted, {
-                mode: options.mode,
-                maxDepth: options.maxDepth,
-                maxBytes: budget,
-                report,
-              })
-            : redacted;
+        const requestedMode: BrowserSnapshotMode = options.mode ?? "full";
+        let modeEffective: BrowserSnapshotMode = requestedMode;
+        let output: string;
+        // 0.9.21: the URL scope the diff baseline is valid under (origin +
+        // pathname + search, fragment stripped). Read once, guarded — a URL
+        // read failure must not fail an already-captured snapshot.
+        let urlScope = "";
+        try {
+          urlScope = urlScopeOf(page.url());
+        } catch {
+          urlScope = "";
+        }
+        // The pass-1 compact text (unfitted, no maxDepth) doubles as the diff
+        // input, the compact fallback output when it fits the budget, and the
+        // next baseline candidate. Computed only for compact/diff captures.
+        const diffRequested = requestedMode === "diff" && options.maxDepth === undefined;
+        const pass1Compact =
+          requestedMode === "compact" || diffRequested
+            ? compactSnapshot(redacted, { mode: "compact" })
+            : null;
+        if (diffRequested && pass1Compact !== null) {
+          // 0.9.21 diff mode (opt-in): resolved HERE, strictly after every
+          // security gate above, over the already-redacted compact lines
+          // (refs compared verbatim — a ref shift is a changed line, so a
+          // stale ref can never be emitted as unchanged). The baseline holds
+          // only redacted, backstop-verified text, RAM-only, scoped to this
+          // session and URL scope.
+          const compactBytes = utf8ByteLength(JSON.stringify(pass1Compact));
+          const baseline = session.lastSnapshotBaseline;
+          let diffText: string | null = null;
+          let diffBytes = 0;
+          let fallbackReason: "no_baseline" | "url_changed" | "ratio_exceeded" | "budget_exceeded" =
+            "no_baseline";
+          if (baseline === null) {
+            fallbackReason = "no_baseline";
+          } else if (baseline.urlScope !== urlScope) {
+            // URL scope mismatch (navigation, SPA route change): treat as no
+            // baseline — compact fallback, and the slot is overwritten below.
+            fallbackReason = "url_changed";
+          } else {
+            const diff = diffSnapshotLines(baseline.text, pass1Compact);
+            if (diff.kind === "too_different") {
+              fallbackReason = "ratio_exceeded";
+            } else if (diff.text !== undefined) {
+              diffBytes = utf8ByteLength(JSON.stringify(diff.text));
+              if (
+                diff.kind === "changed" &&
+                diffBytes > Math.floor(compactBytes * SNAPSHOT_DIFF_FALLBACK_RATIO)
+              ) {
+                fallbackReason = "ratio_exceeded";
+              } else if (diffBytes > budget) {
+                fallbackReason = "budget_exceeded";
+              } else {
+                diffText = diff.text;
+              }
+            }
+          }
+          if (diffText !== null) {
+            output = diffText;
+            modeEffective = "diff";
+          } else {
+            // Compact fallback: the pass-1 text when it fits the budget,
+            // otherwise the budget-fitted compact output (pass ladder).
+            output =
+              compactBytes <= budget
+                ? pass1Compact
+                : compactSnapshot(redacted, { mode: "compact", maxBytes: budget, report });
+            modeEffective = "compact";
+            // Metadata only, never snapshot text.
+            logLine({
+              event: "snapshot.diff_fallback",
+              sessionId,
+              reason: fallbackReason,
+              compactBytes,
+              ...(diffBytes > 0 ? { diffBytes } : {}),
+            });
+          }
+        } else if (
+          requestedMode === "compact" &&
+          options.maxDepth === undefined &&
+          pass1Compact !== null
+        ) {
+          // Compact mode: the pass-1 text when it fits the budget (byte-identical
+          // to the single-call path), otherwise the budget-fitted output.
+          const compactBytes = utf8ByteLength(JSON.stringify(pass1Compact));
+          if (compactBytes <= budget) {
+            output = pass1Compact;
+            report.compactBytes = compactBytes;
+            report.finalBytes = compactBytes;
+          } else {
+            output = compactSnapshot(redacted, { mode: "compact", maxBytes: budget, report });
+          }
+        } else {
+          if (requestedMode === "diff") {
+            // diff combined with maxDepth: the baseline is depth-uncapped, so
+            // a depth-capped diff would be meaningless — fail safe to compact.
+            modeEffective = "compact";
+            logLine({ event: "snapshot.diff_fallback", sessionId, reason: "maxdepth" });
+          }
+          output =
+            (options.mode !== undefined && options.mode !== "full") ||
+            options.maxDepth !== undefined
+              ? compactSnapshot(redacted, {
+                  mode: requestedMode === "diff" ? "compact" : requestedMode,
+                  maxDepth: options.maxDepth,
+                  maxBytes: budget,
+                  report,
+                })
+              : redacted;
+        }
         // Enforce the per-result wire budget on the COMPACTED output - a
         // pathological page must not blow past the ops frame cap on the
         // Hub->exclave wire, while a large raw snapshot that compacts under the
@@ -2436,6 +2582,21 @@ export class SessionService {
             limitBytes: budget,
           });
           throw new NavigatorError("snapshot too large", "snapshot_too_large");
+        }
+        // 0.9.21: baseline lifecycle. Updated only after a SUCCESSFUL capture
+        // (every gate plus the budget guard above passed), from the pass-1
+        // compact text when it fits the RAM cap (a compact navigate primes the
+        // baseline so a later diff gets a diff on step 1); cleared for
+        // full/interactive/maxDepth captures so an agent that switched modes
+        // never diffs against a stale-shape baseline. Refusals never reach
+        // this point (runSnapshot clears the slot on any
+        // snapshot_blocked_sensitive refusal).
+        if ((requestedMode === "compact" || requestedMode === "diff") && pass1Compact !== null) {
+          const bytes = utf8ByteLength(pass1Compact);
+          session.lastSnapshotBaseline =
+            bytes <= MAX_SNAPSHOT_BASELINE_BYTES ? { text: pass1Compact, urlScope, bytes } : null;
+        } else {
+          session.lastSnapshotBaseline = null;
         }
         // 0.9.15 telemetry: the compaction had to fit the output to the budget
         // (pass 2 and/or pass 3 ran) - log the raw/compact/final bytes and the
@@ -2456,7 +2617,7 @@ export class SessionService {
             limitBytes: budget,
           });
         }
-        return { text: output, rawEmpty, challenge: prep.challenge };
+        return { text: output, rawEmpty, challenge: prep.challenge, modeEffective };
       } finally {
         // Phase 4 — restore, best-effort per frame, ONLY in the frames whose
         // phase-1 op succeeded AND wrote a stash. 0.9.21: when no frame
@@ -3119,6 +3280,10 @@ export class SessionService {
             });
             if (included.snapshot !== undefined) {
               result.snapshot = included.snapshot;
+              // 0.9.21: the effective mode rides along for ops_log telemetry.
+              if (included.modeEffective !== undefined) {
+                result.snapshotModeEffective = included.modeEffective;
+              }
             } else {
               result.snapshotOmitted = included.omitted;
             }
@@ -3250,6 +3415,10 @@ export class SessionService {
           });
           if (included.snapshot !== undefined) {
             result.snapshot = included.snapshot;
+            // 0.9.21: the effective mode rides along for ops_log telemetry.
+            if (included.modeEffective !== undefined) {
+              result.snapshotModeEffective = included.modeEffective;
+            }
           } else {
             result.snapshotOmitted = included.omitted;
           }

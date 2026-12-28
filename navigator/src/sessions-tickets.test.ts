@@ -2562,3 +2562,54 @@ describe("0.9.3 inline visual feedback", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.9.21 diff baseline: a security refusal clears the slot (defense in depth).
+// ---------------------------------------------------------------------------
+
+describe("0.9.21 diff baseline: security refusal clears the slot", () => {
+  test("snapshot_blocked_sensitive clears the diff baseline", async () => {
+    const spec = {
+      url: "https://example.com/login",
+      snapshotText: '- textbox "Password" [ref=e1]',
+      frames: [
+        {
+          url: "https://example.com/login",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [domEl("input", [], { type: "password", value: PASSWORD })],
+        },
+      ],
+    };
+    const harness = makeHarness(spec);
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const fill = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      });
+      expect(fill.status).toBe("filled");
+      // Clean capture (the password stays inside its own redacted input):
+      // succeeds and primes the diff baseline.
+      const primed = await snapshot(SESSION, { mode: "compact" });
+      expect(primed.modeEffective).toBe("compact");
+      // The page starts leaking the password through an accessible name: the
+      // string backstop refuses the snapshot closed...
+      spec.snapshotText = `- generic "password hint: ${PASSWORD}" [ref=e2]`;
+      const err = await snapshot(SESSION, { mode: "diff" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as NavigatorError).code).toBe("snapshot_blocked_sensitive");
+      // ...and the refusal cleared the baseline: with the leak removed, the
+      // next diff falls back to compact (no baseline) instead of emitting the
+      // no-changes diff header against the pre-refusal capture.
+      spec.snapshotText = '- textbox "Password" [ref=e1]';
+      const after = await snapshot(SESSION, { mode: "diff" });
+      expect(after.modeEffective).toBe("compact");
+      expect(after.snapshot).not.toBe("# snapshot diff: no changes since previous snapshot");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+});

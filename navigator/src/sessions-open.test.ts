@@ -36,6 +36,7 @@ import {
   snapshotByteLimit,
   UnknownSessionError,
 } from "./sessions";
+import { compactSnapshot } from "./snapshot-compact";
 
 // ---------------------------------------------------------------------------
 // SessionService wiring (ticket 6f274): the stateful session operations are
@@ -170,6 +171,11 @@ interface FakeBrowserOptions {
   frameLocator?: (selector: string) => unknown;
   /** Observe the selector of every page.locator(...) call (the capture root). */
   onPageLocator?: (selector: string) => void;
+  /**
+   * 0.9.21 diff tests: a mutable page URL (simulates an SPA route change
+   * without a navigate) and a goto stub for the navigate path.
+   */
+  pageUrl?: () => string;
 }
 
 /**
@@ -251,8 +257,10 @@ function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOpti
     screenshot: async () => Buffer.alloc(controls.screenshotBytes, 0xab),
     viewportSize: () => ({ width: 1280, height: 720 }),
     setViewportSize: async () => {},
-    url: () => "https://example.com/",
+    url: () => (options.pageUrl !== undefined ? options.pageUrl() : "https://example.com/"),
     title: async () => "Fake",
+    // 0.9.21 diff tests: a no-op goto so the navigate path can run.
+    goto: async () => null,
   } as unknown as Page;
   const context = {
     newPage: async () => page,
@@ -4418,6 +4426,252 @@ describe("0.9.21 fused snapshot fast path", () => {
       expect(lateOps).toEqual(["scan"]);
     } finally {
       await closeSession(SESSION);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.9.21 diff snapshot mode (opt-in) — baseline lifecycle and fallbacks.
+//
+// The pure diff engine is tested in snapshot-diff.test.ts; these tests pin
+// the session-service integration: when a diff is emitted vs when it falls
+// back to compact, and every baseline reset rule (navigate, URL scope
+// change, mode switch, the 256 KiB RAM cap, cross-session isolation).
+// ---------------------------------------------------------------------------
+
+describe("0.9.21 diff snapshot mode (opt-in)", () => {
+  const SESSION = "bs_open-test-1";
+
+  function controls(overrides: Partial<FakeBrowserControls> = {}): FakeBrowserControls {
+    return {
+      browserClosed: false,
+      contextClosed: false,
+      snapshotText: '- heading "Fake"',
+      screenshotBytes: 0,
+      ...overrides,
+    };
+  }
+
+  /** A flat 38-line dashboard fixture (compact-stable: short lines, refs). */
+  const DASH_A = [
+    '- heading "Dashboard" [level=1]',
+    '- button "Refresh" [ref=e1]',
+    ...Array.from({ length: 35 }, (_, i) => `- text "Row ${i + 1}: ok"`),
+    '- link "Details" [ref=e2]',
+  ].join("\n");
+  /** Same dashboard with one text line changed and the link ref shifted. */
+  const DASH_B = DASH_A.replace('- text "Row 20: ok"', '- text "Row 20: failed"').replace(
+    '- link "Details" [ref=e2]',
+    '- link "Details" [ref=e3]',
+  );
+  /** A completely different page (every line changed). */
+  const OTHER = [
+    '- heading "Settings" [level=1]',
+    '- button "Save" [ref=e10]',
+    '- text "Option alpha enabled"',
+    '- text "Option beta disabled"',
+    '- text "Option gamma enabled"',
+    '- text "Option delta disabled"',
+    '- text "Option epsilon enabled"',
+    '- text "Option zeta disabled"',
+    '- text "Option eta enabled"',
+    '- link "Back" [ref=e11]',
+  ].join("\n");
+
+  function launchWithText(getText: () => string, pageUrl?: () => string): void {
+    configureBrowserLaunch({
+      launcher: async () =>
+        makeFakeBrowser(controls(), {
+          ariaSnapshot: async () => getText(),
+          ...(pageUrl !== undefined ? { pageUrl } : {}),
+        }),
+    });
+  }
+
+  test("a first diff capture falls back to compact and primes the baseline; an identical second capture emits the no-changes header", async () => {
+    const current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      const first = await snapshot(SESSION, { mode: "diff" });
+      // No baseline yet → compact fallback, and the compact output primes
+      // the baseline for the next capture.
+      expect(first.modeEffective).toBe("compact");
+      expect(first.snapshot).toBe(compactSnapshot(DASH_A, { mode: "compact" }));
+
+      const second = await snapshot(SESSION, { mode: "diff" });
+      expect(second.modeEffective).toBe("diff");
+      expect(second.snapshot).toBe("# snapshot diff: no changes since previous snapshot");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a small change emits a collapsed diff with the new refs verbatim and no stale refs", async () => {
+    let current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "diff" }); // primes the baseline (fallback)
+      current = DASH_B;
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("diff");
+      const out = result.snapshot;
+      expect(out).toContain("# snapshot diff (vs previous; unchanged sections collapsed)");
+      // The changed lines are emitted verbatim with their CURRENT refs.
+      expect(out).toContain('- text "Row 20: failed"');
+      expect(out).toContain('- link "Details" [ref=e3]');
+      // Unchanged runs of >= 3 lines collapse to a marker.
+      expect(out).toContain("- ... [21 unchanged lines]");
+      expect(out).toContain("- ... [15 unchanged lines]");
+      // Removed lines never appear verbatim — no stale ref, no old text.
+      expect(out).not.toContain("[ref=e2]");
+      expect(out).not.toContain("Row 20: ok");
+      expect(out).toContain("- ... [1 line removed]");
+      // The diff is much smaller than the compact output.
+      expect(Buffer.byteLength(out, "utf8")).toBeLessThan(
+        Buffer.byteLength(compactSnapshot(DASH_B, { mode: "compact" }), "utf8"),
+      );
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a >60% change falls back to compact with modeEffective compact", async () => {
+    let current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "diff" }); // primes the baseline
+      current = OTHER; // every line changed
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+      expect(result.snapshot).toBe(compactSnapshot(OTHER, { mode: "compact" }));
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a compact capture primes the baseline so a later diff emits a diff on step 1", async () => {
+    let current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      const primed = await snapshot(SESSION, { mode: "compact" });
+      expect(primed.modeEffective).toBe("compact");
+      current = DASH_B;
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("diff");
+      expect(result.snapshot).toContain("Row 20: failed");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("navigate clears the baseline before running, so the next diff falls back", async () => {
+    const current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "compact" }); // primes the baseline
+      await navigate(SESSION, "https://example.com/other");
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+      expect(result.snapshot).toBe(compactSnapshot(DASH_A, { mode: "compact" }));
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a URL scope change without a navigate (SPA route change) falls back to compact", async () => {
+    let current = DASH_A;
+    let url = "https://example.com/page1";
+    launchWithText(
+      () => current,
+      () => url,
+    );
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "compact" }); // primes the baseline at /page1
+      url = "https://example.com/page2"; // SPA route change, same document
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+      // The slot is overwritten with the new scope: the NEXT diff works.
+      current = DASH_B;
+      const second = await snapshot(SESSION, { mode: "diff" });
+      expect(second.modeEffective).toBe("diff");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a full-mode capture clears the baseline (mode switch is fail-safe)", async () => {
+    const current = DASH_A;
+    launchWithText(() => current);
+    await openSession(openInput());
+    try {
+      await snapshot(SESSION, { mode: "compact" }); // primes the baseline
+      await snapshot(SESSION, { mode: "full" }); // clears it
+      const result = await snapshot(SESSION, { mode: "diff" });
+      expect(result.modeEffective).toBe("compact");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("a compact text over the 256 KiB RAM cap is never stored as a baseline", async () => {
+    // ~355 KiB of compact-stable short lines: fits the 1 MiB result budget
+    // and the 2 MiB raw guard, but exceeds MAX_SNAPSHOT_BASELINE_BYTES.
+    const huge = Array.from(
+      { length: 5000 },
+      (_, i) => `- text "Row ${i} status ok with some padding text to reach the size"`,
+    ).join("\n");
+    expect(Buffer.byteLength(compactSnapshot(huge, { mode: "compact" }), "utf8")).toBeGreaterThan(
+      256 * 1024,
+    );
+    launchWithText(() => huge);
+    await openSession(openInput());
+    try {
+      const first = await snapshot(SESSION, { mode: "diff" });
+      expect(first.modeEffective).toBe("compact");
+      // Identical second capture: if the oversized baseline had been stored,
+      // this would emit the no-changes diff header — it must fall back again.
+      const second = await snapshot(SESSION, { mode: "diff" });
+      expect(second.modeEffective).toBe("compact");
+      expect(second.snapshot).not.toBe("# snapshot diff: no changes since previous snapshot");
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("baselines are isolated per session (no cross-session leak)", async () => {
+    // The launcher hands each open its own page text, in open order.
+    const texts = [DASH_A, OTHER];
+    let openCount = 0;
+    configureBrowserLaunch({
+      launcher: async () => {
+        const text = texts[openCount] ?? DASH_A;
+        openCount += 1;
+        return makeFakeBrowser(controls(), { ariaSnapshot: async () => text });
+      },
+    });
+    await openSession(openInput({ sessionId: "bs_diff-a" }));
+    await openSession(openInput({ sessionId: "bs_diff-b" }));
+    try {
+      // Session A primes its baseline with DASH_A.
+      await snapshot("bs_diff-a", { mode: "compact" });
+      // Session B has NEVER captured: its first diff must fall back even
+      // though session A holds a baseline (cross-session isolation).
+      const bFirst = await snapshot("bs_diff-b", { mode: "diff" });
+      expect(bFirst.modeEffective).toBe("compact");
+      expect(bFirst.snapshot).toBe(compactSnapshot(OTHER, { mode: "compact" }));
+      // Session A's own baseline still works for A.
+      const aSecond = await snapshot("bs_diff-a", { mode: "diff" });
+      expect(aSecond.modeEffective).toBe("diff");
+      expect(aSecond.snapshot).toBe("# snapshot diff: no changes since previous snapshot");
+    } finally {
+      await closeSession("bs_diff-a");
+      await closeSession("bs_diff-b");
     }
   });
 });

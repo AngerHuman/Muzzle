@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Deterministic benchmark for the 0.9.2 snapshot compaction engine
- * (navigator/src/snapshot-compact.ts). Runs the PURE transform over
+ * (navigator/src/snapshot-compact.ts) and the 0.9.21 snapshot diff
+ * (navigator/src/snapshot-diff.ts). Runs the PURE transforms over
  * synthetic representative aria snapshots - no browser, no network, no
  * randomness - and prints the metrics recorded in
  * docs/benchmarks/compact-snapshot-0.9.2.md:
@@ -14,16 +15,27 @@
  *   does not depend on @muzzle/wire)
  * - ref preservation: every [ref=...] of the full output must appear in the
  *   compacted outputs (0 ref-resolution regressions)
+ * - snapshot diff (0.9.21): diff-vs-compact byte reduction on small-change
+ *   steps, the identical-step short-circuit, diff CPU p95 on a ~256 KiB
+ *   pair, ref safety (0 fabricated/stale refs in the diff text) and the
+ *   >60%-change fallback ratio
  *
  * Usage: bun scripts/bench-compact-snapshot.ts
  *
- * Acceptance thresholds (plan section 4):
+ * Acceptance thresholds (plan section 4 + the 0.9.21 diff plan):
  * - compact:    >= 40% byte reduction on the content-heavy article
  * - interactive: >= 75% on the article, >= 50% on the table/dashboard
  * - CPU:        < 5 ms p95 on a 1 MiB snapshot
  * - refs:       0 regressions
+ * - diff:       >= 60% byte reduction vs the compact output on small-change
+ *               steps; the identical step returns kind "identical" with the
+ *               no-changes header
+ * - diff CPU:   < 5 ms p95 on a ~256 KiB pair
+ * - diff refs:  0 fabricated/stale refs in the diff text
+ * - diff fallback: a >60%-change pair measures diffBytes > 0.6 x compactBytes
  */
 import { compactSnapshot } from "../navigator/src/snapshot-compact";
+import { diffSnapshotLines } from "../navigator/src/snapshot-diff";
 
 /** The OpResult wire cap (packages/wire/src/messages/ops.ts OP_RESULT_MAX_BYTES). */
 const OP_RESULT_MAX_BYTES = 256 * 1024;
@@ -179,6 +191,53 @@ function realCaptureFixture(): {
 }
 
 // ---------------------------------------------------------------------------
+// 0.9.21 snapshot-diff fixtures (multi-step pages derived from the generators
+// above: step B mutates exactly one region of step A)
+// ---------------------------------------------------------------------------
+
+/**
+ * Dashboard step pair: step B mutates EXACTLY 1 row (row 25) - the status
+ * cell text changes and the Edit button carries a NEW ref (e999), so the
+ * row's original Edit ref (e82) is REMOVED between the two steps (this is
+ * what exercises the stale-ref safety check below).
+ */
+function dashboardStepPair(): { stepA: string; stepB: string } {
+  const stepA = dashboardFixture();
+  const lines = stepA.split("\n");
+  const rowStart = lines.findIndex((l) => l === '  - row "User 25":');
+  if (rowStart < 0) throw new Error("dashboardStepPair: row 25 not found");
+  // Row layout in dashboardFixture: row, email, name, role, status,
+  // last-active, Edit, Delete, View.
+  const statusLine = lines[rowStart + 4];
+  const editLine = lines[rowStart + 6];
+  if (statusLine === undefined || !statusLine.includes("Status:")) {
+    throw new Error("dashboardStepPair: status cell not where expected");
+  }
+  if (editLine === undefined || !editLine.includes('"Edit"')) {
+    throw new Error("dashboardStepPair: Edit button not where expected");
+  }
+  lines[rowStart + 4] = statusLine.replace(/Status: [^"]*/, "Status: Suspended");
+  lines[rowStart + 6] = editLine.replace(/\[ref=[^\]]*\]/, "[ref=e999]");
+  return { stepA, stepB: lines.join("\n") };
+}
+
+/**
+ * Article step pair: step B toggles EXACTLY 1 section off - section 5's
+ * whole block (heading, paragraphs, action buttons) is removed, so the
+ * section's button refs are REMOVED between the two steps.
+ */
+function articleStepPair(): { stepA: string; stepB: string } {
+  const stepA = articleFixture();
+  const lines = stepA.split("\n");
+  const start = lines.findIndex((l) => l === '  - heading "Section 5" [level=2]');
+  const end = lines.findIndex((l) => l === '  - heading "Section 6" [level=2]');
+  if (start < 0 || end <= start) {
+    throw new Error("articleStepPair: section markers not found");
+  }
+  return { stepA, stepB: [...lines.slice(0, start), ...lines.slice(end)].join("\n") };
+}
+
+// ---------------------------------------------------------------------------
 // Metrics
 // ---------------------------------------------------------------------------
 
@@ -292,7 +351,9 @@ const fixtures: Array<[string, string, { compact: string[]; interactive: string[
   ],
 ];
 
-console.log("# 0.9.2 compact snapshot benchmark (deterministic, pure transform)");
+console.log(
+  "# 0.9.2 compact snapshot + 0.9.21 snapshot diff benchmark (deterministic, pure transforms)",
+);
 console.log("");
 console.log(`Iterations per CPU measurement: ${ITERATIONS}`);
 console.log("");
@@ -351,6 +412,138 @@ function measureBig(label: string, withGc: boolean): { p50: number; p95: number 
 measureBig("tight loop, GC included", false);
 const bigClean = measureBig("clean heap per run", true);
 
+// ---------------------------------------------------------------------------
+// Snapshot diff (0.9.21) - diffSnapshotLines over compact outputs
+// ---------------------------------------------------------------------------
+
+console.log("");
+console.log("## Snapshot diff (0.9.21) - diffSnapshotLines over compact outputs");
+console.log("");
+
+/** The kind-"identical" body (mirrors IDENTICAL_TEXT in snapshot-diff.ts). */
+const DIFF_IDENTICAL_HEADER = "# snapshot diff: no changes since previous snapshot";
+
+interface DiffScenarioResult {
+  name: string;
+  kind: string;
+  compactBytes: number;
+  diffBytes: number;
+  reductionPct: number;
+  refsInDiff: number;
+  refsFabricated: number;
+  refsStale: number;
+  removedRefs: number;
+  identicalHeaderOk: boolean;
+}
+
+const dashboardSteps = dashboardStepPair();
+const articleSteps = articleStepPair();
+const diffScenarios: Array<{ name: string; stepA: string; stepB: string }> = [
+  {
+    name: "dashboard: 1 row mutated (status cell + new Edit ref)",
+    stepA: dashboardSteps.stepA,
+    stepB: dashboardSteps.stepB,
+  },
+  {
+    name: "article: 1 section toggled off",
+    stepA: articleSteps.stepA,
+    stepB: articleSteps.stepB,
+  },
+  {
+    name: "dashboard: identical re-snapshot (nothing changed)",
+    stepA: dashboardSteps.stepA,
+    stepB: dashboardSteps.stepA,
+  },
+];
+
+const diffResults: DiffScenarioResult[] = [];
+for (const s of diffScenarios) {
+  const compactA = compactSnapshot(s.stepA, { mode: "compact" });
+  const compactB = compactSnapshot(s.stepB, { mode: "compact" });
+  const diff = diffSnapshotLines(compactA, compactB);
+  const diffText = diff.text ?? "";
+  const compactBRefs = new Set(refsOf(compactB));
+  const removedRefs = [...new Set(refsOf(compactA))].filter((r) => !compactBRefs.has(r));
+  const diffRefs = refsOf(diffText);
+  const compactBytes = utf8Bytes(compactB);
+  const diffBytes = utf8Bytes(diffText);
+  diffResults.push({
+    name: s.name,
+    kind: diff.kind,
+    compactBytes,
+    diffBytes,
+    reductionPct: compactBytes === 0 ? 0 : (1 - diffBytes / compactBytes) * 100,
+    refsInDiff: diffRefs.length,
+    // Ref safety: every ref in the diff text must appear in compactB (0
+    // fabricated), and no ref REMOVED between compactA and compactB may
+    // appear in the diff text (0 stale).
+    refsFabricated: diffRefs.filter((r) => !compactBRefs.has(r)).length,
+    refsStale: diffRefs.filter((r) => removedRefs.includes(r)).length,
+    removedRefs: removedRefs.length,
+    identicalHeaderOk: diff.kind !== "identical" || diffText === DIFF_IDENTICAL_HEADER,
+  });
+}
+
+console.log(
+  "| scenario | kind | compact bytes | diff bytes | reduction vs compact | refs in diff | fabricated | stale | removed refs |",
+);
+console.log("|---|---|---|---|---|---|---|---|---|");
+for (const r of diffResults) {
+  console.log(
+    `| ${r.name} | ${r.kind} | ${r.compactBytes} | ${r.diffBytes} | ${r.reductionPct.toFixed(1)}% | ${r.refsInDiff} | ${r.refsFabricated} | ${r.refsStale} | ${r.removedRefs} |`,
+  );
+}
+
+// CPU bound: a ~256 KiB pair built by cycling the compact outputs of the
+// four fixtures (varied deterministic lines) with three spread-out mutated
+// lines in step B - localized edits on a large page, the workload the diff
+// mode is designed for (byte-identical inputs would short-circuit to
+// "identical" and measure nothing).
+const diffCycle = [
+  compactSnapshot(dashboardFixture(), { mode: "compact" }),
+  compactSnapshot(articleFixture(), { mode: "compact" }),
+  compactSnapshot(loginFixture(), { mode: "compact" }),
+  compactSnapshot(modalIframeFixture(), { mode: "compact" }),
+].join("\n");
+const DIFF_PAIR_TARGET_BYTES = 256 * 1024;
+const diffCycles = Math.ceil(DIFF_PAIR_TARGET_BYTES / utf8Bytes(diffCycle));
+const bigDiffA = Array.from({ length: diffCycles }, () => diffCycle).join("\n");
+const bigDiffLines = bigDiffA.split("\n");
+for (const fraction of [0.25, 0.5, 0.75]) {
+  const idx = Math.floor(bigDiffLines.length * fraction);
+  const line = bigDiffLines[idx];
+  if (line === undefined) throw new Error("diff CPU pair: mutation index out of range");
+  bigDiffLines[idx] = `${line} [bench-mutation]`;
+}
+const bigDiffB = bigDiffLines.join("\n");
+const bigDiffKind = diffSnapshotLines(bigDiffA, bigDiffB).kind;
+const DIFF_CPU_ITERATIONS = 100;
+const diffTimes: number[] = [];
+for (let i = 0; i < DIFF_CPU_ITERATIONS; i++) {
+  const start = performance.now();
+  diffSnapshotLines(bigDiffA, bigDiffB);
+  diffTimes.push(performance.now() - start);
+}
+diffTimes.sort((a, b) => a - b);
+const diffCpuP50 = percentile(diffTimes, 50);
+const diffCpuP95 = percentile(diffTimes, 95);
+console.log(
+  `~256 KiB diff pair (${utf8Bytes(bigDiffA)} bytes per side, 3 mutated lines, kind ${bigDiffKind}) diff CPU: p50 ${diffCpuP50.toFixed(3)} ms, p95 ${diffCpuP95.toFixed(3)} ms (${DIFF_CPU_ITERATIONS} iterations)`,
+);
+
+// >60%-change fallback: two very different pages (login vs dashboard). The
+// caller falls back to the compact snapshot when the diff would not save
+// bytes; the bench only measures the ratio.
+const fallbackCompactA = compactSnapshot(loginFixture(), { mode: "compact" });
+const fallbackCompactB = compactSnapshot(dashboardFixture(), { mode: "compact" });
+const fallbackDiff = diffSnapshotLines(fallbackCompactA, fallbackCompactB);
+const fallbackCompactBytes = utf8Bytes(fallbackCompactB);
+const fallbackDiffBytes = utf8Bytes(fallbackDiff.text ?? "");
+const fallbackRatio = fallbackCompactBytes === 0 ? 0 : fallbackDiffBytes / fallbackCompactBytes;
+console.log(
+  `>60%-change pair (login vs dashboard): kind ${fallbackDiff.kind}, diff/compact byte ratio ${fallbackRatio.toFixed(3)} (caller falls back to compact above 0.6)`,
+);
+
 // Threshold verdicts.
 console.log("");
 console.log("## Threshold verdicts");
@@ -397,6 +590,35 @@ const checks: Array<[string, boolean]> = [
     results.every((r) =>
       ["compact", "interactive"].every((mode) => r.modes[mode]?.wireCapPass === true),
     ),
+  ],
+  [
+    "diff: >= 60% byte reduction vs compact on the dashboard 1-row-mutation step",
+    diffResults[0]?.kind === "changed" && (diffResults[0]?.reductionPct ?? 0) >= 60,
+  ],
+  [
+    "diff: >= 60% byte reduction vs compact on the article 1-section-toggle step",
+    diffResults[1]?.kind === "changed" && (diffResults[1]?.reductionPct ?? 0) >= 60,
+  ],
+  [
+    'diff: identical step returns kind "identical" with the no-changes header',
+    diffResults[2]?.kind === "identical" && diffResults[2]?.identicalHeaderOk === true,
+  ],
+  [
+    'diff CPU < 5 ms p95 on a ~256 KiB pair (kind must be "changed" so the engine actually ran)',
+    bigDiffKind === "changed" && diffCpuP95 < 5,
+  ],
+  [
+    "diff ref safety: 0 fabricated refs (every diff ref appears in the current compact output) and 0 stale refs (no ref removed between the steps appears in the diff text)",
+    diffResults.every((r) => r.refsFabricated === 0 && r.refsStale === 0),
+  ],
+  [
+    "diff ref safety is non-vacuous: the mutating steps actually removed refs between compactA and compactB",
+    (diffResults[0]?.removedRefs ?? 0) > 0 && (diffResults[1]?.removedRefs ?? 0) > 0,
+  ],
+  [
+    "diff fallback: the >60%-change pair measures diffBytes > 0.6 x compactBytes (or aborts into the fallback)",
+    fallbackDiff.kind === "too_different" ||
+      (fallbackDiff.kind === "changed" && fallbackRatio > 0.6),
   ],
 ];
 let failed = 0;

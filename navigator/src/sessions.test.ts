@@ -35,6 +35,7 @@ import {
   TYPE_SOFT_DEADLINE_MS,
   typeTextBounded,
   UnknownSessionError,
+  urlScopeOf,
 } from "./sessions";
 
 // ---------------------------------------------------------------------------
@@ -1219,5 +1220,31 @@ describe.skipIf(!hasOpenssl)("navigate browser-error branches (F23 adapter)", ()
     } finally {
       await closeSession(SESSION);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// urlScopeOf (0.9.21 diff baseline scope)
+// ---------------------------------------------------------------------------
+
+describe("urlScopeOf (0.9.21 diff baseline URL scope)", () => {
+  test("keeps origin + pathname + search and strips the fragment", () => {
+    expect(urlScopeOf("https://example.com/path?q=1#frag")).toBe("https://example.com/path?q=1");
+    expect(urlScopeOf("https://example.com/path#frag")).toBe("https://example.com/path");
+    expect(urlScopeOf("https://example.com/")).toBe("https://example.com/");
+  });
+
+  test("distinguishes origins, paths and queries (scope mismatches invalidate a baseline)", () => {
+    const base = urlScopeOf("https://example.com/a?x=1");
+    expect(urlScopeOf("https://other.com/a?x=1")).not.toBe(base);
+    expect(urlScopeOf("https://example.com/b?x=1")).not.toBe(base);
+    expect(urlScopeOf("https://example.com/a?x=2")).not.toBe(base);
+    // A hash-only change keeps the same scope (same document).
+    expect(urlScopeOf("https://example.com/a?x=1#section")).toBe(base);
+  });
+
+  test("unparseable URLs fall back to the fragment-stripped raw string", () => {
+    expect(urlScopeOf("not a url#frag")).toBe("not a url");
+    expect(urlScopeOf("about:blank")).toBe("about:blank");
   });
 });

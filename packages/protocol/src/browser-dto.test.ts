@@ -489,8 +489,47 @@ describe("browser-act single-or-batch input (SpeedUp Phase 2)", () => {
 });
 
 describe("browser-snapshot shared fields (0.9.2 compact interactive-only snapshot)", () => {
-  test("the mode whitelist is exactly full/compact/interactive", () => {
-    expect([...BROWSER_SNAPSHOT_MODES]).toEqual(["full", "compact", "interactive"]);
+  test("the mode whitelist is exactly full/compact/interactive/diff (0.9.21)", () => {
+    expect([...BROWSER_SNAPSHOT_MODES]).toEqual(["full", "compact", "interactive", "diff"]);
+  });
+
+  test("0.9.21: the diff mode is accepted on every surface and keeps the companion rule", () => {
+    // Standalone snapshot fields.
+    const snap = BrowserSnapshotFieldsDto.validate({ mode: "diff" });
+    expect(snap.ok).toBe(true);
+    if (snap.ok) expect(snap.value.mode).toBe("diff");
+    // Navigate / reload / act inherit the whitelist through the shared DTOs.
+    expect(
+      BrowserNavigateFieldsDto.validate({
+        url: "https://example.com/",
+        includeSnapshot: true,
+        snapshotMode: "diff",
+      }).ok,
+    ).toBe(true);
+    expect(
+      BrowserReloadFieldsDto.validate({ includeSnapshot: true, snapshotMode: "diff" }).ok,
+    ).toBe(true);
+    expect(
+      BrowserActInputDto.validate({
+        action: "click",
+        ref: "e1",
+        includeSnapshot: true,
+        snapshotMode: "diff",
+      }).ok,
+    ).toBe(true);
+    // The companion rule still rejects an explicit includeSnapshot: false.
+    const rejected = BrowserActInputDto.validate({
+      action: "click",
+      ref: "e1",
+      includeSnapshot: false,
+      snapshotMode: "diff",
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.issues[0]?.message).toBe(BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE);
+    }
+    expect(snapshotModeCompanionOk({ snapshotMode: "diff" })).toBe(true);
+    expect(snapshotModeCompanionOk({ snapshotMode: "diff", includeSnapshot: false })).toBe(false);
   });
 
   test("BrowserSnapshotFieldsDto accepts an empty body (backward-compatible default)", () => {

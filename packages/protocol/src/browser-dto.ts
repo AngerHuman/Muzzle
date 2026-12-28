@@ -234,15 +234,20 @@ export const BROWSER_INCLUDE_SNAPSHOT_MESSAGE = "includeSnapshot must be a boole
  * default (the complete redacted aria tree); `"compact"` prunes empty
  * structural wrappers, collapses single-child chains and truncates long
  * static text; `"interactive"` keeps only actionable controls plus minimal
- * named ancestor context. The compaction runs navigator-side on the
+ * named ancestor context; `"diff"` (0.9.21, opt-in) emits only the lines that
+ * changed since the previous snapshot of the same session (a per-session
+ * RAM-only baseline of the compact output), collapsing unchanged runs and
+ * auto-falling back to `"compact"` when no usable baseline exists or the
+ * diff would not save bytes. The compaction runs navigator-side on the
  * already-redacted snapshot, so every mode preserves `eN`/`fNeN` refs
  * verbatim and no security gate is skipped.
  */
-export const BROWSER_SNAPSHOT_MODES = ["full", "compact", "interactive"] as const;
+export const BROWSER_SNAPSHOT_MODES = ["full", "compact", "interactive", "diff"] as const;
 export type BrowserSnapshotMode = (typeof BROWSER_SNAPSHOT_MODES)[number];
-export const BROWSER_SNAPSHOT_MODE_MESSAGE = 'mode must be one of "full", "compact", "interactive"';
+export const BROWSER_SNAPSHOT_MODE_MESSAGE =
+  'mode must be one of "full", "compact", "interactive", "diff"';
 export const BROWSER_SNAPSHOT_MODE_INCLUDED_MESSAGE =
-  'snapshotMode must be one of "full", "compact", "interactive"';
+  'snapshotMode must be one of "full", "compact", "interactive", "diff"';
 
 /**
  * The companion-rule failure message for `snapshotMode` on navigate/act:

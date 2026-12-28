@@ -894,7 +894,12 @@ function truncateToBudget(nodes: OutNode[], maxBytes: number): { text: string; o
  *   "full" ignores maxBytes and stays verbatim.
  */
 export function compactSnapshot(snapshot: string, options: CompactSnapshotOptions = {}): string {
-  const mode = options.mode ?? "full";
+  // 0.9.21: "diff" is resolved by the caller (session-service snapshotCycle)
+  // against the per-session baseline BEFORE compaction — compactSnapshot
+  // never receives it on the real path. Defense in depth: a direct "diff"
+  // degenerates to "compact" (the diff mode's own fallback) rather than
+  // falling into the interactive transform.
+  const mode = options.mode === "diff" ? "compact" : (options.mode ?? "full");
   const maxDepth = options.maxDepth;
   if (mode === "full" && maxDepth === undefined) return snapshot;
 

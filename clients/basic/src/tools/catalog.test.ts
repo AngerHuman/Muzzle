@@ -553,7 +553,7 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
       ].sort(),
     );
     expect(contract.inputSchema.required).toEqual(["sessionId", "url"]);
-    expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive"]);
+    expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
 
     const includeSnapshot = props.includeSnapshot?.description ?? "";
     expect(includeSnapshot).toContain('snapshotMode "compact"');
@@ -584,11 +584,14 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     // same required keys — only the description wording changed.
     expect(Object.keys(props).sort()).toEqual(["maxDepth", "mode", "sessionId"].sort());
     expect(contract.inputSchema.required).toEqual(["sessionId"]);
-    expect(props.mode?.enum).toEqual(["full", "compact", "interactive"]);
+    expect(props.mode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
 
     const mode = props.mode?.description ?? "";
     expect(mode).toContain('default "compact"');
     expect(mode).toContain("snapshot_too_large");
+    // 0.9.21: the diff mode is documented (opt-in, auto-fallback to compact).
+    expect(mode).toContain('"diff"');
+    expect(mode).toContain("no-changes header");
     // The truncation footer wording carries the actionable hint.
     expect(mode).toContain("lines omitted to fit budget");
     expect(mode).toContain('browser_snapshot(mode="interactive") or maxDepth to narrow');
@@ -613,7 +616,7 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     expect(contract.inputSchema.required).toEqual(["sessionId"]);
     expect(contract.inputSchema.additionalProperties).toBe(false);
     expect(props.waitUntil?.enum).toEqual(["load", "domcontentloaded"]);
-    expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive"]);
+    expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
     // The compact-snapshot default is documented as a client-layer default,
     // same wording contract as browser_navigate.
     expect(props.includeSnapshot?.description ?? "").toContain('snapshotMode "compact"');

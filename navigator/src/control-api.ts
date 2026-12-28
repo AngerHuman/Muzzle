@@ -209,6 +209,10 @@ function navigationResultJson(result: NavigateResult): Response {
     // the navigation itself).
     ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
     ...(result.snapshotOmitted !== undefined ? { snapshotOmitted: result.snapshotOmitted } : {}),
+    // 0.9.21: the effective mode of the included snapshot (audit metadata).
+    ...(result.snapshotModeEffective !== undefined
+      ? { snapshotModeEffective: result.snapshotModeEffective }
+      : {}),
     // 0.9.3: opt-in inline screenshot — the bounded inline JPEG, its
     // structured omission reason, or the auto-mode dedup marker.
     ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
@@ -330,6 +334,9 @@ async function handle(
           ok: true,
           snapshot: result.snapshot,
           challenge: result.challenge,
+          // 0.9.21: the effective mode (a requested "diff" may have fallen
+          // back to "compact") — metadata for the Hub's ops_log telemetry.
+          ...(result.modeEffective !== undefined ? { modeEffective: result.modeEffective } : {}),
         });
       }
       case "act": {
@@ -354,6 +361,10 @@ async function handle(
           ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
           ...(result.snapshotOmitted !== undefined
             ? { snapshotOmitted: result.snapshotOmitted }
+            : {}),
+          // 0.9.21: the effective mode of the included snapshot (audit metadata).
+          ...(result.snapshotModeEffective !== undefined
+            ? { snapshotModeEffective: result.snapshotModeEffective }
             : {}),
           // 0.9.3: opt-in inline screenshot pass-through (the request
           // fields ride inside the shared ActDto body automatically).

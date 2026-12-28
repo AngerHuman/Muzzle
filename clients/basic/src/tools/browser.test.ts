@@ -1835,6 +1835,7 @@ describe("tool metadata", () => {
               "full",
               "compact",
               "interactive",
+              "diff",
               "off",
               "on_change",
             ]).toContain(value);
