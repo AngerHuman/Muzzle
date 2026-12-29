@@ -1,4 +1,5 @@
 import {
+  type AdminOperationProjection,
   CONFIG_FIELD_TYPES,
   type ExclaveRecord,
   type ExclaveSession,
@@ -8,6 +9,7 @@ import {
   type SourceKindDescriptor,
   type SourceRecord,
 } from "@muzzle/protocol/admin";
+import { OPERATION_STATUSES } from "@muzzle/protocol/operations";
 import { isUpdateStatus } from "@muzzle/protocol/update";
 import {
   type BuildTarget,
@@ -29,6 +31,7 @@ import {
 // entry points are admin/vocabulary — the root also exports x509 (node:crypto).
 export type {
   AdminEvent,
+  AdminOperationProjection,
   AdminReqId,
   BuildExclaveInput,
   BuildExclaveResponse,
@@ -262,6 +265,37 @@ export function isOpLogEntry(value: unknown): value is OpLogEntry {
     // `sourceId` was added after the first ops-log shape: an older gateway may
     // omit the key entirely, so absent/null/string all pass.
     (row.sourceId === undefined || row.sourceId === null || typeof row.sourceId === "string")
+  );
+}
+
+/**
+ * Runtime guard for the bounded operation projection crossing the wire (the
+ * `operation.created`/`operation.updated` admin events and the snapshot's
+ * `pendingApprovals`, 0.10.0 PR 2). Checks every required field the console
+ * dereferences; the optional `details`/`decisionActor`/`decisionNote`/
+ * `errorCode` are passed through unvalidated — nothing renders them yet.
+ */
+export function isAdminOperationProjection(value: unknown): value is AdminOperationProjection {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  const optionalString = (key: string): boolean => {
+    const field = row[key];
+    return field === undefined || typeof field === "string";
+  };
+  return (
+    typeof row.operationId === "string" &&
+    typeof row.exclaveId === "string" &&
+    typeof row.kind === "string" &&
+    typeof row.status === "string" &&
+    (OPERATION_STATUSES as readonly string[]).includes(row.status) &&
+    typeof row.requiresApproval === "boolean" &&
+    typeof row.summary === "string" &&
+    typeof row.createdAt === "string" &&
+    typeof row.updatedAt === "string" &&
+    (row.expiresAt === null || typeof row.expiresAt === "string") &&
+    optionalString("decisionActor") &&
+    optionalString("decisionNote") &&
+    optionalString("errorCode")
   );
 }
 

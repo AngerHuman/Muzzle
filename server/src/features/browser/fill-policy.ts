@@ -75,6 +75,21 @@ export async function resolveBrowserFill(
   const row = getSecretRowByKey(db, secretKey);
   if (!row) return fail("secret_unsupported", "Secret not found.");
 
+  // 0.10.0 PR 2 fail-closed guard: an approval-gated secret NEVER reaches the
+  // navigator through browser fill. The full secret.browser approval flow
+  // lands in PR 3; until then the request fails HERE — immediately after the
+  // row read, before any provider I/O and before any value is resolved — with
+  // the stable approval_not_supported code (the ops layer answers
+  // approval_required_upgrade_client for peers without operations.v1). The
+  // attempt is audited metadata-only by the ops log (the op params carry the
+  // secret key, never a value).
+  if (row.require_approval === 1) {
+    return fail(
+      "approval_not_supported",
+      "This secret requires approval before use; browser fill is not supported for it yet.",
+    );
+  }
+
   // The secret's own domain policy (when configured) must cover the live
   // host. Corrupt policy JSON denies (fail-closed), it never becomes
   // allow-all. An unconfigured policy means NO domain restriction.

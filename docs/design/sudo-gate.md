@@ -145,8 +145,8 @@ so a replay of an earlier request cannot ride a posture that has since changed:
 - Every disagreement answers `SudoError("sudo_unavailable", …)` with
   `details.reason = "posture_mismatch"` and `details.field` naming the field
   (409 over REST, an error response with the same details on the op wire). No
-  `sudo_requests` row is written, no `jti` is minted, no `sudo.resolved` event
-  is broadcast and the expiry coordinator is not re-armed. The refusal is
+  operation row is written, no `jti` is minted, no `operation.*` event is
+  broadcast. The refusal is
   logged as `[sudo] gate refused {exclaveId, reason, command, field}`.
 - The existing `evaluateSudoGate` verdict and the `pinnedGrantKids` check run
   unchanged around it.
@@ -171,8 +171,11 @@ TODO list at the end of this document.
 dispatch is concurrent and supports `notifications/cancelled` so a long command
 never stalls `secrets.*` or `ping`. On the v2 tunnel (`resume: false,
 eventWindow: 0`), `EVENT` is a nudge only and Hub SQLite is the single source
-of truth; after a reconnect the client polls `OP sudo.status { requestId }` and
-receives the same signed grant if it has not expired.
+of truth. Since 0.10.0 PR 2 the grant is one-shot and never stored: a lost
+sync answer fails closed with `sudo_transport_lost` (retry with a fresh
+request), and an approval-gated request is tracked through
+`operations.wait` / `operations.claim` — the retired `sudo.status` recovery
+read is gone.
 
 ### 2.1. The installer's secret-free download (mTLS one-shot mint)
 
@@ -449,11 +452,14 @@ between those two lines.**
 ### 9.4. Replay, expiry, and revoke
 
 - **Replay:** blocked by local `used_jti` before spawn, surviving restarts of
-  `muzzle-execd`. On the Hub, `jti` is unique in `sudo_requests`; repeated
-  `sudo.status` calls do not mint a new `jti`.
-- **Expiry:** rejected at `now >= exp` (`grant_expired`); `ExpiryCoordinator`
-  scrubs expired blobs, and `sudo.report` clears
-  `grant_payload_b64`/`grant_sig_b64`.
+  `muzzle-execd`. On the Hub, `jti` is unique in `sudo_executions` (0.10.0 PR
+  2); the grant is minted exactly once — at `sudo.request` for the sync
+  `always` policy, at `operations.claim` for the approval-gated path — and
+  never re-minted on replay.
+- **Expiry:** rejected at `now >= exp` (`grant_expired`) by the executor
+  verifying the signed `exp`; since 0.10.0 PR 2 the grant blob is never
+  stored Hub-side, so there is no blob to scrub — `sudo.report` records the
+  telemetry on the `sudo_executions` row.
 - **Revoke:** before issuance — 100% guarantee (Hub stops signing); after
   issuance — `EVENT sudo.revoke` + `revokeEpoch` on honest clients; a
   compromised agent is bounded to a single use within `exp` (§6).
@@ -469,7 +475,7 @@ Three independent audits (removed from the repo; history lives in git) found
    normative source is `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 2. **Lead with status.** `Ready.sudoEnabled` is computed from
    `sudo_enabled` + elevating posture; `Attest.posture` is stored in `onAttest`
-   and feeds `sudo.status`/rotation-status; `Event`/`EventAck` are wired, and
+   and feeds the sudo gate state/rotation-status; `Event`/`EventAck` are wired, and
    `onEventAck` remains optional.
 3. **Errors:** `ErrorMessage` requires `retryable`; sudo codes come from
    `EXECD_ERROR_CODES`, close codes from `packages/wire/src/close.ts`.

@@ -8,6 +8,8 @@
  */
 
 import type { OpLogStatus } from "@muzzle/protocol";
+import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
+import { IsOptional, IsString, MaxLength, Validator } from "@muzzle/validator";
 import { MAX_OP_ID, OP_REQUEST_MAX_BYTES, OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "./config";
 import { recentInWindow } from "./ratelimit";
@@ -293,6 +295,54 @@ export function sendOpsError(
   if (details) frame.details = details;
   conn.send(frame);
   return { status: "err", errorCode: code, ...outcomeExtra(extra) };
+}
+
+// --- the optional idempotencyKey frame field (0.10.0 PR 2) -------------------------
+
+export const OP_IDEMPOTENCY_KEY_MESSAGE = `idempotencyKey must be a string of at most ${OPERATION_LIMITS.maxIdempotencyKeyLength} chars.`;
+
+/**
+ * The optional `idempotencyKey` frame field DTO (0.10.0 PR 2 review S5):
+ * capability adapters (sudo.request, secrets.get/inject) read it off the op
+ * frame payload to dedupe transport retries. Structured input goes through
+ * @muzzle/validator (AGENTS.md) — this replaces the handwritten
+ * typeof/trim/length checks. Default (non-strict) options: the payload
+ * carries hub-internal frame fields (signal, deadlineMs) next to
+ * idempotencyKey, so unknown keys are ignored rather than rejected.
+ * Decorator order is bottom-up: @IsOptional sits below the checks it guards.
+ */
+export class OpIdempotencyKeyDto extends Validator {
+  @MaxLength(OPERATION_LIMITS.maxIdempotencyKeyLength, OP_IDEMPOTENCY_KEY_MESSAGE)
+  @IsString(OP_IDEMPOTENCY_KEY_MESSAGE)
+  @IsOptional()
+  idempotencyKey?: string;
+}
+
+/** Thrown by `readOpIdempotencyKey` on a malformed key; callers map it to their wire error shape. */
+export class OpsIdempotencyKeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpsIdempotencyKeyError";
+  }
+}
+
+/**
+ * Reads the optional `idempotencyKey` off one op frame payload. Absent or
+ * blank/whitespace-only reads as NO key (null) — `""` must not become the
+ * replay bucket every keyless request of an exclave would share. A present
+ * key that is not a string or exceeds the bound throws
+ * `OpsIdempotencyKeyError` (the caller answers bad_request); a present key is
+ * bounded because it is written into an indexed column and kept for the
+ * retention window, so an unbounded one is a storage DoS.
+ */
+export function readOpIdempotencyKey(payload: Record<string, unknown>): string | null {
+  const result = OpIdempotencyKeyDto.validate({ idempotencyKey: payload.idempotencyKey });
+  if (!result.ok) {
+    throw new OpsIdempotencyKeyError(result.issues[0]?.message ?? OP_IDEMPOTENCY_KEY_MESSAGE);
+  }
+  const key = result.value.idempotencyKey;
+  if (key === undefined || key.trim() === "") return null;
+  return key;
 }
 
 // --- shared op-frame admission + outcome responders -----------------------------

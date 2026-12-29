@@ -1,671 +1,437 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { isSudoRequestRecord } from "@muzzle/protocol";
+import type { OperationStatus } from "@muzzle/protocol/operations";
 import { openDatabase } from "../../core/db";
-import type { SudoReport } from "./repository";
 import {
-  createSudoRequest,
-  findSudoRequestByIdempotency,
   getExclaveSudoRow,
-  getNextGrantExpiry,
-  getSudoRequestForExclave,
+  getSudoExecution,
+  getSudoExecutionForExclave,
+  getSudoRequestJoinRow,
+  insertSudoExecution,
   listSudoEnabledExclaveRows,
   listSudoRequestRows,
-  pruneSudoRequests,
+  operationStatusToLegacy,
+  parseArgsJson,
   reconcileRevokedSudoGates,
-  recordSudoReportAndScrubGrant,
-  revokePendingForExclave,
-  scrubExpiredGrants,
-  scrubGrantsForExclave,
+  recordSudoReport,
+  revokeActiveSudoOperations,
+  stampSudoExecutionGrant,
+  toSudoRequestListItem,
   toSudoRequestRecord,
   updateSudoPolicy,
 } from "./repository";
-import type { NewSudoRequestRow, SudoRequestRow } from "./types";
+import type { NewSudoExecutionRow } from "./types";
 
 /**
- * The sudo repository against an in-memory database: the gate columns on
- * `exclaves`, the `sudo_requests` audit lifecycle (mint → idempotency replay
- * → report → scrub → prune) and the row→record projection. Every timestamp is
- * a fixed ISO string — the writes take their clock from the caller, so the
- * transitions are deterministic.
+ * The sudo repository against an in-memory database (0.10.0 PR 2 storage):
+ * the `sudo_executions` projection writes (execution context, grant telemetry
+ * stamp, the one-shot scoped `sudo.report`), the `operations` INNER JOIN
+ * `sudo_executions` audit projection (filters, the documented status mapping,
+ * keyset pagination, the detail read), the wire projections (bounded args
+ * preview), the gate-close cascade (`revokeActiveSudoOperations`) and the
+ * startup reconcile.
  */
 
-const T0 = "2026-01-01T00:00:00.000Z";
-const T1 = "2026-01-02T00:00:00.000Z";
-const T2 = "2026-01-03T00:00:00.000Z";
-const T3 = "2026-01-04T00:00:00.000Z";
-const T4 = "2026-01-05T00:00:00.000Z";
-const T5 = "2026-01-06T00:00:00.000Z";
+const EXCLAVE_A = "ex_repo_a";
+const EXCLAVE_B = "ex_repo_b";
 
-function memoryDb(): Database {
-  return openDatabase(":memory:");
-}
-
-/** Inserts one minimal exclave with the fail-closed sudo defaults. */
-function insertExclave(db: Database, id: string): void {
+/** Inserts one exclave row (only the columns the sudo repository reads). */
+function insertExclave(
+  db: Database,
+  id: string,
+  seed: { sudoEnabled?: number; revokedAt?: string | null } = {},
+): void {
   db.query(
-    `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, `exclave-${id}`, `hash-${id}`, "prefix1", "http://localhost:8081", "bun-linux-x64", T0);
+    `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
+       sudo_enabled, revoked_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    `exclave-${id}`,
+    `hash-${id}`,
+    "prefix1",
+    "http://localhost:8081",
+    "bun-linux-x64",
+    "2026-01-01T00:00:00.000Z",
+    seed.sudoEnabled ?? 1,
+    seed.revokedAt ?? null,
+  );
 }
 
-function newRequestRow(overrides: Partial<NewSudoRequestRow> = {}): NewSudoRequestRow {
+/** Inserts one operations row directly (full control over status/created_at). */
+function insertOperation(
+  db: Database,
+  row: {
+    id: string;
+    exclaveId?: string;
+    kind?: string;
+    status?: OperationStatus;
+    createdAt?: string;
+    sessionId?: string | null;
+  },
+): void {
+  const createdAt = row.createdAt ?? "2026-01-01T00:00:00.000Z";
+  db.query(
+    `INSERT INTO operations (id, exclave_id, session_id, kind, requires_approval, request_hash,
+       status, summary, details_json, created_at, updated_at, expires_at)
+     VALUES (?, ?, ?, ?, 0, 'hash', ?, 'summary', '{}', ?, ?, NULL)`,
+  ).run(
+    row.id,
+    row.exclaveId ?? EXCLAVE_A,
+    row.sessionId ?? "sess-1",
+    row.kind ?? "sudo.exec",
+    row.status ?? "consumed",
+    createdAt,
+    createdAt,
+  );
+}
+
+/** The execution-context insert shape for one operation. */
+function executionRow(
+  operationId: string,
+  overrides: Partial<NewSudoExecutionRow> = {},
+): NewSudoExecutionRow {
   return {
-    id: "sr_1",
-    exclaveId: "ex_1",
-    sessionId: null,
-    idempotencyKey: null,
+    operationId,
     hostId: "host-1234",
     callerUid: 1000,
     profile: null,
-    command: "systemctl",
-    execPath: "/usr/bin/systemctl",
+    command: "echo",
+    execPath: "/bin/echo",
     binarySha256: "ab".repeat(32),
-    args: [],
+    args: ["hello", "world"],
     cwd: "/home/operator",
-    reason: "restart the service",
-    status: "approved",
-    decisionActor: "auto",
-    decidedAt: T0,
-    expiresAt: null,
+    reason: "say hello",
     timeoutMs: 60_000,
     jti: null,
-    grantPayloadB64: null,
-    grantSigB64: null,
     grantExpiresAt: null,
-    createdAt: T0,
     ...overrides,
   };
 }
 
-const REPORT: SudoReport = {
+/** Seeds one operation + its execution row; returns the operation id. */
+function seedRequest(
+  db: Database,
+  id: string,
+  seed: {
+    exclaveId?: string;
+    kind?: string;
+    status?: OperationStatus;
+    createdAt?: string;
+    execution?: Partial<NewSudoExecutionRow>;
+  } = {},
+): string {
+  insertOperation(db, {
+    id,
+    exclaveId: seed.exclaveId,
+    kind: seed.kind,
+    status: seed.status,
+    createdAt: seed.createdAt,
+  });
+  insertSudoExecution(db, executionRow(id, seed.execution));
+  return id;
+}
+
+const REPORT = {
   exitCode: 0,
   signal: null,
-  durationMs: 120,
-  stdoutBytes: 10,
-  stderrBytes: 2,
+  durationMs: 12,
+  stdoutBytes: 3,
+  stderrBytes: 0,
   truncated: false,
   outputSha256: "cd".repeat(32),
 };
 
-/** The row a write just produced; fails the test loudly when it vanished. */
-function mustGetRow(db: Database, exclaveId: string, requestId: string): SudoRequestRow {
-  const row = getSudoRequestForExclave(db, exclaveId, requestId);
-  if (row === undefined) throw new Error(`missing sudo_requests row ${requestId}`);
-  return row;
-}
+// --- the gate columns ---------------------------------------------------------------------------
 
-describe("exclave sudo gate rows", () => {
-  test("getExclaveSudoRow reads the fail-closed defaults; unknown id is undefined", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-
-    expect(getExclaveSudoRow(db, "ex_1")).toEqual({
-      id: "ex_1",
-      sudo_enabled: 0,
-      sudo_policy: "always",
-      sudo_lease_expires_at: null,
-      last_posture_json: null,
-      last_posture_at: null,
-      last_seen_at: null,
-      revoked_at: null,
-      target: "bun-linux-x64",
-    });
+describe("the exclave gate columns", () => {
+  test("getExclaveSudoRow reads one row; listSudoEnabledExclaveRows filters open gates", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_A);
+    insertExclave(db, "ex_off", { sudoEnabled: 0 });
+    insertExclave(db, "ex_revoked", { revokedAt: "2026-01-01T00:00:00.000Z" });
+    expect(getExclaveSudoRow(db, EXCLAVE_A)?.id).toBe(EXCLAVE_A);
     expect(getExclaveSudoRow(db, "ex_missing")).toBeUndefined();
+    expect(listSudoEnabledExclaveRows(db).map((row) => row.id)).toEqual([EXCLAVE_A]);
   });
 
-  test("updateSudoPolicy moves only the patched columns", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-
-    updateSudoPolicy(db, "ex_1", { policy: "lease" });
-    expect(getExclaveSudoRow(db, "ex_1")).toMatchObject({
-      sudo_policy: "lease",
-      // Untouched by the patch:
-      sudo_enabled: 0,
-      sudo_lease_expires_at: null,
-    });
-
-    updateSudoPolicy(db, "ex_1", { enabled: true });
-    expect(getExclaveSudoRow(db, "ex_1")).toMatchObject({
-      sudo_enabled: 1,
-      // Still untouched:
-      sudo_policy: "lease",
-      sudo_lease_expires_at: null,
-    });
-
+  test("updateSudoPolicy patches only the given columns", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_A);
+    updateSudoPolicy(db, EXCLAVE_A, { enabled: false, policy: "approve" });
+    const row = getExclaveSudoRow(db, EXCLAVE_A);
+    expect(row?.sudo_enabled).toBe(0);
+    expect(row?.sudo_policy).toBe("approve");
     // An empty patch and an unknown exclave are no-ops, not errors.
-    updateSudoPolicy(db, "ex_1", {});
+    updateSudoPolicy(db, EXCLAVE_A, {});
     updateSudoPolicy(db, "ex_missing", { enabled: true });
-    expect(getExclaveSudoRow(db, "ex_1")?.sudo_enabled).toBe(1);
-  });
-
-  test("listSudoEnabledExclaveRows returns the open, unrevoked gates only", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_open");
-    insertExclave(db, "ex_closed");
-    insertExclave(db, "ex_revoked");
-    updateSudoPolicy(db, "ex_open", { enabled: true });
-    updateSudoPolicy(db, "ex_revoked", { enabled: true });
-    db.query("UPDATE exclaves SET revoked_at = ? WHERE id = ?").run(T2, "ex_revoked");
-
-    expect(listSudoEnabledExclaveRows(db).map((row) => row.id)).toEqual(["ex_open"]);
+    expect(getExclaveSudoRow(db, EXCLAVE_A)?.sudo_enabled).toBe(0);
   });
 });
 
-describe("sudo_requests audit lifecycle", () => {
-  test("createSudoRequest persists the row; getSudoRequestForExclave scopes by exclave", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    insertExclave(db, "ex_2");
+// --- sudo_executions writes ------------------------------------------------------------------------
 
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_1",
-        args: ["--no-pager", "status"],
-        jti: "jti-1",
-        grantPayloadB64: "payload-b64",
-        grantSigB64: "sig-b64",
-        grantExpiresAt: T1,
-      }),
-    );
+describe("sudo_executions writes", () => {
+  test("insertSudoExecution + getSudoExecution round-trip the execution context", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1");
+    const row = getSudoExecution(db, "op_1");
+    expect(row).toBeDefined();
+    expect(row?.operation_id).toBe("op_1");
+    expect(row?.host_id).toBe("host-1234");
+    expect(row?.caller_uid).toBe(1000);
+    expect(row?.args_json).toBe(JSON.stringify(["hello", "world"]));
+    expect(row?.jti).toBeNull();
+    expect(row?.grant_expires_at).toBeNull();
+    expect(row?.reported_at).toBeNull();
+    expect(getSudoExecution(db, "op_missing")).toBeUndefined();
+  });
 
-    const row = getSudoRequestForExclave(db, "ex_1", "sr_1");
-    expect(row).toMatchObject({
-      id: "sr_1",
-      exclave_id: "ex_1",
-      command: "systemctl",
-      exec_path: "/usr/bin/systemctl",
-      args_json: '["--no-pager","status"]',
-      status: "approved",
-      decision_actor: "auto",
-      jti: "jti-1",
-      grant_payload_b64: "payload-b64",
-      grant_sig_b64: "sig-b64",
-      grant_expires_at: T1,
-      created_at: T0,
+  test("getSudoExecutionForExclave scopes through the operations row (anti-IDOR)", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1", { exclaveId: EXCLAVE_A });
+    expect(getSudoExecutionForExclave(db, EXCLAVE_A, "op_1")?.operation_id).toBe("op_1");
+    expect(getSudoExecutionForExclave(db, EXCLAVE_B, "op_1")).toBeUndefined();
+    expect(getSudoExecutionForExclave(db, EXCLAVE_A, "op_missing")).toBeUndefined();
+  });
+
+  test("stampSudoExecutionGrant writes jti + grant_expires_at only", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1");
+    const changed = stampSudoExecutionGrant(db, "op_1", "jti-1", "2026-01-01T00:01:00.000Z");
+    expect(changed).toBe(1);
+    const row = getSudoExecution(db, "op_1");
+    expect(row?.jti).toBe("jti-1");
+    expect(row?.grant_expires_at).toBe("2026-01-01T00:01:00.000Z");
+    expect(stampSudoExecutionGrant(db, "op_missing", "jti-2", "2026-01-01T00:01:00.000Z")).toBe(0);
+  });
+
+  test("recordSudoReport stamps the telemetry once, scoped to the caller", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1", { exclaveId: EXCLAVE_A });
+    const now = "2026-01-01T00:05:00.000Z";
+
+    // A foreign exclave matches nothing (the EXISTS scope).
+    expect(recordSudoReport(db, EXCLAVE_B, "op_1", null, REPORT, now)).toBe(0);
+    expect(recordSudoReport(db, EXCLAVE_A, "op_missing", null, REPORT, now)).toBe(0);
+
+    // The caller's report lands.
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", null, REPORT, now)).toBe(1);
+    const row = getSudoExecution(db, "op_1");
+    expect(row?.exit_code).toBe(0);
+    expect(row?.duration_ms).toBe(12);
+    expect(row?.stdout_bytes).toBe(3);
+    expect(row?.reported_at).toBe(now);
+
+    // One-shot: a second report matches zero rows.
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", null, REPORT, now)).toBe(0);
+  });
+
+  test("recordSudoReport with a jti requires the row to carry that grant", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1", { execution: { jti: "jti-1" } });
+    const now = "2026-01-01T00:05:00.000Z";
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-wrong", REPORT, now)).toBe(0);
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-1", REPORT, now)).toBe(1);
+  });
+});
+
+// --- the status mapping ------------------------------------------------------------------------------
+
+describe("operationStatusToLegacy", () => {
+  test("the documented mapping covers every operation status", () => {
+    const mapping: Array<[OperationStatus, string]> = [
+      ["pending", "pending"],
+      ["waiting_human", "pending"],
+      ["ready", "approved"],
+      ["consumed", "approved"],
+      ["denied", "denied"],
+      ["expired", "expired"],
+      ["failed", "expired"],
+      ["revoked", "revoked"],
+      ["cancelled", "revoked"],
+    ];
+    for (const [operation, legacy] of mapping) {
+      expect(operationStatusToLegacy(operation) as string).toBe(legacy);
+    }
+  });
+});
+
+// --- the join projection --------------------------------------------------------------------------------
+
+describe("the operations ⋈ sudo_executions audit projection", () => {
+  test("listSudoRequestRows serves only sudo.exec rows with their execution context", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1", { createdAt: "2026-01-01T00:00:01.000Z" });
+    seedRequest(db, "op_2", {
+      createdAt: "2026-01-01T00:00:02.000Z",
+      status: "waiting_human",
+      execution: { command: "cat" },
     });
-    expect(getSudoRequestForExclave(db, "ex_2", "sr_1")).toBeUndefined();
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_missing")).toBeUndefined();
-  });
-
-  test("findSudoRequestByIdempotency is scoped to the exclave and unique per key", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    insertExclave(db, "ex_2");
-
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_1", exclaveId: "ex_1", idempotencyKey: "idem-1" }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_2", exclaveId: "ex_2", idempotencyKey: "idem-1" }),
-    );
-
-    expect(findSudoRequestByIdempotency(db, "ex_1", "idem-1")?.id).toBe("sr_1");
-    expect(findSudoRequestByIdempotency(db, "ex_2", "idem-1")?.id).toBe("sr_2");
-    expect(findSudoRequestByIdempotency(db, "ex_1", "idem-missing")).toBeUndefined();
-
-    // The partial unique index rejects a second row with the same key.
-    expect(() =>
-      createSudoRequest(
-        db,
-        newRequestRow({ id: "sr_3", exclaveId: "ex_1", idempotencyKey: "idem-1" }),
-      ),
-    ).toThrow(/UNIQUE/i);
-  });
-
-  test("listSudoRequestRows pages newest-first with exclave, status and cursor filters", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    insertExclave(db, "ex_2");
-
-    createSudoRequest(db, newRequestRow({ id: "sr_1", createdAt: T1, status: "approved" }));
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_2", exclaveId: "ex_2", createdAt: T2, status: "pending" }),
-    );
-    createSudoRequest(db, newRequestRow({ id: "sr_3", createdAt: T3, status: "denied" }));
-
-    expect(listSudoRequestRows(db, { limit: 10 }).map((row) => row.id)).toEqual([
-      "sr_3",
-      "sr_2",
-      "sr_1",
-    ]);
-    // The cursor is the `(created_at, id)` keyset: the boundary row itself
-    // drops out, its id breaking ties at a shared timestamp.
-    expect(
-      listSudoRequestRows(db, { before: { createdAt: T3, id: "sr_3" }, limit: 10 }).map(
-        (row) => row.id,
-      ),
-    ).toEqual(["sr_2", "sr_1"]);
-    expect(listSudoRequestRows(db, { status: "pending", limit: 10 }).map((row) => row.id)).toEqual([
-      "sr_2",
-    ]);
-    expect(listSudoRequestRows(db, { exclaveId: "ex_1", limit: 10 }).map((row) => row.id)).toEqual([
-      "sr_3",
-      "sr_1",
-    ]);
-    expect(
-      listSudoRequestRows(db, { status: "denied", exclaveId: "ex_1", limit: 10 }),
-    ).toHaveLength(1);
-    expect(listSudoRequestRows(db, { limit: 2 })).toHaveLength(2);
-  });
-
-  test("the before cursor tie-breaks on id, so rows sharing a timestamp page without loss", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-
-    // Both rows share one millisecond (ms ISO resolution is coarse enough):
-    // only the id breaks the tie between them.
-    createSudoRequest(db, newRequestRow({ id: "sr_a", createdAt: T2, status: "approved" }));
-    createSudoRequest(db, newRequestRow({ id: "sr_b", createdAt: T2, status: "approved" }));
-    createSudoRequest(db, newRequestRow({ id: "sr_z", createdAt: T1, status: "denied" }));
-
-    // Page 1: newest first, id DESC within one timestamp — sr_b leads.
-    expect(listSudoRequestRows(db, { limit: 1 }).map((row) => row.id)).toEqual(["sr_b"]);
-
-    // Page 2: the cursor (T2, sr_b) keeps the tie-boundary row sr_a alive.
-    expect(
-      listSudoRequestRows(db, { before: { createdAt: T2, id: "sr_b" }, limit: 1 }).map(
-        (row) => row.id,
-      ),
-    ).toEqual(["sr_a"]);
-
-    // Page 3: the walk continues past the tie down to the older row.
-    expect(
-      listSudoRequestRows(db, { before: { createdAt: T2, id: "sr_a" }, limit: 1 }).map(
-        (row) => row.id,
-      ),
-    ).toEqual(["sr_z"]);
-
-    // Page 4: nothing is older than (T1, sr_z) — the walk ends empty.
-    expect(
-      listSudoRequestRows(db, { before: { createdAt: T1, id: "sr_z" }, limit: 1 }),
-    ).toHaveLength(0);
-
-    // The filters compose with the cursor: sr_z (older, different status)
-    // survives only the filter that admits it.
-    expect(
-      listSudoRequestRows(db, {
-        status: "approved",
-        before: { createdAt: T2, id: "sr_b" },
-        limit: 10,
-      }).map((row) => row.id),
-    ).toEqual(["sr_a"]);
-    expect(
-      listSudoRequestRows(db, {
-        status: "denied",
-        before: { createdAt: T2, id: "sr_b" },
-        limit: 10,
-      }).map((row) => row.id),
-    ).toEqual(["sr_z"]);
-  });
-
-  test("recordSudoReportAndScrubGrant writes the audit, wipes the grant blob and is one-shot", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    insertExclave(db, "ex_2");
-
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_1",
-        jti: "jti-1",
-        grantPayloadB64: "payload-b64",
-        grantSigB64: "sig-b64",
-        grantExpiresAt: T1,
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_2",
-        jti: "jti-2",
-        grantPayloadB64: "payload-2",
-        grantSigB64: "sig-2",
-        grantExpiresAt: T1,
-      }),
-    );
-
-    const reported = recordSudoReportAndScrubGrant(db, "ex_1", "sr_1", "jti-1", REPORT, T4);
-    expect(reported).toMatchObject({
-      id: "sr_1",
-      exit_code: 0,
-      signal: null,
-      duration_ms: 120,
-      stdout_bytes: 10,
-      stderr_bytes: 2,
-      truncated: 0,
-      output_sha256: "cd".repeat(32),
-      reported_at: T4,
-      grant_payload_b64: null,
-      grant_sig_b64: null,
+    // A different kind with an execution row is not a sudo request.
+    insertOperation(db, {
+      id: "op_secret",
+      kind: "secret.plain",
+      createdAt: "2026-01-01T00:00:03.000Z",
     });
-    // The spent grant stays as audit: its id and expiry survive the wipe.
-    expect(reported?.jti).toBe("jti-1");
-    expect(reported?.grant_expires_at).toBe(T1);
+    insertSudoExecution(db, executionRow("op_secret"));
 
-    // A stale jti matches nothing; the row keeps its blob.
-    expect(
-      recordSudoReportAndScrubGrant(db, "ex_1", "sr_2", "jti-wrong", REPORT, T5),
-    ).toBeUndefined();
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_2")?.grant_payload_b64).toBe("payload-2");
-
-    // A null jti matches any row.
-    const second = recordSudoReportAndScrubGrant(db, "ex_1", "sr_2", null, REPORT, T5);
-    expect(second?.reported_at).toBe(T5);
-    expect(second?.grant_payload_b64).toBeNull();
-
-    // The stamp is one-shot at the statement level: once `reported_at` is
-    // set the WHERE matches nothing, so a second report reads as undefined
-    // (with or without the jti) and the first audit is never overwritten.
-    expect(recordSudoReportAndScrubGrant(db, "ex_1", "sr_2", null, REPORT, T5)).toBeUndefined();
-    expect(recordSudoReportAndScrubGrant(db, "ex_1", "sr_1", "jti-1", REPORT, T5)).toBeUndefined();
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_1")?.reported_at).toBe(T4);
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_2")?.reported_at).toBe(T5);
-
-    // Unknown request and foreign exclave read as undefined.
-    expect(
-      recordSudoReportAndScrubGrant(db, "ex_1", "sr_missing", null, REPORT, T5),
-    ).toBeUndefined();
-    expect(recordSudoReportAndScrubGrant(db, "ex_2", "sr_1", null, REPORT, T5)).toBeUndefined();
+    const rows = listSudoRequestRows(db, { limit: 10 });
+    expect(rows.map((row) => row.id)).toEqual(["op_2", "op_1"]);
+    expect(rows[0]?.operation_status).toBe("waiting_human");
+    expect(rows[0]?.command).toBe("cat");
+    expect(rows[1]?.operation_status).toBe("consumed");
   });
 
-  test("scrubExpiredGrants wipes only the past-due blobs of any exclave", () => {
-    const db = memoryDb();
-    const now = T3;
-
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_expired",
-        grantPayloadB64: "p1",
-        grantSigB64: "s1",
-        grantExpiresAt: T1,
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_future",
-        grantPayloadB64: "p2",
-        grantSigB64: "s2",
-        grantExpiresAt: T4,
-      }),
-    );
-    createSudoRequest(db, newRequestRow({ id: "sr_no_grant" }));
-
-    expect(scrubExpiredGrants(db, now)).toBe(1);
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_expired")?.grant_payload_b64).toBeNull();
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_expired")?.grant_sig_b64).toBeNull();
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_future")?.grant_payload_b64).toBe("p2");
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_no_grant")?.grant_payload_b64).toBeNull();
-
-    // Idempotent: nothing past due left.
-    expect(scrubExpiredGrants(db, now)).toBe(0);
+  test("the exclave filter scopes the page", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_a1", { exclaveId: EXCLAVE_A });
+    seedRequest(db, "op_b1", { exclaveId: EXCLAVE_B });
+    const rows = listSudoRequestRows(db, { exclaveId: EXCLAVE_B, limit: 10 });
+    expect(rows.map((row) => row.id)).toEqual(["op_b1"]);
   });
 
-  test("scrubGrantsForExclave wipes only that exclave's unused grants", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    insertExclave(db, "ex_2");
+  test("the legacy status filter matches the operation statuses it maps from", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_pending", { status: "pending" });
+    seedRequest(db, "op_waiting", { status: "waiting_human" });
+    seedRequest(db, "op_ready", { status: "ready" });
+    seedRequest(db, "op_consumed", { status: "consumed" });
+    seedRequest(db, "op_denied", { status: "denied" });
+    seedRequest(db, "op_expired", { status: "expired" });
+    seedRequest(db, "op_failed", { status: "failed" });
+    seedRequest(db, "op_revoked", { status: "revoked" });
+    seedRequest(db, "op_cancelled", { status: "cancelled" });
 
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_1", exclaveId: "ex_1", grantPayloadB64: "p1", grantSigB64: "s1" }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_2", exclaveId: "ex_1", grantPayloadB64: null, grantSigB64: null }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_3", exclaveId: "ex_2", grantPayloadB64: "p3", grantSigB64: "s3" }),
-    );
-
-    expect(scrubGrantsForExclave(db, "ex_1")).toBe(1);
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_1")?.grant_payload_b64).toBeNull();
-    expect(getSudoRequestForExclave(db, "ex_2", "sr_3")?.grant_payload_b64).toBe("p3");
-    expect(scrubGrantsForExclave(db, "ex_missing")).toBe(0);
+    const ids = (status: string) =>
+      listSudoRequestRows(db, { status, limit: 50 })
+        .map((row) => row.id)
+        .sort();
+    expect(ids("pending")).toEqual(["op_pending", "op_waiting"]);
+    expect(ids("approved")).toEqual(["op_consumed", "op_ready"]);
+    expect(ids("denied")).toEqual(["op_denied"]);
+    expect(ids("expired")).toEqual(["op_expired", "op_failed"]);
+    expect(ids("revoked")).toEqual(["op_cancelled", "op_revoked"]);
   });
 
-  test("revokePendingForExclave moves pending rows to system-revoked", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    insertExclave(db, "ex_2");
+  test("keyset pagination on (created_at, id) walks every row exactly once", () => {
+    const db = openDatabase(":memory:");
+    // Two rows share one timestamp: the id tiebreak must not drop either.
+    seedRequest(db, "op_a", { createdAt: "2026-01-01T00:00:01.000Z" });
+    seedRequest(db, "op_b", { createdAt: "2026-01-01T00:00:01.000Z" });
+    seedRequest(db, "op_c", { createdAt: "2026-01-01T00:00:02.000Z" });
+    seedRequest(db, "op_d", { createdAt: "2026-01-01T00:00:03.000Z" });
 
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_pending",
-        exclaveId: "ex_1",
-        status: "pending",
-        decisionActor: null,
-        decidedAt: null,
-        expiresAt: T4,
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_approved", exclaveId: "ex_1", status: "approved" }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_other",
-        exclaveId: "ex_2",
-        status: "pending",
-        decisionActor: null,
-        decidedAt: null,
-        expiresAt: T4,
-      }),
-    );
+    const seen: string[] = [];
+    let before: { createdAt: string; id: string } | undefined;
+    for (let page = 0; page < 10; page += 1) {
+      const rows = listSudoRequestRows(db, { limit: 2, ...(before ? { before } : {}) });
+      if (rows.length === 0) break;
+      seen.push(...rows.map((row) => row.id));
+      const last = rows[rows.length - 1];
+      if (last === undefined || rows.length < 2) break;
+      before = { createdAt: last.created_at, id: last.id };
+    }
+    expect(seen.sort()).toEqual(["op_a", "op_b", "op_c", "op_d"]);
+  });
 
-    expect(revokePendingForExclave(db, "ex_1", T5)).toBe(1);
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_pending")).toMatchObject({
-      status: "revoked",
-      decision_actor: "system",
-      decided_at: T5,
+  test("getSudoRequestJoinRow reads one row by its request id (= operation id)", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1");
+    insertOperation(db, { id: "op_secret", kind: "secret.plain" });
+    insertSudoExecution(db, executionRow("op_secret"));
+    expect(getSudoRequestJoinRow(db, "op_1")?.id).toBe("op_1");
+    // A different kind is not a sudo request even with an execution row.
+    expect(getSudoRequestJoinRow(db, "op_secret")).toBeUndefined();
+    expect(getSudoRequestJoinRow(db, "op_missing")).toBeUndefined();
+  });
+});
+
+// --- the wire projections --------------------------------------------------------------------------------
+
+describe("the wire projections", () => {
+  test("toSudoRequestListItem maps the status and bounds the args preview", () => {
+    const db = openDatabase(":memory:");
+    const longArg = "x".repeat(300);
+    seedRequest(db, "op_1", {
+      status: "waiting_human",
+      execution: { args: [longArg, "tail"] },
     });
-    expect(getSudoRequestForExclave(db, "ex_1", "sr_approved")?.status).toBe("approved");
-    expect(getSudoRequestForExclave(db, "ex_2", "sr_other")?.status).toBe("pending");
-
-    // Nothing pending left: the second sweep moves zero rows.
-    expect(revokePendingForExclave(db, "ex_1", T5)).toBe(0);
+    const row = getSudoRequestJoinRow(db, "op_1");
+    if (row === undefined) throw new Error("row missing");
+    const item = toSudoRequestListItem(row);
+    expect(item.id).toBe("op_1");
+    expect(item.status).toBe("pending");
+    expect(item.argsCount).toBe(2);
+    expect(item.argsPreview.length).toBeLessThanOrEqual(201);
+    expect(item.argsPreview.endsWith("…")).toBe(true);
+    expect(item.truncated).toBe(false);
+    expect(item.jti).toBeNull();
+    expect(item.reportedAt).toBeNull();
   });
 
-  test("getNextGrantExpiry returns the next upcoming grant expiry only", () => {
-    const db = memoryDb();
-    const now = T3;
-
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_grant_far",
-        grantPayloadB64: "p1",
-        grantSigB64: "s1",
-        grantExpiresAt: "2026-01-08T00:00:00.000Z",
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_grant_near",
-        grantPayloadB64: "p2",
-        grantSigB64: "s2",
-        grantExpiresAt: "2026-01-07T00:00:00.000Z",
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_grant_past",
-        grantPayloadB64: "p3",
-        grantSigB64: "s3",
-        grantExpiresAt: T1,
-      }),
-    );
-    createSudoRequest(db, newRequestRow({ id: "sr_grant_none", grantExpiresAt: T4 }));
-
-    expect(getNextGrantExpiry(db, now)).toBe("2026-01-07T00:00:00.000Z");
-
-    // Past every deadline: nothing is armed anymore.
-    expect(getNextGrantExpiry(db, "2026-02-01T00:00:00.000Z")).toBeNull();
+  test("toSudoRequestRecord adds the full argv to the list item", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1", { status: "consumed", execution: { jti: "jti-1" } });
+    const row = getSudoRequestJoinRow(db, "op_1");
+    if (row === undefined) throw new Error("row missing");
+    const record = toSudoRequestRecord(row);
+    expect(record.status).toBe("approved");
+    expect(record.args).toEqual(["hello", "world"]);
+    expect(record.jti).toBe("jti-1");
   });
 
-  test("pruneSudoRequests drops rows older than 30 days, keeps the boundary", () => {
-    const db = memoryDb();
-    const now = "2026-02-01T00:00:00.000Z";
-    const boundary = "2026-01-02T00:00:00.000Z"; // exactly 30 days before `now`
+  test("parseArgsJson degrades a corrupt blob to an empty argv", () => {
+    expect(parseArgsJson("not json")).toEqual([]);
+    expect(parseArgsJson('["a", 1]')).toEqual([]);
+    expect(parseArgsJson('["a", "b"]')).toEqual(["a", "b"]);
+  });
+});
 
-    createSudoRequest(db, newRequestRow({ id: "sr_old", createdAt: "2026-01-01T00:00:00.000Z" }));
-    createSudoRequest(db, newRequestRow({ id: "sr_boundary", createdAt: boundary }));
-    createSudoRequest(
-      db,
-      newRequestRow({ id: "sr_recent", createdAt: "2026-01-15T00:00:00.000Z" }),
-    );
+// --- the gate-close cascade --------------------------------------------------------------------------------
 
-    expect(pruneSudoRequests(db, now)).toBe(1);
-    expect(listSudoRequestRows(db, { limit: 10 }).map((row) => row.id)).toEqual([
-      "sr_recent",
-      "sr_boundary",
-    ]);
+describe("revokeActiveSudoOperations", () => {
+  test("revokes only the exclave's active sudo.exec operations and returns their ids", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_waiting", { status: "waiting_human" });
+    seedRequest(db, "op_ready", { status: "ready" });
+    seedRequest(db, "op_consumed", { status: "consumed" });
+    seedRequest(db, "op_other_exclave", { exclaveId: EXCLAVE_B, status: "waiting_human" });
+    insertOperation(db, { id: "op_secret", kind: "secret.plain", status: "waiting_human" });
+
+    const ids = revokeActiveSudoOperations(db, EXCLAVE_A, "2026-01-01T00:10:00.000Z");
+    expect(ids.sort()).toEqual(["op_ready", "op_waiting"]);
+
+    const status = (id: string) =>
+      (db.query("SELECT status FROM operations WHERE id = ?").get(id) as { status: string }).status;
+    expect(status("op_waiting")).toBe("revoked");
+    expect(status("op_ready")).toBe("revoked");
+    expect(status("op_consumed")).toBe("consumed");
+    expect(status("op_other_exclave")).toBe("waiting_human");
+    expect(status("op_secret")).toBe("waiting_human");
+
+    // Idempotent: a second pass revokes nothing.
+    expect(revokeActiveSudoOperations(db, EXCLAVE_A, "2026-01-01T00:10:00.000Z")).toEqual([]);
   });
 });
 
 describe("reconcileRevokedSudoGates", () => {
-  test("closes the gate of revoked-but-enabled exclaves and scrubs them; idempotent (F52)", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_revoked");
-    insertExclave(db, "ex_active");
-    db.query("UPDATE exclaves SET sudo_enabled = 1, revoked_at = ? WHERE id = 'ex_revoked'").run(
-      T1,
-    );
-    db.query("UPDATE exclaves SET sudo_enabled = 1 WHERE id = 'ex_active'").run();
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_live",
-        exclaveId: "ex_revoked",
-        status: "approved",
-        grantPayloadB64: "cGF5",
-        grantSigB64: "c2ln",
-        grantExpiresAt: T2,
-        createdAt: T0,
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_pending",
-        exclaveId: "ex_revoked",
-        status: "pending",
-        expiresAt: T2,
-        createdAt: T0,
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_active",
-        exclaveId: "ex_active",
-        status: "approved",
-        grantPayloadB64: "cGF5",
-        grantSigB64: "c2ln",
-        grantExpiresAt: T2,
-        createdAt: T0,
-      }),
-    );
+  test("closes the gate of a revoked-but-enabled exclave and revokes its active operations", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_A, { revokedAt: "2026-01-01T00:00:00.000Z" });
+    insertExclave(db, EXCLAVE_B); // not revoked: untouched
+    seedRequest(db, "op_waiting", { exclaveId: EXCLAVE_A, status: "waiting_human" });
 
-    expect(reconcileRevokedSudoGates(db, T3)).toEqual(["ex_revoked"]);
-    expect(getExclaveSudoRow(db, "ex_revoked")?.sudo_enabled).toBe(0);
-    expect(getSudoRequestForExclave(db, "ex_revoked", "sr_live")?.grant_payload_b64).toBeNull();
-    expect(getSudoRequestForExclave(db, "ex_revoked", "sr_pending")?.status).toBe("revoked");
-    // The healthy exclave is untouched.
-    expect(getExclaveSudoRow(db, "ex_active")?.sudo_enabled).toBe(1);
-    expect(getSudoRequestForExclave(db, "ex_active", "sr_active")?.grant_payload_b64).toBe("cGF5");
+    const reconciled = reconcileRevokedSudoGates(db, "2026-01-01T00:10:00.000Z");
+    expect(reconciled).toEqual([EXCLAVE_A]);
+    expect(getExclaveSudoRow(db, EXCLAVE_A)?.sudo_enabled).toBe(0);
+    expect(getExclaveSudoRow(db, EXCLAVE_B)?.sudo_enabled).toBe(1);
+    const row = db.query("SELECT status FROM operations WHERE id = 'op_waiting'").get() as {
+      status: string;
+    };
+    expect(row.status).toBe("revoked");
 
-    // Idempotent: a second run finds nothing left to reconcile.
-    expect(reconcileRevokedSudoGates(db, T4)).toEqual([]);
-  });
-});
-
-describe("toSudoRequestRecord", () => {
-  test("maps the row to the protocol record and passes its runtime guard", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_1",
-        args: ["--no-pager", "status"],
-        profile: null,
-        sessionId: "s1",
-        jti: "jti-1",
-        grantExpiresAt: T1,
-      }),
-    );
-    const record = toSudoRequestRecord(mustGetRow(db, "ex_1", "sr_1"));
-    expect(record).toEqual({
-      id: "sr_1",
-      exclaveId: "ex_1",
-      sessionId: "s1",
-      hostId: "host-1234",
-      callerUid: 1000,
-      profile: null,
-      command: "systemctl",
-      execPath: "/usr/bin/systemctl",
-      binarySha256: "ab".repeat(32),
-      argsCount: 2,
-      argsPreview: "--no-pager status",
-      args: ["--no-pager", "status"],
-      cwd: "/home/operator",
-      reason: "restart the service",
-      status: "approved",
-      timeoutMs: 60_000,
-      jti: "jti-1",
-      grantExpiresAt: T1,
-      exitCode: null,
-      signal: null,
-      durationMs: null,
-      stdoutBytes: null,
-      stderrBytes: null,
-      truncated: false,
-      outputSha256: null,
-      createdAt: T0,
-      reportedAt: null,
-    });
-    expect(isSudoRequestRecord(record)).toBe(true);
-  });
-
-  test("a corrupt args blob degrades to an empty list; the report flips truncated", () => {
-    const db = memoryDb();
-    insertExclave(db, "ex_1");
-    db.query(
-      `INSERT INTO sudo_requests (id, exclave_id, host_id, caller_uid, command, exec_path,
-        binary_sha256, args_json, cwd, reason, status, timeout_ms, created_at)
-       VALUES ('sr_corrupt', 'ex_1', 'host-1234', 1000, 'systemctl', '/usr/bin/systemctl', ?,
-        '{"broken": true}', '/home/operator', 'restart', 'approved', 60000, ?)`,
-    ).run("ab".repeat(32), T0);
-
-    expect(toSudoRequestRecord(mustGetRow(db, "ex_1", "sr_corrupt")).args).toEqual([]);
-
-    recordSudoReportAndScrubGrant(
-      db,
-      "ex_1",
-      "sr_corrupt",
-      null,
-      { ...REPORT, exitCode: null, signal: "TERM", truncated: true },
-      T1,
-    );
-    const record = toSudoRequestRecord(mustGetRow(db, "ex_1", "sr_corrupt"));
-    expect(record.truncated).toBe(true);
-    expect(record.exitCode).toBeNull();
-    expect(record.signal).toBe("TERM");
-    expect(record.reportedAt).toBe(T1);
-    expect(isSudoRequestRecord(record)).toBe(true);
+    // Idempotent: a second run reconciles nothing.
+    expect(reconcileRevokedSudoGates(db, "2026-01-01T00:10:00.000Z")).toEqual([]);
   });
 });

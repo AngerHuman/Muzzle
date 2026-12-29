@@ -1,6 +1,12 @@
 import { Database, SQLiteError } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import {
+  computeOperationRequestHash,
+  OPERATION_EXPIRED_ERROR_CODE,
+  OPERATION_LIMITS,
+  type OperationStatus,
+} from "@muzzle/protocol/operations";
 
 /**
  * Ops audit log: keeps 30 days of history per exclave (pruned by `ts` cutoff).
@@ -79,6 +85,9 @@ CREATE TABLE IF NOT EXISTS secrets (
   plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
   inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
   rest INTEGER NOT NULL DEFAULT 1 CHECK (rest IN (0,1)),
+  -- 0.10.0 PR 2: route plain/inject access through the unified operations
+  -- approval queue instead of serving the value synchronously.
+  require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1)),
   allowed_domains TEXT NOT NULL DEFAULT '[]',
   allowed_bins TEXT NOT NULL DEFAULT '[]',
   note TEXT NOT NULL DEFAULT '',
@@ -219,54 +228,6 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at);
 
--- Sudo audit trail: one row per sudo request, from mint to report. No foreign
--- key on \`exclaves\` (like \`ops_log\`): the audit must outlive a hard-deleted
--- exclave. The grant blob is wiped on \`sudo.report\` or expiry, so a row never
--- carries a usable grant forever; \`jti\` makes every minted grant one-shot.
-CREATE TABLE IF NOT EXISTS sudo_requests (
-  id TEXT PRIMARY KEY,
-  exclave_id TEXT NOT NULL,
-  session_id TEXT,
-  idempotency_key TEXT,
-  host_id TEXT NOT NULL,
-  caller_uid INTEGER NOT NULL CHECK (caller_uid > 0),
-  profile TEXT,
-  command TEXT NOT NULL,
-  exec_path TEXT NOT NULL,
-  binary_sha256 TEXT NOT NULL,
-  args_json TEXT NOT NULL DEFAULT '[]',
-  cwd TEXT NOT NULL,
-  reason TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','expired','revoked')),
-  decision_actor TEXT,
-  decided_at TEXT,
-  expires_at TEXT,
-  timeout_ms INTEGER NOT NULL,
-  jti TEXT UNIQUE,
-  grant_payload_b64 TEXT,
-  grant_sig_b64 TEXT,
-  grant_expires_at TEXT,
-  exit_code INTEGER,
-  signal TEXT,
-  duration_ms INTEGER,
-  stdout_bytes INTEGER,
-  stderr_bytes INTEGER,
-  truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0,1)),
-  output_sha256 TEXT,
-  reported_at TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_sudo_requests_exclave ON sudo_requests(exclave_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_sudo_requests_status ON sudo_requests(status, expires_at);
--- Newest-first audit listing and the retention prune both lead with
--- \`created_at\`; the id tiebreaks a shared millisecond exactly like the
--- keyset cursor.
-CREATE INDEX IF NOT EXISTS idx_sudo_requests_created ON sudo_requests(created_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_sudo_requests_grant_exp
-  ON sudo_requests(grant_expires_at) WHERE grant_payload_b64 IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sudo_requests_idempotency
-  ON sudo_requests(exclave_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
-
 -- 0.10.0 PR 1: the unified async-operations table (docs/design/operations.md).
 -- The single source of truth for an operation's lifecycle and human decision;
 -- capability adapters (sudo, secrets, browser — PR 2/3) project onto it
@@ -315,6 +276,37 @@ CREATE INDEX IF NOT EXISTS idx_operations_expiry
 -- freed only by the 30-day terminal retention prune.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_idem
   ON operations(exclave_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+-- 0.10.0 PR 2: the thin sudo projection of an operation. The lifecycle and
+-- the human decision live in operations; this table carries only the
+-- execution context (written at request time) and the post-claim telemetry
+-- (written by sudo.report). The signed grant (payload/sig) is NEVER stored:
+-- it is minted at claim time and rides only the wire response. No foreign
+-- key on exclaves (like ops_log): the audit outlives a hard-deleted
+-- exclave; operation_id cascades with its operations row.
+CREATE TABLE IF NOT EXISTS sudo_executions (
+  operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
+  host_id TEXT NOT NULL,
+  caller_uid INTEGER NOT NULL CHECK (caller_uid > 0),
+  profile TEXT,
+  command TEXT NOT NULL,
+  exec_path TEXT NOT NULL,
+  binary_sha256 TEXT NOT NULL,
+  args_json TEXT NOT NULL DEFAULT '[]',
+  cwd TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  timeout_ms INTEGER NOT NULL,
+  jti TEXT UNIQUE,
+  grant_expires_at TEXT,
+  exit_code INTEGER,
+  signal TEXT,
+  duration_ms INTEGER,
+  stdout_bytes INTEGER,
+  stderr_bytes INTEGER,
+  truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0,1)),
+  output_sha256 TEXT,
+  reported_at TEXT
+);
 
 -- Phase 1 persistent browser profiles (docs/design/navigator.md). Hub-side
 -- METADATA ONLY: the profile bytes (cookies, storage) live on the navigator's
@@ -370,6 +362,14 @@ function migrateSecretsTable(db: Database): void {
   if (!names.has("note")) {
     db.exec("ALTER TABLE secrets ADD COLUMN note TEXT NOT NULL DEFAULT ''");
   }
+  // 0.10.0 PR 2: route plain/inject access through the unified operations
+  // approval queue instead of serving the value synchronously. Default 0
+  // keeps every existing secret on the sync fast-path.
+  if (!names.has("require_approval")) {
+    db.exec(
+      "ALTER TABLE secrets ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1));",
+    );
+  }
 
   // Legacy flat rows (pre-typed databases): move `value` into `secret_values`
   // as a typed text blob and drop the column.
@@ -424,6 +424,174 @@ function columnNames(db: Database, table: string): Set<string> {
       (column) => column.name,
     ),
   );
+}
+
+// --- 0.10.0 PR 2: legacy sudo_requests -> operations + sudo_executions --------------------
+
+/** One legacy `sudo_requests` row, exactly as the pre-PR2 schema stored it. */
+interface LegacySudoRequestRow {
+  id: string;
+  exclave_id: string;
+  session_id: string | null;
+  idempotency_key: string | null;
+  host_id: string;
+  caller_uid: number;
+  profile: string | null;
+  command: string;
+  exec_path: string;
+  binary_sha256: string;
+  args_json: string;
+  cwd: string;
+  reason: string;
+  status: string;
+  decision_actor: string | null;
+  decided_at: string | null;
+  expires_at: string | null;
+  timeout_ms: number;
+  jti: string | null;
+  grant_expires_at: string | null;
+  exit_code: number | null;
+  signal: string | null;
+  duration_ms: number | null;
+  stdout_bytes: number | null;
+  stderr_bytes: number | null;
+  truncated: number;
+  output_sha256: string | null;
+  reported_at: string | null;
+  created_at: string;
+}
+
+/** The explicit legacy status mapping (final review C8). */
+function mapLegacySudoStatus(row: LegacySudoRequestRow): {
+  status: OperationStatus;
+  consumedAt: string | null;
+  errorCode: string | null;
+} {
+  if (row.status === "approved") {
+    return row.reported_at !== null
+      ? { status: "consumed", consumedAt: row.reported_at, errorCode: null }
+      : // An approved-but-never-reported grant is spent history, not a live
+        // operation: map to expired so no immortal active row is created.
+        { status: "expired", consumedAt: null, errorCode: OPERATION_EXPIRED_ERROR_CODE };
+  }
+  if (row.status === "pending") {
+    // A nullable expires_at must not create an immortal active row that
+    // permanently eats the active-operation quota.
+    return { status: "expired", consumedAt: null, errorCode: OPERATION_EXPIRED_ERROR_CODE };
+  }
+  // denied / expired / revoked map to the matching terminal status.
+  const status = row.status as OperationStatus;
+  return { status, consumedAt: null, errorCode: null };
+}
+
+/** Decodes a legacy args_json blob; a corrupt blob degrades to []. */
+function parseLegacyArgs(argsJson: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(argsJson);
+    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
+      return parsed as string[];
+    }
+  } catch {
+    // A corrupt args blob reads as empty; the rest of the row is preserved.
+  }
+  return [];
+}
+
+/**
+ * 0.10.0 PR 2: migrates the legacy `sudo_requests` audit table into the
+ * unified `operations` + `sudo_executions` tables and drops it. Guarded by
+ * `sqlite_master` (NOT the schema version): a fresh database never has the
+ * legacy table and skips; a migrated database dropped it, so a re-run skips
+ * too — the migration is idempotent by construction. Runs AFTER the fresh
+ * SCHEMA so `operations` and `sudo_executions` exist on every path.
+ *
+ * The signed grant blobs (grant_payload_b64/grant_sig_b64) are NOT carried:
+ * grants are minted at claim time and never stored in SQLite. Everything
+ * else — identity, idempotency key, decision, timestamps, telemetry — is
+ * preserved, and the legacy id stays the operations id so existing audit
+ * links keep resolving. The whole move is ONE transaction (SQLite DDL is
+ * transactional): a crash mid-migration rolls back cleanly.
+ */
+function migrateLegacySudoRequests(db: Database): void {
+  if (!tableNames(db).has("sudo_requests")) return;
+  const legacy = db.query("SELECT * FROM sudo_requests").all() as LegacySudoRequestRow[];
+  const insertOperation = db.prepare(
+    `INSERT INTO operations (
+       id, exclave_id, session_id, kind, requires_approval, idempotency_key, request_hash,
+       status, summary, details_json, policy_meta_json, decision_actor, decision_note,
+       decided_at, error_code, error_message, created_at, updated_at, expires_at, consumed_at
+     ) VALUES (?, ?, ?, 'sudo.exec', 0, ?, ?, ?, ?, '{}', NULL, ?, NULL, ?, ?, NULL, ?, ?, ?, ?)`,
+  );
+  const insertExecution = db.prepare(
+    `INSERT INTO sudo_executions (
+       operation_id, host_id, caller_uid, profile, command, exec_path, binary_sha256,
+       args_json, cwd, reason, timeout_ms, jti, grant_expires_at, exit_code, signal,
+       duration_ms, stdout_bytes, stderr_bytes, truncated, output_sha256, reported_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  db.transaction(() => {
+    for (const row of legacy) {
+      const mapped = mapLegacySudoStatus(row);
+      const args = parseLegacyArgs(row.args_json);
+      const requestHash = computeOperationRequestHash("sudo.exec", {
+        command: row.command,
+        execPath: row.exec_path,
+        binarySha256: row.binary_sha256,
+        hostId: row.host_id,
+        callerUid: row.caller_uid,
+        args,
+        cwd: row.cwd,
+        reason: row.reason,
+        timeoutMs: row.timeout_ms,
+      });
+      const summary = `sudo ${row.command}`.slice(0, OPERATION_LIMITS.maxSummaryLength);
+      insertOperation.run(
+        row.id,
+        row.exclave_id,
+        row.session_id,
+        row.idempotency_key,
+        requestHash,
+        mapped.status,
+        summary,
+        row.decision_actor,
+        row.decided_at,
+        mapped.errorCode,
+        row.created_at,
+        row.decided_at ?? row.created_at,
+        row.expires_at,
+        mapped.consumedAt,
+      );
+      insertExecution.run(
+        row.id,
+        row.host_id,
+        row.caller_uid,
+        row.profile,
+        row.command,
+        row.exec_path,
+        row.binary_sha256,
+        row.args_json,
+        row.cwd,
+        row.reason,
+        row.timeout_ms,
+        row.jti,
+        row.grant_expires_at,
+        row.exit_code,
+        row.signal,
+        row.duration_ms,
+        row.stdout_bytes,
+        row.stderr_bytes,
+        row.truncated,
+        row.output_sha256,
+        row.reported_at,
+      );
+    }
+    db.exec("DROP TABLE sudo_requests;");
+  })();
+  if (legacy.length > 0) {
+    console.log(
+      `[muzzle-server] migrated ${legacy.length} legacy sudo_requests row(s) into operations + sudo_executions`,
+    );
+  }
 }
 
 /**
@@ -646,8 +814,10 @@ function migrateExclavesPostureColumns(db: Database): void {
  * `sudo_enabled` (fail-closed 0), `sudo_policy` (`always`), `sudo_allowed_bins`
  * (deny-all `[]`) and `sudo_lease_expires_at` (null unless a lease policy).
  * Defaults match the fresh-table DDL, so a migrated exclave gates exactly like
- * a new one until an operator opens it. `sudo_requests` is a fresh table and
- * needs no migration.
+ * a new one until an operator opens it. The sudo audit projection
+ * (`sudo_executions`, 0.10.0 PR 2) is created by the fresh SCHEMA; the legacy
+ * `sudo_requests` table is moved into `operations` + `sudo_executions` and
+ * dropped by `migrateLegacySudoRequests` (sqlite_master-guarded).
  */
 function migrateExclavesSudoColumns(db: Database): void {
   if (!tableNames(db).has("exclaves")) return;
@@ -824,11 +994,14 @@ export function isSqliteConstraintError(
  * refused before anything writes.
  *
  * Version history: 1 = the pre-operations schema (every release up to
- * v0.9.22); 2 = 0.10.0 PR 1, the unified `operations` table. Releases up to
- * v0.9.13 never read or wrote `user_version`; v0.9.21+ enforces this guard,
- * which is why e2e/db-downgrade.e2e.ts pins OLD_TAG to v0.9.21 — the old
- * binary refuses a version-2 database with the stable message below, leaving
- * the file byte-identical.
+ * v0.9.22); 2 = 0.10.0 PR 1, the unified `operations` table. 0.10.0 PR 2/3
+ * ship INSIDE version 2: their migrations (sudo_executions, the legacy
+ * sudo_requests move, secrets.require_approval) are guarded by
+ * sqlite_master / PRAGMA table_info, never by `currentVersion`. Releases up
+ * to v0.9.13 never read or wrote `user_version`; v0.9.21+ enforces this
+ * guard, which is why e2e/db-downgrade.e2e.ts pins OLD_TAG to v0.9.21 — the
+ * old binary refuses a version-2 database with the stable message below,
+ * leaving the file byte-identical.
  */
 export const DB_SCHEMA_VERSION = 2;
 
@@ -860,6 +1033,10 @@ export function openDatabase(path: string): Database {
   migrateOpsLogTable(db);
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);
+  // 0.10.0 PR 2: after SCHEMA so `operations`/`sudo_executions` exist on both
+  // old and fresh databases; guarded by sqlite_master, so fresh databases and
+  // re-runs skip it entirely.
+  migrateLegacySudoRequests(db);
   // After SCHEMA so `schema_meta` and `ops_log` exist on both old and fresh
   // databases; the marker makes it a no-op on every later startup.
   purgeLegacyUpdateFetchOpsLog(db);

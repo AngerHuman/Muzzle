@@ -4,27 +4,24 @@ import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
   dispatchOpFrame,
+  OpsIdempotencyKeyError,
+  readOpIdempotencyKey,
   sendOpsError,
   sendOpsOk,
 } from "../../core/ops";
-import {
-  handleSudoExecdDownloadToken,
-  handleSudoReport,
-  handleSudoRequest,
-  handleSudoStatus,
-} from "./service";
+import { OperationsError } from "../operations";
+import { handleSudoExecdDownloadToken, handleSudoReport, handleSudoRequest } from "./service";
 import { SudoError, type SudoServiceDeps } from "./types";
 import {
   validateSudoExecdDownloadTokenParams,
   validateSudoReportParams,
   validateSudoRequestParams,
-  validateSudoStatusParams,
 } from "./validation";
 
 /**
- * The sudo ops handler: routes `sudo.request` / `sudo.status` / `sudo.report`
- * frames to the domain service and answers with `OpResult` / `ErrorMessage`
- * frames. Two deliberate omissions, both owned elsewhere:
+ * The sudo ops handler: routes `sudo.request` / `sudo.report` frames to the
+ * domain service and answers with `OpResult` / `ErrorMessage` frames. Two
+ * deliberate omissions, both owned elsewhere:
  *
  * - **No rate gate.** `composeExclaveOps` applies one shared sliding window
  *   (`opsLimit / opsWindowMs`) across every composed handler, so `sudo.*`
@@ -32,18 +29,18 @@ import {
  * - **No `retryable` flag.** The hub's error matrix (`ports-v2.ts`) stamps it
  *   on every `ErrorMessage`; the frame here carries code + message + details.
  *
+ * Since 0.10.0 PR 2 `sudo.status` is RETIRED: the request lifecycle lives in
+ * the unified operations plane (`operations.get` / `operations.wait` /
+ * `operations.claim`), and the method is removed from this table (a frame
+ * naming it answers `unknown_op`).
+ *
  * The wire contract (op-id admission, advertised limits, frame shape) is
  * shared from `core/ops`, so this feature cannot drift from the vault
  * handler's without the shared helpers changing.
  */
 
 /** Exactly the methods this handler dispatches; `composeExclaveOps` unions them into `welcome`. */
-const SUDO_OP_METHODS = [
-  "sudo.request",
-  "sudo.status",
-  "sudo.report",
-  "sudo.execdDownloadToken",
-] as const;
+const SUDO_OP_METHODS = ["sudo.request", "sudo.report", "sudo.execdDownloadToken"] as const;
 
 /**
  * Methods allowed as the FIRST frame pre-HELLO (the kernel's `ephemeralOps`):
@@ -66,6 +63,12 @@ export const SUDO_EPHEMERAL_OP_METHODS: readonly string[] = ["sudo.execdDownload
  * dispatch shell's error mapper turns it into the domain service's own
  * frame, and any non-`SudoError` defect becomes a fixed `server_error` — the
  * handler never rejects, matching the `ExclaveOpsHandler` contract.
+ *
+ * The mapper also answers `OperationsError` directly (0.10.0 PR 2): the
+ * unified idempotency matrix of `createOperation` throws them (e.g.
+ * `operation_already_consumed` on a same-key replay after a consumed sync
+ * mint, `bad_request`/`idempotency_mismatch` on a key reused with different
+ * params), and their codes are the wire codes the operations plane owns.
  */
 export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
   const config = deps.config;
@@ -83,21 +86,21 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
   const methods: Record<SudoMethod, SudoMethodHandler> = {
     "sudo.request": async (conn, opId, params, payload) => {
       const validated = validateSudoRequestParams(params);
-      const rawIdempotencyKey = payload.idempotencyKey;
-      // An empty or whitespace-only key is no key at all: `""` must not
-      // become the replay bucket every keyless request of an exclave
-      // would share. A present key is bounded like `requestId` — it is
-      // written into an indexed column and kept for the retention
-      // window, so an unbounded one is a storage DoS.
-      let idempotencyKey: string | null = null;
-      if (typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim() !== "") {
-        if (rawIdempotencyKey.length > SUDO_REQUEST_LIMITS.maxRequestIdLength) {
-          return sendOpsError(conn, opId, "bad_request", "Idempotency key is too long.", {
+      // The optional frame idempotencyKey is read through the shared
+      // @muzzle/validator DTO (core/ops readOpIdempotencyKey — AGENTS.md;
+      // PR 2 review S5): absent/blank reads as no key, a malformed or
+      // over-long key answers bad_request.
+      let idempotencyKey: string | null;
+      try {
+        idempotencyKey = readOpIdempotencyKey(payload);
+      } catch (error) {
+        if (error instanceof OpsIdempotencyKeyError) {
+          return sendOpsError(conn, opId, "bad_request", error.message, {
             reason: "idempotencyKey",
             maxLength: SUDO_REQUEST_LIMITS.maxRequestIdLength,
           });
         }
-        idempotencyKey = rawIdempotencyKey;
+        throw error;
       }
       const result = await handleSudoRequest(
         deps,
@@ -105,12 +108,11 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
         conn.sessionId ?? null,
         validated,
         idempotencyKey,
+        // The caller's HELLO capabilities gate the approval path: an old
+        // client (no operations.v1) is refused up front instead of parking
+        // an operation it could never claim.
+        conn.helloCapabilities,
       );
-      return sendOpsOk(conn, opId, result);
-    },
-    "sudo.status": async (conn, opId, params, _payload) => {
-      const validated = validateSudoStatusParams(params);
-      const result = handleSudoStatus(deps, conn.identity.exclaveId, validated.requestId);
       return sendOpsOk(conn, opId, result);
     },
     "sudo.report": async (conn, opId, params, _payload) => {
@@ -140,10 +142,15 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
         methods,
         (c, id, code) => sendOpsError(c, id, code, COMPOSE_ERROR_MESSAGES[code]),
         (handler, admitted) => handler(conn, admitted.opId, admitted.params, payload),
-        (error, c, id) =>
-          error instanceof SudoError
-            ? sendOpsError(c, id, error.code, error.message, error.details)
-            : undefined,
+        (error, c, id) => {
+          if (error instanceof SudoError) {
+            return sendOpsError(c, id, error.code, error.message, error.details);
+          }
+          if (error instanceof OperationsError) {
+            return sendOpsError(c, id, error.code, error.message, error.details);
+          }
+          return undefined;
+        },
       );
     },
   };

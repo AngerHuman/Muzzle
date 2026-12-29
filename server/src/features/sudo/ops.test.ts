@@ -4,24 +4,31 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AdminEvent, ExclavePosture } from "@muzzle/protocol";
-import type { SudoRequestParams } from "@muzzle/protocol/sudo";
+import { OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
+import type { SudoRequestParams, SudoRequestResult } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import type { ExclaveEventPort, OpsPeer } from "../../core/ops";
-import type { ExecdDistribution } from "./execd-dist";
-import { createSudoOpsHandler } from "./ops";
-import { getSudoRequestForExclave } from "./repository";
-import { ensureSudoSigningKeys, type SudoGrantSigner } from "./signing";
+import {
+  OperationMaterializerRegistry,
+  type OperationRow,
+  type OperationsServiceDeps,
+  WaiterHub,
+} from "../operations";
+import { createSudoOpsHandler, SUDO_EPHEMERAL_OP_METHODS } from "./ops";
+import { getSudoExecution } from "./repository";
+import { createSudoExecMaterializer } from "./service";
+import { ensureSudoSigningKeys, type SudoGrantSigner, verifyGrantSignature } from "./signing";
 import type { SudoServiceDeps } from "./types";
 
 /**
- * The sudo ops handler against an in-memory database: the happy `sudo.request`
- * (frame shape, grant verifies, row persisted, admin broadcast), the error
- * frames (`bad_request`, `sudo_disabled`, `unknown_op`), the
- * idempotent replay and the `sudo.status`/`sudo.report` lifecycle. The
- * per-method validation is already covered by `validation.test.ts`, so these
- * tests assert the frame contract and the wiring to the domain service —
- * `ops_log` is the hub's job and stays out of scope here.
+ * The sudo ops handler against an in-memory database (0.10.0 PR 2): the frame
+ * contract of `sudo.request` (the sync approved branch, the waiting_human
+ * branch, the old-client fail-closed refusal, the lease refusal, the
+ * operations-plane error mapping for the idempotency matrix), `sudo.report`,
+ * the retired `sudo.status` (unknown_op) and the admission errors. The
+ * per-method validation is covered by `validation.test.ts`; these tests assert
+ * the frame shape and the wiring to the domain service.
  */
 
 const EXCLAVE_ID = "ex_ops_1";
@@ -54,12 +61,18 @@ interface FakePeer extends OpsPeer {
   frames: Array<Record<string, unknown>>;
 }
 
-function makePeer(exclaveId = EXCLAVE_ID, sessionId: string | null = "sess-1"): FakePeer {
+function makePeer(
+  exclaveId = EXCLAVE_ID,
+  options: { sessionId?: string | null; helloCapabilities?: readonly string[] } = {},
+): FakePeer {
   const frames: Array<Record<string, unknown>> = [];
   return {
     frames,
     identity: { exclaveId },
-    ...(sessionId !== null ? { sessionId } : {}),
+    ...(options.sessionId !== null ? { sessionId: options.sessionId ?? "sess-1" } : {}),
+    ...(options.helloCapabilities !== undefined
+      ? { helloCapabilities: options.helloCapabilities }
+      : {}),
     send(payload) {
       frames.push(payload as Record<string, unknown>);
       return true;
@@ -67,50 +80,72 @@ function makePeer(exclaveId = EXCLAVE_ID, sessionId: string | null = "sess-1"): 
   };
 }
 
-interface TestHarness {
+interface Harness {
   db: Database;
   deps: SudoServiceDeps;
+  handler: ReturnType<typeof createSudoOpsHandler>;
   signer: SudoGrantSigner;
-  broadcasts: AdminEvent[];
+  operationEvents: AdminEvent[];
 }
 
-/** The deps bag: in-memory signer, fixed config, recorded event sinks. */
-function makeHarness(db: Database): TestHarness {
+function makeHarness(db: Database): Harness {
   const signer = ensureSudoSigningKeys({ dbPath: SHARED_KEYS_DB, sudoSigningAlg: "ed25519" });
   const config = loadConfig({ dbPath: ":memory:" }, {});
   const eventPort: ExclaveEventPort = { sendEvent: () => 1 };
-  const broadcasts: AdminEvent[] = [];
+  const operationEvents: AdminEvent[] = [];
+  const hub = new WaiterHub();
+  const materializers = new OperationMaterializerRegistry();
+  const operationsDeps: OperationsServiceDeps = {
+    db,
+    config,
+    hub,
+    materializers,
+    adminEvents: { broadcast: (event) => void operationEvents.push(event) },
+    projectOperation: (row: OperationRow) => ({
+      operationId: row.id,
+      exclaveId: row.exclave_id,
+      kind: row.kind,
+      status: row.status,
+      requiresApproval: row.requires_approval === 1,
+      summary: row.summary,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      expiresAt: row.expires_at,
+    }),
+  };
   const deps: SudoServiceDeps = {
     db,
     config,
     signer,
     eventPort,
-    adminEvents: { broadcast: (event) => void broadcasts.push(event) },
-    expiry: { arm: () => {} },
+    adminEvents: { broadcast: () => {} },
+    operations: operationsDeps,
   };
-  return { db, deps, signer, broadcasts };
+  materializers.register(createSudoExecMaterializer(deps));
+  return { db, deps, handler: createSudoOpsHandler(deps), signer, operationEvents };
 }
 
 /** Inserts one exclave with the sudo gate open by default (fail-open fixture). */
 function insertExclave(
   db: Database,
   id: string,
-  seed: { sudoEnabled?: number; target?: string; posture?: ExclavePosture | null } = {},
+  seed: { sudoEnabled?: number; policy?: string; posture?: ExclavePosture | null } = {},
 ): void {
   const posture = seed.posture === undefined ? LINUX_POSTURE : seed.posture;
   db.query(
     `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
-       sudo_enabled, last_posture_json, last_posture_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       sudo_enabled, sudo_policy, last_posture_json, last_posture_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     `exclave-${id}`,
     `hash-${id}`,
     "prefix1",
     "http://localhost:8081",
-    seed.target ?? "bun-linux-x64",
+    "bun-linux-x64",
     "2026-01-01T00:00:00.000Z",
     seed.sudoEnabled ?? 1,
+    seed.policy ?? "always",
     posture === null ? null : JSON.stringify(posture),
     "2026-01-01T00:00:00.000Z",
   );
@@ -123,444 +158,265 @@ function requestParams(overrides: Partial<SudoRequestParams> = {}): Record<strin
     binarySha256: "ab".repeat(32),
     hostId: "host-1234",
     callerUid: 1000,
+    args: ["hello"],
     cwd: "/home/operator",
     reason: "say hello",
     ...overrides,
   };
 }
 
-function requestPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { opId: 7, method: "sudo.request", params: requestParams(), ...overrides };
+/** Sends one op frame through the handler and returns the frames it produced. */
+async function sendOp(
+  h: Harness,
+  peer: FakePeer,
+  opId: number,
+  method: string,
+  params: Record<string, unknown>,
+  extra: Record<string, unknown> = {},
+): Promise<Array<Record<string, unknown>>> {
+  const before = peer.frames.length;
+  await h.handler.handle(peer, { type: "op", opId, method, params, ...extra });
+  return peer.frames.slice(before);
 }
 
-/** The single frame a test just produced; fails loudly when there is none. */
-function onlyFrame(peer: FakePeer): Record<string, unknown> {
-  const [frame] = peer.frames;
-  if (frame === undefined) throw new Error("expected exactly one frame to be sent");
+/** The single frame a send produced (asserts exactly one). */
+function oneFrame(frames: Array<Record<string, unknown>>): Record<string, unknown> {
+  expect(frames).toHaveLength(1);
+  const frame = frames[0];
+  if (frame === undefined) throw new Error("no frame");
   return frame;
 }
 
-describe("createSudoOpsHandler describe", () => {
-  test("advertises the four sudo capabilities with the vault-shaped limits", () => {
-    const db = openDatabase(":memory:");
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-    const descriptor = handler.describe();
+describe("the method table", () => {
+  test("the descriptor advertises exactly the live methods; sudo.status is retired", () => {
+    const h = makeHarness(openDatabase(":memory:"));
+    const descriptor = h.handler.describe();
+    expect([...descriptor.capabilities].sort()).toEqual(
+      ["sudo.execdDownloadToken", "sudo.report", "sudo.request"].sort(),
+    );
+    expect(descriptor.capabilities).not.toContain("sudo.status");
+    expect(SUDO_EPHEMERAL_OP_METHODS).toEqual(["sudo.execdDownloadToken"]);
+  });
 
-    expect(descriptor.capabilities).toEqual([
-      "sudo.request",
-      "sudo.status",
-      "sudo.report",
-      "sudo.execdDownloadToken",
-    ]);
-    expect(descriptor.limits).toEqual({
-      maxOpFrameBytes: Math.min(deps.config.opsFrameBytes, 131_072),
-      maxConcurrentOps: deps.config.opsMaxConcurrent,
-      opsPerWindow: deps.config.opsLimit,
-      windowMs: deps.config.opsWindowMs,
-      sessionStaleMs: deps.config.sessionStaleMs,
-    });
+  test("a sudo.status frame answers unknown_op", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const h = makeHarness(db);
+    const peer = makePeer();
+    const frame = oneFrame(await sendOp(h, peer, 1, "sudo.status", { requestId: "op_x" }));
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("unknown_op");
+  });
+
+  test("an unknown method answers unknown_op; a malformed frame answers bad_request", async () => {
+    const h = makeHarness(openDatabase(":memory:"));
+    const peer = makePeer();
+    expect(oneFrame(await sendOp(h, peer, 1, "sudo.nope", {})).code).toBe("unknown_op");
+    const peer2 = makePeer();
+    await h.handler.handle(peer2, { type: "op", opId: "bad", method: "sudo.request", params: {} });
+    expect(oneFrame(peer2.frames).code).toBe("bad_request");
   });
 });
 
-describe("sudo.request op", () => {
-  test("mints a verified grant: ok response, persisted row, admin broadcast", async () => {
+describe("sudo.request frames", () => {
+  test("the sync always branch answers an approved result whose grant verifies", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
-    const { deps, signer, broadcasts } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
+    const h = makeHarness(db);
     const peer = makePeer();
-
-    const outcome = await handler.handle(peer, requestPayload({ idempotencyKey: "idem-1" }));
-
-    expect(outcome).toEqual({ status: "ok", errorCode: null });
-    const frame = onlyFrame(peer);
-    expect(frame.type).toBe("ok");
-    expect(frame.opId).toBe(7);
-    const result = frame.result as {
-      status: string;
-      requestId: string;
-      grant: { payloadB64: string; sigB64: string };
-      timeoutMs: number;
-      grantExpiresAt: string;
-    };
-    expect(result.status).toBe("approved");
-    expect(result.requestId).toMatch(/^sr_/u);
-    expect(result.timeoutMs).toBe(deps.config.sudoDefaultTimeoutMs);
-
-    // The grant verifies against the signer and carries the request identity.
-    const payload = signer.verifyGrant(result.grant);
-    expect(payload).not.toBeNull();
-    expect(payload?.requestId).toBe(result.requestId);
-    expect(payload?.exclaveId).toBe(EXCLAVE_ID);
-    expect(payload?.execPath).toBe("/bin/echo");
-    expect(payload?.argv).toEqual([]);
-
-    // The audit row is persisted approved/auto with the grant blob.
-    const row = getSudoRequestForExclave(db, EXCLAVE_ID, result.requestId);
-    expect(row?.status).toBe("approved");
-    expect(row?.decision_actor).toBe("auto");
-    expect(row?.idempotency_key).toBe("idem-1");
-    expect(row?.grant_payload_b64).toBe(result.grant.payloadB64);
-
-    expect(broadcasts).toHaveLength(1);
-    expect(broadcasts[0]?.type).toBe("sudo.resolved");
-  });
-
-  test("replays the same grant for the same idempotencyKey (no new jti)", async () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-
-    const first = makePeer();
-    await handler.handle(first, requestPayload({ idempotencyKey: "idem-replay" }));
-    const second = makePeer();
-    await handler.handle(second, requestPayload({ idempotencyKey: "idem-replay" }));
-
-    const firstResult = (onlyFrame(first).result as { grant: { payloadB64: string } }).grant;
-    const secondResult = (onlyFrame(second).result as { grant: { payloadB64: string } }).grant;
-    expect(secondResult.payloadB64).toBe(firstResult.payloadB64);
-  });
-
-  test("a request whose identity the posture does not attest is a sudo_unavailable frame", async () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-    const peer = makePeer();
-
-    const outcome = await handler.handle(
-      peer,
-      requestPayload({ params: requestParams({ hostId: "host-9999" }) }),
+    const frame = oneFrame(
+      await sendOp(h, peer, 1, "sudo.request", requestParams(), { idempotencyKey: "k1" }),
     );
+    expect(frame.type).toBe("ok");
+    const result = frame.result as SudoRequestResult;
+    expect(result.status).toBe("approved");
+    if (result.status !== "approved") throw new Error("expected the approved branch");
+    expect(result.requestId).toBe(result.operationId);
+    expect(result.operationId).toMatch(/^op_[0-9a-f]{48}$/u);
+    const payload = verifyGrantSignature(result.grant, h.signer.publicKeys());
+    expect(payload?.requestId).toBe(result.operationId);
 
-    // The machine reason crosses the wire with the frame, so the client can
-    // tell a stale posture from a rejected command.
-    expect(outcome).toEqual({ status: "err", errorCode: "sudo_unavailable" });
-    const frame = onlyFrame(peer);
-    expect(frame.type).toBe("err");
-    expect(frame.code).toBe("sudo_unavailable");
-    expect(frame.details).toEqual({ reason: "posture_mismatch", field: "hostId" });
-    // Nothing was persisted: the refusal happens before the mint.
-    expect(db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).toEqual({
-      n: 0,
-    });
+    // The operation row is born consumed; the execution row carries the jti.
+    const row = db
+      .query("SELECT status, decision_actor FROM operations WHERE id = ?")
+      .get(result.operationId) as { status: string; decision_actor: string };
+    expect(row.status).toBe("consumed");
+    expect(row.decision_actor).toBe("policy:always");
+    expect(getSudoExecution(db, result.operationId)?.jti).toBe(payload?.jti);
   });
 
-  test("an oversized idempotencyKey is a named bad_request, not a stored row", async () => {
+  test("the approve policy answers waiting_human for a client with operations.v1", async () => {
     const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const peer = makePeer(EXCLAVE_ID, { helloCapabilities: [OPERATIONS_CAPABILITY] });
+    const frame = oneFrame(
+      await sendOp(h, peer, 1, "sudo.request", requestParams(), { idempotencyKey: "k2" }),
+    );
+    expect(frame.type).toBe("ok");
+    const result = frame.result as SudoRequestResult;
+    expect(result.status).toBe("waiting_human");
+    if (result.status !== "waiting_human") throw new Error("expected the waiting branch");
+    expect(result.operationId).toMatch(/^op_[0-9a-f]{48}$/u);
+    expect(Date.parse(result.expiresAt)).toBeGreaterThan(Date.now());
+  });
+
+  test("the approve policy fails closed for an old client: approval_required_upgrade_client", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    // No HELLO capabilities at all.
     const peer = makePeer();
+    const frame = oneFrame(
+      await sendOp(h, peer, 1, "sudo.request", requestParams(), { idempotencyKey: "k3" }),
+    );
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("approval_required_upgrade_client");
+    expect((frame.details as { reason?: string } | undefined)?.reason).toBe(
+      "operations_capability_missing",
+    );
+    // Nothing was parked.
+    const count = db.query("SELECT COUNT(*) AS n FROM operations").get() as { n: number };
+    expect(count.n).toBe(0);
+  });
 
-    const outcome = await handler.handle(peer, requestPayload({ idempotencyKey: "k".repeat(129) }));
-
-    expect(outcome).toEqual({ status: "err", errorCode: "bad_request" });
-    const frame = onlyFrame(peer);
+  test("the lease policy answers bad_request with the policy_not_supported reason", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "lease" });
+    const h = makeHarness(db);
+    const peer = makePeer(EXCLAVE_ID, { helloCapabilities: [OPERATIONS_CAPABILITY] });
+    const frame = oneFrame(await sendOp(h, peer, 1, "sudo.request", requestParams()));
     expect(frame.type).toBe("err");
     expect(frame.code).toBe("bad_request");
-    expect(frame.details).toEqual({ reason: "idempotencyKey", maxLength: 128 });
-    // Nothing was persisted: the key never reached the indexed column.
-    expect(db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).toEqual({
-      n: 0,
-    });
+    expect((frame.details as { reason?: string } | undefined)?.reason).toBe("policy_not_supported");
   });
 
-  test("an empty or whitespace-only idempotencyKey is no key: every request mints fresh", async () => {
-    // `""` used to be a valid key: the second keyless request would replay
-    // (or mismatch) against the first instead of minting its own grant.
+  test("a same-key replay after consumed maps the operations error onto the wire", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-
-    const first = makePeer();
-    await handler.handle(first, requestPayload({ idempotencyKey: "" }));
-    const second = makePeer();
-    await handler.handle(second, requestPayload({ idempotencyKey: "" }));
-    const whitespace = makePeer();
-    await handler.handle(whitespace, requestPayload({ idempotencyKey: "   " }));
-
-    const firstId = (onlyFrame(first).result as { requestId: string }).requestId;
-    const secondId = (onlyFrame(second).result as { requestId: string }).requestId;
-    const whitespaceId = (onlyFrame(whitespace).result as { requestId: string }).requestId;
-
-    // Every request minted its own row: none collides on the empty key and
-    // none replays another's grant.
-    expect(firstId).toMatch(/^sr_/u);
-    expect(secondId).not.toBe(firstId);
-    expect(whitespaceId).not.toBe(firstId);
-    expect(whitespaceId).not.toBe(secondId);
-
-    // No row stores the empty/whitespace key.
-    for (const id of [firstId, secondId, whitespaceId]) {
-      expect(getSudoRequestForExclave(db, EXCLAVE_ID, id)?.idempotency_key).toBeNull();
-    }
-  });
-
-  test("invalid params answer a bad_request frame with the field reason", async () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
+    const h = makeHarness(db);
     const peer = makePeer();
+    await sendOp(h, peer, 1, "sudo.request", requestParams(), { idempotencyKey: "k4" });
+    const replay = oneFrame(
+      await sendOp(h, peer, 2, "sudo.request", requestParams(), { idempotencyKey: "k4" }),
+    );
+    expect(replay.type).toBe("err");
+    expect(replay.code).toBe("operation_already_consumed");
 
-    const outcome = await handler.handle(peer, requestPayload({ params: { command: "echo" } }));
-
-    expect(outcome).toEqual({ status: "err", errorCode: "bad_request" });
-    const frame = onlyFrame(peer);
-    expect(frame.type).toBe("err");
-    expect(frame.code).toBe("bad_request");
-    expect(frame.details).toMatchObject({ reason: "execPath" });
+    // The same key with different params answers the mismatch.
+    const mismatch = oneFrame(
+      await sendOp(h, peer, 3, "sudo.request", requestParams({ args: ["other"] }), {
+        idempotencyKey: "k4",
+      }),
+    );
+    expect(mismatch.code).toBe("bad_request");
+    expect((mismatch.details as { reason?: string } | undefined)?.reason).toBe(
+      "idempotency_mismatch",
+    );
   });
 
-  test("a disabled gate answers sudo_disabled", async () => {
+  test("a gate refusal and a validation failure answer their own frames", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID, { sudoEnabled: 0 });
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
+    const h = makeHarness(db);
     const peer = makePeer();
+    const refused = oneFrame(await sendOp(h, peer, 1, "sudo.request", requestParams()));
+    expect(refused.type).toBe("err");
+    expect(refused.code).toBe("sudo_disabled");
 
-    const outcome = await handler.handle(peer, requestPayload());
-
-    expect(outcome).toEqual({ status: "err", errorCode: "sudo_disabled" });
-    expect(onlyFrame(peer)).toMatchObject({
-      type: "err",
-      opId: 7,
-      code: "sudo_disabled",
-      details: { reason: "disabled" },
-    });
+    const invalid = oneFrame(
+      await sendOp(h, peer, 2, "sudo.request", requestParams({ callerUid: 0 })),
+    );
+    expect(invalid.type).toBe("err");
+    expect(invalid.code).toBe("bad_request");
+    expect((invalid.details as { reason?: string } | undefined)?.reason).toBe("callerUid");
   });
 
-  test("a malformed frame (missing opId or non-object params) answers bad_request", async () => {
+  test("an over-long idempotency key is refused before the service runs", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-
-    const noOpId = makePeer();
-    const outcome = await handler.handle(noOpId, { method: "sudo.request", params: {} });
-    expect(outcome.errorCode).toBe("bad_request");
-    expect(onlyFrame(noOpId)).toMatchObject({ type: "err", opId: null, code: "bad_request" });
-
-    const badParams = makePeer();
-    await handler.handle(badParams, { opId: 3, method: "sudo.request", params: "nope" });
-    expect(onlyFrame(badParams)).toMatchObject({ type: "err", opId: 3, code: "bad_request" });
-  });
-
-  test("an unknown method answers unknown_op", async () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
+    const h = makeHarness(db);
     const peer = makePeer();
-
-    const outcome = await handler.handle(peer, {
-      opId: 9,
-      method: "secrets.list",
-      params: {},
-    });
-
-    expect(outcome).toEqual({ status: "err", errorCode: "unknown_op" });
-    expect(onlyFrame(peer)).toMatchObject({ type: "err", opId: 9, code: "unknown_op" });
+    const frame = oneFrame(
+      await sendOp(h, peer, 1, "sudo.request", requestParams(), {
+        idempotencyKey: "k".repeat(129),
+      }),
+    );
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("bad_request");
+    expect((frame.details as { reason?: string } | undefined)?.reason).toBe("idempotencyKey");
+    const count = db.query("SELECT COUNT(*) AS n FROM operations").get() as { n: number };
+    expect(count.n).toBe(0);
   });
 });
 
-describe("sudo.status and sudo.report ops", () => {
-  test("status returns the grant before the report; report answers { reported: true } and clears it", async () => {
+describe("sudo.report frames", () => {
+  test("a report answers { reported: true } and stamps the telemetry", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
+    const h = makeHarness(db);
+    const peer = makePeer();
+    const requested = oneFrame(
+      await sendOp(h, peer, 1, "sudo.request", requestParams(), { idempotencyKey: "k5" }),
+    );
+    const result = requested.result as Extract<SudoRequestResult, { status: "approved" }>;
+    const jti = (
+      JSON.parse(Buffer.from(result.grant.payloadB64, "base64url").toString("utf8")) as {
+        jti: string;
+      }
+    ).jti;
 
-    const requestPeer = makePeer();
-    await handler.handle(requestPeer, requestPayload({ idempotencyKey: "idem-lifecycle" }));
-    const requestId = (onlyFrame(requestPeer).result as { requestId: string }).requestId;
-
-    // Before the report: the same grant rides back.
-    const statusPeer = makePeer();
-    const statusOutcome = await handler.handle(statusPeer, {
-      opId: 8,
-      method: "sudo.status",
-      params: { requestId },
-    });
-    expect(statusOutcome.status).toBe("ok");
-    const status = onlyFrame(statusPeer).result as {
-      status: string;
-      grant: unknown;
-      reported: boolean;
-    };
-    expect(status.status).toBe("approved");
-    expect(status.grant).not.toBeNull();
-    expect(status.reported).toBe(false);
-
-    // The report: an ok response with `{ reported: true }`, the grant wiped.
-    const reportPeer = makePeer();
-    const reportOutcome = await handler.handle(reportPeer, {
-      opId: 10,
-      method: "sudo.report",
-      params: {
-        requestId,
+    const reported = oneFrame(
+      await sendOp(h, peer, 2, "sudo.report", {
+        requestId: result.requestId,
+        jti,
         exitCode: 0,
-        durationMs: 12,
-        stdoutBytes: 5,
+        signal: null,
+        durationMs: 10,
+        stdoutBytes: 3,
         stderrBytes: 0,
         truncated: false,
         outputSha256: "cd".repeat(32),
-      },
-    });
-    expect(reportOutcome).toEqual({ status: "ok", errorCode: null });
-    expect(onlyFrame(reportPeer)).toMatchObject({
-      type: "ok",
-      opId: 10,
-      result: { reported: true },
-    });
+      }),
+    );
+    expect(reported.type).toBe("ok");
+    expect(reported.result).toEqual({ reported: true });
+    expect(getSudoExecution(db, result.operationId)?.reported_at).not.toBeNull();
 
-    // After the report: reported true, grant gone.
-    const afterPeer = makePeer();
-    await handler.handle(afterPeer, {
-      opId: 11,
-      method: "sudo.status",
-      params: { requestId },
-    });
-    const after = onlyFrame(afterPeer).result as { grant: unknown; reported: boolean };
-    expect(after.reported).toBe(true);
-    expect(after.grant).toBeNull();
+    // A second report answers already_reported.
+    const again = oneFrame(
+      await sendOp(h, peer, 3, "sudo.report", {
+        requestId: result.requestId,
+        exitCode: 0,
+        durationMs: 10,
+        stdoutBytes: 3,
+        stderrBytes: 0,
+        truncated: false,
+        outputSha256: "cd".repeat(32),
+      }),
+    );
+    expect(again.type).toBe("err");
+    expect(again.code).toBe("bad_request");
+    expect((again.details as { reason?: string } | undefined)?.reason).toBe("already_reported");
   });
 
-  test("an unknown requestId answers not_found", async () => {
+  test("an unknown request id answers not_found", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
+    const h = makeHarness(db);
     const peer = makePeer();
-
-    const outcome = await handler.handle(peer, {
-      opId: 12,
-      method: "sudo.status",
-      params: { requestId: "sr_missing" },
-    });
-
-    expect(outcome).toEqual({ status: "err", errorCode: "not_found" });
-    expect(onlyFrame(peer)).toMatchObject({ type: "err", opId: 12, code: "not_found" });
-  });
-
-  test("a second report for the same request answers bad_request", async () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-
-    const requestPeer = makePeer();
-    await handler.handle(requestPeer, requestPayload());
-    const requestId = (onlyFrame(requestPeer).result as { requestId: string }).requestId;
-    const reportParams = {
-      requestId,
-      exitCode: 0,
-      durationMs: 1,
-      stdoutBytes: 0,
-      stderrBytes: 0,
-      truncated: false,
-      outputSha256: null,
-    };
-
-    const firstPeer = makePeer();
-    await handler.handle(firstPeer, { opId: 13, method: "sudo.report", params: reportParams });
-    const secondPeer = makePeer();
-    const outcome = await handler.handle(secondPeer, {
-      opId: 14,
-      method: "sudo.report",
-      params: reportParams,
-    });
-
-    expect(outcome).toEqual({ status: "err", errorCode: "bad_request" });
-    expect(onlyFrame(secondPeer)).toMatchObject({
-      type: "err",
-      code: "bad_request",
-      details: { reason: "already_reported" },
-    });
-  });
-});
-
-describe("sudo ops error mapping", () => {
-  test("a SudoError becomes an error response with its code, message and details", async () => {
-    const db = openDatabase(":memory:");
-    // No exclave row: the service throws `not_found` (an exclave the hub never
-    // admitted), which the handler must map onto the error frame verbatim.
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-    const peer = makePeer("ex_missing");
-
-    const outcome = await handler.handle(peer, requestPayload());
-
-    expect(outcome).toEqual({ status: "err", errorCode: "not_found" });
-    const frame = onlyFrame(peer);
+    const frame = oneFrame(
+      await sendOp(h, peer, 1, "sudo.report", {
+        requestId: "op_missing",
+        exitCode: 0,
+        durationMs: 1,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        truncated: false,
+        outputSha256: null,
+      }),
+    );
     expect(frame.type).toBe("err");
     expect(frame.code).toBe("not_found");
-    expect(frame.message).toContain("ex_missing");
-    expect(frame.details).toMatchObject({ reason: "exclave", exclaveId: "ex_missing" });
-    // The frame carries no `retryable`: the hub's error matrix stamps it.
-    expect(Object.hasOwn(frame, "retryable")).toBe(false);
-  });
-});
-
-describe("sudo.execdDownloadToken op", () => {
-  /** A stub distribution wired into the deps under test. */
-  function stubDist(): ExecdDistribution {
-    return {
-      async mintDownloadToken(target: string, _opts: { exclaveId: string }) {
-        return {
-          token: "exd_stub",
-          target,
-          version: "2.0.0",
-          sha256: "a".repeat(64),
-          url: "/api/execd/download",
-          expiresAt: "2026-01-01T00:10:00.000Z",
-        };
-      },
-    } as unknown as ExecdDistribution;
-  }
-
-  /** Handles one mint op on an ephemeral peer (no session id); returns outcome + peer. */
-  async function handleMint(
-    seed: { sudoEnabled?: number; posture?: ExclavePosture | null },
-    opId: number,
-  ) {
-    const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID, seed);
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler({ ...deps, execdDist: stubDist() });
-    const peer = makePeer(EXCLAVE_ID, null);
-    const outcome = await handler.handle(peer, {
-      opId,
-      method: "sudo.execdDownloadToken",
-      params: {},
-    });
-    return { outcome, peer };
-  }
-
-  test("dispatches to the service and answers an ok response with the mint result", async () => {
-    const { outcome, peer } = await handleMint({ posture: null }, 3);
-
-    expect(outcome).toEqual({ status: "ok", errorCode: null });
-    expect(onlyFrame(peer)).toMatchObject({
-      type: "ok",
-      opId: 3,
-      result: { token: "exd_stub", target: "bun-linux-x64", url: "/api/execd/download" },
-    });
-  });
-
-  test("forwards a service refusal as an error response with the reason", async () => {
-    const { outcome, peer } = await handleMint({ sudoEnabled: 0 }, 4);
-
-    expect(outcome).toEqual({ status: "err", errorCode: "sudo_disabled" });
-    expect(onlyFrame(peer)).toMatchObject({
-      type: "err",
-      opId: 4,
-      code: "sudo_disabled",
-      details: { reason: "disabled" },
-    });
   });
 });

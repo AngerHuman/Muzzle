@@ -3,6 +3,18 @@
  * what `server/test/sudo.test.ts` verifies grants with. Everything else is
  * internal to the feature — a consumer that needs more imports the concrete
  * module (`./service`, `./repository`, …), never a widened barrel.
+ *
+ * 0.10.0 PR 2 notes for the composition root:
+ * - `createSudoExecMaterializer(sudoDeps)` registers the `sudo.exec` claim
+ *   materializer with the operations `OperationMaterializerRegistry`.
+ * - `reconcileRevokedSudoGates(db, now)` keeps its startup call (now an
+ *   operations-based cascade: gate close + active `sudo.exec` revoke; there
+ *   is no grant scrub anymore because grants are never stored).
+ * - The legacy grant-expiry coordinator (`createExpiryCoordinator`) and
+ *   `pruneSudoRequests` are GONE: grant expiry is enforced by the executor
+ *   verifying the signed `exp`, and the operations retention prune
+ *   (`pruneOperations`) reaps terminal operations rows (the `sudo_executions`
+ *   projection cascades on delete).
  */
 
 export {
@@ -12,11 +24,11 @@ export {
   type ExecdArtifact,
   ExecdDistribution,
 } from "./execd-dist";
-export { createExpiryCoordinator } from "./expiry";
 export { createSudoOpsHandler, SUDO_EPHEMERAL_OP_METHODS } from "./ops";
-export { pruneSudoRequests, reconcileRevokedSudoGates } from "./repository";
+export { reconcileRevokedSudoGates } from "./repository";
 export { registerSudoRoutes } from "./routes";
 export {
+  createSudoExecMaterializer,
   handleSudoExecdDownloadToken,
   isExclaveSudoEnabled,
   isExclaveSudoReady,

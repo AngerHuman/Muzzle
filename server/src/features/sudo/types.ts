@@ -1,7 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { AdminEvent, ExclaveRecord, SudoPolicy, SudoRequestRecord } from "@muzzle/protocol";
+import type { OperationStatus } from "@muzzle/protocol/operations";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveEventPort } from "../../core/ops";
+import type { CapabilityPolicyEvaluator } from "../approvals";
+import type { OperationsServiceDeps } from "../operations";
 import type { ExecdDistribution } from "./execd-dist";
 import type { SudoGrantSigner } from "./signing";
 
@@ -10,6 +13,11 @@ import type { SudoGrantSigner } from "./signing";
  * the row shapes the repository reads and writes, and the dependency bag the
  * domain service is composed from. Pure types and one error class — no SQL,
  * no transport.
+ *
+ * Since 0.10.0 PR 2 the sudo audit lifecycle lives in the unified
+ * `operations` table plus the thin `sudo_executions` projection (execution
+ * context + telemetry); the signed grant is never stored. The row shapes
+ * below reflect that storage.
  */
 
 /**
@@ -32,6 +40,7 @@ export type SudoErrorCode =
   | "sudo_unavailable"
   | "sudo_disabled"
   | "sudo_expired"
+  | "approval_required_upgrade_client"
   | "server_error";
 
 /**
@@ -39,6 +48,12 @@ export type SudoErrorCode =
  * `retryable` flag), a human message, and machine-readable `details` (e.g.
  * `{ reason: "scope", scope: "sudo_bins" }`). Ops and REST map it to their
  * own frames; nothing else throws it mid-flow.
+ *
+ * `approval_required_upgrade_client` (0.10.0 PR 2) is the fail-closed answer
+ * when the caller's HELLO capabilities lack `operations.v1` but the exclave's
+ * sudo policy gates the request behind a human approval — an old client
+ * could never claim the operation, so the request is refused up front
+ * instead of parking a forever-waiting row.
  */
 export class SudoError extends Error {
   constructor(
@@ -51,12 +66,16 @@ export class SudoError extends Error {
   }
 }
 
-/** One row of `sudo_requests`, exactly as SQLite stores it (`truncated` is 0/1). */
-export interface SudoRequestRow {
-  id: string;
-  exclave_id: string;
-  session_id: string | null;
-  idempotency_key: string | null;
+/**
+ * One row of `sudo_executions`, exactly as SQLite stores it (`truncated` is
+ * 0/1). The execution context is written when the operation is created; the
+ * grant telemetry (`jti`, `grant_expires_at`) is stamped when the grant is
+ * minted (at `sudo.request` time for the sync `always` policy, at
+ * `operations.claim` time for the approval-gated path); the run telemetry is
+ * written by `sudo.report`. The signed grant itself is NEVER stored here.
+ */
+export interface SudoExecutionRow {
+  operation_id: string;
   host_id: string;
   caller_uid: number;
   profile: string | null;
@@ -66,14 +85,8 @@ export interface SudoRequestRow {
   args_json: string;
   cwd: string;
   reason: string;
-  status: "pending" | "approved" | "denied" | "expired" | "revoked";
-  decision_actor: string | null;
-  decided_at: string | null;
-  expires_at: string | null;
   timeout_ms: number;
   jti: string | null;
-  grant_payload_b64: string | null;
-  grant_sig_b64: string | null;
   grant_expires_at: string | null;
   exit_code: number | null;
   signal: string | null;
@@ -83,15 +96,11 @@ export interface SudoRequestRow {
   truncated: number;
   output_sha256: string | null;
   reported_at: string | null;
-  created_at: string;
 }
 
-/** The insert shape of `createSudoRequest`; `args` is stored as a JSON array. */
-export interface NewSudoRequestRow {
-  id: string;
-  exclaveId: string;
-  sessionId: string | null;
-  idempotencyKey: string | null;
+/** The insert shape of `insertSudoExecution`; `args` is stored as a JSON array. */
+export interface NewSudoExecutionRow {
+  operationId: string;
   hostId: string;
   callerUid: number;
   profile: string | null;
@@ -101,16 +110,45 @@ export interface NewSudoRequestRow {
   args: string[];
   cwd: string;
   reason: string;
-  status: "pending" | "approved" | "denied" | "expired" | "revoked";
-  decisionActor: string | null;
-  decidedAt: string | null;
-  expiresAt: string | null;
   timeoutMs: number;
   jti: string | null;
-  grantPayloadB64: string | null;
-  grantSigB64: string | null;
   grantExpiresAt: string | null;
-  createdAt: string;
+}
+
+/**
+ * The `operations` INNER JOIN `sudo_executions` projection row the audit
+ * reads serve (`GET /api/sudo/requests`). `operation_status` is the
+ * operations lifecycle status; the wire status is the legacy sudo vocabulary
+ * it maps onto (`operationStatusToLegacy` in `repository.ts`, mapping
+ * documented there). `id`/`created_at` are the operations row's — the
+ * operation id IS the request id on the wire.
+ */
+export interface SudoRequestJoinRow {
+  id: string;
+  exclave_id: string;
+  session_id: string | null;
+  operation_status: OperationStatus;
+  created_at: string;
+  host_id: string;
+  caller_uid: number;
+  profile: string | null;
+  command: string;
+  exec_path: string;
+  binary_sha256: string;
+  args_json: string;
+  cwd: string;
+  reason: string;
+  timeout_ms: number;
+  jti: string | null;
+  grant_expires_at: string | null;
+  exit_code: number | null;
+  signal: string | null;
+  duration_ms: number | null;
+  stdout_bytes: number | null;
+  stderr_bytes: number | null;
+  truncated: number;
+  output_sha256: string | null;
+  reported_at: string | null;
 }
 
 /**
@@ -136,7 +174,14 @@ export interface ExclaveSudoRow {
  * Everything the sudo domain service is composed from: the database, the
  * server config (grant TTL, default timeout), the grant signer, the narrow
  * hub push port (pushes never import `features/hub`), the admin event sink,
- * and the expiry coordinator's re-arm hook.
+ * and — since 0.10.0 PR 2 — the unified operations plane the adapter creates
+ * its `sudo.exec` operations on (the idempotency matrix, the approval queue
+ * and the claim state machine all live there).
+ *
+ * The operations deps carry their own admin event plane
+ * (`operations.adminEvents` + `operations.projectOperation`); the composition
+ * root wires both sinks to the same admin bus so `operation.created` /
+ * `operation.updated` reach the console.
  */
 export interface SudoServiceDeps {
   db: Database;
@@ -144,7 +189,15 @@ export interface SudoServiceDeps {
   signer: SudoGrantSigner;
   eventPort: ExclaveEventPort;
   adminEvents: { broadcast(event: AdminEvent): void };
-  expiry?: { arm(): void };
+  /** The unified operations service deps (0.10.0 PR 2). */
+  operations: OperationsServiceDeps;
+  /**
+   * The capability policy evaluator (0.10.0 PR 2 review nit): injected so a
+   * future risk-scoring evaluator replaces the static one at the composition
+   * root without touching the sudo feature. Tests may omit it — the service
+   * falls back to the static 0.10.0 evaluator.
+   */
+  policyEvaluator?: CapabilityPolicyEvaluator;
   /**
    * The execd distribution, needed only by the one-shot mint
    * (`sudo.execdDownloadToken`); optional so non-minting tests can omit it.

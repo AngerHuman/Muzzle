@@ -285,7 +285,7 @@ describe("B: real root muzzle-execd + real Hub", () => {
   }, SETUP_TIMEOUT);
 
   rootTest(
-    "full auto-approve cycle, audit row scrubbed after report",
+    "full auto-approve cycle, audit row reported after report",
     async () => {
       const text = await client.callTool("sudo_exec", {
         command: "uname",
@@ -299,13 +299,19 @@ describe("B: real root muzzle-execd + real Hub", () => {
 
       const db = new Database(join(server.dir, "muzzle.db"));
       try {
+        // 0.10.0 PR 2: the audit lives in operations + sudo_executions; the
+        // signed grant is never stored (the projection has no grant columns).
+        const execColumns = (
+          db.query("PRAGMA table_info(sudo_executions)").all() as { name: string }[]
+        ).map((column) => column.name);
+        expect(execColumns).not.toContain("grant_payload_b64");
+        expect(execColumns).not.toContain("grant_sig_b64");
+
         let row:
           | {
               status: string;
               decision_actor: string | null;
               exit_code: number | null;
-              grant_payload_b64: string | null;
-              grant_sig_b64: string | null;
               reported_at: string | null;
               output_sha256: string | null;
             }
@@ -314,19 +320,18 @@ describe("B: real root muzzle-execd + real Hub", () => {
           row =
             (db
               .query(
-                `SELECT status, decision_actor, exit_code, grant_payload_b64, grant_sig_b64,
-                        reported_at, output_sha256
-                   FROM sudo_requests WHERE exclave_id = ? ORDER BY created_at DESC LIMIT 1`,
+                `SELECT o.status, o.decision_actor, e.exit_code, e.reported_at, e.output_sha256
+                   FROM operations o JOIN sudo_executions e ON e.operation_id = o.id
+                  WHERE o.exclave_id = ? ORDER BY o.created_at DESC LIMIT 1`,
               )
               .get(built.exclaveId) as typeof row) ?? undefined;
           return row?.reported_at != null;
         });
-        expect(row?.status).toBe("approved");
-        expect(row?.decision_actor).toBe("auto");
+        // The sync `always` path is born consumed with the policy actor.
+        expect(row?.status).toBe("consumed");
+        expect(row?.decision_actor).toBe("policy:always");
         expect(row?.exit_code).toBe(0);
         expect(row?.output_sha256).not.toBeNull();
-        expect(row?.grant_payload_b64).toBeNull();
-        expect(row?.grant_sig_b64).toBeNull();
       } finally {
         db.close();
       }
@@ -464,15 +469,30 @@ describe("B: real root muzzle-execd + real Hub", () => {
   );
 
   rootTest(
-    "rejects approve/lease policy",
+    "opens the approve policy (PR 2) and still rejects lease",
     async () => {
-      for (const policy of ["approve", "lease"]) {
-        const response = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
-          method: "PATCH",
-          body: JSON.stringify({ policy }),
-        });
-        expect(response.status).toBe(422);
-      }
+      // 0.10.0 PR 2: `approve` routes sudo requests through the unified
+      // operations approval queue; `lease` stays policy_not_supported.
+      const approve = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
+        method: "PATCH",
+        body: JSON.stringify({ policy: "approve" }),
+      });
+      expect(approve.status).toBe(200);
+      const opened = await server.exclave(built.exclaveId);
+      expect(opened.sudo?.policy).toBe("approve");
+
+      const lease = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
+        method: "PATCH",
+        body: JSON.stringify({ policy: "lease" }),
+      });
+      expect(lease.status).toBe(422);
+
+      // Restore the auto-approve policy for the remaining cases.
+      const restore = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
+        method: "PATCH",
+        body: JSON.stringify({ policy: "always" }),
+      });
+      expect(restore.status).toBe(200);
     },
     TEST_TIMEOUT,
   );

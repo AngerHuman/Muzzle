@@ -391,7 +391,7 @@ describe("AdminLiveProvider sudo gate", () => {
     expect(live().exclaves?.[0]?.sudo).toBeUndefined();
   });
 
-  test("sudo.resolved reaches subscribers without touching the fleet", async () => {
+  test("operation.updated reaches subscribers without touching the fleet", async () => {
     installStubWebSocket();
     const { live } = mountProvider();
     const seen: string[] = [];
@@ -403,10 +403,24 @@ describe("AdminLiveProvider sudo gate", () => {
     await tick();
     const before = live().exclaves;
 
-    fire({ type: "sudo.resolved", id: "sr_1", status: "approved" });
+    // 0.10.0 PR 2: operation events replace the retired sudo.resolved nudge.
+    fire({
+      type: "operation.updated",
+      operation: {
+        operationId: "op_0123456789abcdef0123456789abcdef0123456789abcdef",
+        exclaveId: "ex_1",
+        kind: "sudo.exec",
+        status: "consumed",
+        requiresApproval: false,
+        summary: "sudo systemctl restart nginx",
+        createdAt: "2026-12-12T09:59:00.000Z",
+        updatedAt: "2026-12-12T09:59:01.000Z",
+        expiresAt: null,
+      },
+    });
     await tick();
 
-    expect(seen).toEqual(["snapshot", "sudo.resolved"]);
+    expect(seen).toEqual(["snapshot", "operation.updated"]);
     // Audit nudges are Logs material: the fleet table keeps its exact paint.
     expect(live().exclaves).toBe(before);
   });

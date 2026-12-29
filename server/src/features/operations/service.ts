@@ -9,13 +9,16 @@ import {
   TERMINAL_OPERATION_STATUSES,
 } from "@muzzle/protocol/operations";
 import {
+  approveOperationAtomic,
   cancelOperationAtomic,
   claimOperationAtomic,
   countActiveOperationsForExclave,
   countActiveOperationsGlobal,
+  denyOperationAtomic,
   expireDueOperations as expireDueOperationsRepo,
   expireOperationIfDue,
   findOperationByIdempotency,
+  getOperationById,
   getOperationForExclave,
   insertOperation,
   markOperationFailed,
@@ -27,6 +30,7 @@ import {
 import {
   type CreateOperationInput,
   type CreateOperationOutcome,
+  type DecideOperationInput,
   type OperationMaterializerContext,
   type OperationRow,
   OperationsError,
@@ -130,18 +134,84 @@ export function rowToSnapshot(row: OperationRow): OperationSnapshot {
   };
 }
 
+// --- admin event plane (0.10.0 PR 2) ----------------------------------------------------------------
+
+/**
+ * Broadcasts one bounded value-free admin event for a row. Eventing never
+ * breaks the state machine: a projector or sink failure is logged and
+ * swallowed (the admin console re-reads state over REST anyway). No-op when
+ * the deps carry no event plane (PR 1 tests, headless uses).
+ */
+function emitOperationEvent(
+  deps: OperationsServiceDeps,
+  type: "operation.created" | "operation.updated",
+  row: OperationRow,
+): void {
+  if (deps.adminEvents === undefined || deps.projectOperation === undefined) return;
+  try {
+    deps.adminEvents.broadcast({ type, operation: deps.projectOperation(row) });
+  } catch (error) {
+    console.warn(
+      `[operations] admin event ${type} failed for ${row.id}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+/**
+ * The `operation.created` emission for capability adapters (0.10.0 PR 2):
+ * called by the adapter AFTER its creation transaction commits, when its
+ * projection rows (e.g. sudo_executions) are durable and the bounded
+ * projection can read them. The operations service itself never emits
+ * `operation.created` — only the adapter knows when its projection is
+ * complete.
+ */
+export function emitOperationCreated(deps: OperationsServiceDeps, row: OperationRow): void {
+  emitOperationEvent(deps, "operation.created", row);
+}
+
+/** The `operation.updated` emission for one transitioned row. */
+export function emitOperationUpdated(deps: OperationsServiceDeps, row: OperationRow): void {
+  emitOperationEvent(deps, "operation.updated", row);
+}
+
 /**
  * Lazy expiry on a read path: an active row past its `expires_at` becomes
  * `expired` exactly once (the guarded UPDATE makes a concurrent sweeper a
- * no-op), and the caller re-reads. Returns the (possibly transitioned) row.
+ * no-op), and the caller re-reads. The result carries whether THIS call
+ * performed the transition: the UPDATE is one-shot, so only one concurrent
+ * reader sees `transitioned === true` and event emission keyed on it never
+ * fires twice for one expiry (S1).
  */
-function lazyExpire(deps: OperationsServiceDeps, row: OperationRow): OperationRow {
-  if (!isActiveStatus(row.status)) return row;
-  if (row.expires_at === null) return row;
+interface LazyExpireResult {
+  row: OperationRow;
+  transitioned: boolean;
+}
+
+function lazyExpire(deps: OperationsServiceDeps, row: OperationRow): LazyExpireResult {
+  if (!isActiveStatus(row.status)) return { row, transitioned: false };
+  if (row.expires_at === null) return { row, transitioned: false };
   const nowIso = new Date(nowMs(deps)).toISOString();
-  if (row.expires_at > nowIso) return row;
-  expireOperationIfDue(deps.db, row.id, nowIso);
-  return getOperationForExclave(deps.db, row.exclave_id, row.id) ?? row;
+  if (row.expires_at > nowIso) return { row, transitioned: false };
+  const changed = expireOperationIfDue(deps.db, row.id, nowIso);
+  const current = getOperationForExclave(deps.db, row.exclave_id, row.id) ?? row;
+  return { row: current, transitioned: changed === 1 };
+}
+
+/**
+ * The post-transition side effects of a lazy expiry performed OUTSIDE a
+ * transaction (requireOperation, decideOperation — S1): wake the waiters and
+ * broadcast the bounded operation.updated event, so a connected
+ * operations.wait and the admin console see the expiry immediately instead
+ * of waiting for the 15 s sweeper. createOperation's transactional callers
+ * do NOT run this: every path that transitions inside that transaction
+ * throws afterwards, rolling the UPDATE back — the sweeper or the next
+ * scoped read performs and broadcasts the transition instead.
+ */
+function afterLazyExpiry(deps: OperationsServiceDeps, row: OperationRow): void {
+  deps.hub.notify(row.id);
+  emitOperationUpdated(deps, row);
 }
 
 /** The scoped read every wire op starts with: unknown OR foreign id → not_found. */
@@ -157,7 +227,11 @@ function requireOperation(
       operationId,
     });
   }
-  return lazyExpire(deps, row);
+  const expired = lazyExpire(deps, row);
+  // S1: a lazy expiry performed on this (non-transactional) read path wakes
+  // the waiters and broadcasts operation.updated immediately.
+  if (expired.transitioned) afterLazyExpiry(deps, expired.row);
+  return expired.row;
 }
 
 /**
@@ -249,12 +323,19 @@ export function createOperation(
   );
   const expiresAt = new Date(now + waitTtlMs).toISOString();
   const initialStatus = input.initialStatus ?? "waiting_human";
+  // A "consumed" insert (0.10.0 PR 2 sync `always` sudo) is born terminal: it
+  // never holds an active-quota slot, so the active limits do not gate it.
+  const holdsActiveSlot = initialStatus !== "consumed";
 
   return deps.db.transaction((): CreateOperationOutcome => {
     if (idempotencyKey !== null) {
       const existing = findOperationByIdempotency(deps.db, input.exclaveId, idempotencyKey);
       if (existing !== undefined) {
-        const current = lazyExpire(deps, existing);
+        // Transactional lazy expiry: every path that transitions here throws
+        // afterwards (hash mismatch / terminal replay), rolling the UPDATE
+        // back — so no event is emitted from inside the transaction (S1);
+        // the sweeper or the next scoped read performs and broadcasts it.
+        const current = lazyExpire(deps, existing).row;
         if (current.request_hash !== requestHash) {
           throw new OperationsError(
             "bad_request",
@@ -272,21 +353,23 @@ export function createOperation(
       }
     }
 
-    const activeForExclave = countActiveOperationsForExclave(deps.db, input.exclaveId, nowIso);
-    if (activeForExclave >= OPERATION_LIMITS.maxActivePerExclave) {
-      throw new OperationsError("rate_limited", "Too many active operations for this exclave.", {
-        reason: "active_limit_per_exclave",
-        limit: OPERATION_LIMITS.maxActivePerExclave,
-        active: activeForExclave,
-      });
-    }
-    const activeGlobal = countActiveOperationsGlobal(deps.db, nowIso);
-    if (activeGlobal >= OPERATION_LIMITS.maxActiveGlobal) {
-      throw new OperationsError("rate_limited", "Too many active operations on the Hub.", {
-        reason: "active_limit_global",
-        limit: OPERATION_LIMITS.maxActiveGlobal,
-        active: activeGlobal,
-      });
+    if (holdsActiveSlot) {
+      const activeForExclave = countActiveOperationsForExclave(deps.db, input.exclaveId, nowIso);
+      if (activeForExclave >= OPERATION_LIMITS.maxActivePerExclave) {
+        throw new OperationsError("rate_limited", "Too many active operations for this exclave.", {
+          reason: "active_limit_per_exclave",
+          limit: OPERATION_LIMITS.maxActivePerExclave,
+          active: activeForExclave,
+        });
+      }
+      const activeGlobal = countActiveOperationsGlobal(deps.db, nowIso);
+      if (activeGlobal >= OPERATION_LIMITS.maxActiveGlobal) {
+        throw new OperationsError("rate_limited", "Too many active operations on the Hub.", {
+          reason: "active_limit_global",
+          limit: OPERATION_LIMITS.maxActiveGlobal,
+          active: activeGlobal,
+        });
+      }
     }
 
     for (let attempt = 0; attempt < OPERATION_ID_ATTEMPTS; attempt += 1) {
@@ -303,12 +386,14 @@ export function createOperation(
           status: initialStatus,
           summary,
           details: input.details ?? {},
+          policyMeta: input.policyMeta ?? null,
           createdAt: nowIso,
           updatedAt: nowIso,
           expiresAt,
           decisionActor: input.decisionActor ?? null,
           decisionNote: input.decisionNote ?? null,
           decidedAt: input.decisionActor != null ? nowIso : null,
+          consumedAt: initialStatus === "consumed" ? (input.consumedAt ?? nowIso) : null,
         });
         const row = getOperationForExclave(deps.db, input.exclaveId, id);
         if (row === undefined) {
@@ -316,6 +401,9 @@ export function createOperation(
             reason: "insert_reread",
           });
         }
+        // The adapter's projection rows (e.g. sudo_executions) are born in
+        // the same transaction; a throw here rolls the whole creation back.
+        input.afterInsert?.(row);
         return { operation: row, created: true };
       } catch (error) {
         if (isUniqueViolation(error) && idempotencyKey !== null) {
@@ -324,7 +412,9 @@ export function createOperation(
           // index is the real guard). Answer per the same matrix.
           const existing = findOperationByIdempotency(deps.db, input.exclaveId, idempotencyKey);
           if (existing !== undefined) {
-            const current = lazyExpire(deps, existing);
+            // Same transactional note as the pre-check above (S1): a
+            // transition here rolls back with the throw that follows.
+            const current = lazyExpire(deps, existing).row;
             if (current.request_hash !== requestHash) {
               throw new OperationsError(
                 "bad_request",
@@ -444,8 +534,18 @@ export async function handleOperationsClaim(
     } catch (error) {
       if (error instanceof OperationsError && error.code === "operation_failed") {
         const nowIso = new Date(nowMs(deps)).toISOString();
-        markOperationFailed(deps.db, row.id, "operation_failed", error.message, nowIso);
+        const failed = markOperationFailed(
+          deps.db,
+          row.id,
+          "operation_failed",
+          error.message,
+          nowIso,
+        );
         deps.hub.notify(row.id);
+        if (failed === 1) {
+          const failedRow = getOperationForExclave(deps.db, exclaveId, row.id);
+          if (failedRow !== undefined) emitOperationUpdated(deps, failedRow);
+        }
       }
       throw error;
     }
@@ -474,6 +574,10 @@ export async function handleOperationsClaim(
   const consumed = getOperationForExclave(deps.db, exclaveId, row.id) ?? row;
   try {
     const result = await materializer.materialize({ ...ctx, operation: consumed });
+    // The materializer may have written projection data (e.g. the sudo
+    // jti/grant expiry); re-read so the admin event projects the final state.
+    const finalized = getOperationForExclave(deps.db, exclaveId, row.id) ?? consumed;
+    emitOperationUpdated(deps, finalized);
     return { operationId: row.id, kind: row.kind, ...result };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -486,6 +590,8 @@ export async function handleOperationsClaim(
       message,
       new Date(nowMs(deps)).toISOString(),
     );
+    const stamped = getOperationForExclave(deps.db, exclaveId, row.id) ?? consumed;
+    emitOperationUpdated(deps, stamped);
     throw new OperationsError("operation_failed", message, {
       operationId: row.id,
       kind: row.kind,
@@ -521,7 +627,83 @@ export function handleOperationsCancel(
   }
   deps.hub.notify(row.id);
   const updated = getOperationForExclave(deps.db, exclaveId, row.id) ?? row;
+  emitOperationUpdated(deps, updated);
   return rowToSnapshot(updated);
+}
+
+// --- the human decision (0.10.0 PR 2 admin approvals) ------------------------------------------------
+
+/**
+ * `decideOperation`: the atomic human decision of an approval-gated
+ * operation (final review C5). `approve` moves `waiting_human → ready` and
+ * resets `expires_at` to now + claimTtlMs IN THE SAME guarded statement
+ * (`WHERE status = 'waiting_human' AND expires_at > now`), so approving near
+ * the end of the wait window still leaves the client a full claim TTL and a
+ * race with the expiry sweeper can never resurrect an expired row. `deny`
+ * moves `waiting_human → denied` under the same guard. `changes === 1` is
+ * the single winner; anything else answers `operation_conflict` with the
+ * current status (the admin REST maps it to 409). Unknown id → `not_found`.
+ *
+ * The admin surface is unscoped by exclave (the admin role sees the whole
+ * fleet); the exclave wire never reaches this function.
+ */
+export function decideOperation(
+  deps: OperationsServiceDeps,
+  input: DecideOperationInput,
+): OperationRow {
+  const existing = getOperationById(deps.db, input.operationId);
+  if (existing === undefined) {
+    throw new OperationsError("not_found", "Operation not found.", {
+      reason: "operation",
+      operationId: input.operationId,
+    });
+  }
+  // Lazy expiry first: a row past its expires_at answers the conflict with
+  // its honest terminal status (expired), not a stale waiting_human. This is
+  // a non-transactional path, so the transition wakes waiters and broadcasts
+  // operation.updated immediately (S1).
+  const expired = lazyExpire(deps, existing);
+  if (expired.transitioned) afterLazyExpiry(deps, expired.row);
+  const current = expired.row;
+
+  const now = nowMs(deps);
+  const nowIso = new Date(now).toISOString();
+  const note = input.note ?? null;
+  const changed =
+    input.decision === "approve"
+      ? approveOperationAtomic(
+          deps.db,
+          input.operationId,
+          {
+            actor: input.actor,
+            note,
+            decidedAt: nowIso,
+            expiresAt: new Date(now + OPERATION_LIMITS.claimTtlMs).toISOString(),
+          },
+          nowIso,
+        )
+      : denyOperationAtomic(
+          deps.db,
+          input.operationId,
+          { actor: input.actor, note, decidedAt: nowIso },
+          nowIso,
+        );
+
+  if (changed !== 1) {
+    // Lost the race (already decided, cancelled, expired or swept): answer
+    // the conflict with the current committed status.
+    const latest = getOperationById(deps.db, input.operationId) ?? current;
+    throw new OperationsError(
+      "operation_conflict",
+      `Operation is no longer waiting for a decision (${latest.status}).`,
+      { operationId: latest.id, status: latest.status },
+    );
+  }
+
+  deps.hub.notify(input.operationId);
+  const updated = getOperationById(deps.db, input.operationId) ?? current;
+  emitOperationUpdated(deps, updated);
+  return updated;
 }
 
 // --- cascades (revocation, expiry sweep, retention) ------------------------------------------
@@ -541,6 +723,10 @@ export function revokeExclaveOperations(deps: OperationsServiceDeps, exclaveId: 
   // Post-commit wake: the rows are durable now, so a woken waiter re-reads
   // the revoked state, never a half-applied cascade.
   deps.hub.notifyAll(ids);
+  for (const id of ids) {
+    const row = getOperationById(deps.db, id);
+    if (row !== undefined) emitOperationUpdated(deps, row);
+  }
   return ids;
 }
 
@@ -555,6 +741,10 @@ export function expireDueOperations(deps: OperationsServiceDeps): number {
     ids = expireDueOperationsRepo(deps.db, nowIso);
   })();
   deps.hub.notifyAll(ids);
+  for (const id of ids) {
+    const row = getOperationById(deps.db, id);
+    if (row !== undefined) emitOperationUpdated(deps, row);
+  }
   return ids.length;
 }
 

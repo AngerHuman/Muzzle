@@ -7,9 +7,11 @@
 
 export { createOperationsOpsHandler } from "./ops";
 export {
+  approveOperationAtomic,
   computeOperationRequestHash,
   countActiveOperationsForExclave,
   countActiveOperationsGlobal,
+  denyOperationAtomic,
   expireDueOperations as expireDueOperationsRepo,
   findOperationByIdempotency,
   getOperationById,
@@ -19,6 +21,9 @@ export {
 } from "./repository";
 export {
   createOperation,
+  decideOperation,
+  emitOperationCreated,
+  emitOperationUpdated,
   expireDueOperations,
   handleOperationsCancel,
   handleOperationsClaim,
@@ -31,7 +36,9 @@ export {
 export {
   type CreateOperationInput,
   type CreateOperationOutcome,
+  type DecideOperationInput,
   type NewOperationRow,
+  type OperationDecision,
   type OperationMaterializer,
   type OperationMaterializerContext,
   OperationMaterializerRegistry,

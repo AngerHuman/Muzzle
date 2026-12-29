@@ -65,9 +65,12 @@ const SUDO_PARAMS: SudoRequestParams = {
   reason: "restart nginx after the deploy",
 };
 
+const OPERATION_ID = `op_${"0123456789abcdef".repeat(3)}`;
+
 const APPROVED_RESULT: SudoRequestResult = {
   status: "approved",
-  requestId: "sr_1",
+  operationId: OPERATION_ID,
+  requestId: OPERATION_ID,
   grant: { payloadB64: "grant-payload", sigB64: "grant-sig" },
   timeoutMs: 30_000,
   grantExpiresAt: "2026-12-12T00:00:30.000Z",
@@ -84,7 +87,6 @@ class FakeExclaveSession implements ExclaveSession {
     "secrets.get",
     "secrets.inject",
     "sudo.request",
-    "sudo.status",
     "sudo.report",
   ];
   advertisedLimits: ExclaveLimits = { maxOpFrameBytes: 131_072, maxConcurrentOps: 4 };
@@ -171,20 +173,38 @@ describe("TcpApi sudo ops", () => {
     expect(await pending).toEqual(APPROVED_RESULT);
   });
 
-  test("sudoRequest returns the pending branch verbatim", async () => {
+  test("sudoRequest returns the waiting_human branch verbatim", async () => {
     const session = new FakeExclaveSession();
     const api = new TcpApi(CONFIG, session);
 
     const pending = api.sudoRequest(SUDO_PARAMS, "idem-1");
     const op = session.lastOp();
-    const pendingResult: SudoRequestResult = {
-      status: "pending",
-      requestId: "sr_1",
+    const waitingResult: SudoRequestResult = {
+      status: "waiting_human",
+      operationId: OPERATION_ID,
       expiresAt: "2026-12-12T00:01:00.000Z",
+      summary: "Run systemctl restart nginx as root",
     };
-    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: pendingResult }));
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: waitingResult }));
 
-    expect(await pending).toEqual(pendingResult);
+    expect(await pending).toEqual(waitingResult);
+  });
+
+  test("sudoRequest rejects a malformed waiting_human branch", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.sudoRequest(SUDO_PARAMS, "idem-1");
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { status: "waiting_human", operationId: OPERATION_ID, expiresAt: 42 },
+      }),
+    );
+
+    await expect(pending).rejects.toThrow("muzzle: sudo.request returned a malformed result");
   });
 
   test("sudoEnabled mirrors the session's READY flag", () => {
@@ -256,68 +276,6 @@ describe("TcpApi sudo ops", () => {
     );
 
     await expect(pending).rejects.toThrow("muzzle: sudo.request returned a malformed result");
-  });
-
-  test("sudoStatus sends { requestId } and parses the result", async () => {
-    const session = new FakeExclaveSession();
-    const api = new TcpApi(CONFIG, session);
-
-    const pending = api.sudoStatus("sr_1");
-    const op = session.lastOp();
-    expect(op.method).toBe("sudo.status");
-    expect(op.params).toEqual({ requestId: "sr_1" });
-    expect(op.idempotencyKey).toBeUndefined();
-
-    session.emitAnswer(
-      OpResult.build({
-        opId: op.opId,
-        durationMs: 1,
-        result: {
-          requestId: "sr_1",
-          status: "approved",
-          grant: { payloadB64: "grant-payload", sigB64: "grant-sig" },
-          timeoutMs: 30_000,
-          grantExpiresAt: "2026-12-12T00:00:30.000Z",
-          expiresAt: null,
-          reported: false,
-        },
-      }),
-    );
-
-    expect(await pending).toEqual({
-      requestId: "sr_1",
-      status: "approved",
-      grant: { payloadB64: "grant-payload", sigB64: "grant-sig" },
-      timeoutMs: 30_000,
-      grantExpiresAt: "2026-12-12T00:00:30.000Z",
-      expiresAt: null,
-      reported: false,
-    });
-  });
-
-  test("sudoStatus rejects a result with an unknown status", async () => {
-    const session = new FakeExclaveSession();
-    const api = new TcpApi(CONFIG, session);
-
-    const pending = api.sudoStatus("sr_1");
-    const op = session.lastOp();
-    session.emitAnswer(
-      OpResult.build({
-        opId: op.opId,
-        durationMs: 1,
-        result: {
-          requestId: "sr_1",
-          status: "maybe",
-          grant: null,
-          timeoutMs: null,
-          grantExpiresAt: null,
-          expiresAt: null,
-          reported: false,
-        },
-      }),
-    );
-
-    await expect(pending).rejects.toThrow("muzzle: sudo.status returned a malformed result");
   });
 
   test("sudoReport sends the audit params and resolves void", async () => {
@@ -654,6 +612,99 @@ describe("TcpApi secrets.inject (env map)", () => {
       values: { username: "alice", password: "pw" },
       sensitiveFields: [],
     });
+  });
+});
+
+describe("TcpApi secrets approval branches (0.10.0 PR 2)", () => {
+  const WAITING_RESULT = {
+    status: "waiting_human",
+    operationId: OPERATION_ID,
+    expiresAt: "2026-12-12T00:05:00.000Z",
+    summary: "Reveal the site_login password",
+  } as const;
+
+  test("secrets.get attaches a fresh per-call idempotencyKey", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const first = api.get("my_token");
+    const firstOp = session.lastOp();
+    expect(firstOp.method).toBe("secrets.get");
+    expect(firstOp.idempotencyKey).toMatch(/^get_[0-9a-f-]{36}$/);
+    session.emitAnswer(
+      OpResult.build({ opId: firstOp.opId, durationMs: 1, result: { value: "s3cr3t" } }),
+    );
+    await expect(first).resolves.toBe("s3cr3t");
+
+    // A second call carries a DIFFERENT fresh key (never a reused one).
+    const second = api.get("my_token");
+    const secondOp = session.lastOp();
+    expect(secondOp.idempotencyKey).toMatch(/^get_[0-9a-f-]{36}$/);
+    expect(secondOp.idempotencyKey).not.toBe(firstOp.idempotencyKey);
+    session.emitAnswer(
+      OpResult.build({ opId: secondOp.opId, durationMs: 1, result: { value: "s3cr3t" } }),
+    );
+    await expect(second).resolves.toBe("s3cr3t");
+  });
+
+  test("secrets.get answers the waiting_human branch verbatim (metadata only)", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.get("site_login", "password");
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: WAITING_RESULT }));
+
+    expect(await pending).toEqual(WAITING_RESULT);
+  });
+
+  test("secrets.get rejects a malformed waiting_human branch", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.get("site_login");
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { status: "waiting_human", operationId: OPERATION_ID, expiresAt: null },
+      }),
+    );
+
+    await expect(pending).rejects.toThrow("muzzle: secrets.get returned a malformed result");
+  });
+
+  test("secrets.inject attaches a fresh per-call idempotencyKey", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInject("site_login", { SITE_PASS: "password" }, "sh");
+    const op = session.lastOp();
+    expect(op.method).toBe("secrets.inject");
+    expect(op.idempotencyKey).toMatch(/^inject_[0-9a-f-]{36}$/);
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { values: { password: "pw" }, sensitiveFields: ["password"] },
+      }),
+    );
+    await expect(pending).resolves.toEqual({
+      values: { password: "pw" },
+      sensitiveFields: ["password"],
+    });
+  });
+
+  test("secrets.inject answers the waiting_human branch verbatim (metadata only)", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInject("site_login", { SITE_PASS: "password" }, "sh");
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: WAITING_RESULT }));
+
+    expect(await pending).toEqual(WAITING_RESULT);
   });
 });
 

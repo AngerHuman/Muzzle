@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
 import { MAX_OP_ID } from "@muzzle/wire";
 import { loadConfig } from "./config";
 import type {
@@ -11,7 +12,14 @@ import type {
   OpOutcome,
   OpsPeer,
 } from "./ops";
-import { buildOpsLimits, composeExclaveOps, ordinaryAuditRow, parseOpId } from "./ops";
+import {
+  buildOpsLimits,
+  composeExclaveOps,
+  OpsIdempotencyKeyError,
+  ordinaryAuditRow,
+  parseOpId,
+  readOpIdempotencyKey,
+} from "./ops";
 
 /**
  * `composeExclaveOps`: the capability union, method dispatch to the right
@@ -474,5 +482,41 @@ describe("ordinaryAuditRow", () => {
       errorCode: "bad_request",
     });
     expect(row.durationMs).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("readOpIdempotencyKey (review S5: DTO-validated, no handwritten checks)", () => {
+  test("an absent key reads as null", () => {
+    expect(readOpIdempotencyKey({})).toBeNull();
+    expect(readOpIdempotencyKey({ idempotencyKey: undefined })).toBeNull();
+  });
+
+  test("a blank or whitespace-only key reads as null (never the shared replay bucket)", () => {
+    expect(readOpIdempotencyKey({ idempotencyKey: "" })).toBeNull();
+    expect(readOpIdempotencyKey({ idempotencyKey: "   " })).toBeNull();
+    expect(readOpIdempotencyKey({ idempotencyKey: "\t\n" })).toBeNull();
+  });
+
+  test("a present key is returned verbatim, up to the bound", () => {
+    expect(readOpIdempotencyKey({ idempotencyKey: "idem-1" })).toBe("idem-1");
+    const atBound = "k".repeat(OPERATION_LIMITS.maxIdempotencyKeyLength);
+    expect(readOpIdempotencyKey({ idempotencyKey: atBound })).toBe(atBound);
+  });
+
+  test("a non-string key throws OpsIdempotencyKeyError", () => {
+    for (const bad of [42, true, null, ["idem-1"], { key: "idem-1" }]) {
+      expect(() => readOpIdempotencyKey({ idempotencyKey: bad })).toThrow(OpsIdempotencyKeyError);
+    }
+  });
+
+  test("an over-long key throws OpsIdempotencyKeyError", () => {
+    const tooLong = "k".repeat(OPERATION_LIMITS.maxIdempotencyKeyLength + 1);
+    expect(() => readOpIdempotencyKey({ idempotencyKey: tooLong })).toThrow(OpsIdempotencyKeyError);
+  });
+
+  test("hub-internal frame fields next to the key are ignored (non-strict options)", () => {
+    expect(
+      readOpIdempotencyKey({ idempotencyKey: "idem-1", signal: true, deadlineMs: 5_000 }),
+    ).toBe("idem-1");
   });
 });

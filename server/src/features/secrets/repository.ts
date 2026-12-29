@@ -11,7 +11,7 @@ import type {
 
 const SECRET_SELECT = `
   SELECT s.id, s.key, s.type, sv.data AS data, s.plain, s.inject, s.rest,
-         s.allowed_domains, s.allowed_bins, s.note, s.created_at, s.updated_at
+         s.require_approval, s.allowed_domains, s.allowed_bins, s.note, s.created_at, s.updated_at
   FROM secrets s
   LEFT JOIN secret_values sv ON sv.secret_id = s.id
 `;
@@ -91,6 +91,12 @@ export interface PolicyCreateInput {
   allowedDomains: string[];
   allowedBins: string[];
   note: string;
+  /**
+   * Approval gating for plain/inject access (PR 2). Optional so existing
+   * callers (external-source imports, seeds) keep the default: absent means
+   * false, the column default.
+   */
+  requireApproval?: boolean;
 }
 
 export interface PolicyPatchInput {
@@ -99,12 +105,13 @@ export interface PolicyPatchInput {
   allowedDomains?: string[];
   allowedBins?: string[];
   note?: string;
+  requireApproval?: boolean;
 }
 
 /**
  * The shared policy-column assignments both update paths build (key, modes
- * merged over the row's current flags, allowed_domains, allowed_bins, note) —
- * ONE builder so the two UPDATE statements cannot drift. Returns the
+ * merged over the row's current flags, allowed_domains, allowed_bins, note,
+ * require_approval) — ONE builder so the two UPDATE statements cannot drift. Returns the
  * `col = ?` fragments and their values in order; the caller appends its own
  * columns (type, updated_at) and the `WHERE id = ?`.
  */
@@ -136,6 +143,10 @@ function policyAssignments(
     columns.push("note = ?");
     values.push(patch.note);
   }
+  if (patch.requireApproval !== undefined) {
+    columns.push("require_approval = ?");
+    values.push(patch.requireApproval ? 1 : 0);
+  }
   return { columns, values };
 }
 
@@ -146,8 +157,8 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
 
   db.query(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, plain, inject, rest, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.key,
@@ -155,6 +166,7 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
     input.modes.plain ? 1 : 0,
     input.modes.inject ? 1 : 0,
     input.modes.rest ? 1 : 0,
+    input.requireApproval === true ? 1 : 0,
     JSON.stringify(input.allowedDomains),
     JSON.stringify(input.allowedBins),
     input.note,
@@ -204,8 +216,8 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
   db.transaction(() => {
     db.query(
       `INSERT INTO secrets
-        (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, key, type, plain, inject, rest, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.key,
@@ -213,6 +225,7 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
       input.modes.plain ? 1 : 0,
       input.modes.inject ? 1 : 0,
       input.modes.rest ? 1 : 0,
+      input.requireApproval ? 1 : 0,
       JSON.stringify(input.allowedDomains),
       JSON.stringify(input.allowedBins),
       input.note,

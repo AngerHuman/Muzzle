@@ -13,13 +13,13 @@ import type {
   OperationsGetResult,
   OperationsWaitResult,
 } from "@muzzle/protocol/operations";
-import type { SecretSummaryList } from "@muzzle/protocol/secrets";
+import type { SecretSummaryList, SecretsGetResult } from "@muzzle/protocol/secrets";
+import { isWaitingHumanResult } from "@muzzle/protocol/secrets";
 import type {
   SudoReportParams,
   SudoRequestParams,
   SudoRequestResult,
   SudoRevokeEventPayload,
-  SudoStatusResult,
 } from "@muzzle/protocol/sudo";
 import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
 import { FIELD_MAX_LENGTH, FIELD_RE } from "@muzzle/protocol/vocabulary";
@@ -34,7 +34,11 @@ import type { Config } from "../config";
  */
 export type { LoginUri, SecretSummary, SecretSummaryList } from "@muzzle/protocol/secrets";
 
-export { FIELD_MAX_LENGTH, FIELD_RE };
+/** The approval-gated branch of a secrets answer (0.10.0 PR 2). */
+export type WaitingHumanResult = Extract<SecretsGetResult, { status: "waiting_human" }>;
+
+/** Re-exported so the tools branch on the waiting_human answer from one import site. */
+export { FIELD_MAX_LENGTH, FIELD_RE, isWaitingHumanResult };
 
 export const FIELD_MESSAGE = `muzzle: field must be 1–${FIELD_MAX_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
@@ -398,9 +402,11 @@ export interface BrowserProfilesListResult {
 
 /**
  * A transport-level failure (session down, op timeout, send failure, session
- * lost). `SudoExecTool` recovers only these through `sudo.status`; verdict
- * errors (`sudo_disabled`, `grant_expired`) stay plain `Error`s. The class is
- * the contract — never match message text.
+ * lost). Verdict errors (`sudo_disabled`, `grant_expired`) stay plain
+ * `Error`s. The class is the contract — never match message text. Since
+ * 0.10.0 PR 2 there is no recovery read for a lost sudo grant (the grant is
+ * one-shot and minted only at claim time): a transport failure on the
+ * request path fails closed instead of recovering.
  */
 export class ApiTransportError extends Error {
   constructor(
@@ -480,7 +486,13 @@ export interface UpdateTransport {
 }
 
 export abstract class Api {
-  abstract get(key: string, field?: string): Promise<string>;
+  /**
+   * `secrets.get`: the sync fast-path answers the bare value; when the secret
+   * row carries `require_approval = 1` the Hub instead creates a
+   * `secret.plain` operation and answers the waiting_human branch — the value
+   * is revealed only at `operations.claim` (0.10.0 PR 2).
+   */
+  abstract get(key: string, field?: string): Promise<string | WaitingHumanResult>;
 
   abstract list(paging?: SecretListPaging): Promise<SecretSummaryList>;
 
@@ -488,14 +500,15 @@ export abstract class Api {
    * The one inject call: `env` maps each environment variable name to the
    * secret field it carries (e.g. `{ USER: "username", PASS: "password" }`;
    * `text`/`note` secrets use `{ TOKEN: "value" }`). One atomic Hub op reveals
-   * every mapped field of one secret, or nothing at all.
+   * every mapped field of one secret, or nothing at all. Approval-gated
+   * secrets answer the waiting_human branch instead (0.10.0 PR 2).
    */
   abstract getForInject(
     key: string,
     env: Record<string, string>,
     command: string,
     args?: string[],
-  ): Promise<InjectResult>;
+  ): Promise<InjectResult | WaitingHumanResult>;
 
   // --- browser (navigator) ops -------------------------------------------------
   //
@@ -616,14 +629,16 @@ export abstract class Api {
 
   // --- sudo gate (Phase 3) ---------------------------------------------------
 
-  /** The `sudo.request` op: `idempotencyKey` dedupes a retry of the same row. */
+  /**
+   * The `sudo.request` op: `idempotencyKey` dedupes a retry of the same row.
+   * The answer is the PR 2 union: the sync `approved` branch carries the
+   * one-shot grant, the `waiting_human` branch carries the operation id the
+   * caller waits on through the operations plane.
+   */
   abstract sudoRequest(
     params: SudoRequestParams,
     idempotencyKey: string,
   ): Promise<SudoRequestResult>;
-
-  /** The `sudo.status` op: recovery read of one request (same grant, no re-mint). */
-  abstract sudoStatus(requestId: string): Promise<SudoStatusResult>;
 
   /** The `sudo.report` op: the audit half of the request lifecycle. */
   abstract sudoReport(params: SudoReportParams): Promise<void>;

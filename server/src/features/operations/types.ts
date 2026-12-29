@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { AdminEvent, AdminOperationProjection } from "@muzzle/protocol/admin";
 import type {
   OperationErrorCode,
   OperationKind,
@@ -137,6 +138,11 @@ export class OperationMaterializerRegistry {
  * the server config, the in-process waiter hub (supersede-previous single
  * slot per operationId), the materializer registry, and an injectable clock
  * (tests drive expiry with a fake clock; production defaults to Date.now).
+ *
+ * 0.10.0 PR 2 adds the admin event plane: `adminEvents` + `projectOperation`
+ * turn the service's state transitions into bounded value-free
+ * `operation.updated` admin events. Both are optional — a deps bag without
+ * them emits nothing (PR 1 tests, headless uses).
  */
 export interface OperationsServiceDeps {
   db: Database;
@@ -145,6 +151,10 @@ export interface OperationsServiceDeps {
   materializers?: OperationMaterializerRegistry;
   /** Injectable clock in epoch ms; defaults to Date.now. */
   now?: () => number;
+  /** The admin event sink; transitions broadcast through it when set. */
+  adminEvents?: { broadcast(event: AdminEvent): void };
+  /** The bounded value-free admin projection of one row (PR 2 approvals feature). */
+  projectOperation?: (row: OperationRow) => AdminOperationProjection;
 }
 
 /** The validated input of `createOperation` (the adapter-facing creation seam). */
@@ -164,12 +174,33 @@ export interface CreateOperationInput {
   summary: string;
   /** Sanitized non-secret metadata only — never payloads, secrets or grants. */
   details?: Record<string, unknown>;
-  /** The initial status: "pending" (sync fast-path) or "waiting_human". */
-  initialStatus?: "pending" | "waiting_human";
+  /**
+   * The policy evaluator's `policyMeta` (0.10.0 PR 2 review S2), persisted to
+   * `operations.policy_meta_json`. NULL for the static 0.10.0 evaluator — the
+   * column is the reserved hook for a future risk-scoring evaluator.
+   */
+  policyMeta?: Record<string, unknown> | null;
+  /**
+   * The initial status: "pending" (sync fast-path), "waiting_human"
+   * (approval-gated) or "consumed" (0.10.0 PR 2 sync `always` sudo: the
+   * operation is born terminal, grant minted and returned in the same
+   * request). A "consumed" insert never holds an active-quota slot.
+   */
+  initialStatus?: "pending" | "waiting_human" | "consumed";
   /** Wait TTL in ms; defaults to OPERATION_LIMITS.defaultWaitTtlMs, clamped to its bounds. */
   waitTtlMs?: number;
   decisionActor?: string | null;
   decisionNote?: string | null;
+  /** The consume timestamp for a "consumed" initial status; defaults to now. */
+  consumedAt?: string | null;
+  /**
+   * Runs INSIDE the creation transaction, after the operations row is
+   * inserted and re-read (0.10.0 PR 2): the adapter writes its projection
+   * rows here (e.g. the sudo_executions row) so the operation and its
+   * projection are born in one transaction. Throws roll the whole creation
+   * back.
+   */
+  afterInsert?(operation: OperationRow): void;
 }
 
 /** The outcome of `createOperation`: the row plus whether it was just minted. */
@@ -177,6 +208,19 @@ export interface CreateOperationOutcome {
   operation: OperationRow;
   /** False when an idempotent replay returned the existing active row. */
   created: boolean;
+}
+
+/** The human decision of `decideOperation` (0.10.0 PR 2 admin approvals). */
+export type OperationDecision = "approve" | "deny";
+
+/** The validated input of `decideOperation`. */
+export interface DecideOperationInput {
+  operationId: string;
+  decision: OperationDecision;
+  /** The decision actor (e.g. the admin user name); stored as decision_actor. */
+  actor: string;
+  /** The optional human note; stored as decision_note. */
+  note?: string | null;
 }
 
 /** Re-exported so feature consumers read the snapshot shape from one place. */

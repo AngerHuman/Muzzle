@@ -1,9 +1,14 @@
+import { isRecord } from "@muzzle/protocol/guards";
 import {
   OPERATION_ID_RE,
   OPERATION_LIMITS,
   type OperationClaimResult,
   type OperationSnapshot,
+  type SecretInjectClaimResult,
+  type SecretPlainClaimResult,
+  type SudoExecClaimResult,
 } from "@muzzle/protocol/operations";
+import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import {
   type CompileOptions,
   IsInt,
@@ -81,12 +86,16 @@ export class CancelOperationInputDto extends Validator {
 export interface OperationContinuationContext {
   operationId: string;
   snapshot: OperationSnapshot;
+  /** The tool call's AbortSignal (MCP cancellation), when one was provided. */
+  signal?: AbortSignal;
 }
 
 /** What a continuation sees after the claim. */
 export interface OperationClaimContext {
   operationId: string;
   claim: OperationClaimResult;
+  /** The tool call's AbortSignal (MCP cancellation), when one was provided. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -99,8 +108,12 @@ export interface OperationClaimContext {
  * - `beforeClaim` runs BEFORE `operations.claim`; throwing fails the tool
  *   call closed pre-claim (e.g. `continuation_lost` when the local
  *   continuation state is gone after a client restart).
- * - `afterClaim` runs AFTER the successful claim; its result rides in the
- *   tool answer next to the claim.
+ * - `afterClaim` runs AFTER the successful claim and MUST produce the
+ *   sanitized tool answer. The raw claim NEVER rides an MCP tool result
+ *   (0.10.0 PR 2 review B1): it carries secret values / the signed grant
+ *   envelope for the capability kinds, so a continuation without
+ *   `afterClaim` fails closed WITHOUT claiming — the one-shot operation is
+ *   not burned and no raw artifact can leak to the agent.
  */
 export interface OperationContinuation {
   readonly kind: string;
@@ -156,16 +169,41 @@ export interface OperationErrorResult {
   details?: unknown;
 }
 
-/** The claimed answer: the claim result plus the continuation's outcome. */
+/**
+ * The claimed answer: the continuation's SANITIZED outcome only. The raw
+ * claim (secret values, the signed grant envelope) never rides an MCP tool
+ * result (0.10.0 PR 2 review B1) — the continuation consumes it internally.
+ */
 export interface ClaimedOperationResult {
   status: "consumed";
   operationId: string;
   kind: string;
-  claim: OperationClaimResult;
-  continuation?: unknown;
+  continuation: unknown;
 }
 
 const WAIT_HINT = "Call wait_for_operation again with the same operationId to keep waiting.";
+
+/** Races one wire call against the AbortSignal; the listener is always removed. */
+async function raceSignal<T>(
+  call: Promise<T>,
+  signal: AbortSignal | undefined,
+  abortMessage: string,
+): Promise<T> {
+  if (signal === undefined) return call;
+  if (signal.aborted) throw new Error(abortMessage);
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error(abortMessage));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([call, aborted]);
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
 
 /** The suggested re-poll delay, bounded by the operation's own expiry. */
 function retryAfterMs(snapshot: OperationSnapshot, now: number): number {
@@ -187,7 +225,7 @@ function waitingResult(snapshot: OperationSnapshot): WaitingOperationResult {
 }
 
 /** The structured terminal answer (denied/expired/cancelled/revoked/failed). */
-function terminalResult(snapshot: OperationSnapshot): OperationErrorResult {
+export function operationTerminalResult(snapshot: OperationSnapshot): OperationErrorResult {
   return {
     status: "error",
     code: "operation_terminal",
@@ -201,7 +239,7 @@ function terminalResult(snapshot: OperationSnapshot): OperationErrorResult {
 }
 
 /** The structured already-consumed answer — NO artifact is ever re-revealed. */
-function consumedResult(snapshot: OperationSnapshot): OperationErrorResult {
+export function operationConsumedResult(snapshot: OperationSnapshot): OperationErrorResult {
   return {
     status: "error",
     code: "operation_already_consumed",
@@ -231,6 +269,172 @@ function mapOpError(error: unknown, operationId: string): OperationErrorResult {
     };
   }
   throw error;
+}
+
+// --- the short inline approval wait (0.10.0 PR 2 tools) ---------------------------
+
+/** The default total budget of the inline approval wait (about 5 s). */
+export const INLINE_APPROVAL_WAIT_MS = 5_000;
+
+/**
+ * The inline-wait budget override shared by the approval-gated tools.
+ * Production tools use the default; tests pass a short budget (test seam).
+ */
+export interface InlineWaitOptions {
+  inlineWaitMs?: number;
+}
+/** One bounded long-poll slice of the inline wait (aligned to the wire minimum). */
+const INLINE_WAIT_SLICE_MS = 1_000;
+
+/** The classified outcome of a short inline approval wait. */
+export type InlineWaitOutcome =
+  | { outcome: "ready"; snapshot: OperationSnapshot }
+  | { outcome: "still_waiting"; snapshot: OperationSnapshot }
+  | { outcome: "consumed"; snapshot: OperationSnapshot }
+  | { outcome: "terminal"; snapshot: OperationSnapshot };
+
+/** Classifies one snapshot into the inline-wait outcome vocabulary. */
+function classifySnapshot(snapshot: OperationSnapshot): InlineWaitOutcome {
+  if (snapshot.status === "ready") return { outcome: "ready", snapshot };
+  if (snapshot.status === "consumed") return { outcome: "consumed", snapshot };
+  if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
+    return { outcome: "still_waiting", snapshot };
+  }
+  return { outcome: "terminal", snapshot };
+}
+
+/**
+ * The short abortable inline wait of the approval-gated tools (0.10.0 PR 2):
+ * bounded `operations.wait` slices over a total budget (default ~5 s), each
+ * slice raced against the AbortSignal so an MCP cancellation interrupts an
+ * active long-poll promptly. Answers the classified last snapshot — it never
+ * claims (the caller decides) and never invents a result. Domain and
+ * transport errors propagate verbatim.
+ */
+export async function waitInlineForOperation(
+  api: Pick<Api, "operationWait" | "operationGet">,
+  operationId: string,
+  options: { totalMs?: number; signal?: AbortSignal } = {},
+): Promise<InlineWaitOutcome> {
+  const signal = options.signal;
+  const deadline = Date.now() + (options.totalMs ?? INLINE_APPROVAL_WAIT_MS);
+  let lastSnapshot: OperationSnapshot | undefined;
+  for (;;) {
+    if (signal?.aborted === true) {
+      throw new Error("muzzle: operation wait aborted");
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    // Never send a waitMs below the wire minimum: the last partial slice
+    // rounds up to it (the total budget overshoots by under one slice).
+    const sliceMs = Math.min(Math.max(remaining, OPERATION_LIMITS.minWaitMs), INLINE_WAIT_SLICE_MS);
+    const snapshot = await raceSignal(
+      api.operationWait(operationId, sliceMs),
+      signal,
+      "muzzle: operation wait aborted",
+    );
+    lastSnapshot = snapshot;
+    if (snapshot.status !== "pending" && snapshot.status !== "waiting_human") {
+      return classifySnapshot(snapshot);
+    }
+  }
+  // The budget elapsed while the operation was still active: classify the
+  // last slice (or one fresh read when no slice ever ran).
+  const snapshot = lastSnapshot ?? (await api.operationGet(operationId));
+  return classifySnapshot(snapshot);
+}
+
+/** The outcome of a single one-shot claim attempt. */
+export type ClaimOutcome =
+  | { outcome: "claimed"; claim: OperationClaimResult }
+  | { outcome: "error"; result: OperationErrorResult };
+
+/**
+ * One `operations.claim` attempt for the approval-gated tools (0.10.0 PR 2).
+ * The claim is one-shot and NEVER retried: a domain error maps to its
+ * structured answer, a transport failure propagates (fail closed — the
+ * consume may already have applied server-side).
+ */
+export async function claimOperationOnce(
+  api: Pick<Api, "operationClaim">,
+  operationId: string,
+): Promise<ClaimOutcome> {
+  try {
+    return { outcome: "claimed", claim: await api.operationClaim(operationId) };
+  } catch (error) {
+    if (error instanceof ApiOpError) {
+      return { outcome: "error", result: mapOpError(error, operationId) };
+    }
+    throw error;
+  }
+}
+
+// --- claim-result readers (fail-closed on a malformed shape) ------------------------
+//
+// The wire guard (isOperationClaimResult) proves only operationId/kind — the
+// claim union's open member leaves every payload field `unknown`, so each
+// known kind gets a strict reader here instead of a cast.
+
+function malformedClaim(): Error {
+  return new Error("muzzle: operations.claim returned a malformed result");
+}
+
+/** Reads the `sudo.exec` claim payload (the freshly minted one-shot grant). */
+export function readSudoExecClaim(claim: OperationClaimResult): SudoExecClaimResult {
+  if (claim.kind !== "sudo.exec") throw malformedClaim();
+  const record = claim as unknown as Record<string, unknown>;
+  const grant = record.grant;
+  if (
+    typeof record.requestId !== "string" ||
+    !isRecord(grant) ||
+    typeof grant.payloadB64 !== "string" ||
+    typeof grant.sigB64 !== "string" ||
+    !(typeof record.timeoutMs === "number" && record.timeoutMs > 0) ||
+    typeof record.grantExpiresAt !== "string"
+  ) {
+    throw malformedClaim();
+  }
+  // The shape is validated above: pass the original envelope through (no
+  // copy), so callers can compare grants by reference.
+  const envelope = grant as unknown as SudoGrantEnvelope;
+  return {
+    operationId: claim.operationId,
+    kind: "sudo.exec",
+    requestId: record.requestId,
+    grant: envelope,
+    timeoutMs: record.timeoutMs,
+    grantExpiresAt: record.grantExpiresAt,
+  };
+}
+
+/** Reads the `secret.plain` claim payload (the revealed value). */
+export function readSecretPlainClaim(claim: OperationClaimResult): SecretPlainClaimResult {
+  if (claim.kind !== "secret.plain") throw malformedClaim();
+  const value = (claim as unknown as Record<string, unknown>).value;
+  if (typeof value !== "string") throw malformedClaim();
+  return { operationId: claim.operationId, kind: "secret.plain", value };
+}
+
+/** Reads the `secret.inject` claim payload (the revealed field values). */
+export function readSecretInjectClaim(claim: OperationClaimResult): SecretInjectClaimResult {
+  if (claim.kind !== "secret.inject") throw malformedClaim();
+  const record = claim as unknown as Record<string, unknown>;
+  const values = record.values;
+  const sensitiveFields = record.sensitiveFields;
+  if (
+    !isRecord(values) ||
+    !Object.values(values).every((value) => typeof value === "string") ||
+    !Array.isArray(sensitiveFields) ||
+    !sensitiveFields.every((field) => typeof field === "string")
+  ) {
+    throw malformedClaim();
+  }
+  return {
+    operationId: claim.operationId,
+    kind: "secret.inject",
+    values: { ...values } as Record<string, string>,
+    sensitiveFields: [...sensitiveFields],
+  };
 }
 
 // --- the tools ------------------------------------------------------------------------------
@@ -308,12 +512,12 @@ export class WaitForOperationTool extends Tool {
         continue; // still active: loop until the budget elapses
       }
       if (snapshot.status === "ready") {
-        return await this.claimReady(snapshot);
+        return await this.claimReady(snapshot, signal);
       }
       if (snapshot.status === "consumed") {
-        return consumedResult(snapshot);
+        return operationConsumedResult(snapshot);
       }
-      return terminalResult(snapshot);
+      return operationTerminalResult(snapshot);
     }
 
     // The budget elapsed while the operation was still active. Answer the
@@ -332,47 +536,39 @@ export class WaitForOperationTool extends Tool {
     if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
       return waitingResult(snapshot);
     }
-    if (snapshot.status === "ready") return await this.claimReady(snapshot);
-    if (snapshot.status === "consumed") return consumedResult(snapshot);
-    return terminalResult(snapshot);
+    if (snapshot.status === "ready") return await this.claimReady(snapshot, signal);
+    if (snapshot.status === "consumed") return operationConsumedResult(snapshot);
+    return operationTerminalResult(snapshot);
   }
 
   /**
    * One bounded wait slice, raced against the AbortSignal: an abort resolves
    * the race immediately (the in-flight wire op is abandoned, exactly like a
    * transport-level cancellation) and the loop's next iteration throws the
-   * abort error. The listener is always removed in `finally`.
+   * abort error.
    */
   private async waitSlice(
     operationId: string,
     waitMs: number,
     signal?: AbortSignal,
   ): Promise<OperationSnapshot> {
-    if (signal === undefined) {
-      return this.api.operationWait(operationId, waitMs);
-    }
-    if (signal.aborted) {
-      throw new Error("muzzle: wait_for_operation aborted");
-    }
-    let onAbort: (() => void) | undefined;
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(new Error("muzzle: wait_for_operation aborted"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    try {
-      return await Promise.race([this.api.operationWait(operationId, waitMs), aborted]);
-    } finally {
-      if (onAbort !== undefined) {
-        signal.removeEventListener("abort", onAbort);
-      }
-    }
+    return raceSignal(
+      this.api.operationWait(operationId, waitMs),
+      signal,
+      "muzzle: wait_for_operation aborted",
+    );
   }
 
   /**
    * The ready branch: continuation gate (fail closed pre-claim), the one-shot
-   * claim (never auto-retried), then the continuation's afterClaim.
+   * claim (never auto-retried), then the continuation's afterClaim. The raw
+   * claim NEVER rides the tool result (review B1): the continuation consumes
+   * it and its sanitized outcome is the answer. A continuation without
+   * `afterClaim` cannot sanitize the claim, so it fails closed WITHOUT
+   * claiming — no secret value or signed grant can ever reach the agent
+   * through this tool.
    */
-  private async claimReady(snapshot: OperationSnapshot): Promise<unknown> {
+  private async claimReady(snapshot: OperationSnapshot, signal?: AbortSignal): Promise<unknown> {
     const continuation = this.continuations.resolve(snapshot.kind);
     if (continuation === undefined) {
       // Fail closed WITHOUT claiming: the one-shot operation is not burned,
@@ -388,10 +584,30 @@ export class WaitForOperationTool extends Tool {
           "the operation was NOT claimed. Register an adapter or cancel the operation.",
       } satisfies OperationErrorResult;
     }
+    if (continuation.afterClaim === undefined) {
+      // Fail closed WITHOUT claiming: the raw claim carries secret values or
+      // the signed grant envelope for the capability kinds, and a
+      // continuation that cannot produce a sanitized answer must not burn
+      // the one-shot operation or hand the raw artifact to the agent.
+      return {
+        status: "error",
+        code: "operation_unsupported",
+        operationId: snapshot.operationId,
+        kind: snapshot.kind,
+        operationStatus: snapshot.status,
+        message:
+          `The continuation for operation kind "${snapshot.kind}" has no afterClaim hook; ` +
+          "the operation was NOT claimed (the raw claim never rides a tool result).",
+      } satisfies OperationErrorResult;
+    }
 
     if (continuation.beforeClaim !== undefined) {
       try {
-        await continuation.beforeClaim({ operationId: snapshot.operationId, snapshot });
+        await continuation.beforeClaim({
+          operationId: snapshot.operationId,
+          snapshot,
+          ...(signal !== undefined ? { signal } : {}),
+        });
       } catch (error) {
         // Pre-claim failure (e.g. continuation_lost after a client restart):
         // fail closed WITHOUT calling operations.claim.
@@ -418,16 +634,18 @@ export class WaitForOperationTool extends Tool {
       return mapOpError(error, snapshot.operationId);
     }
 
-    const continuationResult =
-      continuation.afterClaim !== undefined
-        ? await continuation.afterClaim({ operationId: snapshot.operationId, claim })
-        : undefined;
+    // The continuation consumes the raw claim internally; only its sanitized
+    // outcome rides the tool result (review B1).
+    const continuationResult = await continuation.afterClaim({
+      operationId: snapshot.operationId,
+      claim,
+      ...(signal !== undefined ? { signal } : {}),
+    });
     return {
       status: "consumed",
       operationId: snapshot.operationId,
       kind: claim.kind,
-      claim,
-      ...(continuationResult !== undefined ? { continuation: continuationResult } : {}),
+      continuation: continuationResult,
     } satisfies ClaimedOperationResult;
   }
 }

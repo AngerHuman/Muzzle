@@ -8,7 +8,19 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
+import { type Api, isWaitingHumanResult } from "../api";
 import { Tool } from ".";
+import {
+  claimOperationOnce,
+  INLINE_APPROVAL_WAIT_MS,
+  type InlineWaitOptions,
+  type OperationContinuation,
+  OperationContinuationError,
+  operationConsumedResult,
+  operationTerminalResult,
+  readSecretInjectClaim,
+  waitInlineForOperation,
+} from "./operations";
 import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 interface InjectInput {
@@ -63,6 +75,54 @@ export class InjectInputDto extends Validator implements InjectInput {
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const TRUNCATION_MARKER = `\n…[output truncated at ${MAX_OUTPUT_BYTES} bytes]`;
 
+// --- the pending-continuation map (0.10.0 PR 2) -----------------------------------
+
+/**
+ * The NON-SECRET continuation context of one approval-gated `secret.inject`
+ * operation: the local spawn params the Hub can never know. Keyed by
+ * operationId, in-memory only, and deliberately value-free — the env map
+ * names secret FIELDS, never values. A missing entry at claim time fails
+ * closed with `continuation_lost` WITHOUT claiming; the spawn params are
+ * never reconstructed from the Hub's details_json.
+ */
+export interface InjectContinuationContext {
+  command: string;
+  args: string[];
+  cwd?: string;
+  /** env var name -> secret field (names only, never values). */
+  env: Record<string, string>;
+}
+
+/** Bounded cap so abandoned operations cannot grow the map without limit. */
+const MAX_PENDING_CONTINUATIONS = 100;
+
+/**
+ * The module-level PendingContinuationMap (0.10.0 PR 2). Exported as the test
+ * seam (clear it between tests); production code goes through the helpers
+ * below and the tool's continuation hooks.
+ */
+export const pendingInjectContinuations = new Map<string, InjectContinuationContext>();
+
+/** Remembers one operation's continuation context (FIFO eviction at the cap). */
+function rememberInjectContinuation(operationId: string, context: InjectContinuationContext): void {
+  // The evicted operation fails closed with continuation_lost at claim time
+  // rather than burning the one-shot claim on reconstructed params.
+  if (pendingInjectContinuations.size >= MAX_PENDING_CONTINUATIONS) {
+    const oldest = pendingInjectContinuations.keys().next().value;
+    if (oldest !== undefined) pendingInjectContinuations.delete(oldest);
+  }
+  pendingInjectContinuations.set(operationId, context);
+}
+
+/** Drops one operation's continuation context (claimed or abandoned). */
+function forgetInjectContinuation(operationId: string): void {
+  pendingInjectContinuations.delete(operationId);
+}
+
+const CONTINUATION_LOST_MESSAGE =
+  "The local continuation context for this operation is gone (client restart or eviction); " +
+  "the operation was NOT claimed. Call inject_secret again to create a fresh request.";
+
 interface CappedOutput {
   text: string;
   truncated: boolean;
@@ -91,19 +151,62 @@ export class InjectSecretTool extends Tool {
     title: "Run command with secret env",
     readOnlyHint: false,
     destructiveHint: false,
+    // 0.10.0 PR 2: an approval-gated secret makes the tool wait for a human
+    // decision and consume a one-shot operation at claim time — repeated
+    // calls are NOT idempotent (each creates its own operation).
     idempotentHint: false,
     openWorldHint: true,
   } as const;
   description =
     "Execute a command with fields of ONE secret injected into environment variables, redacting the sensitive fields from stdout/stderr. " +
     "Args are passed to the process directly — no shell, so $VAR does not expand; " +
-    'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (env names must be identifiers; loader, shell, interpreter and proxy names such as LD_*, PATH or NODE_OPTIONS are refused)';
+    'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (env names must be identifiers; loader, shell, interpreter and proxy names such as LD_*, PATH or NODE_OPTIONS are refused). ' +
+    "If the secret requires human approval, the tool waits briefly for a decision; when none " +
+    "arrives it returns a structured waiting_human result with the operationId — poll " +
+    "wait_for_operation with it to run the command once approved.";
   // The advertised schema is owned by the contract registry (F16); the DTO
   // above remains the validation boundary. The env map stays an open string
   // map by design (see the contract note in schema-contract.ts).
   inputSchema = TOOL_SCHEMA_CONTRACTS.inject_secret.inputSchema;
 
-  async execute(input: unknown) {
+  /** The inline approval-wait budget (default ~5 s; test seam overrides it). */
+  private readonly inlineWaitMs: number;
+
+  constructor(api: Api, options: InlineWaitOptions = {}) {
+    super(api);
+    this.inlineWaitMs = options.inlineWaitMs ?? INLINE_APPROVAL_WAIT_MS;
+  }
+
+  /**
+   * The `secret.inject` continuation registered in the
+   * OperationContinuationRegistry (0.10.0 PR 2): the wait_for_operation ready
+   * path claims the operation and this adapter spawns the command locally
+   * with the revealed values. `beforeClaim` fails closed with
+   * `continuation_lost` WHEN the PendingContinuationMap entry is missing —
+   * the one-shot operation is NOT claimed and the spawn params are never
+   * reconstructed from the Hub's details_json.
+   */
+  readonly continuation: OperationContinuation = {
+    kind: "secret.inject",
+    beforeClaim: async (ctx) => {
+      if (!pendingInjectContinuations.has(ctx.operationId)) {
+        throw new OperationContinuationError("continuation_lost", CONTINUATION_LOST_MESSAGE);
+      }
+    },
+    afterClaim: async (ctx) => {
+      const claim = readSecretInjectClaim(ctx.claim);
+      const context = pendingInjectContinuations.get(ctx.operationId);
+      if (context === undefined) {
+        // beforeClaim guaranteed presence; a race here still fails closed
+        // rather than spawning with reconstructed params.
+        throw new OperationContinuationError("continuation_lost", CONTINUATION_LOST_MESSAGE);
+      }
+      forgetInjectContinuation(ctx.operationId);
+      return await this.spawnWithValues(context, claim.values, claim.sensitiveFields);
+    },
+  };
+
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = InjectInputDto.validate(input);
     if (!validated.ok) throw new Error(validated.issues[0]?.message ?? "Invalid input.");
     const { key, env, command, args = [], cwd } = validated.value;
@@ -111,12 +214,96 @@ export class InjectSecretTool extends Tool {
     // map limit, and nothing is spawned until it answers.
 
     const result = await this.api.getForInject(key, env, command, args);
+    if (isWaitingHumanResult(result)) {
+      // Approval-gated secret (0.10.0 PR 2): remember the NON-SECRET
+      // continuation context keyed by operationId, then a short abortable
+      // inline wait over operations.wait slices.
+      rememberInjectContinuation(result.operationId, {
+        command,
+        args,
+        ...(cwd !== undefined ? { cwd } : {}),
+        env,
+      });
+      const waited = await waitInlineForOperation(this.api, result.operationId, {
+        totalMs: this.inlineWaitMs,
+        signal,
+      });
+      if (waited.outcome === "still_waiting") {
+        // The map entry stays: a later wait_for_operation claims through the
+        // registered continuation above.
+        return {
+          status: "waiting_human",
+          operationId: result.operationId,
+          expiresAt: result.expiresAt,
+          summary: result.summary,
+        };
+      }
+      if (waited.outcome === "consumed" || waited.outcome === "terminal") {
+        // The operation will never be claimed by this client: drop the context.
+        forgetInjectContinuation(result.operationId);
+        return waited.outcome === "consumed"
+          ? operationConsumedResult(waited.snapshot)
+          : operationTerminalResult(waited.snapshot);
+      }
+      // Ready inside the window: claim and spawn seamlessly.
+      return await this.claimAndSpawn(result.operationId);
+    }
+    // Sync fast-path unchanged.
+    return await this.spawnWithValues(
+      { command, args, ...(cwd !== undefined ? { cwd } : {}), env },
+      result.values,
+      result.sensitiveFields,
+    );
+  }
 
+  /**
+   * The claim half of the approval-gated inject flow (0.10.0 PR 2). The
+   * PendingContinuationMap entry MUST exist: a missing entry fails closed
+   * with `continuation_lost` WITHOUT calling operations.claim (the one-shot
+   * operation is not burned).
+   */
+  private async claimAndSpawn(operationId: string): Promise<unknown> {
+    const context = pendingInjectContinuations.get(operationId);
+    if (context === undefined) {
+      return {
+        status: "error",
+        code: "continuation_lost",
+        operationId,
+        message: CONTINUATION_LOST_MESSAGE,
+      };
+    }
+    const claimed = await claimOperationOnce(this.api, operationId);
+    if (claimed.outcome === "error") {
+      // The claim failed (review S4): after a ready snapshot the state
+      // machine only moves ready -> consumed/terminal, so this operation will
+      // never be claimed through this path — drop the context so no dead
+      // entry lingers in the PendingContinuationMap. (A transport failure
+      // propagates from claimOperationOnce instead and keeps the entry: the
+      // consume may not have applied and a retry can still claim.)
+      forgetInjectContinuation(operationId);
+      return claimed.result;
+    }
+    const claim = readSecretInjectClaim(claimed.claim);
+    forgetInjectContinuation(operationId);
+    return await this.spawnWithValues(context, claim.values, claim.sensitiveFields);
+  }
+
+  /**
+   * Spawns the command with the revealed values injected into its environment
+   * and redacts the sensitive ones from the output. `context` carries only
+   * non-secret spawn params (command/args/cwd and the env field mapping).
+   */
+  private async spawnWithValues(
+    context: InjectContinuationContext,
+    values: Record<string, string>,
+    sensitiveFields: string[],
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const { command, args, cwd, env } = context;
     const childEnv: Record<string, string> = {};
     if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
     if (process.env.HOME !== undefined) childEnv.HOME = process.env.HOME;
     for (const [name, field] of Object.entries(env)) {
-      const value = result.values[field];
+      const value = values[field];
       // The Api layer already validated presence; this is a belt-and-braces
       // guard so a custom Api cannot hand `Bun.spawn` an undefined env value.
       if (typeof value !== "string") {
@@ -127,8 +314,8 @@ export class InjectSecretTool extends Tool {
 
     // Redact the Hub-marked sensitive fields only; everything else the agent
     // asked for is there to be read.
-    const sensitive = new Set(result.sensitiveFields);
-    const secretValues = Object.entries(result.values)
+    const sensitive = new Set(sensitiveFields);
+    const secretValues = Object.entries(values)
       .filter(([field]) => sensitive.has(field))
       .map(([, value]) => value);
 

@@ -219,9 +219,6 @@ class MockBrowserApi extends Api {
   sudoRequest(): Promise<never> {
     throw new Error("muzzle: not wired");
   }
-  sudoStatus(): Promise<never> {
-    throw new Error("muzzle: not wired");
-  }
   sudoReport(): Promise<never> {
     throw new Error("muzzle: not wired");
   }

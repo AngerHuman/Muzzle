@@ -26,14 +26,19 @@ export type PostureOs = (typeof POSTURE_OSES)[number];
 
 /**
  * How an exclave decides on a sudo request. `always` auto-approves behind the
- * posture gate; `approve` and `lease` are reserved for the TODO approval flow
- * (the DB CHECK already admits all three, the REST mutations open only
- * `always`).
+ * posture gate (sync grant mint); `approve` routes the request through the
+ * unified operations approval queue (0.10.0 PR 2); `lease` is admitted by the
+ * DB CHECK but stays `policy_not_supported`.
  */
 export const SUDO_POLICIES = ["always", "approve", "lease"] as const;
 export type SudoPolicy = (typeof SUDO_POLICIES)[number];
 
-/** Lifecycle of one row of `sudo_requests`. */
+/**
+ * The legacy sudo audit status vocabulary. Since 0.10.0 PR 2 the audit rows
+ * live in `operations` + `sudo_executions`; `GET /api/sudo/requests` projects
+ * the operation status onto this vocabulary so the console contract is
+ * unchanged (mapping documented in the sudo repository).
+ */
 export const SUDO_REQUEST_STATUSES = [
   "pending",
   "approved",
@@ -125,7 +130,10 @@ export interface ExclavePosture extends ExclaveUpdateState {
 
 /**
  * The signed claim inside a grant envelope. One-shot by `jti`: the server
- * mints it once per approved request and never re-mints on replay or `status`.
+ * mints it once per approved request — at `sudo.request` time for the sync
+ * `always` policy, at `operations.claim` time for the approval-gated path —
+ * and never re-mints on replay. `requestId` carries the Hub-generated
+ * `operationId` (the field name is kept for execd compatibility).
  */
 export interface SudoGrantPayload {
   v: 1;
@@ -178,7 +186,12 @@ export function readGrantJti(grant: SudoGrantEnvelope): string | null {
 
 // --- ops params and results -------------------------------------------------------------
 
-/** The `sudo.request` params; `requestId` doubles as the idempotency key. */
+/**
+ * The `sudo.request` params. `requestId` is DEPRECATED (0.10.0 PR 2): the
+ * operation id is Hub-generated (`op_<48hex>`); without a frame
+ * `idempotencyKey` a legacy `requestId` is treated ONLY as an idempotency
+ * key, never as an `operations.id`.
+ */
 export interface SudoRequestParams {
   command: string;
   execPath: string;
@@ -189,43 +202,28 @@ export interface SudoRequestParams {
   cwd: string;
   reason: string;
   timeoutMs?: number;
+  /** Deprecated: idempotency key only (0.10.0 PR 2); never an operation id. */
   requestId?: string;
 }
 
 /**
- * `sudo.request` answer: the approved branch carries the grant itself (never
- * in an `Event`); the pending branch is the reserve for the TODO `approve`
- * policy.
+ * `sudo.request` answer (0.10.0 PR 2). The approved branch carries the grant
+ * itself (never in an `Event`, never persisted); the waiting_human branch is
+ * the approval-gated path — the grant is minted only at `operations.claim`.
+ * `operationId` is Hub-generated (`op_<48hex>`); `requestId` keeps its wire
+ * name for execd compatibility and always equals `operationId`.
  */
 export type SudoRequestResult =
   | {
       status: "approved";
+      operationId: string;
+      /** === operationId (the execd-compatible field name keeps its wire name). */
       requestId: string;
       grant: SudoGrantEnvelope;
       timeoutMs: number;
       grantExpiresAt: string;
     }
-  | { status: "pending"; requestId: string; expiresAt: string };
-
-/** The `sudo.status` params: one request id, scoped to the calling exclave. */
-export interface SudoStatusParams {
-  requestId: string;
-}
-
-/**
- * The `sudo.status` answer. The grant is present only while it is unexpired
- * and unreported; after `sudo.report` the row says `reported: true` and the
- * grant is gone.
- */
-export interface SudoStatusResult {
-  requestId: string;
-  status: SudoRequestStatus;
-  grant: SudoGrantEnvelope | null;
-  timeoutMs: number | null;
-  grantExpiresAt: string | null;
-  expiresAt: string | null;
-  reported: boolean;
-}
+  | { status: "waiting_human"; operationId: string; expiresAt: string; summary: string };
 
 /** The `sudo.report` params: the audit half of the request lifecycle. */
 export interface SudoReportParams {
@@ -300,10 +298,11 @@ export const LEGACY_SUDO_STATE: ExclaveSudoState = {
 };
 
 /**
- * One row of `sudo_requests` as the audit LIST serves it (F63): the full
- * `args` argv (up to 128 × 1 KiB) is replaced by a bounded preview plus the
- * count, so a page of 200 rows cannot carry megabytes of argv. The full
- * argv rides only the detail read (`SudoRequestRecord`).
+ * One sudo audit row as the admin LIST serves it (F63): the full `args` argv
+ * (up to 128 × 1 KiB) is replaced by a bounded preview plus the count, so a
+ * page of 200 rows cannot carry megabytes of argv. The full argv rides only
+ * the detail read (`SudoRequestRecord`). Since 0.10.0 PR 2 the row is the
+ * `operations` INNER JOIN `sudo_executions` projection.
  */
 export interface SudoRequestListItem {
   id: string;
@@ -336,7 +335,7 @@ export interface SudoRequestListItem {
   reportedAt: string | null;
 }
 
-/** One row of `sudo_requests`: the full audit trail of a sudo request (the detail shape). */
+/** One sudo audit row: the full audit trail of a sudo request (the detail shape). */
 export interface SudoRequestRecord extends SudoRequestListItem {
   args: string[];
 }

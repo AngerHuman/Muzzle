@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
+import type { SudoRequestResult } from "@muzzle/protocol/sudo";
 import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
 import { Api, type InjectResult, type SecretSummaryList } from "../api";
 import { InjectSecretTool } from "./inject";
@@ -130,10 +130,6 @@ class MockApi extends Api {
     throw new Error("muzzle: sudo_not_wired: MockApi does not serve sudo");
   }
 
-  sudoStatus(): Promise<SudoStatusResult> {
-    throw new Error("muzzle: sudo_not_wired: MockApi does not serve sudo");
-  }
-
   sudoReport(): Promise<void> {
     throw new Error("muzzle: sudo_not_wired: MockApi does not serve sudo");
   }
@@ -164,6 +160,18 @@ class MockApi extends Api {
   operationCancel(): Promise<never> {
     throw new Error("muzzle: not wired");
   }
+}
+
+/** The sync inject outcome shape the tests assert on (execute returns a union). */
+interface InjectRunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Runs inject_secret and narrows the sync fast-path outcome for assertions. */
+async function runInject(tool: InjectSecretTool, input: unknown): Promise<InjectRunResult> {
+  return (await tool.execute(input)) as InjectRunResult;
 }
 
 describe("client tools", () => {
@@ -257,7 +265,7 @@ describe("client tools", () => {
 
   test("inject_secret sends the env map and leaves a non-sensitive field readable", async () => {
     const tool = new InjectSecretTool(api);
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "site_login",
       env: { SITE_USER: "username" },
       command: "sh",
@@ -272,7 +280,7 @@ describe("client tools", () => {
 
   test("inject_secret injects a login's username and password and redacts only the password", async () => {
     const tool = new InjectSecretTool(api);
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "site_login",
       env: { SITE_USER: "username", SITE_PASS: "password" },
       command: "sh",
@@ -381,7 +389,7 @@ describe("client tools", () => {
     // the env-name policy, the field names and the map limit. A weird but
     // harmless name reaches getForInject untouched and still gets redacted.
     const tool = new InjectSecretTool(api);
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "my_token",
       env: { WEIRD_name_9: "value" },
       command: "sh",
@@ -405,7 +413,7 @@ describe("client tools", () => {
       }
     }
     const tool = new InjectSecretTool(new ValuesApi());
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "site_login",
       env: { PASS: "password", TOTP: "totp" },
       command: "sh",
@@ -425,7 +433,7 @@ describe("client tools", () => {
       }
     }
     const tool = new InjectSecretTool(new EmptyApi());
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "site_login",
       env: { PASS: "password" },
       command: "sh",
@@ -438,7 +446,7 @@ describe("client tools", () => {
 
   test("inject_secret injects env var and redacts secret from stdout and stderr", async () => {
     const tool = new InjectSecretTool(api);
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "my_token",
       env: { INJECTED_VAL: "value" },
       command: "sh",
@@ -458,7 +466,7 @@ describe("client tools", () => {
 
     try {
       const tool = new InjectSecretTool(api);
-      const result = await tool.execute({
+      const result = await runInject(tool, {
         key: "my_token",
         env: { INJECTED_VAL: "value" },
         command: "sh",
@@ -482,7 +490,7 @@ describe("client tools", () => {
 
   test("inject_secret caps child output at 1 MiB with a marker", async () => {
     const tool = new InjectSecretTool(api);
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "my_token",
       env: { INJECTED_VAL: "value" },
       command: "sh",
@@ -499,7 +507,7 @@ describe("client tools", () => {
     // 1 048 570 bytes of `a`, then the secret, then one byte. The secret starts
     // before the 1 MiB cap and ends after it: redaction must run on the full
     // captured window or the raw value would survive in the truncated output.
-    const result = await tool.execute({
+    const result = await runInject(tool, {
       key: "my_token",
       env: { INJECTED_VAL: "value" },
       command: "sh",

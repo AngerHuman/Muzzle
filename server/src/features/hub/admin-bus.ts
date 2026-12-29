@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { AdminEvent } from "@muzzle/protocol";
+import type { AdminEvent, AdminOperationProjection } from "@muzzle/protocol";
 import { ADMIN_EVENT_MAX_BYTES } from "@muzzle/protocol/admin";
 import { listExclaves } from "../exclaves";
 import { matchesLogFilter, type OpLogRecord } from "../logs";
@@ -13,6 +13,32 @@ import {
 } from "./admin-requests";
 import type { AdminChannel } from "./ports";
 import type { Presence } from "./presence";
+
+/**
+ * The pending-approval queue seam (0.10.0 PR 2): the composition root
+ * injects the approvals feature's bounded projection through this port, so
+ * the hub stays generic — it never imports the approvals feature and never
+ * sees a row, only finished `AdminOperationProjection`s.
+ */
+export interface AdminApprovalsSource {
+  /** The `waiting_human` + `requires_approval = 1` rows, newest first, capped by `limit`. */
+  listPendingApprovals(limit: number): AdminOperationProjection[];
+}
+
+/**
+ * Row cap of the snapshot's `pendingApprovals` (0.10.0 PR 2). The byte budget
+ * below is the real bound; this cap keeps the common case a single cheap
+ * indexed read.
+ */
+export const PENDING_APPROVALS_SNAPSHOT_CAP = 100;
+
+/**
+ * Byte budget of the snapshot's assembled `pendingApprovals` array: half the
+ * admin frame cap, leaving the other half for stats/exclaves/sessions. A
+ * snapshot that cannot fit its queue honestly degrades to a shorter list —
+ * the console re-reads the full queue over `GET /api/approvals` anyway.
+ */
+const PENDING_APPROVALS_MAX_BYTES = Math.floor(ADMIN_EVENT_MAX_BYTES / 2);
 
 /** Per-channel admin bookkeeping: liveness, the resync floor, the log tail. */
 interface AdminState {
@@ -35,6 +61,7 @@ export class AdminBus {
   constructor(
     private readonly db: Database,
     private readonly presence: Presence,
+    private readonly approvals?: AdminApprovalsSource,
   ) {}
 
   subscribe(channel: AdminChannel, reqId?: AdminReqId): void {
@@ -191,9 +218,35 @@ export class AdminBus {
       stats: getStats(this.db, this.presence.connectedExclaveCount()),
       exclaves: listExclaves(this.db, this.presence),
       sessions: listSessions(this.db, { limit: 100 }),
+      // The pending-approval queue rides along when the composition root
+      // wired the approvals source (0.10.0 PR 2); unwired hubs (PR 1 tests,
+      // headless uses) keep the exact legacy snapshot shape.
+      ...(this.approvals === undefined
+        ? {}
+        : { pendingApprovals: this.pendingApprovalsForSnapshot() }),
       ...(reqId === undefined ? {} : { reqId }),
     });
     if (!ok) this.evictChannel(channel);
+  }
+
+  /**
+   * The snapshot's pending-approval queue: the source's bounded projections,
+   * additionally byte-capped so the assembled array stays inside its half of
+   * the admin frame budget (a queue of dense projections must not push the
+   * whole snapshot past what the socket's send window takes whole).
+   */
+  private pendingApprovalsForSnapshot(): AdminOperationProjection[] {
+    const source = this.approvals;
+    if (source === undefined) return [];
+    const kept: AdminOperationProjection[] = [];
+    let bytes = 2; // the surrounding [ ]
+    for (const projection of source.listPendingApprovals(PENDING_APPROVALS_SNAPSHOT_CAP)) {
+      const size = Buffer.byteLength(JSON.stringify(projection), "utf8") + 1; // the comma
+      if (bytes + size > PENDING_APPROVALS_MAX_BYTES) break;
+      kept.push(projection);
+      bytes += size;
+    }
+    return kept;
   }
 
   /**

@@ -3,6 +3,7 @@ import { apiErrorMessage, listLogs, listSudoRequests } from "../api";
 import { useAdminLive } from "../shared/admin-live";
 import { PAUSE_BUFFER_CAP, ROW_FRESH_MS, SUDO_MERGE_DEBOUNCE_MS } from "../shared/limits";
 import {
+  isAdminOperationProjection,
   isOpLogEntry,
   isSudoRequestListItem,
   isSudoRequestsResponse,
@@ -231,14 +232,14 @@ function oldestOpsTsMs(ops: OpLogEntry[] | null): number | null {
  * Live tail: `logs.watch` carries the derived scope (exclave, method,
  * status) and is keyed on the server-scope string, so a search or category
  * change never re-sends it; `logs.entry` rows are gated client-side against
- * the same scope. `sudo.resolved` nudges and live `sudo.request`/`sudo.report`
- * ops schedule a debounced silent first-page merge of the sudo source —
- * `sudo.status` polling cannot change a row, so it schedules nothing. Nudges
- * that arrive during a first-page read are counted and flushed when it
- * settles. The hub only nudges on approval (grant mint); reports ride their
- * live ops, and denials/revocations/expiries of a pending row reach the
- * console on the next nudge or manual refresh — a known server limitation,
- * documented in web/README.md.
+ * the same scope. `operation.created`/`operation.updated` events for
+ * `sudo.exec` operations (0.10.0 PR 2 — they replace the retired
+ * `sudo.resolved` nudge) and live `sudo.request`/`sudo.report` ops schedule
+ * a debounced silent first-page merge of the sudo source. Nudges that arrive
+ * during a first-page read are counted and flushed when it settles. The hub
+ * emits an operation event on every lifecycle transition (create, decide,
+ * claim, cancel, expiry, revoke — the sync `always` mint too), so denials,
+ * revocations and expiries of a pending row reach the console live.
  *
  * Lifecycle folding happens in the derived view: an op is suppressed only
  * while a sudo read has landed and a loaded row positively claims it
@@ -398,8 +399,8 @@ export function useUnifiedLogs(initialFilter: UnifiedFilterState): UnifiedLogs {
   sudoRowsRef.current = sudoRows;
 
   /**
-   * The debounced silent sudo re-read behind `sudo.resolved` nudges and live
-   * `sudo.request`/`sudo.report` ops. It merges rows only — never cursors,
+   * The debounced silent sudo re-read behind `sudo.exec` operation events and
+   * live `sudo.request`/`sudo.report` ops. It merges rows only — never cursors,
    * never loading/paging — and captures (never increments) the generation,
    * so it can neither invalidate nor strand an in-flight baseline or Load
    * older. During a first-page read the nudge is counted and flushed when
@@ -540,7 +541,7 @@ export function useUnifiedLogs(initialFilter: UnifiedFilterState): UnifiedLogs {
       setOpsEntries((current) => mergeOps(current ?? [], [entry]));
       markFresh(opUid(entry.id));
       // Only ops that can create or finish a sudo row schedule the silent
-      // re-read; sudo.status polling cannot change a row.
+      // re-read.
       if (nudgesSudoRow(entry.method)) {
         scheduleSudoMerge();
       }
@@ -630,10 +631,14 @@ export function useUnifiedLogs(initialFilter: UnifiedFilterState): UnifiedLogs {
         applyLiveEntry(event.entry);
         return;
       }
-      if (event.type === "sudo.resolved") {
+      if (event.type === "operation.created" || event.type === "operation.updated") {
+        // 0.10.0 PR 2: operation events replace the retired `sudo.resolved`
+        // nudge; only sudo.exec operations concern the sudo requests feed.
+        if (!isAdminOperationProjection(event.operation)) return;
+        if (event.operation.kind !== "sudo.exec") return;
         if (!scopeRef.current.sudoInScope) return;
         if (pausedRef.current) {
-          bufferNudge(event.id);
+          bufferNudge(event.operation.operationId);
           return;
         }
         scheduleSudoMerge();

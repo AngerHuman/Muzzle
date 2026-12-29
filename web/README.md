@@ -206,11 +206,13 @@ Two surfaces, both driven by the admin REST/WS above (server side:
 - **The history** — `/logs` is one unified chronological feed over both
   sources: `GET /api/logs` (ops) and `GET /api/sudo/requests` (sudo
   lifecycle), merged client-side newest-first with a 2 000-row ceiling.
-  Sudo lifecycle RPCs (`sudo.request`/`sudo.status`/`sudo.report`) fold into
-  the single rich row their `sudo_requests` record owns (positive claim by
+  Sudo lifecycle RPCs (`sudo.request`/`sudo.report`) fold into
+  the single rich row their sudo request record owns (positive claim by
   `requestId`, or exclave + command within ±2 s for a keyless request);
   failed `sudo.request` ops and `sudo.execdDownloadToken` always stay
-  visible. Filters: category pills and instant search refine the loaded rows
+  visible. (0.10.0 PR 2 retired `sudo.status` — the operation lifecycle is
+  read through the operations plane, and `GET /api/sudo/requests` keeps its
+  shape with the status values mapped from the operation statuses.) Filters: category pills and instant search refine the loaded rows
   in place; exclave, method and the outcome routing (pending/denied/revoked/
   expired skip ops and query sudo `status`; ok/err route ops `status`) ride
   the REST reads and the `logs.watch` frame. «Load older» pages both sources
@@ -219,12 +221,13 @@ Two surfaces, both driven by the admin REST/WS above (server side:
   list carries only `argsCount` + `argsPreview` (F63); the inspector drawer
   fetches the full record — including the complete `args` argv — with
   `GET /api/sudo/requests?requestId=<id>` (skipped when the row has no args).
-  Live tail: `logs.entry` rows append in place; `sudo.resolved` nudges and
-  live `sudo.request`/`sudo.report` ops trigger a debounced silent sudo
-  re-read so a row mutates in place. **Known server limitation:** the hub
-  broadcasts `sudo.resolved` only on approval (grant mint) — denials,
-  revocations and expiries of a pending row reach the console on the next
-  nudge or manual Refresh. Pausing the tail (button, `p`, or scrolling past
+  Live tail: `logs.entry` rows append in place; `operation.created`/
+  `operation.updated` events for `sudo.exec` operations (which replace the
+  retired `sudo.resolved` nudge) and live `sudo.request`/`sudo.report` ops
+  trigger a debounced silent sudo re-read so a row mutates in place. The hub
+  emits an operation event on every lifecycle transition (create, decide,
+  claim, cancel, expiry, revoke — the sync `always` mint too), so denials,
+  revocations and expiries of a pending row reach the console live. Pausing the tail (button, `p`, or scrolling past
   ~120px) buffers unique events with an exact count; filters and the
   inspection deep-link live in the URL (`/logs?family=sudo&inspect=sudo:…`).
 

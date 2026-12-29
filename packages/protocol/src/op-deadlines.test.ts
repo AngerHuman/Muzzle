@@ -115,7 +115,6 @@ describe("isRetryableOp", () => {
     for (const method of [
       "secrets.list",
       "secrets.get",
-      "sudo.status",
       "update.check",
       "update.fetch",
       "browser.snapshot",
@@ -160,7 +159,6 @@ describe("isRetryableOp", () => {
     const retryable = [
       "secrets.list",
       "secrets.get",
-      "sudo.status",
       "update.check",
       "update.fetch",
       "browser.snapshot",

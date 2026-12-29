@@ -24,6 +24,8 @@ export interface ValidatedSecretCreate {
   allowedDomains: string[];
   allowedBins: string[];
   note: string;
+  /** Route plain/inject access through the operations approval queue (PR 2). */
+  requireApproval: boolean;
 }
 
 /** Resolved patch handed to the repository: type and data are final. */
@@ -35,6 +37,7 @@ export interface ResolvedSecretPatch {
   allowedDomains?: string[];
   allowedBins?: string[];
   note?: string;
+  requireApproval?: boolean;
 }
 
 /** Row values may predate the enum or come from outside: keep known types, fall back otherwise. */
@@ -135,6 +138,8 @@ export interface SecretPolicyRow {
   plain: number;
   inject: number;
   rest: number;
+  /** 1 routes plain/inject access through the operations approval queue (PR 2). */
+  require_approval: number;
   allowed_domains: string;
   allowed_bins: string;
   note: string;

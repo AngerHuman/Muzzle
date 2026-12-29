@@ -27,6 +27,7 @@ import {
   normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
 import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy";
+import { OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
 import { OPS_METHOD_NAMES, type OpsMethodName } from "@muzzle/protocol/vocabulary";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
@@ -85,6 +86,8 @@ type BrowserErrorCode =
   | "secret_unsupported"
   | "secret_pending"
   | "human_required"
+  | "approval_not_supported"
+  | "approval_required_upgrade_client"
   | "navigator_error"
   | "navigator_unavailable"
   | "navigator_launch_failed"
@@ -917,6 +920,22 @@ function buildMethods(
         field,
       );
       if (!resolution.ok) {
+        // 0.10.0 PR 2 fail-closed guard: an approval-gated secret never
+        // reaches the navigator (resolveBrowserFill refused it before any
+        // provider I/O). Answer the stable machine reason — the attempt is
+        // already audited metadata-only by the ops log (params carry the
+        // secret key, never a value) — and give a peer without the
+        // operations.v1 capability the upgrade code instead.
+        if (
+          resolution.error.code === "approval_not_supported" ||
+          resolution.error.code === "approval_required_upgrade_client"
+        ) {
+          const code =
+            ctx.conn.helloCapabilities?.includes(OPERATIONS_CAPABILITY) === true
+              ? "approval_not_supported"
+              : "approval_required_upgrade_client";
+          return sendErr(ctx.conn, ctx.opId, code, { reason: "browser_approval_pending" });
+        }
         return sendErr(ctx.conn, ctx.opId, resolution.error.code, {
           reason: resolution.error.message,
         });

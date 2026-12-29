@@ -5,12 +5,9 @@
  * (see `isSudoRequestsResponse`) or in the web (a record crossing the wire is
  * checked before it may touch page state).
  */
-import {
-  type ExclaveSudoState,
-  type SudoGrantAlg,
-  type SudoRequestListItem,
-  type SudoRequestStatus,
-} from "./sudo";
+
+import type { OperationStatus } from "./operations";
+import { type ExclaveSudoState, type SudoGrantAlg, type SudoRequestListItem } from "./sudo";
 import type { UpdateStatus } from "./update";
 import {
   type BuildTarget,
@@ -236,6 +233,11 @@ export interface SecretRecord {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  /**
+   * Route plain/inject access through the unified operations approval queue
+   * (0.10.0 PR 2); absent on servers that predate the column (reads as false).
+   */
+  requireApproval?: boolean;
   /** Non-secret annotation (e.g. the host an API key belongs to), plaintext. */
   note: string;
   updatedAt: string;
@@ -405,6 +407,32 @@ export interface AdminStats {
   sessions: { active: number; total: number };
 }
 
+/**
+ * The bounded, value-free projection of one operation on the admin wire
+ * (0.10.0 PR 2). It rides `operation.created` / `operation.updated` events,
+ * the snapshot's `pendingApprovals` and the `GET /api/approvals` list. NO
+ * secrets, grants, revealed values or full CLI argv ever ride here:
+ * `details` is projected per kind (sudo.exec → `{ argsCount, argsPreview }`;
+ * secret.* → metadata keys only; secret.browser → `{ secretKey, expectedHost,
+ * field }`), so one event stays far below `ADMIN_EVENT_MAX_BYTES`.
+ */
+export interface AdminOperationProjection {
+  operationId: string;
+  exclaveId: string;
+  kind: string;
+  status: OperationStatus;
+  requiresApproval: boolean;
+  summary: string;
+  /** Bounded value-free per-kind metadata; absent when the row carries none. */
+  details?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string | null;
+  decisionActor?: string;
+  decisionNote?: string;
+  errorCode?: string;
+}
+
 /** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
 export type AdminEvent =
   | {
@@ -412,6 +440,11 @@ export type AdminEvent =
       stats: AdminStats;
       exclaves: ExclaveRecord[];
       sessions: ExclaveSession[];
+      /**
+       * Pending human approvals (requires_approval = 1 AND status =
+       * 'waiting_human'), bounded value-free projection (0.10.0 PR 2).
+       */
+      pendingApprovals?: AdminOperationProjection[];
       /** Present when this snapshot answers a `resync`. */
       reqId?: AdminReqId;
     }
@@ -435,11 +468,13 @@ export type AdminEvent =
    */
   | { type: "exclave.updated"; exclave: ExclaveRecord }
   /**
-   * Sudo audit nudge (F63): a minimal payload — the console re-reads the
-   * page over REST on this nudge, so the event carries only the id and the
-   * new status, never the (potentially large) audit record.
+   * Unified operations (0.10.0 PR 2): an operation was created (request
+   * received) or transitioned (decide/claim/cancel/expire/revoke; the sync
+   * `always` sudo mint too). Carries the bounded value-free projection —
+   * never secrets, grants or full argv. Replaces the retired `sudo.resolved`.
    */
-  | { type: "sudo.resolved"; id: string; status: SudoRequestStatus }
+  | { type: "operation.created"; operation: AdminOperationProjection }
+  | { type: "operation.updated"; operation: AdminOperationProjection }
   // Secret mutations: the exclaves page ignores them, but they are part of
   // the admin contract (current: server/README.md §8) — the union must stay complete so
   // exhaustiveness checks keep meaning something.
@@ -505,6 +540,19 @@ export interface SudoRevokeResponse {
 export interface SudoRequestsResponse {
   requests: SudoRequestListItem[];
   /** Opaque cursor for the next (older) page; `null` ends the history. */
+  nextBefore: string | null;
+}
+
+/**
+ * The `GET /api/approvals` envelope (0.10.0 PR 2): one page of the approval
+ * queue or history. Items carry the bounded value-free projection; the
+ * single-operation detail read (`GET /api/approvals/:id`) and the decide
+ * answer (`POST /api/approvals/:id/decide`) return the full
+ * `OperationSnapshot` from `@muzzle/protocol/operations`.
+ */
+export interface ApprovalsListResponse {
+  approvals: AdminOperationProjection[];
+  /** Opaque cursor for the next (older) page; `null` ends the list. */
   nextBefore: string | null;
 }
 

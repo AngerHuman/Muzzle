@@ -1,24 +1,32 @@
 import type { Database } from "bun:sqlite";
 import type { SudoPolicy, SudoRequestListItem, SudoRequestRecord } from "@muzzle/protocol";
+import type { OperationStatus } from "@muzzle/protocol/operations";
 import type {
   ExclaveSudoRow,
-  NewSudoRequestRow,
-  SudoRequestRow,
+  NewSudoExecutionRow,
+  SudoExecutionRow,
+  SudoRequestJoinRow,
   SudoRequestsCursor,
 } from "./types";
 
 /**
  * Every SQL statement of the sudo feature (the architecture test confines
- * feature SQL to `repository.ts`). The `exclaves` gate columns and the
- * `sudo_requests` audit table are the only two shapes read or written here;
- * timestamps are injected ISO strings so every transition is deterministic
- * under test, and `sudo_requests` has no foreign key — the audit outlives a
- * hard-deleted exclave, exactly like `ops_log`.
+ * feature SQL to `repository.ts`).
+ *
+ * Since 0.10.0 PR 2 the sudo audit lifecycle lives in TWO tables: the
+ * unified `operations` row (the lifecycle, the human decision, the
+ * idempotency matrix — owned by `features/operations`) and the thin
+ * `sudo_executions` projection (the execution context born with the
+ * operation, the grant telemetry stamped at mint time, the run telemetry
+ * written by `sudo.report`). The signed grant is NEVER stored anywhere. The
+ * `exclaves` gate columns are the third shape read or written here.
+ *
+ * This repository is the one sudo-side writer of `operations` rows: the
+ * gate-close cascade revokes the exclave's still-active `sudo.exec`
+ * operations directly (the operations service owns every other transition).
+ * Timestamps are injected ISO strings so every transition is deterministic
+ * under test.
  */
-
-/** Retention window: `sudo_requests` rows older than 30 days are pruned. */
-export const SUDO_REQUESTS_RETENTION_DAYS = 30;
-const SUDO_REQUESTS_RETENTION_MS = SUDO_REQUESTS_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 // `sudo_allowed_bins` is deliberately not selected: the legacy column stays
 // in the schema but v2 is allow-all, so the gate never reads a bin scope.
@@ -28,13 +36,27 @@ const EXCLAVE_SUDO_SELECT = `
   FROM exclaves
 `;
 
-const SUDO_REQUEST_SELECT = `
-  SELECT id, exclave_id, session_id, idempotency_key, host_id, caller_uid, profile,
-         command, exec_path, binary_sha256, args_json, cwd, reason, status,
-         decision_actor, decided_at, expires_at, timeout_ms, jti, grant_payload_b64,
-         grant_sig_b64, grant_expires_at, exit_code, signal, duration_ms, stdout_bytes,
-         stderr_bytes, truncated, output_sha256, reported_at, created_at
-  FROM sudo_requests
+const SUDO_EXECUTION_SELECT = `
+  SELECT operation_id, host_id, caller_uid, profile, command, exec_path,
+         binary_sha256, args_json, cwd, reason, timeout_ms, jti, grant_expires_at,
+         exit_code, signal, duration_ms, stdout_bytes, stderr_bytes, truncated,
+         output_sha256, reported_at
+  FROM sudo_executions
+`;
+
+/**
+ * The audit projection: `operations` INNER JOIN `sudo_executions`, restricted
+ * to the `sudo.exec` kind. The lifecycle columns come from `operations`; the
+ * execution context and telemetry from `sudo_executions`.
+ */
+const SUDO_REQUEST_JOIN_SELECT = `
+  SELECT o.id, o.exclave_id, o.session_id, o.status AS operation_status, o.created_at,
+         e.host_id, e.caller_uid, e.profile, e.command, e.exec_path, e.binary_sha256,
+         e.args_json, e.cwd, e.reason, e.timeout_ms, e.jti, e.grant_expires_at,
+         e.exit_code, e.signal, e.duration_ms, e.stdout_bytes, e.stderr_bytes,
+         e.truncated, e.output_sha256, e.reported_at
+  FROM operations o
+  INNER JOIN sudo_executions e ON e.operation_id = o.id
 `;
 
 /** The sudo-gate columns of one exclave; undefined when the exclave is gone. */
@@ -85,20 +107,22 @@ export function updateSudoPolicy(db: Database, exclaveId: string, patch: SudoPol
   db.query(`UPDATE exclaves SET ${sets.join(", ")} WHERE id = ?`).run(...values);
 }
 
-/** Persists one minted request row; `args` is stored as a JSON array. */
-export function createSudoRequest(db: Database, row: NewSudoRequestRow): void {
+// --- sudo_executions: the execution context + telemetry projection --------------------
+
+/**
+ * Persists the execution-context row born with its operation (inside the
+ * creation transaction, via the `afterInsert` hook). `jti`/`grantExpiresAt`
+ * are null for an approval-gated operation (the grant is minted only at
+ * claim time) and set for a sync `always` mint.
+ */
+export function insertSudoExecution(db: Database, row: NewSudoExecutionRow): void {
   db.query(
-    `INSERT INTO sudo_requests
-      (id, exclave_id, session_id, idempotency_key, host_id, caller_uid, profile,
-       command, exec_path, binary_sha256, args_json, cwd, reason, status,
-       decision_actor, decided_at, expires_at, timeout_ms, jti, grant_payload_b64,
-       grant_sig_b64, grant_expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO sudo_executions
+      (operation_id, host_id, caller_uid, profile, command, exec_path, binary_sha256,
+       args_json, cwd, reason, timeout_ms, jti, grant_expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    row.id,
-    row.exclaveId,
-    row.sessionId,
-    row.idempotencyKey,
+    row.operationId,
     row.hostId,
     row.callerUid,
     row.profile,
@@ -108,55 +132,63 @@ export function createSudoRequest(db: Database, row: NewSudoRequestRow): void {
     JSON.stringify(row.args),
     row.cwd,
     row.reason,
-    row.status,
-    row.decisionActor,
-    row.decidedAt,
-    row.expiresAt,
     row.timeoutMs,
     row.jti,
-    row.grantPayloadB64,
-    row.grantSigB64,
     row.grantExpiresAt,
-    row.createdAt,
   );
 }
 
-/** The idempotency replay of one exclave's key (`(exclave_id, idempotency_key)` is unique). */
-export function findSudoRequestByIdempotency(
-  db: Database,
-  exclaveId: string,
-  key: string,
-): SudoRequestRow | undefined {
+/** One execution row by its operation id; undefined when the projection is gone. */
+export function getSudoExecution(db: Database, operationId: string): SudoExecutionRow | undefined {
   return (
     (db
-      .query(`${SUDO_REQUEST_SELECT} WHERE exclave_id = ? AND idempotency_key = ?`)
-      .get(exclaveId, key) as SudoRequestRow | null) ?? undefined
-  );
-}
-
-/** One request scoped to its exclave: a foreign or unknown id reads as `undefined`. */
-export function getSudoRequestForExclave(
-  db: Database,
-  exclaveId: string,
-  requestId: string,
-): SudoRequestRow | undefined {
-  return (
-    (db
-      .query(`${SUDO_REQUEST_SELECT} WHERE exclave_id = ? AND id = ?`)
-      .get(exclaveId, requestId) as SudoRequestRow | null) ?? undefined
+      .query(`${SUDO_EXECUTION_SELECT} WHERE operation_id = ?`)
+      .get(operationId) as SudoExecutionRow | null) ?? undefined
   );
 }
 
 /**
- * One request by its global id — `sudo_requests.id` is the PK, so the owning
- * exclave may differ from the caller's. The cross-exclave id-conflict check
- * reads through this: a scoped lookup would miss a foreign row and let the
- * insert collide on the raw PK.
+ * One execution row scoped to its exclave through the operations row: a
+ * foreign or unknown operation id reads as `undefined` (anti-IDOR — the same
+ * answer for both, never a 403 oracle).
  */
-export function getSudoRequestById(db: Database, id: string): SudoRequestRow | undefined {
+export function getSudoExecutionForExclave(
+  db: Database,
+  exclaveId: string,
+  operationId: string,
+): SudoExecutionRow | undefined {
   return (
-    (db.query(`${SUDO_REQUEST_SELECT} WHERE id = ?`).get(id) as SudoRequestRow | null) ?? undefined
+    (db
+      .query(
+        `SELECT e.operation_id, e.host_id, e.caller_uid, e.profile, e.command, e.exec_path,
+                e.binary_sha256, e.args_json, e.cwd, e.reason, e.timeout_ms, e.jti,
+                e.grant_expires_at, e.exit_code, e.signal, e.duration_ms, e.stdout_bytes,
+                e.stderr_bytes, e.truncated, e.output_sha256, e.reported_at
+         FROM sudo_executions e
+         INNER JOIN operations o ON o.id = e.operation_id
+         WHERE e.operation_id = ? AND o.exclave_id = ?`,
+      )
+      .get(operationId, exclaveId) as SudoExecutionRow | null) ?? undefined
   );
+}
+
+/**
+ * Stamps the minted grant's telemetry (`jti` + `grant_expires_at`) onto the
+ * execution row — the ONLY grant material ever persisted (the envelope
+ * itself rides the wire response alone). Runs at `sudo.request` time inside
+ * the creation transaction for the sync `always` policy, and at
+ * `operations.claim` time (post-consume) for the approval-gated path.
+ * Returns the number of rows stamped.
+ */
+export function stampSudoExecutionGrant(
+  db: Database,
+  operationId: string,
+  jti: string,
+  grantExpiresAt: string,
+): number {
+  return db
+    .query(`UPDATE sudo_executions SET jti = ?, grant_expires_at = ? WHERE operation_id = ?`)
+    .run(jti, grantExpiresAt, operationId).changes;
 }
 
 /** The audit half of the request lifecycle, as `sudo.report` delivers it. */
@@ -171,34 +203,35 @@ export interface SudoReport {
 }
 
 /**
- * Records the `sudo.report` audit fields and — in the same statement — wipes
- * the grant blob: a reported run has spent its one-shot grant forever, so the
- * row never carries a usable grant afterwards. The stamp is one-shot at the
- * statement level (`reported_at IS NULL` in the WHERE): a second report
- * matches zero rows instead of overwriting the first audit. When `jti` is
+ * Records the `sudo.report` telemetry on the execution row. The stamp is
+ * one-shot at the statement level (`reported_at IS NULL` in the WHERE): a
+ * second report matches zero rows instead of overwriting the first audit.
+ * The write is scoped to the calling exclave through an EXISTS on the
+ * operations row (unknown and foreign ids match nothing), and when `jti` is
  * given the row must also carry that grant id (a stale report cannot land on
- * a re-minted request). Returns the updated row, or `undefined` for an
- * unknown, foreign, jti-mismatched or already-reported request.
+ * a re-minted grant). Returns the number of rows updated.
  */
-export function recordSudoReportAndScrubGrant(
+export function recordSudoReport(
   db: Database,
   exclaveId: string,
-  requestId: string,
+  operationId: string,
   jti: string | null,
   report: SudoReport,
   now: string,
-): SudoRequestRow | undefined {
+): number {
   const scope =
     jti === null
-      ? "exclave_id = ? AND id = ? AND reported_at IS NULL"
-      : "exclave_id = ? AND id = ? AND jti = ? AND reported_at IS NULL";
-  const scopeValues: string[] = jti === null ? [exclaveId, requestId] : [exclaveId, requestId, jti];
-  const result = db
+      ? `operation_id = ? AND reported_at IS NULL
+         AND EXISTS (SELECT 1 FROM operations WHERE id = operation_id AND exclave_id = ?)`
+      : `operation_id = ? AND jti = ? AND reported_at IS NULL
+         AND EXISTS (SELECT 1 FROM operations WHERE id = operation_id AND exclave_id = ?)`;
+  const scopeValues: string[] =
+    jti === null ? [operationId, exclaveId] : [operationId, jti, exclaveId];
+  return db
     .query(
-      `UPDATE sudo_requests
+      `UPDATE sudo_executions
        SET exit_code = ?, signal = ?, duration_ms = ?, stdout_bytes = ?, stderr_bytes = ?,
-           truncated = ?, output_sha256 = ?, reported_at = ?,
-           grant_payload_b64 = NULL, grant_sig_b64 = NULL
+           truncated = ?, output_sha256 = ?, reported_at = ?
        WHERE ${scope}`,
     )
     .run(
@@ -211,129 +244,157 @@ export function recordSudoReportAndScrubGrant(
       report.outputSha256,
       now,
       ...scopeValues,
-    );
-  if (result.changes === 0) return undefined;
-  return getSudoRequestForExclave(db, exclaveId, requestId);
+    ).changes;
 }
+
+// --- the operations-side cascade (gate close) ------------------------------------------
+
+/** The active operations statuses a gate close revokes (mirrors the protocol list). */
+const ACTIVE_OPERATION_STATUS_LIST = `'pending','waiting_human','ready'`;
 
 /**
- * The active expiry sweep: wipes the grant blobs whose `grant_expires_at` has
- * come and gone. `getNextGrantExpiry` arms the coordinator's timer on the
- * same predicate, so an idle server runs zero queries. Returns the number of
- * rows that lost their blob.
+ * Revokes every still-active `sudo.exec` operation of one exclave when the
+ * gate closes (operator revoke, policy disable, 4403 cascade, startup
+ * reconcile): they become terminal `revoked` by the system, so a later claim
+ * answers the deterministic terminal error instead of minting a grant on a
+ * closed gate. This replaces the legacy `revokePendingForExclave` — grants
+ * are never stored anymore, so there is no grant blob left to scrub.
+ * Returns the affected operation ids (for the post-commit admin events).
  */
-export function scrubExpiredGrants(db: Database, now: string): number {
-  return db
+export function revokeActiveSudoOperations(db: Database, exclaveId: string, now: string): string[] {
+  const active = db
     .query(
-      `UPDATE sudo_requests
-       SET grant_payload_b64 = NULL, grant_sig_b64 = NULL
-       WHERE grant_payload_b64 IS NOT NULL AND grant_expires_at <= ?`,
+      `SELECT id FROM operations
+       WHERE exclave_id = ? AND kind = 'sudo.exec' AND status IN (${ACTIVE_OPERATION_STATUS_LIST})`,
     )
-    .run(now).changes;
+    .all(exclaveId) as Array<{ id: string }>;
+  if (active.length === 0) return [];
+  db.query(
+    `UPDATE operations
+     SET status = 'revoked', error_code = 'sudo_gate_closed',
+         error_message = 'The sudo gate was closed before the operation completed.', updated_at = ?
+     WHERE exclave_id = ? AND kind = 'sudo.exec' AND status IN (${ACTIVE_OPERATION_STATUS_LIST})`,
+  ).run(now, exclaveId);
+  return active.map((row) => row.id);
 }
+
+// --- the audit projection (GET /api/sudo/requests) ---------------------------------------
 
 /**
- * Wipes the expired grant blobs of ONE exclave only (the lazy scrub
- * `sudo.status` runs): a status read must not touch other exclaves' rows
- * (F50).
+ * The operation-status → legacy-wire-status mapping of the audit projection
+ * (0.10.0 PR 2). The console contract (`SudoRequestStatus`) is unchanged;
+ * the lifecycle now lives in `operations`, so the projection translates:
+ *
+ * | operations status        | wire status |
+ * |--------------------------|-------------|
+ * | pending, waiting_human   | pending     |
+ * | ready, consumed          | approved    |
+ * | denied                   | denied      |
+ * | expired, failed          | expired     |
+ * | revoked, cancelled       | revoked     |
+ *
+ * `ready` reads as `approved` because the human said yes and the grant is
+ * one claim away; `failed` reads as `expired` because the run never happened
+ * (a pre-consume gate re-check or a materialization failure); `cancelled`
+ * reads as `revoked` because the operation was withdrawn before use.
  */
-export function scrubExpiredGrantsForExclave(db: Database, exclaveId: string, now: string): number {
-  return db
-    .query(
-      `UPDATE sudo_requests
-       SET grant_payload_b64 = NULL, grant_sig_b64 = NULL
-       WHERE exclave_id = ? AND grant_payload_b64 IS NOT NULL AND grant_expires_at <= ?`,
-    )
-    .run(exclaveId, now).changes;
+export function operationStatusToLegacy(status: OperationStatus): SudoRequestListItem["status"] {
+  switch (status) {
+    case "pending":
+    case "waiting_human":
+      return "pending";
+    case "ready":
+    case "consumed":
+      return "approved";
+    case "denied":
+      return "denied";
+    case "expired":
+    case "failed":
+      return "expired";
+    case "revoked":
+    case "cancelled":
+      return "revoked";
+  }
 }
 
-/** Wipes every unused grant blob of one exclave (operator/policy revoke, 4403 cascade). */
-export function scrubGrantsForExclave(db: Database, exclaveId: string): number {
-  return db
-    .query(
-      `UPDATE sudo_requests
-       SET grant_payload_b64 = NULL, grant_sig_b64 = NULL
-       WHERE exclave_id = ? AND grant_payload_b64 IS NOT NULL`,
-    )
-    .run(exclaveId).changes;
-}
-
-/**
- * Revokes every `pending` request of one exclave when the gate closes: they
- * become terminal `revoked` by the system, so a later decision answers 409
- * instead of approving on a closed gate. Returns the number of rows moved.
- */
-export function revokePendingForExclave(db: Database, exclaveId: string, now: string): number {
-  return db
-    .query(
-      `UPDATE sudo_requests
-       SET status = 'revoked', decision_actor = 'system', decided_at = ?
-       WHERE exclave_id = ? AND status = 'pending'`,
-    )
-    .run(now, exclaveId).changes;
-}
-
-/**
- * The nearest live grant expiry (the ExpiryCoordinator's single timer). Only
- * upcoming (`> now`); deadlines that already passed are swept by the
- * coordinator's `<= now` updates whenever a timer fires, and lazily by
- * `sudo.status`. Null when nothing is waiting.
- */
-export function getNextGrantExpiry(db: Database, now: string): string | null {
-  const row = db
-    .query(
-      `SELECT MIN(grant_expires_at) AS next FROM sudo_requests
-       WHERE grant_payload_b64 IS NOT NULL AND grant_expires_at > ?`,
-    )
-    .get(now) as { next: string | null } | null;
-  return row?.next ?? null;
-}
+/** The inverse of `operationStatusToLegacy`, for the list status filter. */
+const LEGACY_STATUS_TO_OPERATION_STATUSES: Record<string, readonly OperationStatus[]> = {
+  pending: ["pending", "waiting_human"],
+  approved: ["ready", "consumed"],
+  denied: ["denied"],
+  expired: ["expired", "failed"],
+  revoked: ["revoked", "cancelled"],
+};
 
 /**
  * Audit history, newest first: optional exclave/status filters plus an opaque
- * `(created_at, id)` cursor (`before`), capped by `limit`. The id tiebreaks
- * equal timestamps, so two rows sharing one millisecond cannot straddle a page
- * boundary and vanish. No COUNT — the console pages by cursor alone, like
- * every other audit surface here.
+ * `(created_at, id)` cursor (`before`), capped by `limit`. The status filter
+ * takes the LEGACY wire vocabulary and matches the operation statuses it maps
+ * from (see `operationStatusToLegacy`). The id tiebreaks equal timestamps, so
+ * two rows sharing one millisecond cannot straddle a page boundary and
+ * vanish. No COUNT — the console pages by cursor alone, like every other
+ * audit surface here.
  */
 export function listSudoRequestRows(
   db: Database,
   query: { exclaveId?: string; status?: string; before?: SudoRequestsCursor; limit: number },
-): SudoRequestRow[] {
-  const clauses: string[] = [];
+): SudoRequestJoinRow[] {
+  const clauses: string[] = ["o.kind = 'sudo.exec'"];
   const values: Array<string | number> = [];
   if (query.exclaveId !== undefined) {
-    clauses.push("exclave_id = ?");
+    clauses.push("o.exclave_id = ?");
     values.push(query.exclaveId);
   }
   if (query.status !== undefined) {
-    clauses.push("status = ?");
-    values.push(query.status);
+    const statuses = LEGACY_STATUS_TO_OPERATION_STATUSES[query.status];
+    if (statuses !== undefined) {
+      clauses.push(`o.status IN (${statuses.map((s) => `'${s}'`).join(",")})`);
+    } else {
+      // An unknown filter matches nothing rather than dropping the filter.
+      clauses.push("1 = 0");
+    }
   }
   if (query.before !== undefined) {
     // Keyset pagination on (created_at, id): strictly older pairs, the id
     // breaking ties at one shared timestamp.
-    clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+    clauses.push("(o.created_at < ? OR (o.created_at = ? AND o.id < ?))");
     values.push(query.before.createdAt, query.before.createdAt, query.before.id);
   }
   values.push(query.limit);
   return db
     .query(
-      `${SUDO_REQUEST_SELECT}
-       ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
-       ORDER BY created_at DESC, id DESC
+      `${SUDO_REQUEST_JOIN_SELECT}
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY o.created_at DESC, o.id DESC
        LIMIT ?`,
     )
-    .all(...values) as SudoRequestRow[];
+    .all(...values) as SudoRequestJoinRow[];
 }
 
 /**
- * Startup reconcile of the 4403 cascade (F52): an exclave whose row is
- * revoked but whose gate is still flagged enabled — a crashed run between
- * the row write and the cascade — gets its gate closed, its unused grants
- * scrubbed and its pendings revoked, in one transaction per exclave.
- * Idempotent: an already-reconciled database answers an empty list.
- * Returns the affected exclave ids (for the startup log).
+ * One audit row by its request id — which IS the operation id (0.10.0 PR 2).
+ * The admin detail read is unscoped by exclave (the admin role sees the whole
+ * fleet), exactly like the legacy global-PK read it replaces.
+ */
+export function getSudoRequestJoinRow(
+  db: Database,
+  requestId: string,
+): SudoRequestJoinRow | undefined {
+  return (
+    (db
+      .query(`${SUDO_REQUEST_JOIN_SELECT} WHERE o.kind = 'sudo.exec' AND o.id = ?`)
+      .get(requestId) as SudoRequestJoinRow | null) ?? undefined
+  );
+}
+
+/**
+ * Startup reconcile of the 4403 cascade: an exclave whose row is revoked but
+ * whose gate is still flagged enabled — a crashed run between the row write
+ * and the cascade — gets its gate closed and its still-active `sudo.exec`
+ * operations revoked, in one transaction per exclave. Idempotent: an
+ * already-reconciled database answers an empty list. Returns the affected
+ * exclave ids (for the startup log). There is no grant scrub anymore: grants
+ * are never stored (0.10.0 PR 2).
  */
 export function reconcileRevokedSudoGates(db: Database, now: string): string[] {
   const rows = db
@@ -342,25 +403,20 @@ export function reconcileRevokedSudoGates(db: Database, now: string): string[] {
   for (const row of rows) {
     db.transaction(() => {
       updateSudoPolicy(db, row.id, { enabled: false });
-      scrubGrantsForExclave(db, row.id);
-      revokePendingForExclave(db, row.id, now);
+      revokeActiveSudoOperations(db, row.id, now);
     })();
   }
   return rows.map((row) => row.id);
 }
 
-/** Deletes audit rows older than the retention window; returns the deleted count. */
-export function pruneSudoRequests(db: Database, now: string): number {
-  const cutoff = new Date(Date.parse(now) - SUDO_REQUESTS_RETENTION_MS).toISOString();
-  return db.query("DELETE FROM sudo_requests WHERE created_at < ?").run(cutoff).changes;
-}
+// --- the wire projections ------------------------------------------------------------------
 
 /**
  * Decodes the `args_json` blob of one row. A corrupt blob degrades to `[]`
  * (the command/reason audit stays intact) instead of throwing, matching the
  * sudo projection in `features/exclaves`.
  */
-function parseArgsJson(argsJson: string): string[] {
+export function parseArgsJson(argsJson: string): string[] {
   try {
     const parsed: unknown = JSON.parse(argsJson);
     if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
@@ -372,15 +428,16 @@ function parseArgsJson(argsJson: string): string[] {
   return [];
 }
 
-/** Cap for the list projection's joined-args preview (F63): the full argv never leaves the detail read. */
+/** Cap for the list projection's joined-args preview: the full argv never leaves the detail read. */
 const ARGS_PREVIEW_CHARS = 200;
 
 /**
- * The admin-wire LIST projection of one audit row (F63): the full argv is
- * replaced by `argsCount` + a bounded `argsPreview`, so a page of rows cannot
- * carry megabytes of exclave-supplied text.
+ * The admin-wire LIST projection of one audit row: the full argv is replaced
+ * by `argsCount` + a bounded `argsPreview`, so a page of rows cannot carry
+ * megabytes of exclave-supplied text. The status is the legacy wire vocabulary
+ * the operation status maps onto (`operationStatusToLegacy`).
  */
-export function toSudoRequestListItem(row: SudoRequestRow): SudoRequestListItem {
+export function toSudoRequestListItem(row: SudoRequestJoinRow): SudoRequestListItem {
   const args = parseArgsJson(row.args_json);
   const joined = args.join(" ");
   return {
@@ -398,7 +455,7 @@ export function toSudoRequestListItem(row: SudoRequestRow): SudoRequestListItem 
       joined.length > ARGS_PREVIEW_CHARS ? `${joined.slice(0, ARGS_PREVIEW_CHARS)}…` : joined,
     cwd: row.cwd,
     reason: row.reason,
-    status: row.status,
+    status: operationStatusToLegacy(row.operation_status),
     timeoutMs: row.timeout_ms,
     jti: row.jti,
     grantExpiresAt: row.grant_expires_at,
@@ -416,8 +473,8 @@ export function toSudoRequestListItem(row: SudoRequestRow): SudoRequestListItem 
 
 /**
  * The admin-wire DETAIL projection of one audit row: the list item plus the
- * full `args` argv, served only for a single-request read (F63).
+ * full `args` argv, served only for a single-request read.
  */
-export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
+export function toSudoRequestRecord(row: SudoRequestJoinRow): SudoRequestRecord {
   return { ...toSudoRequestListItem(row), args: parseArgsJson(row.args_json) };
 }

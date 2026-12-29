@@ -298,16 +298,39 @@ describe("tool catalog serialization (0.9.7)", () => {
     const readOnly = ALL_TOOLS.filter(
       (t) => (t.toJSON() as { annotations: { readOnlyHint: boolean } }).annotations.readOnlyHint,
     ).map((t) => t.name);
+    // 0.10.0 PR 2: get_plain_secret left the read-only set — an approval-gated
+    // secret turns the read into a state-changing flow (a Hub-side operation is
+    // created and consumed one-shot at claim time).
     expect(readOnly.sort()).toEqual(
       [
         "browser_downloads",
         "browser_profiles_list",
         "browser_snapshot",
         "browser_screenshot",
-        "get_plain_secret",
         "list_secrets",
       ].sort(),
     );
+  });
+
+  test("the approval-gated tools (0.10.0 PR 2) advertise non-idempotent, waiting annotations", () => {
+    const byName = new Map(ALL_TOOLS.map((tool) => [tool.name, tool]));
+    const annotationsOf = (name: string): Record<string, boolean> => {
+      const tool = byName.get(name);
+      if (tool === undefined) throw new Error(`catalog test: missing tool ${name}`);
+      return (tool.toJSON() as unknown as { annotations: Record<string, boolean> }).annotations;
+    };
+
+    // get_plain_secret: neither read-only nor idempotent any more.
+    expect(annotationsOf("get_plain_secret").readOnlyHint).toBe(false);
+    expect(annotationsOf("get_plain_secret").idempotentHint).toBe(false);
+    expect(annotationsOf("get_plain_secret").destructiveHint).toBe(false);
+    // inject_secret: stays non-read-only and non-idempotent (each approval-gated
+    // call creates its own one-shot operation).
+    expect(annotationsOf("inject_secret").readOnlyHint).toBe(false);
+    expect(annotationsOf("inject_secret").idempotentHint).toBe(false);
+    // sudo_exec: unchanged destructive, non-idempotent.
+    expect(annotationsOf("sudo_exec").destructiveHint).toBe(true);
+    expect(annotationsOf("sudo_exec").idempotentHint).toBe(false);
   });
 
   test("destructive hints are limited to sudo_exec and browser_profile_delete", () => {

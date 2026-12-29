@@ -177,7 +177,8 @@ export function opHubDeadlineMs(method: string): number {
 const RETRYABLE_OPS: ReadonlySet<string> = new Set<string>([
   "secrets.list",
   "secrets.get",
-  "sudo.status",
+  // 0.10.0 PR 2: `sudo.status` retired; the operation state is read through
+  // operations.get/wait below.
   "update.check",
   "update.fetch",
   "browser.snapshot",

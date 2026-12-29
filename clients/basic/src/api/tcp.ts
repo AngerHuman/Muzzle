@@ -1,6 +1,6 @@
 import type { BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import type { DownloadArtifactDescriptor } from "@muzzle/protocol/egress-policy";
-import { isNullableString, isOneOf, isRecord } from "@muzzle/protocol/guards";
+import { isOneOf, isRecord } from "@muzzle/protocol/guards";
 import {
   isOperationClaimResult,
   isOperationSnapshot,
@@ -16,9 +16,8 @@ import type {
   SudoRequestParams,
   SudoRequestResult,
   SudoRevokeEventPayload,
-  SudoStatusResult,
 } from "@muzzle/protocol/sudo";
-import { SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
+import { SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
 import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
 import type { Config } from "../config";
 import type { ExclaveEvent, ExclaveSession } from "../exclave/session";
@@ -41,10 +40,12 @@ import {
   type BrowserSnapshotOptions,
   type BrowserSnapshotResult,
   type InjectResult,
+  isWaitingHumanResult,
   type SecretListPaging,
   type SecretSummary,
   type SecretSummaryList,
   type UpdateTransport,
+  type WaitingHumanResult,
 } from ".";
 import {
   readBrowserActResult,
@@ -199,18 +200,29 @@ export class TcpApi extends Api implements UpdateTransport {
       }
       // A transient drop is not a revoke: revokeListeners stay silent (no
       // revokeEpoch here either) — the running execd command is governed by
-      // its timeout/cancel, and `sudo.status` recovery re-reads the grant
-      // after the reconnect. Only the pending ops die, fail-closed.
+      // its timeout/cancel. Only the pending ops die, fail-closed: since
+      // 0.10.0 PR 2 there is no `sudo.status` recovery read — a lost grant
+      // answer is one-shot and not recoverable, so the tool fails closed
+      // with sudo_transport_lost instead of re-reading anything.
     });
   }
 
-  async get(key: string, field?: string): Promise<string> {
+  async get(key: string, field?: string): Promise<string | WaitingHumanResult> {
     if (field !== undefined) assertValidField(field);
     // An old server ignores the unknown `field` param and answers as if the
     // secret were a text secret; only new servers honour it on typed secrets.
     const params: Record<string, unknown> = { key };
     if (field !== undefined) params.field = field;
-    const result = await this.transport.request("secrets.get", params);
+    // 0.10.0 PR 2: a fresh per-call idempotencyKey lets the Hub dedupe a
+    // retried request into the SAME operation instead of creating a second
+    // approval row.
+    const result = await this.transport.request("secrets.get", params, {
+      idempotencyKey: freshIdempotencyKey("get"),
+    });
+    // Approval-gated secret (require_approval = 1): the value is revealed
+    // only at operations.claim; the waiting_human branch rides back verbatim.
+    const waiting = parseWaitingHumanResult(result, "secrets.get");
+    if (waiting !== null) return waiting;
     return readValue(result, "secrets.get");
   }
 
@@ -236,10 +248,15 @@ export class TcpApi extends Api implements UpdateTransport {
     env: Record<string, string>,
     command: string,
     args?: string[],
-  ): Promise<InjectResult> {
+  ): Promise<InjectResult | WaitingHumanResult> {
     const params: Record<string, unknown> = { key, env, command };
     if (args !== undefined) params.args = args;
-    const result = await this.transport.request("secrets.inject", params);
+    // 0.10.0 PR 2: fresh per-call idempotencyKey, same contract as secrets.get.
+    const result = await this.transport.request("secrets.inject", params, {
+      idempotencyKey: freshIdempotencyKey("inject"),
+    });
+    const waiting = parseWaitingHumanResult(result, "secrets.inject");
+    if (waiting !== null) return waiting;
     return readInjectResult(result, env);
   }
 
@@ -522,15 +539,11 @@ export class TcpApi extends Api implements UpdateTransport {
     return parseSudoRequestResult(result);
   }
 
-  async sudoStatus(requestId: string): Promise<SudoStatusResult> {
-    const result = await this.transport.request("sudo.status", { requestId });
-    return parseSudoStatusResult(result);
-  }
-
   /**
    * The audit half of the lifecycle. The result is irrelevant (void); errors
    * propagate verbatim — the tool catches and logs them so a broken report
-   * never breaks the command answer.
+   * never breaks the command answer. `requestId` carries the Hub-generated
+   * operationId (0.10.0 PR 2).
    */
   async sudoReport(params: SudoReportParams): Promise<void> {
     await this.transport.request("sudo.report", { ...params });
@@ -622,6 +635,36 @@ function readValue(result: Record<string, unknown>, method: string): string {
   return value;
 }
 
+/**
+ * A fresh per-call idempotency key (0.10.0 PR 2): the Hub dedupes a retried
+ * request on the `(exclave_id, idempotency_key)` index, so every call carries
+ * its own key and a retry of the same logical call reuses it explicitly.
+ */
+function freshIdempotencyKey(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID()}`;
+}
+
+/**
+ * Parses the approval-gated branch of a secrets answer (0.10.0 PR 2):
+ * `null` for the sync fast-path, the validated waiting_human branch
+ * otherwise. The branch carries metadata only — never a value.
+ */
+function parseWaitingHumanResult(
+  result: Record<string, unknown>,
+  method: string,
+): WaitingHumanResult | null {
+  if (!isWaitingHumanResult(result)) return null;
+  if (typeof result.expiresAt !== "string" || typeof result.summary !== "string") {
+    throw new Error(`muzzle: ${method} returned a malformed result`);
+  }
+  return {
+    status: "waiting_human",
+    operationId: result.operationId,
+    expiresAt: result.expiresAt,
+    summary: result.summary,
+  };
+}
+
 function isSecretSummary(value: unknown): value is SecretSummary {
   if (!isRecord(value) || typeof value.key !== "string" || !isRecord(value.modes)) return false;
   const modes = value.modes;
@@ -671,6 +714,7 @@ function parseSudoRequestResult(result: Record<string, unknown>): SudoRequestRes
   if (result.status === "approved") {
     const grant = result.grant;
     if (
+      typeof result.operationId !== "string" ||
       typeof result.requestId !== "string" ||
       !isGrantEnvelope(grant) ||
       !(typeof result.timeoutMs === "number" && result.timeoutMs > 0) ||
@@ -680,32 +724,31 @@ function parseSudoRequestResult(result: Record<string, unknown>): SudoRequestRes
     }
     return {
       status: "approved",
+      operationId: result.operationId,
       requestId: result.requestId,
       grant,
       timeoutMs: result.timeoutMs,
       grantExpiresAt: result.grantExpiresAt,
     };
   }
-  if (result.status === "pending") {
-    if (typeof result.requestId !== "string" || typeof result.expiresAt !== "string") {
+  if (result.status === "waiting_human") {
+    // The approval-gated branch (0.10.0 PR 2): the grant is minted only at
+    // operations.claim; the caller waits on the operation id.
+    if (
+      typeof result.operationId !== "string" ||
+      typeof result.expiresAt !== "string" ||
+      typeof result.summary !== "string"
+    ) {
       throw new Error("muzzle: sudo.request returned a malformed result");
     }
-    return { status: "pending", requestId: result.requestId, expiresAt: result.expiresAt };
+    return {
+      status: "waiting_human",
+      operationId: result.operationId,
+      expiresAt: result.expiresAt,
+      summary: result.summary,
+    };
   }
   throw new Error("muzzle: sudo.request returned a malformed result");
-}
-
-function parseSudoStatusResult(result: Record<string, unknown>): SudoStatusResult {
-  const { requestId, status, grant, timeoutMs, grantExpiresAt, expiresAt, reported } = result;
-  const malformed = new Error("muzzle: sudo.status returned a malformed result");
-  if (typeof requestId !== "string") throw malformed;
-  if (!isOneOf(SUDO_REQUEST_STATUSES, status)) throw malformed;
-  if (grant !== null && !isGrantEnvelope(grant)) throw malformed;
-  if (timeoutMs !== null && !(typeof timeoutMs === "number" && timeoutMs > 0)) throw malformed;
-  if (!isNullableString(grantExpiresAt)) throw malformed;
-  if (!isNullableString(expiresAt)) throw malformed;
-  if (typeof reported !== "boolean") throw malformed;
-  return { requestId, status, grant, timeoutMs, grantExpiresAt, expiresAt, reported };
 }
 
 // --- operations result parsing (0.10.0 PR 1) ------------------------------------

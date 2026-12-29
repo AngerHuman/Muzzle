@@ -19,7 +19,7 @@ import {
 } from "./helpers";
 
 /**
- * Executable Sudo v2 contract matrix (phase 1, step 1.6). The vectors in
+ * Executable Sudo v2 contract matrix (0.10.0 PR 2). The vectors in
  * `contract/sudo-v2.json` are independent fixtures — they are NOT generated
  * from the server code — so a divergence between the documented contract and
  * the live server is a real failure on one side or the other. This runner only
@@ -29,9 +29,12 @@ import {
  * the `RESULT`/`ERROR` frame including the wire's `retryable` flag, then
  * proves the socket stayed alive with a ping/pong.
  *
- * The end-to-end lifecycle (signature verification, idempotency replay,
- * revoke, the shared budget across features) lives in `sudo.test.ts`; this
- * matrix is the frame-level contract for the gate verdicts and error codes.
+ * Since 0.10.0 PR 2 the approved branch carries the Hub-generated
+ * `operationId` (`op_<48hex>`, echoed as `requestId`) and `sudo.status` is
+ * retired — the vectors name only the live methods. The end-to-end lifecycle
+ * (signature verification, idempotency replay, the approval walk, revoke, the
+ * shared budget across features) lives in `sudo.test.ts`; this matrix is the
+ * frame-level contract for the gate verdicts and error codes.
  */
 
 // --- the vector schema ------------------------------------------------------------------
@@ -83,13 +86,10 @@ interface ContractExclaveFixture {
 }
 
 /**
- * A second step on the SAME connection: `patch` mutates the exclave's rows
- * first (`wipeGrants` erases the persisted grant blobs, the one way a client
- * reaches `sudo_expired` without waiting out the TTL), then `send`/`expect`
- * run like the vector's own step.
+ * A second step on the SAME connection (e.g. the rate-limited vector's
+ * second request): `send`/`expect` run like the vector's own step.
  */
 interface ContractThen {
-  patch?: { wipeGrants: true };
   send: ContractSend;
   expect: ContractExpect;
 }
@@ -331,13 +331,6 @@ async function runVector(vector: ContractVector): Promise<void> {
 
   const then = vector.then;
   if (then !== undefined) {
-    if (then.patch?.wipeGrants === true) {
-      context.instance.db
-        .query(
-          "UPDATE sudo_requests SET grant_payload_b64 = NULL, grant_sig_b64 = NULL WHERE exclave_id = ?",
-        )
-        .run(built.exclave.id);
-    }
     await runStep(connection, then.send, then.expect, `${vector.id}.then`, 12);
   }
 }
@@ -361,11 +354,11 @@ function jtiOf(grant: { payloadB64: string }): string {
 }
 
 /**
- * The report lifecycle needs a sequence (request → report → status → report
- * again), so it lives here as explicit tests instead of the JSON; the frame
+ * The report lifecycle needs a sequence (request → report → report again),
+ * so it lives here as an explicit test instead of the JSON; the frame
  * contract below is the same one the matrix asserts. The happy-path
- * request → report → status walk is covered end-to-end (including the audit
- * rows) in `sudo.test.ts`; only the second-report refusal is pinned here.
+ * request → report walk (including the audit rows) is covered end-to-end in
+ * `sudo.test.ts`; only the second-report refusal is pinned here.
  */
 describe("sudo.report lifecycle", () => {
   test("a second sudo.report is bad_request/already_reported and the socket survives", async () => {
@@ -382,6 +375,9 @@ describe("sudo.report lifecycle", () => {
     if (requested.status !== "approved") {
       throw new Error(`sudo.request answered "${requested.status}", expected "approved"`);
     }
+    // 0.10.0 PR 2: the request id IS the Hub-generated operation id.
+    expect(requested.requestId).toBe(requested.operationId);
+    expect(requested.operationId).toMatch(/^op_[0-9a-f]{48}$/u);
 
     const report = {
       requestId: requested.requestId,
@@ -410,7 +406,7 @@ describe("sudo.report lifecycle", () => {
 // --- the matrix self-checks ----------------------------------------------------------------
 
 describe("Sudo v2 contract completeness", () => {
-  const SUDO_METHODS = ["sudo.request", "sudo.status", "sudo.report"] as const;
+  const SUDO_METHODS = ["sudo.request", "sudo.report"] as const;
 
   function steps(vector: ContractVector): Array<{ send: ContractSend; expect: ContractExpect }> {
     return [
@@ -444,13 +440,14 @@ describe("Sudo v2 contract completeness", () => {
     }
   });
 
-  test("every sudo method is exercised by the matrix or the explicit lifecycle tests", () => {
+  test("every live sudo method is exercised by the matrix or the explicit lifecycle tests", () => {
     const covered = new Set(
       vectors.flatMap((vector) => steps(vector).map((step) => step.send.method)),
     );
     expect(covered.has("sudo.request"), "no vector exercises sudo.request").toBe(true);
-    expect(covered.has("sudo.status"), "no vector exercises sudo.status").toBe(true);
-    // `sudo.report` needs a sequence (request → report → status → report), so
-    // it rides the explicit lifecycle describe above instead of the JSON.
+    // `sudo.report` needs a sequence (request → report → report), so it rides
+    // the explicit lifecycle describe above instead of the JSON.
+    // `sudo.status` is retired (0.10.0 PR 2) and must not come back.
+    expect(covered.has("sudo.status"), "sudo.status is retired").toBe(false);
   });
 });

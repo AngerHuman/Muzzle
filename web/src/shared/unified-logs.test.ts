@@ -68,7 +68,6 @@ describe("opFamily", () => {
 
   test("maps the sudo.* prefix to sudo, token mint included", () => {
     expect(opFamily("sudo.request")).toBe("sudo");
-    expect(opFamily("sudo.status")).toBe("sudo");
     expect(opFamily("sudo.report")).toBe("sudo");
     expect(opFamily("sudo.execdDownloadToken")).toBe("sudo");
   });
@@ -85,10 +84,11 @@ describe("opFamily", () => {
 });
 
 describe("isSudoLifecycleMethod", () => {
-  test("names exactly the three folding RPCs", () => {
+  test("names exactly the two folding RPCs; the retired sudo.status does not fold", () => {
     expect(isSudoLifecycleMethod("sudo.request")).toBe(true);
-    expect(isSudoLifecycleMethod("sudo.status")).toBe(true);
     expect(isSudoLifecycleMethod("sudo.report")).toBe(true);
+    // 0.10.0 PR 2 retired sudo.status — it must not fold into a sudo row.
+    expect(isSudoLifecycleMethod("sudo.status")).toBe(false);
     expect(isSudoLifecycleMethod("sudo.execdDownloadToken")).toBe(false);
     expect(isSudoLifecycleMethod("secrets.get")).toBe(false);
     expect(isSudoLifecycleMethod(null)).toBe(false);
@@ -127,14 +127,6 @@ describe("params field extraction", () => {
 describe("claimsSudoRow", () => {
   const row = sudoRow();
 
-  test("a sudo.status op is claimed by its requestId", () => {
-    const entry = op({
-      method: "sudo.status",
-      params: '{"requestId":"sreq_01"}',
-    });
-    expect(claimsSudoRow(entry, [row])).toBe(true);
-  });
-
   test("a sudo.report op is claimed by its requestId", () => {
     const entry = op({
       method: "sudo.report",
@@ -145,7 +137,7 @@ describe("claimsSudoRow", () => {
 
   test("an unknown requestId is not claimed — drift keeps the row visible", () => {
     const entry = op({
-      method: "sudo.status",
+      method: "sudo.report",
       params: '{"requestId":"sreq_untloaded"}',
     });
     expect(claimsSudoRow(entry, [row])).toBe(false);
@@ -193,7 +185,7 @@ describe("claimsSudoRow", () => {
   });
 
   test("no loaded sudo rows means nothing is claimed", () => {
-    const entry = op({ method: "sudo.status", params: '{"requestId":"sreq_01"}' });
+    const entry = op({ method: "sudo.report", params: '{"requestId":"sreq_01"}' });
     expect(claimsSudoRow(entry, [])).toBe(false);
   });
 });
@@ -229,8 +221,8 @@ describe("normalizeOpLog", () => {
   });
 
   test("an unclaimed lifecycle op subjects the method and the request id", () => {
-    const item = normalizeOpLog(op({ method: "sudo.status", params: '{"requestId":"sreq_01"}' }));
-    expect(item.subject).toBe("sudo.status");
+    const item = normalizeOpLog(op({ method: "sudo.report", params: '{"requestId":"sreq_01"}' }));
+    expect(item.subject).toBe("sudo.report");
     expect(item.subtitle).toBe("sreq_01");
   });
 
@@ -651,19 +643,19 @@ describe("row identity helpers", () => {
 });
 
 describe("sudo method vocabulary", () => {
-  test("the lifecycle methods are exactly the three folding RPCs", () => {
+  test("the lifecycle methods are exactly the two folding RPCs", () => {
     expect(isSudoLifecycleMethod("sudo.request")).toBe(true);
-    expect(isSudoLifecycleMethod("sudo.status")).toBe(true);
     expect(isSudoLifecycleMethod("sudo.report")).toBe(true);
+    // 0.10.0 PR 2 retired sudo.status — it no longer folds.
+    expect(isSudoLifecycleMethod("sudo.status")).toBe(false);
     expect(isSudoLifecycleMethod("sudo.execdDownloadToken")).toBe(false);
     expect(isSudoLifecycleMethod("secrets.get")).toBe(false);
     expect(isSudoLifecycleMethod(null)).toBe(false);
   });
 
-  test("only request and report ops nudge a sudo re-read; status polling does not", () => {
+  test("only request and report ops nudge a sudo re-read", () => {
     expect(nudgesSudoRow("sudo.request")).toBe(true);
     expect(nudgesSudoRow("sudo.report")).toBe(true);
-    expect(nudgesSudoRow("sudo.status")).toBe(false);
     expect(nudgesSudoRow("sudo.execdDownloadToken")).toBe(false);
     expect(nudgesSudoRow(null)).toBe(false);
   });

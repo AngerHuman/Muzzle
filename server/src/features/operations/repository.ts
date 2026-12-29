@@ -300,6 +300,51 @@ export function transitionOperationStatus(
 }
 
 /**
+ * The atomic approve (0.10.0 PR 2, final review C5): `waiting_human → ready`
+ * in ONE statement that also resets `expires_at` to the claim TTL, guarded by
+ * `status = 'waiting_human' AND expires_at > now` so a race with the expiry
+ * sweeper or a concurrent decide can never resurrect an expired row.
+ * `changes === 1` is the single winner; anything else is a conflict the
+ * service maps to the current status. Note `expires_at > ?` already excludes
+ * NULL expiries (NULL comparisons are not true).
+ */
+export function approveOperationAtomic(
+  db: Database,
+  id: string,
+  set: { actor: string; note: string | null; decidedAt: string; expiresAt: string },
+  nowIso: string,
+): number {
+  return db
+    .query(
+      `UPDATE operations
+       SET status = 'ready', decided_at = ?, decision_actor = ?, decision_note = ?,
+           expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'waiting_human' AND expires_at > ?`,
+    )
+    .run(set.decidedAt, set.actor, set.note, set.expiresAt, nowIso, id, nowIso).changes;
+}
+
+/**
+ * The atomic deny (0.10.0 PR 2): `waiting_human → denied` under the same
+ * unexpired guard as the approve. `changes === 1` is the single winner.
+ */
+export function denyOperationAtomic(
+  db: Database,
+  id: string,
+  set: { actor: string; note: string | null; decidedAt: string },
+  nowIso: string,
+): number {
+  return db
+    .query(
+      `UPDATE operations
+       SET status = 'denied', decided_at = ?, decision_actor = ?, decision_note = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'waiting_human' AND expires_at > ?`,
+    )
+    .run(set.decidedAt, set.actor, set.note, nowIso, id, nowIso).changes;
+}
+
+/**
  * The exclave-revocation cascade: every active operation of the exclave
  * becomes `revoked` in one statement. Returns the affected ids so the caller
  * can wake their waiters AFTER the commit.

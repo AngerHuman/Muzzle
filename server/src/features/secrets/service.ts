@@ -157,6 +157,7 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
     modes,
     allowedDomains: parseList(row.allowed_domains),
     allowedBins: parseList(row.allowed_bins),
+    requireApproval: row.require_approval === 1,
     note: row.note,
     updatedAt: row.updated_at,
   };

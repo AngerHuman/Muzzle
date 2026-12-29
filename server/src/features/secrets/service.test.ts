@@ -72,6 +72,7 @@ describe("secret masking", () => {
       plain: 0,
       inject: 1,
       rest: 1,
+      require_approval: 0,
       allowed_domains: '["example.com"]',
       allowed_bins: '["curl"]',
       note: "http://192.0.2.10:8096",
@@ -87,6 +88,7 @@ describe("secret masking", () => {
       modes: { plain: false, inject: true, rest: true },
       allowedDomains: ["example.com"],
       allowedBins: ["curl"],
+      requireApproval: false,
       note: "http://192.0.2.10:8096",
       updatedAt: "2026-01-02T00:00:00.000Z",
     });
