@@ -8,7 +8,8 @@
  * - outermost-only clearing (nested editables go away with their ancestor);
  * - the restore guards (never clobber content added during the capture
  *   window; skip detached regions);
- * - fail-closed shapes (no document, missing stash key);
+ * - fail-closed shapes (no document, designMode); the stash rides
+ *   non-enumerably on the op result, never on globalThis (0.10.4 T19a);
  * - the reactive-editor fallback tier: hide/verifyHidden/restoreHidden
  *   (display:none hiding, computed-style ancestor walk, restore guards).
  *
@@ -17,7 +18,13 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { detectChallengeInPage } from "./challenge";
-import { editableContentOp, snapshotPrepOp } from "./editable-content";
+import {
+  type EditableContentRequest,
+  type EditableContentResult,
+  type EditableStash,
+  editableContentOp,
+  snapshotPrepOp,
+} from "./editable-content";
 
 // ---------------------------------------------------------------------------
 // Minimal fake DOM — exactly the surface the in-page op touches.
@@ -164,8 +171,6 @@ function withDom(
   }
 }
 
-const STASH = "__test_stash__";
-
 // The repo's test preload (web/test/setup.ts) registers a happy-dom
 // globalThis.document for the whole `bun test` process — these tests must
 // restore whatever document was there before, never delete it.
@@ -175,8 +180,30 @@ afterEach(() => {
   const g = globalThis as unknown as Record<string, unknown>;
   if (ORIGINAL_DOCUMENT === undefined) delete g.document;
   else g.document = ORIGINAL_DOCUMENT;
-  delete g[STASH];
+  heldResult = undefined;
 });
+
+/**
+ * Test-local mirror of the production stash flow (0.10.4 T19a): the
+ * clear/hide/prep RESULT object is held here (production holds it as a
+ * driver JSHandle) and passed back to the restore op as the request's
+ * `result`. Consumed on restore, like the old globalThis slot was deleted.
+ * The stash itself never touches globalThis in these tests either.
+ */
+let heldResult: { stash?: EditableStash } | undefined;
+
+function runOp(request: EditableContentRequest): EditableContentResult {
+  const isRestore = request.op === "restore" || request.op === "restoreHidden";
+  const result = editableContentOp(
+    isRestore ? { ...request, result: request.result ?? heldResult } : request,
+  );
+  if (isRestore) {
+    heldResult = undefined;
+  } else if (result.stash !== undefined) {
+    heldResult = result;
+  }
+  return result;
+}
 
 // ---------------------------------------------------------------------------
 // clear / scan / restore round-trip
@@ -190,20 +217,20 @@ describe("editableContentOp clear+scan+restore", () => {
     doc.append(editable, staticText);
 
     withDocument(doc, () => {
-      const cleared = editableContentOp({ op: "clear", stashKey: STASH });
+      const cleared = runOp({ op: "clear" });
       expect(cleared.cleared).toBe(1);
       expect(editable.textContent).toBe("");
       expect(editable.childNodes.length).toBe(0);
       // Static text is untouched.
       expect(staticText.textContent).toBe("ordinary page text");
 
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
 
-      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      const restored = runOp({ op: "restore" });
       expect(restored).toEqual({ restored: 1, skipped: 0 });
       expect(editable.textContent).toBe("secret typed text");
       // The stash is consumed.
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 0,
         skipped: 0,
       });
@@ -214,9 +241,9 @@ describe("editableContentOp clear+scan+restore", () => {
     const doc = new FakeDocument();
     doc.append(el({ text: "static" }));
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 0 });
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 0 });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 0,
         skipped: 0,
       });
@@ -228,8 +255,8 @@ describe("editableContentOp clear+scan+restore", () => {
     const editable = el({ editable: true, text: "   \n\t " });
     doc.append(editable);
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 0 });
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 0 });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
     });
   });
 
@@ -239,10 +266,10 @@ describe("editableContentOp clear+scan+restore", () => {
     const b = el({ editable: true, text: "second secret" });
     doc.append(a, el({ text: "between" }), b);
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 2 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 2 });
       expect(a.textContent).toBe("");
       expect(b.textContent).toBe("");
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 2,
         skipped: 0,
       });
@@ -255,9 +282,9 @@ describe("editableContentOp clear+scan+restore", () => {
     const doc = new FakeDocument();
     doc.append(el({ editable: true, text: "typed secret" }));
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: true });
+      expect(runOp({ op: "scan" })).toEqual({ found: true });
       // Scan must not mutate anything.
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: true });
+      expect(runOp({ op: "scan" })).toEqual({ found: true });
     });
   });
 
@@ -272,8 +299,8 @@ describe("editableContentOp clear+scan+restore", () => {
     const editable = el({ editable: true, text: "deep secret" });
     cursor.append(editable);
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 1,
         skipped: 0,
       });
@@ -299,11 +326,11 @@ describe("nested editables", () => {
       // Only the outermost region is chosen — the walk never descends into a
       // chosen region, so the inner content leaves the rendered tree with its
       // ancestor and is restored with it.
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
       expect(outer.textContent).toBe("");
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
 
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 1,
         skipped: 0,
       });
@@ -321,8 +348,8 @@ describe("nested editables", () => {
     doc.append(outer);
 
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 1,
         skipped: 0,
       });
@@ -347,13 +374,13 @@ describe("shadow DOM", () => {
     doc.append(host);
 
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
       expect(innerEditable.textContent).toBe("");
       // The host's own light text is static and untouched.
       expect(host.textContent).toBe("host light text");
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
 
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 1,
         skipped: 0,
       });
@@ -370,12 +397,12 @@ describe("shadow DOM", () => {
 
     withDocument(doc, () => {
       // One chosen region (the host), but two stash entries: light + shadow.
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
       expect(host.textContent).toBe("");
       expect(shadow.textContent).toBe("");
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
 
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 2,
         skipped: 0,
       });
@@ -396,10 +423,10 @@ describe("shadow DOM", () => {
       // The walk never descends into the chosen host: the inner editable goes
       // away with the host's shadow root and is restored with it — one chosen
       // region, two stash entries (host light + host shadow).
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
       expect(host.textContent).toBe("");
       expect(shadow.textContent).toBe("");
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 2,
         skipped: 0,
       });
@@ -416,7 +443,7 @@ describe("shadow DOM", () => {
     shadow.append(el({ editable: true, text: "shadow secret" }));
     doc.append(host);
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: true });
+      expect(runOp({ op: "scan" })).toEqual({ found: true });
     });
   });
 });
@@ -432,10 +459,10 @@ describe("restore guards", () => {
     doc.append(editable);
 
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
       // Page JS (or the user) types new content while the capture runs.
       editable.append(new FakeText("new content"));
-      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      const restored = runOp({ op: "restore" });
       expect(restored).toEqual({ restored: 0, skipped: 1 });
       // The new content survives; the stashed original is dropped, not merged.
       expect(editable.textContent).toBe("new content");
@@ -449,10 +476,10 @@ describe("restore guards", () => {
     doc.append(wrapper);
 
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
       // The page re-renders and drops the region mid-capture.
       wrapper.replaceChildren();
-      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      const restored = runOp({ op: "restore" });
       expect(restored).toEqual({ restored: 0, skipped: 1 });
     });
   });
@@ -460,7 +487,7 @@ describe("restore guards", () => {
   test("restore with no stash is a no-op", () => {
     const doc = new FakeDocument();
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 0,
         skipped: 0,
       });
@@ -475,19 +502,31 @@ describe("restore guards", () => {
 describe("fail-closed shapes", () => {
   test("clear and scan throw without a document; restore is a no-op", () => {
     withDocument(undefined, () => {
-      expect(() => editableContentOp({ op: "clear", stashKey: STASH })).toThrow("no document");
-      expect(() => editableContentOp({ op: "scan" })).toThrow("no document");
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(() => runOp({ op: "clear" })).toThrow("no document");
+      expect(() => runOp({ op: "scan" })).toThrow("no document");
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 0,
         skipped: 0,
       });
     });
   });
 
-  test("clear requires a stash key", () => {
+  test("clear needs no stash key: the stash rides NON-ENUMERABLY on the result (0.10.4 T19a)", () => {
     const doc = new FakeDocument();
+    const editable = el({ editable: true, text: "secret typed text" });
+    doc.append(editable);
     withDocument(doc, () => {
-      expect(() => editableContentOp({ op: "clear" })).toThrow("stash key");
+      const result = runOp({ op: "clear" });
+      expect(result.cleared).toBe(1);
+      // The stash is readable by name (the caller holds the result as a
+      // driver JSHandle and passes it back to the restore op) ...
+      expect(result.stash).toBeDefined();
+      // ... but it is NON-ENUMERABLE: it never participates in result-shape
+      // equality or any serialization of the primitive fields, and it never
+      // touches the page's globalThis.
+      expect(Object.keys(result)).not.toContain("stash");
+      expect(JSON.stringify(result)).not.toContain("stash");
+      expect((globalThis as unknown as Record<string, unknown>).stash).toBeUndefined();
     });
   });
 });
@@ -525,16 +564,14 @@ describe("designMode and document structure", () => {
   test("designMode=on: clear and scan throw BEFORE any mutation; restore still works", () => {
     const { doc, html, head, body } = designModeDoc();
     withDocument(doc, () => {
-      expect(() => editableContentOp({ op: "clear", stashKey: STASH })).toThrow(
-        "designMode document",
-      );
-      expect(() => editableContentOp({ op: "scan" })).toThrow("designMode document");
+      expect(() => runOp({ op: "clear" })).toThrow("designMode document");
+      expect(() => runOp({ op: "scan" })).toThrow("designMode document");
       // Nothing was mutated: the document structure is fully intact.
       expect(html.childNodes.length).toBe(2);
       expect(head.textContent).toBe("title text");
       expect(body.textContent).toBe("page text");
       // Restore is exempt from the refusal (it must always be able to run).
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore" })).toEqual({
         restored: 0,
         skipped: 0,
       });
@@ -562,15 +599,15 @@ describe("designMode and document structure", () => {
     doc.documentElement = html;
 
     withDocument(doc, () => {
-      const cleared = editableContentOp({ op: "clear", stashKey: STASH });
+      const cleared = runOp({ op: "clear" });
       // Only the body region is chosen — the root and head are untouched.
       expect(cleared.cleared).toBe(1);
       expect(html.childNodes.length).toBe(2);
       expect(head.textContent).toBe("title text");
       expect(body.textContent).toBe("");
       // Scan sees nothing (body empty; head skipped; root not tested).
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
-      const restored = editableContentOp({ op: "restore", stashKey: STASH });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
+      const restored = runOp({ op: "restore" });
       expect(restored).toEqual({ restored: 1, skipped: 0 });
       expect(body.textContent).toBe("page secret");
     });
@@ -591,8 +628,8 @@ describe("designMode and document structure", () => {
     doc.documentElement = html;
 
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 0 });
-      expect(editableContentOp({ op: "scan" })).toEqual({ found: false });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 0 });
+      expect(runOp({ op: "scan" })).toEqual({ found: false });
       expect(head.textContent).toBe("editable head secret");
     });
   });
@@ -603,7 +640,7 @@ describe("designMode and document structure", () => {
     const doc = new FakeDocument();
     doc.append(el({ editable: true, text: "secret" }));
     withDocument(doc, () => {
-      expect(editableContentOp({ op: "clear", stashKey: STASH })).toEqual({ cleared: 1 });
+      expect(runOp({ op: "clear" })).toEqual({ cleared: 1 });
     });
   });
 });
@@ -629,22 +666,22 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     doc.append(editable, emptyEditable, staticEl);
 
     withDom(doc, visibleDisplay, () => {
-      expect(editableContentOp({ op: "hide", stashKey: STASH })).toEqual({ hidden: 1 });
+      expect(runOp({ op: "hide" })).toEqual({ hidden: 1 });
       expect(editable.style.display).toBe("none");
       // Content is NOT mutated — the editor's state survives the window.
       expect(editable.textContent).toBe("secret");
       expect(emptyEditable.style.display).toBe("");
       expect(staticEl.style.display).toBe("");
 
-      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: false });
+      expect(runOp({ op: "verifyHidden" })).toEqual({ found: false });
 
-      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restoreHidden" })).toEqual({
         restored: 1,
         skipped: 0,
       });
       expect(editable.style.display).toBe("inline-block");
       // The stash is consumed.
-      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restoreHidden" })).toEqual({
         restored: 0,
         skipped: 0,
       });
@@ -655,7 +692,7 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     const doc = new FakeDocument();
     doc.append(el({ editable: true, text: "secret" }));
     withDom(doc, visibleDisplay, () => {
-      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: true });
+      expect(runOp({ op: "verifyHidden" })).toEqual({ found: true });
     });
   });
 
@@ -669,7 +706,7 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     withDom(doc, visibleDisplay, () => {
       // The region itself carries no inline display; the walk finds the wrapper.
       expect(editable.style.display).toBe("");
-      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: false });
+      expect(runOp({ op: "verifyHidden" })).toEqual({ found: false });
     });
   });
 
@@ -681,7 +718,7 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     shadow.append(el({ editable: true, text: "shadow secret" }));
     doc.append(host);
     withDom(doc, visibleDisplay, () => {
-      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: false });
+      expect(runOp({ op: "verifyHidden" })).toEqual({ found: false });
     });
   });
 
@@ -696,7 +733,7 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     g.document = doc;
     delete g.getComputedStyle;
     try {
-      expect(editableContentOp({ op: "verifyHidden" })).toEqual({ found: true });
+      expect(runOp({ op: "verifyHidden" })).toEqual({ found: true });
     } finally {
       if (previousDoc === undefined) delete g.document;
       else g.document = previousDoc;
@@ -710,10 +747,10 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     const editable = el({ editable: true, text: "secret" });
     doc.append(editable);
     withDom(doc, visibleDisplay, () => {
-      expect(editableContentOp({ op: "hide", stashKey: STASH })).toEqual({ hidden: 1 });
+      expect(runOp({ op: "hide" })).toEqual({ hidden: 1 });
       // Page JS re-shows the region itself during the capture window.
       editable.style.display = "block";
-      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restoreHidden" })).toEqual({
         restored: 0,
         skipped: 1,
       });
@@ -727,20 +764,20 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     const wrapper = el({ children: [editable] });
     doc.append(wrapper);
     withDom(doc, visibleDisplay, () => {
-      expect(editableContentOp({ op: "hide", stashKey: STASH })).toEqual({ hidden: 1 });
+      expect(runOp({ op: "hide" })).toEqual({ hidden: 1 });
       wrapper.replaceChildren();
-      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restoreHidden" })).toEqual({
         restored: 0,
         skipped: 1,
       });
     });
   });
 
-  test("hide/verifyHidden fail closed (no document, designMode, missing stash key); restoreHidden is a no-op without a document", () => {
+  test("hide/verifyHidden fail closed (no document, designMode); restoreHidden is a no-op without a document", () => {
     withDocument(undefined, () => {
-      expect(() => editableContentOp({ op: "hide", stashKey: STASH })).toThrow("no document");
-      expect(() => editableContentOp({ op: "verifyHidden" })).toThrow("no document");
-      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+      expect(() => runOp({ op: "hide" })).toThrow("no document");
+      expect(() => runOp({ op: "verifyHidden" })).toThrow("no document");
+      expect(runOp({ op: "restoreHidden" })).toEqual({
         restored: 0,
         skipped: 0,
       });
@@ -748,14 +785,16 @@ describe("reactive-editor fallback tier (hide/verifyHidden/restoreHidden)", () =
     const designModeDoc = new FakeDocument();
     designModeDoc.designMode = "on";
     withDocument(designModeDoc, () => {
-      expect(() => editableContentOp({ op: "hide", stashKey: STASH })).toThrow(
-        "designMode document",
-      );
-      expect(() => editableContentOp({ op: "verifyHidden" })).toThrow("designMode document");
+      expect(() => runOp({ op: "hide" })).toThrow("designMode document");
+      expect(() => runOp({ op: "verifyHidden" })).toThrow("designMode document");
     });
+    // 0.10.4 T19a: no stash key is required anymore — a plain document
+    // simply has nothing to hide and allocates no stash.
     const plain = new FakeDocument();
     withDocument(plain, () => {
-      expect(() => editableContentOp({ op: "hide" })).toThrow("stash key");
+      const result = runOp({ op: "hide" });
+      expect(result.hidden).toBe(0);
+      expect(result.stash).toBeUndefined();
     });
   });
 });
@@ -774,7 +813,6 @@ describe("snapshotPrepOp (0.9.21 fused pre-capture op)", () => {
   const PREP = (overrides: Partial<Parameters<typeof snapshotPrepOp>[0]> = {}) => ({
     op: "prep" as const,
     tier: "clear" as const,
-    stashKey: STASH,
     isMainFrame: false,
     ...overrides,
   });
@@ -790,12 +828,12 @@ describe("snapshotPrepOp (0.9.21 fused pre-capture op)", () => {
         stashed: false,
         challengeKind: null,
       });
-      // No stash key was written — the caller skips the phase-4 restore (0 IPC).
-      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeUndefined();
+      // No stash was created — the caller skips the phase-4 restore (0 IPC).
+      expect(snapshotPrepOp(PREP()).stash).toBeUndefined();
     });
   });
 
-  test("a non-empty editable is cleared with a stash written, and the classic restore round-trips it", () => {
+  test("a non-empty editable is cleared with a stash created, and the classic restore round-trips it", () => {
     const doc = new FakeDocument();
     const editable = el({ editable: true, text: "secret typed text" });
     doc.append(editable, el({ text: "ordinary page text" }));
@@ -809,9 +847,12 @@ describe("snapshotPrepOp (0.9.21 fused pre-capture op)", () => {
         challengeKind: null,
       });
       expect(editable.textContent).toBe("");
-      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeDefined();
+      // 0.10.4 T19a: the stash rides on the result object (production holds
+      // the result as a driver JSHandle) — never on globalThis.
+      expect(result.stash).toBeDefined();
+      expect((globalThis as unknown as Record<string, unknown>).__test_stash__).toBeUndefined();
       // The stash stays compatible with the classic phase-4 restore op.
-      expect(editableContentOp({ op: "restore", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restore", result })).toEqual({
         restored: 1,
         skipped: 0,
       });
@@ -831,7 +872,7 @@ describe("snapshotPrepOp (0.9.21 fused pre-capture op)", () => {
       expect(result.cleared).toBe(0);
       expect(result.editableElementsFound).toBe(2);
       expect(result.stashed).toBe(false);
-      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeUndefined();
+      expect(result.stash).toBeUndefined();
       // Nothing was mutated.
       expect(whitespace.textContent).toBe("   \n\t ");
     });
@@ -852,7 +893,7 @@ describe("snapshotPrepOp (0.9.21 fused pre-capture op)", () => {
       });
       expect(editable.style.display).toBe("none");
       expect(editable.textContent).toBe("secret"); // hide never mutates content
-      expect(editableContentOp({ op: "restoreHidden", stashKey: STASH })).toEqual({
+      expect(runOp({ op: "restoreHidden", result })).toEqual({
         restored: 1,
         skipped: 0,
       });
@@ -897,7 +938,7 @@ describe("snapshotPrepOp (0.9.21 fused pre-capture op)", () => {
       expect(() => snapshotPrepOp(PREP())).toThrow("designMode document");
       // No mutation happened before the refusal.
       expect(editable.textContent).toBe("secret");
-      expect((globalThis as unknown as Record<string, unknown>)[STASH]).toBeUndefined();
+      expect(heldResult).toBeUndefined();
     });
   });
 
@@ -1196,7 +1237,6 @@ describe("snapshotPrepOp challenge parity with detectChallengeInPage", () => {
         const fused = snapshotPrepOp({
           op: "prep",
           tier: "clear",
-          stashKey: STASH,
           isMainFrame: false,
         });
         expect(classic.kind).toBe(expected);
@@ -1209,9 +1249,9 @@ describe("snapshotPrepOp challenge parity with detectChallengeInPage", () => {
   test("parity: no document — the classic scan answers null while the fused op refuses (fail-closed)", () => {
     withDocument(undefined, () => {
       expect(detectChallengeInPage()).toEqual({ kind: null });
-      expect(() =>
-        snapshotPrepOp({ op: "prep", tier: "clear", stashKey: STASH, isMainFrame: false }),
-      ).toThrow("no document");
+      expect(() => snapshotPrepOp({ op: "prep", tier: "clear", isMainFrame: false })).toThrow(
+        "no document",
+      );
     });
   });
 });

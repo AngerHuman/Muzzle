@@ -97,13 +97,19 @@ function makeRecordingBrowser(controls: FakeControls): Browser {
       // ref+field fill path: password target type + origin + fill + tracking.
       evaluate: async () => ({
         tag: "input",
-        type: "password",
+        typeProp: "password",
+        typeAttr: "password",
+        ownTypeAccessor: false,
+        ownTagAccessor: false,
         sameOriginWithTop: true,
       }),
       elementHandle: async () => ({
         evaluate: async () => ({
           tag: "input",
-          type: "password",
+          typeProp: "password",
+          typeAttr: "password",
+          ownTypeAccessor: false,
+          ownTagAccessor: false,
           sameOriginWithTop: true,
         }),
         fill: async () => {},

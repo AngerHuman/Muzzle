@@ -882,7 +882,10 @@ for provider-bound secrets such as Vaultwarden. **Field minimization**: when
 `ref`+`field` (or just `field`) targets a single field, the Hub sends ONLY that
 field's value to the navigator — never both. The navigator verifies the target
 element type immediately before filling: password values go only into
-`<input type="password">`, username values never into password inputs.
+`<input type="password">`, username values never into password inputs
+(0.10.4 T19a: the check cross-reads the IDL `type` property AND the content
+attribute and refuses elements carrying own `type`/`tagName` accessor
+overrides, so a page-defined getter can no longer spoof a password target).
 Browser fill never grants or consumes the plain/inject
 policy modes to resolve external values. External binding/source/provider
 states fail closed onto the shared op error vocabulary (`not_found`,
@@ -1119,12 +1122,26 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   into visible text while the screenshot was already blocked. The snapshot
   additionally runs a string-level backstop on the returned (value-redacted)
   text, so a password that reached the aria capture through an accessible
-  name (aria-label etc.) refuses the snapshot too. Cross-origin frames are SKIPPED and
-  never receive the password values — a deliberate security decision: a
-  third-party iframe's page JS could hook the evaluate argument and steal the
-  passwords, and due to SOP a cross-origin frame cannot read the injected
-  password from another frame's DOM anyway (the password can only appear in
-  the injection frame or same-origin frames). Any input/textarea holding an
+  name (aria-label etc.) refuses the snapshot too. 0.10.4 (T19a) removed the password
+  values from the scan entirely: the request carries NO secrets to ANY
+  frame — the in-page op only EXTRACTS bounded candidate strings (control
+  values, rendered text, every attribute value) and the matching against
+  the injected-password set happens in the navigator process, so no
+  frame's page JS can hook an evaluate argument and steal passwords. The
+  extractor and the closed-shadow registry avoid mutable prototypes
+  (indexed loops, direct comparisons, no getComputedStyle), so page-side
+  prototype overrides cannot blind the scan. Cross-origin frames are
+  SKIPPED (scan scope), and about:blank/about:srcdoc frames are scanned
+  only when a no-argument SOP probe proves they INHERIT the parent origin
+  — a sandboxed one has an opaque origin and is excluded. A truncated or
+  malformed extraction fails CLOSED (the operation is refused). Threat
+  model: the reveal scan is defense-in-depth against BENIGN UI
+  accidentally exposing a filled password (show-password toggles, text
+  mirrored into the DOM); the hard boundary is the pre-fill
+  `allowed_domains` check — a malicious page can read the filled input
+  value with its own JS and render it where no scan looks (canvas, a
+  sandboxed srcdoc iframe, literal CSS pseudo-element content), a
+  documented residual rather than a scan bug. Any input/textarea holding an
   injected password
   while its type is not `password` (Show-password toggle, page-swapped
   element), or any visible text node containing an injected password
@@ -1451,9 +1468,12 @@ requests nothing gets byte-for-byte the pre-0.9.3 result shape.
   byte-identically to static text (`- generic [ref=eN]: text`), so no string
   rule can distinguish it — instead the snapshot operation briefly EMPTIES
   the editable regions in the page around the capture (atomic per-frame
-  clear, original child nodes stashed and re-appended afterwards, shadow
-  roots included, restore guarded against clobbering content added during
-  the window) and refuses the snapshot with the structured error
+  clear, original child nodes stashed NON-ENUMERABLY on the op result
+  object — held by the navigator as a driver JSHandle and passed back to
+  the restore op, never written to the page's globalThis, where page JS
+  could enumerate or tamper with the stash during the capture window
+  (0.10.4 T19a) — and re-appended afterwards, shadow roots included,
+  restore guarded against clobbering content added during the window) and refuses the snapshot with the structured error
   `snapshot_unredactable` (mapped through the Hub to the op error of the
   same name) whenever the clear or the post-capture verification scan cannot
   run on a capturable frame or finds content that reappeared mid-capture.

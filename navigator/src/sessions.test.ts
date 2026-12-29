@@ -17,7 +17,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser, BrowserContext, Frame, Page } from "playwright-core";
+import type { Browser, BrowserContext, Frame, JSHandle, Page } from "playwright-core";
 import { BROWSER_ENV_ALLOWLIST } from "./browser-env";
 import { EgressIngress } from "./egress-ingress";
 import { SessionService } from "./session-service";
@@ -780,7 +780,8 @@ describe("typeTextBounded (T21 typing budget, R1)", () => {
 // ---------------------------------------------------------------------------
 
 type FakeFrame = {
-  evaluate: (fn: unknown, request: { op: string; stashKey?: string }) => Promise<unknown>;
+  evaluate: (fn: unknown, request: { op: string }) => Promise<unknown>;
+  evaluateHandle: (fn: unknown, request: { op: string }) => Promise<unknown>;
   url: () => string;
 };
 
@@ -788,44 +789,60 @@ function fakePage(frames: Frame[]): Page {
   return { frames: () => frames } as unknown as Page;
 }
 
+/**
+ * A fake driver JSHandle over a phase-1 result object (0.10.4 T19a): the
+ * summary evaluate reads `r.stash !== undefined` off the canned result.
+ */
+function fakeResultHandle(withStash: boolean, onDispose?: () => void) {
+  return {
+    evaluate: async (fn: (r: { stash?: unknown }) => unknown) =>
+      fn(withStash ? { stash: { entries: [] } } : {}),
+    dispose: async () => {
+      onDispose?.();
+    },
+  };
+}
+
 function fakeFrame(overrides: Partial<FakeFrame> = {}): FakeFrame {
   return {
     evaluate: async () => ({}),
+    evaluateHandle: async () => fakeResultHandle(true),
     url: () => "https://example.com/",
     ...overrides,
   };
 }
 
 describe("editable-content phase helpers (DRY #5)", () => {
-  test("phase 1 sends the tier's op and records succeeded frames", async () => {
-    const requests: Array<{ op: string; stashKey?: string }> = [];
+  test("phase 1 sends the tier's op and records the result handles", async () => {
+    const requests: Array<{ op: string }> = [];
     const frame = fakeFrame({
-      evaluate: async (_fn, request) => {
+      evaluateHandle: async (_fn, request) => {
         requests.push(request);
-        return { cleared: 1 };
+        return fakeResultHandle(true);
       },
     });
     const page = fakePage([frame as unknown as Frame]);
-    const succeeded = new Set<Frame>();
-    await runEditableContentPhase1(page, "bs_t", "clear", "stashK", succeeded);
-    expect(requests).toEqual([{ op: "clear", stashKey: "stashK" }]);
-    expect(succeeded.size).toBe(1);
+    const stashes = new Map<Frame, JSHandle>();
+    await runEditableContentPhase1(page, "bs_t", "clear", stashes);
+    expect(requests).toEqual([{ op: "clear" }]);
+    expect(stashes.size).toBe(1);
 
     requests.length = 0;
-    const succeededHide = new Set<Frame>();
-    await runEditableContentPhase1(page, "bs_t", "hide", "stashK2", succeededHide);
-    expect(requests).toEqual([{ op: "hide", stashKey: "stashK2" }]);
+    const stashesHide = new Map<Frame, JSHandle>();
+    await runEditableContentPhase1(page, "bs_t", "hide", stashesHide);
+    expect(requests).toEqual([{ op: "hide" }]);
+    expect(stashesHide.size).toBe(1);
   });
 
   test("phase 1 propagates a NavigatorError unchanged (structured code kept)", async () => {
     const boom = new NavigatorError("boom", "snapshot_timeout");
     const frame = fakeFrame({
-      evaluate: async () => {
+      evaluateHandle: async () => {
         throw boom;
       },
     });
     const page = fakePage([frame as unknown as Frame]);
-    const err = await runEditableContentPhase1(page, "bs_t", "clear", "k", new Set()).catch(
+    const err = await runEditableContentPhase1(page, "bs_t", "clear", new Map()).catch(
       (e: unknown) => e,
     );
     expect(err).toBe(boom);
@@ -836,12 +853,12 @@ describe("editable-content phase helpers (DRY #5)", () => {
     // after the bounded retries the classification refuses the snapshot
     // fail-closed instead of capturing unverified content.
     const frame = fakeFrame({
-      evaluate: async () => {
+      evaluateHandle: async () => {
         throw new Error("wedged evaluate");
       },
     });
     const page = fakePage([frame as unknown as Frame]);
-    const err = await runEditableContentPhase1(page, "bs_t", "clear", "k", new Set()).catch(
+    const err = await runEditableContentPhase1(page, "bs_t", "clear", new Map()).catch(
       (e: unknown) => e,
     );
     expect(err).toBeInstanceOf(NavigatorError);
@@ -882,8 +899,9 @@ describe("editable-content phase helpers (DRY #5)", () => {
     await expect(assertNoEditableContentPhase(page, "bs_t", "clear")).resolves.toBeUndefined();
   });
 
-  test("phase 4 restores with the tier's op, skips detached frames, swallows failures", async () => {
-    const requests: Array<{ op: string; stashKey?: string }> = [];
+  test("phase 4 restores with the tier's op, skips detached frames, swallows failures, disposes handles", async () => {
+    const requests: Array<{ op: string; result?: unknown }> = [];
+    let disposed = 0;
     const attached = fakeFrame({
       evaluate: async (_fn, request) => {
         requests.push(request);
@@ -902,22 +920,44 @@ describe("editable-content phase helpers (DRY #5)", () => {
     });
     // Only `attached` and `failing` are in page.frames(); `detached` is not.
     const page = fakePage([attached as unknown as Frame, failing as unknown as Frame]);
-    const frames = new Set<Frame>([
-      attached as unknown as Frame,
-      detached as unknown as Frame,
-      failing as unknown as Frame,
+    const stashes = new Map<Frame, JSHandle>([
+      [
+        attached as unknown as Frame,
+        fakeResultHandle(true, () => {
+          disposed += 1;
+        }) as unknown as JSHandle,
+      ],
+      [
+        detached as unknown as Frame,
+        fakeResultHandle(true, () => {
+          disposed += 1;
+        }) as unknown as JSHandle,
+      ],
+      [
+        failing as unknown as Frame,
+        fakeResultHandle(true, () => {
+          disposed += 1;
+        }) as unknown as JSHandle,
+      ],
     ]);
 
     await expect(
-      restoreEditableContentPhase(page, "bs_t", "clear", "stashK", frames),
+      restoreEditableContentPhase(page, "bs_t", "clear", stashes),
     ).resolves.toBeUndefined();
-    expect(requests).toEqual([{ op: "restore", stashKey: "stashK" }]);
+    expect(requests.map((r) => r.op)).toEqual(["restore"]);
+    // The restore request carries the phase-1 result handle as `result`.
+    expect(requests[0]?.result).toBeDefined();
+    // All three handles were disposed (the detached frame's stash died
+    // with the frame, but its driver handle is still released); the
+    // detached frame itself never received an evaluate.
+    expect(disposed).toBe(3);
 
     requests.length = 0;
+    disposed = 0;
     await expect(
-      restoreEditableContentPhase(page, "bs_t", "hide", "stashK2", frames),
+      restoreEditableContentPhase(page, "bs_t", "hide", stashes),
     ).resolves.toBeUndefined();
-    expect(requests).toEqual([{ op: "restoreHidden", stashKey: "stashK2" }]);
+    expect(requests.map((r) => r.op)).toEqual(["restoreHidden"]);
   });
 });
 

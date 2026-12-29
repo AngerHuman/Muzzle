@@ -354,6 +354,93 @@ describe("T4: fill_secret cross-origin iframe policy", () => {
 // ---------------------------------------------------------------------------
 
 describe("T5: fill TOCTOU handle binding", () => {
+  test("0.10.4 T19a: a text input with a spoofed own type getter is refused", async () => {
+    // The IDL el.type getter can be spoofed by page JS to make a visible
+    // text input masquerade as a password input. The gate cross-checks the
+    // content attribute and refuses own-accessor spoofs.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      // Spoof the resolved element: an own ACCESSOR `type` getter claiming
+      // "password" while the content attribute genuinely says "text".
+      const field = (harness.mainPage.spec.frames[0] as TicketFrameSpec).fields?.[0];
+      if (field === undefined) throw new Error("test setup: no field");
+      field.__el = {
+        tagName: "INPUT",
+        get type(): string {
+          return "password";
+        },
+        getAttribute: (name: string) => (name === "type" ? "text" : null),
+        isContentEditable: false,
+        form: null,
+        parentElement: null,
+        getClientRects: () => [{}],
+      };
+      const err = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toBe("fill target failed the element integrity check");
+      expect(harness.state.fillLog).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("0.10.4 T19a: a type property/attribute disagreement is refused", async () => {
+    // Own DATA property claiming "password" (defineProperty spoof) while the
+    // content attribute genuinely says "text" — the agreement check refuses.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const field = (harness.mainPage.spec.frames[0] as TicketFrameSpec).fields?.[0];
+      if (field === undefined) throw new Error("test setup: no field");
+      field.__el = {
+        tagName: "INPUT",
+        type: "password", // own data property — shadows the IDL getter
+        getAttribute: (name: string) => (name === "type" ? "text" : null),
+        isContentEditable: false,
+        form: null,
+        parentElement: null,
+        getClientRects: () => [{}],
+      };
+      const err = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toBe("password target is not a password input");
+      expect(harness.state.fillLog).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
   test("a navigation during the target check detaches the handle; the fill fails closed and the password is never armed", async () => {
     const harness = makeHarness({
       url: "https://example.com/",

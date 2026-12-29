@@ -28,10 +28,14 @@
  *   away with their outermost editable ancestor and are restored with it, so
  *   no ancestry re-check after mutation is ever needed (contains() stops
  *   working once nodes are detached);
- * - the cleared childNodes are stashed in the page (under a random per-op key
- *   on globalThis) as the ORIGINAL node objects — restore re-appends the same
- *   nodes, so formatting, listeners and selection survive; nothing is
- *   re-parsed from HTML;
+ * - the cleared childNodes are stashed as the ORIGINAL node objects —
+ *   restore re-appends the same nodes, so formatting, listeners and
+ *   selection survive; nothing is re-parsed from HTML. 0.10.4 T19a: the
+ *   stash is held by the NAVIGATOR process as a driver JSHandle (the
+ *   clear/hide op returns it on its result object, the caller keeps the
+ *   handle and passes it back to the restore op) — never on the page's
+ *   globalThis, where page JS could enumerate the key, read the stash or
+ *   tamper with it during the capture window;
  * - restore is guarded: a region is only refilled when its element is still
  *   connected AND still empty — content the page or the user added during the
  *   capture window is never clobbered;
@@ -110,10 +114,14 @@ export type EditableContentOp =
 export interface EditableContentRequest {
   op: EditableContentOp;
   /**
-   * Page-global key the clear stash lives under. Random per snapshot
-   * operation; required for clear/restore, unused by scan.
+   * 0.10.4 T19a: the clear/hide/prep RESULT object, passed back by the
+   * caller as its driver JSHandle (Playwright resolves the nested handle in
+   * the evaluate argument). The restore ops read the stash off it
+   * (`result.stash`) — the stash never lived on the page's globalThis,
+   * where page JS could have enumerated or tampered with it during the
+   * capture window. Unused by scan/verifyHidden.
    */
-  stashKey?: string;
+  result?: { stash?: EditableStash };
 }
 
 export interface EditableContentResult {
@@ -126,6 +134,13 @@ export interface EditableContentResult {
   skipped?: number;
   /** hide: how many editable regions were hidden from the capture. */
   hidden?: number;
+  /**
+   * clear/hide: the stash holding the original nodes / previous inline
+   * display (0.10.4 T19a) — NON-ENUMERABLE (live DOM nodes; read by name).
+   * The caller keeps the whole result as a driver JSHandle and passes it
+   * back as the restore request's `result`.
+   */
+  stash?: EditableStash;
 }
 
 // Structural DOM interfaces only — the navigator workspace has no DOM lib.
@@ -157,12 +172,20 @@ interface EditableDomDocument extends EditableDomNode {
   documentElement?: EditableDomNode | null;
 }
 
-interface EditableStashEntry {
+export interface EditableStashEntry {
   target: EditableDomNode;
   /** clear/restore: the original child nodes. */
   nodes?: unknown[];
   /** hide/restoreHidden: the previous inline display value. */
   display?: string;
+}
+
+/**
+ * The clear/hide stash (0.10.4 T19a). Lives on the op RESULT object, which
+ * the caller holds as a driver JSHandle — page JS never sees it.
+ */
+export interface EditableStash {
+  entries: EditableStashEntry[];
 }
 
 /**
@@ -196,8 +219,6 @@ export interface SnapshotPrepRequest {
   /** Discriminator (always "prep") — distinguishes this request from an EditableContentRequest in per-frame hooks and tests. */
   op: "prep";
   tier: "clear" | "hide";
-  /** Page-global key the clear/hide stash lives under (random per op). */
-  stashKey: string;
   /** True only for page.mainFrame() — computes rootSelector. */
   isMainFrame: boolean;
 }
@@ -209,8 +230,14 @@ export interface SnapshotPrepResult {
   hidden: number;
   /** Total elements with isContentEditable === true (even if empty). */
   editableElementsFound: number;
-  /** True only when a stash was actually written to globalThis[stashKey]. */
+  /** True only when a stash was actually created (ride on `stash`). */
   stashed: boolean;
+  /**
+   * The clear/hide stash (0.10.4 T19a) — present only when stashed is true.
+   * The caller holds the whole result as a driver JSHandle and passes the
+   * stash back to the restore op; it never touches the page's globalThis.
+   */
+  stash?: EditableStash;
   /** Challenge kind detected in THIS frame ("cloudflare" | "anubis" | "generic" | null). */
   challengeKind: string | null;
   /** Populated when isMainFrame === true: "body" | ":root". */
@@ -407,11 +434,25 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   // skips the phase-4 restore entirely (0 IPC) on stashed === false.
   if (chosen.length === 0) return base;
 
-  // Publish the stash BEFORE mutating anything: the entries array is captured
+  // Create the stash BEFORE mutating anything: the entries array is captured
   // by reference, so even a mid-mutation throw leaves a restorable stash.
-  const stashKey = request.stashKey;
-  const stash: { entries: EditableStashEntry[] } = { entries: [] };
-  g[stashKey] = stash;
+  // 0.10.4 T19a: the stash rides on the RETURNED result object — the caller
+  // holds the result as a driver JSHandle (evaluateHandle) and passes the
+  // stash back to the restore op. It is never written to globalThis, where
+  // page JS could enumerate or tamper with it during the capture window.
+  // The property is NON-ENUMERABLE: the stash holds live DOM nodes, must not
+  // participate in result-shape equality or any serialization of the
+  // primitive fields, and is read by name (`result.stash`).
+  const stash: EditableStash = { entries: [] };
+  const withStash = <R extends object>(result: R): R => {
+    Object.defineProperty(result, "stash", {
+      value: stash,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+    return result;
+  };
 
   if (request.tier === "hide") {
     // Reactive-editor fallback tier: never mutate editable content — remove
@@ -426,7 +467,7 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
       stash.entries.push({ target: el, display: style.display ?? "" });
       style.display = "none";
     }
-    return { ...base, hidden: chosen.length, stashed: true };
+    return withStash({ ...base, hidden: chosen.length, stashed: true });
   }
 
   // clear tier: empty the chosen regions, stashing the ORIGINAL child nodes.
@@ -448,7 +489,7 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
       shadow.replaceChildren();
     }
   }
-  return { ...base, cleared: chosen.length, stashed: true };
+  return withStash({ ...base, cleared: chosen.length, stashed: true });
 }
 
 /**
@@ -486,12 +527,12 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   }
 
   if (op === "restore" || op === "restoreHidden") {
-    const stashKey = request.stashKey;
-    const stash = (stashKey === undefined ? undefined : g[stashKey]) as
-      | { entries: EditableStashEntry[] }
-      | undefined;
-    if (stash === undefined || stashKey === undefined) return { restored: 0, skipped: 0 };
-    delete g[stashKey];
+    // 0.10.4 T19a: the clear/hide result object arrives on the request (the
+    // caller passes its driver JSHandle) — the stash is read off it, never
+    // from globalThis, where page JS could have enumerated or tampered with
+    // it during the capture window.
+    const stash = request.result?.stash;
+    if (stash === undefined) return { restored: 0, skipped: 0 };
     let restored = 0;
     let skipped = 0;
     // Reverse order: inner regions go back before the outer region that
@@ -627,16 +668,31 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   }
 
   // op === "clear" or op === "hide"
-  const stashKey = request.stashKey;
-  if (stashKey === undefined) {
-    throw new Error("editable content op: clear/hide requires a stash key");
-  }
-  // Publish the stash BEFORE mutating anything: the entries array is captured
-  // by reference, so even a mid-walk throw leaves a restorable stash behind.
-  const stash: { entries: EditableStashEntry[] } = { entries: [] };
-  g[stashKey] = stash;
-
   const chosen = collectRegions();
+
+  // No non-empty editable region: nothing is mutated, so NO stash is
+  // allocated — the caller skips the phase-4 restore for this frame
+  // entirely (0 IPC), exactly like the fused snapshotPrepOp.
+  if (chosen.length === 0) {
+    return op === "hide" ? { hidden: 0 } : { cleared: 0 };
+  }
+
+  // Create the stash BEFORE mutating anything: the entries array is captured
+  // by reference, so even a mid-walk throw leaves a restorable stash behind.
+  // 0.10.4 T19a: the stash is returned on the result object (the caller
+  // holds it as a driver JSHandle) — never written to globalThis. The
+  // property is NON-ENUMERABLE (live DOM nodes; read by name as
+  // `result.stash`; kept out of result-shape equality and serialization).
+  const stash: EditableStash = { entries: [] };
+  const withStash = <R extends object>(result: R): R => {
+    Object.defineProperty(result, "stash", {
+      value: stash,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+    return result;
+  };
 
   if (op === "hide") {
     // Reactive-editor fallback tier: never mutate editable content — remove
@@ -653,7 +709,7 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
       stash.entries.push({ target: el, display: style.display ?? "" });
       style.display = "none";
     }
-    return { hidden: chosen.length };
+    return withStash({ hidden: chosen.length });
   }
 
   // op === "clear" — Phase B: empty the chosen regions, stashing the ORIGINAL
@@ -677,5 +733,5 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
     }
   }
 
-  return { cleared: chosen.length };
+  return withStash({ cleared: chosen.length });
 }

@@ -37,6 +37,7 @@ import {
   type BrowserContext,
   type Download,
   type Frame,
+  type JSHandle,
   type Locator,
   type Page,
   type Response,
@@ -59,7 +60,6 @@ import {
   type EditableContentResult,
   editableContentOp,
   type SnapshotPrepRequest,
-  type SnapshotPrepResult,
   snapshotPrepOp,
 } from "./editable-content";
 import { type EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
@@ -285,8 +285,7 @@ export class SessionService {
     page: Page,
     sessionId: string,
     tier: "clear" | "hide",
-    stashKey: string,
-    succeededFrames: Set<Frame>,
+    stashes: Map<Frame, JSHandle>,
   ) => Promise<void>;
   readonly assertNoEditableContentPhase: (
     page: Page,
@@ -2445,16 +2444,16 @@ export class SessionService {
       options: SnapshotOptions = {},
     ): Promise<SnapshotCycleResult> {
       const { page } = session;
-      // Random per-op key: the stash lives in the page under this key between
-      // the phase-1 op and the restore.
-      const stashKey = `__muzzle_editable_${randomBytes(8).toString("hex")}`;
-      // Frames whose prep SUCCEEDED and wrote a stash — the only frames
-      // holding a stash under stashKey, hence the only frames the restore may
-      // touch. Filled INCREMENTALLY by runSnapshotPrepPhase so a later frame's
-      // refusal still restores the frames prepped so far (the pre-0.9.21
-      // invariant: a refused cycle never leaves cleared content unrestored —
-      // an orphaned stash would keep the region empty into the next cycle).
-      const stashedFrames = new Set<Frame>();
+      // 0.10.4 T19a: the clear/hide stashes are held by THIS process as
+      // driver JSHandles (one per prepped frame) — never on the page's
+      // globalThis, where page JS could enumerate or tamper with them during
+      // the capture window. Frames whose prep SUCCEEDED and returned a stash
+      // are the only frames the restore may touch. Filled INCREMENTALLY by
+      // runSnapshotPrepPhase so a later frame's refusal still restores the
+      // frames prepped so far (the pre-0.9.21 invariant: a refused cycle
+      // never leaves cleared content unrestored — an orphaned stash would
+      // keep the region empty into the next cycle).
+      const stashes = new Map<Frame, JSHandle>();
       try {
         // 0.9.21: the fused prep phase (one IPC round per frame instead of
         // three). Error mapping matches the old runEditableContentPhase1 wrap:
@@ -2463,7 +2462,7 @@ export class SessionService {
         // every frame that prepped successfully before the refusal.
         let prep: Awaited<ReturnType<typeof runSnapshotPrepPhase>>;
         try {
-          prep = await runSnapshotPrepPhase(page, sessionId, tier, stashKey, stashedFrames);
+          prep = await runSnapshotPrepPhase(page, sessionId, tier, stashes);
         } catch (err) {
           if (err instanceof NavigatorError) throw err;
           throw new UnredactableError(
@@ -2761,8 +2760,8 @@ export class SessionService {
         // restore is skipped entirely (0 IPC). A restore failure cannot leak
         // (the capture already ran on cleared/hidden regions); it can only
         // leave a region empty or hidden, which is logged without page details.
-        if (stashedFrames.size > 0) {
-          await restoreEditableContentPhase(page, sessionId, tier, stashKey, stashedFrames);
+        if (stashes.size > 0) {
+          await restoreEditableContentPhase(page, sessionId, tier, stashes);
         }
       }
     }
@@ -2959,18 +2958,57 @@ export class SessionService {
       page: Page,
       sessionId: string,
       tier: "clear" | "hide",
-      stashKey: string,
-      succeededFrames: Set<Frame>,
+      stashes: Map<Frame, JSHandle>,
     ): Promise<void> {
-      try {
-        await runEditableContentOp(
-          page,
-          sessionId,
-          { op: tier, stashKey },
-          { succeeded: succeededFrames },
-        );
-      } catch (err) {
-        if (err instanceof NavigatorError) throw err;
+      // 0.10.4 T19a: the clear/hide op returns its stash on the result
+      // object, so the per-frame call runs through evaluateHandle and the
+      // handle is kept in `stashes` for the phase-4 restore (the stash never
+      // touches the page's globalThis). Frames whose op succeeded but
+      // returned no stash are disposed immediately.
+      const frames = page.frames();
+      const settled = await Promise.allSettled(
+        frames.map((frame) =>
+          runFrameOpWithRetry(
+            page,
+            sessionId,
+            frame,
+            async () => {
+              const handle = await frame.evaluateHandle(editableContentOp, { op: tier });
+              try {
+                // Read the primitive fields back through a small evaluate on
+                // the handle (the stash holds live DOM nodes and is
+                // non-enumerable, so it never crosses here).
+                const hasStash = await handle.evaluate((r) => r.stash !== undefined);
+                return { handle, hasStash };
+              } catch (err) {
+                await handle.dispose().catch(() => {});
+                throw err;
+              }
+            },
+            {},
+          ),
+        ),
+      );
+      let firstRejection: unknown;
+      let hasRejection = false;
+      for (let i = 0; i < settled.length; i++) {
+        const entry = settled[i];
+        if (entry === undefined) continue;
+        if (entry.status === "fulfilled") {
+          const value = entry.value;
+          if (value === null) continue; // skipped frame
+          if (value.hasStash) {
+            stashes.set(frames[i] as Frame, value.handle);
+          } else {
+            await value.handle.dispose().catch(() => {});
+          }
+        } else if (!hasRejection) {
+          hasRejection = true;
+          firstRejection = entry.reason;
+        }
+      }
+      if (hasRejection) {
+        if (firstRejection instanceof NavigatorError) throw firstRejection;
         throw new UnredactableError(
           "frame_unverifiable",
           "snapshot withheld: cannot verify page content",
@@ -2990,8 +3028,8 @@ export class SessionService {
      * op's (runFrameOpWithRetry): any attached frame whose content can appear
      * in the capture but could not be prepped refuses the snapshot; detached
      * frames and frames that never committed a document are skipped. Every
-     * frame whose prep SUCCEEDED and actually wrote a stash (stashed === true)
-     * is recorded in the caller's `stashedFrames` out-param — filled
+     * frame whose prep SUCCEEDED and actually created a stash (stashed ===
+     * true) is recorded in the caller's `stashes` handle map — filled
      * incrementally during aggregation, BEFORE a rejection is thrown, so the
      * caller's finally still restores the frames prepped so far when a later
      * frame refuses (a refused cycle never leaves cleared content
@@ -3011,8 +3049,7 @@ export class SessionService {
       page: Page,
       sessionId: string,
       tier: "clear" | "hide",
-      stashKey: string,
-      stashedFrames: Set<Frame>,
+      stashes: Map<Frame, JSHandle>,
     ): Promise<{
       phase1Frames: Set<Frame>;
       totalCleared: number;
@@ -3035,14 +3072,37 @@ export class SessionService {
           const request: SnapshotPrepRequest = {
             op: "prep",
             tier,
-            stashKey,
             isMainFrame: frame === mainFrame,
           };
+          // 0.10.4 T19a: evaluateHandle — the prep result (carrying the
+          // stash when one was created) is held as a driver JSHandle and
+          // passed back to the restore op as the request's `result`.
           return runFrameOpWithRetry(
             page,
             sessionId,
             frame,
-            () => frame.evaluate(snapshotPrepOp, request),
+            async () => {
+              const handle = await frame.evaluateHandle(snapshotPrepOp, request);
+              try {
+                // Read the primitive summary fields back through a small
+                // evaluate on the handle — the stash holds live DOM nodes
+                // and is non-enumerable, so it never crosses here. The
+                // handle itself is kept for the phase-4 restore, which
+                // passes it back as the request's `result`.
+                const summary = await handle.evaluate((r) => ({
+                  cleared: r.cleared,
+                  hidden: r.hidden,
+                  editableElementsFound: r.editableElementsFound,
+                  stashed: r.stashed,
+                  challengeKind: r.challengeKind,
+                  rootSelector: r.rootSelector,
+                }));
+                return { handle, summary };
+              } catch (err) {
+                await handle.dispose().catch(() => {});
+                throw err;
+              }
+            },
             {},
           );
         }),
@@ -3059,13 +3119,28 @@ export class SessionService {
         const entry = settled[i];
         if (entry === undefined) continue;
         if (entry.status === "fulfilled") {
-          const result = entry.value as SnapshotPrepResult | null;
-          if (result === null) continue; // skipped frame — contributes nothing
+          const value = entry.value as {
+            handle: JSHandle;
+            summary: {
+              cleared: number;
+              hidden: number;
+              editableElementsFound: number;
+              stashed: boolean;
+              challengeKind: string | null;
+              rootSelector?: "body" | ":root";
+            };
+          } | null;
+          if (value === null) continue; // skipped frame — contributes nothing
           anyScanned = true;
+          const result = value.summary;
           totalCleared += result.cleared;
           totalHidden += result.hidden;
           totalEditableElementsFound += result.editableElementsFound;
-          if (result.stashed === true) stashedFrames.add(frames[i] as Frame);
+          if (result.stashed === true) {
+            stashes.set(frames[i] as Frame, value.handle);
+          } else {
+            await value.handle.dispose().catch(() => {});
+          }
           const kind = result.challengeKind;
           if (kind === "cloudflare" || kind === "anubis" || kind === "generic") {
             matched.add(kind);
