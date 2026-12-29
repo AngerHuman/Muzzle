@@ -468,7 +468,7 @@ describe("exclave ops", () => {
       "update.check",
       "update.fetch",
     ]);
-    expect(welcome.capabilities).not.toContain("secrets.rest");
+    expect(welcome.capabilities).not.toContain("secrets.browser");
 
     connection.close();
     await connection.closed;
@@ -477,11 +477,11 @@ describe("exclave ops", () => {
   test("secrets.list returns keys and modes but no values or scopes", async () => {
     const plainKey = await createSecret({
       value: "list-plain-value",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     await createSecret({
       value: "list-inject-value",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     const loginKey = await createSecret({
@@ -496,7 +496,7 @@ describe("exclave ops", () => {
           },
         ],
       },
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     const { connection } = await connectExclave(ctx);
 
@@ -519,7 +519,7 @@ describe("exclave ops", () => {
     expect(result.truncated).toBe(false);
 
     const plain = result.secrets.find((entry) => entry.key === plainKey);
-    expect(plain?.modes).toEqual({ plain: true, inject: false, rest: false });
+    expect(plain?.modes).toEqual({ plain: true, inject: false, browser: false });
     // The list shape carries type and per-field presence markers, never sizes.
     expect(plain?.type).toBe("text");
     expect(plain?.fields).toEqual({ value: "<REDACTED>" });
@@ -569,7 +569,7 @@ describe("exclave ops", () => {
   test("secrets.get releases a plain value", async () => {
     const key = await createSecret({
       value: "plain-release-value",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     const { connection } = await connectExclave(ctx);
 
@@ -585,11 +585,11 @@ describe("exclave ops", () => {
   test("a corrupt data row never releases and does not kill the listing", async () => {
     const healthyKey = await createSecret({
       value: "corrupt-healthy-value",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     const corruptKey = await createSecret({
       value: "corrupt-broken-value",
-      modes: { plain: true, inject: true, rest: false },
+      modes: { plain: true, inject: true, browser: false },
     });
     // Simulate a hand-edited / crashed-write blob and the bare schema default.
     ctx.instance.db
@@ -632,7 +632,7 @@ describe("exclave ops", () => {
   test("secrets.get denies a non-plain secret with mode_forbidden", async () => {
     const key = await createSecret({
       value: "hidden-inject-only",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
     });
     const { connection } = await connectExclave(ctx);
 
@@ -662,7 +662,7 @@ describe("exclave ops", () => {
   test("secrets.inject releases the value for an allowed binary", async () => {
     const key = await createSecret({
       value: "inject-sh-value",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     const { connection } = await connectExclave(ctx);
@@ -685,7 +685,7 @@ describe("exclave ops", () => {
   test("secrets.inject rejects a binary outside allowed_bins", async () => {
     const key = await createSecret({
       value: "inject-bin-gated",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     const { connection } = await connectExclave(ctx);
@@ -704,7 +704,7 @@ describe("exclave ops", () => {
   test("an empty allowed_bins list allows any binary", async () => {
     const key = await createSecret({
       value: "inject-open-value",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: [],
     });
     const { connection } = await connectExclave(ctx);
@@ -730,7 +730,7 @@ describe("exclave ops", () => {
       await createSecret({
         key,
         value: `page-${key}`,
-        modes: { plain: true, inject: false, rest: false },
+        modes: { plain: true, inject: false, browser: false },
       });
     }
     const { connection } = await connectExclave(ctx);
@@ -801,7 +801,7 @@ describe("exclave ops", () => {
   test("secrets.inject denies a non-inject secret with mode_forbidden", async () => {
     const key = await createSecret({
       value: "plain-only-value",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     const { connection } = await connectExclave(ctx);
 
@@ -819,7 +819,7 @@ describe("exclave ops", () => {
     const key = await createSecret({
       type: "login",
       data: { username: "ws-user@example.com", password: "ws-login-pw", totp: "ws-totp-999" },
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     const { connection } = await connectExclave(ctx);
@@ -870,7 +870,7 @@ describe("exclave ops", () => {
         brand: "Visa",
         cardholderName: "Ws Holder",
       },
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: [],
     });
     const { connection } = await connectExclave(ctx);
@@ -906,7 +906,7 @@ describe("exclave ops", () => {
     const key = await createSecret({
       type: "login",
       data: { username: "ws-atomic-user", password: "ws-atomic-pw" },
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     const { connection } = await connectExclave(ctx);
@@ -986,7 +986,7 @@ describe("exclave ops", () => {
     const key = await createSecret({
       type: "card",
       data,
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     const { connection } = await connectExclave(ctx);
@@ -1027,10 +1027,11 @@ describe("exclave ops", () => {
     expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("unknown_op");
 
-    // `secrets.rest` is M3: the method name is not in the M2 catalog either.
-    sendOp(connection, 32, "secrets.rest");
-    const rest = await opResponse<ErrFrame>(connection, 32);
-    expect(rest.code).toBe("unknown_op");
+    // A mode name is not a method: `secrets.browser` is not in the catalog
+    // either (browser fill rides `browser.fill_secret`).
+    sendOp(connection, 32, "secrets.browser");
+    const modeNameFrame = await opResponse<ErrFrame>(connection, 32);
+    expect(modeNameFrame.code).toBe("unknown_op");
 
     connection.send({ type: MESSAGE_TYPE.PING, ts: 55 });
     const pong = await connection.waitFor<{ type: number; echo: number }>((message) =>
@@ -1124,7 +1125,7 @@ describe("exclave ops", () => {
   test("responses echo the request opId", async () => {
     const key = await createSecret({
       value: "correlation-value",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     const { connection } = await connectExclave(ctx);
 

@@ -42,7 +42,7 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
     freshness: { mode: "op", syncedAt: null },
     refreshTtlMs: null,
     maxConcurrent: 4,
-    defaultModes: { plain: false, inject: true, rest: false },
+    defaultModes: { plain: false, inject: true, browser: false },
     lastError: null,
     credentialRef: null,
     config: { email: "ops@example.com", hasMasterPassword: true },
@@ -155,7 +155,7 @@ describe("EditSourceDialog", () => {
     expect(calls[0]).toEqual({
       url: "/api/sources/src_1",
       method: "PATCH",
-      body: { defaultModes: { plain: true, inject: true, rest: false } },
+      body: { defaultModes: { plain: true, inject: true, browser: false } },
     });
   });
 
@@ -166,7 +166,7 @@ describe("EditSourceDialog", () => {
     type("#source-rename", "home-vault-2");
     const rest = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
-    ).find((button) => button.textContent?.includes("REST"));
+    ).find((button) => button.textContent?.includes("Browser"));
     await act(async () => {
       rest?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -179,7 +179,7 @@ describe("EditSourceDialog", () => {
       method: "PATCH",
       body: {
         name: "home-vault-2",
-        defaultModes: { plain: false, inject: true, rest: true },
+        defaultModes: { plain: false, inject: true, browser: true },
       },
     });
   });
@@ -228,18 +228,18 @@ describe("EditSourceDialog", () => {
     const calls = stubFetch();
     const { container } = renderDialog();
 
-    // The row's stored modes: plain off, inject on, rest off.
+    // The row's stored modes: plain off, inject on, browser off.
     expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("false");
     expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("true");
-    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("false");
+    expect(modeButton("Browser").getAttribute("aria-pressed")).toBe("false");
 
     await clickMode("Plain");
     await clickMode("Inject");
-    await clickMode("REST");
+    await clickMode("Browser");
 
     expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("true");
     expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("false");
-    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("true");
+    expect(modeButton("Browser").getAttribute("aria-pressed")).toBe("true");
 
     await submitFormAsync(container);
 
@@ -247,7 +247,7 @@ describe("EditSourceDialog", () => {
     expect(calls[0]).toEqual({
       url: "/api/sources/src_1",
       method: "PATCH",
-      body: { defaultModes: { plain: true, inject: false, rest: true } },
+      body: { defaultModes: { plain: true, inject: false, browser: true } },
     });
   });
 
@@ -259,7 +259,7 @@ describe("EditSourceDialog", () => {
     await submitFormAsync(container);
     expect(document.querySelector(".form-error")?.textContent).toContain("lowercase letters");
 
-    await clickMode("REST");
+    await clickMode("Browser");
     expect(document.querySelector(".form-error")?.textContent ?? "").toBe("");
   });
 

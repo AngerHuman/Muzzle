@@ -129,7 +129,7 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
     },
     refreshTtlMs: row.refresh_ttl_ms,
     maxConcurrent: row.max_concurrent,
-    defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
+    defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_browser),
     credentialRef: row.credential_ref,
     config: safeConfig,
     status: deriveStatus(row),
@@ -155,7 +155,11 @@ export function createSourceDirectory(db: Database): SourceDirectory {
         enabled: row.enabled === 1,
         decryptable: row.decryptable === 1,
         syncedAt: row.last_sync_at,
-        defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
+        defaultModes: secretModesFromFlags(
+          row.default_plain,
+          row.default_inject,
+          row.default_browser,
+        ),
       };
     },
     listEnabled() {
@@ -165,7 +169,11 @@ export function createSourceDirectory(db: Database): SourceDirectory {
         enabled: true,
         decryptable: row.decryptable === 1,
         syncedAt: row.last_sync_at,
-        defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
+        defaultModes: secretModesFromFlags(
+          row.default_plain,
+          row.default_inject,
+          row.default_browser,
+        ),
       }));
     },
     recordHealth(id, health) {
@@ -222,12 +230,12 @@ export function updateSource(
   if (patch.maxConcurrent !== undefined) columns.max_concurrent = patch.maxConcurrent;
   if (patch.defaultModes !== undefined) {
     const modes = {
-      ...secretModesFromFlags(row.default_plain, row.default_inject, row.default_rest),
+      ...secretModesFromFlags(row.default_plain, row.default_inject, row.default_browser),
       ...patch.defaultModes,
     };
     columns.default_plain = modes.plain ? 1 : 0;
     columns.default_inject = modes.inject ? 1 : 0;
-    columns.default_rest = modes.rest ? 1 : 0;
+    columns.default_browser = modes.browser ? 1 : 0;
   }
   if (patch.enabled !== undefined) columns.enabled = patch.enabled ? 1 : 0;
 

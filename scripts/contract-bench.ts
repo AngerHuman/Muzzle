@@ -828,7 +828,7 @@ async function main(): Promise<Metrics> {
         body: JSON.stringify({
           key,
           value: "bench-value-1234",
-          modes: { plain: false, inject: true, rest: true },
+          modes: { plain: false, inject: true, browser: true },
           allowedDomains: ["example.com"],
           allowedBins: [],
         }),
@@ -844,7 +844,7 @@ async function main(): Promise<Metrics> {
     assert(row?.maskedFields?.value, "missing maskedFields.value");
     const patched = await json<{ modes: { plain: boolean } }>(`/api/secrets/${created.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ modes: { plain: true, inject: true, rest: true } }),
+      body: JSON.stringify({ modes: { plain: true, inject: true, browser: true } }),
     });
     assert(patched.modes.plain === true, "patch did not toggle plain");
     const deleted = await api(`/api/secrets/${created.id}`, { method: "DELETE" });
@@ -1094,7 +1094,7 @@ async function main(): Promise<Metrics> {
       body: JSON.stringify({
         key: plainKey,
         value: "plain-bench-value",
-        modes: { plain: true, inject: false, rest: false },
+        modes: { plain: true, inject: false, browser: false },
       }),
     });
     assert(plain.status === 201, `plain create -> ${plain.status}`);
@@ -1103,7 +1103,7 @@ async function main(): Promise<Metrics> {
       body: JSON.stringify({
         key: injectKey,
         value: "inject-bench-value",
-        modes: { plain: false, inject: true, rest: false },
+        modes: { plain: false, inject: true, browser: false },
       }),
     });
     assert(inject.status === 201, `inject create -> ${inject.status}`);
@@ -1217,7 +1217,7 @@ async function main(): Promise<Metrics> {
       body: JSON.stringify({
         key,
         value: "gated-inject-value",
-        modes: { plain: false, inject: true, rest: false },
+        modes: { plain: false, inject: true, browser: false },
         allowedBins: ["sh"],
       }),
     });

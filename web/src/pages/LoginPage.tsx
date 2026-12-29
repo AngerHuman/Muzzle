@@ -27,7 +27,7 @@ const capabilities = [
 const modes = [
   { name: "plain", detail: "explicit opt-in" },
   { name: "inject", detail: "env only, redacted" },
-  { name: "rest", detail: "server-side calls" },
+  { name: "browser", detail: "Hub-side fills" },
 ];
 
 const CODE_DIGITS = 6;

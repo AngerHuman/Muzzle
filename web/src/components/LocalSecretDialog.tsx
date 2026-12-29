@@ -66,7 +66,7 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const [initialFields, setInitialFields] = useState<Record<string, string>>({});
   const [uris, setUris] = useState("");
   const [uriMatches, setUriMatches] = useState<Record<string, string>>({});
-  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, rest: true });
+  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, browser: true });
   const [domains, setDomains] = useState("");
   const [bins, setBins] = useState("");
   const [note, setNote] = useState("");
@@ -89,7 +89,7 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
     setInitialFields(prefilled);
     setUris(editing ? urisTextOf(secret ?? null) : "");
     setUriMatches(editing ? uriMatchesOf(secret ?? null) : {});
-    setModes(secret?.modes ?? { plain: false, inject: true, rest: true });
+    setModes(secret?.modes ?? { plain: false, inject: true, browser: true });
     setDomains(scopeText(secret?.allowedDomains ?? []));
     setBins(scopeText(secret?.allowedBins ?? []));
     setNote(secret?.note ?? "");

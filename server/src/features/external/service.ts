@@ -213,7 +213,7 @@ export async function syncSourcePresence(
           key,
           type: itemType,
           // The source's defaults, never the local-secret defaults: plain and
-          // rest stay opt-in per source or per secret.
+          // browser stay opt-in per source or per secret.
           modes: liveSource.defaultModes,
           allowedDomains: [],
           allowedBins: [],

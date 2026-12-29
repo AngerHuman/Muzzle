@@ -46,7 +46,7 @@ class MockApi extends Api {
       secrets: Object.entries(this.secrets).map(([key, fields]) => ({
         key,
         type: key === "site_login" ? "login" : "text",
-        modes: { plain: true, inject: true, rest: false },
+        modes: { plain: true, inject: true, browser: false },
         fields: Object.fromEntries(
           Object.entries(fields).map(([name, value]) => [
             name,
@@ -187,7 +187,7 @@ describe("client tools", () => {
     // Presence markers, never sizes or values.
     expect(login?.fields).toEqual({ username: "<REDACTED>", password: "<REDACTED>" });
     expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
-    expect(login?.modes).toEqual({ plain: true, inject: true, rest: false });
+    expect(login?.modes).toEqual({ plain: true, inject: true, browser: false });
   });
 
   test("list_secrets surfaces total/truncated so the agent can page honestly", async () => {

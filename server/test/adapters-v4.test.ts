@@ -47,7 +47,7 @@ function createTestDb(): { db: Database; cleanup: () => void } {
   };
 }
 
-const SOURCE_DEFAULT_MODES = { plain: false, inject: true, rest: false } as const;
+const SOURCE_DEFAULT_MODES = { plain: false, inject: true, browser: false } as const;
 
 function makeFakeProvider(options: {
   onReveal?: (ref: string) => Promise<ProviderReveal>;
@@ -106,7 +106,7 @@ describe("v4 Policy vs Value separation", () => {
         key: "local_key",
         type: "text",
         data: { type: "text", value: "local-val" },
-        modes: { plain: true, inject: true, rest: false },
+        modes: { plain: true, inject: true, browser: false },
         allowedDomains: [],
         allowedBins: [],
         note: "",
@@ -502,7 +502,7 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
       // Operator-owned policy on top of the imported row.
       updateSecretPolicy(db, importedRow, {
         key: "ext_item_1",
-        modes: { plain: true, inject: false, rest: false },
+        modes: { plain: true, inject: false, browser: false },
       });
 
       const row = () =>
@@ -709,13 +709,13 @@ describe("import reconciliation", () => {
 
       // The operator tightens the imported row; the source default then changes.
       updateSecretPolicy(db, firstRow, {
-        modes: { plain: true, inject: false, rest: false },
+        modes: { plain: true, inject: false, browser: false },
         allowedBins: ["curl"],
         note: "operator note",
       });
       const sourceRow = getSource(db, source.id);
       if (!sourceRow) throw new Error("source row missing");
-      updateSource(db, sourceRow, { defaultModes: { plain: true, rest: true } }, registry);
+      updateSource(db, sourceRow, { defaultModes: { plain: true, browser: true } }, registry);
 
       upstream.set([upstreamItem("item-1"), upstreamItem("item-2")]);
       const report = await syncSourcePresence(db, directory, source.id, registry);
@@ -725,13 +725,13 @@ describe("import reconciliation", () => {
       const imported = getSecretRowByKey(db, "ext_vw_item_2");
       expect(existing?.plain).toBe(1);
       expect(existing?.inject).toBe(0);
-      expect(existing?.rest).toBe(0);
+      expect(existing?.browser).toBe(0);
       expect(existing?.allowed_bins).toBe(JSON.stringify(["curl"]));
       expect(existing?.note).toBe("operator note");
       // The new row arrived with the new defaults, not the old ones.
       expect(imported?.plain).toBe(1);
       expect(imported?.inject).toBe(1);
-      expect(imported?.rest).toBe(1);
+      expect(imported?.browser).toBe(1);
     } finally {
       cleanup();
     }

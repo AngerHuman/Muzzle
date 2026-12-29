@@ -45,7 +45,7 @@ describe("@muzzle/protocol barrel", () => {
     // compile against the barrel, markers included.
     const summary: protocol.SecretSummary = {
       key: "k",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
       type: "login",
       fields: { username: protocol.FIELD_PRESENT, password: protocol.FIELD_EMPTY },
       uris: [{ uri: "https://host.test/path", match: "host" }],

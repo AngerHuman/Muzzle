@@ -70,7 +70,7 @@ export interface ValidatedSecretPatch {
 }
 
 const TYPE_MESSAGE = `Type must be one of: ${SECRET_TYPES.join(", ")}.`;
-const MODES_MESSAGE = "Modes must be an object with boolean plain, inject and rest values.";
+const MODES_MESSAGE = "Modes must be an object with boolean plain, inject and browser values.";
 const DATA_OBJECT_MESSAGE = "Secret data must be an object.";
 const URIS_MESSAGE = `Field "uris" must be an array of at most ${MAX_URIS} entries.`;
 const URIS_OBJECT_MESSAGE = 'Each "uris" entry must be an object with "uri".';
@@ -152,8 +152,8 @@ class SecretModesDto {
   inject: boolean;
 
   @IsBoolean(MODES_MESSAGE)
-  @Default(DEFAULT_SECRET_MODES.rest)
-  rest: boolean;
+  @Default(DEFAULT_SECRET_MODES.browser)
+  browser: boolean;
 }
 
 class TextSecretDataDto extends Validator {

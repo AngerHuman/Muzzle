@@ -185,7 +185,7 @@ describe("source records never echo provider secrets", () => {
       max_concurrent: 4,
       default_plain: 0,
       default_inject: 1,
-      default_rest: 0,
+      default_browser: 0,
       enabled: 1,
       decryptable: 1,
       last_sync_at: null,
@@ -302,7 +302,7 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
       const policy = insertPolicyRow(db, {
         key: "ext_kv_db",
         type: "text",
-        modes: { plain: true, inject: true, rest: true },
+        modes: { plain: true, inject: true, browser: true },
         allowedDomains: [],
         allowedBins: [],
         note: "",
@@ -357,7 +357,7 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
       await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_db_prod");
       if (!importedRow) throw new Error("db-prod was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, rest: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, browser: true } });
       const binding = getBindingView(db, importedRow.id);
       if (!binding) throw new Error("binding missing after import");
 
@@ -463,7 +463,7 @@ describe("the provider's own item type survives the import", () => {
       await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_ssh_1");
       if (!importedRow) throw new Error("ssh-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, rest: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, browser: true } });
 
       // Policy gets the `custom` projection; the provider's word is kept, so the
       // coercion can be undone without a second trip upstream. Until a mapping
@@ -538,7 +538,7 @@ describe("revisions are part of the reveal contract", () => {
       const policy = insertPolicyRow(db, {
         key: "ext_rev",
         type: "text",
-        modes: { plain: true, inject: true, rest: true },
+        modes: { plain: true, inject: true, browser: true },
         allowedDomains: [],
         allowedBins: [],
         note: "",
@@ -620,7 +620,7 @@ describe("a custom item keeps its own field names until a type maps them", () =>
       await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_kv_1");
       if (!importedRow) throw new Error("kv-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, rest: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, browser: true } });
 
       const binding = getBindingView(db, importedRow.id);
       expect(binding?.itemType).toBe("custom");

@@ -74,7 +74,7 @@ export async function seedDemo(
 
   const insertSecret = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+      (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, created_at, updated_at)
      VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertSecretValue = db.prepare(

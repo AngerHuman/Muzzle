@@ -671,7 +671,7 @@ function isSecretSummary(value: unknown): value is SecretSummary {
   return (
     typeof modes.plain === "boolean" &&
     typeof modes.inject === "boolean" &&
-    typeof modes.rest === "boolean"
+    typeof modes.browser === "boolean"
   );
 }
 

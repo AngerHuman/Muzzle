@@ -228,7 +228,7 @@ describe("AddSourceDialog", () => {
       },
       // Always sent: the initial import runs right after the create, so the
       // modes must be in place before the first item lands.
-      defaultModes: { plain: false, inject: true, rest: false },
+      defaultModes: { plain: false, inject: true, browser: false },
     });
     // The create is followed by the initial import, and the list is re-read
     // after it so the imported state shows up.
@@ -355,7 +355,7 @@ describe("AddSourceDialog", () => {
 
     const post = calls.find((call) => call.method === "POST" && call.url.endsWith("/api/sources"));
     expect(post?.body).toMatchObject({
-      defaultModes: { plain: true, inject: true, rest: false },
+      defaultModes: { plain: true, inject: true, browser: false },
     });
   });
 
@@ -539,23 +539,23 @@ describe("AddSourceDialog mode picker (shared ModesFieldset)", () => {
     renderDialog();
     fillValid();
 
-    // Defaults: plain off, inject on, rest off.
+    // Defaults: plain off, inject on, browser off.
     expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("false");
     expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("true");
-    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("false");
+    expect(modeButton("Browser").getAttribute("aria-pressed")).toBe("false");
 
     await clickMode("Plain");
     await clickMode("Inject");
-    await clickMode("REST");
+    await clickMode("Browser");
 
     expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("true");
     expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("false");
-    expect(modeButton("REST").getAttribute("aria-pressed")).toBe("true");
+    expect(modeButton("Browser").getAttribute("aria-pressed")).toBe("true");
 
     await submit();
     const post = postCalls(calls).find((call) => call.url.endsWith("/api/sources"));
     expect(post?.body).toMatchObject({
-      defaultModes: { plain: true, inject: false, rest: true },
+      defaultModes: { plain: true, inject: false, browser: true },
     });
   });
 
@@ -565,7 +565,7 @@ describe("AddSourceDialog mode picker (shared ModesFieldset)", () => {
     await submit();
     expect(errorText()).toContain("A name is required.");
 
-    await clickMode("REST");
+    await clickMode("Browser");
     expect(errorText()).toBe("");
   });
 

@@ -21,7 +21,7 @@ const baseBound: SecretRecord = {
   freshness: { mode: "op" },
   maskedFields: {},
   uris: [{ uri: "https://app.vaultwarden.example", match: "host" }],
-  modes: { plain: false, inject: true, rest: true },
+  modes: { plain: false, inject: true, browser: true },
   allowedDomains: [],
   allowedBins: [],
   note: "",

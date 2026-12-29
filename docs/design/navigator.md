@@ -880,7 +880,7 @@ for provider-bound secrets such as Vaultwarden. **Field minimization**: when
 field's value to the navigator — never both. The navigator verifies the target
 element type immediately before filling: password values go only into
 `<input type="password">`, username values never into password inputs.
-Browser mode never grants or consumes the plain/inject/rest
+Browser fill never grants or consumes the plain/inject
 policy modes to resolve external values. External binding/source/provider
 states fail closed onto the shared op error vocabulary (`not_found`,
 `secret_pending`, `upstream_unavailable/auth/timeout/rate_limited`,

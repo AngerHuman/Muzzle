@@ -33,7 +33,7 @@ interface Props {
  */
 export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const [key, setKey] = useState("");
-  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, rest: true });
+  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, browser: true });
   const [domains, setDomains] = useState("");
   const [bins, setBins] = useState("");
   const [note, setNote] = useState("");

@@ -331,7 +331,7 @@ describe("source kinds migration", () => {
       VALUES ('src_old', 'legacy', 'bitwarden-cli', 'https://legacy.example.com/', '{}',
               '2026-01-01', '2026-01-01');
 
-      INSERT INTO secrets (id, key, type, plain, inject, rest, allowed_domains, allowed_bins,
+      INSERT INTO secrets (id, key, type, plain, inject, browser, allowed_domains, allowed_bins,
                            note, created_at, updated_at)
       VALUES ('sec_1', 'ext_legacy', 'text', 1, 1, 1, '[]', '[]', '', '2026-01-01', '2026-01-01');
       INSERT INTO secret_bindings (secret_id, source_id, external_ref, item_type, presence_json,
@@ -382,11 +382,11 @@ describe("source kinds migration", () => {
       // The rebuild's new table carries the default-mode columns with their
       // fresh-table defaults, filled without the legacy rows knowing about them.
       expect(
-        db.query("SELECT default_plain, default_inject, default_rest FROM secret_sources").get(),
+        db.query("SELECT default_plain, default_inject, default_browser FROM secret_sources").get(),
       ).toEqual({
         default_plain: 0,
         default_inject: 1,
-        default_rest: 0,
+        default_browser: 0,
       });
 
       // A raw insert with an unregistered kind is refused by the foreign key.
@@ -548,7 +548,7 @@ describe("default modes and binding bookkeeping migration", () => {
     // The source row needs a live secrets row to satisfy the binding's FK.
     const seeded = openDatabase(path);
     seeded.exec(`
-      INSERT INTO secrets (id, key, type, plain, inject, rest, allowed_domains, allowed_bins,
+      INSERT INTO secrets (id, key, type, plain, inject, browser, allowed_domains, allowed_bins,
                            note, created_at, updated_at)
       VALUES ('sec_1', 'ext_legacy', 'text', 1, 1, 0, '[]', '[]', '', '2026-01-01', '2026-01-01');
     `);
@@ -560,9 +560,9 @@ describe("default modes and binding bookkeeping migration", () => {
       // The source kept its identity and gained the fresh-table defaults.
       expect(
         db
-          .query("SELECT id, default_plain, default_inject, default_rest FROM secret_sources")
+          .query("SELECT id, default_plain, default_inject, default_browser FROM secret_sources")
           .get(),
-      ).toEqual({ id: "src_old", default_plain: 0, default_inject: 1, default_rest: 0 });
+      ).toEqual({ id: "src_old", default_plain: 0, default_inject: 1, default_browser: 0 });
 
       // The binding kept its observation and gained the new bookkeeping.
       expect(

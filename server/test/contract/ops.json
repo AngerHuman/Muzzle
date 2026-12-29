@@ -22,7 +22,7 @@
         "modes": {
           "plain": true,
           "inject": true,
-          "rest": false
+          "browser": false
         }
       }
     ],
@@ -71,7 +71,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         }
       },
       {
@@ -80,7 +80,7 @@
         "modes": {
           "plain": true,
           "inject": false,
-          "rest": false
+          "browser": false
         }
       }
     ],
@@ -103,7 +103,7 @@
             "modes": {
               "plain": false,
               "inject": true,
-              "rest": false
+              "browser": false
             },
             "fields": {
               "value": "<REDACTED>"
@@ -115,7 +115,7 @@
             "modes": {
               "plain": true,
               "inject": true,
-              "rest": false
+              "browser": false
             },
             "fields": {
               "username": "<REDACTED>",
@@ -139,7 +139,7 @@
             "modes": {
               "plain": true,
               "inject": false,
-              "rest": false
+              "browser": false
             },
             "fields": {
               "value": "<REDACTED>"
@@ -214,7 +214,7 @@
         "modes": {
           "plain": true,
           "inject": false,
-          "rest": false
+          "browser": false
         }
       }
     ],
@@ -242,7 +242,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         }
       }
     ],
@@ -309,7 +309,7 @@
         "modes": {
           "plain": true,
           "inject": false,
-          "rest": false
+          "browser": false
         }
       }
     ],
@@ -341,7 +341,7 @@
         "modes": {
           "plain": true,
           "inject": false,
-          "rest": false
+          "browser": false
         }
       }
     ],
@@ -394,7 +394,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": ["sh"]
       }
@@ -433,7 +433,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": ["sh"]
       }
@@ -470,7 +470,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": ["sh"]
       }
@@ -504,7 +504,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": []
       }
@@ -538,7 +538,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": ["sh"]
       }
@@ -573,7 +573,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": ["sh"]
       }
@@ -608,7 +608,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": ["sh"]
       }
@@ -649,7 +649,7 @@
         "modes": {
           "plain": true,
           "inject": false,
-          "rest": false
+          "browser": false
         }
       }
     ],
@@ -700,7 +700,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": []
       }
@@ -729,7 +729,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": ["sh"]
       }
@@ -796,7 +796,7 @@
         "modes": {
           "plain": false,
           "inject": true,
-          "rest": false
+          "browser": false
         },
         "allowedBins": []
       }
@@ -952,7 +952,7 @@
     "secrets": [],
     "send": {
       "opId": 1,
-      "method": "secrets.rest",
+      "method": "secrets.browser",
       "params": {}
     },
     "expect": {
@@ -1074,7 +1074,7 @@
         "modes": {
           "plain": true,
           "inject": true,
-          "rest": false
+          "browser": false
         }
       }
     ],

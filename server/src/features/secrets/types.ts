@@ -137,7 +137,7 @@ export interface SecretPolicyRow {
   type: string;
   plain: number;
   inject: number;
-  rest: number;
+  browser: number;
   /** 1 routes plain/inject access through the operations approval queue (PR 2). */
   require_approval: number;
   allowed_domains: string;

@@ -64,7 +64,7 @@ describe("LocalSecretDialog edit mode", () => {
       password: "sk-proj-••••••••",
       uris: [{ uri: "https://media.example.com", match: "host" }],
     },
-    modes: { plain: false, inject: true, rest: true },
+    modes: { plain: false, inject: true, browser: true },
     allowedDomains: [],
     allowedBins: ["curl"],
     note: "http://media.example.com:8096",

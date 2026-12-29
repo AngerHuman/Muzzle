@@ -162,10 +162,17 @@ export const ALL_SECRET_FIELD_NAMES: ReadonlySet<string> = new Set(
 
 // --- modes ---------------------------------------------------------------------
 
+/**
+ * The three access modes of a secret. `browser` (0.10.0 PR 3, renamed from
+ * the never-enforced `rest` placeholder) is the Hub-side browser-fill mode:
+ * the Hub resolves the value and types it into the navigator itself, so the
+ * value never crosses to the exclave. Its domain policy is `allowed_domains`;
+ * `allowed_bins` does not apply to it.
+ */
 export interface SecretModes {
   plain: boolean;
   inject: boolean;
-  rest: boolean;
+  browser: boolean;
 }
 
 /**
@@ -173,18 +180,18 @@ export interface SecretModes {
  * used to hand-build (`{ plain: row.plain === 1, … }` copies in the secrets
  * and sources services). Any flag that is not exactly 1 reads as false.
  */
-export function secretModesFromFlags(plain: number, inject: number, rest: number): SecretModes {
-  return { plain: plain === 1, inject: inject === 1, rest: rest === 1 };
+export function secretModesFromFlags(plain: number, inject: number, browser: number): SecretModes {
+  return { plain: plain === 1, inject: inject === 1, browser: browser === 1 };
 }
 
 /** The `modes` defaults a create payload receives. */
-export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, rest: true };
+export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, browser: true };
 
 /**
  * Modes a newly imported source item receives. Mirrors the pre-import bind
- * default: inject only, plain and rest stay opt-in per source or per secret.
+ * default: inject only, plain and browser stay opt-in per source or per secret.
  */
-export const DEFAULT_SOURCE_MODES: SecretModes = { plain: false, inject: true, rest: false };
+export const DEFAULT_SOURCE_MODES: SecretModes = { plain: false, inject: true, browser: false };
 
 // --- key and field names ---------------------------------------------------------
 

@@ -13,7 +13,7 @@
  * Local-vault login secrets resolve from the local value store. Provider-bound
  * (external) secrets resolve username/password through the same
  * `ProviderRegistry` + reveal single-flight the vault read model uses — but
- * browser mode never grants or consumes the plain/inject/rest policy modes to
+ * browser fill never grants or consumes the plain/inject policy modes to
  * get there: the browser policy checks above are the only gate. Every
  * binding/source/provider state fails closed and maps onto the shared op error
  * vocabulary (the same codes `secrets.get`/`secrets.inject` answer).

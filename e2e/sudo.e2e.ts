@@ -84,7 +84,7 @@ describe("A1: unprivileged client without muzzle-execd", () => {
     await server.createSecret({
       key: "e2e_plain",
       value: "plain",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     built = await server.buildExclave("noexecd");
     client = spawnClient(built.binaryPath);
@@ -227,7 +227,7 @@ describe("B: real root muzzle-execd + real Hub", () => {
       await server.createSecret({
         key: "e2e_plain",
         value: "root-suite-plain",
-        modes: { plain: true, inject: false, rest: false },
+        modes: { plain: true, inject: false, browser: false },
       });
       built = await server.buildExclave("rootsudo");
       keys = await signingKeys(server);

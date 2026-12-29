@@ -64,7 +64,7 @@ function secretSourcesDdl(table: string): string {
   -- modes; these columns are read by the import path only.
   default_plain INTEGER NOT NULL DEFAULT 0 CHECK (default_plain IN (0,1)),
   default_inject INTEGER NOT NULL DEFAULT 1 CHECK (default_inject IN (0,1)),
-  default_rest INTEGER NOT NULL DEFAULT 0 CHECK (default_rest IN (0,1)),
+  default_browser INTEGER NOT NULL DEFAULT 0 CHECK (default_browser IN (0,1)),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
   decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
   last_sync_at TEXT,
@@ -84,7 +84,11 @@ CREATE TABLE IF NOT EXISTS secrets (
   type TEXT NOT NULL DEFAULT 'text',
   plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
   inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
-  rest INTEGER NOT NULL DEFAULT 1 CHECK (rest IN (0,1)),
+  -- 0.10.0 PR 3: the Hub-side browser-fill mode (renamed from the never-
+  -- enforced \`rest\` placeholder by migrateSecretsRestToBrowser). The Hub
+  -- resolves the value and types it into the navigator itself; allowed_domains
+  -- is its domain policy (allowed_bins does not apply).
+  browser INTEGER NOT NULL DEFAULT 1 CHECK (browser IN (0,1)),
   -- 0.10.0 PR 2: route plain/inject access through the unified operations
   -- approval queue instead of serving the value synchronously.
   require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1)),
@@ -731,7 +735,9 @@ function migrateSourceKindsTable(db: Database): void {
  * source imports exactly like a new one. `migrateSourceKindsTable`'s rebuild
  * never sees these columns: it copies `SECRET_SOURCES_COLUMNS` (the 15 legacy
  * columns) into a table built by `secretSourcesDdl`, whose defaults fill the
- * rest — this migration is what covers a post-`source_kinds` database.
+ * remainder — this migration is what covers a post-`source_kinds` database.
+ * The `default_browser` arm also covers databases whose `default_rest` column
+ * was renamed by `migrateSecretsRestToBrowser` (it runs first).
  */
 function migrateSecretSourcesTable(db: Database): void {
   if (!tableNames(db).has("secret_sources")) return;
@@ -747,10 +753,59 @@ function migrateSecretSourcesTable(db: Database): void {
         "ALTER TABLE secret_sources ADD COLUMN default_inject INTEGER NOT NULL DEFAULT 1 CHECK (default_inject IN (0,1));",
       );
     }
-    if (!cols.has("default_rest")) {
+    if (!cols.has("default_browser")) {
       db.exec(
-        "ALTER TABLE secret_sources ADD COLUMN default_rest INTEGER NOT NULL DEFAULT 0 CHECK (default_rest IN (0,1));",
+        "ALTER TABLE secret_sources ADD COLUMN default_browser INTEGER NOT NULL DEFAULT 0 CHECK (default_browser IN (0,1));",
       );
+    }
+  })();
+}
+
+/**
+ * 0.10.0 PR 3: renames the never-enforced `rest` mode column to `browser`
+ * (`secrets.rest` -> `secrets.browser`, `secret_sources.default_rest` ->
+ * `secret_sources.default_browser`) and backfills `browser = 1` exactly once
+ * for the external-bound login secrets that `browser_fill_secret` already
+ * served despite `rest = 0`.
+ *
+ * Guarded by PRAGMA table_info (NOT the schema version): a fresh database
+ * already has `browser` and skips; a migrated database keeps it, so a re-run
+ * skips too — the backfill can never re-flip an operator's manual
+ * `browser = 0` on a later restart. Both renames and the backfill run in ONE
+ * transaction (SQLite DDL is transactional): a crash mid-migration rolls back
+ * cleanly instead of leaving a half-renamed database.
+ *
+ * The backfill is deliberately narrow (final review C1): only `type = 'login'`
+ * rows WITH a `secret_bindings` entry (external-bound) are flipped; a local
+ * login secret whose operator explicitly set `rest = 0` keeps `browser = 0`.
+ * Runs AFTER the fresh SCHEMA (so `secret_bindings` exists) and after
+ * `migrateSecretsTable` (so the pre-typed `type` column the backfill filters
+ * on exists on every path), and BEFORE `migrateSecretSourcesTable` so that
+ * helper never re-adds a `default_rest` column behind the rename.
+ */
+function migrateSecretsRestToBrowser(db: Database): void {
+  const tables = tableNames(db);
+  const secretCols = tables.has("secrets") ? columnNames(db, "secrets") : new Set<string>();
+  const sourceCols = tables.has("secret_sources")
+    ? columnNames(db, "secret_sources")
+    : new Set<string>();
+  const renameSecrets = secretCols.has("rest") && !secretCols.has("browser");
+  const renameSources = sourceCols.has("default_rest") && !sourceCols.has("default_browser");
+  if (!renameSecrets && !renameSources) return;
+  db.transaction(() => {
+    if (renameSecrets) {
+      db.exec("ALTER TABLE secrets RENAME COLUMN rest TO browser;");
+      // The one-time backfill rides in the SAME transaction as the rename,
+      // under the SAME guard: external-bound login secrets keep working, an
+      // explicit browser = 0 on a local login secret is never rewritten, and
+      // the column guard makes a restart unable to re-flip it.
+      db.exec(
+        "UPDATE secrets SET browser = 1 WHERE type = 'login' " +
+          "AND id IN (SELECT secret_id FROM secret_bindings);",
+      );
+    }
+    if (renameSources) {
+      db.exec("ALTER TABLE secret_sources RENAME COLUMN default_rest TO default_browser;");
     }
   })();
 }
@@ -996,8 +1051,9 @@ export function isSqliteConstraintError(
  * Version history: 1 = the pre-operations schema (every release up to
  * v0.9.22); 2 = 0.10.0 PR 1, the unified `operations` table. 0.10.0 PR 2/3
  * ship INSIDE version 2: their migrations (sudo_executions, the legacy
- * sudo_requests move, secrets.require_approval) are guarded by
- * sqlite_master / PRAGMA table_info, never by `currentVersion`. Releases up
+ * sudo_requests move, secrets.require_approval, the PR 3 rest -> browser
+ * column rename) are guarded by sqlite_master / PRAGMA table_info, never by
+ * `currentVersion`. Releases up
  * to v0.9.13 never read or wrote `user_version`; v0.9.21+ enforces this
  * guard, which is why e2e/db-downgrade.e2e.ts pins OLD_TAG to v0.9.21 — the
  * old binary refuses a version-2 database with the stable message below,
@@ -1041,6 +1097,13 @@ export function openDatabase(path: string): Database {
   // databases; the marker makes it a no-op on every later startup.
   purgeLegacyUpdateFetchOpsLog(db);
   migrateSecretsTable(db);
+  // 0.10.0 PR 3: after SCHEMA (so `secret_bindings` exists for the backfill)
+  // and after migrateSecretsTable (so the pre-typed `type` column the
+  // backfill filters on exists on every path), but before
+  // migrateSecretSourcesTable so that helper never re-adds a `default_rest`
+  // column behind the rename. PRAGMA-guarded, so fresh databases and re-runs
+  // skip it entirely.
+  migrateSecretsRestToBrowser(db);
   migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);
   // OR REPLACE (not OR IGNORE): a v1 -> v2 upgrade must UPDATE the stamped

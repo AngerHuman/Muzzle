@@ -123,21 +123,21 @@ describe("sources API redaction for a row without a driver", () => {
 describe("sources API default modes", () => {
   test("a new source defaults to inject-only and accepts explicit modes", async () => {
     const created = await createSource("modes-default");
-    expect(created.defaultModes).toEqual({ plain: false, inject: true, rest: false });
+    expect(created.defaultModes).toEqual({ plain: false, inject: true, browser: false });
 
     const explicit = await ctx.api("/api/sources", {
       method: "POST",
       body: JSON.stringify({
         ...VAULT,
         name: "modes-explicit",
-        defaultModes: { plain: true, inject: false, rest: true },
+        defaultModes: { plain: true, inject: false, browser: true },
       }),
     });
     expect(explicit.status).toBe(201);
     expect(((await explicit.json()) as SourceRecord).defaultModes).toEqual({
       plain: true,
       inject: false,
-      rest: true,
+      browser: true,
     });
   });
 
@@ -147,7 +147,7 @@ describe("sources API default modes", () => {
       body: JSON.stringify({
         ...VAULT,
         name: "modes-bad-1",
-        defaultModes: { plain: "yes", inject: true, rest: false },
+        defaultModes: { plain: "yes", inject: true, browser: false },
       }),
     });
     expect(nonBoolean.status).toBe(422);
@@ -157,7 +157,7 @@ describe("sources API default modes", () => {
       body: JSON.stringify({
         ...VAULT,
         name: "modes-bad-2",
-        defaultModes: { plain: true, inject: true, rest: false, write: true },
+        defaultModes: { plain: true, inject: true, browser: false, write: true },
       }),
     });
     expect(unknownKey.status).toBe(422);
@@ -212,7 +212,7 @@ describe("sources API default modes", () => {
     const seeded = insertPolicyRow(ctx.instance.db, {
       key: "ext_modes_patch_item",
       type: "login",
-      modes: { plain: false, inject: false, rest: true },
+      modes: { plain: false, inject: false, browser: true },
       allowedDomains: [],
       allowedBins: [],
       note: "",
@@ -238,7 +238,7 @@ describe("sources API default modes", () => {
     expect(((await patch.json()) as SourceRecord).defaultModes).toEqual({
       plain: true,
       inject: true,
-      rest: false,
+      browser: false,
     });
 
     // The patch is source policy for future imports only: the bound secret's
@@ -247,12 +247,12 @@ describe("sources API default modes", () => {
     expect(listed.find((row) => row.id === seeded.id)?.modes).toEqual({
       plain: false,
       inject: false,
-      rest: true,
+      browser: true,
     });
 
     const badPatch = await ctx.api(`/api/sources/${created.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ defaultModes: { rest: 1 } }),
+      body: JSON.stringify({ defaultModes: { browser: 1 } }),
     });
     expect(badPatch.status).toBe(422);
   });

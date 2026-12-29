@@ -84,7 +84,7 @@ function insertText(h: Harness, key: string, value: string) {
     validateSecretCreate({
       key,
       value,
-      modes: { plain: true, inject: true, rest: true },
+      modes: { plain: true, inject: true, browser: true },
       requireApproval: true,
     }),
   );
@@ -97,7 +97,7 @@ function insertLogin(h: Harness, key: string, username: string, password: string
       key,
       type: "login",
       data: { type: "login", username, password },
-      modes: { plain: true, inject: true, rest: true },
+      modes: { plain: true, inject: true, browser: true },
       requireApproval: true,
     }),
   );

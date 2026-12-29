@@ -311,9 +311,9 @@ export const SECRET_MODE_OPTIONS: { key: keyof SecretModes; label: string; descr
     { key: "plain", label: "Plain", description: "Value is returned to the agent" },
     { key: "inject", label: "Inject", description: "Passed to a subprocess environment" },
     {
-      key: "rest",
-      label: "REST",
-      description: "Reserved for the planned gateway proxy (M3) — not enforced yet",
+      key: "browser",
+      label: "Browser",
+      description: "Filled into the browser by the Hub — the value never leaves it",
     },
   ];
 
@@ -450,7 +450,7 @@ export function isSecretRecord(value: unknown): value is SecretRecord {
     modes !== null &&
     typeof (modes as Record<string, unknown>).plain === "boolean" &&
     typeof (modes as Record<string, unknown>).inject === "boolean" &&
-    typeof (modes as Record<string, unknown>).rest === "boolean" &&
+    typeof (modes as Record<string, unknown>).browser === "boolean" &&
     strings(row.allowedDomains) &&
     strings(row.allowedBins) &&
     optionalStringMap("fields") &&
@@ -693,7 +693,7 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
       typeof modes === "object" &&
       typeof modes.plain === "boolean" &&
       typeof modes.inject === "boolean" &&
-      typeof modes.rest === "boolean");
+      typeof modes.browser === "boolean");
   const freshness = row.freshness as Record<string, unknown> | null;
   return (
     typeof row.id === "string" &&

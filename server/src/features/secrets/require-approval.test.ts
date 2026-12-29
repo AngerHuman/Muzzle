@@ -93,7 +93,7 @@ describe("require_approval row shape and projection", () => {
     const row = insertPolicyRow(db, {
       key: uniqueKey("ra"),
       type: "text",
-      modes: { plain: true, inject: true, rest: true },
+      modes: { plain: true, inject: true, browser: true },
       allowedDomains: [],
       allowedBins: [],
       note: "",

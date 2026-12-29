@@ -82,7 +82,7 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       total: source.length,
       plain: source.filter((secret) => secret.modes.plain).length,
       inject: source.filter((secret) => secret.modes.inject).length,
-      rest: source.filter((secret) => secret.modes.rest).length,
+      browser: source.filter((secret) => secret.modes.browser).length,
     };
   }, [secrets]);
 
@@ -142,12 +142,12 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       render: (secret) => <FlagCell label="Inject" on={secret.modes.inject} />,
     },
     {
-      key: "rest",
-      header: "REST",
+      key: "browser",
+      header: "Browser",
       headerClassName: "th-mode",
-      headerTitle: "HTTP request is executed by the gateway",
+      headerTitle: "Secret is filled into the browser by the Hub",
       className: "td-mode",
-      render: (secret) => <FlagCell label="REST" on={secret.modes.rest} />,
+      render: (secret) => <FlagCell label="Browser" on={secret.modes.browser} />,
     },
     {
       key: "scope",
@@ -251,9 +251,9 @@ export function SecretsPage({ notify }: { notify: Notify }) {
         />
         <StatCard
           icon="globe"
-          label="REST"
-          value={secrets ? counts.rest : "—"}
-          detail="proxied by the gateway"
+          label="Browser"
+          value={secrets ? counts.browser : "—"}
+          detail="filled by the Hub"
           tone="accent"
         />
       </div>
