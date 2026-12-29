@@ -1616,6 +1616,18 @@ export class SessionService {
       inFlight.promise = doOpen();
       try {
         return await inFlight.promise;
+      } catch (err) {
+        // R09 diagnostics: log every session open failure with its stable
+        // NavigatorError code so profile_unrestorable (and any other open
+        // failure) is diagnosable from logs. Metadata only — the message is
+        // sanitized by construction (NavigatorError), never raw engine strings.
+        logLine({
+          event: "session.open_failed",
+          sessionId: input.sessionId,
+          ...(input.profileId !== undefined ? { profileId: input.profileId } : {}),
+          code: err instanceof NavigatorError ? (err.code ?? "unknown") : "internal",
+        });
+        throw err;
       } finally {
         inFlightOpens.delete(input.sessionId);
       }

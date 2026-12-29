@@ -676,6 +676,41 @@ describe("persistent profile restore (Phase 1)", () => {
     expect(sessionCount()).toBe(0);
     expect(fs.existsSync(stagingDir("bs_profile-test-2"))).toBe(false);
   });
+
+  test("a failed profile open emits session.open_failed with the profile_unrestorable code (R09 diagnostics)", async () => {
+    const logged: Array<Record<string, unknown>> = [];
+    const original = process.stdout.write;
+    process.stdout.write = ((chunk: unknown) => {
+      try {
+        const parsed = JSON.parse(String(chunk)) as Record<string, unknown>;
+        if (typeof parsed.event === "string") logged.push(parsed);
+      } catch {
+        // not a JSON log line
+      }
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      const controls: FakeControls = { browserClosed: false, contextClosed: false };
+      captureLaunch(controls);
+      await openSession(openInput({ profileId: PROFILE_ID }));
+      await closeSession("bs_profile-test-1", { saveProfile: true });
+      // Corrupt the saved metadata so the next open fails in prepare().
+      fs.writeFileSync(join(savedProfileDir(), "meta.json"), "{not json");
+      logged.length = 0;
+      await expect(
+        openSession(openInput({ sessionId: "bs_profile-test-2", profileId: PROFILE_ID })),
+      ).rejects.toMatchObject({ code: "profile_unrestorable" });
+      // The session.open_failed event was logged with the stable code.
+      const openFailed = logged.find((l) => l.event === "session.open_failed");
+      expect(openFailed).toBeDefined();
+      expect(openFailed?.code).toBe("profile_unrestorable");
+      expect(openFailed?.sessionId).toBe("bs_profile-test-2");
+      expect(openFailed?.profileId).toBe(PROFILE_ID);
+      expect(sessionCount()).toBe(0);
+    } finally {
+      process.stdout.write = original;
+    }
+  });
 });
 
 describe("startup orphan GC protects live sessions (Phase 1)", () => {

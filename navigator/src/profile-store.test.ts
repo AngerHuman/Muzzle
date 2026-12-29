@@ -1110,3 +1110,358 @@ describe("profile-store egress identity (0.9.18)", () => {
     expectStoreError(() => store.prepare("bp_1", "bs_3"), "profile_unrestorable");
   });
 });
+
+// ---------------------------------------------------------------------------
+// R09 diagnostics: profile.prepare_rejected structured logging for every
+// silent profile_unrestorable refusal branch, and commit-time meta validation.
+// ---------------------------------------------------------------------------
+
+/** Build a store that captures its structured log lines for assertions. */
+function makeLoggingStore(rootDir: string, browserVersion = "b1") {
+  const logs: Record<string, unknown>[] = [];
+  const store = new ProfileStore({
+    rootDir,
+    browserVersion,
+    log: (fields) => logs.push(fields),
+    generateFingerprint: () => FAKE_FINGERPRINT,
+  });
+  return { store, logs };
+}
+
+/** Find the single profile.prepare_rejected log line, or fail the test. */
+function expectPrepareRejected(
+  logs: Record<string, unknown>[],
+  reason: string,
+  field?: string,
+): Record<string, unknown> {
+  const rejected = logs.filter((f) => f.event === "profile.prepare_rejected");
+  expect(rejected.length).toBe(1);
+  const entry = rejected[0] as Record<string, unknown>;
+  expect(entry.reason).toBe(reason);
+  if (field !== undefined) {
+    expect(entry.field).toBe(field);
+  }
+  return entry;
+}
+
+describe("R09 diagnostics: profile.prepare_rejected logging", () => {
+  test("corrupt meta.json (invalid JSON) emits prepare_rejected with reason meta_corrupt_json", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    fs.writeFileSync(path.join(rootDir, "prof-1", "meta.json"), "not json{");
+    logs.length = 0; // clear commit/prepare logs from setup
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    const entry = expectPrepareRejected(logs, "meta_corrupt_json");
+    expect(entry.profileId).toBe("prof-1");
+    expect(entry.sessionId).toBe("sess-2");
+    // No secret/fingerprint values in the log line.
+    expect(JSON.stringify(entry)).not.toContain("seed");
+    expect(JSON.stringify(entry)).not.toContain(FAKE_FINGERPRINT.navigator.userAgent);
+  });
+
+  test("schemaVersion mismatch emits prepare_rejected with reason meta_invalid_shape and field schemaVersion", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const metaPath = path.join(rootDir, "prof-1", "meta.json");
+    const meta = readMeta(rootDir, "prof-1");
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, schemaVersion: 2 }));
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "meta_invalid_shape", "schemaVersion");
+  });
+
+  test("fingerprint not an object emits prepare_rejected with reason meta_invalid_shape and field fingerprint", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const metaPath = path.join(rootDir, "prof-1", "meta.json");
+    const meta = readMeta(rootDir, "prof-1");
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: ["not", "an", "object"] }));
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "meta_invalid_shape", "fingerprint");
+  });
+
+  test("empty fingerprint object emits prepare_rejected with reason meta_invalid_shape and field fingerprint", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const metaPath = path.join(rootDir, "prof-1", "meta.json");
+    const meta = readMeta(rootDir, "prof-1");
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: {} }));
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "meta_invalid_shape", "fingerprint");
+  });
+
+  test("malformed locale emits prepare_rejected with reason meta_invalid_shape and field locale", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const metaPath = path.join(rootDir, "prof-1", "meta.json");
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    meta.locale = "../etc";
+    fs.writeFileSync(metaPath, JSON.stringify(meta));
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "meta_invalid_shape", "locale");
+  });
+
+  test("browserVersion mismatch emits prepare_rejected with reason browser_version_mismatch", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir, "b2");
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" }, "b1");
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "browser_version_mismatch");
+  });
+
+  test("a symlinked meta.json emits prepare_rejected with reason meta_unreadable_open", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const outside = path.join(makeRootDir(), "meta.json");
+    fs.writeFileSync(outside, fs.readFileSync(path.join(rootDir, "prof-1", "meta.json")));
+    fs.rmSync(path.join(rootDir, "prof-1", "meta.json"));
+    fs.symlinkSync(outside, path.join(rootDir, "prof-1", "meta.json"));
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "meta_unreadable_open");
+  });
+
+  test("a missing meta.json emits prepare_rejected with reason meta_unreadable_open", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    fs.rmSync(path.join(rootDir, "prof-1", "meta.json"));
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "meta_unreadable_open");
+  });
+
+  test("an oversized meta.json (> MAX_META_BYTES) emits prepare_rejected with reason meta_unreadable_stat", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    // MAX_META_BYTES is 1 MiB (1024 * 1024) in profile-store.ts; a saved
+    // profile meta is tiny, so anything larger means corrupt. Pad past the
+    // cap with a JSON string field full of secret-looking bytes — the log
+    // must never echo them.
+    const secretPadding = "top-secret-padding-".repeat(60000);
+    const oversized = JSON.stringify({
+      schemaVersion: 1,
+      browserVersion: "b1",
+      fingerprint: { seed: "s", padding: secretPadding },
+    });
+    expect(oversized.length).toBeGreaterThan(1024 * 1024);
+    fs.writeFileSync(path.join(rootDir, "prof-1", "meta.json"), oversized);
+    logs.length = 0;
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(err.reason).toBe("meta_unreadable_stat");
+    const entry = expectPrepareRejected(logs, "meta_unreadable_stat");
+    expect(entry.profileId).toBe("prof-1");
+    expect(entry.sessionId).toBe("sess-2");
+    // No secret/fingerprint values in the log line.
+    const serialized = JSON.stringify(entry);
+    expect(serialized).not.toContain("top-secret-padding");
+    expect(serialized).not.toContain("seed");
+  });
+
+  test("a missing profile/ data dir emits prepare_rejected with reason data_dir_missing", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    fs.rmSync(path.join(rootDir, "prof-1", "profile"), { recursive: true, force: true });
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expectPrepareRejected(logs, "data_dir_missing");
+  });
+
+  test("branches that already log their own event do NOT double-log prepare_rejected", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+
+    // Symlinked profile dir — already logs profile.unsafe_entry_rejected.
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    const away = path.join(makeRootDir(), "away");
+    fs.renameSync(path.join(rootDir, "prof-1"), away);
+    fs.symlinkSync(away, path.join(rootDir, "prof-1"));
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(logs.filter((f) => f.event === "profile.prepare_rejected").length).toBe(0);
+    expect(logs.filter((f) => f.event === "profile.unsafe_entry_rejected").length).toBe(1);
+
+    // Empty data dir — already logs profile.empty_data_dir_rejected.
+    const rootDir2 = makeRootDir();
+    const { store: store2, logs: logs2 } = makeLoggingStore(rootDir2);
+    commitProfile(store2, rootDir2, "prof-1", "sess-1", { "a.txt": "a" });
+    const dataDir = path.join(rootDir2, "prof-1", "profile");
+    for (const entry of fs.readdirSync(dataDir)) {
+      fs.rmSync(path.join(dataDir, entry), { recursive: true, force: true });
+    }
+    logs2.length = 0;
+    expectStoreError(() => store2.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(logs2.filter((f) => f.event === "profile.prepare_rejected").length).toBe(0);
+    expect(logs2.filter((f) => f.event === "profile.empty_data_dir_rejected").length).toBe(1);
+
+    // Revoked profile — already logs profile.revoked_refused.
+    const rootDir3 = makeRootDir();
+    const { store: store3, logs: logs3 } = makeLoggingStore(rootDir3);
+    store3.revokeProfile("prof-1");
+    logs3.length = 0;
+    expectStoreError(() => store3.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(logs3.filter((f) => f.event === "profile.prepare_rejected").length).toBe(0);
+    expect(logs3.filter((f) => f.event === "profile.revoked_refused").length).toBe(1);
+  });
+
+  test("prepare_rejected logs carry metadata only — no fingerprint values, no file contents", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    const secretFingerprint = {
+      seed: "top-secret-seed-value",
+      navigator: { userAgent: "SecretAgent/1.0" },
+    };
+    commitProfile(
+      store,
+      rootDir,
+      "prof-1",
+      "sess-1",
+      { "a.txt": "secret-content" },
+      "b1",
+      secretFingerprint,
+    );
+    // Corrupt the meta to trigger a prepare_rejected.
+    fs.writeFileSync(path.join(rootDir, "prof-1", "meta.json"), "not json{");
+    logs.length = 0;
+    expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    for (const fields of logs) {
+      const serialized = JSON.stringify(fields);
+      expect(serialized).not.toContain("top-secret-seed-value");
+      expect(serialized).not.toContain("SecretAgent");
+      expect(serialized).not.toContain("secret-content");
+    }
+  });
+});
+
+describe("R09 fix: commit-time meta validation", () => {
+  test("commit rejects an invalid meta payload (empty fingerprint) before any swap", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
+    logs.length = 0;
+    // Empty fingerprint {} fails ProfileMetaDto validation.
+    const err = expectStoreError(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
+      "profile_unrestorable",
+    );
+    expect(err.reason).toBe("meta_invalid_shape");
+    // The commit was rejected BEFORE any swap: no saved profile, no temp dirs.
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    const stagingEntries = fs.readdirSync(path.join(rootDir, ".staging"));
+    expect(stagingEntries.filter((n) => n.startsWith(".new-") || n.startsWith(".old-"))).toEqual(
+      [],
+    );
+    // The commit_rejected event was logged.
+    const rejected = logs.find((f) => f.event === "profile.commit_rejected");
+    expect(rejected).toBeDefined();
+    expect(rejected?.reason).toBe("meta_invalid_shape");
+    expect(rejected?.field).toBe("fingerprint");
+  });
+
+  test("commit rejects an invalid locale before any swap", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
+    logs.length = 0;
+    const err = expectStoreError(
+      () =>
+        store.commit("prof-1", "sess-1", {
+          browserVersion: "b1",
+          fingerprint: { seed: "s" },
+          locale: "../etc",
+        }),
+      "profile_unrestorable",
+    );
+    expect(err.reason).toBe("meta_invalid_shape");
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    const rejected = logs.find((f) => f.event === "profile.commit_rejected");
+    expect(rejected?.field).toBe("locale");
+  });
+
+  test("commit rejects an invalid timezone before any swap", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
+    logs.length = 0;
+    const err = expectStoreError(
+      () =>
+        store.commit("prof-1", "sess-1", {
+          browserVersion: "b1",
+          fingerprint: { seed: "s" },
+          timezone: "Mars/Olympus",
+        }),
+      "profile_unrestorable",
+    );
+    expect(err.reason).toBe("meta_invalid_shape");
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    const rejected = logs.find((f) => f.event === "profile.commit_rejected");
+    expect(rejected?.field).toBe("timezone");
+  });
+
+  test("a rejected commit leaves the previous good profile intact", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    // First, commit a good profile.
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "good.txt": "good-data" }, "b1", {
+      seed: "good",
+    });
+    // Now try to commit an invalid meta over it.
+    const prepared = store.prepare("prof-1", "sess-2");
+    expect(prepared.status).toBe("restored");
+    fs.writeFileSync(path.join(prepared.stagingDir, "bad.txt"), "bad-data");
+    logs.length = 0;
+    expectStoreError(
+      () => store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: {} }),
+      "profile_unrestorable",
+    );
+    // The previous good profile is untouched.
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "profile", "good.txt"), "utf8")).toBe(
+      "good-data",
+    );
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "bad.txt"))).toBe(false);
+    expect(readMeta(rootDir, "prof-1").fingerprint).toEqual({ seed: "good" });
+    // No temp dir garbage left behind.
+    const stagingEntries = fs.readdirSync(path.join(rootDir, ".staging"));
+    expect(stagingEntries.filter((n) => n.startsWith(".new-") || n.startsWith(".old-"))).toEqual(
+      [],
+    );
+    // The good profile still restores.
+    expect(store.prepare("prof-1", "sess-3").status).toBe("restored");
+  });
+
+  test("a valid commit still succeeds after the validation gate", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
+    store.commit("prof-1", "sess-1", {
+      browserVersion: "b1",
+      fingerprint: { seed: "s" },
+      locale: "pl-PL",
+      timezone: "Europe/Warsaw",
+    });
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "prefs.js"))).toBe(true);
+    const meta = readMeta(rootDir, "prof-1") as SavedMeta & { locale?: string; timezone?: string };
+    expect(meta.locale).toBe("pl-PL");
+    expect(meta.timezone).toBe("Europe/Warsaw");
+    // No commit_rejected was logged.
+    expect(logs.filter((f) => f.event === "profile.commit_rejected").length).toBe(0);
+    // The profile restores cleanly.
+    expect(store.prepare("prof-1", "sess-2").status).toBe("restored");
+  });
+});
