@@ -123,12 +123,12 @@ describe("error vocabulary", () => {
 
 describe("execd SemVer and version ranges", () => {
   test("parseSemVer accepts bare and v-prefixed SemVer, rejects the rest", () => {
-    expect(parseSemVer("2.1.0")).toEqual({ major: 2, minor: 1, patch: 0, prerelease: [] });
-    expect(parseSemVer("v2.0.0")).toEqual({ major: 2, minor: 0, patch: 0, prerelease: [] });
+    expect(parseSemVer("2.1.0")).toEqual({ major: "2", minor: "1", patch: "0", prerelease: [] });
+    expect(parseSemVer("v2.0.0")).toEqual({ major: "2", minor: "0", patch: "0", prerelease: [] });
     expect(parseSemVer("2.1.0-rc.1")).toEqual({
-      major: 2,
-      minor: 1,
-      patch: 0,
+      major: "2",
+      minor: "1",
+      patch: "0",
       prerelease: ["rc", "1"],
     });
     expect(parseSemVer("2.1.0+build.5")?.prerelease).toEqual([]);
@@ -145,6 +145,26 @@ describe("execd SemVer and version ranges", () => {
     expect(compareSemVer("2.1.0", "2.1.0-rc.1")).toBeGreaterThan(0);
     expect(compareSemVer("2.1.0+build.1", "2.1.0")).toBe(0);
     expect(compareSemVer("nightly", "2.1.0")).toBeNull();
+  });
+
+  test("0.10.4 T8: components above MAX_SAFE_INTEGER compare without precision loss", () => {
+    // Regression: Number() rounded both sides to the same double and the
+    // comparator called distinct huge versions equal (or misordered them).
+    const huge = "9007199254740993"; // MAX_SAFE_INTEGER + 2
+    const huger = "9007199254740994";
+    expect(compareSemVer(`${huge}.0.0`, `${huger}.0.0`)).toBeLessThan(0);
+    expect(compareSemVer(`${huger}.0.0`, `${huge}.0.0`)).toBeGreaterThan(0);
+    expect(compareSemVer(`${huge}.0.0`, `${huge}.0.0`)).toBe(0);
+    expect(compareSemVer("1.0.0", `${huge}.0.0`)).toBeLessThan(0);
+    // A 20-digit component still orders exactly.
+    expect(compareSemVer("99999999999999999999.0.0", "100000000000000000000.0.0")).toBeLessThan(0);
+    // Numeric pre-release identifiers above MAX_SAFE_INTEGER too.
+    expect(compareSemVer(`1.0.0-${huge}`, `1.0.0-${huger}`)).toBeLessThan(0);
+    // parseSemVer keeps the digits exactly.
+    expect(parseSemVer(`${huge}.0.0`)?.major).toBe(huge);
+    // Range checks stay exact as well.
+    expect(execdVersionSatisfies(`${huger}.0.0`, `^${huge}.0.0`)).toBe(false);
+    expect(execdVersionSatisfies(`${huge}.0.0`, `^${huge}.0.0`)).toBe(true);
   });
 
   test("the range syntax is '*', '^X.Y.Z' or an exact SemVer", () => {
@@ -164,15 +184,15 @@ describe("execd SemVer and version ranges", () => {
     expect(parseExecdVersionRange("*")).toEqual({ kind: "any" });
     expect(parseExecdVersionRange("^2.1.0")).toEqual({
       kind: "caret",
-      min: { major: 2, minor: 1, patch: 0, prerelease: [] },
+      min: { major: "2", minor: "1", patch: "0", prerelease: [] },
     });
     expect(parseExecdVersionRange("^v2.1.0")).toEqual({
       kind: "caret",
-      min: { major: 2, minor: 1, patch: 0, prerelease: [] },
+      min: { major: "2", minor: "1", patch: "0", prerelease: [] },
     });
     expect(parseExecdVersionRange("2.0.0")).toEqual({
       kind: "exact",
-      version: { major: 2, minor: 0, patch: 0, prerelease: [] },
+      version: { major: "2", minor: "0", patch: "0", prerelease: [] },
     });
     expect(parseExecdVersionRange("garbage")).toBeNull();
   });

@@ -4,6 +4,7 @@ import {
   BROWSER_RUNTIME_HEADROOM_BYTES,
   BROWSER_SESSION_MEMORY_BYTES,
   BROWSER_SHM_SIZE_BYTES,
+  compareProductVersions,
   DEFAULT_API_PORT,
   DEFAULT_BROWSER_MAX_SESSIONS,
   DEFAULT_EXCLAVE_TCP_PORT,
@@ -156,6 +157,22 @@ describe("product version shape", () => {
 
   test("caps a product version at 64 characters", () => {
     expect(MAX_PRODUCT_VERSION_LENGTH).toBe(64);
+  });
+
+  test("0.10.4 T8: compareProductVersions orders huge components without precision loss", () => {
+    // Regression: Number() rounded both sides to the same double above
+    // MAX_SAFE_INTEGER and the ordering collapsed.
+    const huge = "9007199254740993";
+    const huger = "9007199254740994";
+    expect(compareProductVersions(`${huge}.0.0`, `${huger}.0.0`)).toBeLessThan(0);
+    expect(compareProductVersions(`${huger}.0.0`, `${huge}.0.0`)).toBeGreaterThan(0);
+    expect(compareProductVersions(`${huge}.0.0`, `${huge}.0.0`)).toBe(0);
+    expect(compareProductVersions("1.0.0", `${huge}.0.0`)).toBeLessThan(0);
+    expect(compareProductVersions(`1.0.0-${huge}`, `1.0.0-${huger}`)).toBeLessThan(0);
+    // Ordinary ordering is unchanged.
+    expect(compareProductVersions("0.2.0-rc.1", "0.2.0")).toBeLessThan(0);
+    expect(compareProductVersions("0.10.0", "0.9.0")).toBeGreaterThan(0);
+    expect(compareProductVersions("nightly", "0.2.0")).toBeNull();
   });
 });
 

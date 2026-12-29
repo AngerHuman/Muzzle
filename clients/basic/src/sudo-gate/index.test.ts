@@ -426,8 +426,8 @@ describe("parseSudoGateArgs", () => {
 
 describe("version handling (shared @muzzle/protocol/execd SemVer)", () => {
   test("parseSemVer accepts a bare and a v-prefixed SemVer, rejects the rest", () => {
-    expect(parseSemVer("2.0.0")).toEqual({ major: 2, minor: 0, patch: 0, prerelease: [] });
-    expect(parseSemVer("v1.4.5\n")).toEqual({ major: 1, minor: 4, patch: 5, prerelease: [] });
+    expect(parseSemVer("2.0.0")).toEqual({ major: "2", minor: "0", patch: "0", prerelease: [] });
+    expect(parseSemVer("v1.4.5\n")).toEqual({ major: "1", minor: "4", patch: "5", prerelease: [] });
     expect(parseSemVer("2.1")).toBeNull();
     expect(parseSemVer("nightly")).toBeNull();
   });

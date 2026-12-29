@@ -217,8 +217,25 @@ export const PRODUCT_VERSION_RE =
 /** Longest product version any surface accepts; a SemVer never needs more. */
 export const MAX_PRODUCT_VERSION_LENGTH = 64;
 
+/**
+ * Orders two canonical decimal strings (no leading zeros) of ARBITRARY length
+ * without precision loss (0.10.4 T8): by digit count, then lexicographically.
+ * `Number()` would silently round above MAX_SAFE_INTEGER and misorder two
+ * distinct huge components; this never does. Leading zeros are stripped
+ * first so non-canonical inputs (a pre-release identifier like "01") still
+ * compare by numeric value.
+ */
+export function compareNumericStrings(a: string, b: string): number {
+  const left = a.replace(/^0+(?=\d)/, "");
+  const right = b.replace(/^0+(?=\d)/, "");
+  if (left.length !== right.length) return left.length < right.length ? -1 : 1;
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
 interface SemverParts {
-  core: [number, number, number];
+  /** Decimal digits as written — never through `Number` (0.10.4 T8). */
+  core: [string, string, string];
   pre: string[];
 }
 
@@ -237,7 +254,7 @@ function parseProductVersion(value: string): SemverParts | null {
   const core = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
   const pre = dash === -1 ? [] : withoutBuild.slice(dash + 1).split(".");
   const [major = "0", minor = "0", patch = "0"] = core.split(".");
-  return { core: [Number(major), Number(minor), Number(patch)], pre };
+  return { core: [major, minor, patch], pre };
 }
 
 /**
@@ -256,8 +273,8 @@ export function compareProductVersions(a: string, b: string): number | null {
   if (!left || !right) return null;
 
   for (let index = 0; index < 3; index += 1) {
-    const diff = (left.core[index] ?? 0) - (right.core[index] ?? 0);
-    if (diff !== 0) return diff < 0 ? -1 : 1;
+    const order = compareNumericStrings(left.core[index] ?? "0", right.core[index] ?? "0");
+    if (order !== 0) return order;
   }
 
   // A release outranks any pre-release of the same core version.
@@ -275,7 +292,7 @@ export function compareProductVersions(a: string, b: string): number | null {
     const leftNumeric = /^\d+$/.test(leftPart);
     const rightNumeric = /^\d+$/.test(rightPart);
     // Numeric identifiers always rank below alphanumeric ones.
-    if (leftNumeric && rightNumeric) return Number(leftPart) < Number(rightPart) ? -1 : 1;
+    if (leftNumeric && rightNumeric) return compareNumericStrings(leftPart, rightPart);
     if (leftNumeric) return -1;
     if (rightNumeric) return 1;
     return leftPart < rightPart ? -1 : 1;

@@ -8,6 +8,7 @@ import {
   isString,
   isStringArray,
 } from "./guards";
+import { compareNumericStrings } from "./vocabulary";
 
 /**
  * The local wire contract between `clients/basic` (unprivileged, the exclave
@@ -47,11 +48,17 @@ export const EXECD_VERSION_RE =
 export const EXECD_VERSION_RANGE_RE =
   /^(?:\*|\^?v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
 
-/** Parsed SemVer parts; build metadata never takes part in precedence. */
+/**
+ * Parsed SemVer parts; build metadata never takes part in precedence.
+ * 0.10.4 T8: the core components are the decimal digits AS WRITTEN (strings,
+ * never `Number`) — a component above MAX_SAFE_INTEGER would otherwise lose
+ * precision at parse time and misorder two distinct versions. All ordering
+ * goes through `compareNumericStrings`.
+ */
 export interface SemVerParts {
-  major: number;
-  minor: number;
-  patch: number;
+  major: string;
+  minor: string;
+  patch: string;
   prerelease: string[];
 }
 
@@ -59,11 +66,12 @@ export interface SemVerParts {
 export function parseSemVer(text: string): SemVerParts | null {
   const match = EXECD_VERSION_RE.exec(text.trim());
   if (match === null) return null;
+  const core = (match[1] as string).split(".");
   return {
-    major: Number(match[1]?.split(".")[0]),
-    minor: Number(match[1]?.split(".")[1]),
-    patch: Number(match[1]?.split(".")[2]),
-    prerelease: match[2] === undefined ? [] : match[2].split("."),
+    major: core[0] as string,
+    minor: core[1] as string,
+    patch: core[2] as string,
+    prerelease: match[2] === undefined ? [] : (match[2] as string).split("."),
   };
 }
 
@@ -77,9 +85,9 @@ export function compareSemVer(a: string, b: string): number | null {
   const left = parseSemVer(a);
   const right = parseSemVer(b);
   if (left === null || right === null) return null;
-  if (left.major !== right.major) return left.major < right.major ? -1 : 1;
-  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1;
-  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1;
+  if (left.major !== right.major) return compareNumericStrings(left.major, right.major);
+  if (left.minor !== right.minor) return compareNumericStrings(left.minor, right.minor);
+  if (left.patch !== right.patch) return compareNumericStrings(left.patch, right.patch);
   if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0;
   if (left.prerelease.length === 0) return 1;
   if (right.prerelease.length === 0) return -1;
@@ -92,7 +100,7 @@ export function compareSemVer(a: string, b: string): number | null {
     if (leftPart === rightPart) continue;
     const leftNumeric = /^\d+$/.test(leftPart);
     const rightNumeric = /^\d+$/.test(rightPart);
-    if (leftNumeric && rightNumeric) return Number(leftPart) < Number(rightPart) ? -1 : 1;
+    if (leftNumeric && rightNumeric) return compareNumericStrings(leftPart, rightPart);
     if (leftNumeric) return -1;
     if (rightNumeric) return 1;
     return leftPart < rightPart ? -1 : 1;

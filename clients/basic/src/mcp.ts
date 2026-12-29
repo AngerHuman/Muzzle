@@ -336,6 +336,8 @@ export function createMcpHandler(deps: {
     switch (method) {
       case "server/discover":
         state.era = "modern";
+        // 0.10.4 T8: a notification gets no answer, even a truthy one.
+        if (id === undefined) return undefined;
         return {
           id,
           result: formatResult(
@@ -352,6 +354,7 @@ export function createMcpHandler(deps: {
 
       case "initialize":
         state.era = "legacy";
+        if (id === undefined) return undefined;
         return {
           id,
           result: {
@@ -367,9 +370,21 @@ export function createMcpHandler(deps: {
         return undefined;
 
       case "tools/list":
+        if (id === undefined) return undefined;
         return { id, result: formatListResult({ tools: deps.tools }, modern) };
 
       case "tools/call": {
+        // 0.10.4 T8: a tools/call without an id is a protocol violation —
+        // the method is a request, and running it fire-and-forget bypassed
+        // every concurrency and abort limit (unbounded parallel tool
+        // executions, invisible to abortAll). Reject it first, before any
+        // other answer shape: no execution, no answer (a notification is
+        // never answered), one log line.
+        if (id === undefined) {
+          deps.log(`refused id-less tools/call ${String(params?.name)}: requests must carry an id`);
+          return undefined;
+        }
+
         // Legacy clients must finish the initialize handshake first; the
         // stateless modern revision calls tools right after server/discover.
         if (!modern && !state.legacyInitialized) {
@@ -382,13 +397,6 @@ export function createMcpHandler(deps: {
         const tool = deps.tools.find((t) => t.name === name);
         if (!tool) {
           return { id, error: { code: -32000, message: `Tool ${name} not found` } };
-        }
-
-        // Only id-bearing requests take a slot: they can be queued and
-        // cancelled while waiting. A call without an id runs fire-and-forget,
-        // as before.
-        if (id === undefined) {
-          return runToolCall({ id, tool, args, controller: undefined, modern });
         }
 
         if (inFlight.has(id) || queuedCalls.some((entry) => entry.id === id)) {

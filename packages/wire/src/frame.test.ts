@@ -170,8 +170,35 @@ describe("WireFrameReader", () => {
       expect(err.code).toBe("too_large");
       expect(err.details?.maxBody).toBe(1024);
     }
-    // Only the 10 header bytes are held; no body byte was ever buffered.
-    expect(reader.bufferedBytes).toBe(HEADER_BYTES);
+    // 0.10.4 T8: the header is validated BEFORE the chunk is buffered, so
+    // not even the 10 header bytes are held — no byte of the rejected push
+    // was ever copied into the reader.
+    expect(reader.bufferedBytes).toBe(0);
+  });
+
+  test("0.10.4 T8: a lying header fails before a huge chunk is buffered", () => {
+    // Regression: push() appended the whole chunk before parse() validated
+    // the header, so one huge push cost a huge copy before being rejected.
+    const reader = new WireFrameReader();
+    const header = encodeHeader({ type: 0x30, bodyLen: 2048 }); // PING cap is 1 KiB
+    const huge = new Uint8Array(8 * 1024 * 1024);
+    huge.set(header, 0);
+    expect(codeOf(() => reader.push(huge))).toBe("too_large");
+    expect(reader.bufferedBytes).toBe(0);
+    expect(reader.capacityBytes).toBe(0);
+  });
+
+  test("0.10.4 T8: the pre-buffer header check keeps valid streams byte-identical", () => {
+    // A valid frame pushed whole still decodes, and a partial header still
+    // waits for the rest (the pre-check only runs at a frame boundary with a
+    // full header in the chunk).
+    const reader = new WireFrameReader();
+    const frame = encodeWireFrame({ type: 0x30 }, new TextEncoder().encode("{}"));
+    const half = Math.floor(frame.length / 2);
+    expect(reader.push(frame.subarray(0, half))).toEqual([]);
+    const frames = reader.push(frame.subarray(half));
+    expect(frames).toHaveLength(1);
+    expect(frames[0]?.type).toBe(0x30);
   });
 
   test("a zero-length body is bad_frame for every known type", () => {

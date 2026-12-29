@@ -325,6 +325,10 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
 
   function onData(chunk: Uint8Array): void {
     if (state === "closed") return;
+    // 0.10.4 T8: liveness follows inbound BYTES, not completed frames — a
+    // peer mid-frame (a large frame trickled in chunks) is alive, and the
+    // dead window must not kill it for not finishing a frame in time.
+    lastInboundAt = Date.now();
     let frames: WireFrame[];
     try {
       frames = reader.push(chunk);
@@ -333,7 +337,6 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       return;
     }
     for (const frame of frames) {
-      lastInboundAt = Date.now();
       if (isClosed()) return;
       let message: WireFrameMessage;
       try {

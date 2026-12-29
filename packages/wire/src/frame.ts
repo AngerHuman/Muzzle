@@ -2,6 +2,7 @@ import { WireError } from "./errors";
 import {
   decodeHeader,
   encodeHeader,
+  type FrameHeader,
   type FrameHeaderInput,
   HEADER_BYTES,
   WIRE_MAX_BODY,
@@ -128,8 +129,47 @@ export class WireFrameReader {
       if (input.length === 0) return [];
     }
 
+    // 0.10.4 T8: validate the header BEFORE the chunk is buffered. At a frame
+    // boundary the chunk starts with a header, and a lying header (oversize
+    // bodyLen, unknown critical type, busted per-type cap) must fail before
+    // `append` copies the chunk into the growable buffer — a single huge push
+    // must not cost a huge copy before it is rejected. When a partial frame is
+    // pending the header spans buffer+chunk, so the check stays in `parse`.
+    if (this.end - this.start === 0 && input.length >= HEADER_BYTES) {
+      this.checkHeader(decodeHeader(input.subarray(0, HEADER_BYTES)));
+    }
+
     if (input.length > 0) this.append(input);
     return this.parse();
+  }
+
+  /**
+   * Validates one decoded header exactly as `parse` does at a frame start:
+   * the global body cap, the type criticality (unknown critical types throw,
+   * unknown optional types are budget-metered) and the per-type caps. Pure
+   * with respect to the skip counters, so running it twice for the same
+   * header (here and in `parse`) is harmless.
+   */
+  private checkHeader(header: FrameHeader): void {
+    if (header.bodyLen > WIRE_MAX_BODY) {
+      throw new WireError(
+        "too_large",
+        `bodyLen ${header.bodyLen} exceeds the global cap ${WIRE_MAX_BODY}`,
+        { bodyLen: header.bodyLen, maxBody: WIRE_MAX_BODY, type: header.type },
+      );
+    }
+
+    const entry = getMessageEntry(header.type);
+    if (entry === undefined) {
+      if (header.type < OPTIONAL_TYPE_MIN) {
+        throw new WireError("unknown_type", `unknown critical type 0x${header.type.toString(16)}`, {
+          type: header.type,
+        });
+      }
+      this.checkUnknownBudget(header.type, header.bodyLen);
+      return;
+    }
+    this.validateKnownHeader(header.type, header.bodyLen, entry);
   }
 
   private countUnknown(bytes: number): void {
@@ -195,28 +235,14 @@ export class WireFrameReader {
 
       const header = decodeHeader(this.buffer.subarray(this.start, this.start + HEADER_BYTES));
 
-      // The global cap is checked before any body byte is buffered.
-      if (header.bodyLen > WIRE_MAX_BODY) {
-        throw new WireError(
-          "too_large",
-          `bodyLen ${header.bodyLen} exceeds the global cap ${WIRE_MAX_BODY}`,
-          { bodyLen: header.bodyLen, maxBody: WIRE_MAX_BODY, type: header.type },
-        );
-      }
+      // The global cap and the type checks run before any body byte is
+      // buffered (and, at a frame boundary, already ran in `push` before the
+      // chunk was copied in).
+      this.checkHeader(header);
 
       const entry = getMessageEntry(header.type);
 
       if (entry === undefined) {
-        if (header.type < OPTIONAL_TYPE_MIN) {
-          throw new WireError(
-            "unknown_type",
-            `unknown critical type 0x${header.type.toString(16)}`,
-            { type: header.type },
-          );
-        }
-
-        this.checkUnknownBudget(header.type, header.bodyLen);
-
         this.start += HEADER_BYTES;
         const available = this.end - this.start;
         if (header.bodyLen <= available) {
@@ -232,8 +258,7 @@ export class WireFrameReader {
         continue;
       }
 
-      this.validateKnownHeader(header.type, header.bodyLen, entry);
-
+      // Known header: already validated by checkHeader above.
       if (this.end - this.start < HEADER_BYTES + header.bodyLen) break;
 
       const bodyStart = this.start + HEADER_BYTES;
