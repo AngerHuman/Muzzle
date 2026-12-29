@@ -455,6 +455,32 @@ describe("source kinds migration", () => {
       db.close();
     }
   });
+
+  test("a v1-stamped database upgrades schema_meta.version to the current schema version", () => {
+    const path = tempDbPath();
+    // Simulate a v1 database: the previous schema stamp in BOTH places.
+    const first = openDatabase(path);
+    first.exec("PRAGMA user_version = 1");
+    first.exec("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '1')");
+    first.close();
+
+    const db = openDatabase(path);
+    try {
+      // INSERT OR REPLACE (not OR IGNORE): the upgrade must UPDATE the stale
+      // '1', not keep it next to a version-2 user_version.
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: DB_SCHEMA_VERSION });
+      expect(db.query("SELECT value FROM schema_meta WHERE key = 'version'").get()).toEqual({
+        value: String(DB_SCHEMA_VERSION),
+      });
+      // The v2 operations table exists after the upgrade.
+      const tables = (
+        db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+      ).map((row) => row.name);
+      expect(tables).toContain("operations");
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("default modes and binding bookkeeping migration", () => {

@@ -866,8 +866,10 @@ export function openDatabase(path: string): Database {
   migrateSecretsTable(db);
   migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);
+  // OR REPLACE (not OR IGNORE): a v1 -> v2 upgrade must UPDATE the stamped
+  // version, not keep the stale '1' next to a version-2 user_version.
   db.exec(
-    `INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '${DB_SCHEMA_VERSION}');`,
+    `INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '${DB_SCHEMA_VERSION}');`,
   );
   // Stamp databases this build migrated up (or created fresh) so a future
   // binary can refuse a downgrade instead of guessing from column shape.

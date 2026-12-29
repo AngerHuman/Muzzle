@@ -118,6 +118,60 @@ describe("computeOperationRequestHash", () => {
     const expected = createHash("sha256").update(canonical, "utf8").digest("hex");
     expect(computeOperationRequestHash(kind, payload)).toBe(expected);
   });
+
+  test("cyclic payloads are refused with a clear TypeError", () => {
+    const cyclic: Record<string, unknown> = { command: "cat" };
+    cyclic.self = cyclic;
+    expect(() => computeOperationRequestHash("sudo.exec", cyclic)).toThrow(TypeError);
+    expect(() => computeOperationRequestHash("sudo.exec", cyclic)).toThrow(/cyclic/);
+
+    const a: Record<string, unknown> = {};
+    const b: Record<string, unknown> = { a };
+    a.b = b;
+    expect(() => computeOperationRequestHash("sudo.exec", a)).toThrow(TypeError);
+
+    // A pathological toJSON returning `this` is a cycle too.
+    const pathological = {
+      toJSON() {
+        return this;
+      },
+    };
+    expect(() => computeOperationRequestHash("sudo.exec", pathological)).toThrow(TypeError);
+  });
+
+  test("shared (non-cyclic) sub-objects hash fine — the guard tracks the path only", () => {
+    const shared = { cwd: "/root" };
+    const payload = { first: shared, second: shared };
+    expect(() => computeOperationRequestHash("sudo.exec", payload)).not.toThrow();
+    expect(computeOperationRequestHash("sudo.exec", payload)).toBe(
+      computeOperationRequestHash("sudo.exec", {
+        first: { cwd: "/root" },
+        second: { cwd: "/root" },
+      }),
+    );
+  });
+
+  test("toJSON() objects normalize through it: an instance hashes like its JSON twin", () => {
+    const date = new Date("2026-01-01T00:00:00.000Z");
+    expect(computeOperationRequestHash("sudo.exec", { at: date })).toBe(
+      computeOperationRequestHash("sudo.exec", { at: "2026-01-01T00:00:00.000Z" }),
+    );
+
+    const url = new URL("https://example.com/path?q=1");
+    expect(computeOperationRequestHash("secret.browser", { url })).toBe(
+      computeOperationRequestHash("secret.browser", { url: "https://example.com/path?q=1" }),
+    );
+
+    class Custom {
+      constructor(private readonly value: string) {}
+      toJSON() {
+        return { wrapped: this.value };
+      }
+    }
+    expect(computeOperationRequestHash("sudo.exec", { custom: new Custom("x") })).toBe(
+      computeOperationRequestHash("sudo.exec", { custom: { wrapped: "x" } }),
+    );
+  });
 });
 
 describe("operation vocabulary", () => {

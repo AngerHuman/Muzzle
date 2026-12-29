@@ -292,10 +292,16 @@ export class WaitForOperationTool extends Tool {
 
       // One bounded long-poll slice; the Hub caps each wait at 25 s and
       // answers the current structured snapshot on timeout — never an error.
-      const snapshot = await this.api.operationWait(
-        operationId,
-        Math.min(remaining, WAIT_SLICE_MS),
-      );
+      // The slice races the AbortSignal so an MCP cancellation interrupts an
+      // active long-poll promptly instead of waiting out the slice.
+      let snapshot: OperationSnapshot;
+      try {
+        snapshot = await this.waitSlice(operationId, Math.min(remaining, WAIT_SLICE_MS), signal);
+      } catch (error) {
+        // Domain errors (not_found, terminal races) answer structured;
+        // transport failures still propagate.
+        return mapOpError(error, operationId);
+      }
       lastSnapshot = snapshot;
 
       if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
@@ -313,13 +319,53 @@ export class WaitForOperationTool extends Tool {
     // The budget elapsed while the operation was still active. Answer the
     // structured waiting state from the last slice (or one fresh read when
     // the very first slice already exhausted the budget).
-    const snapshot = lastSnapshot ?? (await this.api.operationGet(operationId));
+    let snapshot: OperationSnapshot;
+    if (lastSnapshot !== undefined) {
+      snapshot = lastSnapshot;
+    } else {
+      try {
+        snapshot = await this.api.operationGet(operationId);
+      } catch (error) {
+        return mapOpError(error, operationId);
+      }
+    }
     if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
       return waitingResult(snapshot);
     }
     if (snapshot.status === "ready") return await this.claimReady(snapshot);
     if (snapshot.status === "consumed") return consumedResult(snapshot);
     return terminalResult(snapshot);
+  }
+
+  /**
+   * One bounded wait slice, raced against the AbortSignal: an abort resolves
+   * the race immediately (the in-flight wire op is abandoned, exactly like a
+   * transport-level cancellation) and the loop's next iteration throws the
+   * abort error. The listener is always removed in `finally`.
+   */
+  private async waitSlice(
+    operationId: string,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<OperationSnapshot> {
+    if (signal === undefined) {
+      return this.api.operationWait(operationId, waitMs);
+    }
+    if (signal.aborted) {
+      throw new Error("muzzle: wait_for_operation aborted");
+    }
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(new Error("muzzle: wait_for_operation aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([this.api.operationWait(operationId, waitMs), aborted]);
+    } finally {
+      if (onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
   }
 
   /**

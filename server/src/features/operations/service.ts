@@ -272,7 +272,7 @@ export function createOperation(
       }
     }
 
-    const activeForExclave = countActiveOperationsForExclave(deps.db, input.exclaveId);
+    const activeForExclave = countActiveOperationsForExclave(deps.db, input.exclaveId, nowIso);
     if (activeForExclave >= OPERATION_LIMITS.maxActivePerExclave) {
       throw new OperationsError("rate_limited", "Too many active operations for this exclave.", {
         reason: "active_limit_per_exclave",
@@ -280,7 +280,7 @@ export function createOperation(
         active: activeForExclave,
       });
     }
-    const activeGlobal = countActiveOperationsGlobal(deps.db);
+    const activeGlobal = countActiveOperationsGlobal(deps.db, nowIso);
     if (activeGlobal >= OPERATION_LIMITS.maxActiveGlobal) {
       throw new OperationsError("rate_limited", "Too many active operations on the Hub.", {
         reason: "active_limit_global",
@@ -477,7 +477,15 @@ export async function handleOperationsClaim(
     return { operationId: row.id, kind: row.kind, ...result };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    stampOperationError(deps.db, row.id, "materialization_failed", message, nowIso);
+    // A fresh timestamp: the failure happened after the (possibly slow)
+    // materialize call, not at the pre-materialize clock read.
+    stampOperationError(
+      deps.db,
+      row.id,
+      "materialization_failed",
+      message,
+      new Date(nowMs(deps)).toISOString(),
+    );
     throw new OperationsError("operation_failed", message, {
       operationId: row.id,
       kind: row.kind,

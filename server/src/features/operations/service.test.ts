@@ -245,6 +245,23 @@ describe("createOperation", () => {
     expect(createWaiting(h).created).toBe(true);
   });
 
+  test("expired-but-unreaped rows do not transiently rate-limit before the sweeper", () => {
+    const h = makeHarness();
+    // Fill the exclave to the active cap with short-TTL operations.
+    for (let i = 0; i < OPERATION_LIMITS.maxActivePerExclave; i += 1) {
+      createWaiting(h, {
+        requestPayload: { command: `cmd-${i}`, cwd: "/root" },
+        waitTtlMs: 60_000,
+      });
+    }
+    expect(catchOpsError(() => createWaiting(h)).code).toBe("rate_limited");
+    // The clock passes every TTL: the rows are expired-but-unreaped (the
+    // sweeper has not run). The active-limit counts exclude them, so a new
+    // operation is admitted instead of transiently rate-limited.
+    h.advance(61_000);
+    expect(createWaiting(h).created).toBe(true);
+  });
+
   test("the global active limit (50) rejects with rate_limited", () => {
     const h = makeHarness();
     // 5 exclaves x 10 active each = 50 global.
@@ -543,6 +560,26 @@ describe("operations.claim (two-phase atomic one-shot)", () => {
     const error = await catchOpsErrorAsync(handleOperationsClaim(h.deps, EXCLAVE_A, operation.id));
     expect(error.code).toBe("operation_terminal");
     expect(error.details?.status).toBe("expired");
+  });
+
+  test("a ready row with no expires_at is claimable (predicate aligned with cancel)", async () => {
+    const h = makeHarness();
+    const { operation } = createWaiting(h);
+    // Transition to ready with expires_at NULL (the decide seam can clear it).
+    const nowIso = new Date(T0 + 1000).toISOString();
+    const changes = transitionOperationStatus(
+      h.db,
+      operation.id,
+      ["waiting_human"],
+      "ready",
+      { decisionActor: "admin:test", decidedAt: nowIso, expiresAt: null },
+      nowIso,
+    );
+    expect(changes).toBe(1);
+    h.materializers.register(fakeMaterializer());
+    const result = await handleOperationsClaim(h.deps, EXCLAVE_A, operation.id);
+    expect(result.operationId).toBe(operation.id);
+    expect(getOperationForExclave(h.db, EXCLAVE_A, operation.id)?.status).toBe("consumed");
   });
 });
 

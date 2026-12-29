@@ -134,8 +134,13 @@ export const OPERATION_LIMITS = {
  * `operation_already_terminal` is the deterministic answer for a cancel or an
  * idempotent replay against a terminal row that is not `consumed`;
  * `operation_already_consumed` is the one-shot guard for `consumed`.
- * `operation_unsupported` fails closed when no materializer is registered for
- * a ready operation's kind (PR 1 registers none in production).
+ * On the CLAIM path the terminal non-consumed answer is `operation_terminal`
+ * (with status/decisionNote/errorCode in details) — the claim error contract
+ * keeps its own code so a client can tell "I claimed a finished operation"
+ * apart from "I cancelled/replayed one". `operation_failed` is a claim-time
+ * TOCTOU or materialization failure; `operation_unsupported` fails closed
+ * when no materializer is registered for a ready operation's kind (PR 1
+ * registers none in production).
  */
 export const OPERATION_ERROR_CODES = [
   "not_found",
@@ -311,8 +316,14 @@ export function isOperationClaimResult(value: unknown): value is OperationClaimR
  * Normalizes a JSON value for hashing: object keys sorted recursively,
  * `undefined` object fields and `undefined` array items stripped. Non-JSON
  * values (functions, symbols, bigint) are stripped like `undefined`.
+ *
+ * Objects carrying a `toJSON()` (Date, URL, custom classes) are normalized
+ * through it first — the same value must hash identically whether it arrives
+ * as a class instance or as its plain JSON form. Cyclic structures are
+ * refused with a clear TypeError: a cycle cannot serialize, and silently
+ * hashing a truncated view would let two different requests collide.
  */
-function normalizeForHash(value: unknown): unknown {
+function normalizeForHash(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
   if (value === undefined) return undefined;
   if (value === null) return null;
   if (typeof value === "string" || typeof value === "boolean") return value;
@@ -320,21 +331,38 @@ function normalizeForHash(value: unknown): unknown {
     if (!Number.isFinite(value)) return null;
     return value;
   }
-  if (Array.isArray(value)) {
-    const items: unknown[] = [];
-    for (const item of value) {
-      const normalized = normalizeForHash(item);
-      if (normalized !== undefined) items.push(normalized);
-    }
-    return items;
-  }
   if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const normalized = normalizeForHash((value as Record<string, unknown>)[key]);
-      if (normalized !== undefined) out[key] = normalized;
+    if (seen.has(value)) {
+      throw new TypeError("computeOperationRequestHash: cyclic payload cannot be canonicalized");
     }
-    return out;
+    seen.add(value);
+    try {
+      // toJSON() first (Date -> ISO string, URL -> href, custom classes ->
+      // their JSON form), so an instance and its JSON twin hash identically.
+      // The guard above also catches a pathological toJSON returning `this`.
+      const toJSON = (value as Record<string, unknown>).toJSON;
+      if (typeof toJSON === "function") {
+        return normalizeForHash(toJSON.call(value), seen);
+      }
+      if (Array.isArray(value)) {
+        const items: unknown[] = [];
+        for (const item of value) {
+          const normalized = normalizeForHash(item, seen);
+          if (normalized !== undefined) items.push(normalized);
+        }
+        return items;
+      }
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(value).sort()) {
+        const normalized = normalizeForHash((value as Record<string, unknown>)[key], seen);
+        if (normalized !== undefined) out[key] = normalized;
+      }
+      return out;
+    } finally {
+      // Sibling branches may share a sub-object without being cyclic; the
+      // guard tracks the current path only.
+      seen.delete(value);
+    }
   }
   // Functions, symbols, bigint: not JSON, stripped like undefined.
   return undefined;

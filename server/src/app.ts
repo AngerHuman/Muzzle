@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import type { AdminEvent } from "@muzzle/protocol";
+import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
 import { SPKI_PIN_RE } from "@muzzle/protocol/wire-shapes";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
@@ -634,7 +635,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         }`,
       );
     }
-  }, 15_000);
+  }, OPERATION_LIMITS.sweeperIntervalMs);
   operationsExpiryTimer.unref?.();
   const logPruneTimer = setInterval(
     () => {
@@ -683,6 +684,20 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         // The cascade must never take the revoke route down with it (F52).
         console.warn(
           `[muzzle-server] operations revocation cascade failed for exclave "${id}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    },
+    // 0.10.0 PR 1: a hard delete revokes the exclave's active operations too
+    // (the rows carry no FK and outlive the exclave). Operations only — the
+    // legacy sudo cascade stays on the soft-revoke path.
+    onDeleted: (id) => {
+      try {
+        revokeExclaveOperations(operationsDeps, id);
+      } catch (error) {
+        console.warn(
+          `[muzzle-server] operations delete cascade failed for exclave "${id}": ${
             error instanceof Error ? error.message : String(error)
           }`,
         );
@@ -774,7 +789,13 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
           stopSudoExpiry: () => sudoExpiry.stop(),
-          stopOperationsExpiry: () => clearInterval(operationsExpiryTimer),
+          stopOperationsExpiry: () => {
+            clearInterval(operationsExpiryTimer);
+            // Hub shutdown drops the in-memory waiters (they resolve with a
+            // benign wake); the rows themselves are untouched and follow
+            // their normal TTL on the next boot.
+            operationsHub.dropAll();
+          },
           stopSources: () => {
             sourceSync.stop();
             providers.dispose();

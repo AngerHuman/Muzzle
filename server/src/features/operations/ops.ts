@@ -151,9 +151,13 @@ export function createOperationsOpsHandler(deps: OperationsServiceDeps): Exclave
     "operations.wait": async (conn, opId, params, payload) => {
       const validated = validateOperationsWaitParams(params);
       // The effective Hub deadline (ports-v2 clamps the caller's deadline to
-      // the matrix cap and stamps it on the payload); absent → the matrix cap.
+      // the matrix cap and stamps it on the payload); absent, non-finite or
+      // non-positive → the matrix cap (defense in depth: a NaN/Infinity
+      // deadline must never widen the wait).
       const deadlineMs =
-        typeof payload.deadlineMs === "number" && payload.deadlineMs > 0
+        typeof payload.deadlineMs === "number" &&
+        Number.isFinite(payload.deadlineMs) &&
+        payload.deadlineMs > 0
           ? payload.deadlineMs
           : OP_DEADLINE_OPERATIONS_WAIT.hubMs;
       const maxWaitMs = Math.max(1, deadlineMs - WAIT_DEADLINE_MARGIN_MS);

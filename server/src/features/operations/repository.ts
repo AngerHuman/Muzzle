@@ -102,22 +102,38 @@ export function findOperationByIdempotency(
   return raw === null ? undefined : toRow(raw);
 }
 
-/** Active (pending/waiting_human/ready) operation count for one exclave. */
-export function countActiveOperationsForExclave(db: Database, exclaveId: string): number {
+/**
+ * Active (pending/waiting_human/ready) operation count for one exclave.
+ * Rows past their `expires_at` are excluded even before the sweeper reaps
+ * them: an expired-but-unreaped row must not transiently consume quota (and
+ * rate-limit a legitimate new operation) while it awaits lazy expiry.
+ */
+export function countActiveOperationsForExclave(
+  db: Database,
+  exclaveId: string,
+  nowIso: string,
+): number {
   const row = db
     .query(
       `SELECT COUNT(*) AS count FROM operations
-       WHERE exclave_id = ? AND status IN (${ACTIVE_STATUS_LIST})`,
+       WHERE exclave_id = ? AND status IN (${ACTIVE_STATUS_LIST})
+         AND (expires_at IS NULL OR expires_at > ?)`,
     )
-    .get(exclaveId) as { count: number };
+    .get(exclaveId, nowIso) as { count: number };
   return row.count;
 }
 
-/** Active operation count across the whole Hub. */
-export function countActiveOperationsGlobal(db: Database): number {
+/**
+ * Active operation count across the whole Hub; same expired-row exclusion as
+ * the per-exclave count (see countActiveOperationsForExclave).
+ */
+export function countActiveOperationsGlobal(db: Database, nowIso: string): number {
   const row = db
-    .query(`SELECT COUNT(*) AS count FROM operations WHERE status IN (${ACTIVE_STATUS_LIST})`)
-    .get() as { count: number };
+    .query(
+      `SELECT COUNT(*) AS count FROM operations
+       WHERE status IN (${ACTIVE_STATUS_LIST}) AND (expires_at IS NULL OR expires_at > ?)`,
+    )
+    .get(nowIso) as { count: number };
   return row.count;
 }
 
@@ -162,8 +178,10 @@ export function expireDueOperations(db: Database, nowIso: string): string[] {
 
 /**
  * The atomic one-shot claim: `ready → consumed` only while unexpired, scoped
- * to the calling exclave. `changes === 1` is the single winner; any other
- * outcome (already consumed, expired, foreign) changes nothing.
+ * to the calling exclave. The expiry predicate matches cancel/lazyExpire
+ * (`expires_at IS NULL OR expires_at > ?`): a ready row with no expiry is
+ * claimable, an expired one is not. `changes === 1` is the single winner;
+ * any other outcome (already consumed, expired, foreign) changes nothing.
  */
 export function claimOperationAtomic(
   db: Database,
@@ -176,7 +194,7 @@ export function claimOperationAtomic(
       `UPDATE operations
        SET status = 'consumed', consumed_at = ?, updated_at = ?
        WHERE id = ? AND exclave_id = ? AND status = 'ready'
-         AND expires_at IS NOT NULL AND expires_at > ?`,
+         AND (expires_at IS NULL OR expires_at > ?)`,
     )
     .run(nowIso, nowIso, id, exclaveId, nowIso).changes;
 }

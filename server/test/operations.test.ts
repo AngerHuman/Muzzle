@@ -192,6 +192,33 @@ describe("operations wire plane", () => {
     await connection.closed;
   });
 
+  test("hard-deleting the exclave revokes its active operations", async () => {
+    const { connection, exclaveId } = await connectExclave(ctx);
+    trackConnection(connection);
+    const { operation } = createWireOperation(exclaveId);
+    const { operation: other } = createWireOperation(exclaveId, "ls");
+
+    // The delete route evicts the live socket FIRST (the connection cannot
+    // re-admit during the delete), so a connected waiter observes the socket
+    // close rather than the wake — the observable contract is the row state:
+    // the cascade revokes the deleted exclave's active operations (the rows
+    // carry no FK and outlive the exclave, like ops_log).
+    const deleted = await ctx.api(`/api/exclaves/${exclaveId}`, { method: "DELETE" });
+    expect(deleted.status).toBe(204);
+
+    const rows = ctx.instance.db
+      .query("SELECT id, status FROM operations WHERE exclave_id = ? ORDER BY id")
+      .all(exclaveId) as { id: string; status: string }[];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.status).toBe("revoked");
+    }
+    expect(rows.map((row) => row.id).sort()).toEqual([operation.id, other.id].sort());
+
+    connection.close();
+    await connection.closed;
+  });
+
   test("ops_log rows for operations.* carry metadata only — never params, results or secrets", async () => {
     const { connection, exclaveId } = await connectExclave(ctx);
     trackConnection(connection);

@@ -357,7 +357,7 @@ describe("tool catalog serialization (0.9.7)", () => {
 });
 
 describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
-  test("the registry covers exactly the 16 catalog tools and each tool advertises its entry", () => {
+  test("the registry covers exactly the 18 catalog tools and each tool advertises its entry", () => {
     expect(Object.keys(TOOL_SCHEMA_CONTRACTS).sort()).toEqual([...CATALOG_TOOL_NAMES].sort());
     const byName = new Map(ALL_TOOLS.map((tool) => [tool.name, tool]));
     for (const name of CATALOG_TOOL_NAMES) {

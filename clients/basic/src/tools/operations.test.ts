@@ -326,6 +326,51 @@ describe("wait_for_operation", () => {
     await expect(executing).rejects.toThrow("aborted");
   });
 
+  test("an abort interrupts an active long-poll slice promptly (mid-slice)", async () => {
+    // The fake holds each slice for 5 s; the abort must cut it to ~ms.
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "waiting_human" }),
+      sliceMs: 5_000,
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const controller = new AbortController();
+    const started = Date.now();
+    const executing = tool.execute(
+      { operationId: OPERATION_ID, timeoutMs: 30_000 },
+      controller.signal,
+    );
+    await Bun.sleep(50);
+    controller.abort();
+    await expect(executing).rejects.toThrow("aborted");
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  test("a wait domain error (not_found) answers structured instead of throwing", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => {
+        throw new ApiOpError("not_found", "muzzle: not_found: Operation not found.", {
+          reason: "operation",
+          operationId: OPERATION_ID,
+        });
+      },
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("not_found");
+    expect(result.operationId).toBe(OPERATION_ID);
+  });
+
+  test("a wait transport failure still propagates (not masked as structured)", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => {
+        throw new Error("muzzle: exclave session down (state=closed)");
+      },
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    await expect(tool.execute({ operationId: OPERATION_ID })).rejects.toThrow("session down");
+  });
+
   test("invalid input throws before any round-trip", async () => {
     const fake = makeFakeApi({ waitBehavior: () => snapshot() });
     const tool = new WaitForOperationTool(fake.api);
