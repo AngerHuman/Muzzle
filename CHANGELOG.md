@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.10.3](https://github.com/AngerHuman/Muzzle/compare/v0.10.2...v0.10.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **client:** guard mixed-version Hub upgrade order and document Hub-first deployment ([c3744eb](https://github.com/AngerHuman/Muzzle/commit/c3744ebdc195a3e87ff7f20e6bec64fc99cbef63))
+* **ops:** apply 0.10 post-release review follow-ups ([45aab52](https://github.com/AngerHuman/Muzzle/commit/45aab5254bb9383c04eb8d845d369c5adfec4e5c))
+* **ops:** clarify missed approval claim expiry UX and document 60s claim TTL decision ([48937c4](https://github.com/AngerHuman/Muzzle/commit/48937c45fb78680a506e7823c3b5c0ad281756fe))
+* **sudo:** handle idempotent replay after approve-to-always policy change ([b71a510](https://github.com/AngerHuman/Muzzle/commit/b71a51004a23be398c40bd4ebed5a4597ef4af05))
+* **web:** add cursor pagination to approvals queue ([230e366](https://github.com/AngerHuman/Muzzle/commit/230e3660c977def469d28475f66b3cc687431cfc))
+
 ## [0.10.2](https://github.com/AngerHuman/Muzzle/compare/v0.10.1...v0.10.2) (2026-12-29)
 
 
