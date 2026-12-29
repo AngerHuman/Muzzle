@@ -560,6 +560,26 @@ describe("operations.claim (two-phase atomic one-shot)", () => {
     const error = await catchOpsErrorAsync(handleOperationsClaim(h.deps, EXCLAVE_A, operation.id));
     expect(error.code).toBe("operation_terminal");
     expect(error.details?.status).toBe("expired");
+    // The missed claim names the 60 s claim window and the remediation
+    // instead of a bare "terminal" (the 60 s TTL itself is unchanged).
+    expect(error.message).toContain("60 s claim window after approval");
+    expect(error.message).toContain("Request a fresh operation");
+    expect(error.details?.errorCode).toBe("operation_expired");
+  });
+
+  test("a claim against an operation that expired while waiting names the wait window", async () => {
+    const h = makeHarness();
+    const { operation } = createWaiting(h, { waitTtlMs: 60_000 });
+    h.materializers.register(fakeMaterializer());
+    // Never approved: the wait window elapsed, so the message must not blame
+    // the claim window.
+    h.advance(120_000);
+    const error = await catchOpsErrorAsync(handleOperationsClaim(h.deps, EXCLAVE_A, operation.id));
+    expect(error.code).toBe("operation_terminal");
+    expect(error.details?.status).toBe("expired");
+    expect(error.message).toContain("expired while waiting for a human decision");
+    expect(error.message).toContain("Request a fresh operation");
+    expect(error.details?.errorCode).toBe("operation_expired");
   });
 
   test("a ready row with no expires_at is claimable (predicate aligned with cancel)", async () => {

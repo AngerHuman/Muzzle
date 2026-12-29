@@ -388,6 +388,41 @@ between those two lines.**
   file returns for this: the decision lives on the Hub, which sees all exclaves
   and the full audit log.
 
+### 7.1. The 0.10 approval flow and the 60 s claim window (locked decision)
+
+Since 0.10.0 the `approve` policy runs on the unified operations plane: the
+request parks a `waiting_human` operation, the operator decides in the
+Approvals console, and `approve` moves the row to `ready` while resetting
+`expires_at` to now + **60 s** (`OPERATION_LIMITS.claimTtlMs`) in the same
+guarded statement. The grant is minted only at `operations.claim` time, under
+the claim-time TOCTOU re-checks (§2).
+
+**Decision: the claim TTL stays at 60 s.** It is the deliberate fail-closed
+default, not an oversight:
+
+- The claim is **one-shot** and mints the artifact (the signed grant, the
+  revealed secret) at claim time. A short window bounds how long an
+  approved-but-unclaimed operation stays claimable — a compromised or stolen
+  agent session has at most 60 s to claim after the approval lands.
+- The operator's decision latency lives in the **wait window** (default 5 min,
+  bounded 30 s..30 min), not the claim window. The client that will claim is
+  already connected and long-polling `operations.wait`, so 60 s after the
+  approval is ample; a client that misses it was not there to claim anyway.
+- There is **no config knob**: a mutable TTL would need a config/migration
+  story and would weaken the fail-closed default. It changes only if a strong
+  defect is found.
+
+**Missed-claim behavior (what the agent and the operator see).** A claim that
+arrives after the window answers `operation_terminal` with `details.status =
+"expired"` and `details.errorCode = "operation_expired"`; the human message
+names the window that elapsed (the 60 s claim window after approval, or the
+wait window for a never-approved request) and the remediation — request a
+fresh operation. The claim is **never retried and never re-minted**: the
+artifact did not exist before the claim, so there is nothing to recover. The
+`wait_for_operation` tool answers the same guidance from the snapshot, and the
+console's approval detail dialog shows an expired hint telling the operator to
+ask the agent for a fresh request.
+
 ---
 
 ## 8. What was removed in 2.0.0 (and why)

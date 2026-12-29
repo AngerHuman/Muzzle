@@ -265,10 +265,23 @@ function terminalReplayError(row: OperationRow): OperationsError {
  * The deterministic terminal answer of a CLAIM: `consumed` →
  * `operation_already_consumed`, any other terminal status →
  * `operation_terminal` with the decision metadata (the claim error contract).
+ *
+ * A missed claim is the common operator-facing terminal state, so an
+ * `expired` row names the window that elapsed and the remediation instead of
+ * a bare "terminal": approved-then-unclaimed rows lost the 60 s claim window,
+ * never-approved rows lost the wait window. The wire code stays
+ * `operation_terminal` (details carry `status` + `errorCode`
+ * `operation_expired`); only the human message gains the guidance.
  */
 function claimTerminalError(row: OperationRow): OperationsError {
   if (row.status === "consumed") return terminalReplayError(row);
-  return new OperationsError("operation_terminal", `Operation is terminal (${row.status}).`, {
+  const message =
+    row.status === "expired"
+      ? row.decided_at !== null
+        ? "Operation expired before it was claimed — the 60 s claim window after approval elapsed; no grant or value was minted. Request a fresh operation."
+        : "Operation expired while waiting for a human decision; no grant or value was minted. Request a fresh operation."
+      : `Operation is terminal (${row.status}).`;
+  return new OperationsError("operation_terminal", message, {
     operationId: row.id,
     status: row.status,
     ...(row.decision_note !== null ? { decisionNote: row.decision_note } : {}),

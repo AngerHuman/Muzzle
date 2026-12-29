@@ -321,6 +321,33 @@ describe("ApprovalDetailDialog decisions", () => {
     expect(document.querySelector("#approval-note")).toBeNull();
   });
 
+  test("an expired operation shows the missed-claim guidance and no decision buttons", async () => {
+    stubApi({
+      detail: () =>
+        json(
+          snapshot({
+            status: "expired",
+            errorCode: "operation_expired",
+            decidedAt: "2026-12-12T10:00:00.000Z",
+            decisionActor: "Ops",
+            expiresAt: "2026-12-12T10:01:00.000Z",
+          }),
+        ),
+    });
+    mountDialog();
+    await settle();
+
+    const text = dialogText();
+    expect(text).toContain("expired");
+    expect(text).toContain("operation_expired");
+    // The operator sees why the claim was missed and what to do next.
+    expect(text).toContain("expired before the exclave claimed it");
+    expect(text).toContain("60 s");
+    expect(text).toContain("ask the agent to send a fresh request");
+    expect(text).not.toContain("Approve");
+    expect(document.querySelector("#approval-note")).toBeNull();
+  });
+
   test("a 401 rides the global unauthorized event", async () => {
     stubApi({ decide: () => json({ error: "unauthenticated" }, 401) });
     mountDialog();

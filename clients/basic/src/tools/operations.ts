@@ -225,6 +225,22 @@ function waitingResult(snapshot: OperationSnapshot): WaitingOperationResult {
   };
 }
 
+/**
+ * The agent-facing message of a terminal snapshot. A missed claim names the
+ * window that elapsed and the remediation — the claim is one-shot and the
+ * artifact was never minted, so a bare "terminal" would strand the agent.
+ * Approved-then-unclaimed rows lost the 60 s claim window; never-approved
+ * rows lost the wait window (distinguished by `decidedAt`).
+ */
+function terminalMessage(snapshot: OperationSnapshot): string {
+  if (snapshot.status === "expired") {
+    return snapshot.decidedAt !== undefined
+      ? `Operation ${snapshot.operationId} expired before it was claimed — the 60 s claim window after approval elapsed; no grant or value was minted. Retry the original request to create a fresh operation.`
+      : `Operation ${snapshot.operationId} expired while waiting for a human decision; no grant or value was minted. Retry the original request to create a fresh operation.`;
+  }
+  return `Operation ${snapshot.operationId} is terminal (${snapshot.status}).`;
+}
+
 /** The structured terminal answer (denied/expired/cancelled/revoked/failed). */
 export function operationTerminalResult(snapshot: OperationSnapshot): OperationErrorResult {
   return {
@@ -233,7 +249,7 @@ export function operationTerminalResult(snapshot: OperationSnapshot): OperationE
     operationId: snapshot.operationId,
     kind: snapshot.kind,
     operationStatus: snapshot.status,
-    message: `Operation ${snapshot.operationId} is terminal (${snapshot.status}).`,
+    message: terminalMessage(snapshot),
     ...(snapshot.decisionNote !== undefined ? { decisionNote: snapshot.decisionNote } : {}),
     ...(snapshot.errorCode !== undefined ? { errorCode: snapshot.errorCode } : {}),
   };
