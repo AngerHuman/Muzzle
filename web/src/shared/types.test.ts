@@ -31,6 +31,7 @@ function draft(overrides: Partial<SecretDraft> = {}): SecretDraft {
     modes: { plain: false, inject: true, browser: true },
     allowedDomains: [],
     allowedBins: ["curl"],
+    requireApproval: false,
     note: "http://192.0.2.10:8096",
     ...overrides,
   };
@@ -46,6 +47,7 @@ describe("draftToCreateBody", () => {
       modes: { plain: false, inject: true, browser: true },
       allowedDomains: [],
       allowedBins: ["curl"],
+      requireApproval: false,
       note: "http://192.0.2.10:8096",
     });
   });

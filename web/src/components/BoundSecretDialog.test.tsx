@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { act } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { cleanup, click, render, submitForm, submitFormAsync, type } from "../../test/render";
 import {
   BOUND_FIELD_ABSENT,
@@ -10,6 +13,15 @@ import {
 import { BoundSecretDialog } from "./BoundSecretDialog";
 
 afterEach(cleanup);
+
+/** The "Require approval" toggle button inside the policy fields. */
+function approvalToggle(): HTMLButtonElement {
+  const found = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+  ).find((option) => option.textContent?.includes("Require approval") ?? false);
+  if (!found) throw new Error("no require-approval toggle rendered");
+  return found;
+}
 
 const baseBound: SecretRecord = {
   id: "sec_ext",
@@ -229,5 +241,60 @@ describe("BoundSecretDialog policy editing", () => {
     await submitFormAsync(document.body as unknown as HTMLElement);
     expect(submitted.length).toBe(1);
     expect(document.querySelector(".form-error")?.textContent ?? "").not.toContain("URIs");
+  });
+});
+
+describe("BoundSecretDialog require approval (PR 4)", () => {
+  test("the toggle prefills the stored state and joins the policy-only draft", async () => {
+    const { submitted } = renderDialog({ ...baseBound, requireApproval: true });
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("true");
+
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.requireApproval).toBe(true);
+  });
+
+  test("toggling it on submits requireApproval true; absent reads as off", async () => {
+    const { submitted } = renderDialog();
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("false");
+
+    act(() => {
+      approvalToggle().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("true");
+
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted[0]?.requireApproval).toBe(true);
+  });
+});
+
+describe("BoundSecretDialog first-render state (PR 4 CI fix)", () => {
+  test("the toggle shows the stored state on the FIRST paint, before any effect", () => {
+    // Same guard as LocalSecretDialog: flushSync commits the render without
+    // running passive effects, so this reads the first paint. The dialog must
+    // initialize from the record by construction, not via a post-mount effect.
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    // Holder object: TS does not track assignments inside the act closure, so
+    // a plain `let` would be narrowed to `null` at the assertion.
+    const observed: { firstPaint: string | null } = { firstPaint: null };
+    act(() => {
+      flushSync(() => {
+        root.render(
+          <BoundSecretDialog
+            open
+            secret={{ ...baseBound, requireApproval: true }}
+            onClose={() => {}}
+            onSubmit={async () => {}}
+          />,
+        );
+      });
+      observed.firstPaint =
+        document.querySelector("#secret-require-approval")?.getAttribute("aria-pressed") ?? null;
+    });
+    expect(observed.firstPaint).toBe("true");
+    act(() => root.unmount());
+    container.remove();
   });
 });

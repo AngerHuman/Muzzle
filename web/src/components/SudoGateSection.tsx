@@ -19,10 +19,12 @@ import {
   type ExecdLatestResponse,
   isExclaveSudoState,
   LEGACY_SUDO,
+  type SudoPolicy,
   type SudoRevokeResponse,
 } from "../shared/types";
 import { Button, IconButton } from "./Button";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { SelectWrap } from "./SelectWrap";
 import { SudoHostSetup } from "./SudoHostSetup";
 import {
   AUTO_APPROVE_CAPTION,
@@ -38,6 +40,7 @@ import {
 // --- copy -------------------------------------------------------------------------
 
 const UPDATE_FALLBACK = "Couldn't update the sudo gate.";
+const POLICY_FALLBACK = "Couldn't update the sudo policy.";
 const REVOKE_FALLBACK = "Couldn't revoke sudo.";
 /**
  * Unreachable in practice — the refresh action swallows its failures (see
@@ -58,7 +61,10 @@ export interface SudoGateSectionDeps {
   patchSudo(exclaveId: string, patch: Partial<ExclaveSudoState>): void;
   /** Ask for a fresh posture: live resync, or REST fallback. */
   refresh(): void | Promise<void>;
-  updateExclaveSudo(id: string, patch: { enabled?: boolean }): Promise<ExclaveRecord>;
+  updateExclaveSudo(
+    id: string,
+    patch: { enabled?: boolean; policy?: SudoPolicy },
+  ): Promise<ExclaveRecord>;
   revokeExclaveSudo(id: string, killInFlight?: boolean): Promise<SudoRevokeResponse>;
   /** The latest public `execd-v*` release (admin); `null`-able failure. */
   fetchLatest(): Promise<ExecdLatestResponse>;
@@ -161,6 +167,46 @@ export function SudoGateSectionView({
     { fallback: UPDATE_FALLBACK, singleFlight: true },
   );
 
+  // --- policy selector (0.10.0 PR 4) -----------------------------------------------------
+
+  /**
+   * The gate policy: `always` mints grants synchronously behind the posture
+   * gate; `approve` routes every request through the unified approval queue
+   * (a human decides in /approvals). `lease` is admitted by the wire but
+   * stays `policy_not_supported` server-side, so the option renders disabled
+   * and is never sent.
+   */
+  const policy = useAction(
+    async (id: string, next: SudoPolicy) => {
+      try {
+        return await deps.updateExclaveSudo(id, { policy: next });
+      } catch (cause) {
+        throw flagGone(cause);
+      }
+    },
+    { fallback: POLICY_FALLBACK, singleFlight: true },
+  );
+
+  const policyDisabled = revoked || gone || policy.pending || toggle.pending;
+
+  const handlePolicyChange = (next: string) => {
+    if (next !== "always" && next !== "approve") return;
+    if (next === sudo.policy) return;
+    void policy.run(exclave.id, next).then((result) => {
+      // null: the request failed (the error shows inline) or singleFlight
+      // refused an overlapping run. Per-field patch, like the toggle (H29).
+      if (!result) return;
+      deps.patchSudo(exclave.id, { policy: next });
+    });
+  };
+
+  const policyCaption =
+    sudo.policy === "approve"
+      ? "Every request waits for a human decision in the Approvals queue."
+      : sudo.policy === "lease"
+        ? "Lease is not supported in this release."
+        : "Grants are minted synchronously behind the posture gate.";
+
   // --- revoke & kill ---------------------------------------------------------------------
 
   const [revokeOpen, setRevokeOpen] = useState(false);
@@ -212,8 +258,15 @@ export function SudoGateSectionView({
   const execd = posture === null ? "missing" : execdStatus(posture, latest);
   const isLinuxTarget = exclave.target.startsWith("bun-linux-");
   const postureOsBlocked = posture !== null && posture.os !== "linux";
+  // Either mutation in flight disables both controls: the gate toggle and the
+  // policy select PATCH the same record, and overlapping writes would race
+  // (PR 4 review).
   const switchDisabled =
-    revoked || (!sudo.enabled && (!isLinuxTarget || postureOsBlocked)) || toggle.pending || gone;
+    revoked ||
+    (!sudo.enabled && (!isLinuxTarget || postureOsBlocked)) ||
+    toggle.pending ||
+    policy.pending ||
+    gone;
 
   /**
    * Switching the gate off is a destructive revoke-triple on the server
@@ -356,6 +409,34 @@ export function SudoGateSectionView({
           <span className="field__hint">{switchCaption}</span>
         </div>
       </div>
+
+      <div className="sudo-row">
+        <div className="field">
+          <label className="field__label" htmlFor="sudo-policy">
+            Policy
+          </label>
+          <SelectWrap
+            id="sudo-policy"
+            value={sudo.policy}
+            disabled={policyDisabled}
+            onChange={(event) => handlePolicyChange(event.target.value)}
+          >
+            <option value="always">Always allow (auto-approve)</option>
+            <option value="approve">Require approval</option>
+            <option value="lease" disabled>
+              Lease (not supported)
+            </option>
+          </SelectWrap>
+          <span className="field__hint">{policyCaption}</span>
+        </div>
+      </div>
+
+      {policy.error !== null ? (
+        <div className="form-error" role="alert">
+          <Icon name="alert" size={16} />
+          <span>{policy.error}</span>
+        </div>
+      ) : null}
 
       {showRevoke ? (
         <div className="sudo-actions">

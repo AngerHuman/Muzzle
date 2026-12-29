@@ -15,20 +15,33 @@ interface Probe {
 }
 
 function mount(
-  options: { mockApi?: boolean; version?: string | null; commit?: string | null } = {},
+  options: {
+    mockApi?: boolean;
+    version?: string | null;
+    commit?: string | null;
+    pendingCount?: number;
+    path?: string;
+  } = {},
 ): Probe {
   const navigated: string[] = [];
   let closed = 0;
-  const { mockApi = false, version = "0.2.0", commit = "abc1234" } = options;
+  const {
+    mockApi = false,
+    version = "0.2.0",
+    commit = "abc1234",
+    pendingCount,
+    path = "/exclaves",
+  } = options;
 
   render(
     <Sidebar
-      path="/exclaves"
+      path={path}
       user={USER}
       mockApi={mockApi}
       version={version}
       commit={commit}
       menuOpen={false}
+      pendingCount={pendingCount}
       onNavigate={(path) => navigated.push(path)}
       onLogout={() => {}}
       onCloseMenu={() => {
@@ -104,5 +117,49 @@ describe("Sidebar navigation", () => {
     const notPrevented = clickLink(navLink("/exclaves"), { metaKey: true });
     expect(notPrevented).toBe(true);
     expect(navigated).toEqual([]);
+  });
+
+  test("the Approvals item carries the live pending badge only when count > 0", () => {
+    mount({ pendingCount: 3 });
+    const badge = document.querySelector(".nav-item__badge");
+    expect(badge?.textContent).toBe("3");
+    expect(badge?.closest("a")?.getAttribute("href")).toBe("/approvals");
+    expect(badge?.getAttribute("title")).toBe("3 pending approvals");
+
+    cleanup();
+    mount({ pendingCount: 0 });
+    expect(document.querySelector(".nav-item__badge")).toBeNull();
+
+    cleanup();
+    mount({ pendingCount: 1 });
+    expect(document.querySelector(".nav-item__badge")?.getAttribute("title")).toBe(
+      "1 pending approval",
+    );
+  });
+
+  test("the badge carries a hidden text alternative and replaces the active pip", () => {
+    mount({ pendingCount: 2, path: "/approvals" });
+    const link = navLink("/approvals");
+    const badge = link.querySelector(".nav-item__badge");
+    expect(badge?.getAttribute("aria-hidden")).toBe("true");
+    // The meaningful text is announced, the numeral is not read raw.
+    expect(link.querySelector(".visually-hidden")?.textContent).toBe("2 pending approvals");
+    // Badge and active pip share margin-left:auto; only one may render.
+    expect(link.querySelector(".nav-item__pip")).toBeNull();
+    expect(link.getAttribute("aria-current")).toBe("page");
+
+    cleanup();
+    mount({ pendingCount: 0, path: "/approvals" });
+    expect(navLink("/approvals").querySelector(".nav-item__pip")).not.toBeNull();
+    expect(navLink("/approvals").querySelector(".visually-hidden")).toBeNull();
+  });
+
+  test("the Approvals nav item routes like every other item", () => {
+    const { navigated, closed } = mount();
+
+    const notPrevented = clickLink(navLink("/approvals"));
+    expect(notPrevented).toBe(false);
+    expect(navigated).toEqual(["/approvals"]);
+    expect(closed()).toBe(1);
   });
 });

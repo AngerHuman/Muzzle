@@ -40,4 +40,39 @@ describe("ToastViewport", () => {
 
     expect(dismissed).toEqual([2]);
   });
+
+  test("an action toast renders its button, runs it and dismisses itself", () => {
+    const dismissed: number[] = [];
+    let acted = 0;
+    render(
+      <ToastViewport
+        toasts={[
+          {
+            id: 7,
+            title: "Approval requested",
+            message: "sudo systemctl restart nginx",
+            tone: "info",
+            action: {
+              label: "Review",
+              onClick: () => {
+                acted += 1;
+              },
+            },
+          },
+        ]}
+        onDismiss={(id) => dismissed.push(id)}
+      />,
+    );
+
+    const action = document.querySelector<HTMLButtonElement>(".toast__action");
+    expect(action?.textContent).toBe("Review");
+    click(".toast__action");
+    expect(acted).toBe(1);
+    expect(dismissed).toEqual([7]);
+  });
+
+  test("a toast without an action renders no action button", () => {
+    renderToasts();
+    expect(document.querySelector(".toast__action")).toBeNull();
+  });
 });

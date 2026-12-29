@@ -2,10 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { json, settle } from "../test/fixtures";
 import { cleanup, click, render } from "../test/render";
-import { installStubWebSocket, restoreStubs } from "../test/stub-websocket";
+import { installStubWebSocket, lastSocket, restoreStubs } from "../test/stub-websocket";
 import { App } from "./App";
 import { UNAUTHORIZED_EVENT } from "./api";
-import type { SessionUser } from "./shared/types";
+import type { AdminOperationProjection, SessionUser } from "./shared/types";
 
 const realFetch = globalThis.fetch;
 const realPath = window.location.pathname;
@@ -58,10 +58,52 @@ function stubApi({
         : json({ ok: true });
     }
     if (url.pathname === "/api/exclaves") return json([]);
+    if (url.pathname === "/api/approvals") return json({ approvals: [], nextBefore: null });
     return json({ error: "not found" }, 404);
   }) as typeof fetch;
 
   return calls;
+}
+
+/** A complete approval-gated operation projection for the live-event tests. */
+function operation(overrides: Partial<AdminOperationProjection> = {}): AdminOperationProjection {
+  return {
+    operationId: "op_0123456789abcdef0123456789abcdef0123456789abcdef",
+    exclaveId: "ex_1",
+    kind: "sudo.exec",
+    status: "waiting_human",
+    requiresApproval: true,
+    summary: "sudo systemctl restart nginx",
+    createdAt: "2026-12-12T09:59:00.000Z",
+    updatedAt: "2026-12-12T09:59:00.000Z",
+    expiresAt: "2026-12-12T10:04:00.000Z",
+    ...overrides,
+  };
+}
+
+/** Opens the stub socket and paints an empty fleet snapshot. */
+function goLive(pendingApprovals: AdminOperationProjection[] = []): void {
+  act(() => {
+    lastSocket().fireOpen();
+  });
+  act(() => {
+    lastSocket().fireMessage({
+      type: "snapshot",
+      stats: {},
+      exclaves: [],
+      sessions: [],
+      pendingApprovals,
+    });
+  });
+}
+
+function fireOperation(
+  type: "operation.created" | "operation.updated",
+  op: AdminOperationProjection,
+): void {
+  act(() => {
+    lastSocket().fireMessage({ type, operation: op });
+  });
 }
 
 function text(): string {
@@ -226,6 +268,143 @@ describe("App shell", () => {
     installStubWebSocket();
     await mount();
     expect(document.querySelector(".env-pill")).toBeNull();
+  });
+});
+
+describe("App live approvals (PR 4)", () => {
+  test("a new approval-gated operation toasts with a Review action on another page", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    fireOperation("operation.created", operation());
+    await settle();
+
+    const toast = document.querySelector(".toast--info");
+    expect(toast?.textContent).toContain("Approval requested");
+    expect(toast?.textContent).toContain("sudo systemctl restart nginx");
+    const review = toast?.querySelector(".toast__action");
+    expect(review?.textContent).toBe("Review");
+
+    // The action navigates to the queue.
+    act(() => {
+      review?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    await settle();
+    expect(window.location.pathname).toBe("/approvals");
+    expect(document.title).toBe("Approvals · Muzzle");
+  });
+
+  test("sync always operations never toast", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    fireOperation("operation.created", operation({ requiresApproval: false, status: "consumed" }));
+    await settle();
+
+    expect(document.querySelector(".toast")).toBeNull();
+  });
+
+  test("a created event already past waiting_human never toasts", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    // requiresApproval is true, but the operation is already decided: no
+    // queue row, no badge, no toast (PR 4 review — shared isPendingApproval).
+    fireOperation("operation.created", operation({ status: "ready" }));
+    fireOperation("operation.created", operation({ status: "consumed" }));
+    await settle();
+
+    expect(document.querySelector(".toast")).toBeNull();
+    expect(document.querySelector(".nav-item__badge")).toBeNull();
+  });
+
+  test("a re-delivered created event toasts only once per operation", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    fireOperation("operation.created", operation());
+    fireOperation("operation.created", operation());
+    await settle();
+
+    expect(document.querySelectorAll(".toast")).toHaveLength(1);
+  });
+
+  test("a burst of approval requests caps the toast stack", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    for (let index = 0; index < 8; index += 1) {
+      fireOperation(
+        "operation.created",
+        operation({
+          operationId: `op_${String(index).padStart(48, "0")}`,
+          summary: `request ${index}`,
+        }),
+      );
+    }
+    await settle();
+
+    // The viewport keeps the newest few, never an unbounded stack.
+    expect(document.querySelectorAll(".toast").length).toBeLessThanOrEqual(5);
+    expect(document.querySelectorAll(".toast").length).toBeGreaterThan(0);
+  });
+
+  test("the approvals page itself stays quiet: no toast while on /approvals", async () => {
+    stubApi();
+    installStubWebSocket();
+    window.history.replaceState(null, "", "/approvals");
+    await mount();
+    goLive();
+
+    fireOperation("operation.created", operation());
+    await settle();
+
+    expect(document.querySelector(".toast")).toBeNull();
+    expect(document.title).toBe("Approvals · Muzzle");
+  });
+
+  test("the sidebar badge follows the pending queue live", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive([operation()]);
+    await settle();
+
+    const badge = () => document.querySelector(".nav-item__badge");
+    expect(badge()?.textContent).toBe("1");
+    expect(badge()?.closest("a")?.getAttribute("href")).toBe("/approvals");
+
+    // A second pending operation joins; a decide removes the first.
+    fireOperation(
+      "operation.created",
+      operation({ operationId: "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+    );
+    await settle();
+    expect(badge()?.textContent).toBe("2");
+
+    fireOperation("operation.updated", operation({ status: "ready", decisionActor: "Ops" }));
+    await settle();
+    expect(badge()?.textContent).toBe("1");
+
+    fireOperation(
+      "operation.updated",
+      operation({
+        operationId: "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        status: "denied",
+      }),
+    );
+    await settle();
+    expect(badge()).toBeNull();
   });
 });
 

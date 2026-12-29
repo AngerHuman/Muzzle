@@ -1,10 +1,13 @@
 import type {
+  ApprovalsListResponse,
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveRecord,
   ExclaveReleaseInfo,
   ExclaveSession,
   ExecdLatestResponse,
+  OperationSnapshot,
+  OperationStatus,
   OpLogEntry,
   OpLogStatus,
   SecretDraft,
@@ -13,6 +16,7 @@ import type {
   SessionUser,
   SourceKindDescriptor,
   SourceSummary,
+  SudoPolicy,
   SudoRequestStatus,
   SudoRequestsResponse,
   SudoRevokeResponse,
@@ -407,14 +411,16 @@ export async function downloadExclaveArtifact(id: string): Promise<string> {
 // --- sudo gate -----------------------------------------------------------------------
 
 /**
- * Operator mutation of one exclave's sudo gate. v2 is allow-all: the only
- * patch field is the `enabled` toggle (no bin allowlist). The server confirms
- * with the full record; the caller applies its `sudo` projection through
- * `AdminLive.patchSudo`.
+ * Operator mutation of one exclave's sudo gate. The patch carries the
+ * `enabled` toggle and/or the `policy` (`always` auto-approves behind the
+ * posture gate; `approve` routes every request through the unified approval
+ * queue — `lease` stays unsupported server-side and is never sent). The
+ * server confirms with the full record; the caller applies its `sudo`
+ * projection through `AdminLive.patchSudo`.
  */
 export function updateExclaveSudo(
   id: string,
-  patch: { enabled?: boolean },
+  patch: { enabled?: boolean; policy?: SudoPolicy },
 ): Promise<ExclaveRecord> {
   return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/sudo`, {
     method: "PATCH",
@@ -469,4 +475,62 @@ export function listSudoRequests(query: SudoRequestsQuery = {}): Promise<SudoReq
   return request<SudoRequestsResponse>(
     qs === "" ? "/api/sudo/requests" : `/api/sudo/requests?${qs}`,
   );
+}
+
+// --- approvals (0.10.0 PR 2/4) -----------------------------------------------------------
+
+export interface ApprovalsQuery {
+  /** Status filter (`waiting_human` for the pending queue); absent lists all. */
+  status?: OperationStatus;
+  /** Exclusive opaque cursor: a previous page's `nextBefore`, sent verbatim. */
+  before?: string;
+  limit?: number;
+}
+
+/**
+ * The approval queue/history (`GET /api/approvals`), newest first: the
+ * `requires_approval = 1` operations through the bounded value-free
+ * projection. Paging is cursor-based like the sudo audit list.
+ */
+export function listApprovals(query: ApprovalsQuery = {}): Promise<ApprovalsListResponse> {
+  const params = new URLSearchParams();
+  if (query.status) params.set("status", query.status);
+  if (query.before) params.set("before", query.before);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
+  return request<ApprovalsListResponse>(qs === "" ? "/api/approvals" : `/api/approvals?${qs}`);
+}
+
+/**
+ * The single-operation detail read (`GET /api/approvals/:id`): the full
+ * `OperationSnapshot` — sanitized non-secret `details` only, never values,
+ * grants or the full argv (the sudo argv detail rides `listSudoRequests`).
+ */
+export function getApproval(operationId: string): Promise<OperationSnapshot> {
+  return request<OperationSnapshot>(`/api/approvals/${encodeURIComponent(operationId)}`);
+}
+
+export interface DecideApprovalInput {
+  decision: "approve" | "deny";
+  /** Optional human note, stored as `decision_note` (max 512 chars server-side). */
+  note?: string;
+}
+
+/**
+ * The human decision (`POST /api/approvals/:id/decide`): approve moves a
+ * `waiting_human` operation to `ready`, deny to `denied`. A lost race or an
+ * expired row answers 409 with the current status; an unknown id 404. The
+ * shared `request()` maps a 401 onto the global `UNAUTHORIZED_EVENT`.
+ */
+export function decideApproval(
+  operationId: string,
+  input: DecideApprovalInput,
+): Promise<OperationSnapshot> {
+  return request<OperationSnapshot>(`/api/approvals/${encodeURIComponent(operationId)}/decide`, {
+    method: "POST",
+    body: JSON.stringify({
+      decision: input.decision,
+      ...(input.note !== undefined && input.note !== "" ? { note: input.note } : {}),
+    }),
+  });
 }

@@ -5,11 +5,18 @@ export type ToastTone = "success" | "error" | "info";
 
 export type Notify = (title: string, message?: string, tone?: ToastTone) => void;
 
+/** An optional in-toast action (the approval toast links to /approvals). */
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastItem {
   id: number;
   title: string;
   message?: string;
   tone: ToastTone;
+  action?: ToastAction;
 }
 
 export function ToastViewport({
@@ -40,6 +47,18 @@ export function ToastViewport({
           <div className="toast__body">
             <div className="toast__title">{toast.title}</div>
             {toast.message ? <div className="toast__message">{toast.message}</div> : null}
+            {toast.action ? (
+              <button
+                type="button"
+                className="toast__action"
+                onClick={() => {
+                  toast.action?.onClick();
+                  onDismiss(toast.id);
+                }}
+              >
+                {toast.action.label}
+              </button>
+            ) : null}
           </div>
           <IconButton
             className="toast__close"

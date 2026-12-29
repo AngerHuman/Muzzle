@@ -376,14 +376,17 @@ export function SecretsPage({ notify }: { notify: Notify }) {
           onClose={() => setDialog(null)}
           onSubmit={saveSecret}
         />
-      ) : (
+      ) : dialog !== null ? (
+        // Mounted fresh for each opening (unmounted while closed) so the form
+        // initializes from the record on its FIRST render — no post-mount sync
+        // frame with default state (PR 4 CI fix).
         <LocalSecretDialog
-          open={dialog !== null}
-          secret={dialog?.secret ?? null}
+          open
+          secret={dialog.secret}
           onClose={() => setDialog(null)}
           onSubmit={saveSecret}
         />
-      )}
+      ) : null}
 
       <ConfirmDialog
         open={deletion.target !== null}

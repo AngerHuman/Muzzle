@@ -382,14 +382,42 @@ describe("SecretsPage access modes", () => {
     click(".page-head__actions button");
     await settle();
 
-    const picker = Array.from(document.querySelectorAll(".mode-picker__copy > span")).map(
-      (item) => item.textContent ?? "",
-    );
+    const picker = Array.from(
+      document.querySelectorAll(".field--modes .mode-picker__copy > span"),
+    ).map((item) => item.textContent ?? "");
 
     // One list feeds both surfaces: a mode cannot be "returned to the agent"
-    // on the page and "handed to the agent" in the form.
+    // on the page and "handed to the agent" in the form. The approval toggle
+    // lives outside the modes fieldset and is not a mode.
     expect(legend.length).toBe(3);
     expect(picker).toEqual(legend);
+  });
+
+  test("editing a gated secret opens the dialog with the toggle already pressed", async () => {
+    // The dialog mounts fresh per opening and initializes from the record on
+    // its first render — no post-mount sync frame (PR 4 CI fix).
+    stubSecrets([localSecret({ requireApproval: true })]);
+    await renderPage();
+
+    click('button[aria-label="Edit media_api_key"]');
+    await settle();
+
+    const toggle = document.querySelector("#secret-require-approval");
+    expect(toggle?.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("the form offers the require-approval toggle outside the mode list", async () => {
+    stubSecrets([localSecret()]);
+    await renderPage();
+
+    click(".page-head__actions button");
+    await settle();
+
+    const toggle = Array.from(document.querySelectorAll(".mode-picker__option")).find(
+      (option) => option.textContent?.includes("Require approval") ?? false,
+    );
+    expect(toggle).toBeDefined();
+    expect(toggle?.getAttribute("aria-pressed")).toBe("false");
   });
 });
 

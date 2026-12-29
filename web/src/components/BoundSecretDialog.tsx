@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { apiErrorMessage } from "../api";
 import { Icon } from "../icons";
 import {
@@ -30,28 +30,24 @@ interface Props {
  * Policy editor for a secret bound to an external source.
  * Provenance and synced payload metadata are shown as read-only previews;
  * only the vault key alias and gateway policy are editable.
+ *
+ * Every field initializes from the `secret` prop in its useState initializer:
+ * the parent mounts this dialog fresh for each opening, so the FIRST render
+ * already shows the stored policy. A post-mount sync effect would paint one
+ * frame of default state first — a visible flicker and a race for any
+ * automation reading the toggle (PR 4 CI fix).
  */
 export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
-  const [key, setKey] = useState("");
-  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, browser: true });
-  const [domains, setDomains] = useState("");
-  const [bins, setBins] = useState("");
-  const [note, setNote] = useState("");
+  const [key, setKey] = useState(() => secret.key);
+  const [modes, setModes] = useState<SecretModes>(() => secret.modes);
+  // Absent on servers that predate the column: reads as false.
+  const [requireApproval, setRequireApproval] = useState(() => secret.requireApproval ?? false);
+  const [domains, setDomains] = useState(() => scopeText(secret.allowedDomains));
+  const [bins, setBins] = useState(() => scopeText(secret.allowedBins));
+  const [note, setNote] = useState(() => secret.note);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const keyRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-
-    setKey(secret.key);
-    setModes(secret.modes);
-    setDomains(scopeText(secret.allowedDomains));
-    setBins(scopeText(secret.allowedBins));
-    setNote(secret.note);
-    setError(null);
-    setSaving(false);
-  }, [open, secret]);
 
   if (!open) return null;
 
@@ -103,6 +99,7 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
         uris: "",
         uriMatches: {},
         modes,
+        requireApproval,
         allowedDomains: policy.allowedDomains,
         allowedBins: policy.allowedBins,
         note: policy.note,
@@ -247,6 +244,11 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
       <SecretPolicyFields
         modes={modes}
         onToggleMode={toggleMode}
+        requireApproval={requireApproval}
+        onRequireApprovalChange={(value) => {
+          setRequireApproval(value);
+          clearError();
+        }}
         domains={domains}
         onDomainsChange={(value) => {
           setDomains(value);

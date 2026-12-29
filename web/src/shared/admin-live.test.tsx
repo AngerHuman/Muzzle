@@ -9,7 +9,7 @@ import {
   StubWebSocket,
 } from "../../test/stub-websocket";
 import { type AdminLive, AdminLiveProvider, useAdminLive } from "./admin-live";
-import { type ExclaveRecord, LEGACY_SUDO } from "./types";
+import { type AdminOperationProjection, type ExclaveRecord, LEGACY_SUDO } from "./types";
 
 afterEach(() => {
   cleanup();
@@ -18,6 +18,22 @@ afterEach(() => {
 
 const record = (overrides: Partial<ExclaveRecord> = {}): ExclaveRecord =>
   exclave({ downloads: 0, connected: false, activeSessions: 0, lastSeenAt: null, ...overrides });
+
+/** A complete approval-gated operation projection; tests override what they assert. */
+function operation(overrides: Partial<AdminOperationProjection> = {}): AdminOperationProjection {
+  return {
+    operationId: "op_0123456789abcdef0123456789abcdef0123456789abcdef",
+    exclaveId: "ex_1",
+    kind: "sudo.exec",
+    status: "waiting_human",
+    requiresApproval: true,
+    summary: "sudo systemctl restart nginx",
+    createdAt: "2026-12-12T09:59:00.000Z",
+    updatedAt: "2026-12-12T09:59:00.000Z",
+    expiresAt: "2026-12-12T10:04:00.000Z",
+    ...overrides,
+  };
+}
 
 function snapshot(exclaves: unknown[]): unknown {
   return { type: "snapshot", stats: {}, exclaves, sessions: [] };
@@ -423,5 +439,115 @@ describe("AdminLiveProvider sudo gate", () => {
     expect(seen).toEqual(["snapshot", "operation.updated"]);
     // Audit nudges are Logs material: the fleet table keeps its exact paint.
     expect(live().exclaves).toBe(before);
+  });
+});
+
+describe("AdminLiveProvider pending approvals (PR 4)", () => {
+  test("a snapshot seeds the pending queue, filtered to waiting_human + requiresApproval", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire({
+      type: "snapshot",
+      stats: {},
+      exclaves: [record()],
+      sessions: [],
+      pendingApprovals: [
+        operation(),
+        operation({
+          operationId: "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          status: "consumed",
+        }),
+        operation({
+          operationId: "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          requiresApproval: false,
+        }),
+        { operationId: "op_malformed" },
+      ],
+    });
+    await tick();
+
+    expect(live().pendingApprovals.map((item) => item.operationId)).toEqual([
+      "op_0123456789abcdef0123456789abcdef0123456789abcdef",
+    ]);
+  });
+
+  test("operation.created joins the queue only when it requires approval", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+    expect(live().pendingApprovals).toEqual([]);
+
+    // A sync `always` sudo mint never enters the queue (no badge spam).
+    fire({
+      type: "operation.created",
+      operation: operation({ requiresApproval: false, status: "consumed" }),
+    });
+    fire({
+      type: "operation.created",
+      operation: operation({
+        operationId: "op_cccccccccccccccccccccccccccccccccccccccccccc",
+        kind: "secret.plain",
+      }),
+    });
+    await tick();
+
+    expect(live().pendingApprovals.map((item) => item.operationId)).toEqual([
+      "op_cccccccccccccccccccccccccccccccccccccccccccc",
+    ]);
+  });
+
+  test("operation.updated upserts a waiting row and drops it once decided", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+
+    fire({ type: "operation.created", operation: operation() });
+    await tick();
+    expect(live().pendingApprovals).toHaveLength(1);
+
+    // A decide (approve → ready) leaves waiting_human: the row leaves the queue.
+    fire({
+      type: "operation.updated",
+      operation: operation({ status: "ready", decisionActor: "Ops" }),
+    });
+    await tick();
+    expect(live().pendingApprovals).toEqual([]);
+
+    // A deny of a different op never resurrects the first one.
+    fire({
+      type: "operation.updated",
+      operation: operation({
+        operationId: "op_dddddddddddddddddddddddddddddddddddddddd",
+        status: "denied",
+      }),
+    });
+    await tick();
+    expect(live().pendingApprovals).toEqual([]);
+  });
+
+  test("a malformed operation projection never enters the queue", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+
+    fire({ type: "operation.created", operation: { operationId: "op_x" } });
+    fire({ type: "operation.updated", operation: null });
+    await tick();
+    expect(live().pendingApprovals).toEqual([]);
   });
 });
