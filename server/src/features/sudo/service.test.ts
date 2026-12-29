@@ -693,6 +693,164 @@ describe("sudo.request — approve policy", () => {
   });
 });
 
+// --- policy-change replays (approve -> always and back) ------------------------------------------
+
+describe("sudo.request — idempotent replay across a policy change", () => {
+  /** Parks one approval-gated operation and flips the gate policy. */
+  async function parkThenFlip(
+    h: Harness,
+    key: string,
+    flipTo: "always" | "approve",
+  ): Promise<WaitingResult> {
+    const parked = (await runRequest(h, EXCLAVE_ID, {}, key, [
+      OPERATIONS_CAPABILITY,
+    ])) as WaitingResult;
+    expect(parked.status).toBe("waiting_human");
+    updateSudoPolicy(h.db, EXCLAVE_ID, { policy: flipTo });
+    return parked;
+  }
+
+  test("approve -> always replay of a waiting_human operation answers the waiting branch, not grant_not_minted", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const parked = await parkThenFlip(h, "idem-flip-waiting", "always");
+
+    // The replay under the `always` policy must NOT answer server_error
+    // grant_not_minted: the existing active operation is answered with the
+    // waiting branch and its CURRENT row state.
+    const replay = (await runRequest(h, EXCLAVE_ID, {}, "idem-flip-waiting")) as WaitingResult;
+    expect(replay.status).toBe("waiting_human");
+    expect(replay.operationId).toBe(parked.operationId);
+    const row = operationRow(h, parked.operationId);
+    const rowExpiry = row.expires_at;
+    if (rowExpiry === null) throw new Error("expected the parked operation to carry an expiry");
+    expect(replay.expiresAt).toBe(rowExpiry);
+    expect(replay.summary).toBe(row.summary);
+
+    // No duplicate row, no re-mint, no extra events: the grant telemetry
+    // stays null until the claim.
+    const count = db.query("SELECT COUNT(*) AS n FROM operations").get() as { n: number };
+    expect(count.n).toBe(1);
+    expect(getSudoExecution(db, parked.operationId)?.jti).toBeNull();
+    expect(h.operationEvents.map((event) => event.type)).toEqual(["operation.created"]);
+  });
+
+  test("approve -> always replay of a ready operation drives the client to operations.claim", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const parked = await parkThenFlip(h, "idem-flip-ready", "always");
+    decideOperation(h.operationsDeps, {
+      operationId: parked.operationId,
+      decision: "approve",
+      actor: "admin-1",
+    });
+    const readyRow = operationRow(h, parked.operationId);
+    expect(readyRow.status).toBe("ready");
+
+    // The replay answers the waiting branch with the row's CURRENT (claim
+    // TTL) expiry — the client's wait loop sees `ready` and claims.
+    const replay = (await runRequest(h, EXCLAVE_ID, {}, "idem-flip-ready")) as WaitingResult;
+    expect(replay.status).toBe("waiting_human");
+    expect(replay.operationId).toBe(parked.operationId);
+    const readyExpiry = readyRow.expires_at;
+    if (readyExpiry === null) throw new Error("expected the ready operation to carry an expiry");
+    expect(replay.expiresAt).toBe(readyExpiry);
+
+    // The claim path still mints the grant under the claim-time re-checks.
+    const claim = (await handleOperationsClaim(
+      h.operationsDeps,
+      EXCLAVE_ID,
+      parked.operationId,
+    )) as {
+      requestId: string;
+      grant: { payloadB64: string; sigB64: string };
+    };
+    expect(claim.requestId).toBe(parked.operationId);
+    expect(verifyGrantSignature(claim.grant, h.signer.publicKeys())).not.toBeNull();
+    expect(operationRow(h, parked.operationId).status).toBe("consumed");
+  });
+
+  test("approve -> always replay of a consumed operation answers operation_already_consumed", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const parked = await parkThenFlip(h, "idem-flip-consumed", "always");
+    decideOperation(h.operationsDeps, {
+      operationId: parked.operationId,
+      decision: "approve",
+      actor: "admin-1",
+    });
+    await handleOperationsClaim(h.operationsDeps, EXCLAVE_ID, parked.operationId);
+
+    const error = await expectOperationsError(
+      () => runRequest(h, EXCLAVE_ID, {}, "idem-flip-consumed"),
+      "operation_already_consumed",
+    );
+    expect(error.details?.operationId).toBe(parked.operationId);
+    // Never a re-mint: exactly one operation, the jti unchanged.
+    const count = db.query("SELECT COUNT(*) AS n FROM operations").get() as { n: number };
+    expect(count.n).toBe(1);
+  });
+
+  test("approve -> always replay of a denied operation answers operation_already_terminal", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const parked = await parkThenFlip(h, "idem-flip-denied", "always");
+    decideOperation(h.operationsDeps, {
+      operationId: parked.operationId,
+      decision: "deny",
+      actor: "admin-1",
+    });
+
+    const error = await expectOperationsError(
+      () => runRequest(h, EXCLAVE_ID, {}, "idem-flip-denied"),
+      "operation_already_terminal",
+    );
+    expect(error.details?.operationId).toBe(parked.operationId);
+    expect(error.details?.status).toBe("denied");
+  });
+
+  test("approve -> always replay of an expired operation answers operation_already_terminal", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const parked = await parkThenFlip(h, "idem-flip-expired", "always");
+    // Force the wait window closed; the replay's lazy expiry answers the
+    // deterministic terminal error instead of a server_error.
+    db.query("UPDATE operations SET expires_at = ? WHERE id = ?").run(
+      "2020-01-01T00:00:00.000Z",
+      parked.operationId,
+    );
+
+    const error = await expectOperationsError(
+      () => runRequest(h, EXCLAVE_ID, {}, "idem-flip-expired"),
+      "operation_already_terminal",
+    );
+    expect(error.details?.status).toBe("expired");
+  });
+
+  test("always -> approve replay of a consumed sync operation answers operation_already_consumed", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const h = makeHarness(db);
+    const first = (await runRequest(h, EXCLAVE_ID, {}, "idem-flip-back")) as ApprovedResult;
+    updateSudoPolicy(db, EXCLAVE_ID, { policy: "approve" });
+
+    // The reverse flip never re-mints either: the consumed sync operation
+    // answers the deterministic one-shot guard.
+    const error = await expectOperationsError(
+      () => runRequest(h, EXCLAVE_ID, {}, "idem-flip-back", [OPERATIONS_CAPABILITY]),
+      "operation_already_consumed",
+    );
+    expect(error.details?.operationId).toBe(first.operationId);
+    const count = db.query("SELECT COUNT(*) AS n FROM operations").get() as { n: number };
+    expect(count.n).toBe(1);
+  });
+});
+
 // --- the two-phase claim materializer -------------------------------------------------------------
 
 describe("the sudo.exec claim materializer", () => {
