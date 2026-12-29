@@ -15,7 +15,10 @@ const capabilities = [
   {
     icon: "key" as const,
     title: "Scoped to every action",
-    text: "Pin domains and binaries per secret, per exclave, per mode.",
+    // Secret policy (allowed domains/binaries, mode flags) is stored on the
+    // secret itself and applies hub-wide — it is NOT pinned per exclave, so
+    // the copy must not claim per-exclave scoping.
+    text: "Pin allowed domains and binaries on each secret, per access mode.",
   },
   {
     icon: "server" as const,
