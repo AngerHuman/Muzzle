@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.10.1](https://github.com/AngerHuman/Muzzle/compare/v0.10.0...v0.10.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **web:** replace REST-mode leftover in secret dialog domains hint with Browser wording ([b0fd48d](https://github.com/AngerHuman/Muzzle/commit/b0fd48dc45dc82dbf4d3506c79885af78baec77f))
+* **web:** replace REST-mode leftover in secret dialog domains hint with Browser wording ([c3e1cb7](https://github.com/AngerHuman/Muzzle/commit/c3e1cb70ea5eb024ec9cefbfa8edf0a02257ede6))
+
 ## [0.10.0](https://github.com/AngerHuman/Muzzle/compare/v0.9.22...v0.10.0) (2026-12-29)
 
 
