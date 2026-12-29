@@ -109,6 +109,28 @@ chore: release X.Y.Z   # example — X.Y.Z is the NEXT intended version
 Release-As: X.Y.Z
 ```
 
+## Upgrade order across a fleet: the Hub first
+
+When a release changes the exclave ↔ Hub contract (0.10 introduced the
+operations plane and the `operationId` in the `sudo.request` answer), deploy in
+this order:
+
+1. **The Hub first** (the Docker image / the server binary).
+2. **Then the exclave binaries and the local MCP** on every host.
+
+The Hub is the compatibility anchor: a new Hub keeps serving old clients
+(fail-closed where the client cannot participate), while a new client has no
+guarantee against an old Hub. The mixed-version behavior, both directions:
+
+| Direction                                | Behavior                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **New Hub (0.10+) + old client (0.9.x)** | The `always` sudo policy keeps working: the approved answer still carries the legacy `requestId` field (equal to the Hub-generated `operationId`) for execd compatibility. The `approve` policy and approval-gated secrets refuse the old client up front, fail-closed, with `approval_required_upgrade_client` — it advertised no `operations.v1` capability, so it could never wait for or claim the operation. |
+| **Old Hub (0.9.x) + new client (0.10+)** | Not supported. The old Hub's `sudo.request` approved answer carries no `operationId`, which the 0.10 contract requires. Since 0.10.3 the client fails fast with `muzzle: hub_upgrade_required` — a handshake guard on the missing `operations.v1` capability plus an answer-shape guard — instead of a generic malformed result; `operations.*` calls are denied locally (the old Hub does not advertise them).   |
+
+A client that sees `hub_upgrade_required` or `approval_required_upgrade_client`
+is telling the operator which side to upgrade: `hub_upgrade_required` means the
+**Hub** is behind; `approval_required_upgrade_client` means the **client** is.
+
 ## What is _not_ a product version
 
 The wire frame header in `packages/wire/src/version.ts` still carries

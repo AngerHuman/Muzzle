@@ -106,6 +106,15 @@ A compromised agent or Hub gets root within those invariants; risk scoring and
 approval are a separate Hub-side feature. Protocol 2.0.0 has no backward
 compatibility: old exclave binaries get `protocol_mismatch` and must be rebuilt.
 
+**Upgrade order across a fleet: the Hub first, then the exclave binaries and
+the local MCP.** A 0.10 Hub stays backward-compatible with older clients — it
+refuses approval-gated requests from clients that did not advertise the
+`operations.v1` capability, fail-closed, with `approval_required_upgrade_client`.
+A 0.10 client against a pre-0.10 Hub is not supported: since 0.10.3 it fails
+fast with `muzzle: hub_upgrade_required` (naming the upgrade order) instead of
+a generic malformed result. The full mixed-version matrix lives in
+[`docs/versioning.md`](docs/versioning.md).
+
 - Design: [`docs/design/sudo-gate.md`](docs/design/sudo-gate.md)
 - Operator runbook (install, config, keys, diagnostics):
   [`docs/ops/sudo-execd.md`](docs/ops/sudo-execd.md)

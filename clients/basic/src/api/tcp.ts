@@ -4,6 +4,7 @@ import { isOneOf, isRecord } from "@muzzle/protocol/guards";
 import {
   isOperationClaimResult,
   isOperationSnapshot,
+  OPERATIONS_CAPABILITY,
   type OperationClaimResult,
   type OperationSnapshot,
   type OperationsCancelResult,
@@ -539,6 +540,23 @@ export class TcpApi extends Api implements UpdateTransport {
     if (!isValidSudoRequestParams(params)) {
       throw new Error("muzzle: bad_request: invalid sudo.request params");
     }
+    // Mixed-version guard (0.10.x): a Hub that advertises sudo.request but
+    // NOT the operations.v1 capability is a pre-0.10 Hub — its approved
+    // answer carries no operationId, which the 0.10 contract requires (it
+    // used to surface as a generic "malformed result"). Fail fast, before
+    // any round-trip, and name the upgrade order: the Hub first, then the
+    // exclave binaries and the local MCP. A Hub without sudo.request at all
+    // keeps the transport's own typed deny (ApiUnsupportedMethodError).
+    if (
+      this.session.capabilities().includes("sudo.request") &&
+      !this.session.hasCapability(OPERATIONS_CAPABILITY)
+    ) {
+      throw new Error(
+        "muzzle: hub_upgrade_required: the Hub predates the operations plane " +
+          "(no operations.v1 capability); upgrade the Hub first, then the exclave " +
+          "binaries and the local MCP",
+      );
+    }
     const result = await this.transport.request("sudo.request", { ...params }, { idempotencyKey });
     return parseSudoRequestResult(result);
   }
@@ -716,6 +734,16 @@ function isValidSudoRequestParams(params: SudoRequestParams): boolean {
 
 function parseSudoRequestResult(result: Record<string, unknown>): SudoRequestResult {
   if (result.status === "approved") {
+    // The pre-0.10 answer shape — a grant but no operationId — names the
+    // upgrade order instead of a generic malformed result. Defense in depth
+    // behind the handshake guard in sudoRequest (a Hub that advertised the
+    // operations.v1 token but omitted the field still gets the clear error).
+    if (typeof result.operationId !== "string" && isGrantEnvelope(result.grant)) {
+      throw new Error(
+        "muzzle: hub_upgrade_required: the Hub's sudo.request answer carries no operationId; " +
+          "upgrade the Hub first, then the exclave binaries and the local MCP",
+      );
+    }
     const grant = result.grant;
     if (
       typeof result.operationId !== "string" ||
