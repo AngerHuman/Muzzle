@@ -1241,6 +1241,34 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expectPrepareRejected(logs, "meta_unreadable_open");
   });
 
+  test("an oversized meta.json (> MAX_META_BYTES) emits prepare_rejected with reason meta_unreadable_stat", () => {
+    const rootDir = makeRootDir();
+    const { store, logs } = makeLoggingStore(rootDir);
+    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    // MAX_META_BYTES is 1 MiB (1024 * 1024) in profile-store.ts; a saved
+    // profile meta is tiny, so anything larger means corrupt. Pad past the
+    // cap with a JSON string field full of secret-looking bytes — the log
+    // must never echo them.
+    const secretPadding = "top-secret-padding-".repeat(60000);
+    const oversized = JSON.stringify({
+      schemaVersion: 1,
+      browserVersion: "b1",
+      fingerprint: { seed: "s", padding: secretPadding },
+    });
+    expect(oversized.length).toBeGreaterThan(1024 * 1024);
+    fs.writeFileSync(path.join(rootDir, "prof-1", "meta.json"), oversized);
+    logs.length = 0;
+    const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
+    expect(err.reason).toBe("meta_unreadable_stat");
+    const entry = expectPrepareRejected(logs, "meta_unreadable_stat");
+    expect(entry.profileId).toBe("prof-1");
+    expect(entry.sessionId).toBe("sess-2");
+    // No secret/fingerprint values in the log line.
+    const serialized = JSON.stringify(entry);
+    expect(serialized).not.toContain("top-secret-padding");
+    expect(serialized).not.toContain("seed");
+  });
+
   test("a missing profile/ data dir emits prepare_rejected with reason data_dir_missing", () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
