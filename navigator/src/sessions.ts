@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -721,29 +720,29 @@ export interface Session {
    * AND snapshot() run a reveal scan (reveal-scan.ts) and block on any
    * plain-text reveal (round-3 E38 extended the scan to the snapshot
    * channel).
-   * Cleared on real document navigation, on teardown/close, and on SPA
-   * route transitions whose prove-it-is-gone scan finds the secret nowhere
-   * (ticket T8 — see reconcileInjectedPasswords).
+   * Cleared on real document navigation (host-side 'load' event, 0.10.4
+   * T1), on teardown/close, and on SPA route transitions whose
+   * prove-it-is-gone scan finds the secret nowhere (ticket T8 — see
+   * reconcileInjectedPasswords).
    */
   injectedPasswords: Set<string>;
   /**
-   * Marker stamped on the main frame's globalThis to detect document changes.
-   * The marker is defined via Object.defineProperty with writable:false,
-   * configurable:false under a RANDOM per-stamp key, so page JS cannot delete
-   * or overwrite it — the only way it disappears is a real document
-   * navigation (a new document gets a fresh globalThis). A hash-only
-   * navigation keeps the same document and the marker survives.
-   * documentMarkerKey is null when no marker has been (successfully) stamped;
-   * documentMarker holds the random value. Both are reset on detected
-   * navigation and on teardown.
+   * Host-side count of completed cross-document document loads ('load'
+   * events) on passwordPage at the moment the current passwords were
+   * injected (0.10.4 T1). reconcileInjectedPasswords compares it against
+   * the live count: a delta means a REAL navigation replaced the document
+   * that received the password. The count comes from a Playwright driver
+   * event (main frame, cross-document loads only) — page JS can neither
+   * forge nor suppress it, unlike the removed main-world document marker
+   * (whose read path page JS could neutralize by overriding
+   * Object.getOwnPropertyDescriptor).
    */
-  documentMarkerKey: string | null;
-  documentMarker: string | null;
+  passwordLoadCount: number;
   /**
    * The page whose document received the current injected passwords (tickets
-   * T8/T12): the document marker lives on ITS main frame's globalThis, so
-   * reconciliation must read that page even after a followed popup became
-   * the active page. Null when no password is injected.
+   * T8/T12): reconciliation reads THAT page's host-side navigation state and
+   * URL even after a followed popup became the active page. Null when no
+   * password is injected.
    */
   passwordPage: Page | null;
   /**
@@ -911,73 +910,41 @@ export function withSessionLock<T>(session: Session, fn: () => Promise<T>): Prom
 // Injected-password tracking (screenshot disclosure protection, ticket
 // bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
 //
-// A per-document marker on the main frame's globalThis detects real document
-// navigations: a new document gets a fresh globalThis WITHOUT the marker,
-// while a hash-only navigation (same document) keeps it.
-//
-// Security properties (Antigravity review fix):
-// - The marker is defined via Object.defineProperty with writable:false and
-//   configurable:false, so page JS CANNOT delete or overwrite it — the only
-//   way it disappears is a real document navigation (fresh globalThis).
-// - The property key is RANDOM per stamp (not a fixed constant), so page JS
-//   cannot pre-emptively squat or target it.
-// - The stamp is VERIFIED by reading back the property descriptor; a page
-//   that neutered Object.defineProperty causes stamp failure, which leaves
-//   documentMarkerKey null — and the change-check then fails CLOSED (keeps
-//   the passwords) instead of clearing them.
+// 0.10.4 T1: the document-change signal is HOST-SIDE. The previous
+// main-world marker (a non-configurable property stamped on the page's
+// globalThis and read back via Object.getOwnPropertyDescriptor) could be
+// neutralized by page JS overriding Object.getOwnPropertyDescriptor — the
+// read then "proved" a navigation that never happened and dropped the
+// protection while the password was still on screen. The lifecycle now
+// runs on Playwright driver events and driver-side state, which page JS
+// cannot influence:
+// - a completed cross-document navigation is detected via the page's
+//   'load' event (emitted by the driver for the MAIN frame on real document
+//   loads only — same-document pushState/hash navigations never fire it);
+// - same-document route transitions (SPA pushState/replaceState) are
+//   detected via the driver-side page URL (page.url() is driver state, not
+//   page JS) against the injection-time scope.
 // ---------------------------------------------------------------------------
 
 /**
- * Stamp a fresh random marker on the main frame's globalThis as a
- * non-writable, non-configurable property under a random key, and record it
- * on the session. Called when a password is injected (so the session has a
- * baseline for the document the password went into).
- *
- * Fail-closed: any failure (evaluate error, defineProperty neutered by page
- * JS, verification mismatch) leaves documentMarkerKey null. The
- * change-check treats a null key as "cannot verify" and KEEPS the passwords
- * rather than clearing them.
+ * Per-page count of completed main-frame document loads ('load' events).
+ * Module-level WeakMap: the count is driver-event bookkeeping, not session
+ * shape, and pages are created both at open and for adopted popups.
  */
-async function stampDocumentMarker(session: Session, page: Page): Promise<void> {
-  const key = `__muzzle_doc_${randomBytes(8).toString("hex")}`;
-  const marker = randomBytes(8).toString("hex");
-  try {
-    const verified = await page.evaluate(
-      (arg: { key: string; value: string }) => {
-        try {
-          Object.defineProperty(globalThis, arg.key, {
-            value: arg.value,
-            writable: false,
-            configurable: false,
-            enumerable: false,
-          });
-        } catch {
-          return false;
-        }
-        // Verify the stamp actually took and is tamper-proof. Page JS could
-        // have replaced Object.defineProperty with a no-op; reading back the
-        // descriptor catches that.
-        const desc = Object.getOwnPropertyDescriptor(globalThis, arg.key);
-        return (
-          desc !== undefined &&
-          desc.value === arg.value &&
-          desc.writable === false &&
-          desc.configurable === false
-        );
-      },
-      { key, value: marker },
-    );
-    if (verified === true) {
-      session.documentMarkerKey = key;
-      session.documentMarker = marker;
-    } else {
-      session.documentMarkerKey = null;
-      session.documentMarker = null;
-    }
-  } catch {
-    session.documentMarkerKey = null;
-    session.documentMarker = null;
-  }
+const pageLoadCounts = new WeakMap<Page, number>();
+
+/**
+ * Record one completed cross-document load on a page (0.10.4 T1). Called
+ * from the page 'load' listener wired in attachPageGuards (session-service)
+ * for every page — the main page and every popup.
+ */
+export function notePageLoad(page: Page): void {
+  pageLoadCounts.set(page, (pageLoadCounts.get(page) ?? 0) + 1);
+}
+
+/** The live host-side load count of a page (0 when never tracked). */
+function pageLoadCount(page: Page): number {
+  return pageLoadCounts.get(page) ?? 0;
 }
 
 /** URL without the fragment — hash-only changes are the same route. */
@@ -986,70 +953,53 @@ function stripHash(url: string): string {
   return index === -1 ? url : url.slice(0, index);
 }
 
-/** Drop all injected-password tracking state (values, marker, scope). */
+/** Drop all injected-password tracking state (values, scope, load baseline). */
 export function clearInjectedPasswordState(session: Session): void {
   session.injectedPasswords.clear();
-  session.documentMarkerKey = null;
-  session.documentMarker = null;
+  session.passwordLoadCount = 0;
   session.passwordPage = null;
   session.injectedUrlScope = null;
 }
 
 /**
  * Reconcile the injected-password set with the live document (tickets T8 /
- * T5). Runs under the session lock from navigate, act and the screenshot
+ * T1). Runs under the session lock from navigate, act and the screenshot
  * path.
  *
- * Fail-closed semantics (Antigravity review fix), preserved and extended:
- * - If no marker was ever successfully stamped (documentMarkerKey null —
- *   e.g. stamp failure), RE-STAMP on the document that received the password
- *   (fail-safe when the initial stamp failed: future navigations become
- *   detectable again) and KEEP the passwords either way — clearing on an
- *   unverifiable document would be fail-open.
- * - If the marker read fails (page gone, evaluate error), KEEP the
+ * Fail-closed semantics:
+ * - A completed cross-document load on the receiving page since the fill
+ *   (host-side 'load' count delta) means a REAL navigation replaced the
+ *   document that received the password → clear unconditionally. The old
+ *   document — and any reveal in it — is gone; page JS can neither forge
+ *   nor suppress the driver event (0.10.4 T1).
+ * - No completed load: a same-document route transition (pushState /
+ *   replaceState — these never fire 'load') is detected by the driver-side
+ *   URL. A changed path triggers the prove-it-is-gone scan below; a
+ *   hash-only change keeps the set. A cross-document navigation whose load
+ *   event has not fired yet also lands here — the scan decides, and any
+ *   scan error KEEPS the set (fail-closed).
+ * - The scan proves the secret is gone from every same-origin frame
+ *   (control values via includePasswordInputs plus rendered text) before
+ *   the set is dropped — blindly clearing on a route change would open a
+ *   reveal window (fail-open), so the scan decides (ticket T8).
+ * - Any unreadable state (page gone, URL unreadable, scan error) KEEPS the
  *   passwords — an unverifiable document must not silently drop protection.
- * - The marker is non-configurable/non-writable, so page JS cannot delete
- *   or forge it; a missing/mismatched marker can only mean a real document
- *   navigation → clear.
- * - Same document, but the URL path changed (history.pushState route
- *   transition — ticket T8): clear ONLY when a full scan (including
- *   password-input values, via includePasswordInputs) proves the secret is
- *   gone from every same-origin frame. A value still present in any control
- *   or rendered text keeps the set armed — blindly clearing on pushState
- *   would open a reveal window (fail-open), so the scan decides.
  *
- * The marker is read on session.passwordPage (the page that received the
+ * The state is read on session.passwordPage (the page that received the
  * password), not necessarily the active page — a followed popup must not
  * clear the original page's protection.
  */
 export async function reconcileInjectedPasswords(session: Session): Promise<void> {
   if (session.injectedPasswords.size === 0) return; // fast path
   const page = session.passwordPage ?? session.page;
-  // Fail-closed: never stamped successfully → re-baseline the marker on the
-  // receiving document, then keep the passwords (do NOT clear).
-  const markerKey = session.documentMarkerKey;
-  if (markerKey === null) {
-    await stampDocumentMarker(session, page);
-    return;
-  }
-  let pageMarker: unknown;
-  try {
-    pageMarker = await page.evaluate((key: string) => {
-      const desc = Object.getOwnPropertyDescriptor(globalThis, key);
-      return desc !== undefined ? desc.value : undefined;
-    }, markerKey);
-  } catch {
-    return; // cannot verify — keep the passwords (fail-closed)
-  }
-  if (pageMarker !== session.documentMarker) {
-    // Marker is gone or different. Since the property is non-configurable
-    // and non-writable, page JS cannot have removed or altered it — this can
-    // only be a real document navigation (fresh globalThis without it).
+  // 0.10.4 T1: host-side cross-document detection — a completed 'load'
+  // event on the receiving page since the fill.
+  if (pageLoadCount(page) > session.passwordLoadCount) {
     clearInjectedPasswordState(session);
     return;
   }
-  // Same document. Hash-only changes keep the scope; a pushState route
-  // transition (path change) triggers the prove-it-is-gone scan below.
+  // Same document (no completed load). Hash-only changes keep the scope; a
+  // pushState route transition (path change) triggers the scan below.
   const scope = session.injectedUrlScope;
   if (scope === null) return;
   let currentUrl: string;
@@ -3444,7 +3394,6 @@ export async function executeFillSecret(
     }
     if (field === "password") {
       trackInjectedPassword(session, page, value);
-      await stampDocumentMarker(session, page);
     }
     filled.push(field);
     // SpeedUp Phase 2: a completed fill is profile-mutating activity.
@@ -3503,7 +3452,6 @@ export async function executeFillSecret(
       await fillHandle(passwordHandle, password, "password");
       filled.push("password");
       trackInjectedPassword(session, page, password);
-      await stampDocumentMarker(session, page);
     }
   } finally {
     for (const handle of spent) {
@@ -3565,10 +3513,10 @@ function mainFrameOrigin(page: Page): string {
 
 /**
  * Record an injected password for screenshot disclosure protection and scope
- * it to the receiving document (tickets T5/T8). Called only AFTER the fill
- * succeeded: a failed fill must not arm the reveal scan, and the marker is
- * stamped by the caller after this (stamping before the fill opened an
- * awaited window between the host check and the injection).
+ * it to the receiving document (tickets T5/T8/T1). Called only AFTER the
+ * fill succeeded: a failed fill must not arm the reveal scan. The
+ * host-side load baseline is snapshotted here (0.10.4 T1) — no page-world
+ * state is touched, so page JS cannot influence the navigation detection.
  */
 function trackInjectedPassword(session: Session, page: Page, value: string): void {
   session.injectedPasswords.add(value);
@@ -3577,6 +3525,7 @@ function trackInjectedPassword(session: Session, page: Page, value: string): voi
   if (session.recordVideo) session.recordingSuppressed = true;
   session.passwordPage = page;
   session.injectedUrlScope = stripHash(page.url());
+  session.passwordLoadCount = pageLoadCount(page);
 }
 
 /**

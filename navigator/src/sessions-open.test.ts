@@ -2850,10 +2850,12 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
 //
 // A purpose-built fake browser using node:vm contexts to simulate the
 // browser's per-document globalThis: each VM context is a fresh globalThis,
-// so a "navigation" (new context) naturally loses non-configurable marker
-// properties — exactly like a real browser. The REAL revealScanOp runs
-// against a mutable fake DOM via frame.evaluate; the REAL marker stamp/check
-// functions run via page.evaluate inside the VM context.
+// so a "navigation" (new context) is a fresh document — exactly like a real
+// browser. The REAL revealScanOp runs against a mutable fake DOM via
+// frame.evaluate. 0.10.4 T1: the injected-password lifecycle runs on
+// host-side driver state (page 'load' events + the driver-side URL), so the
+// fake page wires an event registry and __simulateNavigation() fires 'load'
+// like a real cross-document navigation.
 // ---------------------------------------------------------------------------
 
 describe("screenshot disclosure protection", () => {
@@ -2936,8 +2938,8 @@ describe("screenshot disclosure protection", () => {
     const g = globalThis as unknown as Record<string, unknown>;
 
     // Each VM context simulates one document's globalThis. A "navigation"
-    // creates a fresh context — non-configurable marker properties from the
-    // old context are gone, exactly like a real browser navigation.
+    // creates a fresh context — a fresh document, exactly like a real
+    // browser navigation.
     let currentContext = vm.createContext({});
 
     const runInPage = (fn: (arg?: unknown) => unknown, arg?: unknown): unknown => {
@@ -3006,6 +3008,7 @@ describe("screenshot disclosure protection", () => {
       ariaSnapshot: async () => '- heading "Fake"',
     });
 
+    const pageHandlers: Record<string, Array<(arg: unknown) => void>> = {};
     const page = {
       frames: () => {
         if (state.framesOverride === "empty") return [];
@@ -3015,8 +3018,8 @@ describe("screenshot disclosure protection", () => {
         return [mainFrame, ...extra];
       },
       locator: (selector: string) => locatorStub(selector),
-      // page.evaluate runs the REAL marker stamp/check functions inside the
-      // current VM context (simulating the page's globalThis).
+      // page.evaluate runs in-page functions inside the current VM context
+      // (simulating the page's globalThis).
       evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => runInPage(fn, arg),
       goto: async (url: string) => {
         state.url = url;
@@ -3030,9 +3033,17 @@ describe("screenshot disclosure protection", () => {
       },
       viewportSize: () => ({ width: 1280, height: 720 }),
       setViewportSize: async () => {},
-      // Test seam: simulate a real document navigation (fresh globalThis).
+      on: (event: string, cb: (arg: unknown) => void) => {
+        const handlers = pageHandlers[event] ?? [];
+        handlers.push(cb);
+        pageHandlers[event] = handlers;
+      },
+      // Test seam: simulate a real document navigation (fresh globalThis +
+      // the driver 'load' event a real cross-document navigation fires —
+      // 0.10.4 T1 host-side detection).
       __simulateNavigation: () => {
         currentContext = vm.createContext({});
+        for (const cb of pageHandlers.load ?? []) cb(undefined);
       },
     } as unknown as Page & { __simulateNavigation: () => void };
     const context = {
@@ -3181,7 +3192,7 @@ describe("screenshot disclosure protection", () => {
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
       // Simulate a real document navigation: fresh VM context (fresh
-      // globalThis without the non-configurable marker) + fresh DOM.
+      // document) + the driver 'load' event + fresh DOM.
       lastPage?.__simulateNavigation();
       state.document = new FakeDocument();
       await navigate(SESSION, "https://example.com/other");
@@ -3192,17 +3203,47 @@ describe("screenshot disclosure protection", () => {
     }
   });
 
-  test("hash-only navigation (same document, marker survives) does NOT clear injectedPasswords", async () => {
+  test("hash-only navigation (same document, no load event) does NOT clear injectedPasswords", async () => {
     const state = makeState();
     const input = addPasswordInput(state, PASSWORD, "password");
     configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
     await openSession(openInput());
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
-      // Hash-only navigation: same document (same VM context), marker
-      // survives. The page then reveals the password — protection active.
+      // Hash-only navigation: same document, no 'load' event, same
+      // stripHash scope. The page then reveals the password — protection
+      // must still be active.
       input.type = "text";
       await navigate(SESSION, "https://example.com/#section");
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("0.10.4 T1: page JS overriding Object.getOwnPropertyDescriptor does NOT clear the set", async () => {
+    // The removed main-world marker was read back via
+    // Object.getOwnPropertyDescriptor — page JS could override it to fake a
+    // navigation and drop the protection while the password was still on
+    // screen. The lifecycle now runs on host-side driver state, so the
+    // override is irrelevant: the set must stay armed.
+    const state = makeState();
+    const input = addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      // Page JS neuters the descriptor read (the old marker read path).
+      lastPage?.evaluate(async () => {
+        Object.getOwnPropertyDescriptor = () => undefined;
+      });
+      // Reveal the password and capture: the screenshot path reconciles
+      // first — the set must still be armed (no navigation happened), so
+      // the reveal scan blocks the capture. Under the old marker read this
+      // override faked a navigation and the capture sailed through.
+      input.type = "text";
       await expect(screenshot(SESSION)).rejects.toMatchObject({
         code: "screenshot_blocked_sensitive",
       });
@@ -3271,68 +3312,25 @@ describe("screenshot disclosure protection", () => {
   // Antigravity security review fixes
   // -------------------------------------------------------------------------
 
-  test("FIX 1: stamp failure (documentMarkerKey null) does NOT clear injectedPasswords (fail-closed)", async () => {
+  test("0.10.4 T1: a real navigation (driver load event) clears the set", async () => {
     const state = makeState();
-    const input = addPasswordInput(state, PASSWORD, "password");
+    addPasswordInput(state, PASSWORD, "password");
     configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
     await openSession(openInput());
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
-      // Simulate stamp failure: the session's documentMarkerKey is null
-      // because the page neutered Object.defineProperty. We simulate this by
-      // navigating (new context) WITHOUT re-stamping — but the fill already
-      // stamped. Instead, directly verify: after a navigation that loses the
-      // marker, if the marker key were null the passwords would be KEPT.
-      // The real assertion: a page-JS delete attempt must not clear.
-      // Page JS tries to delete the marker — non-configurable, so it survives.
-      lastPage?.evaluate(async () => {
-        // Find and try to delete any __muzzle_doc_ key
-        for (const k of Object.getOwnPropertyNames(globalThis)) {
-          if (k.startsWith("__muzzle_doc_")) {
-            delete (globalThis as Record<string, unknown>)[k];
-          }
-        }
-      });
-      // The marker survives (non-configurable). Now reveal the password —
-      // protection must still be active.
-      input.type = "text";
-      await expect(screenshot(SESSION)).rejects.toMatchObject({
-        code: "screenshot_blocked_sensitive",
-      });
-    } finally {
-      await closeSession(SESSION);
-    }
-  });
-
-  test("FIX 1: page JS cannot overwrite the non-writable marker", async () => {
-    const state = makeState();
-    const input = addPasswordInput(state, PASSWORD, "password");
-    configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
-    await openSession(openInput());
-    try {
-      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
-      // Page JS tries to overwrite any __muzzle_doc_ property.
-      lastPage?.evaluate(async () => {
-        for (const k of Object.getOwnPropertyNames(globalThis)) {
-          if (k.startsWith("__muzzle_doc_")) {
-            try {
-              Object.defineProperty(globalThis, k, { value: "forged" });
-            } catch {
-              // Non-configurable: defineProperty throws — expected.
-            }
-            try {
-              (globalThis as Record<string, unknown>)[k] = "forged";
-            } catch {
-              // Non-writable: assignment throws in strict mode.
-            }
-          }
-        }
-      });
-      // Marker still intact. Reveal the password — protection still active.
-      input.type = "text";
-      await expect(screenshot(SESSION)).rejects.toMatchObject({
-        code: "screenshot_blocked_sensitive",
-      });
+      // Real navigation: fresh document + driver 'load' event. The
+      // host-side load-count delta clears the set at the next reconcile.
+      lastPage?.__simulateNavigation();
+      state.document = new FakeDocument();
+      await navigate(SESSION, "https://example.com/other");
+      // Plant the password as visible text on the NEW document — a cleared
+      // set cannot block; a stale armed set would.
+      const toast = new FakeEl();
+      toast.append(new FakeText(`leaked ${PASSWORD}`));
+      state.document.append(toast);
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
     } finally {
       await closeSession(SESSION);
     }
@@ -3554,14 +3552,7 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
               fill: async () => {},
             }
           : { ariaSnapshot: async () => '- heading "Fake"' },
-      evaluate: async (_fn: unknown, arg?: unknown) => {
-        // Document-marker stamp/check (used when a password was injected).
-        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
-          markerValue = (arg as { value: string }).value;
-          return true;
-        }
-        return typeof arg === "string" ? markerValue : undefined;
-      },
+      evaluate: async () => undefined,
       screenshot: async (options: Record<string, unknown>) => {
         capture.options.push(options);
         // Simulate Playwright mask resolution: every mask locator is
@@ -3582,7 +3573,6 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
       viewportSize: () => ({ width: 1280, height: 720 }),
       setViewportSize: async () => {},
     } as unknown as Page;
-    let markerValue: string | null = null;
     const context = {
       newPage: async () => page,
       close: async () => {},

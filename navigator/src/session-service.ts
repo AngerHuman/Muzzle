@@ -140,6 +140,7 @@ import {
   type NavigateResult,
   NavigatorError,
   navigateBackstopMs,
+  notePageLoad,
   type OpenSessionInput,
   type OpenSessionResult,
   PAGE_META_TIMEOUT_MS,
@@ -1521,8 +1522,7 @@ export class SessionService {
             lock: Promise.resolve(),
             closed: false,
             injectedPasswords: new Set<string>(),
-            documentMarkerKey: null,
-            documentMarker: null,
+            passwordLoadCount: 0,
             passwordPage: null,
             injectedUrlScope: null,
             popupQueue: [],
@@ -1725,7 +1725,8 @@ export class SessionService {
       const challenge = await detectChallenge(page, PAGE_META_TIMEOUT_MS);
       // A completed navigation may have loaded a new document — drop any
       // injected passwords from the previous document (hash-only navigations
-      // keep the same document and marker, so they do not clear).
+      // keep the same document and fire no 'load' event, so they do not
+      // clear — 0.10.4 T1 host-side detection).
       await reconcileInjectedPasswords(session);
       // SpeedUp Phase 2: a completed navigation is profile-mutating activity
       // (cookies/storage may have been written) — it starts the flush-grace
@@ -2157,8 +2158,9 @@ export class SessionService {
      * Sensitive-page gate (auto mode only): while `session.injectedPasswords`
      * is non-empty after the reconcile that navigate/act already ran, the
      * automatic capture is suppressed with "sensitive_page" WITHOUT touching
-     * pixels — the set inherits the non-forgeable document marker and the
-     * fail-closed SPA prove-it-is-gone scan. An EXPLICIT includeScreenshot on
+     * pixels — the set inherits the host-side document-load detection (0.10.4
+     * T1: driver 'load' events, unfakeable by page JS) and the fail-closed SPA
+     * prove-it-is-gone scan. An EXPLICIT includeScreenshot on
      * such a page still runs the full withScreenshotProtection disclosure
      * gate (reveal scan + cross-frame masking + fail-closed wrap).
      *
@@ -3715,6 +3717,13 @@ export class SessionService {
 
     function attachPageGuards(session: Session, page: Page): void {
       if (typeof page.on !== "function") return;
+      // 0.10.4 T1: host-side document-load tracking for the injected-password
+      // lifecycle (reconcileInjectedPasswords in sessions.ts). Playwright
+      // emits 'load' from the driver for the MAIN frame on cross-document
+      // loads only — page JS can neither forge nor suppress it (the removed
+      // main-world marker could be neutralized by overriding
+      // Object.getOwnPropertyDescriptor).
+      page.on("load", () => notePageLoad(page));
       page.on("dialog", (dialog: { dismiss: () => Promise<void> }) => {
         session.dialogCount += 1;
         void dialog.dismiss().catch(() => {});
@@ -3832,10 +3841,11 @@ export class SessionService {
      *   only (ticket T6), and prefers a username/password pair that shares a
      *   form/container so multi-form pages are not cross-filled.
      * - The injected password is tracked for screenshot disclosure protection
-     *   only AFTER the fill succeeded, and the document marker is stamped after
-     *   the fill (ticket T5/T8): stamping before the fill opened an awaited
-     *   window between the host check and the injection, and a failed fill must
-     *   not arm the reveal scan.
+     *   only AFTER the fill succeeded (ticket T5/T8): tracking before the
+     *   fill opened an awaited window between the host check and the
+     *   injection, and a failed fill must not arm the reveal scan. The
+     *   navigation baseline is host-side driver state (0.10.4 T1) — no
+     *   page-world marker is stamped.
      *
      * The whole operation runs under the per-session lock with a backstop
      * timeout that taints the session.

@@ -2,11 +2,16 @@
  * Shared fake-browser harness for the navigator session tests (extracted
  * from sessions-tickets.test.ts in 0.9.19 so the drag/reload/deadline suites
  * exercise the same fake Page/Context/Browser surface). The fake browser
- * runs the REAL in-page functions (marker stamp/check, reveal scan,
- * challenge scan, target checks, editable-content ops) inside per-frame
- * node:vm contexts — each context is a fresh globalThis, so a simulated
- * navigation naturally loses non-configurable marker properties, exactly
- * like a real browser.
+ * runs the REAL in-page functions (reveal scan, challenge scan, target
+ * checks, editable-content ops) inside per-frame node:vm contexts — each
+ * context is a fresh globalThis, so a simulated navigation naturally gets a
+ * fresh document, exactly like a real browser.
+ *
+ * 0.10.4 T1: simulateNavigation() additionally fires the page's 'load'
+ * handlers — the host-side cross-document signal the injected-password
+ * lifecycle now runs on (a real navigation fires 'load'; a same-document
+ * pushState/hash change does not, and the harness's URL-only pushState
+ * helpers model exactly that).
  *
  * 0.9.19 extensions for the drag/reload suites: page.mouse.move/down/up
  * recording, locator.boundingBox for aria-ref endpoints, page.reload
@@ -149,7 +154,7 @@ export interface PageRuntime {
   closed: boolean;
   handlers: Record<string, Array<(arg: unknown) => void>>;
   page: Page;
-  /** Rebuild every frame context (fresh globalThis) — a real navigation. */
+  /** Rebuild every frame context (fresh globalThis) and fire 'load' — a real navigation. */
   simulateNavigation: () => void;
 }
 
@@ -416,7 +421,14 @@ export function makeHarness(spec: TicketPageSpec): Harness {
       });
     };
     buildFrames();
-    pageRt.simulateNavigation = buildFrames;
+    // 0.10.4 T1: a real navigation replaces the document AND fires the
+    // driver 'load' event — the host-side signal reconcileInjectedPasswords
+    // runs on. Same-document pushState/hash helpers only change the URL and
+    // deliberately fire nothing.
+    pageRt.simulateNavigation = () => {
+      buildFrames();
+      for (const cb of pageRt.handlers.load ?? []) cb(undefined);
+    };
 
     const frameObjects = () =>
       pageRt.frames.map((frameRt) => {
