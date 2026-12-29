@@ -567,3 +567,238 @@ describe("ApprovalsPage review button and read races (PR 4 review)", () => {
     expect(rowTexts(container)[0]).toContain("waiting_human");
   });
 });
+
+describe("ApprovalsPage pagination (Load older)", () => {
+  const OP_OLD = "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+  /** A fetch stub that routes the list reads by exact URL to a handler. */
+  function pagingStub(handler: (url: string) => Response | Promise<Response>): { calls: Call[] } {
+    const calls: Call[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: null });
+      if (method === "GET" && url.startsWith("/api/approvals/")) return json(snapshotOf());
+      if (method === "GET" && (url === "/api/approvals" || url.startsWith("/api/approvals?"))) {
+        return handler(url);
+      }
+      if (method === "GET" && url.startsWith("/api/sudo/requests")) {
+        return json({ requests: [], nextBefore: null });
+      }
+      return json({ error: "not found" }, 404);
+    }) as typeof fetch;
+    return { calls };
+  }
+
+  /** Mounts the page against the paging stub and settles the first read. */
+  async function mountPaging(
+    handler: (url: string) => Response | Promise<Response>,
+  ): Promise<{ container: HTMLElement; calls: Call[] }> {
+    installStubWebSocket();
+    const { calls } = pagingStub(handler);
+    const { container } = renderLive(<ApprovalsPage notify={() => {}} />);
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire({
+      type: "snapshot",
+      stats: {},
+      exclaves: [exclave({ id: "ex_1", name: "laptop" })],
+      sessions: [],
+      pendingApprovals: [],
+    });
+    await settle();
+    return { container, calls };
+  }
+
+  function loadOlderButton(container: HTMLElement): HTMLButtonElement | null {
+    return (
+      Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((button) =>
+        button.textContent?.includes("Load older"),
+      ) ?? null
+    );
+  }
+
+  /** An older waiting_human row that a second page would carry. */
+  function olderRow(): AdminOperationProjection {
+    return projection({
+      operationId: OP_OLD,
+      summary: "sudo older request",
+      createdAt: "2026-12-12T09:00:00.000Z",
+      updatedAt: "2026-12-12T09:00:00.000Z",
+    });
+  }
+
+  test("Load older pages the pending queue under its cursor and ends at nextBefore null", async () => {
+    const { container, calls } = await mountPaging((url) => {
+      if (url === "/api/approvals?status=waiting_human") {
+        return json({ approvals: [projection()], nextBefore: "cursor-p1" });
+      }
+      if (url === "/api/approvals?status=waiting_human&before=cursor-p1") {
+        return json({ approvals: [olderRow()], nextBefore: null });
+      }
+      if (url === "/api/approvals") {
+        return json({ approvals: [projection()], nextBefore: null });
+      }
+      return json({ error: "not found" }, 404);
+    });
+
+    expect(rowTexts(container)).toHaveLength(1);
+    const button = loadOlderButton(container);
+    expect(button).not.toBeNull();
+
+    clickEl(button as HTMLElement);
+    await settle();
+
+    // The older page rode the opaque cursor verbatim and merged below the
+    // first page (newest first ordering is kept by the createdAt sort).
+    expect(
+      calls.some((call) => call.url === "/api/approvals?status=waiting_human&before=cursor-p1"),
+    ).toBe(true);
+    const rows = rowTexts(container);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toContain("sudo older request");
+    expect(chip("Pending").textContent).toContain("2");
+    // nextBefore null ends the list: the button is gone.
+    expect(loadOlderButton(container)).toBeNull();
+  });
+
+  test("Load older pages the history tab under the unfiltered cursor", async () => {
+    const decided = projection({
+      operationId: OP_DENIED,
+      status: "denied",
+      expiresAt: null,
+      createdAt: "2026-12-12T09:30:00.000Z",
+      updatedAt: "2026-12-12T09:30:00.000Z",
+    });
+    const oldest = projection({
+      operationId: OP_OLD,
+      status: "consumed",
+      summary: "sudo oldest request",
+      expiresAt: null,
+      createdAt: "2026-12-12T08:00:00.000Z",
+      updatedAt: "2026-12-12T08:00:00.000Z",
+    });
+    const { container, calls } = await mountPaging((url) => {
+      if (url === "/api/approvals?status=waiting_human") {
+        return json({ approvals: [], nextBefore: null });
+      }
+      if (url === "/api/approvals") {
+        return json({ approvals: [decided], nextBefore: "cursor-h1" });
+      }
+      if (url === "/api/approvals?before=cursor-h1") {
+        return json({ approvals: [oldest], nextBefore: null });
+      }
+      return json({ error: "not found" }, 404);
+    });
+
+    // The pending tab's own cursor is null (its read ended), so the button
+    // belongs to the History tab only.
+    expect(loadOlderButton(container)).toBeNull();
+    clickEl(chip("History"));
+    expect(rowTexts(container)).toHaveLength(1);
+    const button = loadOlderButton(container);
+    expect(button).not.toBeNull();
+
+    clickEl(button as HTMLElement);
+    await settle();
+
+    expect(calls.some((call) => call.url === "/api/approvals?before=cursor-h1")).toBe(true);
+    const rows = rowTexts(container);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toContain("sudo oldest request");
+    expect(loadOlderButton(container)).toBeNull();
+  });
+
+  test("a socket update that lands mid-page-read is not overwritten by the older page", async () => {
+    let release: (response: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    // The stale waiting_human copy of the first row an older page could carry.
+    const staleCopy = projection({ updatedAt: "2026-12-12T09:59:00.000Z" });
+    const { container } = await mountPaging((url) => {
+      if (url === "/api/approvals?status=waiting_human") {
+        return json({ approvals: [projection()], nextBefore: "cursor-p1" });
+      }
+      if (url === "/api/approvals?status=waiting_human&before=cursor-p1") return held;
+      if (url === "/api/approvals") {
+        return json({ approvals: [projection()], nextBefore: null });
+      }
+      return json({ error: "not found" }, 404);
+    });
+    expect(chip("Pending").textContent).toContain("1");
+
+    clickEl(loadOlderButton(container) as HTMLElement);
+    await settle();
+
+    // The decide lands over the socket while the older page is in flight.
+    fire({
+      type: "operation.updated",
+      operation: projection({
+        status: "denied",
+        decisionActor: "Ops",
+        updatedAt: "2026-12-12T10:05:00.000Z",
+        expiresAt: null,
+      }),
+    });
+    await settle();
+    expect(chip("Pending").textContent).toContain("0");
+    expect(chip("History").textContent).toContain("1");
+
+    // The older page answers with the STALE copy of the same row plus a
+    // genuinely older row: the merge keeps the fresher socket state.
+    release(json({ approvals: [staleCopy, olderRow()], nextBefore: null }));
+    await settle();
+
+    expect(chip("Pending").textContent).toContain("1");
+    expect(chip("History").textContent).toContain("1");
+    clickEl(chip("History"));
+    expect(rowTexts(container)[0]).toContain("denied");
+    clickEl(chip("Pending"));
+    expect(rowTexts(container)[0]).toContain("sudo older request");
+  });
+
+  test("a refresh re-reads the first pages and resets the cursors", async () => {
+    let pendingCursor: string | null = "cursor-p1";
+    const { container, calls } = await mountPaging((url) => {
+      if (url === "/api/approvals?status=waiting_human") {
+        return json({ approvals: [projection()], nextBefore: pendingCursor });
+      }
+      if (url === "/api/approvals?status=waiting_human&before=cursor-p1") {
+        return json({ approvals: [olderRow()], nextBefore: null });
+      }
+      if (url === "/api/approvals") {
+        return json({ approvals: [projection()], nextBefore: null });
+      }
+      return json({ error: "not found" }, 404);
+    });
+
+    // Page once: the older row merges in and that page ended the list.
+    clickEl(loadOlderButton(container) as HTMLElement);
+    await settle();
+    expect(rowTexts(container)).toHaveLength(2);
+    expect(loadOlderButton(container)).toBeNull();
+
+    // The refresh re-reads the FIRST pages (no before param) and resets the
+    // cursors to the fresh answers.
+    pendingCursor = null;
+    const refresh = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Refresh"),
+    );
+    expect(refresh).toBeDefined();
+    const listCallsBefore = calls.filter((call) => call.url.startsWith("/api/approvals")).length;
+    clickEl(refresh as HTMLElement);
+    await settle();
+
+    const refreshCalls = calls
+      .slice(listCallsBefore)
+      .filter((call) => call.method === "GET" && call.url.startsWith("/api/approvals"));
+    expect(refreshCalls.map((call) => call.url).sort()).toEqual([
+      "/api/approvals",
+      "/api/approvals?status=waiting_human",
+    ]);
+    // The fresh first page ended the pending list: no Load older button.
+    expect(loadOlderButton(container)).toBeNull();
+  });
+});

@@ -119,6 +119,17 @@
   color: var(--muted);
 }
 
+/* The pagination footer under a data table (e.g. the approvals Load older). */
+.data-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+}
+
 .data-table tbody tr.is-revoked .exclave-cell__icon {
   opacity: 0.55;
 }
