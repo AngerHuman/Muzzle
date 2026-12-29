@@ -224,8 +224,8 @@ class SudoReportParamsDto extends Validator {
   @IsString(REQUEST_ID_MESSAGE)
   requestId: string;
 
-  @IsString(JTI_MESSAGE)
   @IsNotEmpty(JTI_MESSAGE)
+  @IsString(JTI_MESSAGE)
   jti: string;
 
   @IsInt(EXIT_CODE_MESSAGE)

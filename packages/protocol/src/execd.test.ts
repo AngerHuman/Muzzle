@@ -167,6 +167,17 @@ describe("execd SemVer and version ranges", () => {
     expect(execdVersionSatisfies(`${huge}.0.0`, `^${huge}.0.0`)).toBe(true);
   });
 
+  test("0.10.4 review: numerically-equal prerelease identifiers keep comparing", () => {
+    // Regression: the both-numeric branch returned compareNumericStrings'
+    // result directly, so "01" vs "1" (equal after leading-zero stripping)
+    // returned 0 early and short-circuited the remaining identifiers.
+    expect(compareSemVer("1.0.0-01.a", "1.0.0-1.b")).toBeLessThan(0);
+    expect(compareSemVer("1.0.0-1.b", "1.0.0-01.a")).toBeGreaterThan(0);
+    expect(compareSemVer("1.0.0-01.a", "1.0.0-1.a")).toBe(0);
+    // Identifiers that differ only by leading zeros compare equal.
+    expect(compareSemVer("1.0.0-01", "1.0.0-1")).toBe(0);
+  });
+
   test("the range syntax is '*', '^X.Y.Z' or an exact SemVer", () => {
     expect(EXECD_VERSION_RE.test("2.1.0")).toBe(true);
     expect(EXECD_VERSION_RANGE_RE.test("*")).toBe(true);

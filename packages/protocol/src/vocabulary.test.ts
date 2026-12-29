@@ -174,6 +174,17 @@ describe("product version shape", () => {
     expect(compareProductVersions("0.10.0", "0.9.0")).toBeGreaterThan(0);
     expect(compareProductVersions("nightly", "0.2.0")).toBeNull();
   });
+
+  test("0.10.4 review: numerically-equal prerelease identifiers keep comparing", () => {
+    // Regression: the both-numeric branch returned compareNumericStrings'
+    // result directly, so "01" vs "1" (equal after leading-zero stripping)
+    // returned 0 early and short-circuited the remaining identifiers.
+    expect(compareProductVersions("1.0.0-01.a", "1.0.0-1.b")).toBeLessThan(0);
+    expect(compareProductVersions("1.0.0-1.b", "1.0.0-01.a")).toBeGreaterThan(0);
+    expect(compareProductVersions("1.0.0-01.a", "1.0.0-1.a")).toBe(0);
+    // Identifiers that differ only by leading zeros compare equal.
+    expect(compareProductVersions("1.0.0-01", "1.0.0-1")).toBe(0);
+  });
 });
 
 /**

@@ -100,7 +100,13 @@ export function compareSemVer(a: string, b: string): number | null {
     if (leftPart === rightPart) continue;
     const leftNumeric = /^\d+$/.test(leftPart);
     const rightNumeric = /^\d+$/.test(rightPart);
-    if (leftNumeric && rightNumeric) return compareNumericStrings(leftPart, rightPart);
+    if (leftNumeric && rightNumeric) {
+      const order = compareNumericStrings(leftPart, rightPart);
+      // Numerically equal but string-different (e.g. "01" vs "1"): keep
+      // comparing the next prerelease identifiers instead of returning 0.
+      if (order !== 0) return order;
+      continue;
+    }
     if (leftNumeric) return -1;
     if (rightNumeric) return 1;
     return leftPart < rightPart ? -1 : 1;
