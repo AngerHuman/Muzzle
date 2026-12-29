@@ -197,6 +197,18 @@ describe("BoundSecretDialog provenance and preview", () => {
 });
 
 describe("BoundSecretDialog policy editing", () => {
+  test("the allowed-domains hint says Browser mode, with no REST leftover", () => {
+    renderDialog();
+
+    const hint = document
+      .querySelector("#secret-domains")
+      ?.closest(".field")
+      ?.querySelector(".field__hint");
+    expect(hint?.textContent).toBe("Comma-separated, used by Browser mode.");
+    // Regression guard for the 0.10.0 rest -> browser rename (A05).
+    expect(document.body.textContent ?? "").not.toMatch(/rest mode/i);
+  });
+
   test("vault key and policy fields stay editable and submit cleanly", async () => {
     const { submitted } = renderDialog();
     type("#secret-key", "vault_login_renamed");
