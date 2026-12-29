@@ -2151,6 +2151,33 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     answerResult(session, { filled: [], status: "maybe" });
     await expect(pending).rejects.toThrow("malformed result");
   });
+
+  test("browserFillSecret parses the waiting_human approval branch (0.10.0 PR 3)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const operationId = `op_${"0123456789abcdef".repeat(3)}`;
+    const pending = api.browserFillSecret("sess-1", "poc-login");
+    answerResult(session, {
+      status: "waiting_human",
+      operationId,
+      expiresAt: "2026-01-01T00:05:00.000Z",
+      summary: 'Fill login secret "poc-login" on login.test',
+    });
+    await expect(pending).resolves.toEqual({
+      status: "waiting_human",
+      operationId,
+      expiresAt: "2026-01-01T00:05:00.000Z",
+      summary: 'Fill login secret "poc-login" on login.test',
+    });
+  });
+
+  test("browserFillSecret rejects a malformed waiting_human branch (fail closed)", async () => {
+    const { session, api } = apiWithBrowserOps();
+    const pending = api.browserFillSecret("sess-1", "poc-login");
+    // The branch guard passes (status + operationId) but expiresAt/summary are
+    // missing: fail closed instead of handing out a partial waiting result.
+    answerResult(session, { status: "waiting_human", operationId: "op_abc" });
+    await expect(pending).rejects.toThrow("malformed result");
+  });
 });
 
 // ---------------------------------------------------------------------------

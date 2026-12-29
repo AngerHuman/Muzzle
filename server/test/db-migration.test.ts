@@ -1229,3 +1229,201 @@ describe("isSqliteConstraintError — typed SQLiteError classification", () => {
     expect(isSqliteConstraintError(new Error("some other error"), "UNIQUE")).toBe(false);
   });
 });
+
+describe("rest -> browser rename migration (0.10.0 PR 3)", () => {
+  /**
+   * Builds a pre-PR3 database: the secrets table with the legacy `rest`
+   * column, secret_sources with `default_rest`, and three login secrets —
+   * one external-bound (the alpha-fleet import that browser_fill_secret
+   * already served despite rest = 0), one local with rest = 1, one local
+   * whose operator explicitly set rest = 0.
+   */
+  function createPreRenameDatabase(path: string): void {
+    const db = new Database(path, { create: true });
+    db.exec(`
+      CREATE TABLE secrets (
+        id TEXT PRIMARY KEY,
+        key TEXT NOT NULL UNIQUE,
+        type TEXT NOT NULL DEFAULT 'text',
+        plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
+        inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
+        rest INTEGER NOT NULL DEFAULT 1 CHECK (rest IN (0,1)),
+        require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1)),
+        allowed_domains TEXT NOT NULL DEFAULT '[]',
+        allowed_bins TEXT NOT NULL DEFAULT '[]',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE secret_values (
+        secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE source_kinds (kind TEXT PRIMARY KEY);
+      CREATE TABLE secret_sources (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        kind TEXT NOT NULL REFERENCES source_kinds(kind),
+        base_url TEXT,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        credential_ref TEXT,
+        refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
+        refresh_ttl_ms INTEGER,
+        max_concurrent INTEGER NOT NULL DEFAULT 4,
+        default_plain INTEGER NOT NULL DEFAULT 0 CHECK (default_plain IN (0,1)),
+        default_inject INTEGER NOT NULL DEFAULT 1 CHECK (default_inject IN (0,1)),
+        default_rest INTEGER NOT NULL DEFAULT 0 CHECK (default_rest IN (0,1)),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+        decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
+        last_sync_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE secret_bindings (
+        secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES secret_sources(id) ON DELETE RESTRICT,
+        external_ref TEXT NOT NULL,
+        item_type TEXT NOT NULL,
+        provider_item_type TEXT,
+        decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
+        presence_json TEXT NOT NULL DEFAULT '{}',
+        uris_json TEXT NOT NULL DEFAULT '[]',
+        revision TEXT,
+        external_updated_at TEXT,
+        external_deleted_at TEXT,
+        missing_since TEXT,
+        last_check_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (source_id, external_ref)
+      );
+      INSERT INTO source_kinds (kind) VALUES ('vaultwarden');
+      INSERT INTO secret_sources
+        (id, name, kind, default_plain, default_inject, default_rest, created_at, updated_at)
+      VALUES ('src_1', 'vw', 'vaultwarden', 0, 1, 1, '2026-01-01', '2026-01-01');
+      INSERT INTO secrets
+        (id, key, type, plain, inject, rest, created_at, updated_at)
+      VALUES
+        ('sec_ext', 'ext_login', 'login', 0, 1, 0, '2026-01-01', '2026-01-01'),
+        ('sec_local_on', 'local_on', 'login', 0, 1, 1, '2026-01-01', '2026-01-01'),
+        ('sec_local_off', 'local_off', 'login', 0, 1, 0, '2026-01-01', '2026-01-01');
+      INSERT INTO secret_bindings
+        (secret_id, source_id, external_ref, item_type, created_at, updated_at)
+      VALUES ('sec_ext', 'src_1', 'item-1', 'login', '2026-01-01', '2026-01-01');
+    `);
+    db.close();
+  }
+
+  test("renames both columns and backfills ONLY the external-bound login secrets", () => {
+    const path = tempDbPath();
+    createPreRenameDatabase(path);
+
+    const db = openDatabase(path);
+    try {
+      const secretCols = columns(db, "secrets");
+      expect(secretCols).toContain("browser");
+      expect(secretCols).not.toContain("rest");
+      const sourceCols = columns(db, "secret_sources");
+      expect(sourceCols).toContain("default_browser");
+      expect(sourceCols).not.toContain("default_rest");
+
+      // The external-bound login (rest was 0) is backfilled to browser = 1 so
+      // the alpha-fleet imports keep filling; the source's default_rest = 1
+      // rides the rename to default_browser = 1.
+      const rows = db.query("SELECT id, browser FROM secrets ORDER BY id").all() as Array<{
+        id: string;
+        browser: number;
+      }>;
+      expect(rows).toEqual([
+        { id: "sec_ext", browser: 1 },
+        { id: "sec_local_off", browser: 0 },
+        { id: "sec_local_on", browser: 1 },
+      ]);
+      const source = db
+        .query("SELECT default_browser FROM secret_sources WHERE id = 'src_1'")
+        .get() as { default_browser: number };
+      expect(source.default_browser).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a restart never re-flips an operator's manual browser = 0 (idempotent re-run)", () => {
+    const path = tempDbPath();
+    createPreRenameDatabase(path);
+
+    // First boot: the migration runs.
+    const first = openDatabase(path);
+    first.query("UPDATE secrets SET browser = 0 WHERE id = 'sec_ext'").run();
+    first.close();
+
+    // Second boot: the column guard (no `rest` left) skips the backfill, so
+    // the operator's manual browser = 0 on the external-bound login survives.
+    const second = openDatabase(path);
+    try {
+      const row = second.query("SELECT browser FROM secrets WHERE id = 'sec_ext'").get() as {
+        browser: number;
+      };
+      expect(row.browser).toBe(0);
+      // And migrateSecretSourcesTable did not re-add default_rest behind the
+      // rename on any boot.
+      expect(columns(second, "secret_sources")).not.toContain("default_rest");
+      expect(columns(second, "secrets")).not.toContain("rest");
+    } finally {
+      second.close();
+    }
+
+    // Third boot, same answer.
+    const third = openDatabase(path);
+    try {
+      const row = third.query("SELECT browser FROM secrets WHERE id = 'sec_ext'").get() as {
+        browser: number;
+      };
+      expect(row.browser).toBe(0);
+    } finally {
+      third.close();
+    }
+  });
+
+  test("a local login whose operator set rest = 0 keeps browser = 0 through the migration", () => {
+    const path = tempDbPath();
+    createPreRenameDatabase(path);
+
+    const db = openDatabase(path);
+    try {
+      const row = db.query("SELECT browser FROM secrets WHERE id = 'sec_local_off'").get() as {
+        browser: number;
+      };
+      expect(row.browser).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a fresh database carries browser / default_browser and no rest columns", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    try {
+      const secretCols = columns(db, "secrets");
+      expect(secretCols).toContain("browser");
+      expect(secretCols).not.toContain("rest");
+      const sourceCols = columns(db, "secret_sources");
+      expect(sourceCols).toContain("default_browser");
+      expect(sourceCols).not.toContain("default_rest");
+      // New sources stay fail-closed opt-in: default_browser defaults to 0.
+      db.exec(`
+        INSERT INTO source_kinds (kind) VALUES ('vaultwarden');
+        INSERT INTO secret_sources (id, name, kind, created_at, updated_at)
+        VALUES ('src_new', 'new', 'vaultwarden', '2026-01-01', '2026-01-01');
+      `);
+      const source = db
+        .query("SELECT default_browser FROM secret_sources WHERE id = 'src_new'")
+        .get() as { default_browser: number };
+      expect(source.default_browser).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+});

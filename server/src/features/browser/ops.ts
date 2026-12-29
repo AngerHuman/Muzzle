@@ -27,7 +27,7 @@ import {
   normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
 import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy";
-import { OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
+import { OPERATION_LIMITS, OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
 import { OPS_METHOD_NAMES, type OpsMethodName } from "@muzzle/protocol/vocabulary";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
@@ -36,12 +36,22 @@ import {
   COMPOSE_ERROR_MESSAGES,
   createOpsResponder,
   dispatchOpFrame,
+  OpsIdempotencyKeyError,
+  readOpIdempotencyKey,
   sendOpsError,
 } from "../../core/ops";
 import type { ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
+import type { CapabilityPolicyEvaluator } from "../approvals";
+import {
+  type CreateOperationOutcome,
+  createOperation,
+  emitOperationCreated,
+  OperationsError,
+  type OperationsServiceDeps,
+} from "../operations";
 import { BROWSER_ERROR_MESSAGES } from "./error-catalog";
-import { resolveBrowserFill } from "./fill-policy";
+import { preflightBrowserFill, resolveBrowserFill } from "./fill-policy";
 import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
 import { ArtifactObservation, BrowserAuditPolicy, BrowserResultObservation } from "./ops-audit";
 import {
@@ -86,8 +96,11 @@ type BrowserErrorCode =
   | "secret_unsupported"
   | "secret_pending"
   | "human_required"
-  | "approval_not_supported"
   | "approval_required_upgrade_client"
+  | "policy_not_supported"
+  | "operation_already_consumed"
+  | "operation_already_terminal"
+  | "fill_aborted"
   | "navigator_error"
   | "navigator_unavailable"
   | "navigator_launch_failed"
@@ -147,6 +160,8 @@ interface OpContext {
   conn: OpsPeer;
   opId: number;
   params: Record<string, unknown>;
+  /** The full op frame payload — carries the hub-internal `idempotencyKey`. */
+  payload: Record<string, unknown>;
   /**
    * F05: the Hub's op-deadline cancellation signal (hub-internal — it rides
    * the payload, never the wire). Threaded into the navigator calls so a
@@ -154,6 +169,18 @@ interface OpContext {
    * the op did not arrive through the deadline-enforcing ports.
    */
   signal?: AbortSignal;
+}
+
+/**
+ * The PR 3 approval plane the browser handler needs for approval-gated
+ * secrets: the operations domain service deps (creation + admin events) and
+ * the capability policy evaluator. Wired by the composition root (app.ts);
+ * when absent, an approval-gated row fails closed with `server_error`
+ * instead of ever filling synchronously.
+ */
+export interface BrowserOpsApprovalDeps {
+  operations: OperationsServiceDeps;
+  evaluator: CapabilityPolicyEvaluator;
 }
 
 type OpsHandlerFn = (db: Database, ctx: OpContext) => Promise<OpOutcome>;
@@ -213,6 +240,24 @@ function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcom
 
 type SessionGate = { ok: true; session: BrowserSession } | { ok: false; outcome: OpOutcome };
 
+/** Maps an operations-domain error code onto the browser wire vocabulary. */
+function mapOperationErrorCode(code: string): BrowserErrorCode {
+  switch (code) {
+    case "bad_request":
+      return "bad_request";
+    case "not_found":
+      return "not_found";
+    case "rate_limited":
+      return "rate_limited";
+    case "operation_already_consumed":
+      return "operation_already_consumed";
+    case "operation_already_terminal":
+      return "operation_already_terminal";
+    default:
+      return "server_error";
+  }
+}
+
 /**
  * The session binding gate every session-scoped op runs: the session must
  * exist, belong to this exclave AND this Hub tunnel session, and be active.
@@ -247,8 +292,12 @@ function requireSession(
  * membership is deliberately NOT checked here: the exclave policy dialer is
  * the single owner of port-443 enforcement (it receives the grant's
  * allowedPorts), so the Hub only validates the scheme/shape.
+ *
+ * Exported for the secret.browser claim materializer (fill-approvals.ts),
+ * which re-fetches the live URL pre-consume and strictly matches its host
+ * against the approved one.
  */
-function urlHost(url: string): string | null {
+export function urlHost(url: string): string | null {
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
@@ -266,6 +315,7 @@ export function createBrowserOpsHandler(
   service: BrowserService | null,
   registry?: ProviderRegistry,
   flight?: SingleFlight,
+  approvals?: BrowserOpsApprovalDeps,
 ): ExclaveOpsHandler {
   const readiness = service?.ready();
   const ready = readiness?.ok === true;
@@ -274,7 +324,7 @@ export function createBrowserOpsHandler(
   // assertion because a not-ready feature gets the disabled table instead.
   let METHODS: Record<BrowserMethod, OpsHandlerFn> = buildDisabledMethods(service);
   if (readiness?.ok === true && service !== null) {
-    METHODS = buildMethods(service, { registry, flight });
+    METHODS = buildMethods(service, { registry, flight }, approvals);
   }
 
   return {
@@ -304,7 +354,7 @@ export function createBrowserOpsHandler(
         METHODS,
         (c, id, code) => sendErr(c, id, code),
         (handler, admitted) =>
-          handler(db, { conn, opId: admitted.opId, params: admitted.params, signal }),
+          handler(db, { conn, opId: admitted.opId, params: admitted.params, payload, signal }),
       );
     },
   };
@@ -335,6 +385,7 @@ function buildDisabledMethods(service: BrowserService | null): Record<BrowserMet
 function buildMethods(
   service: BrowserService,
   providers: { registry?: ProviderRegistry; flight?: SingleFlight },
+  approvals?: BrowserOpsApprovalDeps,
 ): Record<BrowserMethod, OpsHandlerFn> {
   /**
    * Session-op failure mapping: when the navigator is unreachable the session is
@@ -909,6 +960,135 @@ function buildMethods(
         return failOp(ctx, gate.session, error);
       }
 
+      // 0.10.0 PR 3: the shared cheap policy gate — browser mode flag,
+      // allowed_domains vs the live host, login type, no TOTP, binding/source
+      // state — with ZERO external provider I/O. A request that would fail
+      // anyway answers now, without burning an operation or touching a
+      // provider. The same preflight re-runs pre-consume at claim time.
+      const preflight = preflightBrowserFill(db, secretKey, liveHost, field);
+      if (!preflight.ok) {
+        return sendErr(ctx.conn, ctx.opId, preflight.error.code, {
+          reason: preflight.error.message,
+        });
+      }
+      const { row } = preflight;
+
+      // The capability policy evaluator owns the allow / require_approval
+      // seam for kind "secret.browser" (the browser mode and domain policy
+      // themselves were enforced by the preflight above).
+      const summary = `Fill login secret "${secretKey}" on ${liveHost}`.slice(
+        0,
+        OPERATION_LIMITS.maxSummaryLength,
+      );
+      const details: Record<string, unknown> = {
+        secretId: row.id,
+        secretKey,
+        sessionId,
+        expectedHost: liveHost,
+        ...(ref !== undefined ? { ref } : {}),
+        ...(field !== undefined ? { field } : {}),
+      };
+      // Fail closed: an approval-gated row without the approval plane wired
+      // must never fall through to the sync fill.
+      if (row.require_approval === 1 && approvals === undefined) {
+        return sendErr(ctx.conn, ctx.opId, "server_error", { reason: "approvals_not_wired" });
+      }
+      const decision =
+        approvals?.evaluator.evaluate({
+          kind: "secret.browser",
+          exclaveId: ctx.conn.identity.exclaveId,
+          secretRequireApproval: row.require_approval === 1,
+          summary,
+          details,
+        }) ?? ({ decision: "allow" } as const);
+
+      if (decision.decision === "deny") {
+        return sendErr(ctx.conn, ctx.opId, "policy_not_supported", {
+          reason: "policy_denied",
+          policyCode: decision.code,
+        });
+      }
+
+      if (decision.decision === "require_approval") {
+        // (a) Old-client check: without operations.v1 the client can neither
+        // wait nor claim, so the request fails closed instead of creating an
+        // operation nobody can finish.
+        if (ctx.conn.helloCapabilities?.includes(OPERATIONS_CAPABILITY) !== true) {
+          return sendErr(ctx.conn, ctx.opId, "approval_required_upgrade_client", {
+            reason: "operations_capability_missing",
+          });
+        }
+        // Unreachable given the guard above (a require_approval decision
+        // needs the plane), but fail closed rather than assert.
+        if (approvals === undefined) {
+          return sendErr(ctx.conn, ctx.opId, "server_error", { reason: "approvals_not_wired" });
+        }
+        // (b) The idempotency key dedupe: a transport retry of this request
+        // lands on the SAME operation instead of creating a second approval.
+        let idempotencyKey: string | null;
+        try {
+          idempotencyKey = readOpIdempotencyKey(ctx.payload);
+        } catch (error) {
+          if (error instanceof OpsIdempotencyKeyError) {
+            return sendErr(ctx.conn, ctx.opId, "bad_request", {
+              reason: "idempotencyKey",
+              maxLength: OPERATION_LIMITS.maxIdempotencyKeyLength,
+            });
+          }
+          throw error;
+        }
+        // (c) Create (or idempotently replay) the operation. The details ride
+        // metadata only — zero plaintext/ciphertext by construction; the
+        // secret value is resolved ONLY at claim time, post-consume.
+        let outcome: CreateOperationOutcome;
+        try {
+          outcome = createOperation(approvals.operations, {
+            exclaveId: ctx.conn.identity.exclaveId,
+            sessionId: ctx.conn.sessionId ?? null,
+            kind: "secret.browser",
+            requiresApproval: true,
+            idempotencyKey,
+            requestPayload: {
+              sessionId,
+              secretKey,
+              ...(ref !== undefined ? { ref } : {}),
+              ...(field !== undefined ? { field } : {}),
+            },
+            summary: decision.summary,
+            details: decision.details,
+            policyMeta: decision.policyMeta ?? null,
+            initialStatus: "waiting_human",
+          });
+        } catch (error) {
+          if (error instanceof OperationsError) {
+            return sendErr(ctx.conn, ctx.opId, mapOperationErrorCode(error.code), {
+              reason: error.message,
+              ...(error.details ?? {}),
+            });
+          }
+          throw error;
+        }
+        // The adapter emits operation.created itself, AFTER the creation
+        // transaction committed; an idempotent replay of an active row does
+        // not re-emit.
+        if (outcome.created) emitOperationCreated(approvals.operations, outcome.operation);
+        const operation = outcome.operation;
+        if (operation.expires_at === null) {
+          // Unreachable — createOperation stamps expires_at on every row —
+          // but fail closed rather than answer waiting_human without an expiry.
+          return sendErr(ctx.conn, ctx.opId, "server_error", {
+            reason: "operation_expiry_missing",
+          });
+        }
+        return sendOk(ctx.conn, ctx.opId, {
+          status: "waiting_human",
+          operationId: operation.id,
+          expiresAt: operation.expires_at,
+          summary: operation.summary,
+        });
+      }
+
+      // allow → the existing sync fill path, unchanged.
       const resolution = await resolveBrowserFill(
         db,
         secretKey,
@@ -918,24 +1098,9 @@ function buildMethods(
           flight: providers.flight,
         },
         field,
+        ctx.signal,
       );
       if (!resolution.ok) {
-        // 0.10.0 PR 2 fail-closed guard: an approval-gated secret never
-        // reaches the navigator (resolveBrowserFill refused it before any
-        // provider I/O). Answer the stable machine reason — the attempt is
-        // already audited metadata-only by the ops log (params carry the
-        // secret key, never a value) — and give a peer without the
-        // operations.v1 capability the upgrade code instead.
-        if (
-          resolution.error.code === "approval_not_supported" ||
-          resolution.error.code === "approval_required_upgrade_client"
-        ) {
-          const code =
-            ctx.conn.helloCapabilities?.includes(OPERATIONS_CAPABILITY) === true
-              ? "approval_not_supported"
-              : "approval_required_upgrade_client";
-          return sendErr(ctx.conn, ctx.opId, code, { reason: "browser_approval_pending" });
-        }
         return sendErr(ctx.conn, ctx.opId, resolution.error.code, {
           reason: resolution.error.message,
         });

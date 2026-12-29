@@ -441,8 +441,12 @@ export class TcpApi extends Api implements UpdateTransport {
     if (ref !== undefined) params.ref = ref;
     if (field !== undefined) params.field = field;
     // Fill can block on an external provider reveal; the matrix's browser-op
-    // deadline (40 s) covers it.
-    const result = await this.transport.request("browser.fill_secret", params);
+    // deadline (40 s) covers it. 0.10.0 PR 3: a fresh per-call idempotencyKey
+    // lets the Hub dedupe a retried request into the SAME secret.browser
+    // operation instead of creating a second approval row.
+    const result = await this.transport.request("browser.fill_secret", params, {
+      idempotencyKey: freshIdempotencyKey("fill"),
+    });
     return readBrowserFillSecretResult(result);
   }
 

@@ -15,6 +15,7 @@ import type {
   MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
 import { isRecord } from "@muzzle/protocol/guards";
+import { isWaitingHumanResult } from "@muzzle/protocol/secrets";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
 import {
   IsArrayOf,
@@ -531,10 +532,30 @@ class BrowserFillSecretResultDto extends Validator {
 export function readBrowserFillSecretResult(
   result: Record<string, unknown>,
 ): BrowserFillSecretResult {
+  // 0.10.0 PR 3: the approval-gated branch — the Hub created a
+  // secret.browser operation; the fill executes at operations.claim. The
+  // branch carries metadata only, never a value.
+  if (isWaitingHumanResult(result)) {
+    if (typeof result.expiresAt !== "string" || typeof result.summary !== "string") {
+      throw new Error("muzzle: browser.fill_secret returned a malformed result");
+    }
+    return {
+      status: "waiting_human",
+      operationId: result.operationId,
+      expiresAt: result.expiresAt,
+      summary: result.summary,
+    };
+  }
   const parsed = BrowserFillSecretResultDto.validate(result);
   if (!parsed.ok) throw malformedBrowserResult("fill_secret", parsed.issues);
   const { filled, status, challenge } = parsed.value;
-  const out: BrowserFillSecretResult = { filled: [...new Set<string>(filled)] };
+  // The sync branch, built as its own object so the union member's optional
+  // fields stay assignable.
+  const out: {
+    filled: string[];
+    status?: BrowserFillStatus;
+    challenge?: BrowserChallengeState;
+  } = { filled: [...new Set<string>(filled)] };
   if (status !== undefined) out.status = status;
   if (challenge !== undefined) out.challenge = challenge;
   return out;

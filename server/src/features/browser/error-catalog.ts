@@ -37,14 +37,23 @@ export const BROWSER_ERROR_MESSAGES = {
   secret_unsupported: "Secret cannot be used for browser fill.",
   secret_pending: "Secret is pending metadata from its external source.",
   human_required: "This secret carries MFA/TOTP material, which browser fill does not handle.",
-  // 0.10.0 PR 2 fail-closed guard: an approval-gated secret never reaches the
-  // navigator through browser fill (the full secret.browser approval flow is
-  // PR 3). approval_required_upgrade_client is the old-client variant the ops
-  // layer answers when the peer lacks the operations.v1 capability.
-  approval_not_supported:
-    "This secret requires approval before use; browser fill is not supported for it yet.",
+  // 0.10.0 PR 3: the secret.browser approval flow. An approval-gated secret
+  // asked by a peer without the operations.v1 capability fails closed with
+  // approval_required_upgrade_client; the waiting_human answer and the claim
+  // ride the operations plane. policy_not_supported is the evaluator-deny
+  // seam (the static 0.10.0 evaluator never denies secret.browser; the code
+  // exists for future evaluators, mirroring the vault). The
+  // operation_already_* codes map an idempotent replay of a terminal
+  // operation onto the browser wire vocabulary.
   approval_required_upgrade_client:
     "This secret requires approval before use; upgrade the client to continue.",
+  policy_not_supported: "This access policy is not supported.",
+  operation_already_consumed: "Operation was already consumed.",
+  operation_already_terminal: "Operation is already terminal.",
+  // 0.10.0 PR 3: the Hub claim deadline (or an MCP cancellation) aborted the
+  // fill resolution at an I/O boundary, before any value reached the
+  // navigator.
+  fill_aborted: "Browser fill was aborted before it completed.",
   navigator_error: "Navigator request failed.",
   // Round-5 finding 3: structured codes for navigator unavailability and
   // non-profile launch/setup failures.
@@ -189,8 +198,11 @@ export type BrowserServiceErrorCode =
   | "secret_unsupported"
   | "secret_pending"
   | "human_required"
-  | "approval_not_supported"
   | "approval_required_upgrade_client"
+  | "policy_not_supported"
+  | "operation_already_consumed"
+  | "operation_already_terminal"
+  | "fill_aborted"
   | "navigator_error"
   | "navigator_unavailable"
   | "navigator_launch_failed"

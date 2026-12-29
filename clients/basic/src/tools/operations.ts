@@ -4,6 +4,7 @@ import {
   OPERATION_LIMITS,
   type OperationClaimResult,
   type OperationSnapshot,
+  type SecretBrowserClaimResult,
   type SecretInjectClaimResult,
   type SecretPlainClaimResult,
   type SudoExecClaimResult,
@@ -434,6 +435,33 @@ export function readSecretInjectClaim(claim: OperationClaimResult): SecretInject
     kind: "secret.inject",
     values: { ...values } as Record<string, string>,
     sensitiveFields: [...sensitiveFields],
+  };
+}
+
+/**
+ * Reads the `secret.browser` claim payload (0.10.0 PR 3). The claim is
+ * VALUE-FREE by construction — the Hub executed the fill itself and returns
+ * field names and the fill status only — so this reader sanitizes shape,
+ * not secrets: no value material can ride it.
+ */
+export function readSecretBrowserClaim(claim: OperationClaimResult): SecretBrowserClaimResult {
+  if (claim.kind !== "secret.browser") throw malformedClaim();
+  const record = claim as unknown as Record<string, unknown>;
+  const filled = record.filled;
+  const status = record.status;
+  if (
+    !Array.isArray(filled) ||
+    !filled.every((field) => typeof field === "string") ||
+    typeof status !== "string"
+  ) {
+    throw malformedClaim();
+  }
+  return {
+    operationId: claim.operationId,
+    kind: "secret.browser",
+    filled: [...new Set<string>(filled)],
+    status,
+    ...(record.challenge !== undefined ? { challenge: record.challenge } : {}),
   };
 }
 

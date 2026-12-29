@@ -866,7 +866,10 @@ material. The expected live host is passed to the navigator, whose
 `assertLiveHost` independently re-checks `new URL(page.url())` immediately
 before filling (HTTPS + port 443 + host equality — a page-identity TOCTOU
 check) and fails closed on mismatch/non-HTTPS/non-443/unparseable. The Hub checks, in order and
-before any provider is touched: the secret exists, the secret's own
+before any provider is touched: the secret exists, its `browser` mode flag is
+set (0.10.0 PR 3 — the fill opt-in, renamed from the never-enforced `rest`
+placeholder; a secret with the flag off is refused `not_allowed` before any
+domain or provider work), the secret's own
 `allowed_domains` (when configured) covers the live session host — exact or
 `*.example.com` subdomain matching, case-insensitive; corrupt JSON denies
 (fail-closed, never allow-all), unconfigured means NO domain restriction, and
@@ -891,6 +894,32 @@ specific snapshot `ref` + `field`). Values never appear in responses,
 snapshots, ops_log, audit rows, or logs; TOTP/MFA material (local `totp` field
 or external presence) fails as `human_required`.
 
+**Approval-gated fills (0.10.0 PR 3, kind `secret.browser`)**: a secret whose
+row carries `require_approval = 1` is never filled synchronously. The request
+path runs the same cheap preflight (browser mode flag, `allowed_domains` vs
+the live host, login type, no TOTP, binding/source state — zero external
+provider I/O), then consults the `CapabilityPolicyEvaluator`: `allow` keeps
+the sync path above; `require_approval` fails closed with
+`approval_required_upgrade_client` for a peer without the `operations.v1`
+capability, and otherwise creates a `waiting_human` operation whose
+`details_json` is metadata only (`secretId`, `secretKey`, `sessionId`,
+`expectedHost`, `ref`, `field` — zero plaintext/ciphertext). The fill itself
+executes on the Hub at `operations.claim` under the two-phase contract:
+pre-consume TOCTOU re-checks (session ownership + active + unexpired grant —
+the approval wait does NOT extend `grantExpiresAt`; the LIVE host strictly
+equal to the approved `expectedHost`; browser mode, domains, binding state
+re-verified) transition `ready → failed` with a stable reason
+(`host_changed` / `session_expired` / …) on any mismatch; the atomic
+`ready → consumed` follows; only then does the post-consume phase resolve the
+values (the ONLY provider I/O of the flow), re-check the session, drive
+`navigator.fillSecret` with `expectedHost` (the navigator re-checks the live
+host at injection time — a page that navigated during the resolve refuses),
+and record the fill. A post-consume failure never reverts `consumed`. The
+claim result is value-free (`{kind: "secret.browser", operationId, filled,
+status, challenge?}`); the Hub claim deadline signal threads through all
+three I/O hops. Clients wait through `wait_for_operation`, whose registered
+`secret.browser` continuation returns the same value-free shape.
+
 ## MCP tools (clients/basic)
 
 MCP agents call the same seven ops through tools in `clients/basic/src/tools/browser.ts`,
@@ -906,7 +935,7 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 | `browser_reload`        | `{sessionId, waitUntil?, includeSnapshot?, snapshotMode?, includeScreenshot?}` (0.9.19 — NO `url`; non-HTTPS current document refused with `not_allowed`) | `{url, title, challenge?, httpStatus?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?}` — the NavigateResult shape; `page.reload`, cookies/storage survive, document/JS heap new                                                                       |
 | `browser_snapshot`      | `{sessionId, mode?, maxDepth?}`                                                                                                                           | `{snapshot, challenge?}` (aria, `eN`/`fNeN` refs - main-frame refs may carry an `fN` prefix after navigations; 0.9.2 `mode` full/compact/interactive, wire default full; 0.9.16 this MCP tool defaults an omitted mode to compact at the client layer; 0.9.21 adds the opt-in `diff` mode) |
 | `browser_act`           | `{sessionId, action?, ref?, text?, key?, x?, y?, from?, to?, steps?, actions?, includeSnapshot?, snapshotMode?, includeScreenshot?}`                      | `{ok, url?, title?, urlChanged?, actions?, stoppedReason?, snapshot?, snapshotOmitted?, screenshot?, screenshotOmitted?, screenshotUnchanged?, download?}`                                                                                                                                 |
-| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                                                                    | `{filled, status?, challenge?}`                                                                                                                                                                                                                                                            |
+| `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                                                                    | `{filled, status?, challenge?}` — or `{status: "waiting_human", operationId, expiresAt, summary}` when the secret requires approval (0.10.0 PR 3; the approved fill executes on the Hub at `operations.claim` and returns the same value-free shape)                                       |
 | `browser_screenshot`    | `{sessionId}`                                                                                                                                             | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                                                                   |
 | `browser_downloads`     | `{sessionId}`                                                                                                                                             | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                                                            |
 | `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                                                     |

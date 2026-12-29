@@ -1,8 +1,13 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { OperationSnapshot } from "@muzzle/protocol/operations";
 import { type Api, ApiOpError } from "../api";
+import { BrowserFillSecretTool } from "./browser";
 import { InjectSecretTool, pendingInjectContinuations } from "./inject";
-import { OperationContinuationRegistry, WaitForOperationTool } from "./operations";
+import {
+  OperationContinuationRegistry,
+  readSecretBrowserClaim,
+  WaitForOperationTool,
+} from "./operations";
 import { GetPlainSecretTool } from "./plain";
 
 /**
@@ -41,6 +46,7 @@ function snapshot(overrides: Partial<OperationSnapshot> = {}): OperationSnapshot
 interface FakeState {
   getResult: unknown;
   injectResult: unknown;
+  fillResult: unknown;
   waitBehavior: (operationId: string, waitMs?: number) => OperationSnapshot;
   claimBehavior: (operationId: string) => unknown;
   sliceMs: number;
@@ -48,7 +54,7 @@ interface FakeState {
 
 /** A partial Api over just the methods the approval-gated tools call. */
 function makeFakeApi(state: Partial<FakeState>) {
-  const calls = { get: 0, inject: 0, wait: 0, claim: 0, getOp: 0 };
+  const calls = { get: 0, inject: 0, fill: 0, wait: 0, claim: 0, getOp: 0 };
   const api = {
     async get() {
       calls.get += 1;
@@ -57,6 +63,10 @@ function makeFakeApi(state: Partial<FakeState>) {
     async getForInject() {
       calls.inject += 1;
       return state.injectResult;
+    },
+    async browserFillSecret() {
+      calls.fill += 1;
+      return state.fillResult;
     },
     async operationWait(operationId: string, waitMs?: number) {
       calls.wait += 1;
@@ -374,5 +384,137 @@ describe("inject_secret approval flow (0.10.0 PR 2)", () => {
     expect(calls.wait).toBe(0);
     expect(calls.claim).toBe(0);
     expect(pendingInjectContinuations.size).toBe(0);
+  });
+});
+
+describe("browser_fill_secret approval flow (0.10.0 PR 3)", () => {
+  const FILL_INPUT = { sessionId: "sess_1", secretKey: "site_login" };
+  const FILL_WAITING = {
+    status: "waiting_human",
+    operationId: OPERATION_ID,
+    expiresAt: "2026-01-01T00:05:00.000Z",
+    summary: 'Fill login secret "site_login" on login.test',
+  };
+  const BROWSER_CLAIM = {
+    operationId: OPERATION_ID,
+    kind: "secret.browser",
+    filled: ["password"],
+    status: "filled",
+  };
+
+  test("the sync fast-path is unchanged (value-free fill answer, no operations plane)", async () => {
+    const { api, calls } = makeFakeApi({
+      fillResult: { filled: ["password"], status: "filled" },
+    });
+    const tool = new BrowserFillSecretTool(api, { inlineWaitMs: 100 });
+
+    const result = await tool.execute(FILL_INPUT);
+    expect(result).toEqual({ filled: ["password"], status: "filled" });
+    expect(calls.wait).toBe(0);
+    expect(calls.claim).toBe(0);
+  });
+
+  test("waiting_human approved inside the window claims and returns the value-free fill result", async () => {
+    const { api, calls } = makeFakeApi({
+      fillResult: FILL_WAITING,
+      waitBehavior: () => snapshot({ status: "ready", kind: "secret.browser" }),
+      claimBehavior: () => BROWSER_CLAIM,
+    });
+    const tool = new BrowserFillSecretTool(api, { inlineWaitMs: 2_000 });
+
+    const result = await tool.execute(FILL_INPUT);
+    expect(result).toEqual({ filled: ["password"], status: "filled" });
+    expect(calls.wait).toBeGreaterThanOrEqual(1);
+    expect(calls.claim).toBe(1);
+    // Value-free: no secret material rides the tool result.
+    expect(JSON.stringify(result)).not.toContain("password-value");
+  });
+
+  test("still waiting after the inline window answers the structured waiting_human result", async () => {
+    const { api, calls } = makeFakeApi({
+      fillResult: FILL_WAITING,
+      waitBehavior: () => snapshot({ status: "waiting_human", kind: "secret.browser" }),
+      sliceMs: 20,
+    });
+    const tool = new BrowserFillSecretTool(api, { inlineWaitMs: 100 });
+
+    const result = (await tool.execute(FILL_INPUT)) as Record<string, unknown>;
+    expect(result).toEqual(FILL_WAITING);
+    expect(calls.claim).toBe(0);
+  });
+
+  test("a terminal operation answers the structured error and never claims", async () => {
+    const { api, calls } = makeFakeApi({
+      fillResult: FILL_WAITING,
+      waitBehavior: () => snapshot({ status: "denied", kind: "secret.browser" }),
+    });
+    const tool = new BrowserFillSecretTool(api, { inlineWaitMs: 2_000 });
+
+    const result = (await tool.execute(FILL_INPUT)) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_terminal");
+    expect(calls.claim).toBe(0);
+  });
+
+  test("a claim domain error answers the structured error", async () => {
+    const { api, calls } = makeFakeApi({
+      fillResult: FILL_WAITING,
+      waitBehavior: () => snapshot({ status: "ready", kind: "secret.browser" }),
+      claimBehavior: () => {
+        throw new ApiOpError(
+          "operation_failed",
+          "muzzle: operation_failed: Browser page host changed since the approval.",
+          { operationId: OPERATION_ID, reason: "host_changed" },
+        );
+      },
+    });
+    const tool = new BrowserFillSecretTool(api, { inlineWaitMs: 2_000 });
+
+    const result = (await tool.execute(FILL_INPUT)) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_failed");
+    expect(calls.claim).toBe(1);
+  });
+
+  test("the wait_for_operation ready path claims through the secret.browser continuation, value-free", async () => {
+    const { api, calls } = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "ready", kind: "secret.browser" }),
+      claimBehavior: () => BROWSER_CLAIM,
+    });
+    const fillTool = new BrowserFillSecretTool(api);
+    const registry = new OperationContinuationRegistry();
+    registry.register(fillTool.continuation);
+    const waitTool = new WaitForOperationTool(api, registry);
+
+    const result = (await waitTool.execute({ operationId: OPERATION_ID })) as Record<
+      string,
+      unknown
+    >;
+    expect(result.status).toBe("consumed");
+    expect(result.kind).toBe("secret.browser");
+    expect(result.continuation).toEqual({ filled: ["password"], status: "filled" });
+    expect(calls.claim).toBe(1);
+    // Review B1 regression: the raw claim never rides the tool result, and
+    // the secret.browser claim is value-free by construction anyway.
+    expect("claim" in result).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("password-value");
+  });
+
+  test("readSecretBrowserClaim rejects a malformed claim", () => {
+    expect(() =>
+      readSecretBrowserClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.browser",
+        filled: "password",
+        status: "filled",
+      } as never),
+    ).toThrow("malformed");
+    expect(() =>
+      readSecretBrowserClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.plain",
+        value: "x",
+      } as never),
+    ).toThrow("malformed");
   });
 });
