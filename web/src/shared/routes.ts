@@ -10,6 +10,12 @@ export const SHELL_ROUTES = [
   { path: "/secrets", title: "Secrets", icon: "key", hint: "Access modes & scope" },
   { path: "/sources", title: "Sources", icon: "server", hint: "External secret stores" },
   { path: "/logs", title: "Logs", icon: "clock", hint: "Exclave ops activity" },
+  {
+    path: "/approvals",
+    title: "Approvals",
+    icon: "shield",
+    hint: "Pending human decisions",
+  },
 ] as const satisfies readonly { path: string; title: string; icon: IconName; hint: string }[];
 
 /** Every page the shell can render. */

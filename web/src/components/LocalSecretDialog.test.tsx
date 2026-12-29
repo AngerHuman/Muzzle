@@ -1,9 +1,26 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { act } from "react";
 import { cleanup, render, submitForm, submitFormAsync, type } from "../../test/render";
 import { MAX_URIS, type SecretDraft, type SecretRecord } from "../shared/types";
 import { LocalSecretDialog } from "./LocalSecretDialog";
 
 afterEach(cleanup);
+
+/** The "Require approval" toggle button inside the policy fields. */
+function approvalToggle(): HTMLButtonElement {
+  const found = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+  ).find((option) => option.textContent?.includes("Require approval") ?? false);
+  if (!found) throw new Error("no require-approval toggle rendered");
+  return found;
+}
+
+function toggleApproval(): void {
+  const toggle = approvalToggle();
+  act(() => {
+    toggle.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  });
+}
 
 function renderDialog(props: Partial<Parameters<typeof LocalSecretDialog>[0]> = {}): {
   submitted: SecretDraft[];
@@ -116,5 +133,54 @@ describe("LocalSecretDialog edit mode", () => {
     submitForm(document.body as unknown as HTMLElement);
     expect(submitted.length).toBe(0);
     expect(document.querySelector(".form-error")?.textContent).toContain(`at most ${MAX_URIS}`);
+  });
+});
+
+describe("LocalSecretDialog require approval (PR 4)", () => {
+  const existing: SecretRecord = {
+    id: "sec_1",
+    key: "media_key",
+    type: "text",
+    maskedFields: { value: "sk-proj-••••••••" },
+    modes: { plain: false, inject: true, browser: true },
+    allowedDomains: [],
+    allowedBins: [],
+    note: "",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+
+  test("the toggle defaults off on create and joins the submitted draft when on", async () => {
+    const { submitted } = renderDialog();
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("false");
+
+    type("#secret-key", "media_key");
+    type("#secret-field-value", "sk-proj-abc123");
+    toggleApproval();
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("true");
+
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.requireApproval).toBe(true);
+  });
+
+  test("create without touching the toggle submits requireApproval false", async () => {
+    const { submitted } = renderDialog();
+    type("#secret-key", "media_key");
+    type("#secret-field-value", "sk-proj-abc123");
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted[0]?.requireApproval).toBe(false);
+  });
+
+  test("edit prefills the stored requireApproval state", async () => {
+    const { submitted } = renderDialog({ secret: { ...existing, requireApproval: true } });
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("true");
+
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted[0]?.requireApproval).toBe(true);
+  });
+
+  test("a record without the field (older server) reads as off", () => {
+    renderDialog({ secret: existing });
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("false");
   });
 });

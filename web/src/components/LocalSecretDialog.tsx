@@ -67,6 +67,7 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const [uris, setUris] = useState("");
   const [uriMatches, setUriMatches] = useState<Record<string, string>>({});
   const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, browser: true });
+  const [requireApproval, setRequireApproval] = useState(false);
   const [domains, setDomains] = useState("");
   const [bins, setBins] = useState("");
   const [note, setNote] = useState("");
@@ -90,6 +91,8 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
     setUris(editing ? urisTextOf(secret ?? null) : "");
     setUriMatches(editing ? uriMatchesOf(secret ?? null) : {});
     setModes(secret?.modes ?? { plain: false, inject: true, browser: true });
+    // Absent on servers that predate the column: reads as false.
+    setRequireApproval(secret?.requireApproval ?? false);
     setDomains(scopeText(secret?.allowedDomains ?? []));
     setBins(scopeText(secret?.allowedBins ?? []));
     setNote(secret?.note ?? "");
@@ -175,6 +178,7 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
         uris,
         uriMatches,
         modes,
+        requireApproval,
         allowedDomains: policy.allowedDomains,
         allowedBins: policy.allowedBins,
         note: policy.note,
@@ -325,6 +329,11 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
       <SecretPolicyFields
         modes={modes}
         onToggleMode={toggleMode}
+        requireApproval={requireApproval}
+        onRequireApprovalChange={(value) => {
+          setRequireApproval(value);
+          clearError();
+        }}
         domains={domains}
         onDomainsChange={(value) => {
           setDomains(value);

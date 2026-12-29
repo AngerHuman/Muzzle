@@ -128,6 +128,27 @@
   overflow-wrap: anywhere;
 }
 
+/* The in-toast action (the approval toast's Review link, 0.10.0 PR 4). */
+.toast__action {
+  margin-top: 6px;
+  padding: 3px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--ghost);
+  color: var(--text-soft);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
+}
+
+.toast__action:hover {
+  background: var(--ghost-hover);
+  color: var(--text);
+}
+
 .toast__close {
   width: 24px;
   height: 24px;

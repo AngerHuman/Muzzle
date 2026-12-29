@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { act } from "react";
 import { cleanup, click, render, submitForm, submitFormAsync, type } from "../../test/render";
 import {
   BOUND_FIELD_ABSENT,
@@ -10,6 +11,15 @@ import {
 import { BoundSecretDialog } from "./BoundSecretDialog";
 
 afterEach(cleanup);
+
+/** The "Require approval" toggle button inside the policy fields. */
+function approvalToggle(): HTMLButtonElement {
+  const found = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+  ).find((option) => option.textContent?.includes("Require approval") ?? false);
+  if (!found) throw new Error("no require-approval toggle rendered");
+  return found;
+}
 
 const baseBound: SecretRecord = {
   id: "sec_ext",
@@ -229,5 +239,29 @@ describe("BoundSecretDialog policy editing", () => {
     await submitFormAsync(document.body as unknown as HTMLElement);
     expect(submitted.length).toBe(1);
     expect(document.querySelector(".form-error")?.textContent ?? "").not.toContain("URIs");
+  });
+});
+
+describe("BoundSecretDialog require approval (PR 4)", () => {
+  test("the toggle prefills the stored state and joins the policy-only draft", async () => {
+    const { submitted } = renderDialog({ ...baseBound, requireApproval: true });
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("true");
+
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.requireApproval).toBe(true);
+  });
+
+  test("toggling it on submits requireApproval true; absent reads as off", async () => {
+    const { submitted } = renderDialog();
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("false");
+
+    act(() => {
+      approvalToggle().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(approvalToggle().getAttribute("aria-pressed")).toBe("true");
+
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted[0]?.requireApproval).toBe(true);
   });
 });

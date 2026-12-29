@@ -15,11 +15,16 @@ interface Probe {
 }
 
 function mount(
-  options: { mockApi?: boolean; version?: string | null; commit?: string | null } = {},
+  options: {
+    mockApi?: boolean;
+    version?: string | null;
+    commit?: string | null;
+    pendingCount?: number;
+  } = {},
 ): Probe {
   const navigated: string[] = [];
   let closed = 0;
-  const { mockApi = false, version = "0.2.0", commit = "abc1234" } = options;
+  const { mockApi = false, version = "0.2.0", commit = "abc1234", pendingCount } = options;
 
   render(
     <Sidebar
@@ -29,6 +34,7 @@ function mount(
       version={version}
       commit={commit}
       menuOpen={false}
+      pendingCount={pendingCount}
       onNavigate={(path) => navigated.push(path)}
       onLogout={() => {}}
       onCloseMenu={() => {
@@ -104,5 +110,32 @@ describe("Sidebar navigation", () => {
     const notPrevented = clickLink(navLink("/exclaves"), { metaKey: true });
     expect(notPrevented).toBe(true);
     expect(navigated).toEqual([]);
+  });
+
+  test("the Approvals item carries the live pending badge only when count > 0", () => {
+    mount({ pendingCount: 3 });
+    const badge = document.querySelector(".nav-item__badge");
+    expect(badge?.textContent).toBe("3");
+    expect(badge?.closest("a")?.getAttribute("href")).toBe("/approvals");
+    expect(badge?.getAttribute("title")).toBe("3 pending approvals");
+
+    cleanup();
+    mount({ pendingCount: 0 });
+    expect(document.querySelector(".nav-item__badge")).toBeNull();
+
+    cleanup();
+    mount({ pendingCount: 1 });
+    expect(document.querySelector(".nav-item__badge")?.getAttribute("title")).toBe(
+      "1 pending approval",
+    );
+  });
+
+  test("the Approvals nav item routes like every other item", () => {
+    const { navigated, closed } = mount();
+
+    const notPrevented = clickLink(navLink("/approvals"));
+    expect(notPrevented).toBe(false);
+    expect(navigated).toEqual(["/approvals"]);
+    expect(closed()).toBe(1);
   });
 });

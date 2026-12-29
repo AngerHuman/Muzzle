@@ -73,6 +73,13 @@ export function validatePolicyFields(input: {
 interface Props {
   modes: SecretModes;
   onToggleMode: (mode: keyof SecretModes) => void;
+  /**
+   * Approval gating (0.10.0 PR 2/4): when the handler is provided, the
+   * "Require approval" toggle renders and the draft carries the flag; surfaces
+   * that do not wire it yet omit both props and see no toggle.
+   */
+  requireApproval?: boolean;
+  onRequireApprovalChange?: (value: boolean) => void;
   domains: string;
   onDomainsChange: (value: string) => void;
   bins: string;
@@ -85,6 +92,8 @@ interface Props {
 export function SecretPolicyFields({
   modes,
   onToggleMode,
+  requireApproval,
+  onRequireApprovalChange,
   domains,
   onDomainsChange,
   bins,
@@ -116,6 +125,30 @@ export function SecretPolicyFields({
           ))}
         </div>
       </fieldset>
+
+      {onRequireApprovalChange !== undefined ? (
+        <div className="field">
+          <span className="field__label">Approval</span>
+          <div className="mode-picker">
+            <button
+              className={`mode-picker__option ${requireApproval === true ? "is-on" : ""}`}
+              type="button"
+              aria-pressed={requireApproval === true}
+              onClick={() => onRequireApprovalChange(requireApproval !== true)}
+            >
+              <span className="mode-picker__mark">
+                {requireApproval === true ? <Icon name="check" size={12} /> : null}
+              </span>
+              <span className="mode-picker__copy">
+                <strong>Require approval</strong>
+                <span>
+                  Plain, inject and browser access wait for a human decision in the Approvals queue
+                </span>
+              </span>
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {modes.plain ? (
         <div className="callout">

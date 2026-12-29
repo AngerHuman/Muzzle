@@ -309,3 +309,81 @@ describe("SudoGateSection container", () => {
     expect(container.querySelector(".sudo-setup-toggle")).toBeNull();
   });
 });
+
+describe("SudoGateSection policy selector (PR 4)", () => {
+  /** Sets the controlled policy select via the native setter + change event. */
+  function setPolicy(container: HTMLElement, value: string): void {
+    const el = container.querySelector<HTMLSelectElement>("#sudo-policy");
+    if (!el) throw new Error("no policy select rendered");
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    if (!setter) throw new Error("no value setter");
+    act(() => {
+      setter.call(el, value);
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  test("shows the current policy, offers approve, and keeps lease disabled", async () => {
+    const { container } = await mountGate(
+      exclave({ sudo: sudoState({ enabled: true, policy: "always" }) }),
+    );
+
+    const select = container.querySelector<HTMLSelectElement>("#sudo-policy");
+    expect(select?.value).toBe("always");
+    const options = Array.from(select?.querySelectorAll("option") ?? []);
+    expect(options.map((option) => option.value)).toEqual(["always", "approve", "lease"]);
+    expect(options.find((option) => option.value === "approve")?.disabled).toBe(false);
+    // Lease is admitted by the wire but unsupported server-side: never sent.
+    expect(options.find((option) => option.value === "lease")?.disabled).toBe(true);
+    expect(container.textContent).toContain("Grants are minted synchronously");
+  });
+
+  test("choosing approve PATCHes {policy:'approve'} and patches only that field", async () => {
+    const { container, api } = await mountGate(
+      exclave({ sudo: sudoState({ enabled: true, policy: "always" }) }),
+      {
+        patch: (body) =>
+          json(
+            exclave({
+              sudo: sudoState({
+                enabled: true,
+                policy: (body as { policy?: string }).policy === "approve" ? "approve" : "always",
+              }),
+            }),
+          ),
+      },
+    );
+
+    setPolicy(container, "approve");
+    await settle();
+
+    const patches = callsTo(api, "PATCH", "/api/exclaves/ex_1/sudo");
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toEqual({ policy: "approve" });
+    // The confirmed policy landed back through the provider's patchSudo.
+    expect(container.querySelector<HTMLSelectElement>("#sudo-policy")?.value).toBe("approve");
+    expect(container.textContent).toContain("waits for a human decision in the Approvals queue");
+  });
+
+  test("a failed policy PATCH surfaces the error and keeps the old policy", async () => {
+    const { container } = await mountGate(
+      exclave({ sudo: sudoState({ enabled: true, policy: "always" }) }),
+      { patch: () => json({ error: "Policy 'lease' is not supported." }, 400) },
+    );
+
+    setPolicy(container, "approve");
+    await settle();
+
+    expect(container.querySelector('.form-error[role="alert"]')?.textContent).toContain(
+      "Policy 'lease' is not supported.",
+    );
+    expect(container.querySelector<HTMLSelectElement>("#sudo-policy")?.value).toBe("always");
+  });
+
+  test("a revoked exclave disables the policy selector", async () => {
+    const { container } = await mountGate(
+      exclave({ status: "revoked", sudo: sudoState({ enabled: true }) }),
+    );
+    expect(container.querySelector<HTMLSelectElement>("#sudo-policy")?.disabled).toBe(true);
+  });
+});

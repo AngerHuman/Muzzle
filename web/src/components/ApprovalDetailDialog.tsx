@@ -1,0 +1,367 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  apiErrorMessage,
+  apiErrorStatus,
+  decideApproval,
+  getApproval,
+  listSudoRequests,
+} from "../api";
+import {
+  isOperationSnapshot,
+  isSudoRequestRecord,
+  type OperationSnapshot,
+  type SudoRequestRecord,
+} from "../shared/types";
+import { Button } from "./Button";
+import { DialogShell, MetaItem } from "./Ui";
+
+/** The server's bound for the optional decision note (`DECISION_NOTE_MAX_CHARS`). */
+const NOTE_MAX_CHARS = 512;
+
+interface Props {
+  /** The operation under review; `null` keeps the dialog closed. */
+  operationId: string | null;
+  /** Display name of the owning exclave, when the fleet knows it. */
+  exclaveName?: string;
+  onClose: () => void;
+  /** Called with the server-confirmed snapshot after a successful decide. */
+  onDecided: (snapshot: OperationSnapshot) => void;
+  /**
+   * Called when a decide lost a race (409): the parent refreshes its queue
+   * and states the conflict inline.
+   */
+  onConflict?: () => void;
+}
+
+/** One sanitized detail row: a label and a plain-text value. */
+interface DetailRow {
+  label: string;
+  value: string;
+}
+
+/** Renders one details value as text; arrays join, anything else stringifies. */
+function detailText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return value.map(detailText).join(", ");
+  if (value === null || value === undefined) return "—";
+  return JSON.stringify(value);
+}
+
+/**
+ * The sanitized detail rows of one operation, per kind. Everything shown here
+ * is non-secret metadata the creating adapter stored (`details_json`) plus,
+ * for sudo, the audit record's argv — never values, grants or payloads.
+ * Unknown keys of a known kind are listed too (the adapters own the shape);
+ * an unknown kind shows nothing but the summary.
+ */
+function detailRows(
+  snapshot: OperationSnapshot,
+  sudoRecord: SudoRequestRecord | null,
+): DetailRow[] {
+  const details = snapshot.details ?? {};
+  const rows: DetailRow[] = [];
+  const push = (label: string, key: string): void => {
+    if (key in details) rows.push({ label, value: detailText(details[key]) });
+  };
+
+  switch (snapshot.kind) {
+    case "sudo.exec": {
+      // The audit record carries the full argv; the operation details carry
+      // the request context. Prefer the record, fall back to the details.
+      if (sudoRecord !== null) {
+        rows.push(
+          { label: "Command", value: sudoRecord.command },
+          { label: "Executable", value: sudoRecord.execPath },
+          { label: "Arguments", value: sudoRecord.args.join(" ") },
+          { label: "Working directory", value: sudoRecord.cwd },
+          { label: "Host", value: sudoRecord.hostId },
+          { label: "Caller UID", value: String(sudoRecord.callerUid) },
+          { label: "Reason", value: sudoRecord.reason },
+        );
+        return rows;
+      }
+      push("Command", "command");
+      push("Executable", "execPath");
+      push("Working directory", "cwd");
+      push("Host", "hostId");
+      push("Caller UID", "callerUid");
+      push("Reason", "reason");
+      push("Arguments", "argsCount");
+      return rows;
+    }
+    case "secret.plain":
+    case "secret.inject": {
+      push("Secret key", "key");
+      push("Mode", "mode");
+      push("Field", "field");
+      push("Binary", "bin");
+      push("Environment keys", "envKeys");
+      // Any further metadata key the adapter stored, listed verbatim.
+      for (const key of Object.keys(details)) {
+        if (["key", "mode", "field", "bin", "envKeys", "secretId"].includes(key)) continue;
+        rows.push({ label: key, value: detailText(details[key]) });
+      }
+      return rows;
+    }
+    case "secret.browser": {
+      push("Secret key", "secretKey");
+      push("Expected host", "expectedHost");
+      push("Field", "field");
+      push("Ref", "ref");
+      push("Mode", "mode");
+      for (const key of Object.keys(details)) {
+        if (
+          ["secretKey", "expectedHost", "field", "ref", "mode", "secretId", "sessionId"].includes(
+            key,
+          )
+        ) {
+          continue;
+        }
+        rows.push({ label: key, value: detailText(details[key]) });
+      }
+      return rows;
+    }
+    default:
+      return rows;
+  }
+}
+
+/** The status pill tone per operation status (matches the queue table). */
+const STATUS_TONE: Record<string, string> = {
+  pending: "warn",
+  waiting_human: "warn",
+  ready: "active",
+  consumed: "ok",
+  denied: "err",
+  failed: "err",
+  expired: "offline",
+  cancelled: "offline",
+  revoked: "revoked",
+};
+
+/**
+ * The approval detail dialog (0.10.0 PR 4): the full sanitized details of one
+ * operation, an optional decision note, and the Approve/Deny decision against
+ * `POST /api/approvals/:id/decide`. Double-submits are disabled while a
+ * decision is in flight; a 409 (the operation was decided, cancelled or
+ * expired by someone else) refreshes the snapshot and states the conflict
+ * inline instead of retrying blindly. A 401 rides the shared
+ * `UNAUTHORIZED_EVENT` redirect. React text rendering escapes every value —
+ * no detail is ever injected as HTML.
+ */
+export function ApprovalDetailDialog({
+  operationId,
+  exclaveName,
+  onClose,
+  onDecided,
+  onConflict,
+}: Props) {
+  const [snapshot, setSnapshot] = useState<OperationSnapshot | null>(null);
+  const [sudoRecord, setSudoRecord] = useState<SudoRequestRecord | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  /** The decision currently in flight; non-null disables both buttons. */
+  const [deciding, setDeciding] = useState<"approve" | "deny" | null>(null);
+  /**
+   * The synchronous in-flight guard: state alone re-renders too late, so two
+   * clicks in one tick would both pass a state-only check and double-POST.
+   */
+  const decidingRef = useRef<"approve" | "deny" | null>(null);
+  const noteRef = useRef<HTMLTextAreaElement>(null);
+
+  const load = useCallback(
+    async (id: string, options: { preserveError?: boolean } = {}): Promise<void> => {
+      setLoading(true);
+      // A conflict refresh keeps its inline message; a plain (re)read clears
+      // the previous failure.
+      if (options.preserveError !== true) setError(null);
+      try {
+        const fresh = await getApproval(id);
+        if (!isOperationSnapshot(fresh)) {
+          setError("The server answered with an unexpected operation shape.");
+          return;
+        }
+        setSnapshot(fresh);
+        // The full argv lives on the sudo audit record, not the operation
+        // details; fetch it for sudo.exec rows only.
+        if (fresh.kind === "sudo.exec") {
+          try {
+            const audit = await listSudoRequests({ requestId: id });
+            const record = audit.requests[0];
+            setSudoRecord(record !== undefined && isSudoRequestRecord(record) ? record : null);
+          } catch {
+            // The argv is a convenience here: the details still render without
+            // it, so an audit-read failure must not block the decision.
+            setSudoRecord(null);
+          }
+        } else {
+          setSudoRecord(null);
+        }
+      } catch (cause) {
+        setError(apiErrorMessage(cause, "The operation could not be loaded."));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (operationId === null) return;
+    setSnapshot(null);
+    setSudoRecord(null);
+    setNote("");
+    setDeciding(null);
+    decidingRef.current = null;
+    void load(operationId);
+  }, [operationId, load]);
+
+  const decide = useCallback(
+    async (decision: "approve" | "deny") => {
+      // Double-submit guard: one decision in flight at a time.
+      if (decidingRef.current !== null || snapshot === null || operationId === null) return;
+      if (snapshot.status !== "waiting_human") return;
+      decidingRef.current = decision;
+      setDeciding(decision);
+      setError(null);
+      try {
+        const updated = await decideApproval(operationId, {
+          decision,
+          note: note.trim() === "" ? undefined : note.trim(),
+        });
+        onDecided(updated);
+        onClose();
+      } catch (cause) {
+        if (apiErrorStatus(cause) === 409) {
+          // Someone else decided, or the row expired: show the committed
+          // state instead of retrying, and let the parent refresh its queue.
+          setError(
+            "This operation was already decided or expired. The current state is shown below.",
+          );
+          onConflict?.();
+          void load(operationId, { preserveError: true });
+        } else {
+          setError(apiErrorMessage(cause, "The decision could not be saved."));
+        }
+      } finally {
+        decidingRef.current = null;
+        setDeciding(null);
+      }
+    },
+    [snapshot, operationId, note, onDecided, onClose, onConflict, load],
+  );
+
+  const open = operationId !== null;
+  const decidable = snapshot !== null && snapshot.status === "waiting_human";
+  const rows = snapshot !== null ? detailRows(snapshot, sudoRecord) : [];
+
+  return (
+    <DialogShell
+      open={open}
+      eyebrow="Approval request"
+      title={snapshot?.summary ?? "Approval request"}
+      titleId="approval-detail-title"
+      onClose={onClose}
+      blocked={deciding !== null}
+      error={error}
+      initialFocusRef={noteRef}
+      actions={
+        <div className="dialog__actions">
+          <Button variant="ghost" onClick={onClose} disabled={deciding !== null}>
+            Close
+          </Button>
+          {decidable ? (
+            <>
+              <Button
+                variant="danger"
+                icon="x"
+                loading={deciding === "deny"}
+                disabled={deciding !== null}
+                onClick={() => void decide("deny")}
+              >
+                Deny
+              </Button>
+              <Button
+                icon="check"
+                loading={deciding === "approve"}
+                disabled={deciding !== null}
+                onClick={() => void decide("approve")}
+              >
+                Approve
+              </Button>
+            </>
+          ) : null}
+        </div>
+      }
+    >
+      {loading && snapshot === null ? <p className="field__hint">Loading operation…</p> : null}
+
+      {snapshot !== null ? (
+        <>
+          <div className="detail-meta">
+            <MetaItem label="Kind">{snapshot.kind}</MetaItem>
+            <MetaItem label="Status">
+              <span
+                className={`status-pill status-pill--${STATUS_TONE[snapshot.status] ?? "offline"}`}
+              >
+                <span className="status-dot" />
+                {snapshot.status}
+              </span>
+            </MetaItem>
+            {exclaveName !== undefined ? <MetaItem label="Exclave">{exclaveName}</MetaItem> : null}
+            <MetaItem label="Operation">
+              <span className="mono-muted">{snapshot.operationId}</span>
+            </MetaItem>
+            {snapshot.expiresAt !== null ? (
+              <MetaItem label="Expires">{snapshot.expiresAt}</MetaItem>
+            ) : null}
+            {snapshot.decisionActor !== undefined ? (
+              <MetaItem label="Decided by">{snapshot.decisionActor}</MetaItem>
+            ) : null}
+            {snapshot.decisionNote !== undefined ? (
+              <MetaItem label="Decision note">{snapshot.decisionNote}</MetaItem>
+            ) : null}
+            {snapshot.errorCode !== undefined ? (
+              <MetaItem label="Error">{snapshot.errorCode}</MetaItem>
+            ) : null}
+          </div>
+
+          {rows.length > 0 ? (
+            <div className="detail-meta">
+              {rows.map((row) => (
+                <MetaItem key={row.label} label={row.label}>
+                  {row.value}
+                </MetaItem>
+              ))}
+            </div>
+          ) : null}
+
+          {decidable ? (
+            <div className="field">
+              <label className="field__label" htmlFor="approval-note">
+                Decision note (optional)
+              </label>
+              <textarea
+                ref={noteRef}
+                id="approval-note"
+                className="input input--area"
+                value={note}
+                maxLength={NOTE_MAX_CHARS}
+                rows={2}
+                placeholder="Why this decision…"
+                onChange={(event) => setNote(event.target.value)}
+                disabled={deciding !== null}
+              />
+              <span className="field__hint">
+                Stored with the decision and shown in the history. At most {NOTE_MAX_CHARS}{" "}
+                characters.
+              </span>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+    </DialogShell>
+  );
+}

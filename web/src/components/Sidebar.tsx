@@ -20,6 +20,7 @@ export function Sidebar({
   version,
   commit,
   menuOpen,
+  pendingCount = 0,
   onNavigate,
   onLogout,
   onCloseMenu,
@@ -32,6 +33,8 @@ export function Sidebar({
   /** Commit reported by `/api/health`; shown as the version's tooltip. */
   commit: string | null;
   menuOpen: boolean;
+  /** Live pending-approval count behind the Approvals badge (0 hides it). */
+  pendingCount?: number;
   onNavigate: (path: string) => void;
   onLogout: () => void;
   onCloseMenu: () => void;
@@ -100,6 +103,14 @@ export function Sidebar({
                   <span className="nav-item__label">{item.title}</span>
                   <span className="nav-item__hint">{item.hint}</span>
                 </span>
+                {item.path === "/approvals" && pendingCount > 0 ? (
+                  <span
+                    className="nav-item__badge"
+                    title={`${pendingCount} pending approval${pendingCount === 1 ? "" : "s"}`}
+                  >
+                    {pendingCount}
+                  </span>
+                ) : null}
                 {active ? <span className="nav-item__pip" /> : null}
               </a>
             );

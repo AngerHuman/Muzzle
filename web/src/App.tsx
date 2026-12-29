@@ -9,16 +9,23 @@ import {
 } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar } from "./components/Sidebar";
-import { type Notify, type ToastItem, ToastViewport } from "./components/Toast";
+import {
+  type Notify,
+  type ToastAction,
+  type ToastItem,
+  type ToastTone,
+  ToastViewport,
+} from "./components/Toast";
 import { Topbar } from "./components/Topbar";
 import { useTheme } from "./hooks/useTheme";
 import { LogoMark } from "./icons";
+import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { ExclavesPage } from "./pages/ExclavesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsPage } from "./pages/LogsPage";
 import { SecretsPage } from "./pages/SecretsPage";
 import { SourcesPage } from "./pages/SourcesPage";
-import { AdminLiveProvider } from "./shared/admin-live";
+import { AdminLiveProvider, useAdminLive } from "./shared/admin-live";
 import {
   isShellRoute,
   ROUTE_TITLES,
@@ -27,7 +34,7 @@ import {
   type ShellRoute,
   toAppRoute,
 } from "./shared/routes";
-import type { SessionUser } from "./shared/types";
+import { isAdminOperationProjection, type SessionUser } from "./shared/types";
 import "./index.css";
 
 type AuthState =
@@ -56,18 +63,31 @@ export function App() {
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
-  const notify = useCallback<Notify>((title, message, tone = "info") => {
-    toastId.current += 1;
-    const id = toastId.current;
+  const addToast = useCallback(
+    (title: string, message: string | undefined, tone: ToastTone, action?: ToastAction) => {
+      toastId.current += 1;
+      const id = toastId.current;
 
-    const timer = window.setTimeout(() => {
-      toastTimers.current.delete(id);
-      setToasts((current) => current.filter((toast) => toast.id !== id));
-    }, 4_200);
-    toastTimers.current.set(id, timer);
+      const timer = window.setTimeout(() => {
+        toastTimers.current.delete(id);
+        setToasts((current) => current.filter((toast) => toast.id !== id));
+      }, 4_200);
+      toastTimers.current.set(id, timer);
 
-    setToasts((current) => [...current, { id, title, message, tone }]);
-  }, []);
+      setToasts((current) => [
+        ...current,
+        { id, title, message, tone, ...(action !== undefined ? { action } : {}) },
+      ]);
+    },
+    [],
+  );
+
+  const notify = useCallback<Notify>(
+    (title, message, tone = "info") => {
+      addToast(title, message, tone);
+    },
+    [addToast],
+  );
 
   // Timers outlive a toast that was dismissed by hand, and they would outlive
   // the app too: clear what is left when the shell goes away.
@@ -308,7 +328,7 @@ export function App() {
         <a className="skip-link" href="#main-content">
           Skip to main content
         </a>
-        <Sidebar
+        <ConnectedSidebar
           path={shellRoute}
           user={auth.user}
           mockApi={mockApi}
@@ -318,6 +338,11 @@ export function App() {
           onNavigate={(path) => navigate(toAppRoute(path))}
           onLogout={() => void handleLogout()}
           onCloseMenu={() => setMenuOpen(false)}
+        />
+        <ApprovalLiveNotifier
+          route={shellRoute}
+          notify={addToast}
+          onReview={() => navigate("/approvals")}
         />
 
         <div className="app-main" inert={menuOpen ? true : undefined}>
@@ -341,6 +366,8 @@ export function App() {
                   <SourcesPage />
                 ) : shellRoute === "/logs" ? (
                   <LogsPage />
+                ) : shellRoute === "/approvals" ? (
+                  <ApprovalsPage notify={notify} />
                 ) : (
                   <ExclavesPage notify={notify} mockApi={mockApi} />
                 )}
@@ -367,6 +394,60 @@ function BootScreen() {
       </span>
     </div>
   );
+}
+
+/**
+ * The sidebar wired to the live pending-approval count. It must sit inside
+ * `AdminLiveProvider` (the shell renders it there), so the pure `Sidebar`
+ * keeps taking the count as a prop and its tests stay provider-free.
+ */
+function ConnectedSidebar(props: React.ComponentProps<typeof Sidebar>) {
+  const live = useAdminLive();
+  return <Sidebar {...props} pendingCount={live.pendingApprovals.length} />;
+}
+
+/**
+ * Live approval notifications (0.10.0 PR 4): a newly created operation that
+ * requires a human raises an info toast with a Review action while the
+ * operator is on another page. Two filters keep the console quiet: sync
+ * `always` operations (`requiresApproval === false`) never toast, and the
+ * approvals page itself stays silent — its queue updates live in place.
+ */
+function ApprovalLiveNotifier({
+  route,
+  notify,
+  onReview,
+}: {
+  route: Route;
+  notify: (
+    title: string,
+    message: string | undefined,
+    tone: ToastTone,
+    action?: ToastAction,
+  ) => void;
+  onReview: () => void;
+}) {
+  const live = useAdminLive();
+  // The subscription is stable; the current route is read through a ref so a
+  // navigation never re-subscribes mid-event.
+  const routeRef = useRef(route);
+  routeRef.current = route;
+
+  useEffect(() => {
+    return live.subscribe((event) => {
+      if (event.type !== "operation.created") return;
+      const operation = event.operation;
+      if (!isAdminOperationProjection(operation)) return;
+      if (operation.requiresApproval !== true) return;
+      if (routeRef.current === "/approvals") return;
+      notify("Approval requested", operation.summary, "info", {
+        label: "Review",
+        onClick: onReview,
+      });
+    });
+  }, [live.subscribe, notify, onReview]);
+
+  return null;
 }
 
 export default App;

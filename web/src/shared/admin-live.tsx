@@ -12,8 +12,10 @@ import { probeSession } from "../api";
 import { type AdminEventsHandle, openAdminEvents } from "./admin-events";
 import {
   type AdminEvent,
+  type AdminOperationProjection,
   type ExclaveRecord,
   type ExclaveSudoState,
+  isAdminOperationProjection,
   isExclaveRecord,
   LEGACY_SUDO,
 } from "./types";
@@ -31,6 +33,15 @@ export interface AdminLive {
   phase: AdminPhase;
   /** The hub's fleet, or null before the first successful read. */
   exclaves: ExclaveRecord[] | null;
+  /**
+   * The live pending-approval queue (0.10.0 PR 4): `requiresApproval === true`
+   * operations in `waiting_human`, projected from the snapshot's
+   * `pendingApprovals` and kept current by `operation.created` /
+   * `operation.updated`. Sync `always` operations (`requiresApproval ===
+   * false`) never enter it, so the sidebar badge cannot spam. Empty until the
+   * first snapshot or event arrives.
+   */
+  pendingApprovals: AdminOperationProjection[];
   /**
    * True once a snapshot owns the table. Answers synchronously (reads the
    * current phase, not the render's copy) — REST callbacks compare against
@@ -83,8 +94,27 @@ export function mergeExclave(
   );
 }
 
+/** True when a projection belongs in the pending-approval queue. */
+function isPendingApproval(operation: AdminOperationProjection): boolean {
+  return operation.requiresApproval === true && operation.status === "waiting_human";
+}
+
+/**
+ * Upserts one operation event into the pending queue: a `waiting_human` row
+ * with `requiresApproval` joins (newest first), any other transition (decide,
+ * claim, cancel, expiry) or a sync `always` operation removes it.
+ */
+function mergePendingApproval(
+  current: AdminOperationProjection[],
+  operation: AdminOperationProjection,
+): AdminOperationProjection[] {
+  const without = current.filter((item) => item.operationId !== operation.operationId);
+  return isPendingApproval(operation) ? [operation, ...without] : without;
+}
+
 export function AdminLiveProvider({ children }: { children: ReactNode }) {
   const [exclaves, setExclaves] = useState<ExclaveRecord[] | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<AdminOperationProjection[]>([]);
   const [phase, setPhase] = useState<AdminPhase>("connecting");
   /** True once a snapshot has been applied: from then on REST may not seed. */
   const sawSnapshot = useRef(false);
@@ -132,6 +162,10 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
           phaseRef.current = "live";
           setPhase("live");
           setExclaves(rows);
+          // The snapshot owns the pending queue too: malformed rows are
+          // dropped, and a server that predates the field answers none.
+          const pending = Array.isArray(event.pendingApprovals) ? event.pendingApprovals : [];
+          setPendingApprovals(pending.filter(isAdminOperationProjection).filter(isPendingApproval));
           notify(event);
           return;
         }
@@ -165,6 +199,14 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
             case "session.conflict":
               if (isExclaveRecord(event.exclave)) {
                 setExclaves((current) => mergeExclave(current, event.exclave));
+              }
+              break;
+            case "operation.created":
+            case "operation.updated":
+              // The pending queue follows every lifecycle transition; the
+              // requiresApproval filter keeps sync `always` sudo out of it.
+              if (isAdminOperationProjection(event.operation)) {
+                setPendingApprovals((current) => mergePendingApproval(current, event.operation));
               }
               break;
           }
@@ -258,6 +300,7 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
     () => ({
       phase,
       exclaves,
+      pendingApprovals,
       isLive,
       send,
       resync,
@@ -271,6 +314,7 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
     [
       phase,
       exclaves,
+      pendingApprovals,
       isLive,
       send,
       resync,

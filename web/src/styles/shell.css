@@ -203,6 +203,24 @@
   flex: none;
 }
 
+/* The live pending-approval count on the Approvals nav item (0.10.0 PR 4). */
+.nav-item__badge {
+  min-width: 18px;
+  height: 18px;
+  margin-left: auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border-faint);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  flex: none;
+}
+
 .sidebar__bottom {
   margin-top: auto;
 }

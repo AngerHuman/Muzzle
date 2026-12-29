@@ -33,6 +33,7 @@ export type {
   AdminEvent,
   AdminOperationProjection,
   AdminReqId,
+  ApprovalsListResponse,
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveStatus,
@@ -57,6 +58,16 @@ export {
   execdVersionSatisfies,
   parseSemVer,
 } from "@muzzle/protocol/execd";
+// The unified operations wire (0.10.0 PR 1/2): the approval detail read and
+// the decide answer return the full `OperationSnapshot`; the queue list and
+// the admin events carry the bounded `AdminOperationProjection`.
+export {
+  isOperationSnapshot,
+  OPERATION_STATUSES,
+  type OperationSnapshot,
+  type OperationStatus,
+  TERMINAL_OPERATION_STATUSES,
+} from "@muzzle/protocol/operations";
 // The sudo gate contract itself lives in `@muzzle/protocol/sudo` (the same
 // pure-data module the server, the clients and the tests read); the web console
 // re-exports it so pages import one module for every wire shape.
@@ -526,6 +537,11 @@ export interface SecretDraft {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  /**
+   * Route plain/inject/browser access through the unified operations approval
+   * queue (0.10.0 PR 2); the dialogs' "Require approval" checkbox.
+   */
+  requireApproval: boolean;
   /** Non-secret annotation; always sent, an empty one clears it. */
   note: string;
 }
@@ -537,6 +553,7 @@ export interface SecretCreateBody {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  requireApproval: boolean;
   note: string;
 }
 
@@ -547,6 +564,7 @@ export interface SecretPatchBody {
   modes?: SecretModes;
   allowedDomains?: string[];
   allowedBins?: string[];
+  requireApproval?: boolean;
   note?: string;
 }
 
@@ -589,6 +607,7 @@ export function draftToCreateBody(draft: SecretDraft): SecretCreateBody {
     modes: draft.modes,
     allowedDomains: draft.allowedDomains,
     allowedBins: draft.allowedBins,
+    requireApproval: draft.requireApproval,
     note: draft.note,
   };
 }
@@ -608,6 +627,7 @@ export function draftToPatchBody(draft: SecretDraft): SecretPatchBody {
     modes: draft.modes,
     allowedDomains: draft.allowedDomains,
     allowedBins: draft.allowedBins,
+    requireApproval: draft.requireApproval,
     note: draft.note,
   };
 }
@@ -623,6 +643,7 @@ export function draftToPolicyPatchBody(draft: SecretDraft): SecretPatchBody {
     modes: draft.modes,
     allowedDomains: draft.allowedDomains,
     allowedBins: draft.allowedBins,
+    requireApproval: draft.requireApproval,
     note: draft.note,
   };
 }
