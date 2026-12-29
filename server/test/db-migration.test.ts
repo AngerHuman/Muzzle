@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isSqliteConstraintError, openDatabase } from "../src/core/db";
+import { DB_SCHEMA_VERSION, isSqliteConstraintError, openDatabase } from "../src/core/db";
 import {
   getExclaveRowByCertFingerprint,
   resolveExclaveByCertFingerprint,
@@ -449,7 +449,7 @@ describe("source kinds migration", () => {
       ).map((column) => column.name);
       expect(columns).toContain("provider_item_type");
       expect(db.query("SELECT value FROM schema_meta WHERE key = 'version'").get()).toEqual({
-        value: "1",
+        value: String(DB_SCHEMA_VERSION),
       });
     } finally {
       db.close();

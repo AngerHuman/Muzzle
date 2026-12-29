@@ -1144,6 +1144,11 @@ async function main(): Promise<Metrics> {
         "sudo.execdDownloadToken",
         "update.check",
         "update.fetch",
+        "operations.get",
+        "operations.wait",
+        "operations.claim",
+        "operations.cancel",
+        "operations.v1",
       ]),
       `welcome.capabilities mismatch: ${JSON.stringify(welcome.capabilities)}`,
     );

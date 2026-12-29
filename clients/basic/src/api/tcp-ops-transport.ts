@@ -10,7 +10,7 @@ import {
   Op,
 } from "@muzzle/wire";
 import type { ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
-import { ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
+import { ApiOpError, ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
 
 /**
  * The ops transport of the exclave TCP client (`docs/design/muzzle-tunnel.md`,
@@ -301,7 +301,10 @@ export class TcpOpsTransport {
 
     // `rate_limited` is the one error with structured details: the caller
     // waits `retryAfterMs` and retries the same op, so it gets its own error
-    // class instead of a plain Error. Every other code stays a plain Error.
+    // class instead of a plain Error. Every other code stays a structured
+    // ApiOpError carrying the machine code and the frame details (0.10.0 PR 1:
+    // the operations plane's operation_* codes) — the rendered message is
+    // unchanged, so message-based assertions keep working.
     if (answer.code === "rate_limited") {
       op.reject(
         new ApiRateLimitedError(formatServerError(answer), readRetryAfterMs(answer.details)),
@@ -310,7 +313,9 @@ export class TcpOpsTransport {
     }
 
     // Unknown error codes are rendered verbatim — never branched on locally.
-    op.reject(new Error(formatServerError(answer)));
+    const code =
+      typeof answer.code === "string" && answer.code !== "" ? answer.code : "malformed_response";
+    op.reject(new ApiOpError(code, formatServerError(answer), answer.details));
   }
 
   /**

@@ -1,0 +1,382 @@
+import { describe, expect, test } from "bun:test";
+import type { OperationSnapshot } from "@muzzle/protocol/operations";
+import { type Api, ApiOpError } from "../api";
+import {
+  CancelOperationInputDto,
+  CancelOperationTool,
+  OperationContinuationError,
+  OperationContinuationRegistry,
+  WaitForOperationInputDto,
+  WaitForOperationTool,
+} from "./operations";
+
+/**
+ * The operations MCP tools against a fake Api: DTO validation, the bounded
+ * wait loop (structured waiting answer on timeout — not an error), the ready
+ * branch (continuation gate fail-closed pre-claim, the one-shot claim never
+ * retried, afterClaim), the consumed/terminal structured answers, abort, and
+ * cancel_operation's structured domain errors.
+ */
+
+const OPERATION_ID = `op_${"0123456789abcdef".repeat(3)}`;
+
+/** A snapshot factory with stable defaults. */
+function snapshot(overrides: Partial<OperationSnapshot> = {}): OperationSnapshot {
+  return {
+    operationId: OPERATION_ID,
+    kind: "sudo.exec",
+    status: "waiting_human",
+    requiresApproval: true,
+    summary: "Run cat as root",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    expiresAt: "2026-01-01T00:05:00.000Z",
+    ...overrides,
+  };
+}
+
+interface FakeApi {
+  api: Api;
+  waitCalls: number;
+  claimCalls: number;
+  cancelCalls: number;
+  getCalls: number;
+}
+
+/**
+ * A fake Api over just the operations methods. `waitBehavior` decides each
+ * wait answer; `sliceMs` simulates the Hub holding the long-poll slice.
+ */
+function makeFakeApi(options: {
+  waitBehavior: () => OperationSnapshot | Promise<OperationSnapshot>;
+  claimBehavior?: () => unknown;
+  cancelBehavior?: () => unknown;
+  getBehavior?: () => OperationSnapshot;
+  sliceMs?: number;
+}): FakeApi {
+  const state = { waitCalls: 0, claimCalls: 0, cancelCalls: 0, getCalls: 0 };
+  const api = {
+    async operationWait(_operationId: string, waitMs?: number) {
+      state.waitCalls += 1;
+      const slice = Math.min(waitMs ?? 25_000, options.sliceMs ?? 0);
+      if (slice > 0) await Bun.sleep(slice);
+      return options.waitBehavior();
+    },
+    async operationClaim(_operationId: string) {
+      state.claimCalls += 1;
+      if (options.claimBehavior === undefined) {
+        return { operationId: OPERATION_ID, kind: "sudo.exec", artifact: "fake-artifact" };
+      }
+      return options.claimBehavior();
+    },
+    async operationCancel(_operationId: string) {
+      state.cancelCalls += 1;
+      if (options.cancelBehavior === undefined) return snapshot({ status: "cancelled" });
+      return options.cancelBehavior();
+    },
+    async operationGet(_operationId: string) {
+      state.getCalls += 1;
+      return options.getBehavior?.() ?? snapshot();
+    },
+  } as unknown as Api;
+  return {
+    api,
+    get waitCalls() {
+      return state.waitCalls;
+    },
+    get claimCalls() {
+      return state.claimCalls;
+    },
+    get cancelCalls() {
+      return state.cancelCalls;
+    },
+    get getCalls() {
+      return state.getCalls;
+    },
+  };
+}
+
+describe("operations tool DTOs", () => {
+  test("wait_for_operation accepts a well-formed id and an in-range timeoutMs", () => {
+    expect(WaitForOperationInputDto.validate({ operationId: OPERATION_ID }).ok).toBe(true);
+    expect(
+      WaitForOperationInputDto.validate({ operationId: OPERATION_ID, timeoutMs: 5000 }).ok,
+    ).toBe(true);
+  });
+
+  test("wait_for_operation rejects malformed ids, out-of-range timeouts and unknown keys", () => {
+    expect(WaitForOperationInputDto.validate({ operationId: "op_abc" }).ok).toBe(false);
+    expect(
+      WaitForOperationInputDto.validate({ operationId: OPERATION_ID, timeoutMs: 500 }).ok,
+    ).toBe(false);
+    expect(
+      WaitForOperationInputDto.validate({ operationId: OPERATION_ID, timeoutMs: 61_000 }).ok,
+    ).toBe(false);
+    expect(
+      WaitForOperationInputDto.validate({ operationId: OPERATION_ID, timeoutMs: 1.5 }).ok,
+    ).toBe(false);
+    expect(WaitForOperationInputDto.validate({ operationId: OPERATION_ID, extra: true }).ok).toBe(
+      false,
+    );
+  });
+
+  test("cancel_operation accepts only the id and rejects unknown keys", () => {
+    expect(CancelOperationInputDto.validate({ operationId: OPERATION_ID }).ok).toBe(true);
+    expect(CancelOperationInputDto.validate({ operationId: "bad" }).ok).toBe(false);
+    expect(CancelOperationInputDto.validate({ operationId: OPERATION_ID, extra: 1 }).ok).toBe(
+      false,
+    );
+  });
+});
+
+describe("wait_for_operation", () => {
+  test("timeout answers a structured waiting state with a hint — not an error", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "waiting_human" }),
+      sliceMs: 30,
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID, timeoutMs: 1000 })) as Record<
+      string,
+      unknown
+    >;
+    expect(result.status).toBe("waiting_human");
+    expect(result.operationId).toBe(OPERATION_ID);
+    expect(typeof result.retryAfterMs).toBe("number");
+    expect(result.expiresAt).toBe("2026-01-01T00:05:00.000Z");
+    expect(String(result.hint)).toContain("wait_for_operation");
+    expect(fake.claimCalls).toBe(0);
+  });
+
+  test("a pending operation answers the pending structured state", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "pending" }),
+      sliceMs: 30,
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID, timeoutMs: 1000 })) as Record<
+      string,
+      unknown
+    >;
+    expect(result.status).toBe("pending");
+  });
+
+  test("ready with no registered continuation fails closed WITHOUT claiming", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot({ status: "ready" }) });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_unsupported");
+    expect(result.kind).toBe("sudo.exec");
+    expect(fake.claimCalls).toBe(0);
+  });
+
+  test("ready with a registered continuation: beforeClaim, one claim, afterClaim", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot({ status: "ready" }) });
+    const registry = new OperationContinuationRegistry();
+    const calls: string[] = [];
+    registry.register({
+      kind: "sudo.exec",
+      async beforeClaim() {
+        calls.push("beforeClaim");
+      },
+      afterClaim({ claim }) {
+        calls.push("afterClaim");
+        return { spawned: true, claimKind: claim.kind };
+      },
+    });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("consumed");
+    expect(result.operationId).toBe(OPERATION_ID);
+    expect(calls).toEqual(["beforeClaim", "afterClaim"]);
+    expect(fake.claimCalls).toBe(1);
+    const claim = result.claim as Record<string, unknown>;
+    expect(claim.artifact).toBe("fake-artifact");
+    expect(result.continuation).toEqual({ spawned: true, claimKind: "sudo.exec" });
+  });
+
+  test("a throwing beforeClaim (continuation_lost) fails closed pre-claim", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot({ status: "ready" }) });
+    const registry = new OperationContinuationRegistry();
+    registry.register({
+      kind: "sudo.exec",
+      async beforeClaim() {
+        throw new OperationContinuationError(
+          "continuation_lost",
+          "local continuation state is gone after a client restart",
+        );
+      },
+    });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("continuation_lost");
+    // The one-shot operation was NOT burned.
+    expect(fake.claimCalls).toBe(0);
+  });
+
+  test("consumed answers operation_already_consumed with no artifact re-revealed", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "consumed", consumedAt: "2026-01-01T00:01:00.000Z" }),
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_already_consumed");
+    expect(JSON.stringify(result)).not.toContain("fake-artifact");
+    expect(fake.claimCalls).toBe(0);
+  });
+
+  test("a denied operation answers a structured terminal error with the decision note", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "denied", decisionNote: "not allowed by policy" }),
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_terminal");
+    expect(result.operationStatus).toBe("denied");
+    expect(result.decisionNote).toBe("not allowed by policy");
+  });
+
+  test("an expired operation answers the structured terminal error with the error code", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "expired", errorCode: "operation_expired" }),
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.code).toBe("operation_terminal");
+    expect(result.operationStatus).toBe("expired");
+    expect(result.errorCode).toBe("operation_expired");
+  });
+
+  test("a claim domain error maps to its structured answer and is NOT retried", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "ready" }),
+      claimBehavior: () => {
+        throw new ApiOpError(
+          "operation_already_consumed",
+          "muzzle: operation_already_consumed: Operation was already consumed.",
+          { operationId: OPERATION_ID, status: "consumed" },
+        );
+      },
+    });
+    const registry = new OperationContinuationRegistry();
+    registry.register({ kind: "sudo.exec" });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_already_consumed");
+    // One-shot: exactly one claim call, no auto-retry.
+    expect(fake.claimCalls).toBe(1);
+  });
+
+  test("a claim transport failure propagates (no structured mask, no retry)", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "ready" }),
+      claimBehavior: () => {
+        throw new Error("muzzle: exclave session lost (close 1006)");
+      },
+    });
+    const registry = new OperationContinuationRegistry();
+    registry.register({ kind: "sudo.exec" });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    await expect(tool.execute({ operationId: OPERATION_ID })).rejects.toThrow(
+      "exclave session lost",
+    );
+    expect(fake.claimCalls).toBe(1);
+  });
+
+  test("a delayed completion across wait slices reaches the result", async () => {
+    // The operation stays waiting_human for the first two slices, then ready.
+    let calls = 0;
+    const fake = makeFakeApi({
+      waitBehavior: () => {
+        calls += 1;
+        return calls < 3 ? snapshot({ status: "waiting_human" }) : snapshot({ status: "ready" });
+      },
+      sliceMs: 20,
+    });
+    const registry = new OperationContinuationRegistry();
+    registry.register({ kind: "sudo.exec" });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    const result = (await tool.execute({
+      operationId: OPERATION_ID,
+      timeoutMs: 5_000,
+    })) as Record<string, unknown>;
+    expect(result.status).toBe("consumed");
+    expect(fake.waitCalls).toBe(3);
+    expect(fake.claimCalls).toBe(1);
+  });
+
+  test("an aborted signal stops the wait loop", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "waiting_human" }),
+      sliceMs: 30,
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const controller = new AbortController();
+    const executing = tool.execute(
+      { operationId: OPERATION_ID, timeoutMs: 30_000 },
+      controller.signal,
+    );
+    await Bun.sleep(60);
+    controller.abort();
+    await expect(executing).rejects.toThrow("aborted");
+  });
+
+  test("invalid input throws before any round-trip", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot() });
+    const tool = new WaitForOperationTool(fake.api);
+    await expect(tool.execute({ operationId: "bad" })).rejects.toThrow();
+    expect(fake.waitCalls).toBe(0);
+  });
+});
+
+describe("cancel_operation", () => {
+  test("cancels and returns the cancelled snapshot", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot() });
+    const tool = new CancelOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("cancelled");
+    expect(fake.cancelCalls).toBe(1);
+  });
+
+  test("a domain error (not_found / already terminal) answers structured", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot(),
+      cancelBehavior: () => {
+        throw new ApiOpError(
+          "operation_already_terminal",
+          "muzzle: operation_already_terminal: Operation is already terminal (denied).",
+          { operationId: OPERATION_ID, status: "denied", decisionNote: "no" },
+        );
+      },
+    });
+    const tool = new CancelOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_already_terminal");
+    expect(result.operationStatus).toBe("denied");
+    expect(result.decisionNote).toBe("no");
+  });
+
+  test("a transport failure propagates", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot(),
+      cancelBehavior: () => {
+        throw new Error("muzzle: exclave session down (state=closed)");
+      },
+    });
+    const tool = new CancelOperationTool(fake.api);
+    await expect(tool.execute({ operationId: OPERATION_ID })).rejects.toThrow("session down");
+  });
+
+  test("invalid input throws before any round-trip", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot() });
+    const tool = new CancelOperationTool(fake.api);
+    await expect(tool.execute({ operationId: "bad" })).rejects.toThrow();
+    expect(fake.cancelCalls).toBe(0);
+  });
+});

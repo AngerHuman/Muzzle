@@ -234,6 +234,18 @@ class MockBrowserApi extends Api {
   waitForReady(): Promise<boolean> {
     return Promise.resolve(true);
   }
+  operationGet(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  operationWait(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  operationClaim(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  operationCancel(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
 }
 
 describe("browser_open", () => {

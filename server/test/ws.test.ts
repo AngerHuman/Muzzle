@@ -434,6 +434,11 @@ describe("exclave ops", () => {
       "sudo.execdDownloadToken",
       "update.check",
       "update.fetch",
+      "operations.get",
+      "operations.wait",
+      "operations.claim",
+      "operations.cancel",
+      "operations.v1",
     ]);
 
     connection.close();
@@ -445,9 +450,16 @@ describe("exclave ops", () => {
     const { connection, welcome } = await openExclave(ctx, built.credentials);
 
     // `composeExclaveOps` unions the dispatch tables of the composed feature
-    // handlers (vault + sudo + self-update): a method cannot be advertised
-    // without a handler entry somewhere in the composition.
+    // handlers (vault + sudo + self-update + operations): a method cannot be
+    // advertised without a handler entry somewhere in the composition. The
+    // `operations.v1` capability token rides along — it is a capability, not
+    // a method, so it never appears in OPS_METHOD_NAMES.
     expect([...welcome.capabilities].sort()).toEqual([
+      "operations.cancel",
+      "operations.claim",
+      "operations.get",
+      "operations.v1",
+      "operations.wait",
       "secrets.get",
       "secrets.inject",
       "secrets.list",

@@ -7,6 +7,12 @@ import type {
   DownloadArtifactDescriptor,
   MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
+import type {
+  OperationClaimResult,
+  OperationsCancelResult,
+  OperationsGetResult,
+  OperationsWaitResult,
+} from "@muzzle/protocol/operations";
 import type { SecretSummaryList } from "@muzzle/protocol/secrets";
 import type {
   SudoReportParams,
@@ -441,6 +447,25 @@ export class ApiUnsupportedMethodError extends Error {
 }
 
 /**
+ * A domain error the Hub answered with a structured error frame (0.10.0 PR 1:
+ * the operations plane's `operation_*` codes). The class carries the machine
+ * `code` and the frame `details` — callers branch on the class and the code,
+ * never on message text. It extends Error with the same rendered message
+ * (`muzzle: <code>: <text>`), so existing `.rejects.toThrow(...)` assertions
+ * keep working.
+ */
+export class ApiOpError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly details?: unknown,
+  ) {
+    super(message);
+    this.name = "ApiOpError";
+  }
+}
+
+/**
  * The self-update half of the exclave→Hub API (`docs/design/self-update.md`).
  *
  * Deliberately not part of `Api`: the updater needs two ops calls, not the MCP
@@ -602,6 +627,35 @@ export abstract class Api {
 
   /** The `sudo.report` op: the audit half of the request lifecycle. */
   abstract sudoReport(params: SudoReportParams): Promise<void>;
+
+  // --- unified operations (0.10.0 PR 1) -------------------------------------
+  //
+  // The Hub-owned async operation plane: an operation is created by a
+  // capability adapter (PR 2/3) and lives on the Hub; these four ops read,
+  // wait for, claim and cancel it. Every query is scoped to this exclave by
+  // the Hub (unknown/foreign id → not_found). `operations.wait` is a bounded
+  // long-poll that answers the current structured snapshot on timeout — never
+  // an error. `operations.claim` is the one-shot atomic consume and is NOT
+  // retryable.
+
+  /** `operations.get`: the current structured snapshot of one operation. */
+  abstract operationGet(operationId: string): Promise<OperationsGetResult>;
+
+  /**
+   * `operations.wait`: bounded long-poll slice (`waitMs`, Hub-capped at 25 s).
+   * Answers the current snapshot on timeout, notify or terminal state.
+   */
+  abstract operationWait(operationId: string, waitMs?: number): Promise<OperationsWaitResult>;
+
+  /**
+   * `operations.claim`: the one-shot atomic consume of a ready operation plus
+   * the registered materializer's result. NOT retryable — a repeat answers
+   * `operation_already_consumed` and never re-mints or re-reveals.
+   */
+  abstract operationClaim(operationId: string): Promise<OperationClaimResult>;
+
+  /** `operations.cancel`: cancel this exclave's own active operation. */
+  abstract operationCancel(operationId: string): Promise<OperationsCancelResult>;
 
   /** Subscribes to the hub's `sudo.revoke` nudges; returns the unsubscribe. */
   abstract onSudoRevoke(listener: (event: SudoRevokeEventPayload) => void): () => void;

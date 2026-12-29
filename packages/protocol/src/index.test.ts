@@ -22,6 +22,17 @@ describe("@muzzle/protocol barrel", () => {
     expect(protocol.OPS_METHOD_NAMES).toContain("sudo.request");
   });
 
+  test("re-exports the operations contract", () => {
+    expect(typeof protocol.computeOperationRequestHash).toBe("function");
+    expect(typeof protocol.isOperationSnapshot).toBe("function");
+    expect(protocol.OPERATIONS_CAPABILITY).toBe("operations.v1");
+    expect(protocol.OPS_METHOD_NAMES).toContain("operations.get");
+    expect(protocol.OPS_METHOD_NAMES).toContain("operations.wait");
+    expect(protocol.OPS_METHOD_NAMES).toContain("operations.claim");
+    expect(protocol.OPS_METHOD_NAMES).toContain("operations.cancel");
+    expect(protocol.OPERATION_LIMITS.maxActivePerExclave).toBe(10);
+  });
+
   test("the legacy frame module is gone: the exclave channel uses the tunnel wire", () => {
     expect("encodeFrame" in protocol).toBe(false);
     expect("FrameParser" in protocol).toBe(false);

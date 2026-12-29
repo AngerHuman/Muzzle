@@ -174,6 +174,9 @@ class FakeSession implements ExclaveSession {
   capabilities(): string[] {
     return this.advertisedCapabilities;
   }
+  hasCapability(capability: string): boolean {
+    return this.advertisedCapabilities.includes(capability);
+  }
   limits(): ExclaveLimits {
     return this.advertisedLimits;
   }

@@ -1,5 +1,5 @@
 /**
- * F16 — the single owner of the MCP input-schema contract for all 16
+ * F16 — the single owner of the MCP input-schema contract for all 18
  * agent-facing tools (SSOT/DRY).
  *
  * Every tool's advertised `inputSchema` lives in TOOL_SCHEMA_CONTRACTS below;
@@ -48,6 +48,7 @@ import {
   MAX_DRAG_STEPS,
   MAX_SNAPSHOT_DEPTH,
 } from "@muzzle/protocol/browser-dto";
+import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import { MAX_INJECT_ENV_FIELDS, MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
 
@@ -104,7 +105,7 @@ export function defineToolContract<const C extends ToolSchemaContract>(contract:
   return contract;
 }
 
-/** The 16 agent-facing tool names; the registry must cover every one. */
+/** The 18 agent-facing tool names; the registry must cover every one. */
 export const CATALOG_TOOL_NAMES = [
   "get_plain_secret",
   "list_secrets",
@@ -122,6 +123,8 @@ export const CATALOG_TOOL_NAMES = [
   "browser_close",
   "browser_profiles_list",
   "browser_profile_delete",
+  "wait_for_operation",
+  "cancel_operation",
 ] as const;
 export type CatalogToolName = (typeof CATALOG_TOOL_NAMES)[number];
 
@@ -629,5 +632,47 @@ export const TOOL_SCHEMA_CONTRACTS = {
     unknownKeys: "reject",
     outOfRange: "reject",
     note: "Strict DTO over the shared BrowserProfileNameFieldsDto: unknown keys and malformed profile names are rejected.",
+  }),
+
+  wait_for_operation: defineToolContract({
+    inputSchema: {
+      type: "object",
+      properties: {
+        operationId: {
+          type: "string",
+          description:
+            "Operation id (op_<48 lowercase hex>) from the tool that created the async operation",
+        },
+        timeoutMs: {
+          type: "integer",
+          minimum: OPERATION_LIMITS.minWaitMs,
+          maximum: OPERATION_LIMITS.maxWaitMs,
+          description: `Overall wait budget in ms (default 25000); the tool polls in bounded slices and returns a structured waiting state — not an error — when the budget elapses`,
+        },
+      },
+      required: ["operationId"],
+      additionalProperties: false,
+    },
+    unknownKeys: "reject",
+    outOfRange: "reject",
+    note: "Strict DTO: unknown keys and malformed operationId/timeoutMs are rejected before any round-trip. The still-waiting outcome is a structured result with a re-poll hint, not an error; the ready branch claims once (never retried) through the registered local continuation, and fails closed without claiming when no continuation is registered for the kind.",
+  }),
+
+  cancel_operation: defineToolContract({
+    inputSchema: {
+      type: "object",
+      properties: {
+        operationId: {
+          type: "string",
+          description:
+            "Operation id (op_<48 lowercase hex>) of this exclave's own active operation",
+        },
+      },
+      required: ["operationId"],
+      additionalProperties: false,
+    },
+    unknownKeys: "reject",
+    outOfRange: "reject",
+    note: "Strict DTO: unknown keys and malformed operationId are rejected. Domain outcomes (unknown/foreign id, already terminal) return a structured answer; transport failures propagate.",
   }),
 } as const satisfies Record<CatalogToolName, ToolSchemaContract>;

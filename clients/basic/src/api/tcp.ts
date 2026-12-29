@@ -1,6 +1,15 @@
 import type { BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import type { DownloadArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import { isNullableString, isOneOf, isRecord } from "@muzzle/protocol/guards";
+import {
+  isOperationClaimResult,
+  isOperationSnapshot,
+  type OperationClaimResult,
+  type OperationSnapshot,
+  type OperationsCancelResult,
+  type OperationsGetResult,
+  type OperationsWaitResult,
+} from "@muzzle/protocol/operations";
 import type {
   SudoGrantEnvelope,
   SudoReportParams,
@@ -527,6 +536,35 @@ export class TcpApi extends Api implements UpdateTransport {
     await this.transport.request("sudo.report", { ...params });
   }
 
+  // --- unified operations (0.10.0 PR 1) -------------------------------------
+
+  async operationGet(operationId: string): Promise<OperationsGetResult> {
+    const result = await this.transport.request("operations.get", { operationId });
+    return parseOperationSnapshot(result, "operations.get");
+  }
+
+  async operationWait(operationId: string, waitMs?: number): Promise<OperationsWaitResult> {
+    const params: Record<string, unknown> = { operationId };
+    if (waitMs !== undefined) params.waitMs = waitMs;
+    // F05: the matrix's operations.wait deadline (30 s client / 25 s Hub)
+    // applies; the Hub answers the structured snapshot before its cap fires.
+    const result = await this.transport.request("operations.wait", params);
+    return parseOperationSnapshot(result, "operations.wait");
+  }
+
+  async operationClaim(operationId: string): Promise<OperationClaimResult> {
+    // NOT retryable: the consume is one-shot (the matrix's 40 s/35 s claim
+    // deadline applies). A repeat answers operation_already_consumed and
+    // never re-mints or re-reveals the artifact.
+    const result = await this.transport.request("operations.claim", { operationId });
+    return parseOperationClaimResult(result);
+  }
+
+  async operationCancel(operationId: string): Promise<OperationsCancelResult> {
+    const result = await this.transport.request("operations.cancel", { operationId });
+    return parseOperationSnapshot(result, "operations.cancel");
+  }
+
   // --- self-update ---------------------------------------------------------------
 
   async checkUpdate(): Promise<UpdateManifest | null> {
@@ -668,6 +706,31 @@ function parseSudoStatusResult(result: Record<string, unknown>): SudoStatusResul
   if (!isNullableString(expiresAt)) throw malformed;
   if (typeof reported !== "boolean") throw malformed;
   return { requestId, status, grant, timeoutMs, grantExpiresAt, expiresAt, reported };
+}
+
+// --- operations result parsing (0.10.0 PR 1) ------------------------------------
+//
+// Wire-answer parsing stays hand-written like the rest of this module's answer
+// guards (the documented low-level wire exception); the shape predicates
+// themselves are the shared @muzzle/protocol/operations guards.
+
+/** Parses an operations.get/wait/cancel snapshot answer. */
+function parseOperationSnapshot(
+  result: Record<string, unknown>,
+  method: string,
+): OperationSnapshot {
+  if (!isOperationSnapshot(result)) {
+    throw new Error(`muzzle: ${method} returned a malformed result`);
+  }
+  return result;
+}
+
+/** Parses an operations.claim answer (the extensible discriminated union). */
+function parseOperationClaimResult(result: Record<string, unknown>): OperationClaimResult {
+  if (!isOperationClaimResult(result)) {
+    throw new Error("muzzle: operations.claim returned a malformed result");
+  }
+  return result;
 }
 
 // --- event payload guards --------------------------------------------------------

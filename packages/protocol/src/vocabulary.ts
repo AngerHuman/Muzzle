@@ -85,6 +85,16 @@ export const OPS_METHOD_NAMES = [
   // pins the two catalogs together.
   "browser.profiles.list",
   "browser.profile.delete",
+  // 0.10.0 PR 1: the unified async-operations plane. The Hub owns the
+  // operation lifecycle; MCP tools wait for and cancel operations through
+  // these methods. The `operations.v1` capability token
+  // (`@muzzle/protocol/operations` OPERATIONS_CAPABILITY) rides Hello/Welcome
+  // capabilities next to these method names — it is a capability, not a
+  // method, so it never appears in this list.
+  "operations.get",
+  "operations.wait",
+  "operations.claim",
+  "operations.cancel",
 ] as const;
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
 

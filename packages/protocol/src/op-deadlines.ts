@@ -94,6 +94,29 @@ export const OP_DEADLINE_BROWSER_OP: OpDeadlineSpec = {
 /** update.fetch: a Hub-side artifact chunk read; no navigator bound. */
 export const OP_DEADLINE_UPDATE_FETCH: OpDeadlineSpec = { clientMs: 30_000, hubMs: 25_000 };
 
+/**
+ * operations.wait (0.10.0 PR 1): a bounded long-poll slice. The Hub holds the
+ * wait up to its 25 s cap and answers the current structured snapshot before
+ * the deadline fires, so the client's 30 s timer is only a transport
+ * backstop. Retryable: a wait reads state, it never mutates it.
+ */
+export const OP_DEADLINE_OPERATIONS_WAIT: OpDeadlineSpec = {
+  clientMs: 30_000,
+  hubMs: 25_000,
+};
+
+/**
+ * operations.claim (0.10.0 PR 1): the one-shot atomic consume plus the
+ * materializer's work (PR 2/3: grant signing, vault reveal, browser fill).
+ * Sized with headroom above the browser-op group (40 s/35 s) for the
+ * Hub-side fill. NOT retryable: the consume is one-shot — a timeout may mean
+ * the operation was already consumed.
+ */
+export const OP_DEADLINE_OPERATIONS_CLAIM: OpDeadlineSpec = {
+  clientMs: 40_000,
+  hubMs: 35_000,
+};
+
 /** The browser ops that share the 30 s navigator bound group. */
 const BROWSER_OP_GROUP: readonly OpsMethodName[] = [
   "browser.navigate",
@@ -117,6 +140,8 @@ export const OP_DEADLINE_MATRIX: Readonly<Partial<Record<OpsMethodName, OpDeadli
   "browser.screenshot": OP_DEADLINE_BROWSER_SCREENSHOT,
   ...Object.fromEntries(BROWSER_OP_GROUP.map((method) => [method, OP_DEADLINE_BROWSER_OP])),
   "update.fetch": OP_DEADLINE_UPDATE_FETCH,
+  "operations.wait": OP_DEADLINE_OPERATIONS_WAIT,
+  "operations.claim": OP_DEADLINE_OPERATIONS_CLAIM,
 };
 
 /** The deadline spec one method takes (the default group when unlisted). */
@@ -160,6 +185,10 @@ const RETRYABLE_OPS: ReadonlySet<string> = new Set<string>([
   "browser.downloads",
   "browser.profiles.list",
   "browser.close",
+  // 0.10.0 PR 1: reads of the operation state. operations.claim (one-shot
+  // consume) and operations.cancel (a mutation) are deliberately absent.
+  "operations.get",
+  "operations.wait",
 ]);
 
 /**
@@ -168,7 +197,7 @@ const RETRYABLE_OPS: ReadonlySet<string> = new Set<string>([
  * unknown, so a blind retry is refused. Non-idempotent ops (browser.open,
  * browser.navigate, browser.reload, browser.act, browser.fill_secret,
  * browser.profile.delete, secrets.inject, sudo.request, sudo.report,
- * sudo.execdDownloadToken) are
+ * sudo.execdDownloadToken, operations.claim, operations.cancel) are
  * never auto-retried on timeout — the timed-out attempt may still complete
  * server-side. An `idempotencyKey` makes a safe retry explicit; it never
  * makes a non-idempotent op safe.

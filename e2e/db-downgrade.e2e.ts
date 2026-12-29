@@ -22,33 +22,25 @@ import { drainStream, OutputTail } from "./helpers/io";
  * e2e/binary.e2e.ts); CI invokes it by path because it needs its own worktree
  * and install.
  *
- * Pinned old release and expected result, fixed up front per the ticket:
+ * Pinned old release and expected result, fixed up front per the 0.10.0 PR 1
+ * ticket and the final adversarial review (item C7):
  *
- * - OLD_TAG / OLD_COMMIT pin the previous release, v0.9.13. Verified with
- *   `git show v0.9.13:server/src/core/db.ts` and
- *   `git diff v0.9.13 -- server/src/core/db.ts` (empty diff at the time of
- *   pinning): the previous release's schema code was byte-identical to this
- *   tree's, so the old binary CANNOT emit an explicit refusal against a
- *   current-schema database — there is no schema divergence for it to refuse
- *   on, and it never reads or writes `PRAGMA user_version`. It opens the
- *   database through the supported compatibility path instead. The explicit
- *   refusal the ticket prefers is therefore unattainable with this tag; the
- *   supported guard now lives in THIS build (`DB_SCHEMA_VERSION` in
- *   server/src/core/db.ts) and is proven by the future-stamp refusal test
- *   below, while these v0.9.13 tests remain the actual old-binary
- *   compatibility proof.
+ * - OLD_TAG / OLD_COMMIT pin the previous release line, v0.9.21 — the first
+ *   release that enforces `DB_SCHEMA_VERSION` / `PRAGMA user_version`
+ *   (v0.9.13 predates the guard and could not refuse anything). Verified
+ *   with `git show v0.9.21:server/src/core/db.ts`: `DB_SCHEMA_VERSION = 1`
+ *   and the same refusal message this build uses.
  * - EXPECTED_OLD_VERSION / the assertions below pin the expected result: the
- *   old server starts against a copy of a current-schema database, serves
- *   /api/health and the authenticated secrets read path, exits 0 on SIGTERM,
- *   and leaves the database unchanged — the health-only run leaves the file
- *   byte-identical (sha256), and the read-path run leaves the schema and every
- *   fixture table's rows identical. An authenticated login legitimately
- *   inserts an admin_sessions row (normal server operation, not a migration),
- *   so that one table is excluded from the row comparison; the schema
- *   comparison still covers it.
+ *   old binary REFUSES a current-schema (version 2) database — non-zero exit
+ *   before readiness, the stable refusal message on stderr
+ *   ("Refusing to open database: schema version 2 is newer than supported
+ *   version 1 (downgrade not supported)"), and the database file left
+ *   byte-identical (sha256) with its full schema and every row unchanged.
+ *   The guard reads the stamp before any pragma or migration that could
+ *   write, so the refusal itself never mutates the file.
  * - If the launcher ever exits before printing its readiness line, startServer
- *   fails with the exact exit code and stderr — that is where an explicit
- *   refusal from a future, schema-diverged old binary would surface.
+ *   fails with the exact exit code and stderr — that is where the old
+ *   binary's refusal surfaces.
  *
  * Known hazard, documented rather than asserted: one release further back,
  * v0.9.12's migrateOpsLogTable does not recognize the 0.9.13 ops_log layout
@@ -58,10 +50,17 @@ import { drainStream, OutputTail } from "./helpers/io";
  * supported guard instead of being asserted here.
  */
 
-const OLD_TAG = "v0.9.13";
-const OLD_COMMIT = "6854b76ed66cb9961bd849f3f048dfaa20305e7f";
+const OLD_TAG = "v0.9.21";
+const OLD_COMMIT = "8496f505be41141775944fca1d06e692ab6a2e82";
 /** Must equal the pinned tag's root version.txt; verified in beforeAll. */
-const EXPECTED_OLD_VERSION = "0.9.13";
+const EXPECTED_OLD_VERSION = "0.9.21";
+/**
+ * The schema version the pinned old binary understands (verified against
+ * `git show v0.9.21:server/src/core/db.ts`). The refusal message below is
+ * asserted against THIS number, not against the current build's
+ * DB_SCHEMA_VERSION.
+ */
+const OLD_SCHEMA_VERSION = 1;
 /**
  * A schema stamp far above DB_SCHEMA_VERSION, the state a newer binary would
  * leave behind. The refusal test below pins the exact stable message against
@@ -79,9 +78,6 @@ const CURRENT_LAUNCHER = join(import.meta.dir, "helpers", "launch-server.ts");
 const OLD_WORKTREE = join(tmpdir(), `muzzle-db-downgrade-${OLD_TAG}`);
 const OLD_INSTALL_MARKER = `${OLD_WORKTREE}.install-ok`;
 const OLD_LAUNCHER = join(OLD_WORKTREE, "e2e", "helpers", "launch-server.ts");
-
-/** Tables a legitimate authenticated login writes to; excluded from row comparisons. */
-const LOGIN_WRITTEN_TABLES = ["admin_sessions"];
 
 function git(cwd: string, args: string[]): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -413,24 +409,50 @@ afterAll(() => {
 
 describe("downgrade with the actual previous-release binary", () => {
   test(
-    "old binary opens a current-schema DB copy, serves health, and leaves the file byte-identical",
+    "old binary refuses a current-schema (v2) DB: non-zero exit, stable refusal message, byte-identical file",
     async () => {
       // Re-record at test start so the test is self-contained.
       expect(sha256File(copyPath)).toBe(copyShaBefore);
       const before = snapshotDb(copyPath);
 
-      const old = await startServer(OLD_LAUNCHER, copyPath, password, dir);
-      // The version comes from the serving tree's own version.txt, so this
-      // proves the OLD tree (not this one) answered.
-      expect(await healthVersion(old.baseUrl)).toBe(EXPECTED_OLD_VERSION);
-      expect(await old.stop()).toBe(0);
+      const proc = Bun.spawn([process.execPath, OLD_LAUNCHER], {
+        env: launcherEnv(copyPath, password, dir),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      children.add(proc);
+      const stderr = new OutputTail();
+      void drainStream(proc.stderr, (text) => stderr.push(text));
+      // Drain stdout as well so a chatty launcher can never block on a full pipe.
+      void drainStream(proc.stdout, () => {});
 
-      // No destructive migration: the file is byte-identical and the full
-      // schema + every row is unchanged. The read-only snapshot itself must
-      // not have written anything either.
+      const outcome = await Promise.race([
+        proc.exited.then((code) => ({ kind: "exited" as const, code })),
+        Bun.sleep(STARTUP_TIMEOUT_MS).then(() => ({ kind: "timeout" as const })),
+      ]);
+      if (outcome.kind === "timeout") {
+        proc.kill("SIGKILL");
+        children.delete(proc);
+        throw new Error(
+          `old launcher did not exit within ${STARTUP_TIMEOUT_MS}ms against a schema-v2 DB`,
+        );
+      }
+      children.delete(proc);
+
+      // The refusal fires before readiness: non-zero exit, and the exact
+      // stable message on stderr (the launcher prints the thrown error). The
+      // message names the OLD binary's supported version (1), not this
+      // build's DB_SCHEMA_VERSION.
+      expect(outcome.code).not.toBe(0);
+      expect(stderr.text()).toContain(
+        `Refusing to open database: schema version ${DB_SCHEMA_VERSION} is newer than supported version ${OLD_SCHEMA_VERSION} (downgrade not supported)`,
+      );
+
+      // The guard reads the stamp before anything that writes: the file and
+      // its full schema + rows are exactly what the current build left.
       expect(sha256File(copyPath)).toBe(copyShaBefore);
       expect(snapshotDb(copyPath)).toEqual(before);
-      expect(sha256File(copyPath)).toBe(copyShaBefore);
       expect(snapshotDb(copyPath)).toEqual(snapshotBefore);
       expect(sha256File(fixturePath)).toBe(fixtureShaBefore);
     },
@@ -438,26 +460,7 @@ describe("downgrade with the actual previous-release binary", () => {
   );
 
   test(
-    "old binary serves the fixture rows through the authenticated read path without altering schema or fixture data",
-    async () => {
-      const before = snapshotDb(copyPath, LOGIN_WRITTEN_TABLES);
-
-      const old = await startServer(OLD_LAUNCHER, copyPath, password, dir);
-      expect(await healthVersion(old.baseUrl)).toBe(EXPECTED_OLD_VERSION);
-      const token = await login(old.baseUrl, password);
-      expect(await listSecretKeys(old.baseUrl, token)).toContain("fixture_key");
-      expect(await old.stop()).toBe(0);
-
-      // admin_sessions legitimately gains one row per login (normal server
-      // operation, not a migration) and is excluded; the schema comparison
-      // inside the snapshot still covers that table's definition.
-      expect(snapshotDb(copyPath, LOGIN_WRITTEN_TABLES)).toEqual(before);
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  test(
-    "current binary opens the same DB after the old binary ran (health + read path)",
+    "current binary opens the same DB after the old binary refused (health + read path)",
     async () => {
       const currentVersion = readFileSync(join(REPO_ROOT, "version.txt"), "utf8").trim();
 

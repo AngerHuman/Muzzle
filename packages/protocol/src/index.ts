@@ -3,6 +3,7 @@ export * from "./daemon-unit";
 export * from "./egress-policy";
 export * from "./execd";
 export * from "./host-state";
+export * from "./operations";
 export * from "./secrets";
 export * from "./sudo";
 export * from "./update";
