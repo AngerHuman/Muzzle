@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.10.2](https://github.com/AngerHuman/Muzzle/compare/v0.10.1...v0.10.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **navigator:** add profile_unrestorable diagnostics and commit-time meta validation (R09) ([6a88f9f](https://github.com/AngerHuman/Muzzle/commit/6a88f9f961718adbb3b51d34a97372ac74f74cdf))
+* **navigator:** add R09 profile_unrestorable diagnostics and commit-time meta validation ([47cda7a](https://github.com/AngerHuman/Muzzle/commit/47cda7a210199fc9c49c019db3789e5c0238a68c))
+
 ## [0.10.1](https://github.com/AngerHuman/Muzzle/compare/v0.10.0...v0.10.1) (2026-12-29)
 
 
