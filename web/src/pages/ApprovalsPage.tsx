@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiErrorMessage, listApprovals } from "../api";
 import { ApprovalDetailDialog } from "../components/ApprovalDetailDialog";
 import { Button } from "../components/Button";
@@ -47,6 +47,20 @@ function countdownText(expiresAt: string | null, now: number): string {
 }
 
 /**
+ * True when `candidate` should replace `existing` for the same operationId.
+ * ISO timestamps order lexicographically; on an exact tie a decided state
+ * outranks a stale `waiting_human` read, so an old pending snapshot can never
+ * overwrite a newer terminal row (PR 4 review).
+ */
+function preferOperation(
+  candidate: AdminOperationProjection,
+  existing: AdminOperationProjection,
+): boolean {
+  if (candidate.updatedAt !== existing.updatedAt) return candidate.updatedAt > existing.updatedAt;
+  return candidate.status !== "waiting_human" && existing.status === "waiting_human";
+}
+
+/**
  * The approval queue (0.10.0 PR 4): every operation that requested a human
  * decision, newest first. Pending (default) holds the `waiting_human` rows
  * with a live countdown to their expiry; History holds everything decided or
@@ -58,21 +72,35 @@ function countdownText(expiresAt: string | null, now: number): string {
  * Honesty rules: a failed first read replaces the table with the error; a
  * failed refresh keeps the last read under a banner; a decide that lost a
  * race (409) refreshes the queue and states the conflict inline; a 401 rides
- * the shared global redirect.
+ * the shared global redirect. Reads merge by newest `updatedAt` under a
+ * monotonic sequence, so a slow earlier read or a stale pending snapshot can
+ * never overwrite fresher rows — including ones that arrived over the socket
+ * mid-read — and a snapshot after a reconnect triggers a reconciling read.
  */
 export function ApprovalsPage({ notify }: { notify: Notify }) {
   const live = useAdminLive();
   const [tab, setTab] = useState<Tab>("pending");
-  /** operationId → projection; null until the first read settles. */
+  /** operationId → projection; null until any data (read or event) arrived. */
   const [rows, setRows] = useState<Map<string, AdminOperationProjection> | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   /** Inline conflict notice (a decide lost its race); cleared on the next read. */
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   /** Ticking clock for the countdown column. */
   const [now, setNow] = useState(() => Date.now());
+  /**
+   * Monotonic read sequence: a slower, earlier load must never overwrite a
+   * newer one (PR 4 review). Every load takes the next number and only the
+   * current number may paint.
+   */
+  const loadSeq = useRef(0);
+  /** True once the first read settled; snapshots after that mean reconnect. */
+  const loadedOnce = useRef(false);
 
   const load = useCallback(async (): Promise<boolean> => {
+    const seq = ++loadSeq.current;
+    setLoading(true);
     try {
       // Two reads: the pending queue under its status filter (so pending
       // rows older than the newest 200 history rows still show) and the
@@ -81,19 +109,38 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
         listApprovals({ status: "waiting_human" }),
         listApprovals({}),
       ]);
-      const map = new Map<string, AdminOperationProjection>();
+      if (seq !== loadSeq.current) return false;
+      const fetched = new Map<string, AdminOperationProjection>();
       for (const operation of [...all.approvals, ...pending.approvals]) {
-        if (isAdminOperationProjection(operation)) {
-          map.set(operation.operationId, operation);
+        if (!isAdminOperationProjection(operation)) continue;
+        const existing = fetched.get(operation.operationId);
+        if (existing === undefined || preferOperation(operation, existing)) {
+          fetched.set(operation.operationId, operation);
         }
       }
-      setRows(map);
+      setRows((current) => {
+        // Merge into the live map rather than replacing it: rows that arrived
+        // over the socket while this read was in flight keep their fresher
+        // state, and a stale pending snapshot cannot overwrite a terminal row.
+        const next = new Map(current ?? []);
+        for (const [id, operation] of fetched) {
+          const existing = next.get(id);
+          if (existing === undefined || preferOperation(operation, existing)) {
+            next.set(id, operation);
+          }
+        }
+        return next;
+      });
+      loadedOnce.current = true;
       setError(null);
       setNotice(null);
       return true;
     } catch (cause) {
+      if (seq !== loadSeq.current) return false;
       setError(apiErrorMessage(cause, "The approval queue could not be loaded."));
       return false;
+    } finally {
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, []);
 
@@ -106,19 +153,27 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
   // to History on its own. Sync `always` operations never enter the map.
   useEffect(() => {
     return live.subscribe((event) => {
+      if (event.type === "snapshot") {
+        // A snapshot after the first read means the socket reconnected after
+        // an outage: reconcile with a fresh read so rows missed while down
+        // come back (PR 4 review). The mount read owns the first paint.
+        if (loadedOnce.current) void load();
+        return;
+      }
       if (event.type !== "operation.created" && event.type !== "operation.updated") return;
       const operation = event.operation;
       if (!isAdminOperationProjection(operation)) return;
       if (operation.requiresApproval !== true) return;
       setRows((current) => {
-        // A read in flight owns the first paint; its answer is newer.
-        if (current === null) return current;
-        const next = new Map(current);
-        next.set(operation.operationId, operation);
+        const next = new Map(current ?? []);
+        const existing = next.get(operation.operationId);
+        if (existing === undefined || preferOperation(operation, existing)) {
+          next.set(operation.operationId, operation);
+        }
         return next;
       });
     });
-  }, [live.subscribe]);
+  }, [live.subscribe, load]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
@@ -191,6 +246,23 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
           </span>
         ),
       },
+      {
+        key: "review",
+        header: "Review",
+        render: (operation) => (
+          // A real button, not just the pointer-only row activation: keyboard
+          // and screen-reader users open the detail dialog through it (PR 4
+          // review). The accessible name names the operation.
+          <Button
+            variant="quiet"
+            size="small"
+            aria-label={`Review operation ${operation.operationId}`}
+            onClick={() => setSelectedId(operation.operationId)}
+          >
+            Review
+          </Button>
+        ),
+      },
     ],
     [names, now],
   );
@@ -200,7 +272,7 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
     [all, selectedId],
   );
 
-  const loading = rows === null && error === null;
+  const showSkeleton = rows === null;
   const empty =
     tab === "pending" ? (
       <EmptyState
@@ -282,7 +354,7 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
               columns={columns}
               rows={shown}
               rowKey={(operation) => operation.operationId}
-              loading={loading}
+              loading={showSkeleton}
               empty={error === null ? empty : null}
               onRowActivate={(operation) => setSelectedId(operation.operationId)}
             />

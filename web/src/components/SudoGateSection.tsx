@@ -258,8 +258,15 @@ export function SudoGateSectionView({
   const execd = posture === null ? "missing" : execdStatus(posture, latest);
   const isLinuxTarget = exclave.target.startsWith("bun-linux-");
   const postureOsBlocked = posture !== null && posture.os !== "linux";
+  // Either mutation in flight disables both controls: the gate toggle and the
+  // policy select PATCH the same record, and overlapping writes would race
+  // (PR 4 review).
   const switchDisabled =
-    revoked || (!sudo.enabled && (!isLinuxTarget || postureOsBlocked)) || toggle.pending || gone;
+    revoked ||
+    (!sudo.enabled && (!isLinuxTarget || postureOsBlocked)) ||
+    toggle.pending ||
+    policy.pending ||
+    gone;
 
   /**
    * Switching the gate off is a destructive revoke-triple on the server

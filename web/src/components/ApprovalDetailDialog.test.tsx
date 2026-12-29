@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { act } from "react";
+import { act, type ReactElement } from "react";
+import { createRoot } from "react-dom/client";
 import { json, settle, sudoRequest } from "../../test/fixtures";
 import { cleanup, render, type } from "../../test/render";
 import type { OperationSnapshot } from "../shared/types";
@@ -333,5 +334,112 @@ describe("ApprovalDetailDialog decisions", () => {
     await settle();
 
     expect(unauthorized).toBe(1);
+  });
+});
+
+describe("ApprovalDetailDialog races and focus (PR 4 review)", () => {
+  const OP_B = "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+  /** Renders with rerender support (the shared helper mounts once). */
+  function renderRerender(element: ReactElement) {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => root.render(element));
+    return {
+      rerender(next: ReactElement) {
+        act(() => root.render(next));
+      },
+      unmount() {
+        act(() => root.unmount());
+        container.remove();
+      },
+    };
+  }
+
+  function dialogJsx(operationId: string | null): ReactElement {
+    return (
+      <ApprovalDetailDialog
+        operationId={operationId}
+        exclaveName="laptop"
+        onClose={() => {}}
+        onDecided={() => {}}
+        onConflict={() => {}}
+      />
+    );
+  }
+
+  test("a late answer for a previous operation never overwrites the current one", async () => {
+    let releaseA: (response: Response) => void = () => {};
+    const heldA = new Promise<Response>((resolve) => {
+      releaseA = resolve;
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === `/api/approvals/${OP_ID}`) return heldA; // A's read hangs
+      if (url === `/api/approvals/${OP_B}`) {
+        return json(snapshot({ operationId: OP_B, summary: "operation B summary" }));
+      }
+      if (url.startsWith("/api/sudo/requests")) return json({ requests: [], nextBefore: null });
+      return json({ error: "not found" }, 404);
+    }) as typeof fetch;
+
+    const view = renderRerender(dialogJsx(OP_ID));
+    await settle();
+    view.rerender(dialogJsx(OP_B));
+    await settle();
+    expect(dialogText()).toContain("operation B summary");
+
+    // A's late answer arrives now: it must not repaint B's dialog.
+    releaseA(json(snapshot({ operationId: OP_ID, summary: "operation A summary" })));
+    await settle();
+    expect(dialogText()).toContain("operation B summary");
+    expect(dialogText()).not.toContain("operation A summary");
+    view.unmount();
+  });
+
+  test("a late answer after close cannot repaint the closed dialog", async () => {
+    let releaseA: (response: Response) => void = () => {};
+    const heldA = new Promise<Response>((resolve) => {
+      releaseA = resolve;
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === `/api/approvals/${OP_ID}`) return heldA;
+      if (url.startsWith("/api/sudo/requests")) return json({ requests: [], nextBefore: null });
+      return json({ error: "not found" }, 404);
+    }) as typeof fetch;
+
+    const view = renderRerender(dialogJsx(OP_ID));
+    await settle();
+    view.rerender(dialogJsx(null)); // closed while the read is in flight
+    await settle();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    releaseA(json(snapshot()));
+    await settle();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    view.unmount();
+  });
+
+  test("the note textarea takes focus once the snapshot mounts it", async () => {
+    stubApi();
+    mountDialog();
+    await settle();
+
+    const note = document.querySelector("#approval-note");
+    expect(note).not.toBeNull();
+    expect(document.activeElement).toBe(note);
+  });
+
+  test("an empty sudo argv renders an em dash, not a blank value", async () => {
+    stubApi({
+      audit: () =>
+        json({ requests: [sudoRequest({ id: OP_ID, args: [], argsCount: 0 })], nextBefore: null }),
+    });
+    mountDialog();
+    await settle();
+
+    expect(dialogText()).toContain("Arguments—");
   });
 });

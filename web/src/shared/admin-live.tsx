@@ -94,8 +94,13 @@ export function mergeExclave(
   );
 }
 
-/** True when a projection belongs in the pending-approval queue. */
-function isPendingApproval(operation: AdminOperationProjection): boolean {
+/**
+ * True when a projection belongs in the pending-approval queue: it requested
+ * a human decision AND is still waiting for one. Exported so every consumer
+ * (badge, toast notifier, queue page) applies the same filter — a created
+ * event that is already past `waiting_human` must not toast or badge.
+ */
+export function isPendingApproval(operation: AdminOperationProjection): boolean {
   return operation.requiresApproval === true && operation.status === "waiting_human";
 }
 

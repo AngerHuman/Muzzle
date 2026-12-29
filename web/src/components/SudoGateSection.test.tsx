@@ -380,6 +380,28 @@ describe("SudoGateSection policy selector (PR 4)", () => {
     expect(container.querySelector<HTMLSelectElement>("#sudo-policy")?.value).toBe("always");
   });
 
+  test("a policy PATCH in flight disables the allow-sudo switch too", async () => {
+    let release: (response: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const { container } = await mountGate(
+      exclave({ sudo: sudoState({ enabled: true, policy: "always" }) }),
+      { patch: () => held },
+    );
+
+    setPolicy(container, "approve");
+    await settle();
+    // Both controls PATCH the same record: neither may overlap the other.
+    expect(switchEl(container).disabled).toBe(true);
+    expect(container.querySelector<HTMLSelectElement>("#sudo-policy")?.disabled).toBe(true);
+
+    release(json(exclave({ sudo: sudoState({ enabled: true, policy: "approve" }) })));
+    await settle();
+    expect(switchEl(container).disabled).toBe(false);
+    expect(container.querySelector<HTMLSelectElement>("#sudo-policy")?.disabled).toBe(false);
+  });
+
   test("a revoked exclave disables the policy selector", async () => {
     const { container } = await mountGate(
       exclave({ status: "revoked", sudo: sudoState({ enabled: true }) }),

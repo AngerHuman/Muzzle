@@ -308,6 +308,57 @@ describe("App live approvals (PR 4)", () => {
     expect(document.querySelector(".toast")).toBeNull();
   });
 
+  test("a created event already past waiting_human never toasts", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    // requiresApproval is true, but the operation is already decided: no
+    // queue row, no badge, no toast (PR 4 review — shared isPendingApproval).
+    fireOperation("operation.created", operation({ status: "ready" }));
+    fireOperation("operation.created", operation({ status: "consumed" }));
+    await settle();
+
+    expect(document.querySelector(".toast")).toBeNull();
+    expect(document.querySelector(".nav-item__badge")).toBeNull();
+  });
+
+  test("a re-delivered created event toasts only once per operation", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    fireOperation("operation.created", operation());
+    fireOperation("operation.created", operation());
+    await settle();
+
+    expect(document.querySelectorAll(".toast")).toHaveLength(1);
+  });
+
+  test("a burst of approval requests caps the toast stack", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+    goLive();
+
+    for (let index = 0; index < 8; index += 1) {
+      fireOperation(
+        "operation.created",
+        operation({
+          operationId: `op_${String(index).padStart(48, "0")}`,
+          summary: `request ${index}`,
+        }),
+      );
+    }
+    await settle();
+
+    // The viewport keeps the newest few, never an unbounded stack.
+    expect(document.querySelectorAll(".toast").length).toBeLessThanOrEqual(5);
+    expect(document.querySelectorAll(".toast").length).toBeGreaterThan(0);
+  });
+
   test("the approvals page itself stays quiet: no toast while on /approvals", async () => {
     stubApi();
     installStubWebSocket();

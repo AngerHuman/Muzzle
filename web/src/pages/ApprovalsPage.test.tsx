@@ -363,3 +363,207 @@ describe("ApprovalsPage detail and decisions", () => {
     expect(listReadsAfter).toBeGreaterThan(listReadsBefore);
   });
 });
+
+describe("ApprovalsPage review button and read races (PR 4 review)", () => {
+  /** A fetch stub with a mutable queue and an optional per-call hang factory. */
+  function mutableStub(initial: Queue) {
+    const calls: Call[] = [];
+    const state: {
+      queue: Queue;
+      hangFactory: (() => Promise<Response>) | null;
+    } = { queue: initial, hangFactory: null };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const raw = typeof init?.body === "string" ? init.body : null;
+      const body = raw === null ? null : (JSON.parse(raw) as Record<string, unknown>);
+      calls.push({ url, method, body });
+
+      const hang = state.hangFactory;
+      if (method === "GET" && url === "/api/approvals?status=waiting_human") {
+        return hang !== null
+          ? await hang()
+          : json({ approvals: state.queue.pending, nextBefore: null });
+      }
+      if (method === "GET" && url === "/api/approvals") {
+        return hang !== null
+          ? await hang()
+          : json({ approvals: state.queue.all, nextBefore: null });
+      }
+      if (method === "GET" && url.startsWith("/api/approvals/")) return json(snapshotOf());
+      if (method === "GET" && url.startsWith("/api/sudo/requests")) {
+        return json({ requests: [], nextBefore: null });
+      }
+      return json({ error: "not found" }, 404);
+    }) as typeof fetch;
+
+    return { calls, state };
+  }
+
+  function listReads(calls: Call[]): number {
+    return calls.filter(
+      (call) =>
+        call.method === "GET" &&
+        (call.url === "/api/approvals" || call.url === "/api/approvals?status=waiting_human"),
+    ).length;
+  }
+
+  function fireSnapshot(pendingApprovals: AdminOperationProjection[] = []): void {
+    fire({
+      type: "snapshot",
+      stats: {},
+      exclaves: [exclave({ id: "ex_1", name: "laptop" })],
+      sessions: [],
+      pendingApprovals,
+    });
+  }
+
+  test("the Review button opens the detail dialog (keyboard/AT path)", async () => {
+    const { container } = await mountPage({ pending: [projection()], all: [projection()] });
+
+    const button = container.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Review operation"]',
+    );
+    expect(button).not.toBeNull();
+    // A real, focusable button — Enter/Space activate it natively.
+    expect(button?.tagName).toBe("BUTTON");
+    expect(button?.type).toBe("button");
+    expect(button?.disabled).toBe(false);
+    expect(button?.getAttribute("aria-label")).toContain(OP_PENDING);
+
+    clickEl(button as HTMLElement);
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      "sudo systemctl restart nginx",
+    );
+  });
+
+  test("a stale pending snapshot cannot overwrite a newer terminal row", async () => {
+    const stale = projection({ updatedAt: "2026-12-12T09:59:00.000Z" }); // waiting_human
+    const fresh = projection({
+      status: "denied",
+      updatedAt: "2026-12-12T10:00:00.000Z",
+      expiresAt: null,
+    });
+    // The status-filtered read was taken before the decide; the unfiltered
+    // read after it. The merge must keep the newer terminal row.
+    const { container } = await mountPage({ pending: [stale], all: [fresh] });
+
+    expect(chip("Pending").textContent).toContain("0");
+    expect(chip("History").textContent).toContain("1");
+    clickEl(chip("History"));
+    expect(rowTexts(container)[0]).toContain("denied");
+  });
+
+  test("a socket update that lands mid-read is not overwritten by the read", async () => {
+    installStubWebSocket();
+    const { state } = mutableStub({ pending: [], all: [] });
+    const { container } = renderLive(<ApprovalsPage notify={() => {}} />);
+    act(() => lastSocket().fireOpen());
+    fireSnapshot();
+    await settle();
+    expect(chip("Pending").textContent).toContain("0");
+
+    // Refresh hangs; a socket event lands while the read is in flight.
+    const releases: Array<(response: Response) => void> = [];
+    state.hangFactory = () =>
+      new Promise<Response>((resolve) => {
+        releases.push(resolve);
+      });
+    const refresh = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Refresh"),
+    );
+    expect(refresh).toBeDefined();
+    clickEl(refresh as HTMLElement);
+    await settle();
+
+    fire({
+      type: "operation.updated",
+      operation: projection({
+        status: "denied",
+        updatedAt: "2026-12-12T10:05:00.000Z",
+        expiresAt: null,
+      }),
+    });
+    await settle();
+    expect(chip("History").textContent).toContain("1");
+
+    // The held read answers with an OLDER waiting_human version of the row.
+    state.hangFactory = null;
+    for (const release of releases) {
+      release(
+        json({
+          approvals: [projection({ updatedAt: "2026-12-12T09:59:00.000Z" })],
+          nextBefore: null,
+        }),
+      );
+    }
+    await settle();
+
+    // The fresher socket state wins the merge.
+    expect(chip("Pending").textContent).toContain("0");
+    expect(chip("History").textContent).toContain("1");
+  });
+
+  test("a slower earlier load cannot overwrite a newer read", async () => {
+    installStubWebSocket();
+    const { state } = mutableStub({ pending: [], all: [] });
+    const { container } = renderLive(<ApprovalsPage notify={() => {}} />);
+    act(() => lastSocket().fireOpen());
+    fireSnapshot();
+    await settle();
+
+    // Reconnect #1 starts a read that hangs (both endpoints).
+    const releases: Array<(response: Response) => void> = [];
+    state.hangFactory = () =>
+      new Promise<Response>((resolve) => {
+        releases.push(resolve);
+      });
+    fireSnapshot();
+    await settle();
+    expect(releases.length).toBe(2);
+
+    // Reconnect #2 starts a newer read that answers at once.
+    state.hangFactory = null;
+    state.queue = {
+      pending: [projection({ summary: "newest read" })],
+      all: [projection({ summary: "newest read" })],
+    };
+    fireSnapshot();
+    await settle();
+    expect(container.textContent).toContain("newest read");
+
+    // The older read finally answers with different data: it must not paint.
+    for (const release of releases) {
+      release(
+        json({
+          approvals: [projection({ summary: "stale read" })],
+          nextBefore: null,
+        }),
+      );
+    }
+    await settle();
+    expect(container.textContent).toContain("newest read");
+    expect(container.textContent).not.toContain("stale read");
+  });
+
+  test("a snapshot after the first read reconciles; the first snapshot does not double-load", async () => {
+    installStubWebSocket();
+    const { calls, state } = mutableStub({ pending: [], all: [] });
+    const { container } = renderLive(<ApprovalsPage notify={() => {}} />);
+    act(() => lastSocket().fireOpen());
+    fireSnapshot();
+    await settle();
+
+    // The mount read ran once (two endpoints); the first snapshot added none.
+    expect(listReads(calls)).toBe(2);
+
+    // A reconnect snapshot triggers a reconciling read that picks up new rows.
+    state.queue = { pending: [projection()], all: [projection()] };
+    fireSnapshot();
+    await settle();
+    expect(listReads(calls)).toBe(4);
+    expect(rowTexts(container)[0]).toContain("waiting_human");
+  });
+});

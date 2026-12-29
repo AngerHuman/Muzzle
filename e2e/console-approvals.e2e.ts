@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { ApprovalsListResponse, SecretRecord } from "@muzzle/protocol/admin";
 import { type Browser, type BrowserContext, chromium, type Page } from "playwright-core";
@@ -125,17 +125,16 @@ beforeAll(async () => {
   rmSync(SCREENSHOT_DIR, { recursive: true, force: true });
   mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
-  // The production bundle the isolated Hub serves. Built on demand so the
-  // suite is self-contained; `web/dist` is gitignored.
-  if (!existsSync(join(WEB_DIST, "index.html"))) {
-    const build = Bun.spawnSync([process.execPath, "run", "build:web"], {
-      cwd: REPO_ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (build.exitCode !== 0) {
-      throw new Error(`web build failed: ${build.stderr.toString()}`);
-    }
+  // The production bundle the isolated Hub serves. Always rebuilt: a stale
+  // `web/dist` from an earlier run would test yesterday's console (PR 4
+  // review). The build takes about a second; `web/dist` is gitignored.
+  const build = Bun.spawnSync([process.execPath, "run", "build:web"], {
+    cwd: REPO_ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (build.exitCode !== 0) {
+    throw new Error(`web build failed: ${build.stderr.toString()}`);
   }
 
   server = await E2eServer.start();
@@ -203,24 +202,23 @@ describe("console approvals browser smoke (production bundle, isolated Hub)", ()
       const { settled } = requestGatedSecret();
 
       // The Hub creates the operation at request time; the console learns it
-      // over the admin socket while the client holds its inline wait.
-      const approvals = await waitForApprovals(
-        (rows) => rows.length === 1,
-        "the first waiting_human operation",
-      );
+      // over the admin socket while the client holds its inline wait. The
+      // toast auto-dismisses after ~4 s, so the queue poll and the toast wait
+      // run CONCURRENTLY — under load a sequential poll could eat the window
+      // (PR 4 review).
+      const toast = page.locator(".toast--info", { hasText: "Approval requested" });
+      const [approvals] = await Promise.all([
+        waitForApprovals((rows) => rows.length === 1, "the first waiting_human operation"),
+        toast.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS }),
+      ]);
       operationIds.push(approvals[0]?.operationId ?? "");
       expect(approvals[0]?.kind).toBe("secret.plain");
       expect(approvals[0]?.requiresApproval).toBe(true);
 
-      // The badge is persistent; the toast auto-dismisses after ~4 s, so it
-      // is asserted first.
-      const toast = page.locator(".toast--info", { hasText: "Approval requested" });
-      await toast.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
-      expect(await toast.textContent()).toContain(SECRET_KEY);
-      await page.locator(".toast__action", { hasText: "Review" }).waitFor({
-        state: "visible",
-        timeout: PAGE_TIMEOUT_MS,
-      });
+      // One read of the toast carries the key and the Review action.
+      const toastText = await toast.textContent();
+      expect(toastText).toContain(SECRET_KEY);
+      expect(toastText).toContain("Review");
 
       const badge = page.locator(".nav-item__badge");
       await badge.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
@@ -262,6 +260,9 @@ describe("console approvals browser smoke (production bundle, isolated Hub)", ()
       await page.locator("tbody tr", { hasText: SECRET_KEY }).click();
       const dialog = page.getByRole("dialog");
       await dialog.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
+      // The shell renders before the detail read lands; wait for loaded
+      // content (the note field mounts with the snapshot), not just the shell.
+      await dialog.locator("#approval-note").waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
 
       const text = await dialog.textContent();
       // Sanitized metadata only: the key and mode, never the value.
@@ -364,7 +365,9 @@ describe("console approvals browser smoke (production bundle, isolated Hub)", ()
       await page.locator(".filter-chip", { hasText: "Pending" }).click();
       const row = page.locator("tbody tr", { hasText: SECRET_KEY });
       await row.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
-      await row.click();
+      // Open through the row's real Review button (keyboard/AT path), not
+      // only the pointer row activation.
+      await row.getByRole("button", { name: /Review operation/ }).click();
 
       const dialog = page.getByRole("dialog");
       await dialog.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });

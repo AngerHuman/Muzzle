@@ -83,6 +83,7 @@ export function Sidebar({
           <div className="sidebar__label">Workspace</div>
           {SHELL_ROUTES.map((item) => {
             const active = path === item.path || path.startsWith(`${item.path}/`);
+            const showBadge = item.path === "/approvals" && pendingCount > 0;
             return (
               <a
                 key={item.path}
@@ -103,15 +104,25 @@ export function Sidebar({
                   <span className="nav-item__label">{item.title}</span>
                   <span className="nav-item__hint">{item.hint}</span>
                 </span>
-                {item.path === "/approvals" && pendingCount > 0 ? (
-                  <span
-                    className="nav-item__badge"
-                    title={`${pendingCount} pending approval${pendingCount === 1 ? "" : "s"}`}
-                  >
-                    {pendingCount}
-                  </span>
+                {showBadge ? (
+                  <>
+                    {/* The count itself is decorative for AT: the hidden text
+                        next to it carries the meaning (PR 4 review). */}
+                    <span
+                      className="nav-item__badge"
+                      aria-hidden="true"
+                      title={`${pendingCount} pending approval${pendingCount === 1 ? "" : "s"}`}
+                    >
+                      {pendingCount}
+                    </span>
+                    <span className="visually-hidden">
+                      {pendingCount} pending approval{pendingCount === 1 ? "" : "s"}
+                    </span>
+                  </>
                 ) : null}
-                {active ? <span className="nav-item__pip" /> : null}
+                {/* The badge already marks the item; a second auto-margin pip
+                    next to it would collide (PR 4 review). */}
+                {active && !showBadge ? <span className="nav-item__pip" /> : null}
               </a>
             );
           })}

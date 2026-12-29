@@ -73,7 +73,10 @@ function detailRows(
         rows.push(
           { label: "Command", value: sudoRecord.command },
           { label: "Executable", value: sudoRecord.execPath },
-          { label: "Arguments", value: sudoRecord.args.join(" ") },
+          {
+            label: "Arguments",
+            value: sudoRecord.args.length > 0 ? sudoRecord.args.join(" ") : "—",
+          },
           { label: "Working directory", value: sudoRecord.cwd },
           { label: "Host", value: sudoRecord.hostId },
           { label: "Caller UID", value: String(sudoRecord.callerUid) },
@@ -170,15 +173,27 @@ export function ApprovalDetailDialog({
    */
   const decidingRef = useRef<"approve" | "deny" | null>(null);
   const noteRef = useRef<HTMLTextAreaElement>(null);
+  /**
+   * Monotonic sequence of detail reads. Every `load` takes the next number and
+   * every await checks it is still current, so a late answer for operation A
+   * can never overwrite operation B's state — nor repaint a closed dialog
+   * (the effect cleanup bumps the sequence on close and on id change).
+   */
+  const requestSeq = useRef(0);
+  /** True once the note textarea took the automatic focus for this opening. */
+  const autoFocusedNote = useRef(false);
 
   const load = useCallback(
     async (id: string, options: { preserveError?: boolean } = {}): Promise<void> => {
+      const seq = ++requestSeq.current;
+      const stale = (): boolean => seq !== requestSeq.current;
       setLoading(true);
       // A conflict refresh keeps its inline message; a plain (re)read clears
       // the previous failure.
       if (options.preserveError !== true) setError(null);
       try {
         const fresh = await getApproval(id);
+        if (stale()) return;
         if (!isOperationSnapshot(fresh)) {
           setError("The server answered with an unexpected operation shape.");
           return;
@@ -189,9 +204,11 @@ export function ApprovalDetailDialog({
         if (fresh.kind === "sudo.exec") {
           try {
             const audit = await listSudoRequests({ requestId: id });
+            if (stale()) return;
             const record = audit.requests[0];
             setSudoRecord(record !== undefined && isSudoRequestRecord(record) ? record : null);
           } catch {
+            if (stale()) return;
             // The argv is a convenience here: the details still render without
             // it, so an audit-read failure must not block the decision.
             setSudoRecord(null);
@@ -200,15 +217,20 @@ export function ApprovalDetailDialog({
           setSudoRecord(null);
         }
       } catch (cause) {
+        if (stale()) return;
         setError(apiErrorMessage(cause, "The operation could not be loaded."));
       } finally {
-        setLoading(false);
+        if (!stale()) setLoading(false);
       }
     },
     [],
   );
 
   useEffect(() => {
+    // Closing or switching the operation invalidates any read in flight, so
+    // its late answer cannot repaint this dialog.
+    requestSeq.current += 1;
+    autoFocusedNote.current = false;
     if (operationId === null) return;
     setSnapshot(null);
     setSudoRecord(null);
@@ -216,6 +238,9 @@ export function ApprovalDetailDialog({
     setDeciding(null);
     decidingRef.current = null;
     void load(operationId);
+    return () => {
+      requestSeq.current += 1;
+    };
   }, [operationId, load]);
 
   const decide = useCallback(
@@ -257,6 +282,17 @@ export function ApprovalDetailDialog({
   const decidable = snapshot !== null && snapshot.status === "waiting_human";
   const rows = snapshot !== null ? detailRows(snapshot, sudoRecord) : [];
 
+  /**
+   * The note textarea mounts only once the snapshot arrives, so DialogShell's
+   * open-time focus cannot reach it. Take the focus when it mounts — once per
+   * opening — instead of leaving the caret on an automatic fallback button.
+   */
+  useEffect(() => {
+    if (!decidable || autoFocusedNote.current) return;
+    autoFocusedNote.current = true;
+    noteRef.current?.focus();
+  }, [decidable]);
+
   return (
     <DialogShell
       open={open}
@@ -266,7 +302,6 @@ export function ApprovalDetailDialog({
       onClose={onClose}
       blocked={deciding !== null}
       error={error}
-      initialFocusRef={noteRef}
       actions={
         <div className="dialog__actions">
           <Button variant="ghost" onClick={onClose} disabled={deciding !== null}>

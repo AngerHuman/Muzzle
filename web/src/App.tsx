@@ -25,7 +25,7 @@ import { LoginPage } from "./pages/LoginPage";
 import { LogsPage } from "./pages/LogsPage";
 import { SecretsPage } from "./pages/SecretsPage";
 import { SourcesPage } from "./pages/SourcesPage";
-import { AdminLiveProvider, useAdminLive } from "./shared/admin-live";
+import { AdminLiveProvider, isPendingApproval, useAdminLive } from "./shared/admin-live";
 import {
   isShellRoute,
   ROUTE_TITLES,
@@ -41,6 +41,9 @@ type AuthState =
   | { status: "checking" }
   | { status: "anonymous" }
   | { status: "authenticated"; user: SessionUser };
+
+/** The most toasts the viewport ever stacks; older ones drop off (PR 4 review). */
+const MAX_TOASTS = 5;
 
 export function App() {
   const theme = useTheme();
@@ -74,10 +77,16 @@ export function App() {
       }, 4_200);
       toastTimers.current.set(id, timer);
 
-      setToasts((current) => [
-        ...current,
-        { id, title, message, tone, ...(action !== undefined ? { action } : {}) },
-      ]);
+      setToasts((current) => {
+        const next = [
+          ...current,
+          { id, title, message, tone, ...(action !== undefined ? { action } : {}) },
+        ];
+        // A burst (many approval requests at once) must not stack unbounded:
+        // keep the newest few. A dropped toast's timer still fires later and
+        // filters an id that is already gone — a harmless no-op.
+        return next.length > MAX_TOASTS ? next.slice(next.length - MAX_TOASTS) : next;
+      });
     },
     [],
   );
@@ -168,6 +177,13 @@ export function App() {
     setMenuOpen(false);
     window.scrollTo(0, 0);
   }, []);
+
+  /**
+   * Stable Review-action target for the approval notifier: an inline arrow
+   * here would change identity every render and re-subscribe the notifier's
+   * socket listener each time (PR 4 review).
+   */
+  const openApprovals = useCallback(() => navigate("/approvals"), [navigate]);
 
   useEffect(() => {
     let cancelled = false;
@@ -339,11 +355,7 @@ export function App() {
           onLogout={() => void handleLogout()}
           onCloseMenu={() => setMenuOpen(false)}
         />
-        <ApprovalLiveNotifier
-          route={shellRoute}
-          notify={addToast}
-          onReview={() => navigate("/approvals")}
-        />
+        <ApprovalLiveNotifier route={shellRoute} notify={addToast} onReview={openApprovals} />
 
         <div className="app-main" inert={menuOpen ? true : undefined}>
           <Topbar
@@ -408,10 +420,12 @@ function ConnectedSidebar(props: React.ComponentProps<typeof Sidebar>) {
 
 /**
  * Live approval notifications (0.10.0 PR 4): a newly created operation that
- * requires a human raises an info toast with a Review action while the
- * operator is on another page. Two filters keep the console quiet: sync
- * `always` operations (`requiresApproval === false`) never toast, and the
- * approvals page itself stays silent — its queue updates live in place.
+ * is waiting for a human raises an info toast with a Review action while the
+ * operator is on another page. Three filters keep the console quiet: sync
+ * `always` operations and events already past `waiting_human` never toast
+ * (the shared `isPendingApproval` predicate), each operation toasts at most
+ * once (a re-delivered event must not stack duplicates), and the approvals
+ * page itself stays silent — its queue updates live in place.
  */
 function ApprovalLiveNotifier({
   route,
@@ -432,14 +446,20 @@ function ApprovalLiveNotifier({
   // navigation never re-subscribes mid-event.
   const routeRef = useRef(route);
   routeRef.current = route;
+  /** operationIds already toasted; a re-delivered created event must not stack. */
+  const toasted = useRef(new Set<string>());
 
   useEffect(() => {
     return live.subscribe((event) => {
       if (event.type !== "operation.created") return;
       const operation = event.operation;
       if (!isAdminOperationProjection(operation)) return;
-      if (operation.requiresApproval !== true) return;
+      if (!isPendingApproval(operation)) return;
       if (routeRef.current === "/approvals") return;
+      if (toasted.current.has(operation.operationId)) return;
+      // Bound the dedup memory: a very long session forgets the oldest ids.
+      if (toasted.current.size >= 256) toasted.current.clear();
+      toasted.current.add(operation.operationId);
       notify("Approval requested", operation.summary, "info", {
         label: "Review",
         onClick: onReview,
