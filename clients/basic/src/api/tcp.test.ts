@@ -82,12 +82,17 @@ class FakeExclaveSession implements ExclaveSession {
   readonly sentEncoded: (Uint8Array | undefined)[] = [];
   currentState: ExclaveSessionState = "ready";
   sudoFlag = true;
+  // The default fake mimics a 0.10 Hub for capability tokens: operations.v1
+  // is advertised (the sudo.request mixed-version guard reads it), while the
+  // operations.* METHOD names stay unadvertised so the local method-gate
+  // tests keep their meaning.
   advertisedCapabilities = [
     "secrets.list",
     "secrets.get",
     "secrets.inject",
     "sudo.request",
     "sudo.report",
+    "operations.v1",
   ];
   advertisedLimits: ExclaveLimits = { maxOpFrameBytes: 131_072, maxConcurrentOps: 4 };
 
@@ -205,6 +210,45 @@ describe("TcpApi sudo ops", () => {
     );
 
     await expect(pending).rejects.toThrow("muzzle: sudo.request returned a malformed result");
+  });
+
+  test("sudoRequest fails fast with hub_upgrade_required against a pre-0.10 Hub", async () => {
+    const session = new FakeExclaveSession();
+    // A pre-0.10 Hub: sudo.request advertised, no operations.v1 token.
+    session.advertisedCapabilities = ["secrets.list", "sudo.request", "sudo.report"];
+    const api = new TcpApi(CONFIG, session);
+
+    await expect(api.sudoRequest(SUDO_PARAMS, "idem-1")).rejects.toThrow(
+      "muzzle: hub_upgrade_required",
+    );
+    await expect(api.sudoRequest(SUDO_PARAMS, "idem-1")).rejects.toThrow("upgrade the Hub first");
+    // Fail fast: no round-trip was made.
+    expect(session.sentOps).toHaveLength(0);
+  });
+
+  test("sudoRequest names the Hub upgrade when the approved answer omits operationId", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.sudoRequest(SUDO_PARAMS, "idem-1");
+    const op = session.lastOp();
+    // The pre-0.10 approved shape: a grant, but no operationId.
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: {
+          status: "approved",
+          requestId: "sr_1",
+          grant: { payloadB64: "grant-payload", sigB64: "grant-sig" },
+          timeoutMs: 30_000,
+          grantExpiresAt: "2026-12-12T00:00:30.000Z",
+        },
+      }),
+    );
+
+    await expect(pending).rejects.toThrow("muzzle: hub_upgrade_required");
+    await expect(pending).rejects.toThrow("no operationId");
   });
 
   test("sudoEnabled mirrors the session's READY flag", () => {

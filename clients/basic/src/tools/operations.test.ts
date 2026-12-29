@@ -335,6 +335,28 @@ describe("wait_for_operation", () => {
     expect(result.code).toBe("operation_terminal");
     expect(result.operationStatus).toBe("expired");
     expect(result.errorCode).toBe("operation_expired");
+    // The missed claim names the wait window and the remediation (never
+    // approved: no decidedAt on the snapshot).
+    expect(result.message).toContain("expired while waiting for a human decision");
+    expect(result.message).toContain("Retry the original request");
+  });
+
+  test("an approved-then-unclaimed operation names the 60 s claim window in the message", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () =>
+        snapshot({
+          status: "expired",
+          errorCode: "operation_expired",
+          decidedAt: "2026-01-01T00:01:00.000Z",
+          decisionActor: "Ops",
+        }),
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.code).toBe("operation_terminal");
+    expect(result.operationStatus).toBe("expired");
+    expect(result.message).toContain("60 s claim window after approval");
+    expect(result.message).toContain("Retry the original request");
   });
 
   test("a claim domain error maps to its structured answer and is NOT retried", async () => {

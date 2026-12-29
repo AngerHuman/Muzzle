@@ -918,7 +918,10 @@ and record the fill. A post-consume failure never reverts `consumed`. The
 claim result is value-free (`{kind: "secret.browser", operationId, filled,
 status, challenge?}`); the Hub claim deadline signal threads through all
 three I/O hops. Clients wait through `wait_for_operation`, whose registered
-`secret.browser` continuation returns the same value-free shape.
+`secret.browser` continuation returns the same value-free shape. The
+operations plane contract behind this flow (state machine, two-phase claim,
+wire ops) is [operations.md](operations.md); the policy decision is
+[capability.md](capability.md).
 
 ## MCP tools (clients/basic)
 

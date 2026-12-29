@@ -389,7 +389,11 @@ function sudoRequestDetails(ctx: SudoExecContext): Record<string, unknown> {
  *   only the wire response. `operation.created` AND `operation.updated` are
  *   emitted after the commit so the console's live view refreshes. A same-key
  *   replay after `consumed` answers `operation_already_consumed` from the
- *   operations idempotency matrix — never a re-mint.
+ *   operations idempotency matrix — never a re-mint; a same-key replay of an
+ *   operation still ACTIVE under a previous `approve` decision (waiting_human
+ *   or ready) answers the waiting branch with the row's current expiry and
+ *   summary, driving the client to `operations.wait` / `operations.claim`
+ *   instead of a `grant_not_minted` server_error.
  * - `require_approval` (policy `approve`) — the approval-gated path: old
  *   clients (HELLO capabilities without `operations.v1`) are refused FIRST
  *   with `approval_required_upgrade_client` (fail closed — they could never
@@ -574,6 +578,32 @@ export async function handleSudoRequest(
       insertSudoExecution(deps.db, newExecutionRow(row.id, ctx, grant.jti, grant.grantExpiresAt));
     },
   });
+  const operation = outcome.operation;
+  if (!outcome.created) {
+    // Idempotent replay of an ACTIVE operation created under a different
+    // policy decision (e.g. born `waiting_human` under `approve`, the policy
+    // meanwhile flipped to `always`): `afterInsert` never ran, so no grant
+    // exists here — and an approval-gated grant is minted only at
+    // `operations.claim` anyway. Answer the same waiting branch the
+    // require_approval path gives, with the row's CURRENT expiry and
+    // summary: a `waiting_human` row keeps the client waiting, a `ready`
+    // row drives it straight to `operations.claim`, where the grant is
+    // minted under the claim-time TOCTOU re-checks. Terminal rows never
+    // reach here — createOperation answered `operation_already_consumed` /
+    // `operation_already_terminal`, never a re-mint.
+    if (operation.expires_at === null) {
+      throw new SudoError("server_error", "The existing operation carries no expiry.", {
+        reason: "operation_expiry_missing",
+        operationId: operation.id,
+      });
+    }
+    return {
+      status: "waiting_human",
+      operationId: operation.id,
+      expiresAt: operation.expires_at,
+      summary: operation.summary,
+    };
+  }
   const grant = minted.grant;
   if (grant === null) {
     // Unreachable: a successful createOperation ran afterInsert exactly once.
@@ -581,13 +611,10 @@ export async function handleSudoRequest(
       reason: "grant_not_minted",
     });
   }
-  const operation = outcome.operation;
-  if (outcome.created) {
-    // Both events fire AFTER the creation transaction committed: the console
-    // re-reads over REST, and the live LogsPage refresh needs the pair.
-    emitOperationCreated(deps.operations, operation);
-    emitOperationUpdated(deps.operations, operation);
-  }
+  // Both events fire AFTER the creation transaction committed: the console
+  // re-reads over REST, and the live LogsPage refresh needs the pair.
+  emitOperationCreated(deps.operations, operation);
+  emitOperationUpdated(deps.operations, operation);
   // The mint is the security-relevant event of this feature: one structured
   // line per grant (never the grant material itself).
   warnSudo("grant minted", {

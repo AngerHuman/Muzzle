@@ -363,6 +363,14 @@ export function ApprovalDetailDialog({
             ) : null}
           </div>
 
+          {snapshot.status === "expired" ? (
+            <p className="field__hint">
+              This operation expired before the exclave claimed it — the claim window after approval
+              is 60 s, and an unapproved request expires with its wait window. No grant or value was
+              minted; ask the agent to send a fresh request.
+            </p>
+          ) : null}
+
           {rows.length > 0 ? (
             <div className="detail-meta">
               {rows.map((row) => (

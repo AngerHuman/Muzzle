@@ -76,6 +76,15 @@ function preferOperation(
  * monotonic sequence, so a slow earlier read or a stale pending snapshot can
  * never overwrite fresher rows — including ones that arrived over the socket
  * mid-read — and a snapshot after a reconnect triggers a reconciling read.
+ *
+ * Pagination: each tab keeps its own opaque `nextBefore` cursor (the pending
+ * tab pages the status-filtered read, History the unfiltered one). Load older
+ * fetches the next page under that cursor and merges it into the same map —
+ * keyset paging on `(created_at, id)` means live socket rows (always newer)
+ * never disturb an older page, and the merge keeps the freshest state of any
+ * row both sources carry. A full read (refresh, reconnect, post-decide)
+ * resets both cursors to the fresh first page and retires any in-flight
+ * older-page read.
  */
 export function ApprovalsPage({ notify }: { notify: Notify }) {
   const live = useAdminLive();
@@ -89,17 +98,38 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   /** Ticking clock for the countdown column. */
   const [now, setNow] = useState(() => Date.now());
+  /** True while a Load older page read is in flight (the table keeps its rows). */
+  const [paging, setPaging] = useState(false);
+  /**
+   * The opaque `nextBefore` cursor of each tab's last read page; `null` means
+   * the list ends there (no Load older button). Reset by every full read.
+   */
+  const [cursors, setCursors] = useState<{ pending: string | null; history: string | null }>({
+    pending: null,
+    history: null,
+  });
   /**
    * Monotonic read sequence: a slower, earlier load must never overwrite a
    * newer one (PR 4 review). Every load takes the next number and only the
    * current number may paint.
    */
   const loadSeq = useRef(0);
+  /**
+   * The older-page read sequence: a full read retires any in-flight Load
+   * older (it re-reads the first pages and resets the cursors), and only the
+   * newest older-page read may paint.
+   */
+  const olderSeq = useRef(0);
   /** True once the first read settled; snapshots after that mean reconnect. */
   const loadedOnce = useRef(false);
 
   const load = useCallback(async (): Promise<boolean> => {
     const seq = ++loadSeq.current;
+    // A full read re-reads the first pages and resets the cursors, so it
+    // retires any in-flight older-page read (which must not paint or advance
+    // a cursor over the fresher baseline).
+    olderSeq.current += 1;
+    setPaging(false);
     setLoading(true);
     try {
       // Two reads: the pending queue under its status filter (so pending
@@ -131,6 +161,8 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
         }
         return next;
       });
+      // The fresh first pages own the cursors again.
+      setCursors({ pending: pending.nextBefore, history: all.nextBefore });
       loadedOnce.current = true;
       setError(null);
       setNotice(null);
@@ -143,6 +175,45 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
       if (seq === loadSeq.current) setLoading(false);
     }
   }, []);
+
+  /**
+   * Load older: the next page under the current tab's cursor, merged into
+   * the same live map. Keyset paging on `(created_at, id)` keeps the cursor
+   * stable against live socket rows (always newer), and the preferOperation
+   * merge keeps the freshest state of any row both the page and the socket
+   * carry — a socket update that lands mid-read is never overwritten.
+   */
+  const loadOlder = useCallback(async (): Promise<void> => {
+    const key = tab === "pending" ? "pending" : "history";
+    const cursor = cursors[key];
+    if (cursor === null) return;
+    const seq = ++olderSeq.current;
+    setPaging(true);
+    try {
+      const page =
+        tab === "pending"
+          ? await listApprovals({ status: "waiting_human", before: cursor })
+          : await listApprovals({ before: cursor });
+      if (seq !== olderSeq.current) return;
+      setRows((current) => {
+        const next = new Map(current ?? []);
+        for (const operation of page.approvals) {
+          if (!isAdminOperationProjection(operation)) continue;
+          const existing = next.get(operation.operationId);
+          if (existing === undefined || preferOperation(operation, existing)) {
+            next.set(operation.operationId, operation);
+          }
+        }
+        return next;
+      });
+      setCursors((current) => ({ ...current, [key]: page.nextBefore }));
+    } catch (cause) {
+      if (seq !== olderSeq.current) return;
+      setError(apiErrorMessage(cause, "Older approvals could not be loaded."));
+    } finally {
+      if (seq === olderSeq.current) setPaging(false);
+    }
+  }, [tab, cursors]);
 
   useEffect(() => {
     void load();
@@ -358,6 +429,19 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
               empty={error === null ? empty : null}
               onRowActivate={(operation) => setSelectedId(operation.operationId)}
             />
+            {cursors[tab] !== null ? (
+              <div className="data-foot">
+                <Button
+                  variant="quiet"
+                  size="small"
+                  icon="chevron-down"
+                  loading={paging}
+                  onClick={() => void loadOlder()}
+                >
+                  {paging ? "Loading…" : "Load older"}
+                </Button>
+              </div>
+            ) : null}
           </>
         )}
       </Panel>

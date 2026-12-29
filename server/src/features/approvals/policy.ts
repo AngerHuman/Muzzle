@@ -34,7 +34,7 @@ export interface CapabilityPolicyContext {
   details?: Record<string, unknown>;
 }
 
-/** The evaluation outcome (the capability.md contract). */
+/** The evaluation outcome (the docs/design/capability.md contract). */
 export type PolicyDecision =
   | { decision: "allow"; policyMeta?: Record<string, unknown> }
   | { decision: "deny"; code: string; message: string; policyMeta?: Record<string, unknown> }
