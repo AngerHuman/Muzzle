@@ -268,6 +268,32 @@ describe("inject_secret approval flow (0.10.0 PR 2)", () => {
     expect(pendingInjectContinuations.has(OPERATION_ID)).toBe(false);
   });
 
+  test("a claim domain error drops the continuation context (review S4)", async () => {
+    // Ready inside the inline window, but the claim loses the one-shot race
+    // (already consumed): the context must not linger as a dead map entry.
+    const { api, calls } = makeFakeApi({
+      injectResult: WAITING_RESULT,
+      waitBehavior: () => snapshot({ status: "ready", kind: "secret.inject" }),
+      claimBehavior: () => {
+        throw new ApiOpError(
+          "operation_already_consumed",
+          "muzzle: operation_already_consumed: Operation was already consumed.",
+          { operationId: OPERATION_ID, status: "consumed" },
+        );
+      },
+    });
+    const tool = new InjectSecretTool(api, { inlineWaitMs: 2_000 });
+
+    const result = (await tool.execute(INJECT_INPUT)) as Record<string, unknown>;
+
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_already_consumed");
+    expect(calls.claim).toBe(1);
+    // No dead entry: the operation will never be claimed through this path.
+    expect(pendingInjectContinuations.has(OPERATION_ID)).toBe(false);
+    expect(pendingInjectContinuations.size).toBe(0);
+  });
+
   test("continuation_lost fails closed WITHOUT claiming (wait_for_operation ready path)", async () => {
     // The client restarted (or the entry was evicted): the map is empty.
     const { api, calls } = makeFakeApi({

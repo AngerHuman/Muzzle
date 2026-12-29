@@ -86,12 +86,16 @@ export class CancelOperationInputDto extends Validator {
 export interface OperationContinuationContext {
   operationId: string;
   snapshot: OperationSnapshot;
+  /** The tool call's AbortSignal (MCP cancellation), when one was provided. */
+  signal?: AbortSignal;
 }
 
 /** What a continuation sees after the claim. */
 export interface OperationClaimContext {
   operationId: string;
   claim: OperationClaimResult;
+  /** The tool call's AbortSignal (MCP cancellation), when one was provided. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -104,8 +108,12 @@ export interface OperationClaimContext {
  * - `beforeClaim` runs BEFORE `operations.claim`; throwing fails the tool
  *   call closed pre-claim (e.g. `continuation_lost` when the local
  *   continuation state is gone after a client restart).
- * - `afterClaim` runs AFTER the successful claim; its result rides in the
- *   tool answer next to the claim.
+ * - `afterClaim` runs AFTER the successful claim and MUST produce the
+ *   sanitized tool answer. The raw claim NEVER rides an MCP tool result
+ *   (0.10.0 PR 2 review B1): it carries secret values / the signed grant
+ *   envelope for the capability kinds, so a continuation without
+ *   `afterClaim` fails closed WITHOUT claiming — the one-shot operation is
+ *   not burned and no raw artifact can leak to the agent.
  */
 export interface OperationContinuation {
   readonly kind: string;
@@ -161,13 +169,16 @@ export interface OperationErrorResult {
   details?: unknown;
 }
 
-/** The claimed answer: the claim result plus the continuation's outcome. */
+/**
+ * The claimed answer: the continuation's SANITIZED outcome only. The raw
+ * claim (secret values, the signed grant envelope) never rides an MCP tool
+ * result (0.10.0 PR 2 review B1) — the continuation consumes it internally.
+ */
 export interface ClaimedOperationResult {
   status: "consumed";
   operationId: string;
   kind: string;
-  claim: OperationClaimResult;
-  continuation?: unknown;
+  continuation: unknown;
 }
 
 const WAIT_HINT = "Call wait_for_operation again with the same operationId to keep waiting.";
@@ -501,7 +512,7 @@ export class WaitForOperationTool extends Tool {
         continue; // still active: loop until the budget elapses
       }
       if (snapshot.status === "ready") {
-        return await this.claimReady(snapshot);
+        return await this.claimReady(snapshot, signal);
       }
       if (snapshot.status === "consumed") {
         return operationConsumedResult(snapshot);
@@ -525,7 +536,7 @@ export class WaitForOperationTool extends Tool {
     if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
       return waitingResult(snapshot);
     }
-    if (snapshot.status === "ready") return await this.claimReady(snapshot);
+    if (snapshot.status === "ready") return await this.claimReady(snapshot, signal);
     if (snapshot.status === "consumed") return operationConsumedResult(snapshot);
     return operationTerminalResult(snapshot);
   }
@@ -550,9 +561,14 @@ export class WaitForOperationTool extends Tool {
 
   /**
    * The ready branch: continuation gate (fail closed pre-claim), the one-shot
-   * claim (never auto-retried), then the continuation's afterClaim.
+   * claim (never auto-retried), then the continuation's afterClaim. The raw
+   * claim NEVER rides the tool result (review B1): the continuation consumes
+   * it and its sanitized outcome is the answer. A continuation without
+   * `afterClaim` cannot sanitize the claim, so it fails closed WITHOUT
+   * claiming — no secret value or signed grant can ever reach the agent
+   * through this tool.
    */
-  private async claimReady(snapshot: OperationSnapshot): Promise<unknown> {
+  private async claimReady(snapshot: OperationSnapshot, signal?: AbortSignal): Promise<unknown> {
     const continuation = this.continuations.resolve(snapshot.kind);
     if (continuation === undefined) {
       // Fail closed WITHOUT claiming: the one-shot operation is not burned,
@@ -568,10 +584,30 @@ export class WaitForOperationTool extends Tool {
           "the operation was NOT claimed. Register an adapter or cancel the operation.",
       } satisfies OperationErrorResult;
     }
+    if (continuation.afterClaim === undefined) {
+      // Fail closed WITHOUT claiming: the raw claim carries secret values or
+      // the signed grant envelope for the capability kinds, and a
+      // continuation that cannot produce a sanitized answer must not burn
+      // the one-shot operation or hand the raw artifact to the agent.
+      return {
+        status: "error",
+        code: "operation_unsupported",
+        operationId: snapshot.operationId,
+        kind: snapshot.kind,
+        operationStatus: snapshot.status,
+        message:
+          `The continuation for operation kind "${snapshot.kind}" has no afterClaim hook; ` +
+          "the operation was NOT claimed (the raw claim never rides a tool result).",
+      } satisfies OperationErrorResult;
+    }
 
     if (continuation.beforeClaim !== undefined) {
       try {
-        await continuation.beforeClaim({ operationId: snapshot.operationId, snapshot });
+        await continuation.beforeClaim({
+          operationId: snapshot.operationId,
+          snapshot,
+          ...(signal !== undefined ? { signal } : {}),
+        });
       } catch (error) {
         // Pre-claim failure (e.g. continuation_lost after a client restart):
         // fail closed WITHOUT calling operations.claim.
@@ -598,16 +634,18 @@ export class WaitForOperationTool extends Tool {
       return mapOpError(error, snapshot.operationId);
     }
 
-    const continuationResult =
-      continuation.afterClaim !== undefined
-        ? await continuation.afterClaim({ operationId: snapshot.operationId, claim })
-        : undefined;
+    // The continuation consumes the raw claim internally; only its sanitized
+    // outcome rides the tool result (review B1).
+    const continuationResult = await continuation.afterClaim({
+      operationId: snapshot.operationId,
+      claim,
+      ...(signal !== undefined ? { signal } : {}),
+    });
     return {
       status: "consumed",
       operationId: snapshot.operationId,
       kind: claim.kind,
-      claim,
-      ...(continuationResult !== undefined ? { continuation: continuationResult } : {}),
+      continuation: continuationResult,
     } satisfies ClaimedOperationResult;
   }
 }

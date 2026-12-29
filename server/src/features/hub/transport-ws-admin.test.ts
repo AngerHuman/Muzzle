@@ -8,11 +8,13 @@ import { AdminWsTransport } from "./transport-ws-admin";
 import type { SocketData } from "./types";
 
 /**
- * The admin WS transport's strict CSWSH guard (0.10.0 PR 2, final review C2),
- * driven directly against `AdminWsTransport.upgrade` with a fake Bun server:
- * a cookie-authenticated upgrade (cookie header, no Authorization header)
- * must prove a non-empty same-origin Origin BEFORE the socket is hijacked;
- * Bearer/Basic tool upgrades carry no cookie and skip the check.
+ * The admin WS transport's strict CSWSH guard (0.10.0 PR 2, final review C2 /
+ * PR 2 review B2), driven directly against `AdminWsTransport.upgrade` with a
+ * fake Bun server: ANY upgrade carrying a cookie header must prove a
+ * non-empty same-origin Origin BEFORE the socket is hijacked — credentials
+ * are read cookie-first, so a cookie rides the ambient browser identity even
+ * when an Authorization header is also present. Cookie-less Bearer/Basic tool
+ * upgrades skip the check.
  */
 
 const noopNotifications: AdminNotifications = {
@@ -124,12 +126,57 @@ describe("admin WS transport: CSWSH guard", () => {
     expect(harness.upgraded).toBe(true);
   });
 
-  test("a request carrying both a cookie and an Authorization header reads as a tool call", async () => {
+  test("a cookie plus a dummy Authorization header without an Origin is refused 403 (review B2)", async () => {
+    // Credentials are read cookie-first: the request authenticates via the
+    // ambient cookie, so the Origin guard must fire even though an
+    // Authorization header is present.
     const harness = await makeHarness();
     const response = await harness.transport.upgrade(
       upgradeRequest({
         ...cookieAuth(harness.token),
+        authorization: "Bearer dummy-tool-token",
+      }),
+      harness.server,
+    );
+    expect(response?.status).toBe(403);
+    expect(await response?.json()).toEqual({ error: "Cross-site request blocked." });
+    expect(harness.upgraded).toBe(false);
+  });
+
+  test("a cookie plus a dummy Authorization header with a cross Origin is refused 403 (review B2)", async () => {
+    const harness = await makeHarness();
+    const response = await harness.transport.upgrade(
+      upgradeRequest({
+        ...cookieAuth(harness.token),
+        authorization: "Bearer dummy-tool-token",
+        origin: "https://evil.example",
+      }),
+      harness.server,
+    );
+    expect(response?.status).toBe(403);
+    expect(harness.upgraded).toBe(false);
+  });
+
+  test("a cookie plus a dummy Authorization header with a same-origin Origin upgrades (review B2)", async () => {
+    const harness = await makeHarness();
+    const response = await harness.transport.upgrade(
+      upgradeRequest({
+        ...cookieAuth(harness.token),
+        authorization: "Bearer dummy-tool-token",
+        origin: "http://muzzle.test",
+      }),
+      harness.server,
+    );
+    expect(response).toBeUndefined();
+    expect(harness.upgraded).toBe(true);
+  });
+
+  test("a cookie-less Bearer upgrade with a cross Origin still upgrades (tools unaffected)", async () => {
+    const harness = await makeHarness();
+    const response = await harness.transport.upgrade(
+      upgradeRequest({
         authorization: `Bearer ${harness.token}`,
+        origin: "https://evil.example",
       }),
       harness.server,
     );

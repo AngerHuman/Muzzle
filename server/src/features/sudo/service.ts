@@ -336,7 +336,7 @@ function mintGrant(
 // --- the operation metadata -----------------------------------------------------------------
 
 /** The stateless 0.10.0 policy evaluator (no scoring; see features/approvals). */
-const POLICY_EVALUATOR = new StaticCapabilityPolicyEvaluator();
+const STATIC_POLICY_EVALUATOR = new StaticCapabilityPolicyEvaluator();
 
 /**
  * The human summary of one sudo request, bounded to the operations summary
@@ -484,7 +484,10 @@ export async function handleSudoRequest(
   const summary = sudoRequestSummary(ctx);
   const details = sudoRequestDetails(ctx);
 
-  const decision = POLICY_EVALUATOR.evaluate({
+  // The evaluator is injected (PR 2 review nit) so a future risk-scoring
+  // evaluator replaces the static one at the composition root; deps that
+  // omit it (tests) fall back to the static 0.10.0 evaluator.
+  const decision = (deps.policyEvaluator ?? STATIC_POLICY_EVALUATOR).evaluate({
     kind: "sudo.exec",
     exclaveId,
     sudoPolicy: gateState.policy,
@@ -516,6 +519,7 @@ export async function handleSudoRequest(
       requestPayload,
       summary: decision.summary,
       details: decision.details,
+      policyMeta: decision.policyMeta ?? null,
       afterInsert: (row) => {
         // The execution context is born with the operation, in the same
         // transaction; the grant telemetry stays null until the claim mint.
@@ -563,6 +567,7 @@ export async function handleSudoRequest(
     requestPayload,
     summary,
     details,
+    policyMeta: decision.policyMeta ?? null,
     afterInsert: (row) => {
       const grant = mintGrant(deps, row.id, exclaveId, ctx);
       minted.grant = grant;

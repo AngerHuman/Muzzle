@@ -4,6 +4,8 @@ import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
   dispatchOpFrame,
+  OpsIdempotencyKeyError,
+  readOpIdempotencyKey,
   sendOpsError,
   sendOpsOk,
 } from "../../core/ops";
@@ -84,21 +86,21 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
   const methods: Record<SudoMethod, SudoMethodHandler> = {
     "sudo.request": async (conn, opId, params, payload) => {
       const validated = validateSudoRequestParams(params);
-      const rawIdempotencyKey = payload.idempotencyKey;
-      // An empty or whitespace-only key is no key at all: `""` must not
-      // become the replay bucket every keyless request of an exclave
-      // would share. A present key is bounded like `requestId` — it is
-      // written into an indexed column and kept for the retention
-      // window, so an unbounded one is a storage DoS.
-      let idempotencyKey: string | null = null;
-      if (typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim() !== "") {
-        if (rawIdempotencyKey.length > SUDO_REQUEST_LIMITS.maxRequestIdLength) {
-          return sendOpsError(conn, opId, "bad_request", "Idempotency key is too long.", {
+      // The optional frame idempotencyKey is read through the shared
+      // @muzzle/validator DTO (core/ops readOpIdempotencyKey — AGENTS.md;
+      // PR 2 review S5): absent/blank reads as no key, a malformed or
+      // over-long key answers bad_request.
+      let idempotencyKey: string | null;
+      try {
+        idempotencyKey = readOpIdempotencyKey(payload);
+      } catch (error) {
+        if (error instanceof OpsIdempotencyKeyError) {
+          return sendOpsError(conn, opId, "bad_request", error.message, {
             reason: "idempotencyKey",
             maxLength: SUDO_REQUEST_LIMITS.maxRequestIdLength,
           });
         }
-        idempotencyKey = rawIdempotencyKey;
+        throw error;
       }
       const result = await handleSudoRequest(
         deps,

@@ -3,6 +3,7 @@ import type { AdminEvent, ExclaveRecord, SudoPolicy, SudoRequestRecord } from "@
 import type { OperationStatus } from "@muzzle/protocol/operations";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveEventPort } from "../../core/ops";
+import type { CapabilityPolicyEvaluator } from "../approvals";
 import type { OperationsServiceDeps } from "../operations";
 import type { ExecdDistribution } from "./execd-dist";
 import type { SudoGrantSigner } from "./signing";
@@ -190,6 +191,13 @@ export interface SudoServiceDeps {
   adminEvents: { broadcast(event: AdminEvent): void };
   /** The unified operations service deps (0.10.0 PR 2). */
   operations: OperationsServiceDeps;
+  /**
+   * The capability policy evaluator (0.10.0 PR 2 review nit): injected so a
+   * future risk-scoring evaluator replaces the static one at the composition
+   * root without touching the sudo feature. Tests may omit it — the service
+   * falls back to the static 0.10.0 evaluator.
+   */
+  policyEvaluator?: CapabilityPolicyEvaluator;
   /**
    * The execd distribution, needed only by the one-shot mint
    * (`sudo.execdDownloadToken`); optional so non-minting tests can omit it.

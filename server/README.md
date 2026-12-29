@@ -338,7 +338,10 @@ budget → `429` **before** upgrade. On `open`, the server sends `snapshot`
 `exclave.created|connected|disconnected|deleted|revoked|updated`,
 `session.conflict {exclave, remoteAddr, occurredAt}`,
 `secret.created|updated|deleted`, `source.created|updated|deleted|synced`,
-`sudo.resolved {id, status}` (minimal nudge), and `logs.entry` (matching
+`operation.created` / `operation.updated` (0.10.0 — bounded value-free
+projection of the unified operations plane; replaces the retired
+`sudo.resolved` nudge; the snapshot also carries `pendingApprovals`), and
+`logs.entry` (matching
 filters only). Events larger than 64 KiB are logged and dropped by
 `AdminBus.broadcast` (the console re-fetches over REST).
 
@@ -402,9 +405,12 @@ closes with `4410 superseded` and the new one is admitted.
 `packages/protocol/src/vocabulary.ts` — the single source of truth read by the
 gateway's capability descriptor, the ops log and the console's method filter:
 `secrets.list {limit?, offset?}`, `secrets.get {key, field?}`,
-`secrets.inject {key, env, command, args?}`, `sudo.request`, `sudo.status`,
+`secrets.inject {key, env, command, args?}`, `sudo.request`,
 `sudo.report`, `sudo.execdDownloadToken` (the installer's one-shot mint over
-the ephemeral pre-HELLO path), `update.check` / `update.fetch` (self-update,
+the ephemeral pre-HELLO path), `operations.get` / `operations.wait` /
+`operations.claim` / `operations.cancel` (0.10.0 — the unified async-operation
+plane; `sudo.status` is retired, the operation lifecycle is read through
+these), `update.check` / `update.fetch` (self-update,
 docs/design/self-update.md), and the browser feature's `browser.open` /
 `browser.navigate` / `browser.reload` (0.9.19 — `page.reload` of the current
 HTTPS document, no `url` input) / `browser.snapshot` / `browser.act`

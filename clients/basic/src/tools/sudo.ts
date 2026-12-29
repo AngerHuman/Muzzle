@@ -246,25 +246,92 @@ export class SudoExecTool extends Tool {
    * The `sudo.exec` continuation registered in the OperationContinuationRegistry
    * (0.10.0 PR 2): the `wait_for_operation` ready path claims the operation and
    * runs the command through this adapter. `beforeClaim` fails closed when the
-   * gate is closed (the one-shot operation is NOT burned); `afterClaim` execs
-   * via execd with the freshly minted grant and reports the outcome — the
-   * grant itself never rides an MCP tool result.
+   * gate is closed (the one-shot operation is NOT burned) and captures the
+   * revoke epoch for THIS operation; `afterClaim` re-checks that epoch before
+   * the exec — a `sudo.revoke` processed while the claim was in flight still
+   * refuses the run (H1, Race B) — then execs via execd with the freshly
+   * minted grant and reports the outcome. The grant itself never rides an MCP
+   * tool result (review B1).
    */
   readonly continuation: OperationContinuation = {
     kind: "sudo.exec",
-    beforeClaim: async () => {
+    beforeClaim: async (ctx) => {
       if (!this.api.sudoEnabled()) {
         throw new OperationContinuationError(
           "sudo_disabled",
           "muzzle: sudo_disabled: sudo is not enabled for this exclave",
         );
       }
+      // Capture the revoke epoch keyed by operationId: the re-check in
+      // afterClaim refuses the exec when a revoke landed in between.
+      this.rememberClaimEpoch(ctx.operationId);
     },
     afterClaim: async (ctx) => {
+      const epochBefore = this.forgetClaimEpoch(ctx.operationId);
       const claim = readSudoExecClaim(ctx.claim);
-      return await this.execGrantedAndReport(claim.requestId, claim.grant, claim.timeoutMs);
+      // The final fail-closed gate (H1, Race B): the approval is only as good
+      // as the revoke epoch it was claimed in. A revoke (or an MCP cancel)
+      // that landed during the claim refuses the exec; the grant never
+      // reaches the executor.
+      if (epochBefore === undefined || this.revokeEpoch !== epochBefore) {
+        // The grant was minted but never executed: report the terminal
+        // outcome so the Hub row does not keep a live-looking grant, then
+        // fail closed.
+        this.trackReport({
+          requestId: claim.requestId,
+          jti: grantJti(claim.grant),
+          exitCode: null,
+          signal: null,
+          durationMs: 0,
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          truncated: false,
+          outputSha256: null,
+        });
+        throw new OperationContinuationError(
+          "sudo_revoked",
+          "muzzle: sudo_denied: access revoked before the command started",
+        );
+      }
+      if (ctx.signal?.aborted === true) {
+        throw new OperationContinuationError(
+          "sudo_aborted",
+          "muzzle: sudo_denied: cancelled before execution",
+        );
+      }
+      return await this.execGrantedAndReport(
+        claim.requestId,
+        claim.grant,
+        claim.timeoutMs,
+        ctx.signal,
+      );
     },
   };
+
+  /**
+   * The revoke epochs captured by `beforeClaim`, keyed by operationId
+   * (bounded, FIFO eviction: an evicted operation fails closed in
+   * `afterClaim` rather than exec'ing on a stale epoch).
+   */
+  private readonly claimEpochs = new Map<string, number>();
+
+  /** Caps the in-flight claim epochs so abandoned claims cannot grow it. */
+  private static readonly MAX_CLAIM_EPOCHS = 100;
+
+  private rememberClaimEpoch(operationId: string): void {
+    if (this.claimEpochs.size >= SudoExecTool.MAX_CLAIM_EPOCHS) {
+      const oldest = this.claimEpochs.keys().next().value;
+      if (oldest !== undefined) this.claimEpochs.delete(oldest);
+    }
+    this.claimEpochs.set(operationId, this.revokeEpoch);
+  }
+
+  /** Reads and drops one operation's captured epoch (undefined when absent). */
+  private forgetClaimEpoch(operationId: string): number | undefined {
+    const epoch = this.claimEpochs.get(operationId);
+    this.claimEpochs.delete(operationId);
+    return epoch;
+  }
 
   /** Fires one `sudo.report` and tracks it until it settles (F29). */
   private trackReport(params: SudoReportParams): void {

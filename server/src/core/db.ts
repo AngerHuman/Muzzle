@@ -814,8 +814,10 @@ function migrateExclavesPostureColumns(db: Database): void {
  * `sudo_enabled` (fail-closed 0), `sudo_policy` (`always`), `sudo_allowed_bins`
  * (deny-all `[]`) and `sudo_lease_expires_at` (null unless a lease policy).
  * Defaults match the fresh-table DDL, so a migrated exclave gates exactly like
- * a new one until an operator opens it. `sudo_requests` is a fresh table and
- * needs no migration.
+ * a new one until an operator opens it. The sudo audit projection
+ * (`sudo_executions`, 0.10.0 PR 2) is created by the fresh SCHEMA; the legacy
+ * `sudo_requests` table is moved into `operations` + `sudo_executions` and
+ * dropped by `migrateLegacySudoRequests` (sqlite_master-guarded).
  */
 function migrateExclavesSudoColumns(db: Database): void {
   if (!tableNames(db).has("exclaves")) return;

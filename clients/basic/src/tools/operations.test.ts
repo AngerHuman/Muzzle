@@ -199,9 +199,86 @@ describe("wait_for_operation", () => {
     expect(result.operationId).toBe(OPERATION_ID);
     expect(calls).toEqual(["beforeClaim", "afterClaim"]);
     expect(fake.claimCalls).toBe(1);
-    const claim = result.claim as Record<string, unknown>;
-    expect(claim.artifact).toBe("fake-artifact");
+    // Review B1: the RAW claim never rides the MCP tool result — only the
+    // continuation's sanitized outcome does.
+    expect(result.claim).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain("fake-artifact");
     expect(result.continuation).toEqual({ spawned: true, claimKind: "sudo.exec" });
+  });
+
+  test("a continuation without afterClaim fails closed WITHOUT claiming (review B1)", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot({ status: "ready" }) });
+    const registry = new OperationContinuationRegistry();
+    // A beforeClaim-only continuation cannot sanitize the raw claim (secret
+    // values / the signed grant envelope), so the one-shot operation must
+    // not be burned and no raw artifact may reach the agent.
+    registry.register({
+      kind: "secret.inject",
+      async beforeClaim() {},
+    });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_unsupported");
+    expect(fake.claimCalls).toBe(0);
+    expect(JSON.stringify(result)).not.toContain("fake-artifact");
+  });
+
+  test("secret.inject continuation: no raw claim values or sensitiveFields leak (review B1)", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "ready", kind: "secret.inject" }),
+      claimBehavior: () => ({
+        operationId: OPERATION_ID,
+        kind: "secret.inject",
+        values: { password: "s3cr3t-value", username: "operator" },
+        sensitiveFields: ["password"],
+      }),
+    });
+    const registry = new OperationContinuationRegistry();
+    registry.register({
+      kind: "secret.inject",
+      afterClaim: () => ({ exitCode: 0, stdout: "done", stderr: "" }),
+    });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("consumed");
+    expect(fake.claimCalls).toBe(1);
+    // The revealed values and the raw claim must not appear anywhere in the
+    // MCP tool result.
+    expect(result.claim).toBeUndefined();
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("s3cr3t-value");
+    expect(serialized).not.toContain("sensitiveFields");
+    expect(serialized).not.toContain("password");
+    expect(result.continuation).toEqual({ exitCode: 0, stdout: "done", stderr: "" });
+  });
+
+  test("sudo.exec continuation: no signed grant envelope leaks (review B1)", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "ready", kind: "sudo.exec" }),
+      claimBehavior: () => ({
+        operationId: OPERATION_ID,
+        kind: "sudo.exec",
+        requestId: OPERATION_ID,
+        grant: { payloadB64: "R1JBTlQtUEFZTE9BRA", sigB64: "U0lHLUJZNARQ" },
+        timeoutMs: 10_000,
+        grantExpiresAt: "2026-01-01T00:01:00.000Z",
+      }),
+    });
+    const registry = new OperationContinuationRegistry();
+    registry.register({
+      kind: "sudo.exec",
+      afterClaim: () => ({ exitCode: 0, stdout: "Linux" }),
+    });
+    const tool = new WaitForOperationTool(fake.api, registry);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("consumed");
+    expect(result.claim).toBeUndefined();
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("R1JBTlQtUEFZTE9BRA");
+    expect(serialized).not.toContain("U0lHLUJZNARQ");
+    expect(serialized).not.toContain("grant");
+    expect(result.continuation).toEqual({ exitCode: 0, stdout: "Linux" });
   });
 
   test("a throwing beforeClaim (continuation_lost) fails closed pre-claim", async () => {
@@ -215,6 +292,7 @@ describe("wait_for_operation", () => {
           "local continuation state is gone after a client restart",
         );
       },
+      afterClaim: () => "unreached",
     });
     const tool = new WaitForOperationTool(fake.api, registry);
     const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
@@ -271,7 +349,7 @@ describe("wait_for_operation", () => {
       },
     });
     const registry = new OperationContinuationRegistry();
-    registry.register({ kind: "sudo.exec" });
+    registry.register({ kind: "sudo.exec", afterClaim: () => "unreached" });
     const tool = new WaitForOperationTool(fake.api, registry);
     const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
     expect(result.status).toBe("error");
@@ -288,7 +366,7 @@ describe("wait_for_operation", () => {
       },
     });
     const registry = new OperationContinuationRegistry();
-    registry.register({ kind: "sudo.exec" });
+    registry.register({ kind: "sudo.exec", afterClaim: () => "unreached" });
     const tool = new WaitForOperationTool(fake.api, registry);
     await expect(tool.execute({ operationId: OPERATION_ID })).rejects.toThrow(
       "exclave session lost",
@@ -307,7 +385,7 @@ describe("wait_for_operation", () => {
       sliceMs: 20,
     });
     const registry = new OperationContinuationRegistry();
-    registry.register({ kind: "sudo.exec" });
+    registry.register({ kind: "sudo.exec", afterClaim: () => "done" });
     const tool = new WaitForOperationTool(fake.api, registry);
     const result = (await tool.execute({
       operationId: OPERATION_ID,

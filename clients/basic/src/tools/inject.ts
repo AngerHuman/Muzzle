@@ -273,7 +273,16 @@ export class InjectSecretTool extends Tool {
       };
     }
     const claimed = await claimOperationOnce(this.api, operationId);
-    if (claimed.outcome === "error") return claimed.result;
+    if (claimed.outcome === "error") {
+      // The claim failed (review S4): after a ready snapshot the state
+      // machine only moves ready -> consumed/terminal, so this operation will
+      // never be claimed through this path — drop the context so no dead
+      // entry lingers in the PendingContinuationMap. (A transport failure
+      // propagates from claimOperationOnce instead and keeps the entry: the
+      // consume may not have applied and a retry can still claim.)
+      forgetInjectContinuation(operationId);
+      return claimed.result;
+    }
     const claim = readSecretInjectClaim(claimed.claim);
     forgetInjectContinuation(operationId);
     return await this.spawnWithValues(context, claim.values, claim.sensitiveFields);

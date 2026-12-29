@@ -11,6 +11,7 @@ import {
   emitOperationCreated,
   expireDueOperations,
   handleOperationsCancel,
+  handleOperationsGet,
   revokeExclaveOperations,
 } from "./service";
 import { type OperationRow, OperationsError, type OperationsServiceDeps } from "./types";
@@ -398,5 +399,87 @@ describe("admin event plane (0.10.0 PR 2)", () => {
     });
     expect(decided.status).toBe("ready");
     db.close();
+  });
+
+  test("a lazy expiry on a read path emits operation.updated and wakes the waiter once (review S1)", async () => {
+    const h = makeHarness();
+    const { operation } = createWaiting(h);
+    // A connected operations.wait is parked on the hub.
+    const wake = h.hub.wait(operation.id, 60_000);
+
+    // Past the wait TTL: the next scoped read performs the lazy expiry.
+    h.advance(OPERATION_LIMITS.defaultWaitTtlMs + 1_000);
+    const snapshot = handleOperationsGet(h.deps, EXCLAVE_A, operation.id);
+    expect(snapshot.status).toBe("expired");
+
+    // The transition woke the waiter immediately (not the 15 s sweeper)...
+    expect(await wake).toBe("notified");
+    // ...and broadcast exactly one bounded operation.updated event.
+    const updates = h.events.filter((event) => event.type === "operation.updated") as Array<{
+      type: string;
+      operation: AdminOperationProjection;
+    }>;
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.operation.operationId).toBe(operation.id);
+    expect(updates[0]?.operation.status).toBe("expired");
+
+    // A second read sees the already-terminal row: no second transition, no
+    // second event, no second wake.
+    handleOperationsGet(h.deps, EXCLAVE_A, operation.id);
+    expect(h.events.filter((event) => event.type === "operation.updated")).toHaveLength(1);
+  });
+
+  test("a lazy expiry inside decideOperation emits operation.updated once, never twice (review S1)", () => {
+    const h = makeHarness();
+    const { operation } = createWaiting(h);
+    h.advance(OPERATION_LIMITS.defaultWaitTtlMs + 1_000);
+
+    // The first decide performs the lazy expiry, broadcasts it, then answers
+    // the conflict with the honest terminal status.
+    try {
+      decideOperation(h.deps, { operationId: operation.id, decision: "approve", actor: "admin-1" });
+      expect.unreachable("approve after expiry must conflict");
+    } catch (error) {
+      expect((error as OperationsError).code).toBe("operation_conflict");
+      expect((error as OperationsError).details?.status).toBe("expired");
+    }
+    const updates = h.events.filter((event) => event.type === "operation.updated") as Array<{
+      type: string;
+      operation: AdminOperationProjection;
+    }>;
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.operation.status).toBe("expired");
+
+    // A repeated decide re-reads the terminal row: the guarded UPDATE is a
+    // no-op, so nothing is emitted twice.
+    try {
+      decideOperation(h.deps, { operationId: operation.id, decision: "deny", actor: "admin-1" });
+      expect.unreachable("decide on a terminal row must conflict");
+    } catch (error) {
+      expect((error as OperationsError).code).toBe("operation_conflict");
+    }
+    expect(h.events.filter((event) => event.type === "operation.updated")).toHaveLength(1);
+  });
+
+  test("createOperation persists policyMeta to operations.policy_meta_json (review S2)", () => {
+    const h = makeHarness();
+    const policyMeta = { evaluator: "static", matched: "sudo.exec", version: 1 };
+    const { operation } = createOperation(h.deps, {
+      exclaveId: EXCLAVE_A,
+      sessionId: null,
+      kind: "sudo.exec",
+      requiresApproval: true,
+      policyMeta,
+      requestPayload: { command: "ls" },
+      summary: "sudo ls",
+      details: {},
+    });
+
+    const row = getOperationById(h.db, operation.id);
+    expect(row?.policy_meta_json).toBe(JSON.stringify(policyMeta));
+
+    // The static allow/require paths store NULL, not a synthesized object.
+    const plain = createWaiting(h, "no-meta");
+    expect(getOperationById(h.db, plain.operation.id)?.policy_meta_json).toBeNull();
   });
 });

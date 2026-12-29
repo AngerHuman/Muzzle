@@ -21,6 +21,7 @@ import {
   type SecretSummaryList,
 } from "../api";
 import { type ExecdClient, ExecdError } from "../execd/client";
+import { OperationContinuationError } from "./operations";
 import { SudoExecTool } from "./sudo";
 
 // --- fakes ----------------------------------------------------------------------------
@@ -809,8 +810,13 @@ describe("SudoExecTool", () => {
       }),
     ).rejects.toThrow("sudo_disabled");
 
-    // With the gate open, afterClaim execs via execd and reports.
+    // With the gate open, beforeClaim captures the revoke epoch and
+    // afterClaim execs via execd and reports (the wait_for_operation order).
     api.enabled = true;
+    await tool.continuation.beforeClaim?.({
+      operationId: OPERATION_ID,
+      snapshot: snapshot({ status: "ready" }),
+    });
     const outcome = (await tool.continuation.afterClaim?.({
       operationId: OPERATION_ID,
       claim: sudoExecClaim(grant),
@@ -820,6 +826,81 @@ describe("SudoExecTool", () => {
     expect(api.reportCalls).toHaveLength(1);
     expect(api.reportCalls[0]?.requestId).toBe(OPERATION_ID);
     expect(outcome).toMatchObject({ exitCode: 0 });
+  });
+
+  test("a revoke during the claim refuses the exec (review S3, Race B)", async () => {
+    const grant = makeGrant("jti_1");
+    const { api, execd, tool } = harness();
+    await tool.continuation.beforeClaim?.({
+      operationId: OPERATION_ID,
+      snapshot: snapshot({ status: "ready" }),
+    });
+    // The operator revokes while the claim is in flight: the epoch moved.
+    api.emitRevoke({ reason: "operator_revoked", killInFlight: false });
+
+    let error: unknown = null;
+    try {
+      await tool.continuation.afterClaim?.({
+        operationId: OPERATION_ID,
+        claim: sudoExecClaim(grant),
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(OperationContinuationError);
+    expect((error as OperationContinuationError).code).toBe("sudo_revoked");
+    // The grant never reached the executor...
+    expect(execd.execCalls).toHaveLength(0);
+    // ...and the minted-but-never-executed grant is reported terminally so
+    // the Hub row does not keep a live-looking grant.
+    expect(api.reportCalls).toHaveLength(1);
+    expect(api.reportCalls[0]?.exitCode).toBeNull();
+    expect(api.reportCalls[0]?.requestId).toBe(OPERATION_ID);
+  });
+
+  test("an aborted signal refuses the continuation exec (review S3)", async () => {
+    const grant = makeGrant("jti_1");
+    const { api, execd, tool } = harness();
+    await tool.continuation.beforeClaim?.({
+      operationId: OPERATION_ID,
+      snapshot: snapshot({ status: "ready" }),
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    let error: unknown = null;
+    try {
+      await tool.continuation.afterClaim?.({
+        operationId: OPERATION_ID,
+        claim: sudoExecClaim(grant),
+        signal: controller.signal,
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(OperationContinuationError);
+    expect((error as OperationContinuationError).code).toBe("sudo_aborted");
+    expect(execd.execCalls).toHaveLength(0);
+    expect(api.reportCalls).toHaveLength(0);
+  });
+
+  test("afterClaim without a captured epoch fails closed (review S3)", async () => {
+    const grant = makeGrant("jti_1");
+    const { execd, tool } = harness();
+    // No beforeClaim ran for this operationId: the epoch is unknown, so the
+    // exec is refused rather than run on an unverified gate state.
+    let error: unknown = null;
+    try {
+      await tool.continuation.afterClaim?.({
+        operationId: OPERATION_ID,
+        claim: sudoExecClaim(grant),
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(OperationContinuationError);
+    expect((error as OperationContinuationError).code).toBe("sudo_revoked");
+    expect(execd.execCalls).toHaveLength(0);
   });
 
   test("input validation rejects bad shapes before any round-trip", async () => {

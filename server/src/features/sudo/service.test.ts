@@ -605,6 +605,40 @@ describe("sudo.request — approve policy", () => {
     expect(h.operationEvents.map((event) => event.type)).toEqual(["operation.created"]);
   });
 
+  test("the evaluator's policyMeta is forwarded to operations.policy_meta_json (review S2)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    // A future scoring evaluator replaces the static one at the composition
+    // root; its metadata must ride into the parked operation row.
+    const policyMeta = { evaluator: "risk-v1", score: 0.42, reasons: ["new-binary"] };
+    h.deps.policyEvaluator = {
+      evaluate: () => ({
+        decision: "require_approval",
+        summary: "sudo echo (scored)",
+        details: { command: "echo" },
+        policyMeta,
+      }),
+    };
+
+    const result = (await runRequest(h, EXCLAVE_ID, {}, "idem-scored", [
+      OPERATIONS_CAPABILITY,
+    ])) as WaitingResult;
+    expect(result.status).toBe("waiting_human");
+
+    const row = operationRow(h, result.operationId);
+    expect(row.policy_meta_json).toBe(JSON.stringify(policyMeta));
+
+    // The static evaluator stores NULL (no synthesized metadata).
+    const staticDb = openDatabase(":memory:");
+    insertExclave(staticDb, EXCLAVE_ID, { policy: "approve" });
+    const staticHarness = makeHarness(staticDb);
+    const staticResult = (await runRequest(staticHarness, EXCLAVE_ID, {}, "idem-static", [
+      OPERATIONS_CAPABILITY,
+    ])) as WaitingResult;
+    expect(operationRow(staticHarness, staticResult.operationId).policy_meta_json).toBeNull();
+  });
+
   test("an old client (no operations.v1) is refused approval_required_upgrade_client, no row parked", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID, { policy: "approve" });

@@ -179,21 +179,39 @@ export function emitOperationUpdated(deps: OperationsServiceDeps, row: Operation
 /**
  * Lazy expiry on a read path: an active row past its `expires_at` becomes
  * `expired` exactly once (the guarded UPDATE makes a concurrent sweeper a
- * no-op), and the caller re-reads. Returns the (possibly transitioned) row.
- *
- * A lazy expiry deliberately emits NO admin event and wakes no waiter: the
- * read path that triggered it answers the caller with the fresh state, and
- * the 15 s sweeper emits `operation.updated` for the rows it transitions
- * itself. (Emitting from inside `createOperation`'s transaction — the one
- * caller that lazy-expires mid-transaction — would broadcast pre-commit.)
+ * no-op), and the caller re-reads. The result carries whether THIS call
+ * performed the transition: the UPDATE is one-shot, so only one concurrent
+ * reader sees `transitioned === true` and event emission keyed on it never
+ * fires twice for one expiry (S1).
  */
-function lazyExpire(deps: OperationsServiceDeps, row: OperationRow): OperationRow {
-  if (!isActiveStatus(row.status)) return row;
-  if (row.expires_at === null) return row;
+interface LazyExpireResult {
+  row: OperationRow;
+  transitioned: boolean;
+}
+
+function lazyExpire(deps: OperationsServiceDeps, row: OperationRow): LazyExpireResult {
+  if (!isActiveStatus(row.status)) return { row, transitioned: false };
+  if (row.expires_at === null) return { row, transitioned: false };
   const nowIso = new Date(nowMs(deps)).toISOString();
-  if (row.expires_at > nowIso) return row;
-  expireOperationIfDue(deps.db, row.id, nowIso);
-  return getOperationForExclave(deps.db, row.exclave_id, row.id) ?? row;
+  if (row.expires_at > nowIso) return { row, transitioned: false };
+  const changed = expireOperationIfDue(deps.db, row.id, nowIso);
+  const current = getOperationForExclave(deps.db, row.exclave_id, row.id) ?? row;
+  return { row: current, transitioned: changed === 1 };
+}
+
+/**
+ * The post-transition side effects of a lazy expiry performed OUTSIDE a
+ * transaction (requireOperation, decideOperation — S1): wake the waiters and
+ * broadcast the bounded operation.updated event, so a connected
+ * operations.wait and the admin console see the expiry immediately instead
+ * of waiting for the 15 s sweeper. createOperation's transactional callers
+ * do NOT run this: every path that transitions inside that transaction
+ * throws afterwards, rolling the UPDATE back — the sweeper or the next
+ * scoped read performs and broadcasts the transition instead.
+ */
+function afterLazyExpiry(deps: OperationsServiceDeps, row: OperationRow): void {
+  deps.hub.notify(row.id);
+  emitOperationUpdated(deps, row);
 }
 
 /** The scoped read every wire op starts with: unknown OR foreign id → not_found. */
@@ -209,7 +227,11 @@ function requireOperation(
       operationId,
     });
   }
-  return lazyExpire(deps, row);
+  const expired = lazyExpire(deps, row);
+  // S1: a lazy expiry performed on this (non-transactional) read path wakes
+  // the waiters and broadcasts operation.updated immediately.
+  if (expired.transitioned) afterLazyExpiry(deps, expired.row);
+  return expired.row;
 }
 
 /**
@@ -309,7 +331,11 @@ export function createOperation(
     if (idempotencyKey !== null) {
       const existing = findOperationByIdempotency(deps.db, input.exclaveId, idempotencyKey);
       if (existing !== undefined) {
-        const current = lazyExpire(deps, existing);
+        // Transactional lazy expiry: every path that transitions here throws
+        // afterwards (hash mismatch / terminal replay), rolling the UPDATE
+        // back — so no event is emitted from inside the transaction (S1);
+        // the sweeper or the next scoped read performs and broadcasts it.
+        const current = lazyExpire(deps, existing).row;
         if (current.request_hash !== requestHash) {
           throw new OperationsError(
             "bad_request",
@@ -360,6 +386,7 @@ export function createOperation(
           status: initialStatus,
           summary,
           details: input.details ?? {},
+          policyMeta: input.policyMeta ?? null,
           createdAt: nowIso,
           updatedAt: nowIso,
           expiresAt,
@@ -385,7 +412,9 @@ export function createOperation(
           // index is the real guard). Answer per the same matrix.
           const existing = findOperationByIdempotency(deps.db, input.exclaveId, idempotencyKey);
           if (existing !== undefined) {
-            const current = lazyExpire(deps, existing);
+            // Same transactional note as the pre-check above (S1): a
+            // transition here rolls back with the throw that follows.
+            const current = lazyExpire(deps, existing).row;
             if (current.request_hash !== requestHash) {
               throw new OperationsError(
                 "bad_request",
@@ -630,8 +659,12 @@ export function decideOperation(
     });
   }
   // Lazy expiry first: a row past its expires_at answers the conflict with
-  // its honest terminal status (expired), not a stale waiting_human.
-  const current = lazyExpire(deps, existing);
+  // its honest terminal status (expired), not a stale waiting_human. This is
+  // a non-transactional path, so the transition wakes waiters and broadcasts
+  // operation.updated immediately (S1).
+  const expired = lazyExpire(deps, existing);
+  if (expired.transitioned) afterLazyExpiry(deps, expired.row);
+  const current = expired.row;
 
   const now = nowMs(deps);
   const nowIso = new Date(now).toISOString();

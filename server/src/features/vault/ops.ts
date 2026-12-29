@@ -34,6 +34,8 @@ import {
   clampOpResultBytes,
   createOpsResponder,
   dispatchOpFrame,
+  OpsIdempotencyKeyError,
+  readOpIdempotencyKey,
 } from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
@@ -244,7 +246,7 @@ function sendRevealFailure(conn: OpsPeer, opId: number, failure: VaultFailure): 
   }
 }
 
-/** The idempotency key read of one op frame (the sudo handler's pattern). */
+/** The idempotency key read of one op frame (the shared core/ops DTO reader). */
 type IdempotencyKeyRead = { key: string | null } | { error: OpOutcome };
 
 function readIdempotencyKey(
@@ -252,21 +254,19 @@ function readIdempotencyKey(
   opId: number,
   payload: Record<string, unknown>,
 ): IdempotencyKeyRead {
-  const raw = payload.idempotencyKey;
-  // An empty or whitespace-only key is no key at all: `""` must not become
-  // the replay bucket every keyless request of an exclave would share. A
-  // present key is bounded — it is written into an indexed column and kept
-  // for the retention window, so an unbounded one is a storage DoS.
-  if (typeof raw !== "string" || raw.trim() === "") return { key: null };
-  if (raw.length > OPERATION_LIMITS.maxIdempotencyKeyLength) {
-    return {
-      error: sendOpErr(conn, opId, "bad_request", {
-        reason: "idempotencyKey",
-        maxLength: OPERATION_LIMITS.maxIdempotencyKeyLength,
-      }),
-    };
+  try {
+    return { key: readOpIdempotencyKey(payload) };
+  } catch (error) {
+    if (error instanceof OpsIdempotencyKeyError) {
+      return {
+        error: sendOpErr(conn, opId, "bad_request", {
+          reason: "idempotencyKey",
+          maxLength: OPERATION_LIMITS.maxIdempotencyKeyLength,
+        }),
+      };
+    }
+    throw error;
   }
-  return { key: raw };
 }
 
 /** Maps an operations-domain error code onto the vault wire vocabulary. */
@@ -373,6 +373,7 @@ async function runSecretApprovalGate(
       requestPayload,
       summary: decision.summary,
       details: decision.details,
+      policyMeta: decision.policyMeta ?? null,
       initialStatus: "waiting_human",
     });
   } catch (error) {

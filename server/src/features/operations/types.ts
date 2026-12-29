@@ -175,6 +175,12 @@ export interface CreateOperationInput {
   /** Sanitized non-secret metadata only — never payloads, secrets or grants. */
   details?: Record<string, unknown>;
   /**
+   * The policy evaluator's `policyMeta` (0.10.0 PR 2 review S2), persisted to
+   * `operations.policy_meta_json`. NULL for the static 0.10.0 evaluator — the
+   * column is the reserved hook for a future risk-scoring evaluator.
+   */
+  policyMeta?: Record<string, unknown> | null;
+  /**
    * The initial status: "pending" (sync fast-path), "waiting_human"
    * (approval-gated) or "consumed" (0.10.0 PR 2 sync `always` sudo: the
    * operation is born terminal, grant minted and returned in the same

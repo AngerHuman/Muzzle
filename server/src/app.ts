@@ -392,6 +392,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     eventPort,
     adminEvents,
     operations: operationsDeps,
+    policyEvaluator: new StaticCapabilityPolicyEvaluator(),
   };
   // The sudo.exec claim materializer: pre-consume TOCTOU gate re-checks, then
   // the post-consume fresh-jti grant mint (grants are never stored).
