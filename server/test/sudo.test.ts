@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ExclavePosture } from "@muzzle/protocol";
 import type { SudoPublicKeyInfo } from "@muzzle/protocol/admin";
-import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
+import { OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
+import type { SudoRequestResult } from "@muzzle/protocol/sudo";
 import { MESSAGE_TYPE } from "@muzzle/wire";
+import { decideOperation } from "../src/features/operations";
 import { verifyGrantSignature } from "../src/features/sudo";
 import {
   closeTrackedConnections,
@@ -19,21 +21,27 @@ import {
 } from "./helpers";
 
 /**
- * Step 1.5c — the sudo gate end-to-end: the real server (`useTestServer` →
- * `startMuzzleServer`) plus a real mTLS TCP exclave client (the helpers'
- * `openExclave`), driving the whole lifecycle over the wire:
+ * The sudo gate end-to-end on the real server (`useTestServer` →
+ * `startMuzzleServer`) plus a real mTLS TCP exclave client, on the unified
+ * operations plane (0.10.0 PR 2):
  *
  * 1. `Attest.posture` → `Ready.sudoEnabled`: a Linux posture + the operator
- *    switch opens the gate for the next connection; macOS never does.
- * 2. `sudo.request` → a signed grant in the `OpResult` (verified against the
- *    active signing key) + the `sudo_requests`/`ops_log` audit rows.
- * 3. Idempotency: the same key and params replay the very same grant;
- *    different args under one key is `idempotency_mismatch`.
- * 4. `sudo.status` re-delivers the grant; `sudo.report` wipes it in the same
- *    write (wire answer and SQLite both).
- * 5. The operator revoke pushes the compact `sudo.revoke` nudge (auto-acked
- *    like the real client) and closes the gate.
- * 6. The `4403` exclave revoke cascades the grant scrub.
+ *    switch opens the gate; macOS never does.
+ * 2. `sudo.request` (policy `always`) → the sync approved branch: a signed
+ *    grant in the `OpResult` (verified against the active signing key) with
+ *    `operationId === requestId` (`op_<48hex>`), the `operations` +
+ *    `sudo_executions` audit rows, and NO grant blob anywhere in the DB.
+ * 3. Idempotency: a same-key replay after `consumed` answers
+ *    `operation_already_consumed` (never a re-mint); different args under one
+ *    key is `idempotency_mismatch`.
+ * 4. Policy `approve`: an old client (no `operations.v1` in HELLO) is refused
+ *    `approval_required_upgrade_client`; a capable client gets `waiting_human`,
+ *    the human decides through the operations service, and `operations.claim`
+ *    mints the grant (fresh jti, verifies, stamped on `sudo_executions`).
+ * 5. `sudo.report` lands the telemetry on the execution row; a second report
+ *    is `already_reported`.
+ * 6. The operator revoke pushes the compact `sudo.revoke` nudge and closes the
+ *    gate; the `4403` exclave revoke cascades.
  * 7. `secrets.*` and `sudo.*` spend one shared `opsLimit` window; a
  *    cross-site cookie mutation is blocked by the Origin guard.
  *
@@ -41,6 +49,10 @@ import {
  * rotation status) lives in `sudo-routes.test.ts`; the handler frames in
  * `features/sudo/ops.test.ts` — this file proves the composed system on a
  * live socket.
+ *
+ * NOTE: the approval-gated walk (4) needs the composition root to register
+ * the `sudo.exec` claim materializer on the operations deps (see the PR 2
+ * wiring notes); until then it fails at the claim step, not before.
  */
 
 const ctx = useTestServer();
@@ -54,7 +66,7 @@ afterEach(async () => {
 /**
  * The elevating Linux posture a real executor would attest, pinned to the
  * server's ACTIVE signing kid (fetched over REST): the mint gate refuses a
- * posture that does not pin it (F47).
+ * posture that does not pin it.
  */
 async function linuxPosture(context: TestContext): Promise<ExclavePosture> {
   const response = await context.api("/api/sudo/signing-keys");
@@ -106,9 +118,13 @@ function sudoRequestParams(overrides: Record<string, unknown> = {}): Record<stri
 async function connectWithPosture(
   context: TestContext,
   posture: ExclavePosture,
+  helloCapabilities: readonly string[] = [],
 ): Promise<{ exclaveId: string; connection: TcpConnection }> {
   const built = await context.buildMockExclave();
-  const { connection } = await openExclave(context, built.credentials, { posture });
+  const { connection } = await openExclave(context, built.credentials, {
+    posture,
+    helloCapabilities,
+  });
   trackConnection(connection);
   return { exclaveId: built.exclave.id, connection };
 }
@@ -116,15 +132,16 @@ async function connectWithPosture(
 /** Same, with the Linux posture pinned to the server's active grant kid. */
 async function connectWithLinuxPosture(
   context: TestContext,
+  helloCapabilities: readonly string[] = [],
 ): Promise<{ exclaveId: string; connection: TcpConnection }> {
-  return connectWithPosture(context, await linuxPosture(context));
+  return connectWithPosture(context, await linuxPosture(context), helloCapabilities);
 }
 
 /** Opens the sudo gate over REST (the posture must be attested first). */
-async function enableSudo(context: TestContext, exclaveId: string): Promise<void> {
+async function enableSudo(context: TestContext, exclaveId: string, policy?: string): Promise<void> {
   const response = await context.api(`/api/exclaves/${exclaveId}/sudo`, {
     method: "PATCH",
-    body: JSON.stringify({ enabled: true }),
+    body: JSON.stringify({ enabled: true, ...(policy !== undefined ? { policy } : {}) }),
   });
   expect(response.status).toBe(200);
 }
@@ -155,11 +172,11 @@ function jtiOf(result: ApprovedSudoRequest): string {
   return payload.jti;
 }
 
-/** The `sudo_requests` rows of one exclave, straight from SQLite. */
-function sudoRequestRows(context: TestContext, exclaveId: string): Array<Record<string, unknown>> {
+/** The `sudo_executions` row of one operation, straight from SQLite. */
+function executionRow(context: TestContext, operationId: string): Record<string, unknown> | null {
   return context.instance.db
-    .query("SELECT * FROM sudo_requests WHERE exclave_id = ?")
-    .all(exclaveId) as Array<Record<string, unknown>>;
+    .query("SELECT * FROM sudo_executions WHERE operation_id = ?")
+    .get(operationId) as Record<string, unknown> | null;
 }
 
 describe("posture → Ready.sudoEnabled", () => {
@@ -175,14 +192,7 @@ describe("posture → Ready.sudoEnabled", () => {
     first.connection.close();
     await first.connection.closed;
 
-    const patch = await ctx.api(`/api/exclaves/${built.exclave.id}/sudo`, {
-      method: "PATCH",
-      body: JSON.stringify({ enabled: true }),
-    });
-    expect(patch.status).toBe(200);
-    const record = (await patch.json()) as { id: string; sudo?: { enabled?: boolean } };
-    expect(record.id).toBe(built.exclave.id);
-    expect(record.sudo?.enabled).toBe(true);
+    await enableSudo(ctx, built.exclave.id);
 
     // The reconnect attests the same posture; the gate is open now.
     const second = await openExclave(ctx, built.credentials, { posture: await linuxPosture(ctx) });
@@ -212,14 +222,15 @@ describe("posture → Ready.sudoEnabled", () => {
   });
 });
 
-describe("sudo.request end-to-end", () => {
-  test("an approved grant verifies against the active key; the audit rows land", async () => {
+describe("sudo.request end-to-end (sync always)", () => {
+  test("an approved grant verifies; the operation + execution rows land; no grant in the DB", async () => {
     const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
     const requested = await runSudoRequest(connection, 11, "idem-1");
     expect(requested.status).toBe("approved");
-    expect(requested.requestId).toMatch(/^sr_/u);
+    expect(requested.operationId).toMatch(/^op_[0-9a-f]{48}$/u);
+    expect(requested.requestId).toBe(requested.operationId);
     expect(requested.timeoutMs).toBeGreaterThan(0);
     expect(Date.parse(requested.grantExpiresAt)).toBeGreaterThan(Date.now());
 
@@ -237,25 +248,35 @@ describe("sudo.request end-to-end", () => {
     expect(payload.execPath).toBe("/bin/echo");
     expect(payload.binarySha256).toBe("a".repeat(64));
     expect(payload.cwd).toBe("/");
-    expect(payload.requestId).toBe(requested.requestId);
-    expect(payload.jti).toMatch(/^[0-9a-f-]{36}$/iu);
+    expect(payload.requestId).toBe(requested.operationId);
+    expect(payload.jti).toMatch(/^[0-9a-f-]{36}$/u);
 
-    // ...and the audit trail carries it: an auto-approved row with the grant
-    // persisted, plus the op in the ops log.
-    const row = ctx.instance.db
-      .query(
-        "SELECT status, decision_actor, jti, grant_payload_b64 FROM sudo_requests WHERE id = ?",
-      )
-      .get(requested.requestId) as {
+    // ...and the audit trail carries it: a consumed operation with
+    // decision_actor policy:always, plus the execution-context projection.
+    const operation = ctx.instance.db
+      .query("SELECT status, decision_actor, requires_approval, kind FROM operations WHERE id = ?")
+      .get(requested.operationId) as {
       status: string;
       decision_actor: string;
-      jti: string | null;
-      grant_payload_b64: string | null;
-    };
-    expect(row.status).toBe("approved");
-    expect(row.decision_actor).toBe("auto");
-    expect(row.jti).toBe(payload.jti);
-    expect(row.grant_payload_b64).not.toBeNull();
+      requires_approval: number;
+      kind: string;
+    } | null;
+    expect(operation?.status).toBe("consumed");
+    expect(operation?.decision_actor).toBe("policy:always");
+    expect(operation?.requires_approval).toBe(0);
+    expect(operation?.kind).toBe("sudo.exec");
+
+    const execution = executionRow(ctx, requested.operationId);
+    expect(execution?.jti).toBe(payload.jti);
+    expect(execution?.grant_expires_at).toBe(requested.grantExpiresAt);
+    expect(execution?.command).toBe("echo");
+    expect(execution?.args_json).toBe(JSON.stringify(["ok"]));
+
+    // The grant itself is NEVER persisted: neither envelope half appears in
+    // any row of either table.
+    const haystack = JSON.stringify({ operation, execution });
+    expect(haystack).not.toContain(requested.grant.payloadB64);
+    expect(haystack).not.toContain(requested.grant.sigB64);
 
     const logged = ctx.instance.db
       .query("SELECT status FROM ops_log WHERE exclave_id = ? AND method = 'sudo.request'")
@@ -266,21 +287,17 @@ describe("sudo.request end-to-end", () => {
 });
 
 describe("sudo.request idempotency", () => {
-  test("the same key and params replay the same grant; different args is a mismatch", async () => {
+  test("a same-key replay after consumed answers operation_already_consumed; different args mismatch", async () => {
     const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
     const first = await runSudoRequest(connection, 21, "idem-dup");
-    expect(first.status).toBe("approved");
 
-    // Replay: same key, same params → the very same envelope, no new jti.
-    const replay = await runSudoRequest(connection, 22, "idem-dup");
-    expect(replay.requestId).toBe(first.requestId);
-    expect(replay.grant).toEqual(first.grant);
-    expect(jtiOf(replay)).toBe(jtiOf(first));
-
-    // One exclave, one audit row for the key.
-    expect(sudoRequestRows(ctx, exclaveId)).toHaveLength(1);
+    // Replay: same key, same params → the one-shot guard, never a re-mint.
+    sendOp(connection, 22, "sudo.request", sudoRequestParams(), "idem-dup");
+    const replay = await opResponse<ErrFrame>(connection, 22);
+    expect(replay.code).toBe("operation_already_consumed");
+    expect(replay.retryable).toBe(false);
 
     // Different args under the same key → idempotency_mismatch.
     sendOp(connection, 23, "sudo.request", sudoRequestParams({ args: ["other"] }), "idem-dup");
@@ -289,32 +306,97 @@ describe("sudo.request idempotency", () => {
     expect(err.retryable).toBe(false);
     expect((err.details as { reason?: string } | undefined)?.reason).toBe("idempotency_mismatch");
 
-    // The mismatch spent nothing: the original grant is still the row's one.
-    const rows = sudoRequestRows(ctx, exclaveId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.jti).toBe(jtiOf(first));
+    // One operation, one execution row; the jti is untouched.
+    const count = ctx.instance.db
+      .query("SELECT COUNT(*) AS n FROM operations WHERE exclave_id = ?")
+      .get(exclaveId) as { n: number };
+    expect(count.n).toBe(1);
+    expect(executionRow(ctx, first.operationId)?.jti).toBe(jtiOf(first));
   });
 });
 
-describe("sudo.status / sudo.report", () => {
-  test("status re-delivers the grant; report wipes it in the answer and in SQLite", async () => {
+describe("sudo.request under the approve policy", () => {
+  test("an old client (no operations.v1) is refused approval_required_upgrade_client", async () => {
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
+    await enableSudo(ctx, exclaveId, "approve");
+
+    sendOp(connection, 31, "sudo.request", sudoRequestParams(), "idem-old");
+    const err = await opResponse<ErrFrame>(connection, 31);
+    expect(err.code).toBe("approval_required_upgrade_client");
+    expect(err.retryable).toBe(false);
+
+    // Fail closed: nothing was parked for a client that could never claim.
+    const count = ctx.instance.db
+      .query("SELECT COUNT(*) AS n FROM operations WHERE exclave_id = ?")
+      .get(exclaveId) as { n: number };
+    expect(count.n).toBe(0);
+  });
+
+  test("a capable client waits, the human decides, and operations.claim mints the grant", async () => {
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx, [OPERATIONS_CAPABILITY]);
+    await enableSudo(ctx, exclaveId, "approve");
+
+    sendOp(connection, 41, "sudo.request", sudoRequestParams(), "idem-approve");
+    const waiting = (await opResponse<OkFrame>(connection, 41)).result as SudoRequestResult;
+    expect(waiting.status).toBe("waiting_human");
+    if (waiting.status !== "waiting_human") throw new Error("expected the waiting branch");
+    expect(waiting.operationId).toMatch(/^op_[0-9a-f]{48}$/u);
+    expect(Date.parse(waiting.expiresAt)).toBeGreaterThan(Date.now());
+
+    // The execution context is born with the operation; no grant yet.
+    const parked = executionRow(ctx, waiting.operationId);
+    expect(parked?.jti).toBeNull();
+    expect(parked?.command).toBe("echo");
+
+    // The human approves through the operations service (the admin REST
+    // surface decides through the same call).
+    const decided = decideOperation(ctx.instance.operations, {
+      operationId: waiting.operationId,
+      decision: "approve",
+      actor: "admin-e2e",
+    });
+    expect(decided.status).toBe("ready");
+
+    // The claim consumes atomically and mints the grant post-consume.
+    sendOp(connection, 42, "operations.claim", { operationId: waiting.operationId });
+    const claimed = (await opResponse<OkFrame>(connection, 42)).result as {
+      operationId: string;
+      kind: string;
+      requestId: string;
+      grant: { payloadB64: string; sigB64: string };
+      timeoutMs: number;
+      grantExpiresAt: string;
+    };
+    expect(claimed.operationId).toBe(waiting.operationId);
+    expect(claimed.kind).toBe("sudo.exec");
+    expect(claimed.requestId).toBe(waiting.operationId);
+
+    // The claimed grant verifies and its fresh jti is stamped on the row.
+    const keys = (await (await ctx.api("/api/sudo/signing-keys")).json()) as {
+      active: SudoPublicKeyInfo;
+    };
+    const payload = verifyGrantSignature(claimed.grant, [keys.active]);
+    expect(payload).not.toBeNull();
+    if (payload === null) throw new Error("the claimed grant did not verify");
+    expect(payload.requestId).toBe(waiting.operationId);
+    const execution = executionRow(ctx, waiting.operationId);
+    expect(execution?.jti).toBe(payload.jti);
+    expect(execution?.grant_expires_at).toBe(claimed.grantExpiresAt);
+
+    // A repeat claim answers the one-shot guard.
+    sendOp(connection, 43, "operations.claim", { operationId: waiting.operationId });
+    const again = await opResponse<ErrFrame>(connection, 43);
+    expect(again.code).toBe("operation_already_consumed");
+  });
+});
+
+describe("sudo.report", () => {
+  test("the telemetry lands on the execution row; a second report is already_reported", async () => {
     const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
-    const requested = await runSudoRequest(connection, 31, "idem-status");
-    expect(requested.status).toBe("approved");
-
-    // Before the report: the very same grant rides back, never a re-mint.
-    sendOp(connection, 32, "sudo.status", { requestId: requested.requestId });
-    const statusBefore = (await opResponse<OkFrame>(connection, 32))
-      .result as unknown as SudoStatusResult;
-    expect(statusBefore.requestId).toBe(requested.requestId);
-    expect(statusBefore.status).toBe("approved");
-    expect(statusBefore.reported).toBe(false);
-    expect(statusBefore.grant).toEqual(requested.grant);
-
-    // The report: the audit half lands, the grant blob is wiped in the write.
-    sendOp(connection, 33, "sudo.report", {
+    const requested = await runSudoRequest(connection, 51, "idem-report");
+    const report = {
       requestId: requested.requestId,
       jti: jtiOf(requested),
       exitCode: 0,
@@ -324,22 +406,20 @@ describe("sudo.status / sudo.report", () => {
       stderrBytes: 0,
       truncated: false,
       outputSha256: "b".repeat(64),
-    });
-    const reported = (await opResponse<OkFrame>(connection, 33)).result;
+    };
+    sendOp(connection, 52, "sudo.report", report);
+    const reported = (await opResponse<OkFrame>(connection, 52)).result;
     expect(reported).toEqual({ reported: true });
 
-    // After the report: no grant, reported true.
-    sendOp(connection, 34, "sudo.status", { requestId: requested.requestId });
-    const statusAfter = (await opResponse<OkFrame>(connection, 34))
-      .result as unknown as SudoStatusResult;
-    expect(statusAfter.reported).toBe(true);
-    expect(statusAfter.grant).toBeNull();
+    const execution = executionRow(ctx, requested.operationId);
+    expect(execution?.exit_code).toBe(0);
+    expect(execution?.duration_ms).toBe(10);
+    expect(execution?.reported_at).not.toBeNull();
 
-    const [row] = sudoRequestRows(ctx, exclaveId);
-    expect(row?.grant_payload_b64).toBeNull();
-    expect(row?.grant_sig_b64).toBeNull();
-    expect(row?.exit_code).toBe(0);
-    expect(row?.reported_at).not.toBeNull();
+    sendOp(connection, 53, "sudo.report", report);
+    const again = await opResponse<ErrFrame>(connection, 53);
+    expect(again.code).toBe("bad_request");
+    expect((again.details as { reason?: string } | undefined)?.reason).toBe("already_reported");
   });
 });
 
@@ -357,9 +437,6 @@ describe("the operator revoke", () => {
 
     // The nudge rides a compact Event (the grant never rides it); the test
     // double auto-acked it with EVENT_ACK, exactly like the real client.
-    // The gate-open PATCH pushed its own `sudo.state` event earlier on the
-    // same connection, so the wait matches the revoke kind, not the first
-    // event.
     const event = await connection.waitFor<{
       type: number;
       eventId: number;
@@ -378,20 +455,22 @@ describe("the operator revoke", () => {
     expect(row?.sudo_enabled).toBe(0);
 
     // The next request is refused: the gate is closed.
-    sendOp(connection, 41, "sudo.request", sudoRequestParams());
-    const err = await opResponse<ErrFrame>(connection, 41);
+    sendOp(connection, 61, "sudo.request", sudoRequestParams());
+    const err = await opResponse<ErrFrame>(connection, 61);
     expect(err.code).toBe("sudo_disabled");
     expect(err.retryable).toBe(false);
   });
 });
 
 describe("the 4403 exclave revoke", () => {
-  test("closes the live session and scrubs the exclave's grants", async () => {
-    const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
-    await enableSudo(ctx, exclaveId);
+  test("closes the live session and revokes the exclave's active operations", async () => {
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx, [OPERATIONS_CAPABILITY]);
+    await enableSudo(ctx, exclaveId, "approve");
 
-    const requested = await runSudoRequest(connection, 51, "idem-4403");
-    expect(requested.status).toBe("approved");
+    sendOp(connection, 71, "sudo.request", sudoRequestParams(), "idem-4403");
+    const waiting = (await opResponse<OkFrame>(connection, 71)).result as SudoRequestResult;
+    expect(waiting.status).toBe("waiting_human");
+    if (waiting.status !== "waiting_human") throw new Error("expected the waiting branch");
 
     const revoke = await ctx.api(`/api/exclaves/${exclaveId}/revoke`, { method: "POST" });
     expect(revoke.status).toBe(200);
@@ -401,15 +480,14 @@ describe("the 4403 exclave revoke", () => {
     expect(closed.code).toBe(4403);
     expect(closed.reason).toBe("revoked");
 
-    // The cascade wiped the unused grant blob; the audit row survives.
-    const rows = sudoRequestRows(ctx, exclaveId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.status).toBe("approved");
-    expect(rows[0]?.grant_payload_b64).toBeNull();
-    expect(rows[0]?.grant_sig_b64).toBeNull();
+    // The cascade revoked the parked operation; the audit rows survive.
+    const operation = ctx.instance.db
+      .query("SELECT status FROM operations WHERE id = ?")
+      .get(waiting.operationId) as { status: string } | null;
+    expect(operation?.status).toBe("revoked");
+    expect(executionRow(ctx, waiting.operationId)).not.toBeNull();
 
-    // Re-revoking is idempotent (F52): the second POST answers 200, not 500,
-    // and the cascade runs again instead of being skipped.
+    // Re-revoking is idempotent: the second POST answers 200, not 500.
     const again = await ctx.api(`/api/exclaves/${exclaveId}/revoke`, { method: "POST" });
     expect(again.status).toBe(200);
     const record = (await again.json()) as { status: string; revokedAt?: string };
@@ -429,11 +507,11 @@ describe("the shared ops budget and the CSRF guard", () => {
     trackConnection(connection);
     await enableSudo(ctxLimited, built.exclave.id);
 
-    const first = await runSudoRequest(connection, 61, "idem-limit");
+    const first = await runSudoRequest(connection, 81, "idem-limit");
     expect(first.status).toBe("approved");
 
-    sendOp(connection, 62, "secrets.list");
-    const second = await opResponse<ErrFrame>(connection, 62);
+    sendOp(connection, 82, "secrets.list");
+    const second = await opResponse<ErrFrame>(connection, 82);
     expect(second.code).toBe("rate_limited");
     expect(second.retryable).toBe(true);
   });

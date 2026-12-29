@@ -772,3 +772,68 @@ describe("resolveBrowserFill — field-specific requirements (local)", () => {
     if (!res.ok) expect(res.error.code).toBe("secret_unsupported");
   });
 });
+
+describe("resolveBrowserFill — PR 2 approval fail-closed guard", () => {
+  /**
+   * Pins the PR 2 behavior: an approval-gated secret (require_approval = 1)
+   * is refused IMMEDIATELY after the row read, before any provider I/O and
+   * before any value is resolved. PR 3 replaces this guard with the full
+   * secret.browser approval flow and updates these tests.
+   */
+
+  test("refuses an approval-gated local secret with approval_not_supported", async () => {
+    const db = createTestDb();
+    const id = insertLocalLogin(db, "gated-login", {
+      username: "alice",
+      password: SECRET_PASSWORD,
+    });
+    db.query("UPDATE secrets SET require_approval = 1 WHERE id = ?").run(id);
+
+    const res = await resolve(db, "gated-login");
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("approval_not_supported");
+      // No value material in the error.
+      expect(res.error.message).not.toContain(SECRET_PASSWORD);
+    }
+  });
+
+  test("refuses an approval-gated external secret BEFORE any provider I/O", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "gated-ext-login");
+    db.query("UPDATE secrets SET require_approval = 1 WHERE id = ?").run(secretId);
+
+    // A spy registry: any provider access at all would increment the counter.
+    let registryCalls = 0;
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const spyRegistry: ProviderRegistry = {
+      async withProvider<T>(
+        _sourceId: string,
+        fn: (provider: SecretProvider) => Promise<T>,
+      ): Promise<T> {
+        registryCalls += 1;
+        return fn(mock.provider);
+      },
+      invalidate: () => {},
+      dispose: () => {},
+    };
+
+    const res = await resolve(db, "gated-ext-login", { registry: spyRegistry });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("approval_not_supported");
+      expect(res.error.message).not.toContain(EXTERNAL_PASSWORD);
+    }
+    // The guard fired before the registry — and therefore the provider —
+    // was ever touched.
+    expect(registryCalls).toBe(0);
+    expect(mock.calls).toHaveLength(0);
+  });
+
+  test("a non-gated secret still resolves (guard is scoped to require_approval = 1)", async () => {
+    const db = createTestDb();
+    insertLocalLogin(db, "open-login", { username: "alice", password: SECRET_PASSWORD });
+    const res = await resolve(db, "open-login");
+    expect(res).toEqual({ ok: true, values: { username: "alice", password: SECRET_PASSWORD } });
+  });
+});

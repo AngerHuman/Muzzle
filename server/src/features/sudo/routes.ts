@@ -13,7 +13,7 @@ import { type Auth, requireAdmin, withAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
 import { type ExecdDistribution } from "./execd-dist";
 import {
-  getSudoRequestById,
+  getSudoRequestJoinRow,
   getSudoRotationStatus,
   listSudoRequestRows,
   revokeExclaveSudo,
@@ -89,10 +89,12 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     GET: withAdmin(deps.auth, (_req, ctx) =>
       withSudoErrors(async () => {
         const query = parseRequestsQuery(ctx.url.searchParams);
-        // Detail read (F63): one full record — the only surface carrying the
-        // complete argv — answered in the same envelope.
+        // Detail read: one full record — the only surface carrying the
+        // complete argv — answered in the same envelope. The request id IS
+        // the operation id (0.10.0 PR 2); the row is the operations INNER
+        // JOIN sudo_executions projection.
         if (query.requestId !== undefined) {
-          const row = getSudoRequestById(deps.db, query.requestId);
+          const row = getSudoRequestJoinRow(deps.db, query.requestId);
           if (row === undefined) {
             throw new SudoError("not_found", "Unknown sudo request.", {
               reason: "request",

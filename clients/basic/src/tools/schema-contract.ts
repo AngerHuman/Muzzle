@@ -206,7 +206,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
     },
     unknownKeys: "reject",
     outOfRange: "reject",
-    note: "Strict DTO: unknown keys and malformed key/field shapes are rejected before any round-trip.",
+    note: "Strict DTO: unknown keys and malformed key/field shapes are rejected before any round-trip. 0.10.0 PR 2: an approval-gated secret (require_approval) answers waiting_human with an operationId — the tool waits briefly inline, then returns the structured waiting_human result; the value is revealed only at operations.claim (poll wait_for_operation). The tool is therefore neither read-only nor idempotent.",
   }),
 
   list_secrets: defineToolContract({
@@ -266,7 +266,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
     },
     unknownKeys: "reject",
     outOfRange: "reject",
-    note: "Strict DTO, with one open map: env accepts arbitrary string values (the Hub owns the env-name policy, the field names and the MAX_INJECT_ENV_FIELDS map limit; nothing is spawned until it answers).",
+    note: "Strict DTO, with one open map: env accepts arbitrary string values (the Hub owns the env-name policy, the field names and the MAX_INJECT_ENV_FIELDS map limit; nothing is spawned until it answers). 0.10.0 PR 2: an approval-gated secret answers waiting_human with an operationId — the tool stores the NON-SECRET continuation context (command/args/cwd/env field mapping) in the module-level PendingContinuationMap and waits briefly inline; a missing map entry at claim time fails closed with continuation_lost WITHOUT claiming (spawn params are never reconstructed from Hub details_json).",
   }),
 
   sudo_exec: defineToolContract({
@@ -302,7 +302,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
     },
     unknownKeys: "reject",
     outOfRange: "reject",
-    note: "Two-stage timeout policy: timeoutMs outside the wire SUDO_REQUEST_LIMITS is rejected at the DTO; an in-range value above the host's budget is clamped to the host budget in tools/sudo.ts execute(). Unknown keys are rejected.",
+    note: "Two-stage timeout policy: timeoutMs outside the wire SUDO_REQUEST_LIMITS is rejected at the DTO; an in-range value above the host's budget is clamped to the host budget in tools/sudo.ts execute(). Unknown keys are rejected. 0.10.0 PR 2: the approve policy answers waiting_human with an operationId — the tool waits briefly inline (abortable, ~5 s) and either claims seamlessly via operations.claim or returns the structured waiting_human result (poll wait_for_operation); a transport failure on sudo.request fails closed with sudo_transport_lost (the grant is one-shot, never re-minted).",
   }),
 
   browser_open: defineToolContract({

@@ -47,7 +47,8 @@ export const OPS_METHOD_NAMES = [
   "secrets.get",
   "secrets.inject",
   "sudo.request",
-  "sudo.status",
+  // 0.10.0 PR 2: `sudo.status` is retired — the operation lifecycle is read
+  // through operations.get/wait/claim/cancel.
   "sudo.report",
   // The installer's one-shot token mint: rides the ephemeral pre-HELLO path
   // of the exclave TCP listener (no session slot), authenticated by the mTLS

@@ -17,6 +17,12 @@ import { createSingleFlight } from "./core/providers/singleflight";
 import { requireBunVersion } from "./core/runtime";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
 import {
+  listPendingApprovals,
+  projectOperationForAdmin,
+  registerApprovalsRoutes,
+  StaticCapabilityPolicyEvaluator,
+} from "./features/approvals";
+import {
   Auth,
   formatPairingCode,
   PAIRING_TTL_MS,
@@ -55,6 +61,7 @@ import { pruneOpLogs, registerLogRoutes } from "./features/logs";
 import {
   createOperationsOpsHandler,
   expireDueOperations,
+  OperationMaterializerRegistry,
   type OperationsServiceDeps,
   pruneOperations,
   revokeExclaveOperations,
@@ -73,20 +80,23 @@ import {
 import { handleStaticRequest } from "./features/static";
 import { registerStatsRoutes } from "./features/stats";
 import {
-  createExpiryCoordinator,
+  createSudoExecMaterializer,
   createSudoOpsHandler,
   ExecdDistribution,
   ensureSudoSigningKeys,
   isExclaveSudoEnabled,
   isExclaveSudoReady,
   onExclaveRevoked,
-  pruneSudoRequests,
   reconcileRevokedSudoGates,
   registerSudoRoutes,
   SUDO_EPHEMERAL_OP_METHODS,
   type SudoServiceDeps,
 } from "./features/sudo";
-import { createVaultOpsHandler, provenanceForSecrets } from "./features/vault";
+import {
+  createSecretMaterializers,
+  createVaultOpsHandler,
+  provenanceForSecrets,
+} from "./features/vault";
 import { seedDemo } from "./seed";
 
 export interface MuzzleServer {
@@ -170,7 +180,6 @@ interface ServerHandle {
   db: Database;
   stopPairingBanner: () => void;
   stopLogPrune: () => void;
-  stopSudoExpiry: () => void;
   stopOperationsExpiry: () => void;
   stopSources: () => void;
   browserService: BrowserService | null;
@@ -201,11 +210,9 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   // with them the ingress pools) while the rest of the server is still up.
   await handle.browserService?.stop();
   await handle.exclaveTransport.shutdown();
-  // The expiry coordinator stops after the transport drain, not before: sudo
-  // ops still draining can arm it, and a timer armed here would fire into
-  // the database that closes below. (The coordinator's own `stopped` flag is
-  // the backstop; this ordering keeps the drain from re-arming at all.)
-  handle.stopSudoExpiry();
+  // The operations expiry sweeper stops after the transport drain, not
+  // before: ops still draining can transition rows, and a timer armed here
+  // would fire into the database that closes below.
   handle.stopOperationsExpiry();
   handle.hub.shutdown();
   try {
@@ -346,27 +353,57 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const providers = createProviderRegistry((id) => loadProviderSlot(db, id, config));
   const revealFlight = createSingleFlight();
 
-  // Sudo wiring (step 1.5a2). The grant signer and the expiry coordinator are
-  // built first; the `hub ↔ exclaveTransport ↔ sudoOps` cycle is broken with
-  // deferred objects: the sudo deps reach `hub`/`exclaveTransport` through
-  // closures that resolve at call time, so the composition root can build
-  // everything in one pass without a forward-declared ops handler.
+  // Sudo wiring (step 1.5a2). The grant signer is built first; the
+  // `hub ↔ exclaveTransport ↔ sudoOps` cycle is broken with deferred
+  // objects: the sudo deps reach `hub`/`exclaveTransport` through closures
+  // that resolve at call time, so the composition root can build everything
+  // in one pass without a forward-declared ops handler.
   const sudoSigner = ensureSudoSigningKeys(config);
-  const sudoExpiry = createExpiryCoordinator({ db });
   let hub: Hub;
   let exclaveTransport: ExclaveTcpTransport;
   const adminEvents = { broadcast: (event: AdminEvent) => hub?.broadcast(event) };
   const eventPort: ExclaveEventPort = {
     sendEvent: (id, kind, payload) => exclaveTransport?.sendEvent(id, kind, payload) ?? null,
   };
+
+  // 0.10.0 PR 1/2: the unified operations plane, built BEFORE the capability
+  // adapters that plug into it. The waiter hub is in-process only (a Hub
+  // restart drops waiters; active rows follow their normal expires_at — no
+  // boot sweep, no hub_restarted status). PR 2 adds the materializer registry
+  // (the sudo/secrets claim materializers register here) and the admin event
+  // plane (operation.created/updated reach the console through the same bus
+  // the sudo deps use).
+  const operationsHub = new WaiterHub();
+  const operationMaterializers = new OperationMaterializerRegistry();
+  const operationsDeps: OperationsServiceDeps = {
+    db,
+    config,
+    hub: operationsHub,
+    materializers: operationMaterializers,
+    adminEvents,
+    projectOperation: (row) => projectOperationForAdmin(db, row),
+  };
+  const operationsOps = createOperationsOpsHandler(operationsDeps);
+
   const sudoDeps: SudoServiceDeps = {
     db,
     config,
     signer: sudoSigner,
     eventPort,
     adminEvents,
-    expiry: sudoExpiry,
+    operations: operationsDeps,
   };
+  // The sudo.exec claim materializer: pre-consume TOCTOU gate re-checks, then
+  // the post-consume fresh-jti grant mint (grants are never stored).
+  operationMaterializers.register(createSudoExecMaterializer(sudoDeps));
+  // The secret.plain / secret.inject claim materializers (two-phase reveal).
+  for (const materializer of createSecretMaterializers({
+    db,
+    registry: providers,
+    flight: revealFlight,
+  })) {
+    operationMaterializers.register(materializer);
+  }
   // Execd distribution, built before the ops handler so the sudo deps can
   // carry it; its defense-in-depth check re-reads the live gate state at
   // validate/consume time (a token minted before a revoke/disable dies).
@@ -379,7 +416,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // `opsLimit / opsWindowMs` window across the composed handlers, so
   // `sudo.*` spends from the same budget as `secrets.*` — except methods a
   // handler isolates via `methodRateLimits` (`update.fetch`, below).
-  const vaultOps = createVaultOpsHandler(db, config, providers, revealFlight);
+  // PR 2: the vault handler carries the approval plane (operations deps +
+  // policy evaluator) for the require_approval secrets path.
+  const vaultOps = createVaultOpsHandler(db, config, providers, revealFlight, {
+    operations: operationsDeps,
+    evaluator: new StaticCapabilityPolicyEvaluator(),
+  });
   const sudoOps = createSudoOpsHandler(sudoDeps);
   // Self-update rides the same ops plane: the mTLS certificate already names
   // the exclave, so `update.fetch` needs no id and cannot reach another one.
@@ -454,15 +496,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     });
   }
   const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
-  // 0.10.0 PR 1: the unified operations plane. The waiter hub is in-process
-  // only (a Hub restart drops waiters; active rows follow their normal
-  // expires_at — no boot sweep, no hub_restarted status). No production
-  // materializer is registered in PR 1: a ready operation of an unregistered
-  // kind fails closed at claim (operation_unsupported) without being consumed;
-  // PR 2/3 adapters register theirs through OperationMaterializerRegistry.
-  const operationsHub = new WaiterHub();
-  const operationsDeps: OperationsServiceDeps = { db, config, hub: operationsHub };
-  const operationsOps = createOperationsOpsHandler(operationsDeps);
   // Forced termination of browser sessions on browser-relevant policy or
   // credential changes (secret/source/binding edits, exclave revoke/delete/
   // credential rotation), plus the Phase 1 persistent-profile cascade (the
@@ -493,7 +526,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     }
   };
   const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps, operationsOps], config);
-  hub = new Hub(db, config);
+  // PR 2: the hub's admin bus projects the pending-approvals queue into every
+  // snapshot through the approvals feature.
+  const approvalsDeps = { db, operations: operationsDeps };
+  hub = new Hub(db, config, {
+    listPendingApprovals: (limit) => listPendingApprovals(approvalsDeps, limit),
+  });
   exclaveTransport = new ExclaveTcpTransport({
     auth,
     db,
@@ -515,7 +553,11 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     ephemeralOps: SUDO_EPHEMERAL_OP_METHODS,
     resolveSudoEnabled: (exclaveId) => isExclaveSudoReady(sudoDeps, exclaveId),
   });
-  const adminTransport = new AdminWsTransport({ auth, notifications: hub });
+  const adminTransport = new AdminWsTransport({
+    auth,
+    notifications: hub,
+    corsOrigins: config.corsOrigins,
+  });
   const buildQueue = new BuildQueue(2);
   const router = new Router();
 
@@ -559,6 +601,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // unconditionally; the handler fail-closes to 404 when the feature is off.
   registerBrowserRoutes(router, { auth, service: browserService });
   registerLogRoutes(router, { db, auth });
+  // PR 2: the admin approvals surface (list / detail / decide).
+  registerApprovalsRoutes(router, { db, auth, config, operations: operationsDeps });
   registerStatsRoutes(router, {
     db,
     auth,
@@ -616,10 +660,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   console.log(
     `[muzzle-server] exclave mTLS TCP listener on ${config.exclaveTcpHost}:${exclaveTcpPort}`,
   );
-  // Arms the grant expiry sweep only once the channel is up: it also scrubs
-  // grants a crashed previous run left behind (`arm()` sweeps first, then
-  // re-arms on the nearest deadline).
-  sudoExpiry.arm();
 
   const stopPairingBanner = startPairingBanner(pairing, server.port ?? config.port);
   // The operations expiry sweeper (0.10.0 PR 1): every 15 s, active rows past
@@ -640,15 +680,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const logPruneTimer = setInterval(
     () => {
       pruneOpLogs(db);
-      // The prune counter is logged, not silent (F53).
-      const prunedSudoRequests = pruneSudoRequests(db, new Date().toISOString());
-      if (prunedSudoRequests > 0) {
-        console.log(
-          `[muzzle-server] pruned ${prunedSudoRequests} sudo request row(s) past the retention window`,
-        );
-      }
       // 0.10.0 PR 1: the operations retention prune — TERMINAL rows only,
       // active rows are never pruned (they expire through their own TTL).
+      // PR 2: the sudo_executions projection cascades ON DELETE CASCADE, so
+      // this single prune reaps the sudo audit history too.
       const prunedOperations = pruneOperations(operationsDeps);
       if (prunedOperations > 0) {
         console.log(
@@ -788,7 +823,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           db,
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
-          stopSudoExpiry: () => sudoExpiry.stop(),
           stopOperationsExpiry: () => {
             clearInterval(operationsExpiryTimer);
             // Hub shutdown drops the in-memory waiters (they resolve with a

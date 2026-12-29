@@ -82,18 +82,31 @@ describe("hub admin channel failures", () => {
 
       // A payload beyond the admin frame cap: `send` would answer false on a
       // real socket and evict the channel; the guard drops it first.
-      // The minimal sudo.resolved nudge is small and goes through...
-      hub.broadcast({ type: "sudo.resolved", id: "sr_1", status: "approved" });
+      // The minimal operation.updated nudge is small and goes through...
+      hub.broadcast({
+        type: "operation.updated",
+        operation: {
+          operationId: "op_1",
+          exclaveId: "ex_1",
+          kind: "sudo.exec",
+          status: "ready",
+          requiresApproval: true,
+          summary: "sudo ls",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          expiresAt: null,
+        },
+      });
       // ...but a payload beyond the admin frame cap is dropped, not sent.
       hub.broadcast({ type: "exclave.deleted", exclaveId: "x".repeat(70_000) } as never);
 
-      expect(channel.types()).toEqual(["sudo.resolved"]);
+      expect(channel.types()).toEqual(["operation.updated"]);
       expect(channel.closed).toBeNull();
       expect(lines.some((line) => line.startsWith("[admin] dropping oversized"))).toBe(true);
 
       // A small event still goes through on the same channel afterwards.
       hub.broadcast({ type: "exclave.deleted", exclaveId: "ex_1" });
-      expect(channel.types()).toEqual(["sudo.resolved", "exclave.deleted"]);
+      expect(channel.types()).toEqual(["operation.updated", "exclave.deleted"]);
     } finally {
       console.warn = original;
       hub.shutdown();

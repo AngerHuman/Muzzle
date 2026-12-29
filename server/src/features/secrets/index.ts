@@ -1,3 +1,6 @@
+// Cross-feature test consumers (the vault/browser approval tests) reach these
+// through the barrel — the architecture test forbids deep feature imports.
+export { insertSecretRow } from "./repository";
 export { registerSecretRoutes } from "./routes";
 export {
   authorizePolicy,
@@ -40,4 +43,4 @@ export {
   URI_MATCHES,
   type UriMatch,
 } from "./types";
-export { parseSecretKey } from "./validation";
+export { parseSecretKey, validateSecretCreate } from "./validation";

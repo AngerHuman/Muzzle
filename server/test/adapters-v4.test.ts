@@ -110,6 +110,7 @@ describe("v4 Policy vs Value separation", () => {
         allowedDomains: [],
         allowedBins: [],
         note: "",
+        requireApproval: false,
       });
 
       const localVal = db

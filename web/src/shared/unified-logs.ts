@@ -13,9 +13,10 @@ import {
  * recorder"): one chronological ledger over two server sources — `ops_log`
  * rows (`GET /api/logs`) and `sudo_requests` rows (`GET /api/sudo/requests`).
  *
- * Sudo lifecycle RPCs (`sudo.request` / `sudo.status` / `sudo.report`) are
- * folded into the single rich `sudo:` row they belong to instead of appearing
- * as three noisy op rows. The fold is a *positive claim*: an op row is
+ * Sudo lifecycle RPCs (`sudo.request` / `sudo.report`) are folded into the
+ * single rich `sudo:` row they belong to instead of appearing as two noisy op
+ * rows. (0.10.0 PR 2 retired `sudo.status`: the operation lifecycle is read
+ * through the operations plane, so no third RPC folds here.) The fold is a *positive claim*: an op row is
  * suppressed only when a loaded sudo row provably owns it (matching
  * `requestId`, or — for a `sudo.request` without an idempotency key — the
  * same exclave and command within a ±2 s window). Anything unclaimed stays
@@ -99,7 +100,6 @@ export const UNIFIED_PAGE_LIMIT = 200;
 
 /** The sudo lifecycle RPCs, typed against the protocol's ops catalog. */
 export const SUDO_REQUEST_METHOD: OpsMethodName = "sudo.request";
-export const SUDO_STATUS_METHOD: OpsMethodName = "sudo.status";
 export const SUDO_REPORT_METHOD: OpsMethodName = "sudo.report";
 /** The pre-HELLO mTLS installer token mint: sudo family, but never folded. */
 export const SUDO_EXECD_TOKEN_METHOD: OpsMethodName = "sudo.execdDownloadToken";
@@ -107,11 +107,10 @@ export const SUDO_EXECD_TOKEN_METHOD: OpsMethodName = "sudo.execdDownloadToken";
 /** The sudo lifecycle RPCs that fold into a `sudo:` row when claimed. */
 export const SUDO_LIFECYCLE_METHODS: readonly OpsMethodName[] = [
   SUDO_REQUEST_METHOD,
-  SUDO_STATUS_METHOD,
   SUDO_REPORT_METHOD,
 ];
 
-/** True for the three lifecycle RPCs that fold into a sudo row. */
+/** True for the two lifecycle RPCs that fold into a sudo row. */
 export function isSudoLifecycleMethod(method: string | null | undefined): boolean {
   return (
     method !== null &&
@@ -122,8 +121,7 @@ export function isSudoLifecycleMethod(method: string | null | undefined): boolea
 
 /**
  * True for the live ops that can create or finish a sudo row and therefore
- * nudge a silent sudo re-read. `sudo.status` polling cannot change a row, so
- * it schedules nothing.
+ * nudge a silent sudo re-read.
  */
 export function nudgesSudoRow(method: string | null | undefined): boolean {
   return method === SUDO_REQUEST_METHOD || method === SUDO_REPORT_METHOD;
@@ -442,8 +440,8 @@ export function requestIdOf(entry: OpLogEntry): string | null {
  * it instead of rendering as a duplicate.
  *
  * Only `ok` lifecycle ops are ever folded: a failed `sudo.request` never
- * created a `sudo_requests` row and must stay visible, and a failed
- * `sudo.status`/`sudo.report` is evidence the audit trail itself broke.
+ * created a sudo row and must stay visible, and a failed `sudo.report` is
+ * evidence the audit trail itself broke.
  * `sudo.execdDownloadToken` has no sudo row at all and is never folded.
  *
  * The claim is positive: a matching `requestId` wins; a keyless
@@ -462,8 +460,8 @@ export function claimsSudoRow(
   if (requestId !== null) {
     return sudoRows.some((row) => row.id === requestId);
   }
-  // `sudo.status`/`sudo.report` always carry a requestId; without one there
-  // is no positive claim, so the row stays visible.
+  // `sudo.report` always carries a requestId; without one there is no
+  // positive claim, so the row stays visible.
   if (entry.method !== SUDO_REQUEST_METHOD) return false;
 
   const command = commandOf(entry);
@@ -612,7 +610,7 @@ export function normalizeOpLog(entry: OpLogEntry): UnifiedLogItem {
   } else if (method === SUDO_EXECD_TOKEN_METHOD) {
     subject = "execd download token";
     subtitle = method;
-  } else if (method === SUDO_STATUS_METHOD || method === SUDO_REPORT_METHOD) {
+  } else if (method === SUDO_REPORT_METHOD) {
     // Unclaimed or failed lifecycle RPCs stay visible as raw rows; the
     // request id is the one field that says which elevation they belong to.
     subject = method;

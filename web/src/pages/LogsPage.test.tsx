@@ -234,6 +234,33 @@ function snapshotFrame(exclaves: unknown[] = EXCLAVES): unknown {
   return { type: "snapshot", stats: {}, exclaves, sessions: [] };
 }
 
+/**
+ * An operation event (0.10.0 PR 2) — the replacement for the retired
+ * `sudo.resolved` nudge. Defaults to a consumed `sudo.exec` operation; the
+ * operation id is only a dedup key for the pause buffer, the merge re-reads
+ * the sudo feed either way.
+ */
+function operationEvent(
+  type: "operation.created" | "operation.updated" = "operation.updated",
+  overrides: Record<string, unknown> = {},
+): unknown {
+  return {
+    type,
+    operation: {
+      operationId: "sreq_01",
+      exclaveId: "ex_2",
+      kind: "sudo.exec",
+      status: "consumed",
+      requiresApproval: false,
+      summary: "sudo systemctl restart nginx",
+      createdAt: "2026-12-12T09:59:00.000Z",
+      updatedAt: "2026-12-12T09:59:01.000Z",
+      expiresAt: null,
+      ...overrides,
+    },
+  };
+}
+
 function fire(message: unknown): void {
   act(() => {
     lastSocket().fireMessage(message);
@@ -346,11 +373,6 @@ describe("LogsPage — unified feed", () => {
           method: "sudo.request",
           params: '{"requestId":"sreq_01","command":"systemctl"}',
         }),
-        entry(4, {
-          ts: "2026-12-12T09:59:00.200Z",
-          method: "sudo.status",
-          params: '{"requestId":"sreq_01"}',
-        }),
         entry(3, {
           ts: "2026-12-12T09:59:00.300Z",
           method: "sudo.report",
@@ -405,7 +427,7 @@ describe("LogsPage — unified feed", () => {
     expect(rowUids(container).filter((uid) => uid === "op:40")).toHaveLength(1);
   });
 
-  test("a sudo.resolved nudge mutates the row in place", async () => {
+  test("an operation.updated event mutates the row in place", async () => {
     const stub = stubLogs(
       [],
       [
@@ -427,21 +449,21 @@ describe("LogsPage — unified feed", () => {
     expect(container.textContent).toContain("pending");
 
     stub.setSudo([sudoRequest()]);
-    fire({ type: "sudo.resolved", id: "sreq_01", status: "approved" });
+    fire(operationEvent());
     await settleMs(SUDO_MERGE_DEBOUNCE_MS + 100);
 
     expect(rowUids(container)).toEqual(["sudo:sreq_01"]);
     expect(container.textContent).toContain("approved · exit 0");
   });
 
-  test("a live sudo.report op triggers the silent re-read; sudo.status polling does not", async () => {
+  test("a live sudo.report op triggers the silent re-read; unrelated ops do not", async () => {
     const stub = stubLogs([], [sudoRequest()]);
     const container = await openPage();
     const sudoBefore = stub.sudoCalls.length;
 
     fire({
       type: "logs.entry",
-      entry: entry(9, { method: "sudo.status", params: '{"requestId":"sreq_01"}' }),
+      entry: entry(9, { method: "update.check", params: null }),
     });
     await settleMs(SUDO_MERGE_DEBOUNCE_MS + 100);
     expect(stub.sudoCalls.length).toBe(sudoBefore);
@@ -452,7 +474,8 @@ describe("LogsPage — unified feed", () => {
     });
     await settleMs(SUDO_MERGE_DEBOUNCE_MS + 100);
     expect(stub.sudoCalls.length).toBeGreaterThan(sudoBefore);
-    expect(rowUids(container)).toEqual(["sudo:sreq_01"]);
+    // The unrelated op stays visible; the report folds into the sudo row.
+    expect(rowUids(container)).toEqual(["sudo:sreq_01", "op:9"]);
   });
 });
 
@@ -467,7 +490,7 @@ describe("LogsPage — request ownership (nudge races)", () => {
     const held = stub.holdNext();
     setSelect(container, "Filter by exclave", "ex_2");
     // The baseline is in flight; a nudge arrives during it.
-    fire({ type: "sudo.resolved", id: "sreq_01", status: "approved" });
+    fire(operationEvent());
     held.release();
     await settleMs(SUDO_MERGE_DEBOUNCE_MS + 100);
 
@@ -486,7 +509,7 @@ describe("LogsPage — request ownership (nudge races)", () => {
 
     const held = stub.holdNext();
     clickButton(container, "Refresh");
-    fire({ type: "sudo.resolved", id: "sreq_01", status: "approved" });
+    fire(operationEvent());
     held.release();
     await settleMs(SUDO_MERGE_DEBOUNCE_MS + 100);
 
@@ -509,7 +532,7 @@ describe("LogsPage — request ownership (nudge races)", () => {
 
     const held = stub.holdNext();
     clickButton(container, "Load older");
-    fire({ type: "sudo.resolved", id: "sreq_001", status: "approved" });
+    fire(operationEvent("operation.updated", { operationId: "sreq_001" }));
     held.release();
     await settleMs(SUDO_MERGE_DEBOUNCE_MS + 100);
 
@@ -618,8 +641,8 @@ describe("LogsPage — pause, buffer and reconnect", () => {
     fire({ type: "logs.entry", entry: entry(2) });
     fire({ type: "logs.entry", entry: entry(2) }); // duplicate frame: no double count
     fire({ type: "logs.entry", entry: entry(3) });
-    fire({ type: "sudo.resolved", id: "sreq_01", status: "approved" });
-    fire({ type: "sudo.resolved", id: "sreq_01", status: "approved" }); // deduped by id
+    fire(operationEvent());
+    fire(operationEvent()); // deduped by operation id
     await settle();
 
     expect(rowUids(container)).toEqual(["op:1"]);

@@ -4,10 +4,15 @@ import { type Api, ApiOpError } from "../api";
 import {
   CancelOperationInputDto,
   CancelOperationTool,
+  claimOperationOnce,
   OperationContinuationError,
   OperationContinuationRegistry,
+  readSecretInjectClaim,
+  readSecretPlainClaim,
+  readSudoExecClaim,
   WaitForOperationInputDto,
   WaitForOperationTool,
+  waitInlineForOperation,
 } from "./operations";
 
 /**
@@ -48,7 +53,10 @@ interface FakeApi {
  * wait answer; `sliceMs` simulates the Hub holding the long-poll slice.
  */
 function makeFakeApi(options: {
-  waitBehavior: () => OperationSnapshot | Promise<OperationSnapshot>;
+  waitBehavior: (
+    operationId: string,
+    waitMs?: number,
+  ) => OperationSnapshot | Promise<OperationSnapshot>;
   claimBehavior?: () => unknown;
   cancelBehavior?: () => unknown;
   getBehavior?: () => OperationSnapshot;
@@ -56,11 +64,11 @@ function makeFakeApi(options: {
 }): FakeApi {
   const state = { waitCalls: 0, claimCalls: 0, cancelCalls: 0, getCalls: 0 };
   const api = {
-    async operationWait(_operationId: string, waitMs?: number) {
+    async operationWait(operationId: string, waitMs?: number) {
       state.waitCalls += 1;
       const slice = Math.min(waitMs ?? 25_000, options.sliceMs ?? 0);
       if (slice > 0) await Bun.sleep(slice);
-      return options.waitBehavior();
+      return options.waitBehavior(operationId, waitMs);
     },
     async operationClaim(_operationId: string) {
       state.claimCalls += 1;
@@ -376,6 +384,138 @@ describe("wait_for_operation", () => {
     const tool = new WaitForOperationTool(fake.api);
     await expect(tool.execute({ operationId: "bad" })).rejects.toThrow();
     expect(fake.waitCalls).toBe(0);
+  });
+});
+
+describe("the inline approval wait helpers (0.10.0 PR 2)", () => {
+  test("waitInlineForOperation classifies ready inside the budget", async () => {
+    const fake = makeFakeApi({ waitBehavior: () => snapshot({ status: "ready" }) });
+    const outcome = await waitInlineForOperation(fake.api, OPERATION_ID, { totalMs: 1_000 });
+    expect(outcome.outcome).toBe("ready");
+  });
+
+  test("waitInlineForOperation answers still_waiting when the budget elapses", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "waiting_human" }),
+      sliceMs: 20,
+    });
+    const outcome = await waitInlineForOperation(fake.api, OPERATION_ID, { totalMs: 100 });
+    expect(outcome.outcome).toBe("still_waiting");
+    expect(fake.claimCalls).toBe(0);
+  });
+
+  test("waitInlineForOperation classifies terminal and consumed snapshots", async () => {
+    const denied = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "denied", decisionNote: "no" }),
+    });
+    expect(
+      (await waitInlineForOperation(denied.api, OPERATION_ID, { totalMs: 1_000 })).outcome,
+    ).toBe("terminal");
+    const consumed = makeFakeApi({ waitBehavior: () => snapshot({ status: "consumed" }) });
+    expect(
+      (await waitInlineForOperation(consumed.api, OPERATION_ID, { totalMs: 1_000 })).outcome,
+    ).toBe("consumed");
+  });
+
+  test("waitInlineForOperation respects the abort signal mid-slice", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "waiting_human" }),
+      sliceMs: 5_000,
+    });
+    const controller = new AbortController();
+    const started = Date.now();
+    const waiting = waitInlineForOperation(fake.api, OPERATION_ID, {
+      totalMs: 30_000,
+      signal: controller.signal,
+    });
+    await Bun.sleep(50);
+    controller.abort();
+    await expect(waiting).rejects.toThrow("aborted");
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  test("waitInlineForOperation never sends a waitMs below the wire minimum", async () => {
+    const seen: (number | undefined)[] = [];
+    const fake = makeFakeApi({
+      waitBehavior: (_operationId, waitMs) => {
+        seen.push(waitMs);
+        return snapshot({ status: "waiting_human" });
+      },
+    });
+    await waitInlineForOperation(fake.api, OPERATION_ID, { totalMs: 50 });
+    expect(seen.length).toBeGreaterThanOrEqual(1);
+    for (const waitMs of seen) {
+      expect(waitMs).toBeGreaterThanOrEqual(1_000);
+    }
+  });
+
+  test("claimOperationOnce maps a domain error and never retries", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot(),
+      claimBehavior: () => {
+        throw new ApiOpError("operation_failed", "muzzle: operation_failed: TOCTOU.", {
+          operationId: OPERATION_ID,
+        });
+      },
+    });
+    const outcome = await claimOperationOnce(fake.api, OPERATION_ID);
+    expect(outcome.outcome).toBe("error");
+    if (outcome.outcome === "error") expect(outcome.result.code).toBe("operation_failed");
+    expect(fake.claimCalls).toBe(1);
+  });
+
+  test("claimOperationOnce propagates a transport failure (fail closed)", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot(),
+      claimBehavior: () => {
+        throw new Error("muzzle: exclave session lost (close 1006)");
+      },
+    });
+    await expect(claimOperationOnce(fake.api, OPERATION_ID)).rejects.toThrow("session lost");
+    expect(fake.claimCalls).toBe(1);
+  });
+
+  test("the claim readers fail closed on a wrong kind or a malformed payload", () => {
+    const sudoClaim = {
+      operationId: OPERATION_ID,
+      kind: "sudo.exec",
+      requestId: OPERATION_ID,
+      grant: { payloadB64: "p", sigB64: "s" },
+      timeoutMs: 30_000,
+      grantExpiresAt: "2026-01-01T00:01:00Z",
+    };
+    expect(readSudoExecClaim(sudoClaim).requestId).toBe(OPERATION_ID);
+    // Wrong kind.
+    expect(() => readSudoExecClaim({ operationId: OPERATION_ID, kind: "secret.plain" })).toThrow(
+      "malformed result",
+    );
+    // Malformed payload (grant missing).
+    expect(() =>
+      readSudoExecClaim({ operationId: OPERATION_ID, kind: "sudo.exec", requestId: "x" }),
+    ).toThrow("malformed result");
+
+    expect(
+      readSecretPlainClaim({ operationId: OPERATION_ID, kind: "secret.plain", value: "v" }).value,
+    ).toBe("v");
+    expect(() =>
+      readSecretPlainClaim({ operationId: OPERATION_ID, kind: "secret.plain", value: 42 }),
+    ).toThrow("malformed result");
+
+    const injectClaim = readSecretInjectClaim({
+      operationId: OPERATION_ID,
+      kind: "secret.inject",
+      values: { password: "pw" },
+      sensitiveFields: ["password"],
+    });
+    expect(injectClaim.values).toEqual({ password: "pw" });
+    expect(() =>
+      readSecretInjectClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.inject",
+        values: { password: 42 },
+        sensitiveFields: [],
+      }),
+    ).toThrow("malformed result");
   });
 });
 

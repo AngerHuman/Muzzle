@@ -7,8 +7,18 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
-import { FIELD_MESSAGE } from "../api";
+import { type Api, FIELD_MESSAGE, isWaitingHumanResult } from "../api";
 import { Tool } from ".";
+import {
+  claimOperationOnce,
+  INLINE_APPROVAL_WAIT_MS,
+  type InlineWaitOptions,
+  type OperationContinuation,
+  operationConsumedResult,
+  operationTerminalResult,
+  readSecretPlainClaim,
+  waitInlineForOperation,
+} from "./operations";
 import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 const KEY_MESSAGE = `muzzle: key must be 1–${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
@@ -42,26 +52,77 @@ export class GetPlainSecretTool extends Tool {
   name = "get_plain_secret";
   override readonly annotations = {
     title: "Get secret value",
-    readOnlyHint: true,
+    // 0.10.0 PR 2: an approval-gated secret turns this read into a
+    // state-changing flow — a Hub-side operation is created and later
+    // consumed one-shot at claim time — so the tool is neither read-only
+    // nor idempotent any more.
+    readOnlyHint: false,
     destructiveHint: false,
-    idempotentHint: true,
+    idempotentHint: false,
     openWorldHint: false,
   } as const;
   description =
     "Get a secret value as plain text. Text/note secrets reveal their single `value` field; " +
     "login and card secrets require an explicit `field` (see list_secrets for the field names). " +
     "To use a value in a command without passing it as an argument, prefer inject_secret, which " +
-    "injects fields into environment variables and redacts them from the command output.";
+    "injects fields into environment variables and redacts them from the command output. " +
+    "If the secret requires human approval, the tool waits briefly for a decision; when none " +
+    "arrives it returns a structured waiting_human result with the operationId — poll " +
+    "wait_for_operation with it to receive the value once approved.";
   // The advertised schema is owned by the contract registry (F16); the DTO
   // above remains the validation boundary (strict unknown-key rejection).
   inputSchema = TOOL_SCHEMA_CONTRACTS.get_plain_secret.inputSchema;
 
-  async execute(input: unknown) {
+  /** The inline approval-wait budget (default ~5 s; test seam overrides it). */
+  private readonly inlineWaitMs: number;
+
+  constructor(api: Api, options: InlineWaitOptions = {}) {
+    super(api);
+    this.inlineWaitMs = options.inlineWaitMs ?? INLINE_APPROVAL_WAIT_MS;
+  }
+
+  /**
+   * The `secret.plain` continuation registered in the
+   * OperationContinuationRegistry (0.10.0 PR 2): the wait_for_operation ready
+   * path claims the operation and this adapter hands the revealed value to
+   * the agent — the same answer the sync fast-path gives. No local state is
+   * needed, so there is no beforeClaim hook.
+   */
+  readonly continuation: OperationContinuation = {
+    kind: "secret.plain",
+    afterClaim: (ctx) => readSecretPlainClaim(ctx.claim).value,
+  };
+
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = GetPlainSecretInputDto.validate(input);
     if (!validated.ok) throw new Error(validated.issues[0]?.message ?? "Invalid input.");
     const { key, field } = validated.value;
     // The Api layer re-validates the field (assertValidField) as defense in
     // depth; the Hub owns the final word on which fields a secret has.
-    return await this.api.get(key, field);
+    const result = await this.api.get(key, field);
+    if (!isWaitingHumanResult(result)) {
+      // Sync fast-path unchanged: the bare value.
+      return result;
+    }
+    // Approval-gated secret (0.10.0 PR 2): a short abortable inline wait
+    // over operations.wait slices; a decision inside the window continues
+    // seamlessly through the one-shot operations.claim.
+    const waited = await waitInlineForOperation(this.api, result.operationId, {
+      totalMs: this.inlineWaitMs,
+      signal,
+    });
+    if (waited.outcome === "still_waiting") {
+      return {
+        status: "waiting_human",
+        operationId: result.operationId,
+        expiresAt: result.expiresAt,
+        summary: result.summary,
+      };
+    }
+    if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
+    if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
+    const claimed = await claimOperationOnce(this.api, result.operationId);
+    if (claimed.outcome === "error") return claimed.result;
+    return readSecretPlainClaim(claimed.claim).value;
   }
 }

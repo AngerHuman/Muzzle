@@ -26,7 +26,11 @@ import { Tool } from "./tools";
 import { BROWSER_TOOLS } from "./tools/browser";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
-import { CancelOperationTool, WaitForOperationTool } from "./tools/operations";
+import {
+  CancelOperationTool,
+  OperationContinuationRegistry,
+  WaitForOperationTool,
+} from "./tools/operations";
 import { GetPlainSecretTool } from "./tools/plain";
 import { SudoExecTool } from "./tools/sudo";
 import {
@@ -249,10 +253,19 @@ function getState() {
     });
     egressIdentity.start();
     const api = new TcpApi(config, session, { egressIdentity });
+    // 0.10.0 PR 2: the shared continuation registry — the approval-gated
+    // tools (sudo_exec, get_plain_secret, inject_secret) register their
+    // adapters here so the wait_for_operation ready path claims through
+    // them (fail-closed pre-claim hooks included).
+    const continuations = new OperationContinuationRegistry();
+    const plainSecretTool = new GetPlainSecretTool(api);
+    const injectSecretTool = new InjectSecretTool(api);
+    continuations.register(plainSecretTool.continuation);
+    continuations.register(injectSecretTool.continuation);
     const tools: Tool[] = [
-      new GetPlainSecretTool(api),
+      plainSecretTool,
       new ListSecretsTool(api),
-      new InjectSecretTool(api),
+      injectSecretTool,
       // Browser tools are always listed (static catalog, like the secrets
       // tools), instantiated from the shared BROWSER_TOOLS catalog so the
       // listed set cannot drift from the tool definitions. A Hub without the
@@ -261,15 +274,19 @@ function getState() {
       ...BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(api)),
       // 0.10.0 PR 1: the unified-operations tools, statically listed like the
       // secrets tools; a Hub without operations.* rejects the calls locally.
-      // No production continuation is registered in PR 1 — a ready operation
-      // fails closed at wait_for_operation without being claimed (PR 2/3
-      // adapters register theirs through OperationContinuationRegistry).
-      new WaitForOperationTool(api),
+      // The PR 2 adapters above register their continuations, so a ready
+      // operation of a known kind claims through them; an unregistered kind
+      // still fails closed without being claimed.
+      new WaitForOperationTool(api, continuations),
       new CancelOperationTool(api),
     ];
     // Linux-only: every other platform has no executor socket, so the tool
     // is absent from `tools/list` entirely and the catalog stays static.
-    if (process.platform === "linux") tools.push(new SudoExecTool(api, execd));
+    if (process.platform === "linux") {
+      const sudoExecTool = new SudoExecTool(api, execd);
+      continuations.register(sudoExecTool.continuation);
+      tools.push(sudoExecTool);
+    }
     const updater =
       runtime === undefined
         ? undefined

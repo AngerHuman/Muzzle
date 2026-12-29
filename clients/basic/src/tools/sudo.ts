@@ -11,13 +11,15 @@
  *   the binary hash, the normalized argv/cwd and the host's ceilings. Nothing
  *   here decides what may run; the Hub does, and the executor re-proves the
  *   facts before it spawns.
- * 2. **sudo.request (Hub)** — the one-shot grant rides the `OpResult`; the
- *   client-generated `requestId` doubles as the idempotency key, so a lost
- *   session recovers through `sudo.status` with the **same** grant (no re-mint
- *   of the `jti`).
+ * 2. **sudo.request (Hub)** — the one-shot grant rides the `OpResult` on the
+ *    sync `always` policy; the `approve` policy answers `waiting_human` and
+ *    the grant is minted only at `operations.claim` (0.10.0 PR 2). A fresh
+ *    per-call `idempotencyKey` dedupes retries; a transport failure on the
+ *    request fails closed with `sudo_transport_lost` (the grant is one-shot
+ *    and there is no recovery read any more).
  * 3. **Final gate** — the revoke epoch is captured before the Hub round-trip
- *   and re-checked right before the exec: a `sudo.revoke` processed while the
- *   request was in flight still refuses the run (H1, Race B).
+ *    and re-checked right before the exec: a `sudo.revoke` processed while the
+ *    request was in flight still refuses the run (H1, Race B).
  * 4. **exec (UDS)** — the grant is handed to `muzzle-execd`; an in-flight
  *   `sudo.revoke { killInFlight: true }` cancels it by `jti`.
  * 5. **sudo.report (Hub)** — fire-and-forget audit row; a broken report never
@@ -34,6 +36,7 @@ import {
   type SudoGrantEnvelope,
   type SudoReportParams,
   type SudoRequestParams,
+  type SudoRequestResult,
   type SudoRevokeEventPayload,
 } from "@muzzle/protocol/sudo";
 import {
@@ -49,13 +52,21 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
-import { type Api, ApiTransportError } from "../api";
+import { type Api, ApiOpError, ApiTransportError } from "../api";
 import type { ExecdClient } from "../execd/client";
 import { Tool } from ".";
+import {
+  claimOperationOnce,
+  INLINE_APPROVAL_WAIT_MS,
+  type InlineWaitOptions,
+  type OperationContinuation,
+  OperationContinuationError,
+  operationConsumedResult,
+  operationTerminalResult,
+  readSudoExecClaim,
+  waitInlineForOperation,
+} from "./operations";
 import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
-
-/** How long the recovery path waits for the session to come back. */
-const RECOVERY_WAIT_MS = 10_000;
 
 interface SudoExecInput {
   command: string;
@@ -145,19 +156,6 @@ function badRequest(message: string): Error {
 }
 
 /**
- * Only the two transport classes of failures are recoverable: a lost session
- * and an op deadline. `sudo_disabled` / `grant_expired` and every
- * verdict-shaped error are terminal — a recovery read cannot change them.
- */
-function isRecoverable(error: unknown): boolean {
-  // Terminal transport verdicts carry recoverable=false — the channel state
-  // machine sets that from the one shared close-code policy (channel/close.ts:
-  // 4401/4402/4403, a pin mismatch, or the third consecutive 4409): waiting
-  // for a session that will never return only delays the real cause.
-  return error instanceof ApiTransportError && error.recoverable !== false;
-}
-
-/**
  * Reads the one-shot `jti` out of the grant payload through the shared
  * `readGrantJti`. The jti only feeds the cancel side channel, but an
  * unreadable payload means the grant is not what the Hub signed — fail
@@ -192,10 +190,13 @@ export class SudoExecTool extends Tool {
   } as const;
   description =
     "Run a command on this host through the Muzzle sudo gate (Linux only). " +
-    "The Hub decides: the request is audited and may be denied. " +
+    "The Hub decides: the request is audited and may be denied or held for human approval. " +
     "No shell — args go to the process directly, so pipes/;/$VAR do not expand. " +
     "Explain why in `reason` (it is audited). " +
-    "Output is capped at 1 MiB per stream.";
+    "Output is capped at 1 MiB per stream. " +
+    "When approval is required the tool waits briefly for a decision; if none arrives it " +
+    "returns a structured waiting_human result with the operationId — poll wait_for_operation " +
+    "with it to claim the grant and run the command once approved.";
   // The advertised schema is owned by the contract registry (F16); the DTO
   // above remains the validation boundary. The two-stage timeout policy
   // (wire bounds rejected at the DTO, host budget clamped here in execute())
@@ -231,10 +232,39 @@ export class SudoExecTool extends Tool {
   constructor(
     api: Api,
     private readonly execd: ExecdClient,
+    options: InlineWaitOptions = {},
   ) {
     super(api);
+    this.inlineWaitMs = options.inlineWaitMs ?? INLINE_APPROVAL_WAIT_MS;
     this.api.onSudoRevoke((event) => this.handleRevoke(event));
   }
+
+  /** The inline approval-wait budget (default ~5 s; test seam overrides it). */
+  private readonly inlineWaitMs: number;
+
+  /**
+   * The `sudo.exec` continuation registered in the OperationContinuationRegistry
+   * (0.10.0 PR 2): the `wait_for_operation` ready path claims the operation and
+   * runs the command through this adapter. `beforeClaim` fails closed when the
+   * gate is closed (the one-shot operation is NOT burned); `afterClaim` execs
+   * via execd with the freshly minted grant and reports the outcome — the
+   * grant itself never rides an MCP tool result.
+   */
+  readonly continuation: OperationContinuation = {
+    kind: "sudo.exec",
+    beforeClaim: async () => {
+      if (!this.api.sudoEnabled()) {
+        throw new OperationContinuationError(
+          "sudo_disabled",
+          "muzzle: sudo_disabled: sudo is not enabled for this exclave",
+        );
+      }
+    },
+    afterClaim: async (ctx) => {
+      const claim = readSudoExecClaim(ctx.claim);
+      return await this.execGrantedAndReport(claim.requestId, claim.grant, claim.timeoutMs);
+    },
+  };
 
   /** Fires one `sudo.report` and tracks it until it settles (F29). */
   private trackReport(params: SudoReportParams): void {
@@ -286,10 +316,11 @@ export class SudoExecTool extends Tool {
       signal,
     );
 
-    // The client-generated requestId doubles as the idempotency key: without
-    // it the server would mint a different primary key and `sudoStatus` would
-    // answer `not_found` after a lost session.
-    const requestId = `sr_${crypto.randomUUID()}`;
+    // A fresh per-call idempotency key (0.10.0 PR 2): the Hub dedupes a
+    // retry on it. The deprecated params.requestId keeps the same value for
+    // old servers that still used it as the row key; new servers read only
+    // the frame idempotencyKey and generate the operationId themselves.
+    const idempotencyKey = `sr_${crypto.randomUUID()}`;
 
     // The grant always stays within the host's budget (`prepared.maxTimeoutMs`,
     // the executor's compiled-in ceiling): a Hub default must not outlive what
@@ -306,7 +337,7 @@ export class SudoExecTool extends Tool {
         : Math.min(Math.max(request.timeoutMs, SUDO_REQUEST_LIMITS.minTimeoutMs), hostBudget);
 
     const params: SudoRequestParams = {
-      requestId,
+      requestId: idempotencyKey,
       command: prepared.command,
       execPath: prepared.execPath,
       binarySha256: prepared.binarySha256,
@@ -318,32 +349,66 @@ export class SudoExecTool extends Tool {
       timeoutMs,
     };
 
-    // Step 2 — the Hub decision, with recovery through `sudo.status` when the
-    // session drops (or the op deadline fires) after the OP left: the same
-    // grant comes back, no new jti is minted.
-    let granted: { grant: SudoGrantEnvelope; timeoutMs: number };
+    // Step 2 — the Hub decision (0.10.0 PR 2). The sync `always` policy
+    // answers `approved` with the one-shot grant; the `approve` policy answers
+    // `waiting_human` and the grant is minted only at operations.claim. A
+    // transport failure on the request fails closed: the grant is one-shot
+    // and there is no recovery read any more.
+    let operationRequestId: string;
+    let grant: SudoGrantEnvelope;
+    let grantTimeoutMs: number;
+    let result: SudoRequestResult;
     try {
-      const result = await this.api.sudoRequest(params, requestId);
-      if (result.status === "approved") {
-        granted = { grant: result.grant, timeoutMs: result.timeoutMs };
-      } else {
-        // The TODO `approve` policy: auto-approve is the only open policy, so
-        // a pending row is unreachable today and refuses rather than waits silently.
+      result = await this.api.sudoRequest(params, idempotencyKey);
+    } catch (error) {
+      if (error instanceof ApiOpError && error.code === "operation_already_consumed") {
+        // Same-key replay after the operation was consumed: the one-shot
+        // grant is never re-minted — answer a clear structured error.
+        return {
+          status: "error",
+          code: "operation_already_consumed",
+          message:
+            "This sudo request was already consumed (the grant is one-shot and never " +
+            "re-minted). Call sudo_exec again to create a fresh request.",
+        };
+      }
+      if (error instanceof ApiTransportError) {
         throw new Error(
-          `muzzle: sudo_pending: request ${requestId} is awaiting approval (not available yet)`,
+          "muzzle: sudo_transport_lost: the sudo.request answer was lost " +
+            `(${messageOnly(error)}); the grant is one-shot and cannot be recovered — ` +
+            "call sudo_exec again with a fresh request",
         );
       }
-    } catch (error) {
-      if (!isRecoverable(error)) throw error;
-      const ready = await this.api.waitForReady(RECOVERY_WAIT_MS, signal);
-      if (!ready) {
-        throw new Error(`muzzle: sudo_recovery_failed: session did not come back for ${requestId}`);
+      throw error;
+    }
+    if (result.status === "approved") {
+      operationRequestId = result.requestId;
+      grant = result.grant;
+      grantTimeoutMs = result.timeoutMs;
+    } else {
+      // waiting_human: a short abortable inline wait (~5 s) over
+      // operations.wait slices, respecting the tool AbortSignal. A decision
+      // inside the window continues seamlessly through operations.claim.
+      const waited = await waitInlineForOperation(this.api, result.operationId, {
+        totalMs: this.inlineWaitMs,
+        signal,
+      });
+      if (waited.outcome === "still_waiting") {
+        return {
+          status: "waiting_human",
+          operationId: result.operationId,
+          expiresAt: result.expiresAt,
+          summary: result.summary,
+        };
       }
-      const status = await this.api.sudoStatus(requestId);
-      if (status.status !== "approved" || status.grant === null || status.timeoutMs === null) {
-        throw new Error(`muzzle: sudo_recovery_failed: request ${requestId} is ${status.status}`);
-      }
-      granted = { grant: status.grant, timeoutMs: status.timeoutMs };
+      if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
+      if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
+      const claimed = await claimOperationOnce(this.api, result.operationId);
+      if (claimed.outcome === "error") return claimed.result;
+      const claim = readSudoExecClaim(claimed.claim);
+      operationRequestId = claim.requestId;
+      grant = claim.grant;
+      grantTimeoutMs = claim.timeoutMs;
     }
 
     // Step 3 — the final fail-closed gate: the approval is only as good as
@@ -357,14 +422,30 @@ export class SudoExecTool extends Tool {
       throw new Error("muzzle: sudo_denied: cancelled before execution");
     }
 
-    const jti = grantJti(granted.grant);
+    // Steps 4-5 — the privileged run and the fire-and-forget audit report.
+    // `sudo.report` requestId carries the Hub-generated operationId.
+    return await this.execGrantedAndReport(operationRequestId, grant, grantTimeoutMs, signal);
+  }
 
-    // Step 4 — the privileged run. The jti stays in `activeExecs` while the
-    // child lives, so a `killInFlight` revoke can cancel it by id.
+  /**
+   * Steps 4-5 — the privileged run under a granted envelope plus the
+   * fire-and-forget audit report. Shared by the inline approval path and the
+   * registered `sudo.exec` continuation (the wait_for_operation ready path).
+   * The jti stays in `activeExecs` while the child lives, so a
+   * `killInFlight` revoke can cancel it by id; a broken report never breaks
+   * the command answer.
+   */
+  private async execGrantedAndReport(
+    requestId: string,
+    grant: SudoGrantEnvelope,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const jti = grantJti(grant);
     this.activeExecs.add(jti);
     let result: ExecdExecResult;
     try {
-      result = await this.execd.exec(granted.grant, granted.timeoutMs, signal);
+      result = await this.execd.exec(grant, timeoutMs, signal);
     } catch (error) {
       // The grant was approved but never produced a result (execd refused,
       // the binary changed, the run was abandoned). Report the terminal
@@ -387,11 +468,10 @@ export class SudoExecTool extends Tool {
       this.activeExecs.delete(jti);
     }
 
-    // Step 5 — fire-and-forget audit: the server records the real outcome
-    // against the row the request created. A broken report never changes
-    // what the agent sees, and the command's output never rides the log.
-    // Tracked for the shutdown drain (F29), so a stdin EOF right after the
-    // answer cannot drop the row while its op is still waiting for the Hub.
+    // Fire-and-forget audit: the server records the real outcome against the
+    // row the request created. Tracked for the shutdown drain (F29), so a
+    // stdin EOF right after the answer cannot drop the row while its op is
+    // still waiting for the Hub.
     this.trackReport({
       requestId,
       jti,

@@ -78,9 +78,9 @@ function sudoRecord(overrides: object = {}): SudoRequestRecord {
 }
 
 describe("sudo vocabulary", () => {
-  test("the ops catalog advertises the three sudo methods", () => {
+  test("the ops catalog advertises the sudo methods (sudo.status retired in 0.10.0 PR 2)", () => {
     expect(OPS_METHOD_NAMES).toContain("sudo.request");
-    expect(OPS_METHOD_NAMES).toContain("sudo.status");
+    expect(OPS_METHOD_NAMES).not.toContain("sudo.status");
     expect(OPS_METHOD_NAMES).toContain("sudo.report");
   });
 

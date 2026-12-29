@@ -4,11 +4,13 @@ import { useTestServer } from "./helpers";
 
 /**
  * The sudo REST surface end-to-end through the real server (`startMuzzleServer`
- * via `useTestServer` + `fetch`): the admin guard, the policy gate (422 on
- * `approve`/`lease`), the posture gate (409), the policy/revoke mutations
- * (including the optional revoke body and the honest `pushed` flag), the
- * audit-history list, the signing-keys read and the rotation-status gate.
- * Exclave rows are inserted directly — these tests need rows, not builds.
+ * via `useTestServer` + `fetch`): the admin guard, the policy gate (the open
+ * `approve`, the refused `lease`), the posture gate (409), the policy/revoke
+ * mutations (including the optional revoke body and the honest `pushed` flag),
+ * the audit-history list — the `operations` INNER JOIN `sudo_executions`
+ * projection with its documented status mapping (0.10.0 PR 2) — the
+ * signing-keys read and the rotation-status gate. Exclave rows are inserted
+ * directly — these tests need rows, not builds.
  */
 
 const ctx = useTestServer();
@@ -64,16 +66,28 @@ function sudoEnabled(id: string): number {
   return row.sudo_enabled;
 }
 
-/** Inserts one audit row straight into SQLite (the NOT NULL columns only). */
-function insertRequest(id: string, exclaveId: string, createdAt: string): void {
+/** Seeds one audit row: an operations row plus its sudo_executions projection. */
+function seedAuditRow(
+  id: string,
+  exclaveId: string,
+  createdAt: string,
+  seed: { status?: string; args?: string[]; jti?: string | null } = {},
+): void {
   ctx.instance.db
     .query(
-      `INSERT INTO sudo_requests (id, exclave_id, host_id, caller_uid, command, exec_path,
-         binary_sha256, cwd, reason, status, timeout_ms, created_at)
-       VALUES (?, ?, 'host-1234', 1000, 'echo', '/usr/bin/echo', ?, '/home/operator',
-         'restart the service', 'approved', 60000, ?)`,
+      `INSERT INTO operations (id, exclave_id, session_id, kind, requires_approval, request_hash,
+         status, summary, details_json, created_at, updated_at, expires_at)
+       VALUES (?, ?, NULL, 'sudo.exec', 0, 'hash', ?, 'summary', '{}', ?, ?, NULL)`,
     )
-    .run(id, exclaveId, "ab".repeat(32), createdAt);
+    .run(id, exclaveId, seed.status ?? "consumed", createdAt, createdAt);
+  ctx.instance.db
+    .query(
+      `INSERT INTO sudo_executions (operation_id, host_id, caller_uid, profile, command, exec_path,
+         binary_sha256, args_json, cwd, reason, timeout_ms, jti)
+       VALUES (?, 'host-1234', 1000, NULL, 'echo', '/usr/bin/echo', ?, ?, '/home/operator',
+         'restart the service', 60000, ?)`,
+    )
+    .run(id, "ab".repeat(32), JSON.stringify(seed.args ?? []), seed.jti ?? null);
 }
 
 describe("sudo routes: admin guard", () => {
@@ -130,26 +144,29 @@ describe("PATCH /api/exclaves/:id/sudo", () => {
     expect(sudoEnabled("ex_route_revoked_open")).toBe(0);
   });
 
-  test("policy approve/lease is 422 until the flow opens them", async () => {
+  test("policy approve is OPEN (200); lease is 422; always is accepted; unknown exclave 404", async () => {
     insertExclave("ex_route_policy", { enabled: 0 });
-    for (const policy of ["approve", "lease"]) {
-      const response = await ctx.api("/api/exclaves/ex_route_policy/sudo", {
-        method: "PATCH",
-        body: JSON.stringify({ policy }),
-      });
-      expect(response.status).toBe(422);
-      const body = (await response.json()) as { error: string };
-      expect(body.error).toMatch(/always/u);
-    }
-  });
 
-  test("policy always is accepted; an unknown exclave is 404", async () => {
-    insertExclave("ex_route_policy_ok", { enabled: 0 });
-    const response = await ctx.api("/api/exclaves/ex_route_policy_ok/sudo", {
+    // 0.10.0 PR 2: the approval queue is open.
+    const approve = await ctx.api("/api/exclaves/ex_route_policy/sudo", {
+      method: "PATCH",
+      body: JSON.stringify({ policy: "approve" }),
+    });
+    expect(approve.status).toBe(200);
+
+    const lease = await ctx.api("/api/exclaves/ex_route_policy/sudo", {
+      method: "PATCH",
+      body: JSON.stringify({ policy: "lease" }),
+    });
+    expect(lease.status).toBe(422);
+    const leaseBody = (await lease.json()) as { error: string };
+    expect(leaseBody.error).toMatch(/lease/u);
+
+    const always = await ctx.api("/api/exclaves/ex_route_policy/sudo", {
       method: "PATCH",
       body: JSON.stringify({ policy: "always" }),
     });
-    expect(response.status).toBe(200);
+    expect(always.status).toBe(200);
 
     const missing = await ctx.api("/api/exclaves/ex_route_ghost/sudo", {
       method: "PATCH",
@@ -255,8 +272,8 @@ describe("GET /api/sudo/requests", () => {
   test("a full page answers nextBefore; paging with it loses no tied row", async () => {
     insertExclave("ex_paging");
     // Two rows sharing one millisecond: the id tiebreaker decides the order.
-    insertRequest("sr_a", "ex_paging", "2026-01-02T00:00:00.000Z");
-    insertRequest("sr_b", "ex_paging", "2026-01-02T00:00:00.000Z");
+    seedAuditRow("op_a", "ex_paging", "2026-01-02T00:00:00.000Z");
+    seedAuditRow("op_b", "ex_paging", "2026-01-02T00:00:00.000Z");
 
     const first = await ctx.api("/api/sudo/requests?exclaveId=ex_paging&limit=1");
     expect(first.status).toBe(200);
@@ -264,13 +281,13 @@ describe("GET /api/sudo/requests", () => {
       requests: Array<{ id: string }>;
       nextBefore: string | null;
     };
-    // Newest first, id DESC within one timestamp: sr_b leads, and the full
+    // Newest first, id DESC within one timestamp: op_b leads, and the full
     // page answers a cursor for the next walk.
-    expect(firstBody.requests.map((request) => request.id)).toEqual(["sr_b"]);
+    expect(firstBody.requests.map((request) => request.id)).toEqual(["op_b"]);
     expect(typeof firstBody.nextBefore).toBe("string");
 
     // Re-requesting with that cursor does not fail and keeps the tie-boundary
-    // row sr_a alive instead of dropping it.
+    // row op_a alive instead of dropping it.
     const second = await ctx.api(
       `/api/sudo/requests?exclaveId=ex_paging&limit=1&before=${firstBody.nextBefore ?? ""}`,
     );
@@ -279,17 +296,17 @@ describe("GET /api/sudo/requests", () => {
       requests: Array<{ id: string }>;
       nextBefore: string | null;
     };
-    expect(secondBody.requests.map((request) => request.id)).toEqual(["sr_a"]);
-    // sr_a is the last row: the walk ends here, so no cursor is sent (F64) —
+    expect(secondBody.requests.map((request) => request.id)).toEqual(["op_a"]);
+    // op_a is the last row: the walk ends here, so no cursor is sent —
     // an exactly-full page must not advertise a phantom next page.
     expect(secondBody.nextBefore).toBeNull();
   });
 
-  test("an exactly-full page (rows == limit) answers nextBefore: null (F64)", async () => {
+  test("an exactly-full page (rows == limit) answers nextBefore: null", async () => {
     insertExclave("ex_exact");
-    insertRequest("sr_1", "ex_exact", "2026-01-02T00:00:00.000Z");
-    insertRequest("sr_2", "ex_exact", "2026-01-03T00:00:00.000Z");
-    insertRequest("sr_3", "ex_exact", "2026-01-04T00:00:00.000Z");
+    seedAuditRow("op_1", "ex_exact", "2026-01-02T00:00:00.000Z");
+    seedAuditRow("op_2", "ex_exact", "2026-01-03T00:00:00.000Z");
+    seedAuditRow("op_3", "ex_exact", "2026-01-04T00:00:00.000Z");
 
     // 3 rows, limit=3: the page is full but the history ends with it.
     const full = await ctx.api("/api/sudo/requests?exclaveId=ex_exact&limit=3");
@@ -310,9 +327,11 @@ describe("GET /api/sudo/requests", () => {
     expect(typeof partialBody.nextBefore).toBe("string");
   });
 
-  test("one row pins the full 26-field list record, in wire order (F63)", async () => {
+  test("one row pins the full 26-field list record, in wire order", async () => {
     insertExclave("ex_list_contract");
-    insertRequest("sr_list_contract", "ex_list_contract", "2026-01-02T00:00:00.000Z");
+    seedAuditRow("op_list_contract", "ex_list_contract", "2026-01-02T00:00:00.000Z", {
+      jti: "jti-1",
+    });
 
     const response = await ctx.api("/api/sudo/requests?exclaveId=ex_list_contract");
     expect(response.status).toBe(200);
@@ -327,7 +346,7 @@ describe("GET /api/sudo/requests", () => {
 
     const row = body.requests[0];
     if (row === undefined) throw new Error("expected one request row");
-    // The exact SudoRequestListItem field set, in wire order (F63): the list
+    // The exact SudoRequestListItem field set, in wire order: the list
     // carries argsCount/argsPreview, never the full argv.
     expect(Object.keys(row)).toEqual([
       "id",
@@ -357,8 +376,10 @@ describe("GET /api/sudo/requests", () => {
       "createdAt",
       "reportedAt",
     ]);
+    // The operation status maps onto the legacy wire vocabulary
+    // (consumed → approved; see the sudo repository's documented mapping).
     expect(row).toEqual({
-      id: "sr_list_contract",
+      id: "op_list_contract",
       exclaveId: "ex_list_contract",
       sessionId: null,
       hostId: "host-1234",
@@ -373,7 +394,7 @@ describe("GET /api/sudo/requests", () => {
       reason: "restart the service",
       status: "approved",
       timeoutMs: 60000,
-      jti: null,
+      jti: "jti-1",
       grantExpiresAt: null,
       exitCode: null,
       signal: null,
@@ -387,15 +408,13 @@ describe("GET /api/sudo/requests", () => {
     });
   });
 
-  test("the detail read (?requestId=) returns the one full record with the argv (F63)", async () => {
+  test("the detail read (?requestId=) returns the one full record with the argv", async () => {
     insertExclave("ex_detail_contract");
-    insertRequest("sr_detail_contract", "ex_detail_contract", "2026-01-02T00:00:00.000Z");
-    // Give the row a real argv to prove the detail carries it.
-    ctx.instance.db
-      .query("UPDATE sudo_requests SET args_json = ? WHERE id = 'sr_detail_contract'")
-      .run(JSON.stringify(["--no-pager", "status"]));
+    seedAuditRow("op_detail_contract", "ex_detail_contract", "2026-01-02T00:00:00.000Z", {
+      args: ["--no-pager", "status"],
+    });
 
-    const response = await ctx.api("/api/sudo/requests?requestId=sr_detail_contract");
+    const response = await ctx.api("/api/sudo/requests?requestId=op_detail_contract");
     expect(response.status).toBe(200);
     const body = (await response.json()) as {
       requests: Array<Record<string, unknown>>;
@@ -409,7 +428,7 @@ describe("GET /api/sudo/requests", () => {
     expect(row?.argsPreview).toBe("--no-pager status");
 
     // An unknown id is a 404, an oversized id a 400 — no silent empty page.
-    expect((await ctx.api("/api/sudo/requests?requestId=sr_missing")).status).toBe(404);
+    expect((await ctx.api("/api/sudo/requests?requestId=op_missing")).status).toBe(404);
     expect((await ctx.api(`/api/sudo/requests?requestId=${"x".repeat(129)}`)).status).toBe(400);
     // The list still hides the argv.
     const list = (await (
@@ -419,6 +438,27 @@ describe("GET /api/sudo/requests", () => {
     };
     expect(list.requests[0]).not.toHaveProperty("args");
     expect(list.requests[0]?.argsCount).toBe(2);
+  });
+
+  test("the status filter maps the legacy vocabulary onto the operation statuses", async () => {
+    insertExclave("ex_status_map");
+    seedAuditRow("op_waiting", "ex_status_map", "2026-01-02T00:00:00.000Z", {
+      status: "waiting_human",
+    });
+    seedAuditRow("op_failed", "ex_status_map", "2026-01-03T00:00:00.000Z", { status: "failed" });
+
+    const pending = (await (
+      await ctx.api("/api/sudo/requests?exclaveId=ex_status_map&status=pending")
+    ).json()) as { requests: Array<{ id: string; status: string }> };
+    expect(pending.requests.map((row) => row.id)).toEqual(["op_waiting"]);
+    expect(pending.requests[0]?.status).toBe("pending");
+
+    // failed maps onto the legacy "expired" vocabulary.
+    const expired = (await (
+      await ctx.api("/api/sudo/requests?exclaveId=ex_status_map&status=expired")
+    ).json()) as { requests: Array<{ id: string; status: string }> };
+    expect(expired.requests.map((row) => row.id)).toEqual(["op_failed"]);
+    expect(expired.requests[0]?.status).toBe("expired");
   });
 });
 

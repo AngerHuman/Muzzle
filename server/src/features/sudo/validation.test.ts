@@ -10,7 +10,6 @@ import {
   validateSudoExecdDownloadTokenParams,
   validateSudoReportParams,
   validateSudoRequestParams,
-  validateSudoStatusParams,
 } from "./validation";
 
 /**
@@ -206,21 +205,6 @@ describe("validateSudoRequestParams", () => {
   });
 });
 
-describe("validateSudoStatusParams", () => {
-  test("accepts one non-empty request id within the cap", () => {
-    expect(validateSudoStatusParams({ requestId: "sr_1" })).toEqual({ requestId: "sr_1" });
-    const rejections: Array<[unknown, string]> = [
-      [{ requestId: "" }, "requestId"],
-      [{}, "requestId"],
-      [{ requestId: "r".repeat(129) }, "requestId"],
-      [null, "params"],
-    ];
-    for (const [params, reason] of rejections) {
-      expectSudoError(() => validateSudoStatusParams(params), reason);
-    }
-  });
-});
-
 describe("validateSudoReportParams", () => {
   test("accepts the full report and keeps absent optionals absent", () => {
     expect(
@@ -279,17 +263,19 @@ describe("validateSudoReportParams", () => {
 });
 
 describe("validatePolicyPatch", () => {
-  test("every field is optional; the policy gate answers named for approve/lease", () => {
+  test("every field is optional; approve is open, lease answers named", () => {
     expect(validatePolicyPatch({})).toEqual({});
     expect(validatePolicyPatch({ enabled: false })).toEqual({ enabled: false });
     expect(validatePolicyPatch({ enabled: true, policy: "always" })).toEqual({
       enabled: true,
       policy: "always",
     });
+    // 0.10.0 PR 2: the approval queue is open — `approve` routes sudo.request
+    // through the unified operations waiting_human path.
+    expect(validatePolicyPatch({ policy: "approve" })).toEqual({ policy: "approve" });
 
     const rejections: Array<[unknown, string, RegExp?]> = [
-      [{ policy: "approve" }, "policy_not_supported", /Only policy 'always' is enabled/],
-      [{ policy: "lease" }, "policy_not_supported"],
+      [{ policy: "lease" }, "policy_not_supported", /Policy 'lease' is not supported/],
       [{ policy: "zombie" }, "policy"],
       [{ enabled: "yes" }, "enabled"],
       [null, "params"],

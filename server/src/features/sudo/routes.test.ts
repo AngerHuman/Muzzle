@@ -5,12 +5,19 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExclavePosture } from "@muzzle/protocol";
+import type { OperationStatus } from "@muzzle/protocol/operations";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import { errorResponse } from "../../core/http/response";
 import { Router } from "../../core/http/router";
 import type { ExclaveEventPort } from "../../core/ops";
 import { Auth } from "../auth";
+import {
+  OperationMaterializerRegistry,
+  type OperationRow,
+  type OperationsServiceDeps,
+  WaiterHub,
+} from "../operations";
 import { ExecdDistribution, type ExecdDistributionDeps, type ReleaseFetchFn } from "./execd-dist";
 import { registerSudoRoutes } from "./routes";
 import { ensureSudoSigningKeys } from "./signing";
@@ -21,8 +28,10 @@ import type { SudoServiceDeps } from "./types";
  * an in-memory database — the layer below the end-to-end suite in
  * `server/test/sudo-routes.test.ts`. What it pins here is the route-level
  * contract: the admin guard, the `SudoError` → HTTP status mapping (404/409/
- * 422/400), the optional revoke body and the honest `pushed` flag — without
- * paying for a full server boot per assertion.
+ * 422/400), the optional revoke body, the honest `pushed` flag, and — since
+ * 0.10.0 PR 2 — the `operations` INNER JOIN `sudo_executions` audit
+ * projection of `GET /api/sudo/requests` (shape, status mapping, keyset
+ * pagination, detail read) plus the open `approve` policy patch.
  */
 
 const LINUX_POSTURE: ExclavePosture = {
@@ -62,12 +71,32 @@ async function makeHarness(): Promise<Harness> {
       return pushes.length;
     },
   };
+  const hub = new WaiterHub();
+  const materializers = new OperationMaterializerRegistry();
+  const operationsDeps: OperationsServiceDeps = {
+    db,
+    config,
+    hub,
+    materializers,
+    projectOperation: (row: OperationRow) => ({
+      operationId: row.id,
+      exclaveId: row.exclave_id,
+      kind: row.kind,
+      status: row.status,
+      requiresApproval: row.requires_approval === 1,
+      summary: row.summary,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      expiresAt: row.expires_at,
+    }),
+  };
   const sudo: SudoServiceDeps = {
     db,
     config,
     signer: ensureSudoSigningKeys({ dbPath: ":memory:", sudoSigningAlg: "ed25519" }),
     eventPort,
     adminEvents: { broadcast: () => {} },
+    operations: operationsDeps,
   };
 
   const router = new Router();
@@ -173,6 +202,41 @@ function insertExclave(
   );
 }
 
+/** Seeds one audit row: an operations row plus its sudo_executions projection. */
+function seedAuditRow(
+  db: Database,
+  id: string,
+  seed: {
+    exclaveId?: string;
+    status?: OperationStatus;
+    createdAt?: string;
+    command?: string;
+    args?: string[];
+    jti?: string | null;
+    reportedAt?: string | null;
+  } = {},
+): void {
+  const createdAt = seed.createdAt ?? "2026-01-01T00:00:00.000Z";
+  db.query(
+    `INSERT INTO operations (id, exclave_id, session_id, kind, requires_approval, request_hash,
+       status, summary, details_json, created_at, updated_at, expires_at)
+     VALUES (?, ?, 'sess-1', 'sudo.exec', 0, 'hash', ?, 'summary', '{}', ?, ?, NULL)`,
+  ).run(id, seed.exclaveId ?? "ex_audit", seed.status ?? "consumed", createdAt, createdAt);
+  db.query(
+    `INSERT INTO sudo_executions (operation_id, host_id, caller_uid, profile, command, exec_path,
+       binary_sha256, args_json, cwd, reason, timeout_ms, jti, grant_expires_at, reported_at)
+     VALUES (?, 'host-1234', 1000, NULL, ?, '/bin/echo', ?, ?, '/home/operator', 'reason', 60000,
+       ?, NULL, ?)`,
+  ).run(
+    id,
+    seed.command ?? "echo",
+    "ab".repeat(32),
+    JSON.stringify(seed.args ?? ["hello"]),
+    seed.jti ?? null,
+    seed.reportedAt ?? null,
+  );
+}
+
 describe("sudo routes: admin guard", () => {
   test("every route answers 401 without the bearer token", async () => {
     const harness = await makeHarness();
@@ -234,17 +298,23 @@ describe("PATCH /api/exclaves/:id/sudo error mapping", () => {
     }
   });
 
-  test("policy_not_supported (approve/lease) is 422, other bad_request is 400", async () => {
+  test("approve is OPEN (200); lease is 422 policy_not_supported; other bad_request is 400", async () => {
     const harness = await makeHarness();
     insertExclave(harness.db, "ex_policy", { enabled: 0 });
 
-    for (const policy of ["approve", "lease"]) {
-      const response = await call(harness, "PATCH", "/api/exclaves/ex_policy/sudo", {
-        body: { policy },
-      });
-      expect(response.status).toBe(422);
-      expect(((await response.json()) as { error: string }).error).toMatch(/always/u);
-    }
+    // 0.10.0 PR 2: the approval queue is open — `approve` patches cleanly.
+    const approve = await call(harness, "PATCH", "/api/exclaves/ex_policy/sudo", {
+      body: { policy: "approve" },
+    });
+    expect(approve.status).toBe(200);
+    const record = (await approve.json()) as { sudo?: { policy?: string } };
+    expect(record.sudo?.policy).toBe("approve");
+
+    const lease = await call(harness, "PATCH", "/api/exclaves/ex_policy/sudo", {
+      body: { policy: "lease" },
+    });
+    expect(lease.status).toBe(422);
+    expect(((await lease.json()) as { error: string }).error).toMatch(/lease/u);
 
     const malformed = await call(harness, "PATCH", "/api/exclaves/ex_policy/sudo", {
       body: { enabled: "yes" },
@@ -330,6 +400,143 @@ describe("GET /api/sudo/requests", () => {
     expect((await call(harness, "GET", "/api/sudo/requests?status=nope")).status).toBe(400);
     expect((await call(harness, "GET", "/api/sudo/requests?limit=0")).status).toBe(400);
     expect((await call(harness, "GET", "/api/sudo/requests?before=abc")).status).toBe(400);
+  });
+
+  test("the join projection preserves the wire shape and maps the operation statuses", async () => {
+    const harness = await makeHarness();
+    seedAuditRow(harness.db, "op_0001", {
+      status: "consumed",
+      createdAt: "2026-01-01T00:00:01.000Z",
+      jti: "jti-1",
+      reportedAt: "2026-01-01T00:05:00.000Z",
+    });
+    seedAuditRow(harness.db, "op_0002", {
+      status: "waiting_human",
+      createdAt: "2026-01-01T00:00:02.000Z",
+      command: "cat",
+      args: ["/etc/hostname"],
+    });
+
+    const response = await call(harness, "GET", "/api/sudo/requests");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      requests: Array<Record<string, unknown>>;
+      nextBefore: string | null;
+    };
+    expect(body.nextBefore).toBeNull();
+    expect(body.requests).toHaveLength(2);
+    // Newest first.
+    expect(body.requests[0]?.id).toBe("op_0002");
+    expect(body.requests[1]?.id).toBe("op_0001");
+
+    // The exact SudoRequestListItem keys, with the mapped legacy statuses.
+    const waiting = body.requests[0] as Record<string, unknown>;
+    expect(Object.keys(waiting).sort()).toEqual(
+      [
+        "id",
+        "exclaveId",
+        "sessionId",
+        "hostId",
+        "callerUid",
+        "profile",
+        "command",
+        "execPath",
+        "binarySha256",
+        "argsCount",
+        "argsPreview",
+        "cwd",
+        "reason",
+        "status",
+        "timeoutMs",
+        "jti",
+        "grantExpiresAt",
+        "exitCode",
+        "signal",
+        "durationMs",
+        "stdoutBytes",
+        "stderrBytes",
+        "truncated",
+        "outputSha256",
+        "createdAt",
+        "reportedAt",
+      ].sort(),
+    );
+    expect(waiting.status).toBe("pending");
+    expect(waiting.command).toBe("cat");
+    expect(waiting.argsCount).toBe(1);
+    expect(waiting.argsPreview).toBe("/etc/hostname");
+    expect(waiting.jti).toBeNull();
+
+    const consumed = body.requests[1] as Record<string, unknown>;
+    expect(consumed.status).toBe("approved");
+    expect(consumed.jti).toBe("jti-1");
+    expect(consumed.reportedAt).toBe("2026-01-01T00:05:00.000Z");
+  });
+
+  test("the status filter takes the legacy vocabulary and matches the mapped operation statuses", async () => {
+    const harness = await makeHarness();
+    seedAuditRow(harness.db, "op_w", { status: "waiting_human" });
+    seedAuditRow(harness.db, "op_c", { status: "consumed" });
+    seedAuditRow(harness.db, "op_f", { status: "failed" });
+    seedAuditRow(harness.db, "op_r", { status: "revoked" });
+
+    const ids = async (status: string) => {
+      const response = await call(harness, "GET", `/api/sudo/requests?status=${status}`);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { requests: Array<{ id: string }> };
+      return body.requests.map((row) => row.id).sort();
+    };
+    expect(await ids("pending")).toEqual(["op_w"]);
+    expect(await ids("approved")).toEqual(["op_c"]);
+    expect(await ids("expired")).toEqual(["op_f"]);
+    expect(await ids("revoked")).toEqual(["op_r"]);
+  });
+
+  test("keyset pagination: nextBefore walks the pages without drops or duplicates", async () => {
+    const harness = await makeHarness();
+    for (const [id, createdAt] of [
+      ["op_p1", "2026-01-01T00:00:01.000Z"],
+      ["op_p2", "2026-01-01T00:00:02.000Z"],
+      ["op_p3", "2026-01-01T00:00:03.000Z"],
+    ] as const) {
+      seedAuditRow(harness.db, id, { createdAt });
+    }
+
+    const seen: string[] = [];
+    let before: string | null = null;
+    for (let page = 0; page < 5; page += 1) {
+      const query = before === null ? "limit=2" : `limit=2&before=${encodeURIComponent(before)}`;
+      const response = await call(harness, "GET", `/api/sudo/requests?${query}`);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        requests: Array<{ id: string }>;
+        nextBefore: string | null;
+      };
+      seen.push(...body.requests.map((row) => row.id));
+      if (body.nextBefore === null) break;
+      before = body.nextBefore;
+    }
+    expect(seen).toEqual(["op_p3", "op_p2", "op_p1"]);
+  });
+
+  test("the detail read answers one full record (with argv) by request id = operation id", async () => {
+    const harness = await makeHarness();
+    seedAuditRow(harness.db, "op_detail", { args: ["a", "b"], jti: "jti-d" });
+
+    const response = await call(harness, "GET", "/api/sudo/requests?requestId=op_detail");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      requests: Array<Record<string, unknown>>;
+      nextBefore: string | null;
+    };
+    expect(body.nextBefore).toBeNull();
+    expect(body.requests).toHaveLength(1);
+    expect(body.requests[0]?.id).toBe("op_detail");
+    expect(body.requests[0]?.args).toEqual(["a", "b"]);
+    expect(body.requests[0]?.jti).toBe("jti-d");
+
+    // An unknown id is 404.
+    expect((await call(harness, "GET", "/api/sudo/requests?requestId=op_ghost")).status).toBe(404);
   });
 });
 

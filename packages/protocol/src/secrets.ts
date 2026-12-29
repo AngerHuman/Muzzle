@@ -39,3 +39,37 @@ export interface SecretSummaryList {
   /** More rows exist beyond this page (count or byte budget) — keep paging. */
   truncated: boolean;
 }
+
+// --- secrets.get / secrets.inject results (0.10.0 PR 2) -------------------------------------
+
+/**
+ * The `secrets.get` answer. The sync fast-path keeps its historical shape
+ * (`status` absent or "ok"); when the secret row carries
+ * `require_approval = 1` the Hub instead creates a `secret.plain` operation
+ * and answers the waiting_human branch — the value is revealed only at
+ * `operations.claim`.
+ */
+export type SecretsGetResult =
+  | { status?: "ok"; value: string }
+  | { status: "waiting_human"; operationId: string; expiresAt: string; summary: string };
+
+/**
+ * The `secrets.inject` answer: same two branches as `secrets.get`; the
+ * waiting_human branch creates a `secret.inject` operation and the values
+ * are revealed only at `operations.claim`.
+ */
+export type SecretsInjectResult =
+  | { status?: "ok"; values: Record<string, string>; sensitiveFields: string[] }
+  | { status: "waiting_human"; operationId: string; expiresAt: string; summary: string };
+
+/** True for the approval-gated branch of a secrets result. */
+export function isWaitingHumanResult(
+  value: unknown,
+): value is { status: "waiting_human"; operationId: string; expiresAt: string; summary: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).status === "waiting_human" &&
+    typeof (value as Record<string, unknown>).operationId === "string"
+  );
+}

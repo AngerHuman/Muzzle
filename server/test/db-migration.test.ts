@@ -761,6 +761,7 @@ describe("sudo gate schema migration", () => {
     const raw = new Database(path);
     raw.exec(`
       DROP TABLE IF EXISTS sudo_requests;
+      DROP TABLE IF EXISTS sudo_executions;
       ALTER TABLE exclaves DROP COLUMN sudo_enabled;
       ALTER TABLE exclaves DROP COLUMN sudo_policy;
       ALTER TABLE exclaves DROP COLUMN sudo_allowed_bins;
@@ -769,14 +770,32 @@ describe("sudo gate schema migration", () => {
     raw.close();
   }
 
-  /** Inserts one `sudo_requests` row; every override replaces a default column. */
-  function insertSudoRequest(
+  /** Inserts one `sudo_executions` row (with its operations parent); overrides replace defaults. */
+  function insertSudoExecution(
     db: Database,
     overrides: Partial<Record<string, string | number | null>> = {},
   ): void {
-    const row: Record<string, string | number | null> = {
-      id: "sr_1",
+    const operation: Record<string, string | number | null> = {
+      id:
+        typeof overrides.operation_id === "string"
+          ? overrides.operation_id
+          : "op_000000000000000000000000000000000000000000000001",
       exclave_id: "cl_abc",
+      kind: "sudo.exec",
+      requires_approval: 0,
+      request_hash: "ab".repeat(32),
+      status: "consumed",
+      summary: "sudo systemctl",
+      details_json: "{}",
+      created_at: "2026-01-01T00:00:00.000Z",
+      updated_at: "2026-01-01T00:00:00.000Z",
+    };
+    const opNames = Object.keys(operation);
+    db.query(
+      `INSERT INTO operations (${opNames.join(", ")}) VALUES (${opNames.map(() => "?").join(", ")})`,
+    ).run(...Object.values(operation));
+    const row: Record<string, string | number | null> = {
+      operation_id: operation.id as string,
       host_id: "host-1",
       caller_uid: 1000,
       command: "systemctl",
@@ -784,23 +803,13 @@ describe("sudo gate schema migration", () => {
       binary_sha256: "ab".repeat(32),
       cwd: "/home/operator",
       reason: "restart the service",
-      status: "approved",
       timeout_ms: 60_000,
-      created_at: "2026-01-01T00:00:00.000Z",
       ...overrides,
     };
     const names = Object.keys(row);
     db.query(
-      `INSERT INTO sudo_requests (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`,
+      `INSERT INTO sudo_executions (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`,
     ).run(...Object.values(row));
-  }
-
-  function sudoRequestIndexes(db: Database): string[] {
-    return (
-      db
-        .query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sudo_requests'")
-        .all() as { name: string }[]
-    ).map((row) => row.name);
   }
 
   test("adds fail-closed sudo defaults for existing exclaves, idempotently", () => {
@@ -832,12 +841,19 @@ describe("sudo gate schema migration", () => {
         sudo_lease_expires_at: null,
       });
 
-      // The audit table comes with the schema.
+      // PR 2: the sudo projection table comes with the schema; the legacy
+      // sudo_requests table is gone (migrated and dropped, see
+      // db-sudo-migration.test.ts).
+      expect(
+        db
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sudo_executions'")
+          .get(),
+      ).toEqual({ name: "sudo_executions" });
       expect(
         db
           .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sudo_requests'")
           .get(),
-      ).toEqual({ name: "sudo_requests" });
+      ).toBeNull();
     } finally {
       db.close();
     }
@@ -872,7 +888,7 @@ describe("sudo gate schema migration", () => {
     }
   });
 
-  test("a fresh database carries the sudo columns, the audit table and its indexes", () => {
+  test("a fresh database carries the sudo columns and the sudo_executions projection", () => {
     const path = tempDbPath();
     const db = openDatabase(path);
     try {
@@ -883,91 +899,167 @@ describe("sudo gate schema migration", () => {
         db
           .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sudo_requests'")
           .get(),
-      ).toEqual({ name: "sudo_requests" });
-      expect(sudoRequestIndexes(db)).toEqual(
-        expect.arrayContaining([
-          "idx_sudo_requests_exclave",
-          "idx_sudo_requests_status",
-          "idx_sudo_requests_created",
-          "idx_sudo_requests_grant_exp",
-          "idx_sudo_requests_idempotency",
-        ]),
-      );
+      ).toBeNull();
+      const execCols = columns(db, "sudo_executions");
+      for (const name of [
+        "operation_id",
+        "host_id",
+        "caller_uid",
+        "command",
+        "exec_path",
+        "binary_sha256",
+        "args_json",
+        "cwd",
+        "reason",
+        "timeout_ms",
+        "jti",
+        "grant_expires_at",
+        "exit_code",
+        "signal",
+        "duration_ms",
+        "stdout_bytes",
+        "stderr_bytes",
+        "truncated",
+        "output_sha256",
+        "reported_at",
+      ]) {
+        expect(execCols).toContain(name);
+      }
+      // PR 2: the signed grant is never stored.
+      expect(execCols).not.toContain("grant_payload_b64");
+      expect(execCols).not.toContain("grant_sig_b64");
     } finally {
       db.close();
     }
   });
 
-  test("recreates the created_at index on a database that predates it", () => {
+  test("recreates the operations created_at index on a database that predates it", () => {
     const path = tempDbPath();
     const db = openDatabase(path);
     // A pre-index database: the schema is additive, so the next open recreates
     // the index from SCHEMA and the rows are untouched.
-    db.exec("DROP INDEX idx_sudo_requests_created;");
-    insertSudoRequest(db, { id: "sr_created" });
+    db.exec("DROP INDEX idx_operations_created;");
+    insertSudoExecution(db, {
+      operation_id: "op_000000000000000000000000000000000000000000000002",
+    });
     db.close();
 
     const again = openDatabase(path);
     try {
-      const indexes = sudoRequestIndexes(again);
-      expect(indexes.filter((name) => name === "idx_sudo_requests_created")).toEqual([
-        "idx_sudo_requests_created",
+      const indexes = (
+        again
+          .query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'operations'")
+          .all() as { name: string }[]
+      ).map((row) => row.name);
+      expect(indexes.filter((name) => name === "idx_operations_created")).toEqual([
+        "idx_operations_created",
       ]);
-      expect(
-        (again.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n,
-      ).toBe(1);
+      expect((again.query("SELECT COUNT(*) AS n FROM operations").get() as { n: number }).n).toBe(
+        1,
+      );
       // And the listing/prune order it serves is index-backed.
       const plan = again
-        .query("EXPLAIN QUERY PLAN SELECT id FROM sudo_requests ORDER BY created_at DESC, id DESC")
+        .query("EXPLAIN QUERY PLAN SELECT id FROM operations ORDER BY created_at DESC, id DESC")
         .all() as { detail: string }[];
-      expect(plan[0]?.detail).toContain("idx_sudo_requests_created");
+      expect(plan[0]?.detail).toContain("idx_operations_created");
     } finally {
       again.close();
     }
   });
 
-  test("sudo_requests enforces jti uniqueness, the idempotency scope and the caller_uid check", () => {
+  test("sudo_executions enforces jti uniqueness and the caller_uid check", () => {
     const path = tempDbPath();
     const db = openDatabase(path);
     try {
-      insertSudoRequest(db, { id: "sr_1", jti: "jti-1", idempotency_key: "idem-1" });
+      insertSudoExecution(db, { jti: "jti-1" });
 
       // One-shot grants: a second row may not reuse a jti.
-      expect(() => insertSudoRequest(db, { id: "sr_2", jti: "jti-1" })).toThrow(/UNIQUE/i);
-
-      // Idempotency is scoped to the exclave: the same key under another exclave
-      // is a different request, and a missing key repeats freely.
-      insertSudoRequest(db, { id: "sr_2", exclave_id: "cl_other", idempotency_key: "idem-1" });
-      insertSudoRequest(db, { id: "sr_3" });
-      insertSudoRequest(db, { id: "sr_4" });
       expect(() =>
-        insertSudoRequest(db, { id: "sr_5", exclave_id: "cl_abc", idempotency_key: "idem-1" }),
+        insertSudoExecution(db, {
+          operation_id: "op_000000000000000000000000000000000000000000000003",
+          jti: "jti-1",
+        }),
       ).toThrow(/UNIQUE/i);
 
       // A sudo call never widens an already-root invocation.
-      expect(() => insertSudoRequest(db, { id: "sr_6", caller_uid: 0 })).toThrow(/CHECK/i);
-      expect(() => insertSudoRequest(db, { id: "sr_7", caller_uid: -1 })).toThrow(/CHECK/i);
-      expect(() => insertSudoRequest(db, { id: "sr_8", status: "zombie" })).toThrow(/CHECK/i);
+      expect(() =>
+        insertSudoExecution(db, {
+          operation_id: "op_000000000000000000000000000000000000000000000004",
+          caller_uid: 0,
+        }),
+      ).toThrow(/CHECK/i);
+      expect(() =>
+        insertSudoExecution(db, {
+          operation_id: "op_000000000000000000000000000000000000000000000005",
+          caller_uid: -1,
+        }),
+      ).toThrow(/CHECK/i);
+      expect(() =>
+        insertSudoExecution(db, {
+          operation_id: "op_000000000000000000000000000000000000000000000006",
+          truncated: 2,
+        }),
+      ).toThrow(/CHECK/i);
 
-      expect((db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n).toBe(
-        4,
+      // The projection cascades with its operations parent.
+      expect((db.query("SELECT COUNT(*) AS n FROM sudo_executions").get() as { n: number }).n).toBe(
+        1,
       );
     } finally {
       db.close();
     }
   });
 
-  test("sudo_requests outlives a hard-deleted exclave (no foreign key)", () => {
+  test("operations enforces the per-exclave idempotency scope", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    const insertOp = (id: string, exclaveId: string, key: string | null) =>
+      db
+        .query(
+          `INSERT INTO operations (id, exclave_id, kind, requires_approval, idempotency_key,
+             request_hash, status, summary, details_json, created_at, updated_at)
+           VALUES (?, ?, 'sudo.exec', 0, ?, ?, 'consumed', 's', '{}', '2026-01-01', '2026-01-01')`,
+        )
+        .run(id, exclaveId, key, "ab".repeat(32));
+    try {
+      insertOp("op_000000000000000000000000000000000000000000000011", "cl_abc", "idem-1");
+      // The same key under another exclave is a different operation.
+      insertOp("op_000000000000000000000000000000000000000000000012", "cl_other", "idem-1");
+      // A missing key repeats freely.
+      insertOp("op_000000000000000000000000000000000000000000000013", "cl_abc", null);
+      insertOp("op_000000000000000000000000000000000000000000000014", "cl_abc", null);
+      // ...but the same (exclave, key) pair may not repeat.
+      expect(() =>
+        insertOp("op_000000000000000000000000000000000000000000000015", "cl_abc", "idem-1"),
+      ).toThrow(/UNIQUE/i);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("the sudo audit outlives a hard-deleted exclave and cascades with its operation", () => {
     const path = tempDbPath();
     const db = openDatabase(path);
     try {
-      insertSudoRequest(db, { id: "sr_1", exclave_id: "cl_abc" });
+      insertSudoExecution(db);
       // An exclave id this table never saw is fine: the audit is not bound to it.
-      insertSudoRequest(db, { id: "sr_2", exclave_id: "cl_never_existed" });
+      insertSudoExecution(db, {
+        operation_id: "op_000000000000000000000000000000000000000000000021",
+      });
+      db.query("UPDATE operations SET exclave_id = 'cl_never_existed' WHERE id = ?").run(
+        "op_000000000000000000000000000000000000000000000021",
+      );
 
       db.exec("DELETE FROM exclaves WHERE id = 'cl_abc'");
-      expect((db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n).toBe(
+      expect((db.query("SELECT COUNT(*) AS n FROM operations").get() as { n: number }).n).toBe(2);
+      expect((db.query("SELECT COUNT(*) AS n FROM sudo_executions").get() as { n: number }).n).toBe(
         2,
+      );
+
+      // Deleting the operations parent cascades the sudo_executions projection.
+      db.exec("DELETE FROM operations");
+      expect((db.query("SELECT COUNT(*) AS n FROM sudo_executions").get() as { n: number }).n).toBe(
+        0,
       );
     } finally {
       db.close();

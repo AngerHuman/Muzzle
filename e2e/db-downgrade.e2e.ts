@@ -181,8 +181,9 @@ function snapshotDb(path: string, excludeTables: readonly string[] = []): DbSnap
  * representative rows: an exclave, a closed session (open sessions would be
  * reconciled at startup by design), a typed secret with its value row, an
  * ops_log row carrying the 0.9.13 `traffic_tag` column, and a denied
- * sudo_requests audit row. The WAL is checkpointed before close so the file
- * copy below is complete on its own.
+ * sudo operation with its sudo_executions projection row (0.10.0 PR 2: the
+ * legacy sudo_requests table is migrated away and dropped). The WAL is
+ * checkpointed before close so the file copy below is complete on its own.
  */
 function createCurrentSchemaFixture(path: string): void {
   const now = new Date().toISOString();
@@ -228,11 +229,27 @@ function createCurrentSchemaFixture(path: string): void {
       "harness",
     );
     db.query(
-      "INSERT INTO sudo_requests (id, exclave_id, host_id, caller_uid, command, exec_path, binary_sha256, cwd, reason, status, timeout_ms, created_at) " +
+      "INSERT INTO operations (id, exclave_id, kind, requires_approval, request_hash, status, summary, details_json, decision_actor, decided_at, created_at, updated_at) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).run(
-      "sr_fixture",
+      "op_fixture000000000000000000000000000000000000000000",
       "ex_fixture",
+      "sudo.exec",
+      0,
+      "sha256-fixture-hash",
+      "denied",
+      "sudo cat /etc/shadow",
+      "{}",
+      "admin-fixture",
+      now,
+      now,
+      now,
+    );
+    db.query(
+      "INSERT INTO sudo_executions (operation_id, host_id, caller_uid, command, exec_path, binary_sha256, cwd, reason, timeout_ms) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "op_fixture000000000000000000000000000000000000000000",
       "host-1",
       1000,
       "cat /etc/shadow",
@@ -240,9 +257,7 @@ function createCurrentSchemaFixture(path: string): void {
       "sha256-fixture",
       "/root",
       "fixture reason",
-      "denied",
       30_000,
-      now,
     );
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   } finally {

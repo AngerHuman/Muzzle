@@ -10,7 +10,6 @@ import {
   type SudoReportParams,
   type SudoRequestParams,
   type SudoRequestStatus,
-  type SudoStatusParams,
 } from "@muzzle/protocol";
 import { HOST_ID_RE } from "@muzzle/protocol/host-state";
 import {
@@ -218,16 +217,6 @@ class SudoRequestParamsDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-/** The `sudo.status` op params: one request id, scoped to the calling exclave. */
-class SudoStatusParamsDto extends Validator {
-  @MaxLength(MAX_REQUEST_ID_LENGTH, REQUEST_ID_MESSAGE)
-  @IsNotEmpty(REQUEST_ID_MESSAGE)
-  @IsString(REQUEST_ID_MESSAGE)
-  requestId: string;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
 /** The `sudo.report` op params: the audit half of the request lifecycle. */
 class SudoReportParamsDto extends Validator {
   @MaxLength(MAX_REQUEST_ID_LENGTH, REQUEST_ID_MESSAGE)
@@ -272,7 +261,7 @@ class SudoReportParamsDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-/** The `PATCH /api/exclaves/:id/sudo` body: every field optional, `policy` gated to `always`. */
+/** The `PATCH /api/exclaves/:id/sudo` body: every field optional. */
 class SudoPolicyPatchDto extends Validator {
   @IsBoolean(ENABLED_MESSAGE)
   @IsOptional()
@@ -331,11 +320,6 @@ export function validateSudoRequestParams(params: unknown): SudoRequestParams {
   return value;
 }
 
-/** Validates `sudo.status` params. */
-export function validateSudoStatusParams(params: unknown): SudoStatusParams {
-  return parseSudoDto(SudoStatusParamsDto, params);
-}
-
 /** Validates `sudo.report` params. */
 export function validateSudoReportParams(params: unknown): SudoReportParams {
   return parseSudoDto(SudoReportParamsDto, params);
@@ -349,13 +333,14 @@ export interface ValidatedPolicyPatch {
 
 /**
  * Validates the policy patch body. The DB CHECK and the wire admit
- * `approve`/`lease`, but only the auto-approve gate is open, so they answer
- * a named error instead of failing `IsEnum` (the TODO flow opens them).
+ * `always`/`approve`/`lease`; `always` (the sync mint) and `approve` (the
+ * unified operations approval queue, 0.10.0 PR 2) are open, while `lease`
+ * still answers a named error instead of failing `IsEnum`.
  */
 export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
   const patch = parseSudoDto(SudoPolicyPatchDto, body);
-  if (patch.policy !== undefined && patch.policy !== "always") {
-    throw new SudoError("bad_request", "Only policy 'always' is enabled.", {
+  if (patch.policy !== undefined && patch.policy === "lease") {
+    throw new SudoError("bad_request", "Policy 'lease' is not supported.", {
       reason: "policy_not_supported",
     });
   }

@@ -429,7 +429,6 @@ describe("exclave ops", () => {
       "secrets.get",
       "secrets.inject",
       "sudo.request",
-      "sudo.status",
       "sudo.report",
       "sudo.execdDownloadToken",
       "update.check",
@@ -466,7 +465,6 @@ describe("exclave ops", () => {
       "sudo.execdDownloadToken",
       "sudo.report",
       "sudo.request",
-      "sudo.status",
       "update.check",
       "update.fetch",
     ]);
@@ -1274,13 +1272,55 @@ describe("admin WebSocket", () => {
   });
 
   test("admin WebSocket accepts the pairing-code session cookie (browser path)", async () => {
-    const admin = connectWs(adminWsUrl(ctx), { headers: cookieHeaders(ctx) });
+    // The browser path carries the session cookie AND a same-origin Origin
+    // (the strict CSWSH guard refuses a cookie-auth upgrade without one).
+    const admin = connectWs(adminWsUrl(ctx), {
+      headers: { ...cookieHeaders(ctx), origin: ctx.baseUrl },
+    });
     await admin.opened;
     const snapshot = await admin.waitFor<{ type: string }>((message) =>
       isType(message, "snapshot"),
     );
     expect(snapshot.type).toBe("snapshot");
     admin.close();
+  });
+
+  test("admin WebSocket refuses a cookie-auth upgrade without an Origin (CSWSH)", async () => {
+    // A cross-site page riding the admin session cookie omits Origin on the
+    // upgrade navigation; the strict guard answers 403 before the hijack.
+    const response = await fetch(`${ctx.baseUrl}/ws/admin`, {
+      headers: cookieHeaders(ctx),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Cross-site request blocked." });
+  });
+
+  test("admin WebSocket refuses a cookie-auth upgrade with a cross Origin (CSWSH)", async () => {
+    const response = await fetch(`${ctx.baseUrl}/ws/admin`, {
+      headers: { ...cookieHeaders(ctx), origin: "https://evil.example" },
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Cross-site request blocked." });
+  });
+
+  test("admin WebSocket cookie-auth upgrade with a same-origin Origin reaches the upgrade", async () => {
+    // Not a real WebSocket handshake (plain fetch), so a passed guard falls
+    // through to the transport's honest 400 — distinct from the guard's 403.
+    const response = await fetch(`${ctx.baseUrl}/ws/admin`, {
+      headers: { ...cookieHeaders(ctx), origin: ctx.baseUrl },
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Expected a WebSocket upgrade request." });
+  });
+
+  test("admin WebSocket Bearer upgrade needs no Origin (tool path)", async () => {
+    // Tools authenticate with the Authorization header and carry no cookie;
+    // the CSWSH guard does not apply to them.
+    const response = await fetch(`${ctx.baseUrl}/ws/admin`, {
+      headers: bearerHeaders(ctx.token),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Expected a WebSocket upgrade request." });
   });
 
   test("admin WebSocket accepts HTTP Basic (CLI path)", async () => {

@@ -491,6 +491,14 @@ describe("Ops contract completeness", () => {
     // Covered by dedicated imported-pending adapter tests (adapters-v4) and
     // by the imported-failure wire tests above.
     "secret_pending",
+    // 0.10.0 PR 2 approval-plane codes: covered by the dedicated handler-level
+    // tests in src/features/vault/ops-approvals.test.ts (old-client fail-closed,
+    // terminal replays, policy deny). Contract vectors for the waiting_human
+    // branch land with the app.ts approval wiring.
+    "approval_required_upgrade_client",
+    "policy_not_supported",
+    "operation_already_consumed",
+    "operation_already_terminal",
   ]);
 
   function descriptor(): ExclaveOpsDescriptor {

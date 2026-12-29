@@ -29,11 +29,11 @@ afterAll(async () => {
 });
 
 /** Creates one waiting_human operation directly in the app's operations deps. */
-function createWireOperation(exclaveId: string, command = "cat") {
+function createWireOperation(exclaveId: string, command = "cat", kind = "sudo.exec") {
   return createOperation(ctx.instance.operations, {
     exclaveId,
     sessionId: null,
-    kind: "sudo.exec",
+    kind: kind as "sudo.exec",
     requiresApproval: true,
     requestPayload: { command, cwd: "/root" },
     summary: `Run ${command} as root`,
@@ -144,7 +144,9 @@ describe("operations wire plane", () => {
   test("operations.claim on a ready operation without a materializer fails closed", async () => {
     const { connection, exclaveId } = await connectExclave(ctx);
     trackConnection(connection);
-    const { operation } = createWireOperation(exclaveId);
+    // secret.browser has no registered materializer until PR 3 — the fail-closed
+    // premise (sudo.exec/secret.plain/secret.inject all have one since PR 2).
+    const { operation } = createWireOperation(exclaveId, "cat", "secret.browser");
     const nowIso = new Date().toISOString();
     transitionOperationStatus(
       ctx.instance.db,

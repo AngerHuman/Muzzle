@@ -35,8 +35,11 @@
       "opId": 1,
       "result": {
         "status": "approved",
+        "operationId": {
+          "$matches": "^op_[0-9a-f]{48}$"
+        },
         "requestId": {
-          "$matches": "^sr_[0-9a-f-]{36}$"
+          "$matches": "^op_[0-9a-f]{48}$"
         },
         "grant": {
           "payloadB64": {
@@ -49,6 +52,9 @@
               "alg": "ed25519",
               "jti": {
                 "$matches": "^[0-9a-f-]{36}$"
+              },
+              "requestId": {
+                "$matches": "^op_[0-9a-f]{48}$"
               },
               "execPath": "/bin/echo",
               "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -111,8 +117,11 @@
       "opId": 1,
       "result": {
         "status": "approved",
+        "operationId": {
+          "$matches": "^op_[0-9a-f]{48}$"
+        },
         "requestId": {
-          "$matches": "^sr_[0-9a-f-]{36}$"
+          "$matches": "^op_[0-9a-f]{48}$"
         },
         "grant": {
           "payloadB64": {
@@ -125,6 +134,9 @@
               "alg": "ed25519",
               "jti": {
                 "$matches": "^[0-9a-f-]{36}$"
+              },
+              "requestId": {
+                "$matches": "^op_[0-9a-f]{48}$"
               },
               "execPath": "/bin/cat",
               "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -351,42 +363,6 @@
     }
   },
   {
-    "id": "status.not_found",
-    "exclave": {
-      "posture": {
-        "os": "linux",
-        "arch": "x86_64",
-        "executor": {
-          "available": true,
-          "version": "2.0.0",
-          "hostId": "host-1234",
-          "pinnedGrantKids": ["$signingKid"],
-          "callerUid": 1000
-        },
-        "agentUid": 1000
-      },
-      "sudoEnabled": 1
-    },
-    "send": {
-      "opId": 1,
-      "method": "sudo.status",
-      "params": {
-        "requestId": "sr_missing"
-      }
-    },
-    "expect": {
-      "type": "err",
-      "opId": 1,
-      "code": "not_found",
-      "retryable": false,
-      "details": {
-        "reason": "request",
-        "requestId": "sr_missing"
-      },
-      "socketAlive": true
-    }
-  },
-  {
     "id": "request.rate_limited",
     "server": "limited",
     "exclave": {
@@ -423,8 +399,11 @@
       "opId": 1,
       "result": {
         "status": "approved",
+        "operationId": {
+          "$matches": "^op_[0-9a-f]{48}$"
+        },
         "requestId": {
-          "$matches": "^sr_[0-9a-f-]{36}$"
+          "$matches": "^op_[0-9a-f]{48}$"
         }
       },
       "socketAlive": true
@@ -459,7 +438,7 @@
     }
   },
   {
-    "id": "request.sudo_expired",
+    "id": "request.deprecated_request_id_not_echoed",
     "exclave": {
       "posture": {
         "os": "linux",
@@ -479,7 +458,7 @@
       "opId": 1,
       "method": "sudo.request",
       "params": {
-        "requestId": "sr_contract_expired",
+        "requestId": "sr_contract_legacy_key",
         "command": "echo",
         "execPath": "/bin/echo",
         "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -495,7 +474,12 @@
       "opId": 1,
       "result": {
         "status": "approved",
-        "requestId": "sr_contract_expired",
+        "operationId": {
+          "$matches": "^op_[0-9a-f]{48}$"
+        },
+        "requestId": {
+          "$matches": "^op_[0-9a-f]{48}$"
+        },
         "grant": {
           "payloadB64": {
             "$matches": "^[A-Za-z0-9_-]+$"
@@ -512,37 +496,6 @@
         }
       },
       "socketAlive": true
-    },
-    "then": {
-      "patch": {
-        "wipeGrants": true
-      },
-      "send": {
-        "opId": 2,
-        "method": "sudo.request",
-        "params": {
-          "requestId": "sr_contract_expired",
-          "command": "echo",
-          "execPath": "/bin/echo",
-          "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "hostId": "host-1234",
-          "callerUid": 1000,
-          "args": ["ok"],
-          "cwd": "/",
-          "reason": "test"
-        }
-      },
-      "expect": {
-        "type": "err",
-        "opId": 2,
-        "code": "sudo_expired",
-        "retryable": false,
-        "details": {
-          "reason": "grant_expired",
-          "requestId": "sr_contract_expired"
-        },
-        "socketAlive": true
-      }
     }
   }
 ]

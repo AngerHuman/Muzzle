@@ -1,6 +1,6 @@
-import { SQLiteError } from "bun:sqlite";
 import type { SudoRotationExclave, SudoRotationStatus } from "@muzzle/protocol/admin";
 import { DEFAULT_EXECD_VERSION_ALLOWED, execdVersionSatisfies } from "@muzzle/protocol/execd";
+import { OPERATION_LIMITS, OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
 import {
   canPostureElevate,
   type ExclavePosture,
@@ -15,44 +15,60 @@ import {
   type SudoRequestParams,
   type SudoRequestResult,
   type SudoRevokeReason,
-  type SudoStatusResult,
 } from "@muzzle/protocol/sudo";
 import type { BuildTarget } from "@muzzle/protocol/vocabulary";
 import { HttpError } from "../../core/errors";
 import { parseExclaveSudoState } from "../../core/sudo-state";
+import { StaticCapabilityPolicyEvaluator } from "../approvals";
 import { type ExclaveRecord, getExclaveRecord, type PresenceSource } from "../exclaves";
+import {
+  createOperation,
+  emitOperationCreated,
+  emitOperationUpdated,
+  getOperationById,
+  type OperationMaterializer,
+  type OperationMaterializerContext,
+  OperationsError,
+} from "../operations";
 import { EXECD_BUILD_TARGETS } from "./execd-dist";
 import {
-  createSudoRequest,
-  findSudoRequestByIdempotency,
   getExclaveSudoRow,
-  getSudoRequestById,
-  getSudoRequestForExclave,
+  getSudoExecution,
+  getSudoExecutionForExclave,
+  insertSudoExecution,
   listSudoEnabledExclaveRows,
-  recordSudoReportAndScrubGrant,
-  revokePendingForExclave,
-  scrubExpiredGrantsForExclave,
-  scrubGrantsForExclave,
+  parseArgsJson,
+  recordSudoReport,
+  revokeActiveSudoOperations,
+  stampSudoExecutionGrant,
   updateSudoPolicy,
 } from "./repository";
 import {
   type ExclaveSudoRow,
-  type NewSudoRequestRow,
+  type NewSudoExecutionRow,
   SudoError,
-  type SudoRequestRow,
+  type SudoExecutionRow,
   type SudoServiceDeps,
 } from "./types";
 
 /**
- * The sudo domain service: the gate verdict, the one-shot grant mint and the
- * audit lifecycle (`request` / `status` / `report`), composed from
- * `SudoServiceDeps`. It holds no SQL of its own — every read and write goes
- * through `repository.ts` — and no transport imports: pushes leave through the
- * injected `adminEvents` sink and the `expiry` re-arm hook.
+ * The sudo domain service: the gate verdict, the grant mint and the audit
+ * lifecycle (`request` / `report`), composed from `SudoServiceDeps`. It holds
+ * no SQL of its own — every read and write goes through `repository.ts` — and
+ * no transport imports: pushes leave through the injected `eventPort` and the
+ * admin events through the injected sinks.
  *
- * Only the `always` (auto-approve) policy is open; `approve`/`lease` are the
- * next slice. The operator/policy revoke flow, the `4403` cascade hook and the
- * rotation-status gate are implemented here.
+ * Since 0.10.0 PR 2 the request lifecycle is unified into the `operations`
+ * plane: `sudo.request` creates a `sudo.exec` operation (sync `consumed` for
+ * the `always` policy, `waiting_human` for the `approve` policy), the human
+ * decision happens through the operations admin surface, and the grant is
+ * minted either in the creation transaction (sync) or at `operations.claim`
+ * time (approval-gated, via `createSudoExecMaterializer`). The signed grant is
+ * never persisted — only its `jti` and expiry land in `sudo_executions`.
+ *
+ * Policies: `always` (auto-approve, sync mint) and `approve` (the unified
+ * human approval queue) are open; `lease` is refused with the stable
+ * `policy_not_supported` reason.
  */
 
 /**
@@ -62,49 +78,14 @@ import {
  */
 export type SudoGateState = ExclaveSudoState;
 
-/** Attempts to allocate a fresh request id before giving up (PK collisions). */
-const REQUEST_ID_ATTEMPTS = 3;
-
 /**
- * One structured server-side log line for the sudo domain (F53): the gate was
- * previously silent about mints, refusals and failed pushes. Fields are
- * JSON so the line stays greppable and never interpolates raw user text into
- * the message part.
+ * One structured server-side log line for the sudo domain: the gate was
+ * previously silent about mints, refusals and failed pushes. Fields are JSON
+ * so the line stays greppable and never interpolates raw user text into the
+ * message part. Never carries grant material.
  */
 function warnSudo(event: string, fields: Record<string, unknown>): void {
   console.warn(`[sudo] ${event} ${JSON.stringify(fields)}`);
-}
-
-/**
- * The bun:sqlite primary-key violation: `sudo_requests.id` is the global PK,
- * so a concurrent writer taking the same id surfaces as
- * `SQLITE_CONSTRAINT_PRIMARYKEY` (errno 1555) at the insert, never as a
- * pre-checked miss.
- */
-function isPrimaryKeyViolation(error: unknown): boolean {
-  return (
-    error instanceof SQLiteError &&
-    (error.code === "SQLITE_CONSTRAINT_PRIMARYKEY" || error.errno === 1555)
-  );
-}
-
-/** The `(exclave_id, idempotency_key)` unique index: a concurrent replay. */
-function isUniqueViolation(error: unknown): boolean {
-  return (
-    error instanceof SQLiteError &&
-    (error.code === "SQLITE_CONSTRAINT_UNIQUE" || error.errno === 2067)
-  );
-}
-
-/**
- * The client-`requestId` conflict: the global PK already carries this id.
- * The answer is deliberately neutral — the id is not echoed back, so a
- * foreign exclave probing ids learns nothing beyond "taken" (F48).
- */
-function requestIdConflict(): SudoError {
-  return new SudoError("bad_request", "A request with this id already exists.", {
-    reason: "request_id_conflict",
-  });
 }
 
 /**
@@ -168,7 +149,7 @@ export function evaluateSudoGate(state: SudoGateState): void {
 }
 
 /**
- * One refusal for every identity comparison of `assertPostureMatchesRequest`
+ * One refusal for every identity comparison of `assertPostureMatchesIdentity`
  * below: `sudo_unavailable` (409 over REST), the `posture_mismatch` machine
  * reason and the attested `field` that disagreed. No value is echoed — the
  * field alone is what an operator needs to tell a stale posture from a buggy
@@ -190,119 +171,245 @@ function postureMismatch(field: "hostId" | "callerUid" | "agentUid"): SudoError 
  * no local party attested — a stale posture after a host/uid change, or an
  * agent inflating its claim.
  *
- * A null `agentUid` fails closed, like the null `executor.hostId`/`callerUid`
- * that `canPostureElevate` already refuses. The gate only opens on Linux
- * (`evaluateSudoGate`), where `process.getuid()` always exists, so a null
- * `agentUid` cannot come from a legitimate elevating host — it is a malformed
- * or hand-built posture, and "cannot be checked" must not read as "matches".
+ * The identity is read from the request params at `sudo.request` time and from
+ * the stored `sudo_executions` execution context at claim time (the TOCTOU
+ * re-check) — the same comparison either way. A null `agentUid` fails closed,
+ * like the null `executor.hostId`/`callerUid` that `canPostureElevate` already
+ * refuses.
  */
-function assertPostureMatchesRequest(
+function assertPostureMatchesIdentity(
   posture: ExclavePosture | null,
-  params: SudoRequestParams,
+  identity: { hostId: string; callerUid: number },
 ): asserts posture is ExclavePosture {
   if (posture === null) {
     throw new SudoError("sudo_unavailable", "no posture", { reason: "no_posture" });
   }
-  if (posture.executor.hostId !== params.hostId) {
+  if (posture.executor.hostId !== identity.hostId) {
     throw postureMismatch("hostId");
   }
-  if (posture.executor.callerUid !== params.callerUid) {
+  if (posture.executor.callerUid !== identity.callerUid) {
     throw postureMismatch("callerUid");
   }
-  if (posture.agentUid === null || posture.agentUid !== params.callerUid) {
+  if (posture.agentUid === null || posture.agentUid !== identity.callerUid) {
     throw postureMismatch("agentUid");
   }
 }
 
 /**
- * `sudo.request`: the gate verdict, then one-shot grant minting.
- *
- * Idempotency is `(exclaveId, idempotencyKey ?? params.requestId)`: a replay
- * with the same host/uid/exec/sha/args/cwd/timeout returns the very same
- * grant (never a new `jti`), a replay with different params is a
- * `bad_request`, and a replay whose grant has expired, been reported or been
- * wiped is `sudo_expired` — the client mints a fresh request instead. A new
- * request is approved behind the `always` policy: `decision_actor = "auto"`,
- * the grant blob persisted, the row broadcast as `sudo.resolved` and the expiry
- * coordinator re-armed.
+ * The executor pins the grant-signing kids it accepts, so mint only when the
+ * active kid is among them: after a rotation a stale posture would otherwise
+ * buy grants the executor refuses as an unknown kid — the refusal is named
+ * here, not masked as a bad signature downstream. Checked both at request time
+ * and again at claim time (the rotation may land in between).
+ */
+function assertActiveKidPinned(deps: SudoServiceDeps, posture: ExclavePosture): void {
+  if (!posture.executor.pinnedGrantKids.includes(deps.signer.active.kid)) {
+    throw new SudoError("sudo_unavailable", "executor does not pin the active grant signing kid.", {
+      reason: "kid_not_pinned",
+    });
+  }
+}
+
+// --- the execution context + grant mint -------------------------------------------------
+
+/**
+ * The execution context of one sudo run — the params at request time, the
+ * stored `sudo_executions` row at claim time. Everything the grant signs and
+ * the audit row carries, and nothing more.
+ */
+interface SudoExecContext {
+  hostId: string;
+  callerUid: number;
+  command: string;
+  execPath: string;
+  binarySha256: string;
+  args: string[];
+  cwd: string;
+  reason: string;
+  timeoutMs: number;
+}
+
+/** The execution context of a validated `sudo.request` (timeout already clamped). */
+function requestContextOf(params: SudoRequestParams, timeoutMs: number): SudoExecContext {
+  return {
+    hostId: params.hostId,
+    callerUid: params.callerUid,
+    command: params.command,
+    execPath: params.execPath,
+    binarySha256: params.binarySha256,
+    args: params.args ?? [],
+    cwd: params.cwd,
+    reason: params.reason,
+    timeoutMs,
+  };
+}
+
+/** The execution context stored on one `sudo_executions` row. */
+function executionContextOf(row: SudoExecutionRow): SudoExecContext {
+  return {
+    hostId: row.host_id,
+    callerUid: row.caller_uid,
+    command: row.command,
+    execPath: row.exec_path,
+    binarySha256: row.binary_sha256,
+    args: parseArgsJson(row.args_json),
+    cwd: row.cwd,
+    reason: row.reason,
+    timeoutMs: row.timeout_ms,
+  };
+}
+
+/** The `sudo_executions` insert shape born with its operation. */
+function newExecutionRow(
+  operationId: string,
+  ctx: SudoExecContext,
+  jti: string | null,
+  grantExpiresAt: string | null,
+): NewSudoExecutionRow {
+  return {
+    operationId,
+    hostId: ctx.hostId,
+    callerUid: ctx.callerUid,
+    // Legacy column, kept nullable: v2 signs no profile.
+    profile: null,
+    command: ctx.command,
+    execPath: ctx.execPath,
+    binarySha256: ctx.binarySha256,
+    args: ctx.args,
+    cwd: ctx.cwd,
+    reason: ctx.reason,
+    timeoutMs: ctx.timeoutMs,
+    jti,
+    grantExpiresAt,
+  };
+}
+
+/** A freshly minted grant: the envelope (wire only), its `jti` and its expiry. */
+interface MintedGrant {
+  envelope: SudoGrantEnvelope;
+  jti: string;
+  grantExpiresAt: string;
+}
+
+/**
+ * Mints one one-shot grant for the execution context: a fresh `jti`, the
+ * prepared spec signed as-is (execPath, binarySha256, argv, cwd, the root
+ * target, the timeout/output ceilings and the host/caller identity), and the
+ * expiry. `requestId` carries the Hub-generated operation id (the field name
+ * is kept for execd compatibility). The envelope is returned to the caller
+ * and NEVER persisted — only `jti` + `grantExpiresAt` are written to
+ * `sudo_executions`.
+ */
+function mintGrant(
+  deps: SudoServiceDeps,
+  requestId: string,
+  exclaveId: string,
+  ctx: SudoExecContext,
+): MintedGrant {
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + deps.config.sudoGrantTtlSec;
+  const jti = crypto.randomUUID();
+  const payload: SudoGrantPayload = {
+    v: 1,
+    kid: deps.signer.active.kid,
+    alg: deps.signer.active.alg,
+    jti,
+    requestId,
+    exclaveId,
+    hostId: ctx.hostId,
+    callerUid: ctx.callerUid,
+    execPath: ctx.execPath,
+    binarySha256: ctx.binarySha256,
+    argv: ctx.args,
+    cwd: ctx.cwd,
+    runAsUid: 0,
+    runAsGid: 0,
+    timeoutMs: ctx.timeoutMs,
+    maxOutputBytes: SUDO_REQUEST_LIMITS.maxOutputBytes,
+    iat,
+    exp,
+  };
+  const envelope = deps.signer.signGrant(payload);
+  return { envelope, jti, grantExpiresAt: new Date(exp * 1000).toISOString() };
+}
+
+// --- the operation metadata -----------------------------------------------------------------
+
+/** The stateless 0.10.0 policy evaluator (no scoring; see features/approvals). */
+const POLICY_EVALUATOR = new StaticCapabilityPolicyEvaluator();
+
+/**
+ * The human summary of one sudo request, bounded to the operations summary
+ * cap (the wire limits alone — command up to 1024 chars — could exceed it).
+ */
+function sudoRequestSummary(ctx: SudoExecContext): string {
+  const summary = `Run ${ctx.command} as root on ${ctx.hostId} (uid ${ctx.callerUid})`;
+  return summary.length <= OPERATION_LIMITS.maxSummaryLength
+    ? summary
+    : `${summary.slice(0, OPERATION_LIMITS.maxSummaryLength - 1)}…`;
+}
+
+/**
+ * The sanitized non-secret metadata stored on the operation and echoed into
+ * the approval queue: never the argv (the bounded admin projection reads its
+ * count and preview from the `sudo_executions` row), never the grant.
+ */
+function sudoRequestDetails(ctx: SudoExecContext): Record<string, unknown> {
+  return {
+    command: ctx.command,
+    execPath: ctx.execPath,
+    binarySha256: ctx.binarySha256,
+    hostId: ctx.hostId,
+    callerUid: ctx.callerUid,
+    argsCount: ctx.args.length,
+    cwd: ctx.cwd,
+    reason: ctx.reason,
+    timeoutMs: ctx.timeoutMs,
+  };
+}
+
+// --- sudo.request ----------------------------------------------------------------------------
+
+/**
+ * `sudo.request`: the gate verdict, then the capability policy decision on
+ * top of the unified operations plane.
  *
  * The gate verdict also pins the identity the grant will claim: the attested
  * posture must confirm the request's `hostId`, `callerUid` and `agentUid`
- * (`posture_mismatch`, 409) before the replay is served or a grant is signed.
+ * (`posture_mismatch`) before any operation is created or grant signed, and
+ * the executor must pin the active signing kid.
+ *
+ * The policy decision (features/approvals) then picks the path:
+ *
+ * - `allow` (policy `always`) — the SYNC path: ONE transaction creates the
+ *   `sudo.exec` operation (born `consumed`, `decision_actor = "policy:always"`)
+ *   and its `sudo_executions` row; the grant is signed inside the same
+ *   transaction (the operation id is Hub-generated inside `createOperation`,
+ *   so the `afterInsert` hook is the earliest point that knows it) and rides
+ *   only the wire response. `operation.created` AND `operation.updated` are
+ *   emitted after the commit so the console's live view refreshes. A same-key
+ *   replay after `consumed` answers `operation_already_consumed` from the
+ *   operations idempotency matrix — never a re-mint.
+ * - `require_approval` (policy `approve`) — the approval-gated path: old
+ *   clients (HELLO capabilities without `operations.v1`) are refused FIRST
+ *   with `approval_required_upgrade_client` (fail closed — they could never
+ *   claim the operation); otherwise a `waiting_human` operation is created
+ *   and the grant is minted only at `operations.claim` time.
+ * - `deny` (policy `lease`) — refused with the stable `policy_not_supported`
+ *   wire reason.
+ *
+ * Idempotency is `(exclaveId, idempotencyKey ?? params.requestId)` and lives
+ * entirely in `createOperation`: the legacy `requestId` is only ever a key,
+ * never an `operations.id`, and is excluded from the hashed request payload so
+ * a retry hashes identically no matter which field carried the key.
  */
-/**
- * The one "live grant" predicate (F41), shared by the idempotent replay and
- * the `sudo.status` answer: the row is approved, unreported, unexpired and
- * carries both blob halves. Returns the envelope that may ride back plus its
- * expiry, or `null` when the grant is spent, wiped or expired.
- */
-function liveGrant(
-  row: SudoRequestRow,
-  nowMs: number,
-): { envelope: SudoGrantEnvelope; grantExpiresAt: string } | null {
-  if (
-    row.status === "approved" &&
-    row.grant_payload_b64 !== null &&
-    row.grant_sig_b64 !== null &&
-    row.reported_at === null &&
-    row.grant_expires_at !== null &&
-    nowMs < Date.parse(row.grant_expires_at)
-  ) {
-    return {
-      envelope: { payloadB64: row.grant_payload_b64, sigB64: row.grant_sig_b64 },
-      grantExpiresAt: row.grant_expires_at,
-    };
-  }
-  return null;
-}
-
-/** Replays the stored grant of an idempotent retry, or reports why it cannot. */
-function replayExistingRequest(
-  existing: SudoRequestRow,
-  params: SudoRequestParams,
-  timeoutMs: number,
-  nowMs: number,
-): SudoRequestResult {
-  const argsJson = JSON.stringify(params.args ?? []);
-  const sameParams =
-    existing.host_id === params.hostId &&
-    existing.caller_uid === params.callerUid &&
-    existing.exec_path === params.execPath &&
-    existing.binary_sha256 === params.binarySha256 &&
-    existing.args_json === argsJson &&
-    existing.cwd === params.cwd &&
-    // The timeout rides into the grant, so a replay with a different one is
-    // a different request (F49), not a ride on the old envelope.
-    existing.timeout_ms === timeoutMs;
-  if (!sameParams) {
-    throw new SudoError("bad_request", "idempotency mismatch", {
-      reason: "idempotency_mismatch",
-      requestId: existing.id,
-    });
-  }
-  const grant = liveGrant(existing, nowMs);
-  if (grant !== null) {
-    // The same one-shot grant rides back verbatim; no new jti is minted.
-    return {
-      status: "approved",
-      requestId: existing.id,
-      grant: grant.envelope,
-      timeoutMs: existing.timeout_ms,
-      grantExpiresAt: grant.grantExpiresAt,
-    };
-  }
-  throw new SudoError("sudo_expired", "grant expired", {
-    reason: "grant_expired",
-    requestId: existing.id,
-  });
-}
-
 export async function handleSudoRequest(
   deps: SudoServiceDeps,
   exclaveId: string,
   sessionId: string | null,
   params: SudoRequestParams,
   idempotencyKey: string | null,
+  helloCapabilities?: readonly string[],
 ): Promise<SudoRequestResult> {
   const exclaveRow = getExclaveSudoRow(deps.db, exclaveId);
   if (exclaveRow === undefined) {
@@ -312,7 +419,6 @@ export async function handleSudoRequest(
     });
   }
 
-  const nowMs = Date.now();
   // Revocation outranks the gate: a 4403 should have torn this tunnel down
   // already, but a stale in-flight connection must never mint a new grant.
   if (exclaveRow.revoked_at !== null) {
@@ -324,28 +430,18 @@ export async function handleSudoRequest(
   const gateState = parseSudoGateState(exclaveRow);
   try {
     evaluateSudoGate(gateState);
-    // The attested posture must confirm the host/uid the request claims, and it
-    // must do so before the idempotency replay and before any mint: a replay
-    // rides the stored grant back, so a posture that has gone stale since the
-    // first request would otherwise keep buying grants for an identity the
-    // exclave no longer attests.
+    // The attested posture must confirm the host/uid the request claims before
+    // any operation is created or grant signed.
     const posture = gateState.posture;
-    assertPostureMatchesRequest(posture, params);
-    // The executor pins the grant-signing kids it accepts, so mint only when
-    // the active kid is among them: after a rotation a stale posture would
-    // otherwise buy grants the executor refuses as an unknown kid — the
-    // refusal is named here, not masked as a bad signature downstream (F47).
-    if (!posture.executor.pinnedGrantKids.includes(deps.signer.active.kid)) {
-      throw new SudoError(
-        "sudo_unavailable",
-        "executor does not pin the active grant signing kid.",
-        { reason: "kid_not_pinned" },
-      );
-    }
+    assertPostureMatchesIdentity(posture, {
+      hostId: params.hostId,
+      callerUid: params.callerUid,
+    });
+    assertActiveKidPinned(deps, posture);
   } catch (error) {
-    // Every gate refusal is logged with its machine reason (F53); a refusal
-    // that names the conflicting identity field carries it too, so an operator
-    // can tell a stale posture from a buggy agent without the wire frame.
+    // Every gate refusal is logged with its machine reason; a refusal that
+    // names the conflicting identity field carries it too, so an operator can
+    // tell a stale posture from a buggy agent without the wire frame.
     if (error instanceof SudoError) {
       const field = error.details?.field;
       warnSudo("gate refused", {
@@ -358,11 +454,8 @@ export async function handleSudoRequest(
     throw error;
   }
 
-  const nowIso = new Date(nowMs).toISOString();
   // Validation already clamps `timeoutMs`; the clamp here keeps the grant
-  // inside the wire bounds even if a future caller skips validation. It is
-  // computed before the idempotency replay so the replay compares the very
-  // timeout the re-mint would have used (F49).
+  // inside the wire bounds even if a future caller skips validation.
   const timeoutMs = Math.min(
     Math.max(
       params.timeoutMs ?? deps.config.sudoDefaultTimeoutMs,
@@ -370,193 +463,163 @@ export async function handleSudoRequest(
     ),
     SUDO_REQUEST_LIMITS.maxTimeoutMs,
   );
-
+  const ctx = requestContextOf(params, timeoutMs);
+  // The frame key wins; a legacy `requestId` without one is ONLY an
+  // idempotency key, never an operations id (ids are Hub-generated).
   const idemKey = idempotencyKey ?? params.requestId ?? null;
-  if (idemKey !== null) {
-    const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
-    if (existing !== undefined) return replayExistingRequest(existing, params, timeoutMs, nowMs);
+  // The canonical payload the idempotency hash runs over — the legacy
+  // `requestId` is deliberately EXCLUDED, so a retry hashes identically no
+  // matter which field carried the key.
+  const requestPayload = {
+    command: ctx.command,
+    execPath: ctx.execPath,
+    binarySha256: ctx.binarySha256,
+    hostId: ctx.hostId,
+    callerUid: ctx.callerUid,
+    args: ctx.args,
+    cwd: ctx.cwd,
+    reason: ctx.reason,
+    timeoutMs: ctx.timeoutMs,
+  };
+  const summary = sudoRequestSummary(ctx);
+  const details = sudoRequestDetails(ctx);
+
+  const decision = POLICY_EVALUATOR.evaluate({
+    kind: "sudo.exec",
+    exclaveId,
+    sudoPolicy: gateState.policy,
+    summary,
+    details,
+  });
+
+  if (decision.decision === "deny") {
+    // `lease` (and any future refusal): the stable wire reason rides details.
+    throw new SudoError("bad_request", decision.message, { reason: decision.code });
   }
 
-  // `sudo_requests.id` is the global PK, so a client-provided requestId must
-  // not collide with ANY existing row — not even another exclave's. The
-  // insert's PK-catch answers the same neutral conflict for the race window.
-  const requestedId = params.requestId;
-  if (requestedId !== undefined && getSudoRequestById(deps.db, requestedId) !== undefined) {
-    throw requestIdConflict();
-  }
-
-  // The grant payload carries the requestId, so allocation, signing and the
-  // insert are one retry unit: a generated id that loses the PK race at the
-  // insert re-allocates and re-signs (up to REQUEST_ID_ATTEMPTS) — the PK
-  // violation itself is the collision signal, no pre-SELECT needed (F42) —
-  // while a client id that collides anyway answers the same neutral conflict
-  // error, so the raw SQLiteError never escapes the service.
-  let requestId = requestedId ?? "";
-  let minted: { envelope: SudoGrantEnvelope; grantExpiresAt: string; jti: string } | null = null;
-  for (let attempt = 0; attempt < REQUEST_ID_ATTEMPTS && minted === null; attempt += 1) {
-    if (requestId === "") requestId = `sr_${crypto.randomUUID()}`;
-
-    const iat = Math.floor(Date.now() / 1000);
-    const exp = iat + deps.config.sudoGrantTtlSec;
-    const jti = crypto.randomUUID();
-    // The prepared spec is signed as-is: execPath, binarySha256, argv, cwd,
-    // the root target, the timeout/output ceilings and the host/caller
-    // identity. v2 has no profile — the allow-all channel audits instead of
-    // scoping.
-    const payload: SudoGrantPayload = {
-      v: 1,
-      kid: deps.signer.active.kid,
-      alg: deps.signer.active.alg,
-      jti,
-      requestId,
-      exclaveId,
-      hostId: params.hostId,
-      callerUid: params.callerUid,
-      execPath: params.execPath,
-      binarySha256: params.binarySha256,
-      argv: params.args ?? [],
-      cwd: params.cwd,
-      runAsUid: 0,
-      runAsGid: 0,
-      timeoutMs,
-      maxOutputBytes: SUDO_REQUEST_LIMITS.maxOutputBytes,
-      iat,
-      exp,
-    };
-    const envelope = deps.signer.signGrant(payload);
-    const grantExpiresAt = new Date(exp * 1000).toISOString();
-
-    const row: NewSudoRequestRow = {
-      id: requestId,
+  if (decision.decision === "require_approval") {
+    // Fail closed for old clients FIRST: without operations.v1 the caller
+    // could never claim the operation, so no row is parked for it.
+    if (!(helloCapabilities ?? []).includes(OPERATIONS_CAPABILITY)) {
+      throw new SudoError(
+        "approval_required_upgrade_client",
+        "This exclave's sudo policy requires human approval, which needs a client advertising the operations.v1 capability.",
+        { reason: "operations_capability_missing", exclaveId },
+      );
+    }
+    const outcome = createOperation(deps.operations, {
       exclaveId,
       sessionId,
+      kind: "sudo.exec",
+      requiresApproval: true,
       idempotencyKey: idemKey,
-      hostId: params.hostId,
-      callerUid: params.callerUid,
-      // Legacy column, kept nullable: v2 signs no profile.
-      profile: null,
-      command: params.command,
-      execPath: params.execPath,
-      binarySha256: params.binarySha256,
-      args: params.args ?? [],
-      cwd: params.cwd,
-      reason: params.reason,
-      status: "approved",
-      decisionActor: "auto",
-      decidedAt: nowIso,
-      expiresAt: null,
-      timeoutMs,
-      jti,
-      grantPayloadB64: envelope.payloadB64,
-      grantSigB64: envelope.sigB64,
-      grantExpiresAt,
-      createdAt: nowIso,
-    };
-    try {
-      createSudoRequest(deps.db, row);
-      minted = { envelope, grantExpiresAt, jti };
-    } catch (error) {
-      if (isUniqueViolation(error) && idemKey !== null) {
-        // A concurrent retry won the insert between our pre-check and this
-        // one: the idempotent answer is the row it wrote.
-        const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
-        if (existing !== undefined)
-          return replayExistingRequest(existing, params, timeoutMs, nowMs);
-      }
-      if (!isPrimaryKeyViolation(error)) throw error;
-      if (requestedId !== undefined) throw requestIdConflict();
-      requestId = "";
-    }
-  }
-  if (minted === null) {
-    throw new SudoError("server_error", "could not allocate a request id.", {
-      reason: "request_id_collision",
+      requestPayload,
+      summary: decision.summary,
+      details: decision.details,
+      afterInsert: (row) => {
+        // The execution context is born with the operation, in the same
+        // transaction; the grant telemetry stays null until the claim mint.
+        insertSudoExecution(deps.db, newExecutionRow(row.id, ctx, null, null));
+      },
     });
+    const row = outcome.operation;
+    if (outcome.created) {
+      // After the creation transaction committed (the projection row is
+      // durable, so the bounded admin projection can read it).
+      emitOperationCreated(deps.operations, row);
+    }
+    if (row.expires_at === null) {
+      throw new SudoError("server_error", "The created operation carries no expiry.", {
+        reason: "operation_expiry_missing",
+        operationId: row.id,
+      });
+    }
+    // An idempotent replay of an approval-gated request answers the same
+    // waiting branch with the row's CURRENT expiry — when the operation has
+    // meanwhile moved to `ready`, this answer drives the client straight to
+    // `operations.claim`, which is where the grant is minted.
+    return {
+      status: "waiting_human",
+      operationId: row.id,
+      expiresAt: row.expires_at,
+      summary: row.summary,
+    };
   }
 
-  // The admin event is a minimal nudge (F63): `{ id, status }` — the console
-  // re-reads the page over REST, so the (potentially large) audit record
-  // never rides the WS. No post-INSERT SELECT is needed for it (F42).
-  deps.adminEvents.broadcast({ type: "sudo.resolved", id: requestId, status: "approved" });
+  // allow (policy `always`): the SYNC path — one transaction creates the
+  // operation (born `consumed`) and its `sudo_executions` row; the grant is
+  // signed inside the same transaction and rides ONLY the wire response. The
+  // holder object carries the mint out of the `afterInsert` closure (a plain
+  // captured `let` would not narrow after the call).
+  const minted: { grant: MintedGrant | null } = { grant: null };
+  const outcome = createOperation(deps.operations, {
+    exclaveId,
+    sessionId,
+    kind: "sudo.exec",
+    requiresApproval: false,
+    initialStatus: "consumed",
+    decisionActor: "policy:always",
+    idempotencyKey: idemKey,
+    requestPayload,
+    summary,
+    details,
+    afterInsert: (row) => {
+      const grant = mintGrant(deps, row.id, exclaveId, ctx);
+      minted.grant = grant;
+      insertSudoExecution(deps.db, newExecutionRow(row.id, ctx, grant.jti, grant.grantExpiresAt));
+    },
+  });
+  const grant = minted.grant;
+  if (grant === null) {
+    // Unreachable: a successful createOperation ran afterInsert exactly once.
+    throw new SudoError("server_error", "The grant was not minted.", {
+      reason: "grant_not_minted",
+    });
+  }
+  const operation = outcome.operation;
+  if (outcome.created) {
+    // Both events fire AFTER the creation transaction committed: the console
+    // re-reads over REST, and the live LogsPage refresh needs the pair.
+    emitOperationCreated(deps.operations, operation);
+    emitOperationUpdated(deps.operations, operation);
+  }
   // The mint is the security-relevant event of this feature: one structured
-  // line per grant (F53).
+  // line per grant (never the grant material itself).
   warnSudo("grant minted", {
     exclaveId,
-    requestId,
-    jti: minted.jti,
+    operationId: operation.id,
+    jti: grant.jti,
     kid: deps.signer.active.kid,
   });
-  deps.expiry?.arm();
 
   return {
     status: "approved",
-    requestId,
-    grant: minted.envelope,
+    operationId: operation.id,
+    requestId: operation.id,
+    grant: grant.envelope,
     timeoutMs,
-    grantExpiresAt: minted.grantExpiresAt,
+    grantExpiresAt: grant.grantExpiresAt,
   };
 }
 
-/**
- * `sudo.status`: the request's lifecycle as the client sees it. An expired
- * grant blob is wiped lazily here (the ExpiryCoordinator does the active
- * sweep), so the answer never carries a stale grant. The grant rides back
- * while it is approved, unreported and unexpired — the same envelope the
- * request returned, never a re-mint.
- */
-export function handleSudoStatus(
-  deps: SudoServiceDeps,
-  exclaveId: string,
-  requestId: string,
-): SudoStatusResult {
-  let row = getSudoRequestForExclave(deps.db, exclaveId, requestId);
-  if (row === undefined) {
-    throw new SudoError("not_found", `unknown sudo request "${requestId}".`, {
-      reason: "request",
-      requestId,
-    });
-  }
-
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  if (
-    row.grant_payload_b64 !== null &&
-    row.grant_expires_at !== null &&
-    row.grant_expires_at <= nowIso
-  ) {
-    // Lazy scrub scoped to this exclave's rows only (F50): a status read
-    // must not wipe other exclaves' grants.
-    scrubExpiredGrantsForExclave(deps.db, exclaveId, nowIso);
-    const reread = getSudoRequestForExclave(deps.db, exclaveId, requestId);
-    if (reread !== undefined) row = reread;
-  }
-
-  return {
-    requestId: row.id,
-    status: row.status,
-    grant: liveGrant(row, nowMs)?.envelope ?? null,
-    timeoutMs: row.timeout_ms,
-    grantExpiresAt: row.grant_expires_at,
-    expiresAt: row.expires_at,
-    reported: row.reported_at !== null,
-  };
-}
+// --- sudo.report ------------------------------------------------------------------------------
 
 /**
- * `sudo.report`: the audit half of the lifecycle. Only an approved request is
- * reportable (`not_approved` on a pending/revoked row), one report per request
- * (`already_reported` afterwards — the repository's `reported_at IS NULL`
- * stamp is the atomic guard, the pre-check the friendly error), and when the
- * client echoes its `jti` the row must carry exactly that grant — a stale
- * report cannot land on a re-minted request. The repository write stamps
- * `reported_at` and wipes the grant blob in the same statement.
+ * `sudo.report`: the audit half of the lifecycle. The telemetry lands on the
+ * `sudo_executions` row of the operation the report names (`requestId` IS the
+ * operation id), scoped to the calling exclave through the operations row —
+ * an unknown OR foreign id answers the same `not_found`. One report per
+ * operation (`already_reported` afterwards — the repository's
+ * `reported_at IS NULL` stamp is the atomic guard, the pre-check the friendly
+ * error), and when the client echoes its `jti` the row must carry exactly
+ * that grant — a stale report cannot land on a re-minted grant.
  */
 export function handleSudoReport(
   deps: SudoServiceDeps,
   exclaveId: string,
   report: SudoReportParams,
 ): void {
-  const row = getSudoRequestForExclave(deps.db, exclaveId, report.requestId);
+  const row = getSudoExecutionForExclave(deps.db, exclaveId, report.requestId);
   if (row === undefined) {
     throw new SudoError("not_found", `unknown sudo request "${report.requestId}".`, {
       reason: "request",
@@ -566,23 +629,17 @@ export function handleSudoReport(
   if (row.reported_at !== null) {
     throw new SudoError("bad_request", "already reported", {
       reason: "already_reported",
-      requestId: row.id,
-    });
-  }
-  if (row.status !== "approved") {
-    throw new SudoError("bad_request", "report requires an approved request", {
-      reason: "not_approved",
-      requestId: row.id,
+      requestId: report.requestId,
     });
   }
   if (report.jti !== undefined && row.jti !== report.jti) {
     throw new SudoError("bad_request", "jti mismatch", {
       reason: "jti_mismatch",
-      requestId: row.id,
+      requestId: report.requestId,
     });
   }
 
-  const reported = recordSudoReportAndScrubGrant(
+  const changed = recordSudoReport(
     deps.db,
     exclaveId,
     report.requestId,
@@ -598,15 +655,134 @@ export function handleSudoReport(
     },
     new Date().toISOString(),
   );
-  // The pre-checks above read the row; only the stamping UPDATE is atomic.
-  // A zero-change write here is the lost race against a concurrent report.
-  if (reported === undefined) {
+  // The pre-checks above read the row; only the stamping UPDATE is atomic. A
+  // zero-change write here is the lost race against a concurrent report.
+  if (changed === 0) {
     throw new SudoError("bad_request", "already reported", {
       reason: "already_reported",
-      requestId: row.id,
+      requestId: report.requestId,
     });
   }
 }
+
+// --- the operations.claim materializer (approval-gated path) -----------------------------------
+
+/**
+ * The pre-consume failure of the sudo claim: an `OperationsError` with the
+ * stable `operation_failed` code, which the operations service answers by
+ * transitioning the row `ready → failed` atomically. A module-level
+ * declaration (not a captured arrow) so control-flow narrowing applies at
+ * every call site.
+ */
+function failOperation(operationId: string, message: string, reason: string): never {
+  throw new OperationsError("operation_failed", message, { operationId, reason });
+}
+
+/**
+ * The `sudo.exec` claim materializer (0.10.0 PR 2): registers with the
+ * operations `OperationMaterializerRegistry` so `operations.claim` can mint
+ * the grant of an approved sudo operation without the operations service
+ * knowing any sudo business.
+ *
+ * Two phases, per the operations claim contract:
+ *
+ * 1. `beforeConsume` — the TOCTOU re-check, run BEFORE the atomic consume:
+ *    the exclave row is re-read (it may have been revoked or its gate closed
+ *    since the request), the gate verdict is re-evaluated, the attested
+ *    posture must still confirm the STORED execution context's identity, and
+ *    the executor must still pin the active signing kid. Any failure throws
+ *    `OperationsError("operation_failed", …, { reason })` — the operations
+ *    service transitions the row `ready → failed` atomically and answers
+ *    `operation_failed`; the operation is never consumed on a closed gate.
+ * 2. `materialize` — run AFTER the atomic consume: mints a FRESH `jti`, signs
+ *    the grant (`payload.requestId` = the operation id), stamps `jti` +
+ *    `grant_expires_at` onto the `sudo_executions` row and returns the claim
+ *    result. A failure here never reverts `consumed` — the service stamps the
+ *    error onto the row and answers `operation_failed`.
+ */
+export function createSudoExecMaterializer(deps: SudoServiceDeps): OperationMaterializer {
+  return {
+    kind: "sudo.exec",
+
+    async beforeConsume(ctx: OperationMaterializerContext): Promise<void> {
+      const operationId = ctx.operation.id;
+      // TOCTOU re-read of the exclave row: the gate may have closed, the
+      // exclave revoked or the posture rotated since the request was made.
+      const exclaveRow = getExclaveSudoRow(deps.db, ctx.exclaveId);
+      if (exclaveRow === undefined) {
+        failOperation(operationId, `unknown exclave "${ctx.exclaveId}".`, "exclave");
+      }
+      if (exclaveRow.revoked_at !== null) {
+        failOperation(operationId, "exclave revoked", "revoked");
+      }
+      const execution = getSudoExecution(deps.db, operationId);
+      if (execution === undefined) {
+        failOperation(operationId, "The sudo execution context is missing.", "execution_missing");
+      }
+      const gateState = parseSudoGateState(exclaveRow);
+      try {
+        evaluateSudoGate(gateState);
+        // The posture must still confirm the identity the operation was
+        // created with — read from the stored execution context, not from any
+        // claim-time input.
+        const posture = gateState.posture;
+        assertPostureMatchesIdentity(posture, {
+          hostId: execution.host_id,
+          callerUid: execution.caller_uid,
+        });
+        assertActiveKidPinned(deps, posture);
+      } catch (error) {
+        if (error instanceof SudoError) {
+          const reason =
+            typeof error.details?.reason === "string" ? error.details.reason : error.code;
+          failOperation(operationId, error.message, reason);
+        }
+        throw error;
+      }
+    },
+
+    async materialize(ctx: OperationMaterializerContext): Promise<Record<string, unknown>> {
+      const operationId = ctx.operation.id;
+      const execution = getSudoExecution(deps.db, operationId);
+      if (execution === undefined) {
+        throw new OperationsError("operation_failed", "The sudo execution context is missing.", {
+          operationId,
+          reason: "execution_missing",
+        });
+      }
+      // Post-consume: a FRESH jti, signed now — never the request-time mint
+      // (an approval-gated operation has no request-time grant at all).
+      const grant = mintGrant(deps, operationId, ctx.exclaveId, executionContextOf(execution));
+      const stamped = stampSudoExecutionGrant(
+        deps.db,
+        operationId,
+        grant.jti,
+        grant.grantExpiresAt,
+      );
+      if (stamped !== 1) {
+        throw new OperationsError(
+          "operation_failed",
+          "The sudo execution row disappeared before the grant was stamped.",
+          { operationId, reason: "execution_missing" },
+        );
+      }
+      warnSudo("grant minted", {
+        exclaveId: ctx.exclaveId,
+        operationId,
+        jti: grant.jti,
+        kid: deps.signer.active.kid,
+      });
+      return {
+        requestId: operationId,
+        grant: grant.envelope,
+        timeoutMs: execution.timeout_ms,
+        grantExpiresAt: grant.grantExpiresAt,
+      };
+    },
+  };
+}
+
+// --- the installer's one-shot download token mint ------------------------------------------------
 
 /**
  * `sudo.execdDownloadToken`: the installer's one-shot mint. The mTLS
@@ -664,7 +840,7 @@ export async function handleSudoExecdDownloadToken(
     }
     throw error;
   }
-  // Structured audit line (F53) — deliberately WITHOUT the token.
+  // Structured audit line — deliberately WITHOUT the token.
   warnSudo("execd download token minted", {
     exclaveId,
     target: minted.target,
@@ -697,6 +873,8 @@ export function isExclaveSudoEnabled(deps: SudoServiceDeps, exclaveId: string): 
   return row !== undefined && row.revoked_at === null && row.sudo_enabled === 1;
 }
 
+// --- the gate mutations ---------------------------------------------------------------------------
+
 /**
  * The outcome of a gate-closing mutation: the refreshed admin record and
  * whether the `sudo.revoke` nudge actually reached a live exclave socket
@@ -708,11 +886,28 @@ interface GateCloseOutcome {
 }
 
 /**
+ * Emits the post-commit `operation.updated` events of a gate-close cascade:
+ * the admin plane learns each revoked operation after the transaction
+ * committed (eventing never breaks the cascade — the emit helpers swallow
+ * sink failures).
+ */
+function emitRevokedOperations(deps: SudoServiceDeps, operationIds: string[]): void {
+  for (const id of operationIds) {
+    const row = getOperationById(deps.db, id);
+    if (row !== undefined) emitOperationUpdated(deps.operations, row);
+  }
+}
+
+/**
  * The operator/policy half of the gate lifecycle: every mutation that closes
- * the gate (or reshapes its scope) runs the same triple — policy write,
- * grant scrub, pending revoke — on one caller clock, then pushes the
- * `sudo.revoke` nudge, the final `sudo.state` and broadcasts the refreshed
- * admin record.
+ * the gate runs the same pair — policy write, active-operation revoke — on one
+ * caller clock, then pushes the `sudo.revoke` nudge, the final `sudo.state`
+ * and broadcasts the refreshed admin record.
+ *
+ * Since 0.10.0 PR 2 there is no grant scrub anymore (grants are never
+ * stored): the close pair is the policy write plus the revocation of the
+ * exclave's still-active `sudo.exec` operations, so a later claim answers the
+ * deterministic terminal error instead of minting on a closed gate.
  */
 function closeGateAndBroadcast(
   deps: SudoServiceDeps,
@@ -723,15 +918,16 @@ function closeGateAndBroadcast(
   presence: PresenceSource | undefined,
 ): GateCloseOutcome {
   // Crash-consistency: a half-done revoke would leave an enabled-looking row
-  // with un-scrubbed grants. The three writes share one transaction; the push
+  // with live operations. The two writes share one transaction; the push
   // stays outside it (it is not transactional).
+  let revokedOperationIds: string[] = [];
   deps.db.transaction(() => {
     updateSudoPolicy(deps.db, exclaveId, patch);
     if (revoke !== null) {
-      scrubGrantsForExclave(deps.db, exclaveId);
-      revokePendingForExclave(deps.db, exclaveId, nowIso);
+      revokedOperationIds = revokeActiveSudoOperations(deps.db, exclaveId, nowIso);
     }
   })();
+  emitRevokedOperations(deps, revokedOperationIds);
   let pushed = false;
   if (revoke !== null) {
     pushed =
@@ -741,7 +937,7 @@ function closeGateAndBroadcast(
       }) !== null;
     if (!pushed) {
       // An offline exclave answers pushed:false honestly; the log says the
-      // nudge was NOT delivered (F53).
+      // nudge was NOT delivered.
       warnSudo("revoke nudge not pushed", { exclaveId, reason: revoke.reason });
     }
   }
@@ -799,9 +995,12 @@ function requireSudoGateRow(deps: SudoServiceDeps, exclaveId: string): ExclaveSu
  * a revoked exclave, a non-Linux target, an attested non-Linux posture.
  * Grants stay fail-closed — `evaluateSudoGate` still demands an elevatable
  * posture and an allowed execd version on every `sudo.request`. Closing it
- * (`enabled: false`) is the full
- * revoke triple: grants scrubbed, pendings turned `revoked`, the exclave
- * pushed `sudo.revoke { reason: "policy_disabled", killInFlight: true }`.
+ * (`enabled: false`) is the full revoke pair: the active `sudo.exec`
+ * operations turned `revoked`, the exclave pushed
+ * `sudo.revoke { reason: "policy_disabled", killInFlight: true }`.
+ *
+ * The policy patch itself admits `always` and `approve` (the approval queue);
+ * `lease` stays refused at validation with `policy_not_supported`.
  */
 export function updateExclaveSudoPolicy(
   deps: SudoServiceDeps,
@@ -850,7 +1049,7 @@ export interface SudoRevokeResult {
 
 /**
  * `POST /api/exclaves/:id/sudo/revoke`: the operator switch-off. The gate
- * closes (the same triple as a policy disable), and the `sudo.revoke` nudge
+ * closes (the same pair as a policy disable), and the `sudo.revoke` nudge
  * carries the operator's `killInFlight` choice — the in-flight run dies only
  * when the operator said so. The result reports whether the nudge was actually
  * delivered, so an offline exclave answers `pushed: false` instead of a
@@ -876,20 +1075,22 @@ export function revokeExclaveSudo(
 
 /**
  * The `4403` cascade hook: the exclave session is already gone, so this is
- * the silent half of the revoke triple — gate closed, grants wiped,
- * pendings `revoked`. No record, no broadcast; the `sudo.state` sync is
- * best-effort for a socket that outlives the cascade.
+ * the silent half of the revoke pair — gate closed, active `sudo.exec`
+ * operations `revoked`. No record, no broadcast; the `sudo.state` sync is
+ * best-effort for a socket that outlives the cascade. (The composition root
+ * additionally runs the operations-plane revocation cascade for the exclave's
+ * other active operations.)
  */
 export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void {
   const nowIso = new Date().toISOString();
+  let revokedOperationIds: string[] = [];
   try {
     deps.db.transaction(() => {
       updateSudoPolicy(deps.db, exclaveId, { enabled: false });
-      scrubGrantsForExclave(deps.db, exclaveId);
-      revokePendingForExclave(deps.db, exclaveId, nowIso);
+      revokedOperationIds = revokeActiveSudoOperations(deps.db, exclaveId, nowIso);
     })();
   } catch (error) {
-    // The cascade must never take the revoke route down with it (F52): the
+    // The cascade must never take the revoke route down with it: the
     // transaction rolled back, so log and leave the row to the startup
     // reconcile (reconcileRevokedSudoGates) instead of answering 500.
     warnSudo("4403 cascade failed", {
@@ -898,6 +1099,7 @@ export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void
     });
     return;
   }
+  emitRevokedOperations(deps, revokedOperationIds);
   // Best-effort state sync: a live socket learns the gate is closed; the
   // usual 4403 case has no session left, and `sendEvent` answers `null`.
   deps.eventPort.sendEvent(exclaveId, "sudo.state", { enabled: false });
@@ -924,11 +1126,11 @@ export function getSudoRotationStatus(
     return { id: row.id, lastSeenAt, stale, upgraded };
   });
   // The GRANT-KEY rotation policy (distinct from the server-cert policy in
-  // features/exclaves/routes.ts — see SSOT F07): an exclave is safe when it
-  // already pins the expected kid, OR when it is stale — a stale exclave has
-  // not dialed within the window, so it cannot be mid-session holding the old
-  // kid when the rotation lands (it re-attests on its next dial). Liveness
-  // here reads last_seen_at (the mTLS handshake stamp), not heartbeat presence.
+  // features/exclaves/routes.ts): an exclave is safe when it already pins the
+  // expected kid, OR when it is stale — a stale exclave has not dialed within
+  // the window, so it cannot be mid-session holding the old kid when the
+  // rotation lands (it re-attests on its next dial). Liveness here reads
+  // last_seen_at (the mTLS handshake stamp), not heartbeat presence.
   const grantKeySafeToRotate = exclaves.every((entry) => entry.stale || entry.upgraded);
   return {
     rotationWindowMs: window,
@@ -942,7 +1144,7 @@ export function getSudoRotationStatus(
 // test confines feature SQL to `repository.ts`, and `routes.ts` may import
 // only the layer below it (the `features/exclaves` service re-export pattern).
 export {
-  getSudoRequestById,
+  getSudoRequestJoinRow,
   listSudoRequestRows,
   toSudoRequestListItem,
   toSudoRequestRecord,

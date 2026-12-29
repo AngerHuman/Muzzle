@@ -140,7 +140,10 @@ export const OPERATION_LIMITS = {
  * apart from "I cancelled/replayed one". `operation_failed` is a claim-time
  * TOCTOU or materialization failure; `operation_unsupported` fails closed
  * when no materializer is registered for a ready operation's kind (PR 1
- * registers none in production).
+ * registers none in production). `operation_conflict` is the admin decide
+ * race (0.10.0 PR 2): the atomic approve/deny matched zero rows because the
+ * operation left `waiting_human` or expired first — the admin REST maps it
+ * to 409 with the current status; the exclave wire never answers it.
  */
 export const OPERATION_ERROR_CODES = [
   "not_found",
@@ -151,6 +154,7 @@ export const OPERATION_ERROR_CODES = [
   "operation_terminal",
   "operation_failed",
   "operation_unsupported",
+  "operation_conflict",
   "rate_limited",
   "server_error",
 ] as const;

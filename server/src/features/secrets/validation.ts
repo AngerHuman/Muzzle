@@ -65,6 +65,8 @@ export interface ValidatedSecretPatch {
   allowedBins?: string[];
   /** Non-secret annotation; an explicit `null` clears it to "". */
   note?: string;
+  /** Route plain/inject access through the operations approval queue (PR 2). */
+  requireApproval?: boolean;
 }
 
 const TYPE_MESSAGE = `Type must be one of: ${SECRET_TYPES.join(", ")}.`;
@@ -77,6 +79,7 @@ const URI_MATCH_MESSAGE = `"uris" match must be one of: ${URI_MATCHES.join(", ")
 const NOTE_STRING_MESSAGE = 'Field "note" must be a string or null.';
 const NOTE_BYTES_MESSAGE = `Field "note" must be at most ${MAX_NOTE_BYTES} bytes.`;
 const CREATE_NOTE_MESSAGE = 'Field "note" must be a string.';
+const REQUIRE_APPROVAL_MESSAGE = 'Field "requireApproval" must be a boolean.';
 const SECRET_VALUE_REQUIRED = "Secret value is required.";
 const VALUE_OR_DATA_MESSAGE = 'Provide either "value" or "data", not both.';
 
@@ -249,6 +252,15 @@ class SecretCreateEnvelopeDto extends Validator {
   @Default(() => [])
   allowedBins: string[];
 
+  /**
+   * Approval gating for plain/inject access (0.10.0 PR 2): when true,
+   * `secrets.get`/`secrets.inject` create a waiting_human operation instead
+   * of revealing synchronously. Absent means false (the column default).
+   */
+  @IsBoolean(REQUIRE_APPROVAL_MESSAGE)
+  @Default(false)
+  requireApproval: boolean;
+
   @MaxBytes(MAX_NOTE_BYTES, NOTE_BYTES_MESSAGE)
   @IsString(NOTE_STRING_MESSAGE)
   @Trim()
@@ -394,6 +406,7 @@ export function validateSecretCreate(body: Record<string, unknown>): ValidatedSe
     allowedDomains: dto.allowedDomains,
     allowedBins: dto.allowedBins,
     note: dto.note ?? "",
+    requireApproval: dto.requireApproval,
   };
 }
 
@@ -432,6 +445,7 @@ export function validateSecretPatch(
   if (dto.allowedDomains !== undefined) patch.allowedDomains = dto.allowedDomains;
   if (dto.allowedBins !== undefined) patch.allowedBins = dto.allowedBins;
   if (dto.note !== undefined) patch.note = dto.note ?? "";
+  if (dto.requireApproval !== undefined) patch.requireApproval = dto.requireApproval;
 
   if (dto.type !== undefined) {
     patch.type = dto.type;

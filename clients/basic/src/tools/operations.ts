@@ -1,9 +1,14 @@
+import { isRecord } from "@muzzle/protocol/guards";
 import {
   OPERATION_ID_RE,
   OPERATION_LIMITS,
   type OperationClaimResult,
   type OperationSnapshot,
+  type SecretInjectClaimResult,
+  type SecretPlainClaimResult,
+  type SudoExecClaimResult,
 } from "@muzzle/protocol/operations";
+import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import {
   type CompileOptions,
   IsInt,
@@ -167,6 +172,28 @@ export interface ClaimedOperationResult {
 
 const WAIT_HINT = "Call wait_for_operation again with the same operationId to keep waiting.";
 
+/** Races one wire call against the AbortSignal; the listener is always removed. */
+async function raceSignal<T>(
+  call: Promise<T>,
+  signal: AbortSignal | undefined,
+  abortMessage: string,
+): Promise<T> {
+  if (signal === undefined) return call;
+  if (signal.aborted) throw new Error(abortMessage);
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error(abortMessage));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([call, aborted]);
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 /** The suggested re-poll delay, bounded by the operation's own expiry. */
 function retryAfterMs(snapshot: OperationSnapshot, now: number): number {
   if (snapshot.expiresAt === null) return DEFAULT_RETRY_AFTER_MS;
@@ -187,7 +214,7 @@ function waitingResult(snapshot: OperationSnapshot): WaitingOperationResult {
 }
 
 /** The structured terminal answer (denied/expired/cancelled/revoked/failed). */
-function terminalResult(snapshot: OperationSnapshot): OperationErrorResult {
+export function operationTerminalResult(snapshot: OperationSnapshot): OperationErrorResult {
   return {
     status: "error",
     code: "operation_terminal",
@@ -201,7 +228,7 @@ function terminalResult(snapshot: OperationSnapshot): OperationErrorResult {
 }
 
 /** The structured already-consumed answer — NO artifact is ever re-revealed. */
-function consumedResult(snapshot: OperationSnapshot): OperationErrorResult {
+export function operationConsumedResult(snapshot: OperationSnapshot): OperationErrorResult {
   return {
     status: "error",
     code: "operation_already_consumed",
@@ -231,6 +258,172 @@ function mapOpError(error: unknown, operationId: string): OperationErrorResult {
     };
   }
   throw error;
+}
+
+// --- the short inline approval wait (0.10.0 PR 2 tools) ---------------------------
+
+/** The default total budget of the inline approval wait (about 5 s). */
+export const INLINE_APPROVAL_WAIT_MS = 5_000;
+
+/**
+ * The inline-wait budget override shared by the approval-gated tools.
+ * Production tools use the default; tests pass a short budget (test seam).
+ */
+export interface InlineWaitOptions {
+  inlineWaitMs?: number;
+}
+/** One bounded long-poll slice of the inline wait (aligned to the wire minimum). */
+const INLINE_WAIT_SLICE_MS = 1_000;
+
+/** The classified outcome of a short inline approval wait. */
+export type InlineWaitOutcome =
+  | { outcome: "ready"; snapshot: OperationSnapshot }
+  | { outcome: "still_waiting"; snapshot: OperationSnapshot }
+  | { outcome: "consumed"; snapshot: OperationSnapshot }
+  | { outcome: "terminal"; snapshot: OperationSnapshot };
+
+/** Classifies one snapshot into the inline-wait outcome vocabulary. */
+function classifySnapshot(snapshot: OperationSnapshot): InlineWaitOutcome {
+  if (snapshot.status === "ready") return { outcome: "ready", snapshot };
+  if (snapshot.status === "consumed") return { outcome: "consumed", snapshot };
+  if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
+    return { outcome: "still_waiting", snapshot };
+  }
+  return { outcome: "terminal", snapshot };
+}
+
+/**
+ * The short abortable inline wait of the approval-gated tools (0.10.0 PR 2):
+ * bounded `operations.wait` slices over a total budget (default ~5 s), each
+ * slice raced against the AbortSignal so an MCP cancellation interrupts an
+ * active long-poll promptly. Answers the classified last snapshot — it never
+ * claims (the caller decides) and never invents a result. Domain and
+ * transport errors propagate verbatim.
+ */
+export async function waitInlineForOperation(
+  api: Pick<Api, "operationWait" | "operationGet">,
+  operationId: string,
+  options: { totalMs?: number; signal?: AbortSignal } = {},
+): Promise<InlineWaitOutcome> {
+  const signal = options.signal;
+  const deadline = Date.now() + (options.totalMs ?? INLINE_APPROVAL_WAIT_MS);
+  let lastSnapshot: OperationSnapshot | undefined;
+  for (;;) {
+    if (signal?.aborted === true) {
+      throw new Error("muzzle: operation wait aborted");
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    // Never send a waitMs below the wire minimum: the last partial slice
+    // rounds up to it (the total budget overshoots by under one slice).
+    const sliceMs = Math.min(Math.max(remaining, OPERATION_LIMITS.minWaitMs), INLINE_WAIT_SLICE_MS);
+    const snapshot = await raceSignal(
+      api.operationWait(operationId, sliceMs),
+      signal,
+      "muzzle: operation wait aborted",
+    );
+    lastSnapshot = snapshot;
+    if (snapshot.status !== "pending" && snapshot.status !== "waiting_human") {
+      return classifySnapshot(snapshot);
+    }
+  }
+  // The budget elapsed while the operation was still active: classify the
+  // last slice (or one fresh read when no slice ever ran).
+  const snapshot = lastSnapshot ?? (await api.operationGet(operationId));
+  return classifySnapshot(snapshot);
+}
+
+/** The outcome of a single one-shot claim attempt. */
+export type ClaimOutcome =
+  | { outcome: "claimed"; claim: OperationClaimResult }
+  | { outcome: "error"; result: OperationErrorResult };
+
+/**
+ * One `operations.claim` attempt for the approval-gated tools (0.10.0 PR 2).
+ * The claim is one-shot and NEVER retried: a domain error maps to its
+ * structured answer, a transport failure propagates (fail closed — the
+ * consume may already have applied server-side).
+ */
+export async function claimOperationOnce(
+  api: Pick<Api, "operationClaim">,
+  operationId: string,
+): Promise<ClaimOutcome> {
+  try {
+    return { outcome: "claimed", claim: await api.operationClaim(operationId) };
+  } catch (error) {
+    if (error instanceof ApiOpError) {
+      return { outcome: "error", result: mapOpError(error, operationId) };
+    }
+    throw error;
+  }
+}
+
+// --- claim-result readers (fail-closed on a malformed shape) ------------------------
+//
+// The wire guard (isOperationClaimResult) proves only operationId/kind — the
+// claim union's open member leaves every payload field `unknown`, so each
+// known kind gets a strict reader here instead of a cast.
+
+function malformedClaim(): Error {
+  return new Error("muzzle: operations.claim returned a malformed result");
+}
+
+/** Reads the `sudo.exec` claim payload (the freshly minted one-shot grant). */
+export function readSudoExecClaim(claim: OperationClaimResult): SudoExecClaimResult {
+  if (claim.kind !== "sudo.exec") throw malformedClaim();
+  const record = claim as unknown as Record<string, unknown>;
+  const grant = record.grant;
+  if (
+    typeof record.requestId !== "string" ||
+    !isRecord(grant) ||
+    typeof grant.payloadB64 !== "string" ||
+    typeof grant.sigB64 !== "string" ||
+    !(typeof record.timeoutMs === "number" && record.timeoutMs > 0) ||
+    typeof record.grantExpiresAt !== "string"
+  ) {
+    throw malformedClaim();
+  }
+  // The shape is validated above: pass the original envelope through (no
+  // copy), so callers can compare grants by reference.
+  const envelope = grant as unknown as SudoGrantEnvelope;
+  return {
+    operationId: claim.operationId,
+    kind: "sudo.exec",
+    requestId: record.requestId,
+    grant: envelope,
+    timeoutMs: record.timeoutMs,
+    grantExpiresAt: record.grantExpiresAt,
+  };
+}
+
+/** Reads the `secret.plain` claim payload (the revealed value). */
+export function readSecretPlainClaim(claim: OperationClaimResult): SecretPlainClaimResult {
+  if (claim.kind !== "secret.plain") throw malformedClaim();
+  const value = (claim as unknown as Record<string, unknown>).value;
+  if (typeof value !== "string") throw malformedClaim();
+  return { operationId: claim.operationId, kind: "secret.plain", value };
+}
+
+/** Reads the `secret.inject` claim payload (the revealed field values). */
+export function readSecretInjectClaim(claim: OperationClaimResult): SecretInjectClaimResult {
+  if (claim.kind !== "secret.inject") throw malformedClaim();
+  const record = claim as unknown as Record<string, unknown>;
+  const values = record.values;
+  const sensitiveFields = record.sensitiveFields;
+  if (
+    !isRecord(values) ||
+    !Object.values(values).every((value) => typeof value === "string") ||
+    !Array.isArray(sensitiveFields) ||
+    !sensitiveFields.every((field) => typeof field === "string")
+  ) {
+    throw malformedClaim();
+  }
+  return {
+    operationId: claim.operationId,
+    kind: "secret.inject",
+    values: { ...values } as Record<string, string>,
+    sensitiveFields: [...sensitiveFields],
+  };
 }
 
 // --- the tools ------------------------------------------------------------------------------
@@ -311,9 +504,9 @@ export class WaitForOperationTool extends Tool {
         return await this.claimReady(snapshot);
       }
       if (snapshot.status === "consumed") {
-        return consumedResult(snapshot);
+        return operationConsumedResult(snapshot);
       }
-      return terminalResult(snapshot);
+      return operationTerminalResult(snapshot);
     }
 
     // The budget elapsed while the operation was still active. Answer the
@@ -333,39 +526,26 @@ export class WaitForOperationTool extends Tool {
       return waitingResult(snapshot);
     }
     if (snapshot.status === "ready") return await this.claimReady(snapshot);
-    if (snapshot.status === "consumed") return consumedResult(snapshot);
-    return terminalResult(snapshot);
+    if (snapshot.status === "consumed") return operationConsumedResult(snapshot);
+    return operationTerminalResult(snapshot);
   }
 
   /**
    * One bounded wait slice, raced against the AbortSignal: an abort resolves
    * the race immediately (the in-flight wire op is abandoned, exactly like a
    * transport-level cancellation) and the loop's next iteration throws the
-   * abort error. The listener is always removed in `finally`.
+   * abort error.
    */
   private async waitSlice(
     operationId: string,
     waitMs: number,
     signal?: AbortSignal,
   ): Promise<OperationSnapshot> {
-    if (signal === undefined) {
-      return this.api.operationWait(operationId, waitMs);
-    }
-    if (signal.aborted) {
-      throw new Error("muzzle: wait_for_operation aborted");
-    }
-    let onAbort: (() => void) | undefined;
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(new Error("muzzle: wait_for_operation aborted"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    try {
-      return await Promise.race([this.api.operationWait(operationId, waitMs), aborted]);
-    } finally {
-      if (onAbort !== undefined) {
-        signal.removeEventListener("abort", onAbort);
-      }
-    }
+    return raceSignal(
+      this.api.operationWait(operationId, waitMs),
+      signal,
+      "muzzle: wait_for_operation aborted",
+    );
   }
 
   /**

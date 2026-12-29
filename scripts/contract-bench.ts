@@ -1139,7 +1139,8 @@ async function main(): Promise<Metrics> {
         "secrets.get",
         "secrets.inject",
         "sudo.request",
-        "sudo.status",
+        // 0.10.0 PR 2 retired sudo.status — the operation lifecycle rides
+        // the operations.* methods + the operations.v1 capability below.
         "sudo.report",
         "sudo.execdDownloadToken",
         "update.check",

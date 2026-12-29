@@ -1,5 +1,6 @@
 import { type AppContext, newRequestId } from "../../core/context";
 import { requestIp } from "../../core/http/body";
+import { originAbsentOrCross } from "../../core/http/origin";
 import { errorJson } from "../../core/http/response";
 import { closeSocket, parseWsPayload, trySendJson } from "../../core/ws";
 import { type Auth } from "../auth";
@@ -11,6 +12,13 @@ type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
 export interface AdminTransportDeps {
   auth: Auth;
   notifications: AdminNotifications;
+  /**
+   * The allowlisted origins (`MUZZLE_CORS_ORIGIN`) the strict CSWSH guard
+   * honors next to the request's own host. The composition root wires
+   * `config.corsOrigins` — a required dep so a forgot-to-wire composition
+   * fails the typecheck instead of silently weakening the guard.
+   */
+  corsOrigins: readonly string[];
 }
 
 /** The Bun side of an admin subscription; the domain sees only the port. */
@@ -38,7 +46,13 @@ class WsAdminChannel implements AdminChannel {
  * Admin transport (`GET /ws/admin`): the same-origin session cookie (browser
  * path), a Bearer session token or HTTP Basic (tools). A bad identity gets
  * HTTP `401` before the upgrade — an interactive browser reads HTTP statuses.
- * Ping messages are answered here (transport keepalive); every other frame is
+ * A cookie-authenticated upgrade (the browser path: a cookie header and no
+ * Authorization header) must additionally prove a non-empty same-origin
+ * `Origin` BEFORE the socket is hijacked — the strict CSWSH guard (0.10.0
+ * PR 2, final review C2): browsers omit `Origin` on some upgrade navigations,
+ * which is exactly what a cross-site page riding the admin session cookie
+ * exploits. Bearer/Basic upgrades carry no cookie and skip the check. Ping
+ * messages are answered here (transport keepalive); every other frame is
  * forwarded to the domain's small, validated request surface (`resync`,
  * `logs.watch`, `logs.unwatch`) alongside the snapshot + event feed.
  */
@@ -64,6 +78,19 @@ export class AdminWsTransport {
     if (!identity) {
       this.deps.auth.recordFailure(ip);
       return errorJson("Not authenticated.", 401);
+    }
+
+    // Strict CSWSH guard (final review C2): cookie auth only — a request
+    // carrying both a cookie and an Authorization header authenticated via
+    // the header (a tool), not via the browser's ambient cookie. The `?? []`
+    // is a runtime backstop for a composition that has not wired the dep yet
+    // (mid-integration): it reads as NO allowlist — same-origin only, never
+    // weaker — while the required type field still fails the typecheck until
+    // the composition root wires `config.corsOrigins`.
+    const cookieAuth =
+      req.headers.get("cookie") !== null && req.headers.get("authorization") === null;
+    if (cookieAuth && originAbsentOrCross(req, new URL(req.url), this.deps.corsOrigins ?? [])) {
+      return errorJson("Cross-site request blocked.", 403);
     }
 
     const ctx: AppContext = { kind: "ws", requestId: newRequestId() };
