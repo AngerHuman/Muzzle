@@ -941,7 +941,7 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 | `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                                                                    | `{filled, status?, challenge?}` — or `{status: "waiting_human", operationId, expiresAt, summary}` when the secret requires approval (0.10.0 PR 3; the approved fill executes on the Hub at `operations.claim` and returns the same value-free shape)                                       |
 | `browser_screenshot`    | `{sessionId}`                                                                                                                                             | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                                                                   |
 | `browser_downloads`     | `{sessionId}`                                                                                                                                             | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                                                            |
-| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                                                     |
+| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`, confined to the safe download root (0.10.4 T26a)                                                                                                                   |
 | `browser_close`         | `{sessionId}`                                                                                                                                             | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                                                                                                                   |
 
 The `ref?`/`text?`/`key?`/`x?`/`y?`/`from?`/`to?`/`steps?` markers in the
@@ -1733,7 +1733,18 @@ generic `navigator_error` — the download is captured, stored and described:
 - **Saving.** `browser_download_save {sessionId, artifactId, destPath,
   overwrite?}` fetches the bytes over :9444 (sha256-verified) and writes them
   atomically (unique temp file in the same directory, mode 0600) to an
-  absolute, `..`-free `destPath`; symbolic links are always refused and an
+  absolute, `..`-free `destPath`. 0.10.4 (T26a) confines the write to one
+  allowlisted **safe download root** — `MUZZLE_DOWNLOAD_DIR` when set,
+  otherwise the workspace-scoped `<cwd>/muzzle-downloads` (created on
+  demand, mode 0700): destinations outside the root are refused, dotfile
+  components (`.ssh`, `.bashrc`, …) and the muzzle-internal names
+  (`muzzle-mcp`, `muzzle-mcp.prev`, `activate.json`) are refused at the DTO
+  shape level and again at the write, the muzzle data tree
+  (`~/.local/share/muzzle`, `MUZZLE_RUNTIME_DIR`, `MUZZLE_DATA_DIR`) is a
+  forbidden zone lexically and after realpath resolution, intermediate
+  symlinks are resolved and must stay inside the root, and an executable
+  destination is refused even with `overwrite: true` (a download never
+  strips `+x`). Symbolic-link destinations are always refused and an
   existing destination requires `overwrite: true` — enforced atomically by
   the OS via `link(2)` (EEXIST) when overwrite is false, closing the
   check-then-act race, and via `rename(2)` (which replaces a symlink itself,

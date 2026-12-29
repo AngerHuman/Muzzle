@@ -1683,6 +1683,26 @@ describe("browser_download_save", () => {
     expect(api.calls).toEqual([]);
   });
 
+  test("rejects dotfile and muzzle-internal destPath before any call (0.10.4 T26a)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    for (const destPath of [
+      "/home/agent/.bashrc",
+      "/home/agent/.ssh/authorized_keys",
+      "/tmp/.hidden/x",
+      "/tmp/sub/.env",
+      "/tmp/muzzle-mcp",
+      "/tmp/muzzle-mcp.prev",
+      "/tmp/activate.json",
+      "/tmp/sub/muzzle-mcp",
+    ]) {
+      await expect(tool.execute({ ...VALID, destPath })).rejects.toThrow(
+        "destPath must not contain dotfile components",
+      );
+    }
+    expect(api.calls).toEqual([]);
+  });
+
   test("rejects a malformed artifactId before any call", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserDownloadSaveTool(api);

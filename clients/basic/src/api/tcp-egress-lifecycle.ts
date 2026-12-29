@@ -1,6 +1,3 @@
-import { randomUUID } from "node:crypto";
-import { linkSync, lstatSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import {
   type DownloadArtifactDescriptor,
   type EgressGrant,
@@ -14,6 +11,13 @@ import type {
   BrowserDownloadSaveResult,
   BrowserOpenResult,
 } from ".";
+import {
+  assertDownloadDestAllowed,
+  assertDownloadDestFilesystem,
+  DOWNLOAD_SAVE_ERROR_CODES,
+  downloadRootFromEnv,
+  writeDownloadFile,
+} from "./download-root";
 
 // 0.9.18: the egress-identity provider contract is defined inside the
 // self-contained egress tree (egress/egress-identity.ts); re-exported here so
@@ -84,14 +88,11 @@ export interface TcpEgressCoordinatorOptions {
 
 /**
  * Client-local error codes for browser_download_save (the save is purely
- * exclave-local — no Hub op exists for it). Exported so callers can match on
- * the code instead of parsing message strings.
+ * exclave-local — no Hub op exists for it). Defined in ./download-root
+ * (the confinement owner) and re-exported here so the api -> tcp.ts
+ * re-export path stays stable.
  */
-export const DOWNLOAD_SAVE_ERROR_CODES = {
-  notFound: "download_not_found",
-  exists: "download_exists",
-  saveRefused: "download_save_refused",
-} as const;
+export { DOWNLOAD_SAVE_ERROR_CODES } from "./download-root";
 
 export class TcpEgressCoordinator {
   /** Live egress tunnel managers, one per open browser session. */
@@ -273,7 +274,11 @@ export class TcpEgressCoordinator {
    * no Hub op): look up the cached descriptor, fetch the bytes over the
    * direct :9444 media path via the session's egress manager (sha256-
    * verified, per-MIME 20 MiB cap enforced inside fetchArtifact) and write
-   * them atomically to the validated absolute destination path.
+   * them atomically to the destination, confined to the safe download root
+   * (0.10.4 T26a — ./download-root: MUZZLE_DOWNLOAD_DIR or the
+   * workspace-scoped <cwd>/muzzle-downloads; dotfiles, muzzle-internal
+   * files, forbidden data trees, escaping symlinks and executable targets
+   * are refused).
    */
   async downloadSave(params: BrowserDownloadSaveParams): Promise<BrowserDownloadSaveResult> {
     const descriptor = this.downloadDescriptors.get(params.sessionId)?.get(params.artifactId);
@@ -289,6 +294,13 @@ export class TcpEgressCoordinator {
         "muzzle: browser.download_save: no egress tunnel available for the download artifact",
       );
     }
+    // 0.10.4 T26a: fail fast on the download-root confinement BEFORE the
+    // bytes move — a destination outside the safe root is refused without
+    // fetching anything. writeDownloadFile re-checks at write time (the
+    // check-then-act race stays closed by the atomic link/rename below).
+    const rootOptions = downloadRootFromEnv();
+    assertDownloadDestAllowed(params.destPath, rootOptions);
+    assertDownloadDestFilesystem(params.destPath, rootOptions);
     // The strict MediaArtifactDescriptorDto behind fetchArtifact does not
     // carry the download-only `filename` key, so the media descriptor is
     // rebuilt field-by-field (the same pattern as readBrowserOpenResult).
@@ -299,7 +311,10 @@ export class TcpEgressCoordinator {
       sha256: descriptor.sha256,
       expiresAt: descriptor.expiresAt,
     });
-    const path = writeDownloadFile(params.destPath, bytes, params.overwrite === true);
+    // The write itself is confined to the safe download root
+    // (MUZZLE_DOWNLOAD_DIR, default <cwd>/muzzle-downloads) — see
+    // ./download-root for the full confinement contract.
+    const path = writeDownloadFile(params.destPath, bytes, params.overwrite === true, rootOptions);
     return { path, byteLength: bytes.length, sha256: descriptor.sha256 };
   }
 
@@ -354,83 +369,4 @@ export class TcpEgressCoordinator {
     this.egressManagers.delete(sessionId);
     manager.stop(reason);
   }
-}
-
-/**
- * Atomic local write of one downloaded file (navigator file download
- * support). This is filesystem-state domain logic, not DTO shape validation
- * (AGENTS.md documented exception: live filesystem state cannot be declared
- * in a DTO) — the destPath SHAPE (absolute, `..`-free, no control chars) is
- * validated by the tool's params DTO before this runs.
- *
- * - a symbolic-link destination is refused ALWAYS, even with overwrite
- *   (lstat, never stat, so a link is seen as a link; the temp+rename below
- *   would replace the link itself rather than follow it, and this check
- *   makes the refusal explicit);
- * - an existing destination is refused unless overwrite is true, and must
- *   be a regular file;
- * - the bytes go to a unique temp file in the SAME directory (same
- *   filesystem, so the rename is atomic) which is then renamed over the
- *   destination; the temp file is removed on any failure.
- */
-function writeDownloadFile(destPath: string, bytes: Buffer, overwrite: boolean): string {
-  let existing: Stats | undefined;
-  try {
-    existing = lstatSync(destPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  if (existing !== undefined) {
-    if (existing.isSymbolicLink()) {
-      throw new Error(
-        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.saveRefused}: destination "${destPath}" is a symbolic link`,
-      );
-    }
-    if (!existing.isFile()) {
-      throw new Error(
-        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.saveRefused}: destination "${destPath}" is not a regular file`,
-      );
-    }
-    if (!overwrite) {
-      throw new Error(
-        `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.exists}: destination "${destPath}" already exists ` +
-          "(pass overwrite: true to replace it)",
-      );
-    }
-  }
-  const tempPath = join(dirname(destPath), `.muzzle-download-${randomUUID()}.tmp`);
-  try {
-    writeFileSync(tempPath, bytes, { mode: 0o600, flag: "wx" });
-    if (overwrite) {
-      // Atomic replace. rename(2) over a symlink replaces the LINK itself
-      // (never the target), so the symlink refusal above cannot be bypassed
-      // by a link planted between the lstat and the rename.
-      renameSync(tempPath, destPath);
-    } else {
-      // Atomic no-clobber: link(2) fails with EEXIST if destPath appeared
-      // between the lstat above and now — as a file OR a symlink — so the
-      // OS enforces the refusal and the check-then-act race is closed. The
-      // temp file is the same inode, so the mode (0600) is preserved.
-      try {
-        linkSync(tempPath, destPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-          throw new Error(
-            `muzzle: ${DOWNLOAD_SAVE_ERROR_CODES.exists}: destination "${destPath}" already exists ` +
-              "(pass overwrite: true to replace it)",
-          );
-        }
-        throw error;
-      }
-      rmSync(tempPath, { force: true });
-    }
-  } catch (error) {
-    try {
-      rmSync(tempPath, { force: true });
-    } catch {
-      // Best-effort: the temp file may never have been created.
-    }
-    throw error;
-  }
-  return destPath;
 }

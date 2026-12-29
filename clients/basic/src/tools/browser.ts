@@ -64,6 +64,7 @@ import type {
   BrowserScreenshotResult,
 } from "../api";
 import { type Api, isWaitingHumanResult } from "../api";
+import { isConfinedDownloadDestShape } from "../api/download-root";
 import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
 import {
@@ -216,15 +217,23 @@ export class FillSecretDto extends Validator {
  * `browser_download_save` input (navigator file download support):
  * sessionId + artifactId wire shapes, and `destPath` — absolute and
  * `..`-free via the shared `isAbsolutePath` predicate (@muzzle/validator),
- * composed with a control-character ban and a length cap. The live
- * filesystem checks (symlink / existing-file refusal) are domain logic in
- * TcpApi's atomic write, not DTO shape validation.
+ * composed with a control-character ban, a length cap and the 0.10.4 T26a
+ * confinement shape (no dotfile components like `.ssh`/`.bashrc`, no
+ * muzzle-internal basenames like `muzzle-mcp`/`activate.json` — the shared
+ * `isConfinedDownloadDestShape` predicate from the api layer, so the tool
+ * DTO and the write path cannot drift). The live filesystem checks (root
+ * containment, symlink / existing-file / executable refusals) are domain
+ * logic in the Api layer's confined atomic write, not DTO shape validation.
  */
 const ARTIFACT_ID_MESSAGE = "artifactId must be 32 lowercase hex characters";
 const DEST_PATH_MAX_LENGTH = 4096;
 const DEST_PATH_MESSAGE =
   "destPath must be an absolute path without .. segments or control characters " +
   `(at most ${DEST_PATH_MAX_LENGTH} chars)`;
+const DEST_PATH_CONFINED_MESSAGE =
+  "destPath must not contain dotfile components (like .ssh or .bashrc) or muzzle-internal " +
+  "file names (muzzle-mcp, muzzle-mcp.prev, activate.json), and must stay inside the safe " +
+  "download root (MUZZLE_DOWNLOAD_DIR, default <workspace>/muzzle-downloads)";
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
 const DEST_PATH_NO_CONTROL_RE = /^[^\x00-\x1f\x7f]+$/;
 
@@ -238,7 +247,9 @@ export class BrowserDownloadSaveDto extends Validator {
   artifactId: string;
 
   // TC39 bottom-up: @IsString runs first, then the length cap, the
-  // control-char ban and finally the absolute/`..`-free predicate.
+  // control-char ban, the absolute/`..`-free predicate and finally the
+  // confinement shape (dotfile components / muzzle-internal basenames).
+  @Custom(isConfinedDownloadDestShape, DEST_PATH_CONFINED_MESSAGE)
   @Custom(isAbsolutePath, DEST_PATH_MESSAGE)
   @Matches(DEST_PATH_NO_CONTROL_RE, DEST_PATH_MESSAGE)
   @MaxLength(DEST_PATH_MAX_LENGTH, DEST_PATH_MESSAGE)
@@ -926,9 +937,14 @@ export class BrowserDownloadsTool extends Tool {
  * written atomically: a unique temp file in the same directory is renamed
  * over the destination.
  *
- * Path safety: destPath must be absolute and `..`-free (validated here); a
- * symbolic-link destination is ALWAYS refused (even with overwrite: true);
- * an existing regular file is refused unless overwrite: true.
+ * Path safety (0.10.4 T26a): destPath must be absolute and `..`-free
+ * (validated here), must stay inside the safe download root
+ * (`MUZZLE_DOWNLOAD_DIR`, default `<workspace>/muzzle-downloads`), and must
+ * not contain dotfile components (`.ssh`, `.bashrc`, …) or muzzle-internal
+ * file names (`muzzle-mcp`, `activate.json`); a symbolic-link destination
+ * is ALWAYS refused (even with overwrite: true), an existing regular file
+ * is refused unless overwrite: true, and an executable target is refused
+ * even then — a download never replaces an executable.
  */
 export class BrowserDownloadSaveTool extends Tool {
   name = "browser_download_save";
@@ -942,7 +958,8 @@ export class BrowserDownloadSaveTool extends Tool {
   description =
     "Save a downloaded file to a local path; artifactId comes from browser_downloads or the download descriptor in a browser_navigate/browser_act result. " +
     "The bytes are fetched over the direct media path (sha256-verified, 20 MiB cap) and written atomically to destPath (absolute, no .. segments). Returns {path, byteLength, sha256}. " +
-    "A symbolic-link destination is always refused; an existing file is refused unless overwrite: true; an unknown artifactId fails with download_not_found (list the session's downloads with browser_downloads first).";
+    "destPath must stay inside the safe download root (MUZZLE_DOWNLOAD_DIR, default <workspace>/muzzle-downloads); dotfile paths (.ssh, .bashrc, ...) and muzzle-internal files (muzzle-mcp, activate.json) are refused. " +
+    "A symbolic-link destination is always refused; an existing file is refused unless overwrite: true; an executable target is refused even then; an unknown artifactId fails with download_not_found (list the session's downloads with browser_downloads first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_download_save.inputSchema;
 
   async execute(input: unknown) {
