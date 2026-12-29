@@ -118,6 +118,10 @@ a generic malformed result. The full mixed-version matrix lives in
 - Design: [`docs/design/sudo-gate.md`](docs/design/sudo-gate.md)
 - Operator runbook (install, config, keys, diagnostics):
   [`docs/ops/sudo-execd.md`](docs/ops/sudo-execd.md)
+- The unified operations plane behind the approval queue:
+  [`docs/design/operations.md`](docs/design/operations.md); the capability
+  policy decision that routes requests into it:
+  [`docs/design/capability.md`](docs/design/capability.md)
 
 ## Terminology
 

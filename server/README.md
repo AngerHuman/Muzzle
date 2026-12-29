@@ -243,8 +243,18 @@ The `exclaves` row stores `token_hash`/`token_prefix` for API masking
 Single file (`MUZZLE_DB_PATH`), WAL mode, `foreign_keys=ON`,
 `busy_timeout=5000`. Tables: `secrets`, `secret_values`, `secret_sources`,
 `secret_bindings`, `source_kinds`, `exclaves`, `sessions`, `admin_sessions`,
-`ops_log`, `sudo_requests`, `schema_meta`. Migrations are idempotent and run on
-database open.
+`ops_log`, `operations`, `sudo_executions`, `browser_profiles`,
+`browser_profile_secrets`, `schema_meta`. (The legacy `sudo_requests` table
+is migrated into `operations` + `sudo_executions` on open and dropped.)
+Migrations are idempotent and run on database open; the schema stamp is
+`PRAGMA user_version` = `DB_SCHEMA_VERSION` (2 since 0.10.0), and a database
+stamped HIGHER is refused before anything writes.
+
+- **`operations`:** the unified async-operations plane (0.10.0) — the
+  lifecycle and human decision of every approval-gated capability request.
+  Design: [`../docs/design/operations.md`](../docs/design/operations.md);
+  the policy decision that routes requests into it:
+  [`../docs/design/capability.md`](../docs/design/capability.md).
 
 - **`ops_log`:** request side only (`{ts, exclave_id, session_id, op_id,
   method, params, status, error_code, duration_ms, source_id}`). Results (and
@@ -343,7 +353,8 @@ projection of the unified operations plane; replaces the retired
 `sudo.resolved` nudge; the snapshot also carries `pendingApprovals`), and
 `logs.entry` (matching
 filters only). Events larger than 64 KiB are logged and dropped by
-`AdminBus.broadcast` (the console re-fetches over REST).
+`AdminBus.broadcast` (the console re-fetches over REST). The operations
+plane contract: [`../docs/design/operations.md`](../docs/design/operations.md).
 
 There are exactly three client requests (`features/hub/admin-requests.ts`),
 deny-by-default: unknown `type` is ignored silently; known `type` with invalid

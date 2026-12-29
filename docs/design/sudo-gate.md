@@ -395,7 +395,10 @@ request parks a `waiting_human` operation, the operator decides in the
 Approvals console, and `approve` moves the row to `ready` while resetting
 `expires_at` to now + **60 s** (`OPERATION_LIMITS.claimTtlMs`) in the same
 guarded statement. The grant is minted only at `operations.claim` time, under
-the claim-time TOCTOU re-checks (§2).
+the claim-time TOCTOU re-checks (§2). The full plane contract (state machine,
+idempotency, the two-phase claim, the wire ops) is
+[operations.md](operations.md); the policy decision that routes a request into
+it is [capability.md](capability.md).
 
 **Decision: the claim TTL stays at 60 s.** It is the deliberate fail-closed
 default, not an oversight:
