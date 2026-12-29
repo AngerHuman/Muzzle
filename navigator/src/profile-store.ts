@@ -87,6 +87,11 @@ export class ProfileStoreError extends Error {
     readonly code: ProfileStoreErrorCode,
     /** Relative path of the offending entry (symlink rejections) — metadata only. */
     readonly entry?: string,
+    /**
+     * Fixed machine-readable reason code carried into the
+     * profile.prepare_rejected structured log (metadata only — never values).
+     */
+    readonly reason?: string,
   ) {
     super(message);
     this.name = "ProfileStoreError";
@@ -342,6 +347,28 @@ export class ProfileStore {
   }
 
   /**
+   * R09 diagnostics: emit the metadata-only profile.prepare_rejected structured
+   * log for a silent profile_unrestorable refusal branch. The reason is a fixed
+   * machine-readable code; field is an optional DTO field path (never values).
+   * Branches that already log their own explicit event (unsafe_entry_rejected,
+   * empty_data_dir_rejected, revoked_refused) do NOT call this — no double-log.
+   */
+  private logPrepareRejected(
+    profileId: string,
+    sessionId: string,
+    reason: string,
+    field?: string,
+  ): void {
+    this.log({
+      event: "profile.prepare_rejected",
+      profileId,
+      sessionId,
+      reason,
+      ...(field !== undefined ? { field } : {}),
+    });
+  }
+
+  /**
    * Prepare the user-data dir for one session of one profile.
    *
    * - No saved profile: fresh staging dir + a freshly drawn fpgen fingerprint
@@ -377,7 +404,13 @@ export class ProfileStore {
     try {
       profileStat = lstatOrNull(profileDir);
     } catch {
-      throw new ProfileStoreError("profile dir unreadable", "profile_unrestorable");
+      this.logPrepareRejected(profileId, sessionId, "profile_dir_unreadable");
+      throw new ProfileStoreError(
+        "profile dir unreadable",
+        "profile_unrestorable",
+        undefined,
+        "profile_dir_unreadable",
+      );
     }
 
     if (profileStat === null) {
@@ -421,13 +454,19 @@ export class ProfileStore {
       throw new ProfileStoreError("profile dir is not a real directory", "profile_unrestorable");
     }
 
-    const meta = this.readMeta(profileDir);
+    const meta = this.readMeta(profileDir, profileId, sessionId);
 
     // Browser version gate: a profile saved by a different browser build is not
     // restorable into this one (user-data format drift). An empty configured
     // browserVersion skips the check (local dev).
     if (this.browserVersion !== "" && meta.browserVersion !== this.browserVersion) {
-      throw new ProfileStoreError("profile browser version mismatch", "profile_unrestorable");
+      this.logPrepareRejected(profileId, sessionId, "browser_version_mismatch");
+      throw new ProfileStoreError(
+        "profile browser version mismatch",
+        "profile_unrestorable",
+        undefined,
+        "browser_version_mismatch",
+      );
     }
 
     const userDataDir = path.join(profileDir, "profile");
@@ -435,11 +474,23 @@ export class ProfileStore {
     try {
       dataStat = lstatOrNull(userDataDir);
     } catch {
-      throw new ProfileStoreError("profile data dir unreadable", "profile_unrestorable");
+      this.logPrepareRejected(profileId, sessionId, "data_dir_unreadable");
+      throw new ProfileStoreError(
+        "profile data dir unreadable",
+        "profile_unrestorable",
+        undefined,
+        "data_dir_unreadable",
+      );
     }
     if (dataStat === null) {
       // meta.json without its user-data dir is a corrupt saved profile.
-      throw new ProfileStoreError("profile data dir missing", "profile_unrestorable");
+      this.logPrepareRejected(profileId, sessionId, "data_dir_missing");
+      throw new ProfileStoreError(
+        "profile data dir missing",
+        "profile_unrestorable",
+        undefined,
+        "data_dir_missing",
+      );
     }
     if (dataStat.isSymbolicLink() || !dataStat.isDirectory()) {
       // A symlinked (or non-directory) user-data dir is refused outright.
@@ -461,7 +512,13 @@ export class ProfileStore {
     try {
       dataEntries = fs.readdirSync(userDataDir);
     } catch {
-      throw new ProfileStoreError("profile data dir unreadable", "profile_unrestorable");
+      this.logPrepareRejected(profileId, sessionId, "data_dir_unreadable");
+      throw new ProfileStoreError(
+        "profile data dir unreadable",
+        "profile_unrestorable",
+        undefined,
+        "data_dir_unreadable",
+      );
     }
     if (dataEntries.length === 0) {
       this.log({ event: "profile.empty_data_dir_rejected", profileId, sessionId });
@@ -485,7 +542,13 @@ export class ProfileStore {
         });
         throw err;
       }
-      throw new ProfileStoreError("profile data dir unreadable", "profile_unrestorable");
+      this.logPrepareRejected(profileId, sessionId, "data_dir_unreadable");
+      throw new ProfileStoreError(
+        "profile data dir unreadable",
+        "profile_unrestorable",
+        undefined,
+        "data_dir_unreadable",
+      );
     }
 
     fs.mkdirSync(stagingDir, { recursive: true });
@@ -599,6 +662,40 @@ export class ProfileStore {
       throw new ProfileStoreError("staging dir unreadable", "profile_io");
     }
 
+    // R09 fix: validate the meta.json payload against ProfileMetaDto BEFORE
+    // any atomic swap/promotion. An invalid meta must fail at SAVE time
+    // (the close answers profileSaved:false) rather than producing an
+    // unrestorable profile on reopen. The payload is built exactly as it
+    // will be written to disk, then validated through the same DTO the
+    // restore path uses — a profile that would fail prepare() can never be
+    // committed. Fail-closed: the staging dir is left for the caller to
+    // discard; no temp dirs are created yet.
+    const metaPayload = {
+      schemaVersion: PROFILE_SCHEMA_VERSION,
+      browserVersion: meta.browserVersion,
+      fingerprint: meta.fingerprint,
+      // 0.9.18: additive frozen egress identity (absent -> not written).
+      ...(meta.locale !== undefined ? { locale: meta.locale } : {}),
+      ...(meta.timezone !== undefined ? { timezone: meta.timezone } : {}),
+    };
+    const metaCheck = ProfileMetaDto.validate(metaPayload);
+    if (!metaCheck.ok) {
+      const field = metaCheck.issues[0]?.path;
+      this.log({
+        event: "profile.commit_rejected",
+        profileId,
+        sessionId,
+        reason: "meta_invalid_shape",
+        ...(field !== undefined ? { field } : {}),
+      });
+      throw new ProfileStoreError(
+        "profile meta invalid at commit",
+        "profile_unrestorable",
+        undefined,
+        "meta_invalid_shape",
+      );
+    }
+
     const profileDir = path.join(this.rootDir, profileId);
     const newDir = path.join(
       this.stagingRoot,
@@ -609,21 +706,7 @@ export class ProfileStore {
       fs.mkdirSync(newDir, { recursive: true });
       // The staging dir becomes <profileId>/profile via rename (same fs).
       fs.renameSync(stagingDir, path.join(newDir, "profile"));
-      fs.writeFileSync(
-        path.join(newDir, "meta.json"),
-        JSON.stringify(
-          {
-            schemaVersion: PROFILE_SCHEMA_VERSION,
-            browserVersion: meta.browserVersion,
-            fingerprint: meta.fingerprint,
-            // 0.9.18: additive frozen egress identity (absent -> not written).
-            ...(meta.locale !== undefined ? { locale: meta.locale } : {}),
-            ...(meta.timezone !== undefined ? { timezone: meta.timezone } : {}),
-          },
-          null,
-          2,
-        ),
-      );
+      fs.writeFileSync(path.join(newDir, "meta.json"), JSON.stringify(metaPayload, null, 2));
       fs.chmodSync(newDir, 0o700);
 
       // Atomic swap: move the old saved profile aside, rename the new one into
@@ -1014,34 +1097,74 @@ export class ProfileStore {
    * descriptor after fstat — the checked inode is the read inode, so the file
    * cannot be swapped between check and read (the captureRecording pattern in
    * sessions.ts). The read is bounded to st.size + 1 bytes.
+   *
+   * R09 diagnostics: when profileId/sessionId are provided (the prepare()
+   * path), every silent refusal branch emits profile.prepare_rejected with a
+   * fixed reason code and the DTO field path (never values). The crash-recovery
+   * path (isRecoverableCandidate) passes no context — it classifies candidates
+   * silently by design.
    */
-  private readMeta(profileDir: string): ProfileMetaDto {
-    const raw = this.readMetaFile(path.join(profileDir, "meta.json"));
+  private readMeta(profileDir: string, profileId?: string, sessionId?: string): ProfileMetaDto {
+    const raw = this.readMetaFile(path.join(profileDir, "meta.json"), profileId, sessionId);
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(raw);
     } catch {
-      throw new ProfileStoreError("profile meta corrupt", "profile_unrestorable");
+      if (profileId !== undefined && sessionId !== undefined) {
+        this.logPrepareRejected(profileId, sessionId, "meta_corrupt_json");
+      }
+      throw new ProfileStoreError(
+        "profile meta corrupt",
+        "profile_unrestorable",
+        undefined,
+        "meta_corrupt_json",
+      );
     }
     const parsed = ProfileMetaDto.validate(parsedJson);
     if (!parsed.ok) {
-      throw new ProfileStoreError("profile meta corrupt", "profile_unrestorable");
+      // Metadata only: the first issue's field path, never the value.
+      const field = parsed.issues[0]?.path;
+      if (profileId !== undefined && sessionId !== undefined) {
+        this.logPrepareRejected(profileId, sessionId, "meta_invalid_shape", field);
+      }
+      throw new ProfileStoreError(
+        "profile meta corrupt",
+        "profile_unrestorable",
+        undefined,
+        "meta_invalid_shape",
+      );
     }
     return parsed.value;
   }
 
   /** Open-once O_NOFOLLOW read of one meta.json (see readMeta). */
-  private readMetaFile(metaPath: string): string {
+  private readMetaFile(metaPath: string, profileId?: string, sessionId?: string): string {
     let fd: number;
     try {
       fd = fs.openSync(metaPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     } catch {
-      throw new ProfileStoreError("profile meta unreadable", "profile_unrestorable");
+      if (profileId !== undefined && sessionId !== undefined) {
+        this.logPrepareRejected(profileId, sessionId, "meta_unreadable_open");
+      }
+      throw new ProfileStoreError(
+        "profile meta unreadable",
+        "profile_unrestorable",
+        undefined,
+        "meta_unreadable_open",
+      );
     }
     try {
       const st = fs.fstatSync(fd);
       if (!st.isFile() || st.size > MAX_META_BYTES) {
-        throw new ProfileStoreError("profile meta unreadable", "profile_unrestorable");
+        if (profileId !== undefined && sessionId !== undefined) {
+          this.logPrepareRejected(profileId, sessionId, "meta_unreadable_stat");
+        }
+        throw new ProfileStoreError(
+          "profile meta unreadable",
+          "profile_unrestorable",
+          undefined,
+          "meta_unreadable_stat",
+        );
       }
       const buffer = Buffer.alloc(st.size + 1);
       let total = 0;
@@ -1052,7 +1175,15 @@ export class ProfileStore {
       }
       if (total !== st.size) {
         // Shrank or grew mid-read — discard.
-        throw new ProfileStoreError("profile meta unreadable", "profile_unrestorable");
+        if (profileId !== undefined && sessionId !== undefined) {
+          this.logPrepareRejected(profileId, sessionId, "meta_unreadable_read");
+        }
+        throw new ProfileStoreError(
+          "profile meta unreadable",
+          "profile_unrestorable",
+          undefined,
+          "meta_unreadable_read",
+        );
       }
       return buffer.subarray(0, total).toString("utf8");
     } finally {
