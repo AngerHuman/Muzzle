@@ -206,7 +206,7 @@ function createCurrentSchemaFixture(path: string): void {
         "VALUES (?, ?, ?, ?, ?, ?)",
     ).run("s_fixture", "ex_fixture", now, now, now, "fixture");
     db.query(
-      "INSERT INTO secrets (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at) " +
+      "INSERT INTO secrets (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, note, created_at, updated_at) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).run("sec_fixture", "fixture_key", "text", 1, 0, 0, "[]", "[]", "fixture note", now, now);
     db.query("INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)").run(

@@ -22,7 +22,7 @@ export interface SourceRow {
   max_concurrent: number;
   default_plain: number;
   default_inject: number;
-  default_rest: number;
+  default_browser: number;
   enabled: number;
   decryptable: number;
   last_sync_at: string | null;

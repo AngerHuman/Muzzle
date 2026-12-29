@@ -46,7 +46,7 @@ const REFRESH_MESSAGE = '"refresh" must be an object like {"mode":"op","ttlMs":6
 const REFRESH_MODE_MESSAGE = '"refresh.mode" must be "cache" or "op".';
 const REFRESH_TTL_MESSAGE = `"refresh.ttlMs" must be an integer between ${MIN_REFRESH_TTL_MS} and ${MAX_REFRESH_TTL_MS}.`;
 const MODES_MESSAGE =
-  '"defaultModes" must be an object with boolean plain, inject and rest values.';
+  '"defaultModes" must be an object with boolean plain, inject and browser values.';
 const unknownModesKey = (key: string) => `Unknown "defaultModes" key "${key}".`;
 
 const REJECT_MODES = { unknownKeys: "reject", unknownKeyMessage: unknownModesKey } as const;
@@ -61,8 +61,8 @@ class DefaultModesDto {
   inject: boolean;
 
   @IsBoolean(MODES_MESSAGE)
-  @Default(DEFAULT_SOURCE_MODES.rest)
-  rest: boolean;
+  @Default(DEFAULT_SOURCE_MODES.browser)
+  browser: boolean;
 }
 
 class RefreshDto {

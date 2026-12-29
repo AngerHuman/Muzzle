@@ -773,35 +773,36 @@ describe("resolveBrowserFill — field-specific requirements (local)", () => {
   });
 });
 
-describe("resolveBrowserFill — PR 2 approval fail-closed guard", () => {
+describe("resolveBrowserFill — browser mode enforcement (0.10.0 PR 3)", () => {
   /**
-   * Pins the PR 2 behavior: an approval-gated secret (require_approval = 1)
-   * is refused IMMEDIATELY after the row read, before any provider I/O and
-   * before any value is resolved. PR 3 replaces this guard with the full
-   * secret.browser approval flow and updates these tests.
+   * Pins the PR 3 behavior: the `browser` mode flag is the fill opt-in. A
+   * secret with browser = 0 is refused IMMEDIATELY after the row read,
+   * before the domain policy, before any provider I/O and before any value
+   * is resolved. Approval gating (require_approval) is deliberately NOT
+   * enforced here — it lives in the ops handler and the claim materializer.
    */
 
-  test("refuses an approval-gated local secret with approval_not_supported", async () => {
+  test("refuses a local secret with browser mode off, before any value is read", async () => {
     const db = createTestDb();
-    const id = insertLocalLogin(db, "gated-login", {
+    const id = insertLocalLogin(db, "no-browser-login", {
       username: "alice",
       password: SECRET_PASSWORD,
     });
-    db.query("UPDATE secrets SET require_approval = 1 WHERE id = ?").run(id);
+    db.query("UPDATE secrets SET browser = 0 WHERE id = ?").run(id);
 
-    const res = await resolve(db, "gated-login");
+    const res = await resolve(db, "no-browser-login");
     expect(res.ok).toBe(false);
     if (!res.ok) {
-      expect(res.error.code).toBe("approval_not_supported");
+      expect(res.error.code).toBe("not_allowed");
       // No value material in the error.
       expect(res.error.message).not.toContain(SECRET_PASSWORD);
     }
   });
 
-  test("refuses an approval-gated external secret BEFORE any provider I/O", async () => {
+  test("refuses an external secret with browser mode off BEFORE any provider I/O", async () => {
     const db = createTestDb();
-    const { secretId } = insertExternalLogin(db, "gated-ext-login");
-    db.query("UPDATE secrets SET require_approval = 1 WHERE id = ?").run(secretId);
+    const { secretId } = insertExternalLogin(db, "no-browser-ext-login");
+    db.query("UPDATE secrets SET browser = 0 WHERE id = ?").run(secretId);
 
     // A spy registry: any provider access at all would increment the counter.
     let registryCalls = 0;
@@ -818,22 +819,141 @@ describe("resolveBrowserFill — PR 2 approval fail-closed guard", () => {
       dispose: () => {},
     };
 
-    const res = await resolve(db, "gated-ext-login", { registry: spyRegistry });
+    const res = await resolve(db, "no-browser-ext-login", { registry: spyRegistry });
     expect(res.ok).toBe(false);
     if (!res.ok) {
-      expect(res.error.code).toBe("approval_not_supported");
+      expect(res.error.code).toBe("not_allowed");
       expect(res.error.message).not.toContain(EXTERNAL_PASSWORD);
     }
-    // The guard fired before the registry — and therefore the provider —
+    // The mode gate fired before the registry — and therefore the provider —
     // was ever touched.
     expect(registryCalls).toBe(0);
     expect(mock.calls).toHaveLength(0);
   });
 
-  test("a non-gated secret still resolves (guard is scoped to require_approval = 1)", async () => {
+  test("an approval-gated secret still resolves at the policy layer (gating is the handler's)", async () => {
+    // PR 3 moved the require_approval gate out of resolveBrowserFill into the
+    // ops handler (request time) and the claim materializer (post-consume),
+    // so an approved fill can resolve a gated secret at claim time.
+    const db = createTestDb();
+    const id = insertLocalLogin(db, "gated-login", {
+      username: "alice",
+      password: SECRET_PASSWORD,
+    });
+    db.query("UPDATE secrets SET require_approval = 1 WHERE id = ?").run(id);
+
+    const res = await resolve(db, "gated-login");
+    expect(res).toEqual({ ok: true, values: { username: "alice", password: SECRET_PASSWORD } });
+  });
+
+  test("a browser-mode-on secret still resolves (the gate is scoped to browser = 0)", async () => {
     const db = createTestDb();
     insertLocalLogin(db, "open-login", { username: "alice", password: SECRET_PASSWORD });
     const res = await resolve(db, "open-login");
     expect(res).toEqual({ ok: true, values: { username: "alice", password: SECRET_PASSWORD } });
+  });
+});
+
+describe("resolveBrowserFill — abort signal (0.10.0 PR 3)", () => {
+  /**
+   * Pins the fill_aborted boundary behavior: the Hub claim deadline (or an
+   * MCP cancellation) aborts the resolve at every I/O boundary — before the
+   * provider is touched, and after an in-flight reveal returns (the provider
+   * port carries no abort, so the answer is discarded rather than used).
+   */
+
+  test("a pre-aborted signal refuses an external secret before any provider I/O", async () => {
+    const db = createTestDb();
+    insertExternalLogin(db, "abort-ext-login");
+    const controller = new AbortController();
+    controller.abort();
+
+    let registryCalls = 0;
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const spyRegistry: ProviderRegistry = {
+      async withProvider<T>(
+        _sourceId: string,
+        fn: (provider: SecretProvider) => Promise<T>,
+      ): Promise<T> {
+        registryCalls += 1;
+        return fn(mock.provider);
+      },
+      invalidate: () => {},
+      dispose: () => {},
+    };
+
+    const res = await resolveBrowserFill(
+      db,
+      "abort-ext-login",
+      HOST,
+      { registry: spyRegistry },
+      undefined,
+      controller.signal,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("fill_aborted");
+      expect(res.error.message).not.toContain(EXTERNAL_PASSWORD);
+    }
+    expect(registryCalls).toBe(0);
+    expect(mock.calls).toHaveLength(0);
+    db.close();
+  });
+
+  test("a pre-aborted signal refuses a local secret with fill_aborted", async () => {
+    const db = createTestDb();
+    insertLocalLogin(db, "abort-local-login", {
+      username: "alice",
+      password: SECRET_PASSWORD,
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    const res = await resolveBrowserFill(
+      db,
+      "abort-local-login",
+      HOST,
+      {},
+      undefined,
+      controller.signal,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("fill_aborted");
+      expect(res.error.message).not.toContain(SECRET_PASSWORD);
+    }
+    db.close();
+  });
+
+  test("a signal aborted mid-reveal discards the revealed values (fill_aborted)", async () => {
+    const db = createTestDb();
+    insertExternalLogin(db, "abort-mid-login");
+    const controller = new AbortController();
+    // The Hub deadline fires while the provider call is in flight: the port
+    // carries no abort, so the reveal completes — but its answer must be
+    // discarded at the post-reveal boundary, never resolved into a fill.
+    const mock = mockProvider(() => {
+      controller.abort();
+      return okReveal({ username: "alice", password: EXTERNAL_PASSWORD });
+    });
+    const registry = mockRegistry(mock);
+
+    const res = await resolveBrowserFill(
+      db,
+      "abort-mid-login",
+      HOST,
+      { registry },
+      undefined,
+      controller.signal,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("fill_aborted");
+      expect(res.error.message).not.toContain(EXTERNAL_PASSWORD);
+    }
+    // The provider was called (the in-flight call cannot be cancelled) but
+    // its answer was discarded.
+    expect(mock.calls).toHaveLength(1);
+    db.close();
   });
 });

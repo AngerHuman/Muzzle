@@ -208,7 +208,7 @@ describe("ops log", () => {
         key,
         type: "login",
         data: { username: "log-audit-user", password: "log-audit-pw" },
-        modes: { plain: false, inject: true, rest: false },
+        modes: { plain: false, inject: true, browser: false },
         allowedBins: ["sh"],
       }),
     });

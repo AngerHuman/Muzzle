@@ -26,7 +26,7 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
  */
 export function EditSourceDialog({ open, source, onClose, onSaved }: Props) {
   const [name, setName] = useState("");
-  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, rest: false });
+  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, browser: false });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -54,7 +54,7 @@ export function EditSourceDialog({ open, source, onClose, onSaved }: Props) {
     const modesChanged =
       modes.plain !== sourceDefaultModes(source).plain ||
       modes.inject !== sourceDefaultModes(source).inject ||
-      modes.rest !== sourceDefaultModes(source).rest;
+      modes.browser !== sourceDefaultModes(source).browser;
 
     // Nothing to send: close without a request rather than a no-op PATCH.
     if (!nameChanged && !modesChanged) {

@@ -142,7 +142,7 @@ function maskSecretFields(data: SecretData): Record<string, unknown> {
 }
 
 export function toSecretRecord(row: SecretRow): SecretRecord {
-  const modes: SecretModes = secretModesFromFlags(row.plain, row.inject, row.rest);
+  const modes: SecretModes = secretModesFromFlags(row.plain, row.inject, row.browser);
   const { data, corrupt } = parseStoredData(row);
   // The declared column type is kept (when known) even for corrupt rows: the
   // operator should see what the row claims to be, next to the corrupt flag.
@@ -329,7 +329,7 @@ function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
   return {
     key: row.key,
     type,
-    modes: secretModesFromFlags(row.plain, row.inject, row.rest),
+    modes: secretModesFromFlags(row.plain, row.inject, row.browser),
     ...(corrupt ? { corrupt: true } : {}),
     fields,
     ...(uris.length > 0 ? { uris } : {}),

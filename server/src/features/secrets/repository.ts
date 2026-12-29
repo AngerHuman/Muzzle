@@ -10,7 +10,7 @@ import type {
 } from "./types";
 
 const SECRET_SELECT = `
-  SELECT s.id, s.key, s.type, sv.data AS data, s.plain, s.inject, s.rest,
+  SELECT s.id, s.key, s.type, sv.data AS data, s.plain, s.inject, s.browser,
          s.require_approval, s.allowed_domains, s.allowed_bins, s.note, s.created_at, s.updated_at
   FROM secrets s
   LEFT JOIN secret_values sv ON sv.secret_id = s.id
@@ -26,7 +26,7 @@ export interface SecretSummaryRow {
   type: string;
   plain: number;
   inject: number;
-  rest: number;
+  browser: number;
   has_local_value: number;
   data_corrupt: number;
   fields_json: string;
@@ -44,7 +44,7 @@ export interface SecretSummaryRow {
 export function listSecretSummaryRows(db: Database, limit: number, offset = 0): SecretSummaryRow[] {
   return db
     .query(
-      `SELECT s.id, s.key, s.type, s.plain, s.inject, s.rest, s.note,
+      `SELECT s.id, s.key, s.type, s.plain, s.inject, s.browser, s.note,
               CASE WHEN sv.secret_id IS NOT NULL THEN 1 ELSE 0 END AS has_local_value,
               CASE
                 WHEN sv.secret_id IS NULL THEN 0
@@ -92,7 +92,8 @@ export interface PolicyCreateInput {
   allowedBins: string[];
   note: string;
   /**
-   * Approval gating for plain/inject access (PR 2). Optional so existing
+   * Approval gating for plain/inject/browser access (PR 2; browser since PR 3).
+   * Optional so existing
    * callers (external-source imports, seeds) keep the default: absent means
    * false, the column default.
    */
@@ -127,9 +128,9 @@ function policyAssignments(
     values.push(patch.key);
   }
   if (patch.modes !== undefined) {
-    const modes = { ...secretModesFromFlags(row.plain, row.inject, row.rest), ...patch.modes };
-    columns.push("plain = ?", "inject = ?", "rest = ?");
-    values.push(Number(modes.plain), Number(modes.inject), Number(modes.rest));
+    const modes = { ...secretModesFromFlags(row.plain, row.inject, row.browser), ...patch.modes };
+    columns.push("plain = ?", "inject = ?", "browser = ?");
+    values.push(Number(modes.plain), Number(modes.inject), Number(modes.browser));
   }
   if (patch.allowedDomains !== undefined) {
     columns.push("allowed_domains = ?");
@@ -157,7 +158,7 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
 
   db.query(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, rest, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
+      (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
@@ -165,7 +166,7 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
     input.type,
     input.modes.plain ? 1 : 0,
     input.modes.inject ? 1 : 0,
-    input.modes.rest ? 1 : 0,
+    input.modes.browser ? 1 : 0,
     input.requireApproval === true ? 1 : 0,
     JSON.stringify(input.allowedDomains),
     JSON.stringify(input.allowedBins),
@@ -216,7 +217,7 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
   db.transaction(() => {
     db.query(
       `INSERT INTO secrets
-        (id, key, type, plain, inject, rest, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
+        (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
@@ -224,7 +225,7 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
       input.type,
       input.modes.plain ? 1 : 0,
       input.modes.inject ? 1 : 0,
-      input.modes.rest ? 1 : 0,
+      input.modes.browser ? 1 : 0,
       input.requireApproval ? 1 : 0,
       JSON.stringify(input.allowedDomains),
       JSON.stringify(input.allowedBins),
@@ -284,7 +285,7 @@ export function insertSeedSecretRows(
 ): void {
   const insertPolicy = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
+      (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, note, created_at, updated_at)
      VALUES (?, ?, 'text', 0, 1, 1, '[]', '[]', '', ?, ?)`,
   );
   const insertValue = db.prepare(

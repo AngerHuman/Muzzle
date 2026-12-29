@@ -70,7 +70,7 @@ function localSecret(overrides: Partial<SecretRecord> = {}): SecretRecord {
       password: "sk-proj-••••••••",
       uris: [{ uri: "https://media.example.com", match: "host" }],
     },
-    modes: { plain: false, inject: true, rest: true },
+    modes: { plain: false, inject: true, browser: true },
     allowedDomains: [],
     allowedBins: ["curl"],
     note: "http://media.example.com:8096",
@@ -90,7 +90,7 @@ function boundSecret(overrides: Partial<SecretRecord> = {}): SecretRecord {
     key: "ext_home_vault_api_key",
     type: "text",
     maskedFields: { type: "text", value: BOUND_FIELD_PRESENT },
-    modes: { plain: false, inject: true, rest: false },
+    modes: { plain: false, inject: true, browser: false },
     allowedDomains: ["api.example.com"],
     allowedBins: [],
     note: "",
@@ -355,7 +355,7 @@ describe("SecretsPage bound secrets", () => {
     expect(patch?.body).not.toHaveProperty("type");
     expect(patch?.body).not.toHaveProperty("data");
     expect(patch?.body?.note).toBe("rotated by ops");
-    expect(patch?.body?.modes).toEqual({ plain: false, inject: true, rest: false });
+    expect(patch?.body?.modes).toEqual({ plain: false, inject: true, browser: false });
   });
 
   test("editing a local secret opens LocalSecretDialog", async () => {

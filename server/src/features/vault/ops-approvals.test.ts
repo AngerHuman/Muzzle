@@ -108,7 +108,7 @@ function insertText(
     validateSecretCreate({
       key,
       value,
-      modes: { plain: opts.plain ?? true, inject: opts.inject ?? true, rest: true },
+      modes: { plain: opts.plain ?? true, inject: opts.inject ?? true, browser: true },
       ...(opts.requireApproval !== undefined ? { requireApproval: opts.requireApproval } : {}),
     }),
   );

@@ -94,7 +94,7 @@ describe("ops admission hardening", () => {
   test("a corrupt allowed_bins column fails closed with scope_corrupt", async () => {
     const key = await createSecret({
       value: "scope-corrupt-value",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     updateSecretRow(dbPath(ctx), key, "allowed_bins", "not-json");
@@ -114,7 +114,7 @@ describe("ops admission hardening", () => {
   test("an empty allowed_bins array is allow-all however it is serialised", async () => {
     const key = await createSecret({
       value: "spaced-empty-value",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     updateSecretRow(dbPath(ctx), key, "allowed_bins", "[ ]");
@@ -130,7 +130,7 @@ describe("ops admission hardening", () => {
   test("a path command is rejected when an allow-list exists", async () => {
     const key = await createSecret({
       value: "path-command-value",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: ["sh"],
     });
     const connection = await connectExclave();
@@ -151,7 +151,7 @@ describe("ops admission hardening", () => {
   test("command and args limits are 1024 chars and 128 items", async () => {
     const key = await createSecret({
       value: "limits-value",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
       allowedBins: [],
     });
     const connection = await connectExclave();
@@ -177,7 +177,7 @@ describe("ops admission hardening", () => {
   test("ops trim the key like the REST validator", async () => {
     const key = await createSecret({
       value: "trim-parity-value",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
     });
     const connection = await connectExclave();
 
@@ -191,7 +191,7 @@ describe("ops admission hardening", () => {
     const key = await createSecret({
       value: "noted-secret-value",
       note: "http://192.0.2.10:8096",
-      modes: { plain: false, inject: true, rest: false },
+      modes: { plain: false, inject: true, browser: false },
     });
     const connection = await connectExclave();
 

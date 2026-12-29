@@ -38,7 +38,7 @@ interface ContractSecret {
   value?: string;
   type?: string;
   data?: Record<string, unknown>;
-  modes: { plain: boolean; inject: boolean; rest: boolean };
+  modes: { plain: boolean; inject: boolean; browser: boolean };
   allowedBins?: string[];
   allowedDomains?: string[];
 }
@@ -369,7 +369,7 @@ describe("Ops imported-failure wire mappings", () => {
     const policy = insertPolicyRow(ctx.instance.db, {
       key: options.key,
       type: options.itemType,
-      modes: { plain: true, inject: true, rest: false },
+      modes: { plain: true, inject: true, browser: false },
       allowedDomains: [],
       allowedBins: ["curl"],
       note: "",
@@ -477,7 +477,8 @@ describe("Ops imported-failure wire mappings", () => {
 
 describe("Ops contract completeness", () => {
   const DEDICATED = new Set<string>([
-    // Reserved for M3 async `secrets.rest`; M2 never answers it.
+    // Answered by the shared admission path; covered by dedicated fault
+    // tests rather than a contract vector.
     "busy",
     // Covered by dedicated fault tests (scope corruption / admission path).
     "server_error",

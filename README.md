@@ -1,9 +1,9 @@
 # Muzzle
 
 Self-hosted secrets gateway for AI agents. The agent gets a **compiled MCP binary**
-with no `.env` next to it; the server enforces the per-secret modes `plain` and
-`inject` (`rest` is reserved for the planned M3 gateway proxy — not implemented,
-not enforced yet) and one active mTLS session per exclave.
+with no `.env` next to it; the server enforces the per-secret modes `plain`,
+`inject` and `browser` (the Hub-side browser fill — the value never leaves the
+Hub) and one active mTLS session per exclave.
 
 - Live wire protocol (v2): [`docs/design/muzzle-tunnel.md`](docs/design/muzzle-tunnel.md) (`@muzzle/wire` codec + `@muzzle/tunnel` kernel)
 - Versioning and releases: [`docs/versioning.md`](docs/versioning.md) (`version.txt` is the single product version)
@@ -148,9 +148,9 @@ prefix no longer exists.
    is superseded (`4410`). Revocation closes the live session (`4403`).
 
 `inject` is not a sandbox: the value reaches the binary and its child env, and
-`allowed_bins` filters a filename, not behaviour. Real containment is the planned
-server-side `rest` proxy (M3, not implemented yet); see `server/README.md` and
-`docs/design/muzzle-tunnel.md`.
+`allowed_bins` filters a filename, not behaviour. The `browser` mode keeps the
+value on the Hub entirely — the Hub resolves it and types it into the navigator
+itself; see `server/README.md` and `docs/design/navigator.md`.
 
 ### Registering the artifact in OpenCode
 

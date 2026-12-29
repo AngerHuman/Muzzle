@@ -32,6 +32,7 @@ import {
 import {
   type BrowserPolicyChangeScope,
   BrowserService,
+  createBrowserFillMaterializer,
   createBrowserOpsHandler,
   NavigatorClient,
   registerBrowserRoutes,
@@ -496,7 +497,30 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
       }),
     });
   }
-  const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
+  // 0.10.0 PR 3: the secret.browser claim materializer — an approved fill
+  // executes on the Hub at operations.claim time (two-phase contract:
+  // pre-consume TOCTOU re-checks, atomic consume, post-consume provider
+  // reveal + navigator fill). Registered only when the browser feature is
+  // enabled; a secret.browser operation can only be created through
+  // browser.fill_secret, which is disabled without a service, so the absent
+  // registration is unreachable in practice and fails closed
+  // (operation_unsupported, row not burned) if it ever happened.
+  if (browserService !== null) {
+    operationMaterializers.register(
+      createBrowserFillMaterializer({
+        db,
+        service: browserService,
+        registry: providers,
+        flight: revealFlight,
+      }),
+    );
+  }
+  // PR 3: the browser handler carries the approval plane (operations deps +
+  // policy evaluator) for the require_approval secrets path.
+  const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight, {
+    operations: operationsDeps,
+    evaluator: new StaticCapabilityPolicyEvaluator(),
+  });
   // Forced termination of browser sessions on browser-relevant policy or
   // credential changes (secret/source/binding edits, exclave revoke/delete/
   // credential rotation), plus the Phase 1 persistent-profile cascade (the

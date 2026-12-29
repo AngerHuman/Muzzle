@@ -8,7 +8,7 @@ describe("secrets.list summary cap", () => {
   test("513 rows answer 512 sorted entries with an honest total and truncation flag", () => {
     const insert = ctx.instance.db.prepare(
       `INSERT INTO secrets
-        (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+        (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, created_at, updated_at)
        VALUES (?, ?, 'text', 1, 0, 0, '[]', '[]', ?, ?)`,
     );
     const insertVal = ctx.instance.db.prepare(

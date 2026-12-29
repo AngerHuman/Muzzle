@@ -4,6 +4,7 @@ import {
   OPERATION_LIMITS,
   type OperationClaimResult,
   type OperationSnapshot,
+  type SecretBrowserClaimResult,
   type SecretInjectClaimResult,
   type SecretPlainClaimResult,
   type SudoExecClaimResult,
@@ -20,7 +21,7 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
-import { type Api, ApiOpError } from "../api";
+import { type Api, ApiOpError, type BrowserFillStatus } from "../api";
 import { Tool } from ".";
 import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
@@ -379,6 +380,12 @@ function malformedClaim(): Error {
   return new Error("muzzle: operations.claim returned a malformed result");
 }
 
+/** The fill-status vocabulary of a browser fill answer (mirrors the wire DTOs). */
+const BROWSER_FILL_STATUSES: readonly string[] = ["filled", "no_form", "challenge"];
+
+/** The known anti-bot interstitial kinds of a browser challenge state. */
+const BROWSER_CHALLENGE_KINDS: readonly string[] = ["cloudflare", "anubis", "generic"];
+
 /** Reads the `sudo.exec` claim payload (the freshly minted one-shot grant). */
 export function readSudoExecClaim(claim: OperationClaimResult): SudoExecClaimResult {
   if (claim.kind !== "sudo.exec") throw malformedClaim();
@@ -434,6 +441,54 @@ export function readSecretInjectClaim(claim: OperationClaimResult): SecretInject
     kind: "secret.inject",
     values: { ...values } as Record<string, string>,
     sensitiveFields: [...sensitiveFields],
+  };
+}
+
+/**
+ * Reads the `secret.browser` claim payload (0.10.0 PR 3). The claim is
+ * VALUE-FREE by construction — the Hub executed the fill itself and returns
+ * field names and the fill status only — so this reader sanitizes shape,
+ * not secrets: no value material can ride it. The status is validated
+ * against the fill-status vocabulary and the challenge against its
+ * {detected, kind} shape (the same contract the wire DTOs enforce) rather
+ * than forwarded as unknown.
+ */
+export function readSecretBrowserClaim(claim: OperationClaimResult): SecretBrowserClaimResult {
+  if (claim.kind !== "secret.browser") throw malformedClaim();
+  const record = claim as unknown as Record<string, unknown>;
+  const filled = record.filled;
+  const status = record.status;
+  if (
+    !Array.isArray(filled) ||
+    !filled.every((field) => typeof field === "string") ||
+    typeof status !== "string" ||
+    !BROWSER_FILL_STATUSES.includes(status as BrowserFillStatus)
+  ) {
+    throw malformedClaim();
+  }
+  let challenge: unknown;
+  if (record.challenge !== undefined) {
+    const candidate = record.challenge;
+    // The challenge shape contract: {detected: boolean, kind: one of the
+    // known interstitial kinds or null} — anything else is malformed.
+    if (
+      !isRecord(candidate) ||
+      typeof candidate.detected !== "boolean" ||
+      !(
+        candidate.kind === null ||
+        (typeof candidate.kind === "string" && BROWSER_CHALLENGE_KINDS.includes(candidate.kind))
+      )
+    ) {
+      throw malformedClaim();
+    }
+    challenge = { detected: candidate.detected, kind: candidate.kind };
+  }
+  return {
+    operationId: claim.operationId,
+    kind: "secret.browser",
+    filled: [...new Set<string>(filled)],
+    status: status as BrowserFillStatus,
+    ...(challenge !== undefined ? { challenge } : {}),
   };
 }
 

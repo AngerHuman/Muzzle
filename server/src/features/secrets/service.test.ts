@@ -71,7 +71,7 @@ describe("secret masking", () => {
       data: JSON.stringify({ type: "text", value: "sk-proj-super-secret" }),
       plain: 0,
       inject: 1,
-      rest: 1,
+      browser: 1,
       require_approval: 0,
       allowed_domains: '["example.com"]',
       allowed_bins: '["curl"]',
@@ -85,7 +85,7 @@ describe("secret masking", () => {
       key: "demo_key",
       type: "text",
       maskedFields: { value: "sk-proj-••••••••" },
-      modes: { plain: false, inject: true, rest: true },
+      modes: { plain: false, inject: true, browser: true },
       allowedDomains: ["example.com"],
       allowedBins: ["curl"],
       requireApproval: false,
@@ -115,7 +115,7 @@ describe("secret service", () => {
         row,
         validateSecretPatch({ modes: { plain: true } }, row.type as SecretType),
       );
-      expect(updated.modes).toEqual({ plain: true, inject: true, rest: true });
+      expect(updated.modes).toEqual({ plain: true, inject: true, browser: true });
 
       const deleted = deleteSecret(db, created.id);
       expect(deleted.id).toBe(created.id);
@@ -329,7 +329,7 @@ describe("typed secrets", () => {
             totp: "JBSWY3DPEHPK3PXP",
             uris: [{ uri: "https://example.com/login", match: "startsWith" }],
           },
-          modes: { plain: true, inject: true, rest: true },
+          modes: { plain: true, inject: true, browser: true },
         }),
       );
 
@@ -382,7 +382,7 @@ describe("typed secrets", () => {
         validateSecretCreate({
           key: "text_via_value",
           value: "plain-text-value",
-          modes: { plain: true, inject: true, rest: true },
+          modes: { plain: true, inject: true, browser: true },
         }),
       );
       expect(created.type).toBe("text");
@@ -419,7 +419,7 @@ describe("typed secrets", () => {
           key: "denied",
           type: "login",
           data: { password: "pw", username: "bob" },
-          modes: { plain: false, inject: false, rest: false },
+          modes: { plain: false, inject: false, browser: false },
         }),
       );
       expect(revealSecret(db, "denied", "plain", undefined, "username")).toEqual({
@@ -478,7 +478,7 @@ describe("typed secrets", () => {
           key: "site_login",
           type: "login",
           data: { username: "alice@example.com", password: "pw", totp: "JBSW" },
-          modes: { plain: true, inject: true, rest: true },
+          modes: { plain: true, inject: true, browser: true },
         }),
       );
 
@@ -539,7 +539,7 @@ describe("typed secrets", () => {
           key: "login_wl",
           type: "login",
           data: { username: "u", password: "p" },
-          modes: { plain: true, inject: true, rest: true },
+          modes: { plain: true, inject: true, browser: true },
         }),
       );
 
@@ -580,7 +580,7 @@ describe("typed secrets", () => {
         validateSecretCreate({
           key: "dirty",
           value: "v",
-          modes: { plain: true, inject: true, rest: true },
+          modes: { plain: true, inject: true, browser: true },
         }),
       );
 
@@ -646,7 +646,7 @@ describe("typed secrets", () => {
           key: "num_pw",
           type: "login",
           data: { password: "p" },
-          modes: { plain: true, inject: true, rest: true },
+          modes: { plain: true, inject: true, browser: true },
         }),
       );
       db.query(
@@ -767,7 +767,7 @@ describe("multi-field reveal (revealSecretFields)", () => {
           key: "site_login",
           type: "login",
           data: { username: "alice@example.com", password: "hunter2hunter2", totp: "TOTPSECRET" },
-          modes: { plain: true, inject: true, rest: false },
+          modes: { plain: true, inject: true, browser: false },
           allowedBins: ["sh"],
         }),
       );
@@ -790,7 +790,7 @@ describe("multi-field reveal (revealSecretFields)", () => {
           key: "site_card",
           type: "card",
           data: { number: "4111111111111111", code: "321", expMonth: "05", brand: "Visa" },
-          modes: { plain: false, inject: true, rest: false },
+          modes: { plain: false, inject: true, browser: false },
         }),
       );
       expect(
@@ -823,7 +823,7 @@ describe("multi-field reveal (revealSecretFields)", () => {
           key: "site_login",
           type: "login",
           data: { username: "alice@example.com", password: "hunter2hunter2" },
-          modes: { plain: false, inject: true, rest: false },
+          modes: { plain: false, inject: true, browser: false },
           allowedBins: ["sh"],
         }),
       );
@@ -866,7 +866,7 @@ describe("multi-field reveal (revealSecretFields)", () => {
           key: "site_login",
           type: "login",
           data: { username: "alice@example.com", password: "hunter2hunter2" },
-          modes: { plain: true, inject: true, rest: false },
+          modes: { plain: true, inject: true, browser: false },
           allowedBins: ["sh"],
         }),
       );

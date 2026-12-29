@@ -6,7 +6,7 @@ import type { SourceRow, ValidatedSourceCreate } from "./types";
 const SOURCE_SELECT = `
   SELECT id, name, kind, base_url, config_json, credential_ref, refresh_mode,
          refresh_ttl_ms, max_concurrent, default_plain, default_inject,
-         default_rest, enabled, decryptable, last_sync_at, last_error,
+         default_browser, enabled, decryptable, last_sync_at, last_error,
          created_at, updated_at
   FROM secret_sources
 `;
@@ -67,7 +67,7 @@ export function insertSourceRow(db: Database, input: ValidatedSourceCreate): Sou
     `INSERT INTO secret_sources
       (id, name, kind, base_url, config_json, credential_ref, refresh_mode,
        refresh_ttl_ms, max_concurrent, default_plain, default_inject,
-       default_rest, enabled, decryptable, created_at, updated_at)
+       default_browser, enabled, decryptable, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
   ).run(
     id,
@@ -81,7 +81,7 @@ export function insertSourceRow(db: Database, input: ValidatedSourceCreate): Sou
     input.maxConcurrent,
     input.defaultModes.plain ? 1 : 0,
     input.defaultModes.inject ? 1 : 0,
-    input.defaultModes.rest ? 1 : 0,
+    input.defaultModes.browser ? 1 : 0,
     input.enabled ? 1 : 0,
     now,
     now,
@@ -102,7 +102,7 @@ export interface SourceColumnUpdate {
   max_concurrent?: number;
   default_plain?: number;
   default_inject?: number;
-  default_rest?: number;
+  default_browser?: number;
   enabled?: number;
   decryptable?: number;
   last_sync_at?: string | null;

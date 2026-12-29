@@ -25,7 +25,7 @@ function secret(overrides: Partial<SecretRecord> = {}): SecretRecord {
     key: "media_api_key",
     type: "text",
     maskedFields: { value: "sk-••••" },
-    modes: { plain: false, inject: true, rest: true },
+    modes: { plain: false, inject: true, browser: true },
     allowedDomains: [],
     allowedBins: [],
     note: "",
@@ -43,13 +43,13 @@ const ROWS: SecretRecord[] = [
   secret({
     id: "s2",
     key: "openai_key",
-    modes: { plain: true, inject: false, rest: false },
+    modes: { plain: true, inject: false, browser: false },
     allowedDomains: ["api.openai.com"],
   }),
   secret({
     id: "s3",
     key: "curl_token",
-    modes: { plain: false, inject: false, rest: true },
+    modes: { plain: false, inject: false, browser: true },
     allowedBins: ["curl"],
   }),
 ];
@@ -121,11 +121,11 @@ describe("SecretsPage filters", () => {
 
     expect(chip(container, "Plain").textContent).toContain("1");
     expect(chip(container, "Inject").textContent).toContain("1");
-    expect(chip(container, "REST").textContent).toContain("2");
+    expect(chip(container, "Browser").textContent).toContain("2");
 
-    pressChip(container, "REST");
+    pressChip(container, "Browser");
     expect(rowKeys(container)).toEqual(["media_api_key", "curl_token"]);
-    expect(chip(container, "REST").getAttribute("aria-pressed")).toBe("true");
+    expect(chip(container, "Browser").getAttribute("aria-pressed")).toBe("true");
 
     pressChip(container, "Plain");
     expect(rowKeys(container)).toEqual(["openai_key"]);
@@ -138,7 +138,7 @@ describe("SecretsPage filters", () => {
     stubSecrets(ROWS);
     const container = await renderPage();
 
-    pressChip(container, "REST");
+    pressChip(container, "Browser");
     search(container, "curl");
     expect(rowKeys(container)).toEqual(["curl_token"]);
 

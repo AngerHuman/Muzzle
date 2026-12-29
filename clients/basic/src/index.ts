@@ -23,7 +23,7 @@ import {
 } from "./mcp";
 import { isSudoGateInvocation, runSudoGate } from "./sudo-gate";
 import { Tool } from "./tools";
-import { BROWSER_TOOLS } from "./tools/browser";
+import { BROWSER_TOOLS, BrowserFillSecretTool } from "./tools/browser";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
 import {
@@ -262,16 +262,25 @@ function getState() {
     const injectSecretTool = new InjectSecretTool(api);
     continuations.register(plainSecretTool.continuation);
     continuations.register(injectSecretTool.continuation);
+    // Browser tools are always listed (static catalog, like the secrets
+    // tools), instantiated from the shared BROWSER_TOOLS catalog so the
+    // listed set cannot drift from the tool definitions. A Hub without the
+    // browser.* capabilities rejects the calls locally; a disabled feature
+    // answers browser_disabled. Fail-closed.
+    const browserTools = BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(api));
+    // 0.10.0 PR 3: the browser_fill_secret adapter registers its continuation
+    // so wait_for_operation claims a ready secret.browser operation through
+    // it — the claim result is value-free (field names and fill status only).
+    for (const tool of browserTools) {
+      if (tool instanceof BrowserFillSecretTool) {
+        continuations.register(tool.continuation);
+      }
+    }
     const tools: Tool[] = [
       plainSecretTool,
       new ListSecretsTool(api),
       injectSecretTool,
-      // Browser tools are always listed (static catalog, like the secrets
-      // tools), instantiated from the shared BROWSER_TOOLS catalog so the
-      // listed set cannot drift from the tool definitions. A Hub without the
-      // browser.* capabilities rejects the calls locally; a disabled feature
-      // answers browser_disabled. Fail-closed.
-      ...BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(api)),
+      ...browserTools,
       // 0.10.0 PR 1: the unified-operations tools, statically listed like the
       // secrets tools; a Hub without operations.* rejects the calls locally.
       // The PR 2 adapters above register their continuations, so a ready

@@ -109,7 +109,7 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
     freshness: { mode: "op", syncedAt: new Date(Date.now() - 3 * 3_600_000).toISOString() },
     refreshTtlMs: null,
     maxConcurrent: 4,
-    defaultModes: { plain: false, inject: true, rest: false },
+    defaultModes: { plain: false, inject: true, browser: false },
     lastError: null,
     // The current vaultwarden driver declares no credential field, so the
     // server emits null. A legacy row is covered by a separate test.
@@ -453,7 +453,7 @@ describe("SourcesPage", () => {
   });
 
   test("a row with no default modes renders none instead of an empty cell", async () => {
-    stubSources([source({ defaultModes: { plain: false, inject: false, rest: false } })]);
+    stubSources([source({ defaultModes: { plain: false, inject: false, browser: false } })]);
     const { container } = await renderPage();
 
     const cell = container.querySelector("tbody tr td:nth-child(9)");

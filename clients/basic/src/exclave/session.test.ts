@@ -309,7 +309,7 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
             {
               key: "my_token",
               type: "login",
-              modes: { plain: true, inject: false, rest: false },
+              modes: { plain: true, inject: false, browser: false },
               fields: { username: "<REDACTED>", password: "<REDACTED>", totp: "EMPTY" },
               uris: [{ uri: "https://example.com/login", match: "host" }],
             },
@@ -1048,7 +1048,7 @@ describe("TcpApi over the exclave session", () => {
         {
           key: "my_token",
           type: "login",
-          modes: { plain: true, inject: false, rest: false },
+          modes: { plain: true, inject: false, browser: false },
           fields: { username: "<REDACTED>", password: "<REDACTED>", totp: "EMPTY" },
           uris: [{ uri: "https://example.com/login", match: "host" }],
         },

@@ -3,17 +3,26 @@
  *
  * The secret is addressed by its key only. Every policy check runs FIRST and
  * fail-closed, before any provider is touched: (1) the secret exists,
- * (2) the secret's own `allowed_domains` policy (when configured) covers the
- * session's live host, (3) login secret type, (4) no TOTP/MFA material.
+ * (2) the secret's `browser` mode flag is set (0.10.0 PR 3 — the fill opt-in;
+ * renamed from the never-enforced `rest` placeholder), (3) the secret's own
+ * `allowed_domains` policy (when configured) covers the session's live host,
+ * (4) login secret type, (5) no TOTP/MFA material, (6) binding/source state.
  * There is no separate opt-in key list and no egress domain allowlist — the
  * fill policy relies on the secret itself and its existing attributes.
  * Session binding (exclave + Hub tunnel session) and the HTTPS live-URL
  * check are enforced by the ops layer before this resolver is called.
  *
+ * `preflightBrowserFill` is the shared ZERO-external-provider-I/O gate: the
+ * browser.fill_secret request path, the secret.browser claim materializer
+ * (pre-consume TOCTOU re-check) and `resolveBrowserFill` all run it, so the
+ * three cannot drift. Approval gating (require_approval) is NOT checked here
+ * — it lives in the ops handler (request time) and the claim materializer,
+ * which is why an approved fill can resolve a gated secret post-consume.
+ *
  * Local-vault login secrets resolve from the local value store. Provider-bound
  * (external) secrets resolve username/password through the same
  * `ProviderRegistry` + reveal single-flight the vault read model uses — but
- * browser mode never grants or consumes the plain/inject/rest policy modes to
+ * browser fill never grants or consumes the plain/inject policy modes to
  * get there: the browser policy checks above are the only gate. Every
  * binding/source/provider state fails closed and maps onto the shared op error
  * vocabulary (the same codes `secrets.get`/`secrets.inject` answer).
@@ -51,23 +60,51 @@ export interface BrowserFillProviders {
 type Fail = (code: BrowserServiceErrorCode, message: string) => FillResolution;
 
 /**
- * Resolves the fill values for one secret key against the session host.
- * Every failure is fail-closed and carries no value material.
- *
- * `requestedField` narrows resolution to a single field. When set,
- * only that field is required and validated — a caller asking for "password"
- * must not fail because the external item's username is missing (and vice
- * versa). When absent, the existing behavior is preserved: password is
- * required, username is included when present.
+ * The abort check as a function call: TypeScript narrowing of
+ * `signal?.aborted === true` would otherwise persist across the awaits and
+ * mark the later boundary checks dead, while the Hub deadline can fire at
+ * any await in between.
  */
-export async function resolveBrowserFill(
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+/** The ok branch of the shared preflight: the row and its optional binding. */
+export interface BrowserFillPreflightOk {
+  row: SecretRow;
+  binding: BindingView | undefined;
+}
+
+export type BrowserFillPreflightResult =
+  | { ok: true; row: SecretRow; binding: BindingView | undefined }
+  | { ok: false; error: BrowserServiceError };
+
+/**
+ * The shared cheap policy gate for one browser fill: every check that needs
+ * no external provider I/O, in the order the request path answers them.
+ *
+ * - the secret exists;
+ * - the `browser` mode flag is set (0.10.0 PR 3) — fail-closed `not_allowed`
+ *   BEFORE any domain or provider work;
+ * - the `allowed_domains` policy (when configured) covers the session host —
+ *   corrupt policy JSON denies, it never becomes allow-all;
+ * - binding/source state (external) or the local payload shape (local):
+ *   source enabled, not deleted/missing upstream, decryptable, no pending
+ *   reason, login item type, no TOTP/MFA material, and the requested
+ *   field(s) present.
+ *
+ * `requestedField` narrows the field-presence checks to a single field: a
+ * caller asking for "password" must not fail because the item's username is
+ * missing (and vice versa). When absent, password is required and username
+ * is optional — the pre-existing behavior.
+ */
+export function preflightBrowserFill(
   db: Database,
   secretKey: string,
   sessionHost: string | null,
-  providers: BrowserFillProviders = {},
   requestedField?: "username" | "password",
-): Promise<FillResolution> {
-  const fail: Fail = (code, message) => ({
+): BrowserFillPreflightResult {
+  const fail = (code: BrowserServiceErrorCode, message: string): BrowserFillPreflightResult => ({
     ok: false,
     error: new BrowserServiceError(code, message),
   });
@@ -75,19 +112,12 @@ export async function resolveBrowserFill(
   const row = getSecretRowByKey(db, secretKey);
   if (!row) return fail("secret_unsupported", "Secret not found.");
 
-  // 0.10.0 PR 2 fail-closed guard: an approval-gated secret NEVER reaches the
-  // navigator through browser fill. The full secret.browser approval flow
-  // lands in PR 3; until then the request fails HERE — immediately after the
-  // row read, before any provider I/O and before any value is resolved — with
-  // the stable approval_not_supported code (the ops layer answers
-  // approval_required_upgrade_client for peers without operations.v1). The
-  // attempt is audited metadata-only by the ops log (the op params carry the
-  // secret key, never a value).
-  if (row.require_approval === 1) {
-    return fail(
-      "approval_not_supported",
-      "This secret requires approval before use; browser fill is not supported for it yet.",
-    );
+  // 0.10.0 PR 3: the browser mode flag is the fill opt-in. A secret whose
+  // operator left it off is refused HERE — before the domain policy, before
+  // any binding read that could lead to provider I/O, and before any value
+  // is resolved.
+  if (row.browser !== 1) {
+    return fail("not_allowed", "Browser fill is disabled for this secret.");
   }
 
   // The secret's own domain policy (when configured) must cover the live
@@ -101,19 +131,52 @@ export async function resolveBrowserFill(
     return fail("not_allowed", "Secret domain policy does not cover the session host.");
   }
 
+  // Only require presence of the fields the caller actually requested.
+  const needPassword = requestedField === undefined || requestedField === "password";
+  const needUsername = requestedField === "username";
+
   const binding = getBindingView(db, row.id);
   if (binding) {
-    return resolveExternalFill(binding, providers, fail, requestedField);
+    // Cheap binding/source state checks — still zero provider calls.
+    if (!binding.sourceEnabled) {
+      return fail("upstream_unavailable", "External secret source is disabled.");
+    }
+    if (binding.deletedAt) {
+      return fail("not_found", "Secret item is deleted upstream.");
+    }
+    if (binding.missing) {
+      return fail("not_found", "Secret item is no longer reported by its source.");
+    }
+    if (!binding.decryptable) {
+      return fail("upstream_auth", "External secret source cannot decrypt this item.");
+    }
+    // Unknown provider type or zero revealable fields: there is nothing to ask
+    // the provider for, so the request fails closed with the reason. (The
+    // "not_decryptable" pending reason is covered by the decryptable check.)
+    if (binding.pendingReason === "unknown_type" || binding.pendingReason === "empty_fields") {
+      return fail("secret_pending", "Secret is pending metadata from its external source.");
+    }
+    if (binding.itemType !== "login") {
+      return fail("secret_unsupported", "Browser fill supports login secrets only.");
+    }
+    // TOTP/MFA material refuses as needing a human — before any provider call.
+    if (binding.presence.totp === true) {
+      return fail(
+        "human_required",
+        "This secret carries TOTP/MFA material; human takeover is out of current scope.",
+      );
+    }
+    if (needPassword && binding.presence.password !== true) {
+      return fail("secret_unsupported", "Secret has no password to fill.");
+    }
+    if (needUsername && binding.presence.username !== true) {
+      return fail("secret_unsupported", "Secret has no username to fill.");
+    }
+    return { ok: true, row, binding };
   }
-  return resolveLocalFill(row, fail, requestedField);
-}
 
-/** Local value store path — the pre-existing behavior, unchanged. */
-function resolveLocalFill(
-  row: SecretRow,
-  fail: Fail,
-  requestedField?: "username" | "password",
-): FillResolution {
+  // Local value store path: the payload shape checks (the value extraction
+  // itself happens in resolveLocalFill, after every gate passed).
   const { data, corrupt } = parseStoredData(row);
   if (corrupt) return fail("secret_unsupported", "Secret data is unreadable.");
   if (data.type !== "login") {
@@ -125,17 +188,73 @@ function resolveLocalFill(
       "This secret carries TOTP/MFA material; human takeover is out of current scope.",
     );
   }
-
-  // Only require the fields the caller actually requested. A
-  // username-only fill must not fail because the secret has no password.
-  const needPassword = requestedField === undefined || requestedField === "password";
-  const needUsername = requestedField === "username";
-
   if (needPassword && (typeof data.password !== "string" || data.password === "")) {
     return fail("secret_unsupported", "Secret has no password to fill.");
   }
   if (needUsername && (typeof data.username !== "string" || data.username === "")) {
     return fail("secret_unsupported", "Secret has no username to fill.");
+  }
+  return { ok: true, row, binding };
+}
+
+/**
+ * Resolves the fill values for one secret key against the session host.
+ * Every failure is fail-closed and carries no value material.
+ *
+ * Runs the shared preflight first (zero provider I/O), then resolves values:
+ * local extraction, or the external reveal through the ProviderRegistry +
+ * single-flight. `signal` (0.10.0 PR 3, the secret.browser claim path) is
+ * honored at every I/O boundary — the Hub claim deadline aborts the resolve
+ * before the provider is touched or before its answer is used. The in-flight
+ * provider call itself carries no abort (the provider port has no signal);
+ * the abort is honored the moment it returns.
+ *
+ * `requestedField` narrows resolution to a single field. When set,
+ * only that field is required and validated — a caller asking for "password"
+ * must not fail because the external item's username is missing (and vice
+ * versa). When absent, the existing behavior is preserved: password is
+ * required, username is included when present.
+ */
+export async function resolveBrowserFill(
+  db: Database,
+  secretKey: string,
+  sessionHost: string | null,
+  providers: BrowserFillProviders = {},
+  requestedField?: "username" | "password",
+  signal?: AbortSignal,
+): Promise<FillResolution> {
+  const fail: Fail = (code, message) => ({
+    ok: false,
+    error: new BrowserServiceError(code, message),
+  });
+
+  if (aborted(signal)) {
+    return fail("fill_aborted", "Browser fill was aborted before the secret was resolved.");
+  }
+
+  const preflight = preflightBrowserFill(db, secretKey, sessionHost, requestedField);
+  if (!preflight.ok) return preflight;
+
+  if (preflight.binding) {
+    return resolveExternalFill(preflight.binding, providers, fail, requestedField, signal);
+  }
+  return resolveLocalFill(preflight.row, fail, requestedField);
+}
+
+/**
+ * Local value store path — value extraction only; every shape check ran in
+ * the preflight. The defensive re-checks stay fail-closed rather than
+ * trusting the caller ordered things correctly.
+ */
+function resolveLocalFill(
+  row: SecretRow,
+  fail: Fail,
+  requestedField?: "username" | "password",
+): FillResolution {
+  const { data, corrupt } = parseStoredData(row);
+  if (corrupt) return fail("secret_unsupported", "Secret data is unreadable.");
+  if (data.type !== "login") {
+    return fail("secret_unsupported", "Browser fill supports login secrets only.");
   }
 
   const values: BrowserFillValues = {};
@@ -145,13 +264,22 @@ function resolveLocalFill(
   if (typeof data.username === "string" && data.username !== "") {
     values.username = data.username;
   }
+  // The preflight guaranteed the requested field is present; fail closed
+  // rather than return an empty fill if that ever changes.
+  if (requestedField === "password" && values.password === undefined) {
+    return fail("secret_unsupported", "Secret has no password to fill.");
+  }
+  if (requestedField === "username" && values.username === undefined) {
+    return fail("secret_unsupported", "Secret has no username to fill.");
+  }
   return { ok: true, values };
 }
 
 /**
- * External (provider-bound) path. Binding/source state checks run before the
- * registry is touched; the provider is called only after every check passed,
- * and every returned value is validated before any of them is returned.
+ * External (provider-bound) path — the reveal itself. Every binding/source
+ * state check ran in the preflight (zero provider calls there); this function
+ * is the ONLY place a provider is touched, and every returned value is
+ * validated before any of them is returned.
  *
  * `requestedField` narrows which fields are required and validated.
  * A password-only request must not fail because the item's username is
@@ -163,52 +291,17 @@ async function resolveExternalFill(
   providers: BrowserFillProviders,
   fail: Fail,
   requestedField?: "username" | "password",
+  signal?: AbortSignal,
 ): Promise<FillResolution> {
-  // Cheap binding/source state checks — still zero provider calls.
-  if (!binding.sourceEnabled) {
-    return fail("upstream_unavailable", "External secret source is disabled.");
-  }
-  if (binding.deletedAt) {
-    return fail("not_found", "Secret item is deleted upstream.");
-  }
-  if (binding.missing) {
-    return fail("not_found", "Secret item is no longer reported by its source.");
-  }
-  if (!binding.decryptable) {
-    return fail("upstream_auth", "External secret source cannot decrypt this item.");
-  }
-  // Unknown provider type or zero revealable fields: there is nothing to ask
-  // the provider for, so the request fails closed with the reason. (The
-  // "not_decryptable" pending reason is covered by the decryptable check.)
-  if (binding.pendingReason === "unknown_type" || binding.pendingReason === "empty_fields") {
-    return fail("secret_pending", "Secret is pending metadata from its external source.");
-  }
-  if (binding.itemType !== "login") {
-    return fail("secret_unsupported", "Browser fill supports login secrets only.");
-  }
-  // TOTP/MFA material refuses as needing a human — before any provider call.
-  if (binding.presence.totp === true) {
-    return fail(
-      "human_required",
-      "This secret carries TOTP/MFA material; human takeover is out of current scope.",
-    );
-  }
-
-  // Only require presence of the fields the caller actually requested.
-  // A password-only fill must not fail because the item has no username.
-  const needPassword = requestedField === undefined || requestedField === "password";
-  const needUsername = requestedField === "username";
-
-  if (needPassword && binding.presence.password !== true) {
-    return fail("secret_unsupported", "Secret has no password to fill.");
-  }
-  if (needUsername && binding.presence.username !== true) {
-    return fail("secret_unsupported", "Secret has no username to fill.");
-  }
-
   const registry = providers.registry;
   if (!registry) {
     return fail("upstream_unavailable", "External secret sources are disabled.");
+  }
+
+  // A deadline that fired before the reveal stops here, before the provider
+  // is touched.
+  if (aborted(signal)) {
+    return fail("fill_aborted", "Browser fill was aborted before the secret was resolved.");
   }
 
   // Resolve only the fields that were requested. Generic fill (no
@@ -229,6 +322,12 @@ async function resolveExternalFill(
   // model: single-flight deduped, registry concurrency gated, cache-revision
   // guarded, and validate-before-return over every requested target.
   const revealed = await revealExternalBinding(registry, providers.flight, binding, targets);
+  // The provider port carries no abort signal, so an in-flight reveal cannot
+  // be cancelled mid-call — but a deadline that fired during it stops here,
+  // before any revealed value is used.
+  if (aborted(signal)) {
+    return fail("fill_aborted", "Browser fill was aborted before the secret was resolved.");
+  }
   if (!revealed.ok) {
     const failure = revealed.failure;
     switch (failure.kind) {

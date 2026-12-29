@@ -122,7 +122,7 @@ export function SecretPolicyFields({
           <Icon name="alert" size={17} />
           <p>
             <strong>Plain access is dangerous.</strong> Any agent holding this key can read the raw
-            value. Prefer <code>inject</code> or <code>rest</code>.
+            value. Prefer <code>inject</code> or <code>browser</code>.
           </p>
         </div>
       ) : null}

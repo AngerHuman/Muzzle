@@ -63,8 +63,19 @@ import type {
   BrowserProfilesListResult,
   BrowserScreenshotResult,
 } from "../api";
+import { type Api, isWaitingHumanResult } from "../api";
 import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
+import {
+  claimOperationOnce,
+  INLINE_APPROVAL_WAIT_MS,
+  type InlineWaitOptions,
+  type OperationContinuation,
+  operationConsumedResult,
+  operationTerminalResult,
+  readSecretBrowserClaim,
+  waitInlineForOperation,
+} from "./operations";
 import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 // --- shared DTO shapes (the Hub's op param DTOs import the same wire shapes) ---
@@ -726,6 +737,14 @@ export class BrowserActTool extends Tool {
  * carrying MFA/TOTP material are refused with human_required; there is NO
  * human-takeover flow — anti-bot challenges are completed by the agent itself
  * via browser_act on the snapshot refs.
+ *
+ * 0.10.0 PR 3: a secret whose row carries `require_approval = 1` is NOT
+ * filled synchronously — the Hub creates a `secret.browser` operation and
+ * answers waiting_human; the tool waits briefly for the human decision and,
+ * once approved, claims the operation (the Hub executes the fill itself at
+ * claim time; the claim result is value-free). When no decision arrives in
+ * the inline window the tool returns the structured waiting_human result —
+ * poll wait_for_operation with the operationId.
  */
 export class BrowserFillSecretTool extends Tool {
   name = "browser_fill_secret";
@@ -740,17 +759,76 @@ export class BrowserFillSecretTool extends Tool {
     "Fill a login form from a vault secret addressed by its key name (secretKey); the Hub checks the secret's allowed_domains policy against the session's live host and fills matching username/password inputs — values are never returned. " +
     'Returns {filled: [field names], status}: "filled", "no_form" (no matching input on the page), or "challenge" (an anti-bot interstitial is showing — complete it with browser_act on the snapshot refs, then retry the fill). ' +
     "Optionally target a specific snapshot input with ref+field. " +
-    "Secrets carrying MFA/TOTP material are refused with human_required; challenges are completed by the agent itself via browser_act, never handed to a human.";
+    "Secrets carrying MFA/TOTP material are refused with human_required; challenges are completed by the agent itself via browser_act, never handed to a human. " +
+    "If the secret requires human approval, the tool waits briefly for a decision; when none arrives it returns a structured waiting_human result with the operationId — poll wait_for_operation with it; the approved fill executes on the Hub at claim time and returns the same value-free {filled, status} shape.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_fill_secret.inputSchema;
 
-  async execute(input: unknown) {
+  /** The inline approval-wait budget (default ~5 s; test seam overrides it). */
+  private readonly inlineWaitMs: number;
+
+  constructor(api: Api, options: InlineWaitOptions = {}) {
+    super(api);
+    this.inlineWaitMs = options.inlineWaitMs ?? INLINE_APPROVAL_WAIT_MS;
+  }
+
+  /**
+   * The `secret.browser` continuation registered in the
+   * OperationContinuationRegistry (0.10.0 PR 3): the wait_for_operation ready
+   * path claims the operation and this adapter hands back the VALUE-FREE
+   * fill result — the Hub executed the fill, so the claim carries field
+   * names and the fill status only, never secret values. No local state is
+   * needed, so there is no beforeClaim hook.
+   */
+  readonly continuation: OperationContinuation = {
+    kind: "secret.browser",
+    afterClaim: (ctx) => {
+      const claim = readSecretBrowserClaim(ctx.claim);
+      return {
+        filled: claim.filled,
+        status: claim.status,
+        ...(claim.challenge !== undefined ? { challenge: claim.challenge } : {}),
+      };
+    },
+  };
+
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = FillSecretDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     const { sessionId, secretKey, ref, field } = validated.value;
     if (ref !== undefined && field === undefined) {
       throw new Error("Invalid input: field is required when ref is given.");
     }
-    return await this.api.browserFillSecret(sessionId, secretKey, ref, field);
+    const result = await this.api.browserFillSecret(sessionId, secretKey, ref, field);
+    if (!isWaitingHumanResult(result)) {
+      // Sync fast-path unchanged: the value-free fill answer.
+      return result;
+    }
+    // Approval-gated secret (0.10.0 PR 3): a short abortable inline wait
+    // over operations.wait slices; a decision inside the window continues
+    // seamlessly through the one-shot operations.claim, where the Hub
+    // executes the fill itself.
+    const waited = await waitInlineForOperation(this.api, result.operationId, {
+      totalMs: this.inlineWaitMs,
+      signal,
+    });
+    if (waited.outcome === "still_waiting") {
+      return {
+        status: "waiting_human",
+        operationId: result.operationId,
+        expiresAt: result.expiresAt,
+        summary: result.summary,
+      };
+    }
+    if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
+    if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
+    const claimed = await claimOperationOnce(this.api, result.operationId);
+    if (claimed.outcome === "error") return claimed.result;
+    const claim = readSecretBrowserClaim(claimed.claim);
+    return {
+      filled: claim.filled,
+      status: claim.status,
+      ...(claim.challenge !== undefined ? { challenge: claim.challenge } : {}),
+    };
   }
 }
 

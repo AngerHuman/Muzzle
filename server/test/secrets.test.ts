@@ -28,7 +28,7 @@ describe("secrets API", () => {
     const created = await createSecret({
       key,
       value,
-      modes: { plain: false, inject: true, rest: true },
+      modes: { plain: false, inject: true, browser: true },
       allowedDomains: ["example.com"],
       allowedBins: ["curl"],
     });
@@ -41,7 +41,7 @@ describe("secrets API", () => {
     expect(record.key).toBe(key);
     expect(record.maskedFields.value).toBe("sk-proj-••••••••");
     expect(JSON.stringify(record)).not.toContain("super-secret");
-    expect(record.modes).toEqual({ plain: false, inject: true, rest: true });
+    expect(record.modes).toEqual({ plain: false, inject: true, browser: true });
     expect(record.allowedDomains).toEqual(["example.com"]);
     expect(record.allowedBins).toEqual(["curl"]);
 
@@ -51,13 +51,13 @@ describe("secrets API", () => {
     const patched = await ctx.api(`/api/secrets/${record.id}`, {
       method: "PATCH",
       body: JSON.stringify({
-        modes: { plain: true, rest: false },
+        modes: { plain: true, browser: false },
         allowedDomains: ["example.org", "example.net"],
       }),
     });
     expect(patched.status).toBe(200);
     const updated = (await patched.json()) as SecretRecord;
-    expect(updated.modes).toEqual({ plain: true, inject: true, rest: false });
+    expect(updated.modes).toEqual({ plain: true, inject: true, browser: false });
     expect(updated.allowedDomains).toEqual(["example.org", "example.net"]);
 
     const deleted = await ctx.api(`/api/secrets/${record.id}`, { method: "DELETE" });
@@ -276,7 +276,7 @@ describe("secrets API", () => {
         body: JSON.stringify({
           key,
           value: "secret-value",
-          modes: { plain: false, injects: true, rest: true }, // "injects" typo
+          modes: { plain: false, injects: true, browser: true }, // "injects" typo
         }),
       });
       expect(response.status).toBe(422);
@@ -366,7 +366,7 @@ describe("secrets API", () => {
           password: "secret-pw",
           uris: [{ uri: "https://example.com", match: "exact" }],
         },
-        modes: { plain: false, inject: true, rest: false },
+        modes: { plain: false, inject: true, browser: false },
         allowedDomains: ["example.com"],
         allowedBins: ["curl"],
         note: "a note",
@@ -397,7 +397,7 @@ describe("secrets API", () => {
     const seeded = insertPolicyRow(ctx.instance.db, {
       key: "ext_provenance_patch_login",
       type: "login",
-      modes: { plain: true, inject: false, rest: false },
+      modes: { plain: true, inject: false, browser: false },
       allowedDomains: [],
       allowedBins: [],
       note: "",
@@ -428,7 +428,7 @@ describe("secrets API", () => {
 
     // The policy edit itself landed...
     expect(updated.note).toBe("pinned by ops");
-    expect(updated.modes).toEqual({ plain: true, inject: false, rest: false });
+    expect(updated.modes).toEqual({ plain: true, inject: false, browser: false });
     // ...and the imported provenance is still in the response.
     expect(updated.origin).toBe("external");
     expect(updated.source).toBe(source.name);

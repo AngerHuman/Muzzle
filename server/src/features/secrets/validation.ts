@@ -65,12 +65,12 @@ export interface ValidatedSecretPatch {
   allowedBins?: string[];
   /** Non-secret annotation; an explicit `null` clears it to "". */
   note?: string;
-  /** Route plain/inject access through the operations approval queue (PR 2). */
+  /** Route plain/inject/browser access through the operations approval queue (PR 2; browser since PR 3). */
   requireApproval?: boolean;
 }
 
 const TYPE_MESSAGE = `Type must be one of: ${SECRET_TYPES.join(", ")}.`;
-const MODES_MESSAGE = "Modes must be an object with boolean plain, inject and rest values.";
+const MODES_MESSAGE = "Modes must be an object with boolean plain, inject and browser values.";
 const DATA_OBJECT_MESSAGE = "Secret data must be an object.";
 const URIS_MESSAGE = `Field "uris" must be an array of at most ${MAX_URIS} entries.`;
 const URIS_OBJECT_MESSAGE = 'Each "uris" entry must be an object with "uri".';
@@ -152,8 +152,8 @@ class SecretModesDto {
   inject: boolean;
 
   @IsBoolean(MODES_MESSAGE)
-  @Default(DEFAULT_SECRET_MODES.rest)
-  rest: boolean;
+  @Default(DEFAULT_SECRET_MODES.browser)
+  browser: boolean;
 }
 
 class TextSecretDataDto extends Validator {
@@ -253,9 +253,10 @@ class SecretCreateEnvelopeDto extends Validator {
   allowedBins: string[];
 
   /**
-   * Approval gating for plain/inject access (0.10.0 PR 2): when true,
-   * `secrets.get`/`secrets.inject` create a waiting_human operation instead
-   * of revealing synchronously. Absent means false (the column default).
+   * Approval gating for plain/inject/browser access (0.10.0 PR 2; browser
+   * since PR 3): when true, `secrets.get`/`secrets.inject`/browser fill
+   * create a waiting_human operation instead of serving synchronously.
+   * Absent means false (the column default).
    */
   @IsBoolean(REQUIRE_APPROVAL_MESSAGE)
   @Default(false)

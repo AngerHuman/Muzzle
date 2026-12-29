@@ -324,18 +324,29 @@ export interface BrowserActResult extends BrowserInlineScreenshotFields {
 
 export type BrowserFillStatus = "filled" | "no_form" | "challenge";
 
-export interface BrowserFillSecretResult {
-  /** Field names that were filled — never values. */
-  filled: string[];
-  /**
-   * "filled" — a field was filled; "no_form" — no matching input on the
-   * page; "challenge" — an interstitial is showing (or could not be ruled
-   * out), so the fill was not attempted blindly. Absent on older Hubs.
-   */
-  status?: BrowserFillStatus;
-  /** Present when status is "challenge". */
-  challenge?: BrowserChallengeState;
-}
+/**
+ * The `browser.fill_secret` answer (0.10.0 PR 3). The sync fast-path keeps
+ * its historical shape; when the secret row carries `require_approval = 1`
+ * the Hub instead creates a `secret.browser` operation and answers the
+ * waiting_human branch — the fill executes on the Hub at operations.claim
+ * time and the claim result is value-free (field names and fill status
+ * only, never values). The branch discriminant is `status`: "waiting_human"
+ * never collides with the fill statuses below.
+ */
+export type BrowserFillSecretResult =
+  | {
+      /** Field names that were filled — never values. */
+      filled: string[];
+      /**
+       * "filled" — a field was filled; "no_form" — no matching input on the
+       * page; "challenge" — an interstitial is showing (or could not be ruled
+       * out), so the fill was not attempted blindly. Absent on older Hubs.
+       */
+      status?: BrowserFillStatus;
+      /** Present when status is "challenge". */
+      challenge?: BrowserChallengeState;
+    }
+  | WaitingHumanResult;
 
 export interface BrowserScreenshotResult {
   imageBase64: string;

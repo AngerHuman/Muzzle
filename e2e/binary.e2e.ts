@@ -54,24 +54,24 @@ beforeAll(async () => {
   await server.createSecret({
     key: "e2e_plain",
     value: values.plain,
-    modes: { plain: true, inject: false, rest: false },
+    modes: { plain: true, inject: false, browser: false },
   });
   await server.createSecret({
     key: "e2e_inject",
     value: values.inject,
-    modes: { plain: false, inject: true, rest: false },
+    modes: { plain: false, inject: true, browser: false },
     allowedBins: [],
   });
   await server.createSecret({
     key: "e2e_gated",
     value: values.gated,
-    modes: { plain: false, inject: true, rest: false },
+    modes: { plain: false, inject: true, browser: false },
     allowedBins: ["sh"],
   });
   await server.createSecret({
     key: "e2e_denied_inject",
     value: values.deniedInject,
-    modes: { plain: true, inject: false, rest: false },
+    modes: { plain: true, inject: false, browser: false },
   });
   await server.createSecret({
     key: "e2e_login",
@@ -81,7 +81,7 @@ beforeAll(async () => {
       password: values.loginPassword,
       uris: [{ uri: "https://example.com/login", match: "startsWith" }],
     },
-    modes: { plain: true, inject: true, rest: false },
+    modes: { plain: true, inject: true, browser: false },
     allowedBins: ["sh"],
   });
 

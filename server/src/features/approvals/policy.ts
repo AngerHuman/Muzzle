@@ -56,8 +56,13 @@ export interface CapabilityPolicyEvaluator {
  * - sudo.exec: `always` → allow (the sync grant mint), `approve` →
  *   require_approval (the unified operations queue), `lease` → deny with the
  *   stable `policy_not_supported` code.
- * - secret.*: the row's `require_approval` flag decides allow vs
- *   require_approval.
+ * - secret.* (plain / inject / browser): the row's `require_approval` flag
+ *   decides allow vs require_approval. For `secret.browser` (0.10.0 PR 3)
+ *   the browser mode flag and the `allowed_domains` policy are enforced by
+ *   the adapter's own fail-closed preflight BEFORE the evaluation (a secret
+ *   with browser mode off never reaches the evaluator), so the evaluator
+ *   decision itself is driven by `secretRequireApproval` like the other
+ *   secret kinds.
  *
  * `policyMeta` is NULL for every static decision in 0.10.0 — the column
  * exists for the future scoring evaluator.
