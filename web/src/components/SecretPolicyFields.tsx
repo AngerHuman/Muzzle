@@ -175,7 +175,7 @@ export function SecretPolicyFields({
             autoComplete="off"
             spellCheck={false}
           />
-          <span className="field__hint">Comma-separated, used by REST mode.</span>
+          <span className="field__hint">Comma-separated, used by Browser mode.</span>
         </div>
 
         <div className="field">

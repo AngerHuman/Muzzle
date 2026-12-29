@@ -460,6 +460,25 @@ describe("SourcesPage", () => {
     expect(cell?.textContent).toContain("none");
   });
 
+  test("a source with the browser default mode shows the browser chip", async () => {
+    stubSources([
+      source({ defaultModes: { plain: false, inject: false, browser: true } }),
+      source({
+        id: "src_2",
+        name: "shared",
+        defaultModes: { plain: false, inject: true, browser: true },
+      }),
+    ]);
+    const { container } = await renderPage();
+
+    const rows = Array.from(container.querySelectorAll("tbody tr"));
+    const chipsOf = (row: Element | undefined) =>
+      Array.from(row?.querySelectorAll(".scope-chip") ?? []).map((chip) => chip.textContent);
+    // Lowercase mode keys, same chip convention as the other modes.
+    expect(chipsOf(rows[0])).toEqual(["browser"]);
+    expect(chipsOf(rows[1])).toEqual(["inject", "browser"]);
+  });
+
   test("Sync reconciles the source and reads the list again", async () => {
     const calls = stubSources([source()]);
     const { container } = await renderPage();

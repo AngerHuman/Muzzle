@@ -187,6 +187,20 @@ describe("LocalSecretDialog require approval (PR 4)", () => {
   });
 });
 
+describe("LocalSecretDialog policy hint wording (0.10.1)", () => {
+  test("the allowed-domains hint says Browser mode, with no REST leftover", () => {
+    renderDialog();
+
+    const hint = document
+      .querySelector("#secret-domains")
+      ?.closest(".field")
+      ?.querySelector(".field__hint");
+    expect(hint?.textContent).toBe("Comma-separated, used by Browser mode.");
+    // Regression guard for the 0.10.0 rest -> browser rename (A05).
+    expect(document.body.textContent ?? "").not.toMatch(/rest mode/i);
+  });
+});
+
 describe("LocalSecretDialog first-render state (PR 4 CI fix)", () => {
   const existing: SecretRecord = {
     id: "sec_1",

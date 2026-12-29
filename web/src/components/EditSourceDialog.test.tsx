@@ -164,11 +164,11 @@ describe("EditSourceDialog", () => {
     const { container } = renderDialog();
 
     type("#source-rename", "home-vault-2");
-    const rest = Array.from(
+    const browser = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
     ).find((button) => button.textContent?.includes("Browser"));
     await act(async () => {
-      rest?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      browser?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     await submitFormAsync(container);
@@ -181,6 +181,43 @@ describe("EditSourceDialog", () => {
         name: "home-vault-2",
         defaultModes: { plain: false, inject: true, browser: true },
       },
+    });
+  });
+
+  test("a row with the browser default mode opens with Browser pressed", async () => {
+    const calls = stubFetch();
+    let closed = 0;
+    const { container } = renderDialog({
+      source: source({ defaultModes: { plain: false, inject: true, browser: true } }),
+      onClose: () => (closed += 1),
+    });
+
+    // The dialog initializes from the row's stored flags, browser included.
+    expect(modeButton("Plain").getAttribute("aria-pressed")).toBe("false");
+    expect(modeButton("Inject").getAttribute("aria-pressed")).toBe("true");
+    expect(modeButton("Browser").getAttribute("aria-pressed")).toBe("true");
+
+    // Nothing changed: submitting closes without a PATCH.
+    await submitFormAsync(container);
+    expect(calls).toHaveLength(0);
+    expect(closed).toBe(1);
+  });
+
+  test("turning the browser default mode off rides in the patch", async () => {
+    const calls = stubFetch();
+    const { container } = renderDialog({
+      source: source({ defaultModes: { plain: false, inject: true, browser: true } }),
+    });
+
+    await clickMode("Browser");
+    expect(modeButton("Browser").getAttribute("aria-pressed")).toBe("false");
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "/api/sources/src_1",
+      method: "PATCH",
+      body: { defaultModes: { plain: false, inject: true, browser: false } },
     });
   });
 
