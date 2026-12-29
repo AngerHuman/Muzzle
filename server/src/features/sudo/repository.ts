@@ -173,6 +173,23 @@ export function getSudoExecutionForExclave(
 }
 
 /**
+ * The lifecycle status of one operation, scoped to the calling exclave
+ * (unknown and foreign ids answer undefined — the same anti-IDOR shape as
+ * the execution-row read). Feeds the `sudo.report` pre-checks; the atomic
+ * guard lives in `recordSudoReport`'s WHERE.
+ */
+export function getSudoOperationStatus(
+  db: Database,
+  exclaveId: string,
+  operationId: string,
+): string | undefined {
+  const row = db
+    .query(`SELECT status FROM operations WHERE id = ? AND exclave_id = ?`)
+    .get(operationId, exclaveId) as { status: string } | null;
+  return row?.status;
+}
+
+/**
  * Stamps the minted grant's telemetry (`jti` + `grant_expires_at`) onto the
  * execution row — the ONLY grant material ever persisted (the envelope
  * itself rides the wire response alone). Runs at `sudo.request` time inside
@@ -207,26 +224,27 @@ export interface SudoReport {
  * one-shot at the statement level (`reported_at IS NULL` in the WHERE): a
  * second report matches zero rows instead of overwriting the first audit.
  * The write is scoped to the calling exclave through an EXISTS on the
- * operations row (unknown and foreign ids match nothing), and when `jti` is
- * given the row must also carry that grant id (a stale report cannot land on
- * a re-minted grant). Returns the number of rows updated.
+ * operations row (unknown and foreign ids match nothing).
+ *
+ * 0.10.4 T12 — the stamp now proves grant possession atomically: the row
+ * must carry EXACTLY the echoed `jti` (a report that omits or guesses the
+ * grant id matches nothing — `jti = ?` never matches a NULL column), and the
+ * operation must be `consumed` (the grant was actually used, not merely
+ * minted). A stale report cannot land on a re-minted grant. Returns the
+ * number of rows updated.
  */
 export function recordSudoReport(
   db: Database,
   exclaveId: string,
   operationId: string,
-  jti: string | null,
+  jti: string,
   report: SudoReport,
   now: string,
 ): number {
-  const scope =
-    jti === null
-      ? `operation_id = ? AND reported_at IS NULL
-         AND EXISTS (SELECT 1 FROM operations WHERE id = operation_id AND exclave_id = ?)`
-      : `operation_id = ? AND jti = ? AND reported_at IS NULL
-         AND EXISTS (SELECT 1 FROM operations WHERE id = operation_id AND exclave_id = ?)`;
-  const scopeValues: string[] =
-    jti === null ? [operationId, exclaveId] : [operationId, jti, exclaveId];
+  const scope = `operation_id = ? AND jti = ? AND reported_at IS NULL
+     AND EXISTS (SELECT 1 FROM operations
+                 WHERE id = operation_id AND exclave_id = ? AND status = 'consumed')`;
+  const scopeValues: string[] = [operationId, jti, exclaveId];
   return db
     .query(
       `UPDATE sudo_executions

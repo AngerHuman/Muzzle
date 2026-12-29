@@ -718,6 +718,79 @@ describe("execd UDS server", () => {
     extra.destroy();
   });
 
+  test("0.10.4 T12: an over-cap connection is closed after its executor_busy verdict", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    const server = await startExecdServer(
+      {
+        snapshot: () => makeSnapshot({ config: { maxConnections: 1 } }),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      { skipSocketOwnership: true },
+    );
+    servers.push(server);
+
+    const holder = await open(socketPath);
+    for (let i = 0; i < 50 && server.connectionCount < 1; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(1);
+
+    const extra = await open(socketPath);
+    const busy = await request(extra, { id: 7, op: "probe", params: {} });
+    expect(busy.frame).toMatchObject({ id: 7, ok: false, code: "executor_busy" });
+    // The verdict flushed, then the server closed the connection — an
+    // over-cap peer must not linger holding root's socket memory.
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("over-cap socket still open")), 2000);
+      extra.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    holder.destroy();
+  });
+
+  test("0.10.4 T12: the hard cap drops sockets beyond twice the admission cap", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    const auditLines: Array<{ reason?: string }> = [];
+    const server = await startExecdServer(
+      {
+        snapshot: () => makeSnapshot({ config: { maxConnections: 1 } }),
+        executor: new StubExecutor(),
+        audit: { write: (line) => auditLines.push(line) },
+        socketPath,
+      },
+      { skipSocketOwnership: true },
+    );
+    servers.push(server);
+    // maxConnections = 1 -> hardCap = 2 total tracked sockets.
+    expect(server.hardCap).toBe(2);
+
+    const holder = await open(socketPath);
+    for (let i = 0; i < 50 && server.connectionCount < 1; i += 1) await Bun.sleep(10);
+    const extra = await open(socketPath); // over-cap, tracked
+    for (let i = 0; i < 50 && server.trackedCount < 2; i += 1) await Bun.sleep(10);
+    expect(server.trackedCount).toBe(2);
+
+    // The third socket arrives at the hard cap and is dropped without a frame.
+    const third = await open(socketPath);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("hard-cap socket still open")), 2000);
+      third.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    expect(auditLines.some((line) => line.reason?.includes("hard connection cap"))).toBe(true);
+    // The admitted holder still serves.
+    const probe = await request(holder, { id: 9, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 9, ok: true });
+    holder.destroy();
+    extra.destroy();
+  });
+
   test("probe follows the swapped snapshot (F07)", async () => {
     if (!linux || uid < 1) return;
     const socketPath = tempSocket();

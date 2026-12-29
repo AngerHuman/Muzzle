@@ -208,15 +208,15 @@ describe("sudo_executions writes", () => {
 
   test("recordSudoReport stamps the telemetry once, scoped to the caller", () => {
     const db = openDatabase(":memory:");
-    seedRequest(db, "op_1", { exclaveId: EXCLAVE_A });
+    seedRequest(db, "op_1", { exclaveId: EXCLAVE_A, execution: { jti: "jti-1" } });
     const now = "2026-01-01T00:05:00.000Z";
 
     // A foreign exclave matches nothing (the EXISTS scope).
-    expect(recordSudoReport(db, EXCLAVE_B, "op_1", null, REPORT, now)).toBe(0);
-    expect(recordSudoReport(db, EXCLAVE_A, "op_missing", null, REPORT, now)).toBe(0);
+    expect(recordSudoReport(db, EXCLAVE_B, "op_1", "jti-1", REPORT, now)).toBe(0);
+    expect(recordSudoReport(db, EXCLAVE_A, "op_missing", "jti-1", REPORT, now)).toBe(0);
 
     // The caller's report lands.
-    expect(recordSudoReport(db, EXCLAVE_A, "op_1", null, REPORT, now)).toBe(1);
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-1", REPORT, now)).toBe(1);
     const row = getSudoExecution(db, "op_1");
     expect(row?.exit_code).toBe(0);
     expect(row?.duration_ms).toBe(12);
@@ -224,15 +224,37 @@ describe("sudo_executions writes", () => {
     expect(row?.reported_at).toBe(now);
 
     // One-shot: a second report matches zero rows.
-    expect(recordSudoReport(db, EXCLAVE_A, "op_1", null, REPORT, now)).toBe(0);
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-1", REPORT, now)).toBe(0);
   });
 
-  test("recordSudoReport with a jti requires the row to carry that grant", () => {
+  test("recordSudoReport requires the row to carry exactly the echoed grant", () => {
     const db = openDatabase(":memory:");
     seedRequest(db, "op_1", { execution: { jti: "jti-1" } });
     const now = "2026-01-01T00:05:00.000Z";
     expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-wrong", REPORT, now)).toBe(0);
     expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-1", REPORT, now)).toBe(1);
+  });
+
+  test("0.10.4 T12: recordSudoReport never stamps a row without a stored jti", () => {
+    // Fail-closed: `jti = ?` never matches a NULL column, so a report that
+    // proves no grant possession lands nowhere.
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1", { exclaveId: EXCLAVE_A });
+    const now = "2026-01-01T00:05:00.000Z";
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-guessed", REPORT, now)).toBe(0);
+    expect(getSudoExecution(db, "op_1")?.reported_at).toBeNull();
+  });
+
+  test("0.10.4 T12: recordSudoReport never stamps a non-consumed operation", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_1", {
+      exclaveId: EXCLAVE_A,
+      status: "ready",
+      execution: { jti: "jti-1" },
+    });
+    const now = "2026-01-01T00:05:00.000Z";
+    expect(recordSudoReport(db, EXCLAVE_A, "op_1", "jti-1", REPORT, now)).toBe(0);
+    expect(getSudoExecution(db, "op_1")?.reported_at).toBeNull();
   });
 });
 

@@ -281,6 +281,7 @@ function grantPayloadOf(result: ApprovedResult): Record<string, unknown> {
 function reportParams(overrides: Partial<SudoReportParams> = {}): SudoReportParams {
   return {
     requestId: "op_missing",
+    jti: "jti-default",
     exitCode: 0,
     signal: null,
     durationMs: 12,
@@ -1032,7 +1033,8 @@ describe("sudo.report", () => {
     insertExclave(db, EXCLAVE_ID);
     const h = makeHarness(db);
     const result = (await runRequest(h, EXCLAVE_ID, {}, "idem-report-2")) as ApprovedResult;
-    const report = reportParams({ requestId: result.requestId });
+    const jti = grantPayloadOf(result).jti as string;
+    const report = reportParams({ requestId: result.requestId, jti });
     handleSudoReport(h.deps, EXCLAVE_ID, report);
     expectSudoError(
       () => handleSudoReport(h.deps, EXCLAVE_ID, report),
@@ -1060,6 +1062,42 @@ describe("sudo.report", () => {
       "jti_mismatch",
     );
     // The refusal wrote nothing.
+    expect(getSudoExecution(db, result.operationId)?.reported_at).toBeNull();
+  });
+
+  test("0.10.4 T12: a report against a row with no stored jti is refused (fail-closed)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const h = makeHarness(db);
+    const result = (await runRequest(h, EXCLAVE_ID, {}, "idem-report-nojti")) as ApprovedResult;
+    const jti = grantPayloadOf(result).jti as string;
+    // Simulate a row whose grant telemetry was never stamped.
+    db.query(`UPDATE sudo_executions SET jti = NULL WHERE operation_id = ?`).run(
+      result.operationId,
+    );
+    expectSudoError(
+      () =>
+        handleSudoReport(h.deps, EXCLAVE_ID, reportParams({ requestId: result.requestId, jti })),
+      "bad_request",
+      "jti_mismatch",
+    );
+    expect(getSudoExecution(db, result.operationId)?.reported_at).toBeNull();
+  });
+
+  test("0.10.4 T12: a report on a non-consumed operation is refused", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const h = makeHarness(db);
+    const result = (await runRequest(h, EXCLAVE_ID, {}, "idem-report-ready")) as ApprovedResult;
+    const jti = grantPayloadOf(result).jti as string;
+    // Simulate an operation whose grant was minted but never consumed.
+    db.query(`UPDATE operations SET status = 'ready' WHERE id = ?`).run(result.operationId);
+    expectSudoError(
+      () =>
+        handleSudoReport(h.deps, EXCLAVE_ID, reportParams({ requestId: result.requestId, jti })),
+      "bad_request",
+      "not_consumed",
+    );
     expect(getSudoExecution(db, result.operationId)?.reported_at).toBeNull();
   });
 

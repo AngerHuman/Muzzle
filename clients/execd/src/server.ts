@@ -92,6 +92,15 @@ export interface ExecdServer {
    * for `close()` but never counted); `close()` removes them all.
    */
   readonly connectionCount: number;
+  /**
+   * Every tracked socket, admitted and over-cap alike (0.10.4 T12) — what
+   * the hard cap limits.
+   */
+  readonly trackedCount: number;
+  /**
+   * The hard cap on tracked sockets (0.10.4 T12): twice the admission cap.
+   */
+  readonly hardCap: number;
   close(): Promise<void>;
 }
 
@@ -253,6 +262,9 @@ class Connection {
    * it never counts against the cap. Admission is decided once, here: a slot
    * that frees later belongs to the next connect, not to an already-queued
    * peer — that queueing is exactly what made the old overload silent.
+   * 0.10.4 T12: the verdict is served once and the connection is then CLOSED
+   * (`failOverCap`) — an unbounded population of over-cap sockets holding
+   * root's memory was the overload vector.
    */
   readonly overCap: boolean;
 
@@ -377,6 +389,28 @@ class Connection {
     );
   }
 
+  /**
+   * 0.10.4 T12: serve the over-cap verdict once and close. The frame flushes
+   * before the FIN (`end()`, never a bare `destroy()` that could drop it),
+   * and the connection stays TRACKED until the socket really closes — the
+   * same F13 pattern as `failOversize`, so `RunningServer.close()` can still
+   * reach a peer whose `end()` cannot flush.
+   */
+  private failOverCap(id: number): void {
+    if (this.closed || this.ending || this.socket.destroyed) return;
+    this.ending = true;
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    this.socket.end(
+      encodeExecdError(
+        id,
+        "executor_busy",
+        `All ${this.server.maxConnections} connection slots are busy.`,
+      ),
+      () => this.socket.destroy(),
+    );
+  }
+
   /** True when the constructor refused the peer; such a connection is never tracked. */
   get isClosed(): boolean {
     return this.closed;
@@ -412,18 +446,13 @@ class Connection {
       return;
     }
 
-    // F23: an over-cap peer gets the saturation verdict per frame — a clear,
-    // retryable `executor_busy` — instead of a dispatch slot it would never
-    // run. Nothing here spawns or hashes; the client shows the frame.
+    // F23: an over-cap peer gets the saturation verdict — a clear, retryable
+    // `executor_busy` — instead of a dispatch slot it would never run.
+    // Nothing here spawns or hashes; the client shows the frame.
+    // 0.10.4 T12: the verdict is served once and the connection closes
+    // (failOverCap) — over-cap peers must not linger.
     if (this.overCap) {
-      this.send(
-        encodeExecdError(
-          request.id,
-          "executor_busy",
-          `All ${this.server.maxConnections} connection slots are busy.`,
-        ),
-        request.id,
-      );
+      this.failOverCap(request.id);
       return;
     }
 
@@ -536,7 +565,36 @@ class RunningServer implements ExecdServer {
     return this.connectionCount >= this.maxConnections;
   }
 
+  /**
+   * 0.10.4 T12: the HARD cap on total tracked sockets (admitted + over-cap).
+   * The admission cap alone left the over-cap population unbounded — every
+   * over-cap peer was tracked while it lingered. Twice the admission cap
+   * leaves room for over-cap peers to receive their verdict (they close
+   * right after, see `failOverCap`) while bounding root's socket memory.
+   */
+  get hardCap(): number {
+    return this.maxConnections * 2;
+  }
+
+  /** Every tracked socket, admitted and over-cap alike (0.10.4 T12). */
+  get trackedCount(): number {
+    return this.connections.size;
+  }
+
   attach(socket: Socket, options: ExecdServerOptions): void {
+    // 0.10.4 T12: at the hard cap the socket is dropped before a Connection
+    // is even built — no cred read, no tracking, one audit line.
+    if (this.connections.size >= this.hardCap) {
+      options.audit.write({
+        ts: new Date().toISOString(),
+        event: "refused",
+        hostId: options.snapshot().host.hostId,
+        status: "error",
+        reason: `hard connection cap (${this.hardCap}) reached`,
+      });
+      socket.destroy();
+      return;
+    }
     const connection = new Connection(socket, this, options);
     // A peer refused in the constructor has no identity to track (and already
     // had its socket destroyed); adding it would leak an entry that no close

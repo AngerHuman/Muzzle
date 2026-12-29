@@ -231,8 +231,8 @@ function rootOwnedStat(): (path: string) => {
   mode: number;
 } {
   return (path: string) => ({
-    isDirectory: () => !path.endsWith("muzzle-mcp"),
-    isFile: () => path.endsWith("muzzle-mcp"),
+    isDirectory: () => !path.endsWith("muzzle-mcp") && !path.endsWith(".download"),
+    isFile: () => path.endsWith("muzzle-mcp") || path.endsWith(".download"),
     uid: 0,
     mode: 0o755,
   });
@@ -321,6 +321,7 @@ describe("parseSudoGateArgs", () => {
       agentUser: null,
       execdFile: "/tmp/execd",
       execdSha256: "a".repeat(64),
+      allowUnverifiedExecdFile: false,
       grantKeysFile: "/tmp/keys.json",
       forceDowngrade: true,
       help: false,
@@ -345,6 +346,22 @@ describe("parseSudoGateArgs", () => {
     expect(() => parseSudoGateArgs(["--execd-sha256", "a".repeat(64)])).toThrow(
       /only makes sense with --execd-file/,
     );
+    expect(() => parseSudoGateArgs(["--allow-unverified-execd-file"])).toThrow(
+      /only makes sense with --execd-file/,
+    );
+  });
+
+  test("0.10.4 T12: parses the explicit unverified-opt-in flag", () => {
+    const options = parseSudoGateArgs([
+      "--sudo-gate",
+      "--allow-uid",
+      "1001",
+      "--execd-file",
+      "/tmp/execd",
+      "--allow-unverified-execd-file",
+    ]);
+    expect(options.allowUnverifiedExecdFile).toBe(true);
+    expect(options.execdSha256).toBeNull();
   });
 
   test("an unknown flag never echoes its inline value", () => {
@@ -394,6 +411,7 @@ describe("parseSudoGateArgs", () => {
       "--agent-user",
       "--execd-file",
       "--execd-sha256",
+      "--allow-unverified-execd-file",
       "--grant-keys-file",
       "--force-downgrade",
     ]) {
@@ -1131,7 +1149,46 @@ describe("re-running without a download", () => {
     expect(readFileSync(paths.execdBinary, "utf8")).not.toBe(INSTALLED_BYTES);
   });
 
-  test("an explicit --execd-file still replaces the installed binary", async () => {
+  test("an explicit --execd-file still replaces the installed binary (opt-in path)", async () => {
+    const { paths, target } = installedFixture();
+    const source = join(paths.configDir, "muzzle-execd.download");
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, "execd-from-file\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        source,
+        "--allow-unverified-execd-file",
+      ],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: fakeHostExec({
+          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+        }),
+        fetch: fakeFetch().fetch,
+        exists: () => true,
+        log: (line) => lines.push(line),
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("execd-from-file\n");
+    // The artifact went through the staging + version comparison path.
+    expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0");
+    // The opt-in is loud about what it skipped.
+    expect(lines.join("\n")).toContain("WITHOUT a sha256 pin");
+  });
+
+  test("0.10.4 T12: --execd-file without a digest and without the opt-in refuses before installing", async () => {
     const { paths, target } = installedFixture();
     const source = join(paths.configDir, "muzzle-execd.download");
     mkdirSync(dirname(source), { recursive: true });
@@ -1152,10 +1209,56 @@ describe("re-running without a download", () => {
       log: (line) => lines.push(line),
     });
 
-    expect(code).toBe(0);
-    expect(readFileSync(paths.execdBinary, "utf8")).toBe("execd-from-file\n");
-    // The artifact went through the staging + version comparison path.
-    expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0");
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("refusing to install an unverified --execd-file");
+    // Nothing was installed: the previous executor bytes are untouched.
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+  });
+
+  test("0.10.4 T12: --execd-file from an agent-writable source is refused even with a matching digest", async () => {
+    const { paths, target } = installedFixture();
+    const source = join(paths.configDir, "muzzle-execd.download");
+    mkdirSync(dirname(source), { recursive: true });
+    const bytes = "execd-from-file\n";
+    writeFileSync(source, bytes);
+    const lines: string[] = [];
+    // The source file is owned by the agent uid and group-writable — exactly
+    // what the agent user could have planted; the directories stay root-owned.
+    const agentOwnedStat = (path: string) => ({
+      isDirectory: () => !path.endsWith(".download") && !path.endsWith("muzzle-mcp"),
+      isFile: () => path.endsWith(".download") || path.endsWith("muzzle-mcp"),
+      uid: path.endsWith(".download") ? 1001 : 0,
+      mode: path.endsWith(".download") ? 0o664 : 0o755,
+    });
+
+    const code = await runSudoGate(
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        source,
+        "--execd-sha256",
+        sha256(bytes),
+      ],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: agentOwnedStat,
+        exec: fakeHostExec({
+          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+        }),
+        fetch: fakeFetch().fetch,
+        exists: () => true,
+        log: (line) => lines.push(line),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("is not a trustworthy source");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
   });
 
   test("--execd-file with a matching --execd-sha256 installs; a mismatch refuses", async () => {

@@ -50,6 +50,7 @@ function validRequest(overrides: Record<string, unknown> = {}): Record<string, u
 function validReport(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     requestId: "sr_1",
+    jti: "jti-1",
     exitCode: 0,
     durationMs: 120,
     stdoutBytes: 10,
@@ -226,6 +227,7 @@ describe("validateSudoReportParams", () => {
     );
     expect(minimal).toEqual({
       requestId: "sr_1",
+      jti: "jti-1",
       exitCode: null,
       durationMs: 0,
       stdoutBytes: 10,
@@ -234,7 +236,14 @@ describe("validateSudoReportParams", () => {
       outputSha256: null,
       signal: null,
     });
-    expect("jti" in minimal).toBe(false);
+  });
+
+  test("0.10.4 T12: jti is required — a report without it is refused", () => {
+    const withoutJti = validReport();
+    delete withoutJti.jti;
+    expectSudoError(() => validateSudoReportParams(withoutJti), "jti");
+    expectSudoError(() => validateSudoReportParams(validReport({ jti: "" })), "jti");
+    expectSudoError(() => validateSudoReportParams(validReport({ jti: 42 })), "jti");
   });
 
   test("every report field answers its own reason", () => {

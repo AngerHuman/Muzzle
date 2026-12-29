@@ -228,7 +228,12 @@ export type SudoRequestResult =
 /** The `sudo.report` params: the audit half of the request lifecycle. */
 export interface SudoReportParams {
   requestId: string;
-  jti?: string;
+  /**
+   * The one-shot grant id, echoed from the envelope the run used. REQUIRED
+   * (0.10.4 T12): a report that omits it proves no grant possession and must
+   * not stamp the audit row.
+   */
+  jti: string;
   exitCode: number | null;
   signal?: string | null;
   durationMs: number;

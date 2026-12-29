@@ -353,6 +353,7 @@ describe("TcpApi sudo ops", () => {
 
     const pending = api.sudoReport({
       requestId: "sr_1",
+      jti: "jti-1",
       exitCode: null,
       durationMs: 0,
       stdoutBytes: 0,

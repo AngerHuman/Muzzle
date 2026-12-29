@@ -201,6 +201,59 @@ describe("ops_log repository", () => {
     expect(listOpLogs(db, { exclaveId: "ex_b" })).toHaveLength(1);
     db.close();
   });
+
+  test("0.10.4 T12: pruneOpLogs keeps the newest rows by id ORDER when ids have gaps", () => {
+    // Regression: `MAX(id) - cap` assumed a contiguous per-exclave id
+    // sequence, but ids are global — interleaved exclaves leave gaps and the
+    // subtraction deleted the wrong rows.
+    const db = makeDb();
+    const now = Date.parse("2026-02-15T12:00:00.000Z");
+    // ex_a gets ids 1, 3, 5, 7, 9 (ex_b interleaved at 2, 4, 6, 8, 10).
+    for (let i = 1; i <= 5; i += 1) {
+      insertOpLog(db, {
+        ts: new Date(now - (10 - i) * 1000).toISOString(),
+        exclaveId: "ex_a",
+        method: "secrets.get",
+        params: { key: "k", i },
+        status: "ok",
+      });
+      insertOpLog(db, {
+        ts: new Date(now - (10 - i) * 1000).toISOString(),
+        exclaveId: "ex_b",
+        method: "secrets.list",
+        params: { i },
+        status: "ok",
+      });
+    }
+
+    // cap 2 for ex_a: the newest two ex_a rows are ids 9 and 7 (i=5, i=4).
+    const deleted = pruneOpLogs(db, now, 2);
+    // ex_a loses 3 rows (ids 1, 3, 5); ex_b is at its cap of 2? No — ex_b has
+    // 5 rows too, so it also loses 3 (ids 2, 4, 6).
+    expect(deleted).toBe(6);
+    const remainingA = listOpLogs(db, { exclaveId: "ex_a" });
+    expect(remainingA.map((row) => row.params)).toEqual(['{"key":"k","i":5}', '{"key":"k","i":4}']);
+    const remainingB = listOpLogs(db, { exclaveId: "ex_b" });
+    expect(remainingB.map((row) => row.params)).toEqual(['{"i":5}', '{"i":4}']);
+    db.close();
+  });
+
+  test("0.10.4 T12: pruneOpLogs at exactly the cap deletes nothing", () => {
+    const db = makeDb();
+    const now = Date.parse("2026-02-15T12:00:00.000Z");
+    for (let i = 1; i <= 2; i += 1) {
+      insertOpLog(db, {
+        ts: new Date(now - i * 1000).toISOString(),
+        exclaveId: "ex_a",
+        method: "secrets.get",
+        params: { i },
+        status: "ok",
+      });
+    }
+    expect(pruneOpLogs(db, now, 2)).toBe(0);
+    expect(listOpLogs(db, { exclaveId: "ex_a" })).toHaveLength(2);
+    db.close();
+  });
 });
 
 describe("ops_log pagination and filter parity", () => {

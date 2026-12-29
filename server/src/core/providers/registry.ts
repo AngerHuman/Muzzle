@@ -9,6 +9,13 @@ import {
 interface CachedEntry {
   slot: ProviderSlot;
   inflight: number;
+  /**
+   * Set by `invalidate`/`dispose` while calls are still in flight: the entry
+   * left the map, but its provider must NOT be disposed synchronously under
+   * a live call (0.10.4 T12 — a live Vaultwarden key zeroed mid-reveal).
+   * Disposal is deferred to the drain of the last in-flight call.
+   */
+  retired: boolean;
 }
 
 /**
@@ -19,6 +26,27 @@ interface CachedEntry {
  */
 export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry {
   const entries = new Map<string, CachedEntry>();
+
+  /** Best-effort disposal of one entry's provider. */
+  function disposeEntry(entry: CachedEntry): void {
+    try {
+      void Promise.resolve(entry.slot.provider.dispose?.()).catch(() => undefined);
+    } catch {
+      // Disposal is best-effort.
+    }
+  }
+
+  /**
+   * Retire an entry that left the map: dispose now when idle, otherwise
+   * defer to the drain of its in-flight calls (see `retired`).
+   */
+  function retireEntry(entry: CachedEntry): void {
+    if (entry.inflight > 0) {
+      entry.retired = true;
+      return;
+    }
+    disposeEntry(entry);
+  }
 
   function getOrLoad(sourceId: string): CachedEntry {
     const existing = entries.get(sourceId);
@@ -34,6 +62,7 @@ export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry
         maxConcurrent: Math.max(1, slot.maxConcurrent),
       },
       inflight: 0,
+      retired: false,
     };
     entries.set(sourceId, entry);
     return entry;
@@ -57,6 +86,10 @@ export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry
         return await fn(entry.slot.provider);
       } finally {
         entry.inflight -= 1;
+        // 0.10.4 T12: an invalidate/dispose that arrived mid-flight retired
+        // this entry — now that the last in-flight call drained, dispose the
+        // old provider (never synchronously under a live call).
+        if (entry.inflight === 0 && entry.retired) disposeEntry(entry);
       }
     },
 
@@ -64,20 +97,12 @@ export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry
       const previous = entries.get(sourceId);
       entries.delete(sourceId);
       if (!previous) return;
-      try {
-        void Promise.resolve(previous.slot.provider.dispose?.()).catch(() => undefined);
-      } catch {
-        // Disposal is best-effort.
-      }
+      retireEntry(previous);
     },
 
     dispose(): void {
       for (const entry of entries.values()) {
-        try {
-          void Promise.resolve(entry.slot.provider.dispose?.()).catch(() => undefined);
-        } catch {
-          // Best-effort.
-        }
+        retireEntry(entry);
       }
       entries.clear();
     },

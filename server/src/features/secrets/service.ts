@@ -58,17 +58,31 @@ export function maskSecretValue(value: string): string {
   if (value.length <= 8) return "••••••••";
 
   const separator = value.indexOf("=");
-  if (separator >= 0) return `${value.slice(0, separator + 1)}••••••••`;
+  // 0.10.4 T12: a "=" in the trailing padding zone is Base64 padding, NOT a
+  // key/value separator — revealing everything up to it disclosed the whole
+  // secret (e.g. a 12-char Base64 value lost 11 of 12 chars). Only treat
+  // "=" as a separator for LONG values (13+ chars) when at least 5 chars
+  // follow it, and CAP the shown prefix so a long pre-"=" run cannot
+  // disclose most of the secret either. Short values (9-12 chars) never
+  // reveal a prefix at all.
+  if (separator >= 0 && value.length > 12 && separator + 5 < value.length) {
+    return `${value.slice(0, Math.min(separator + 1, 8))}••••••••`;
+  }
 
   for (const prefix of KNOWN_PREFIXES) {
     if (value.startsWith(prefix)) return `${prefix}••••••••`;
   }
 
   if (value.startsWith("eyJ")) {
-    return value.length > 10 ? `${value.slice(0, 10)}••••` : "••••••••";
+    // Cap the header reveal: only when the value is long enough that 10
+    // chars are a small fraction of it.
+    return value.length > 14 ? `${value.slice(0, 10)}••••` : "••••••••";
   }
 
-  return `••••••••${value.slice(-4)}`;
+  // Cap the tail reveal for short secrets (9-12 chars): last 2 instead of
+  // last 4, so a short secret never loses a third of its material.
+  const tail = value.length > 12 ? value.slice(-4) : value.slice(-2);
+  return `••••••••${tail}`;
 }
 
 function parseList(raw: string): string[] {
@@ -204,6 +218,16 @@ function stripUriForAgents(raw: string): string {
   // precede the first `/` (or the URI may have no path at all), and leaving
   // either in would leak tokens to every exclave through `secrets.list`.
   const withoutSuffix = raw.split(/[?#]/)[0] ?? raw;
+  // 0.10.4 T12: refuse parser-confusion shapes outright instead of
+  // normalizing them. Without "://" to anchor the scheme, the
+  // authority/userinfo split below never runs — a protocol-relative
+  // "//user:pass@host/path" (or "///", or a backslash-bearing variant)
+  // would reach every exclave with its credentials intact, because the
+  // leading "/" makes the "authority" empty and the userinfo rides along
+  // in the emitted "path". Fail closed: redact the whole URI.
+  if (withoutSuffix.startsWith("/") || withoutSuffix.includes("\\")) {
+    return "<REDACTED>";
+  }
   const schemeEnd = withoutSuffix.indexOf("://");
   const scheme = schemeEnd === -1 ? "" : withoutSuffix.slice(0, schemeEnd + 3);
   const body = schemeEnd === -1 ? withoutSuffix : withoutSuffix.slice(schemeEnd + 3);
