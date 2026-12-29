@@ -853,3 +853,107 @@ describe("resolveBrowserFill — browser mode enforcement (0.10.0 PR 3)", () => 
     expect(res).toEqual({ ok: true, values: { username: "alice", password: SECRET_PASSWORD } });
   });
 });
+
+describe("resolveBrowserFill — abort signal (0.10.0 PR 3)", () => {
+  /**
+   * Pins the fill_aborted boundary behavior: the Hub claim deadline (or an
+   * MCP cancellation) aborts the resolve at every I/O boundary — before the
+   * provider is touched, and after an in-flight reveal returns (the provider
+   * port carries no abort, so the answer is discarded rather than used).
+   */
+
+  test("a pre-aborted signal refuses an external secret before any provider I/O", async () => {
+    const db = createTestDb();
+    insertExternalLogin(db, "abort-ext-login");
+    const controller = new AbortController();
+    controller.abort();
+
+    let registryCalls = 0;
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const spyRegistry: ProviderRegistry = {
+      async withProvider<T>(
+        _sourceId: string,
+        fn: (provider: SecretProvider) => Promise<T>,
+      ): Promise<T> {
+        registryCalls += 1;
+        return fn(mock.provider);
+      },
+      invalidate: () => {},
+      dispose: () => {},
+    };
+
+    const res = await resolveBrowserFill(
+      db,
+      "abort-ext-login",
+      HOST,
+      { registry: spyRegistry },
+      undefined,
+      controller.signal,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("fill_aborted");
+      expect(res.error.message).not.toContain(EXTERNAL_PASSWORD);
+    }
+    expect(registryCalls).toBe(0);
+    expect(mock.calls).toHaveLength(0);
+    db.close();
+  });
+
+  test("a pre-aborted signal refuses a local secret with fill_aborted", async () => {
+    const db = createTestDb();
+    insertLocalLogin(db, "abort-local-login", {
+      username: "alice",
+      password: SECRET_PASSWORD,
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    const res = await resolveBrowserFill(
+      db,
+      "abort-local-login",
+      HOST,
+      {},
+      undefined,
+      controller.signal,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("fill_aborted");
+      expect(res.error.message).not.toContain(SECRET_PASSWORD);
+    }
+    db.close();
+  });
+
+  test("a signal aborted mid-reveal discards the revealed values (fill_aborted)", async () => {
+    const db = createTestDb();
+    insertExternalLogin(db, "abort-mid-login");
+    const controller = new AbortController();
+    // The Hub deadline fires while the provider call is in flight: the port
+    // carries no abort, so the reveal completes — but its answer must be
+    // discarded at the post-reveal boundary, never resolved into a fill.
+    const mock = mockProvider(() => {
+      controller.abort();
+      return okReveal({ username: "alice", password: EXTERNAL_PASSWORD });
+    });
+    const registry = mockRegistry(mock);
+
+    const res = await resolveBrowserFill(
+      db,
+      "abort-mid-login",
+      HOST,
+      { registry },
+      undefined,
+      controller.signal,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("fill_aborted");
+      expect(res.error.message).not.toContain(EXTERNAL_PASSWORD);
+    }
+    // The provider was called (the in-flight call cannot be cancelled) but
+    // its answer was discarded.
+    expect(mock.calls).toHaveLength(1);
+    db.close();
+  });
+});

@@ -1233,10 +1233,11 @@ describe("isSqliteConstraintError — typed SQLiteError classification", () => {
 describe("rest -> browser rename migration (0.10.0 PR 3)", () => {
   /**
    * Builds a pre-PR3 database: the secrets table with the legacy `rest`
-   * column, secret_sources with `default_rest`, and three login secrets —
-   * one external-bound (the alpha-fleet import that browser_fill_secret
-   * already served despite rest = 0), one local with rest = 1, one local
-   * whose operator explicitly set rest = 0.
+   * column, secret_sources with `default_rest`, and four secrets — an
+   * external-bound login (the alpha-fleet import that browser_fill_secret
+   * already served despite rest = 0), an external-bound TEXT item (proves
+   * the backfill's type='login' filter), a local login with rest = 1, and a
+   * local login whose operator explicitly set rest = 0.
    */
   function createPreRenameDatabase(path: string): void {
     const db = new Database(path, { create: true });
@@ -1307,11 +1308,14 @@ describe("rest -> browser rename migration (0.10.0 PR 3)", () => {
         (id, key, type, plain, inject, rest, created_at, updated_at)
       VALUES
         ('sec_ext', 'ext_login', 'login', 0, 1, 0, '2026-01-01', '2026-01-01'),
+        ('sec_ext_text', 'ext_text', 'text', 0, 1, 0, '2026-01-01', '2026-01-01'),
         ('sec_local_on', 'local_on', 'login', 0, 1, 1, '2026-01-01', '2026-01-01'),
         ('sec_local_off', 'local_off', 'login', 0, 1, 0, '2026-01-01', '2026-01-01');
       INSERT INTO secret_bindings
         (secret_id, source_id, external_ref, item_type, created_at, updated_at)
-      VALUES ('sec_ext', 'src_1', 'item-1', 'login', '2026-01-01', '2026-01-01');
+      VALUES
+        ('sec_ext', 'src_1', 'item-1', 'login', '2026-01-01', '2026-01-01'),
+        ('sec_ext_text', 'src_1', 'item-2', 'text', '2026-01-01', '2026-01-01');
     `);
     db.close();
   }
@@ -1330,14 +1334,16 @@ describe("rest -> browser rename migration (0.10.0 PR 3)", () => {
       expect(sourceCols).not.toContain("default_rest");
 
       // The external-bound login (rest was 0) is backfilled to browser = 1 so
-      // the alpha-fleet imports keep filling; the source's default_rest = 1
-      // rides the rename to default_browser = 1.
+      // the alpha-fleet imports keep filling; the external-bound TEXT item
+      // proves the backfill's type='login' filter (it stays 0); the source's
+      // default_rest = 1 rides the rename to default_browser = 1.
       const rows = db.query("SELECT id, browser FROM secrets ORDER BY id").all() as Array<{
         id: string;
         browser: number;
       }>;
       expect(rows).toEqual([
         { id: "sec_ext", browser: 1 },
+        { id: "sec_ext_text", browser: 0 },
         { id: "sec_local_off", browser: 0 },
         { id: "sec_local_on", browser: 1 },
       ]);

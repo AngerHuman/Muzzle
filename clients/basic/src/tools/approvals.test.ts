@@ -517,4 +517,36 @@ describe("browser_fill_secret approval flow (0.10.0 PR 3)", () => {
       } as never),
     ).toThrow("malformed");
   });
+
+  test("readSecretBrowserClaim rejects an unknown status or a malformed challenge (fail closed)", () => {
+    // An unrecognized status must not be forwarded to the agent.
+    expect(() =>
+      readSecretBrowserClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.browser",
+        filled: ["password"],
+        status: "maybe",
+      } as never),
+    ).toThrow("malformed");
+    // A challenge with an unknown kind or a non-boolean detected flag is
+    // rejected instead of being passed through verbatim.
+    expect(() =>
+      readSecretBrowserClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.browser",
+        filled: [],
+        status: "challenge",
+        challenge: { detected: true, kind: "recaptcha" },
+      } as never),
+    ).toThrow("malformed");
+    expect(() =>
+      readSecretBrowserClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.browser",
+        filled: [],
+        status: "challenge",
+        challenge: { detected: "yes", kind: null },
+      } as never),
+    ).toThrow("malformed");
+  });
 });

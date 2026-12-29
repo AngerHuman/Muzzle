@@ -111,6 +111,12 @@ interface FakeServiceState {
   fillCalls: Array<{ sessionId: string; fill: Record<string, unknown> }>;
   urlCalls: number;
   recordCalls: number;
+  closeCalls: Array<{ sessionId: string; reason: string }>;
+  terminated: Array<{ sessionId: string; reason: string }>;
+  /** Test hook: runs inside getCurrentUrl before it answers (e.g. aborts a signal). */
+  onGetCurrentUrl?: () => void;
+  /** Test hook: runs inside fillSecret before it answers (e.g. aborts a signal). */
+  onFillSecret?: () => void;
 }
 
 /** A minimal BrowserService fake with mutable claim-time state. */
@@ -131,13 +137,44 @@ function makeFakeService(state: FakeServiceState): BrowserService {
         ? session
         : undefined,
     touch: () => {},
+    close: async (sessionId: string, reason: string) => {
+      state.closeCalls.push({ sessionId, reason });
+      return false;
+    },
+    markTerminated: (sessionId: string, reason: string) => {
+      state.terminated.push({ sessionId, reason });
+      return true;
+    },
     navigator: {
-      getCurrentUrl: async () => {
+      // Honors the Hub deadline signal like the real NavigatorClient: an
+      // aborted downstream signal fails the call with the structured
+      // "aborted" NavigatorError.
+      getCurrentUrl: async (_sessionId: string, opts: { signal?: AbortSignal } = {}) => {
         state.urlCalls += 1;
+        state.onGetCurrentUrl?.();
+        if (opts.signal?.aborted === true) {
+          throw new NavigatorError(
+            "the Hub op deadline aborted the navigator request",
+            0,
+            "aborted",
+          );
+        }
         return { url: state.liveUrl };
       },
-      fillSecret: async (sessionId: string, fill: Record<string, unknown>) => {
+      fillSecret: async (
+        sessionId: string,
+        fill: Record<string, unknown>,
+        opts: { signal?: AbortSignal } = {},
+      ) => {
         state.fillCalls.push({ sessionId, fill });
+        state.onFillSecret?.();
+        if (opts.signal?.aborted === true) {
+          throw new NavigatorError(
+            "the Hub op deadline aborted the navigator request",
+            0,
+            "aborted",
+          );
+        }
         if (state.fillError) throw state.fillError;
         return { filled: ["password"], status: "filled" };
       },
@@ -158,6 +195,8 @@ function makeState(overrides: Partial<FakeServiceState> = {}): FakeServiceState 
     fillCalls: [],
     urlCalls: 0,
     recordCalls: 0,
+    closeCalls: [],
+    terminated: [],
     ...overrides,
   };
 }
@@ -405,6 +444,9 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
     expect((error.details as Record<string, unknown>).reason).toBe("session_expired");
     expect(rowOf(db, operation.id).status).toBe("failed");
     expect(state.fillCalls).toHaveLength(0);
+    // Parity with the ops layer's requireSession: the expired grant triggers
+    // a best-effort async session close on first touch.
+    expect(state.closeCalls).toEqual([{ sessionId: SESSION_ID, reason: "grant_expired" }]);
     db.close();
   });
 
@@ -562,7 +604,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
     db.close();
   });
 
-  test("an aborted ctx.signal stops the resolve before the provider is touched", async () => {
+  test("a pre-aborted ctx.signal fails the claim at the pre-consume live-URL fetch", async () => {
     const db = createTestDb();
     const { secretId } = insertExternalLogin(db, "vault_login", true);
     const state = makeState();
@@ -578,11 +620,12 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
     controller.abort();
     const error = await claimExpectError(deps, operation.id, controller.signal);
     expect(error.code).toBe("operation_failed");
-    // The abort fired at the resolve boundary: no provider I/O, no fill.
-    // (The consume already happened — post-consume failure, consumed stays.)
+    // The signal-honoring navigator call fails first (pre-consume), so the
+    // row transitions ready → failed and no provider I/O ever happens.
+    expect((error.details as Record<string, unknown>).reason).toBe("session_unverified");
     expect(counter.calls).toBe(0);
     expect(state.fillCalls).toHaveLength(0);
-    expect(rowOf(db, operation.id).status).toBe("consumed");
+    expect(rowOf(db, operation.id).status).toBe("failed");
     db.close();
   });
 
@@ -658,6 +701,141 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
     expect(state.fillCalls[0]?.fill.expectedHost).toBe(HOST);
     expect(getOperationForExclave(db, EXCLAVE, operationId)?.status).toBe("consumed");
     expect(JSON.stringify(result)).not.toContain(SECRET_PASSWORD);
+    db.close();
+  });
+});
+
+describe("secret.browser claim — abort and navigator-failure boundaries (review follow-up)", () => {
+  test("an unreachable navigator at fill time marks the session terminated and stamps only a catalog message", async () => {
+    const db = createTestDb();
+    const secretId = insertLocalLogin(db, "site_login", true);
+    const state = makeState({
+      // A raw transport string that must NEVER reach operations.error_message
+      // or the agent.
+      fillError: new NavigatorError(
+        "navigator unreachable: connect ECONNREFUSED 10.0.0.9:9444",
+        0,
+        "unreachable",
+      ),
+    });
+    const { deps } = makeRig(db, state);
+
+    const operation = createFillOperation(deps, db, secretId, "site_login");
+    approve(deps, operation.id);
+
+    const error = await claimExpectError(deps, operation.id);
+    expect(error.code).toBe("operation_failed");
+    // The session is terminated fail-closed, mirroring the ops layer's failOp.
+    expect(state.terminated).toEqual([{ sessionId: SESSION_ID, reason: "navigator unreachable" }]);
+    // Post-consume: consumed is never reverted, and only the catalog-aligned
+    // message is stamped — the raw transport string appears nowhere.
+    const row = rowOf(db, operation.id);
+    expect(row.status).toBe("consumed");
+    expect(row.error_code).toBe("materialization_failed");
+    expect(row.error_message).toBe("Navigator is unavailable; retry shortly.");
+    expect(row.error_message).not.toContain("ECONNREFUSED");
+    expect(JSON.stringify(error.details)).not.toContain("ECONNREFUSED");
+    expect(state.recordCalls).toBe(0);
+    db.close();
+  });
+
+  test("an abort during the pre-consume live-URL fetch fails the claim pre-consume", async () => {
+    const db = createTestDb();
+    const secretId = insertLocalLogin(db, "site_login", true);
+    const controller = new AbortController();
+    // The Hub deadline fires while the live-URL fetch is in flight.
+    const state = makeState({ onGetCurrentUrl: () => controller.abort() });
+    const { deps } = makeRig(db, state);
+
+    const operation = createFillOperation(deps, db, secretId, "site_login");
+    approve(deps, operation.id);
+
+    const error = await claimExpectError(deps, operation.id, controller.signal);
+    expect(error.code).toBe("operation_failed");
+    expect((error.details as Record<string, unknown>).reason).toBe("session_unverified");
+    expect(rowOf(db, operation.id).status).toBe("failed");
+    expect(state.fillCalls).toHaveLength(0);
+    db.close();
+  });
+
+  test("an abort during the post-consume fillSecret never reverts consumed and stamps a catalog message", async () => {
+    const db = createTestDb();
+    const secretId = insertLocalLogin(db, "site_login", true);
+    const controller = new AbortController();
+    // The Hub deadline fires while the navigator fill is in flight.
+    const state = makeState({ onFillSecret: () => controller.abort() });
+    const { deps } = makeRig(db, state);
+
+    const operation = createFillOperation(deps, db, secretId, "site_login");
+    approve(deps, operation.id);
+
+    const error = await claimExpectError(deps, operation.id, controller.signal);
+    expect(error.code).toBe("operation_failed");
+    const row = rowOf(db, operation.id);
+    expect(row.status).toBe("consumed");
+    // The aborted NavigatorError maps through the catalog, not its raw text.
+    expect(row.error_message).toBe("Navigator request failed.");
+    expect(row.error_message).not.toContain("aborted the navigator request");
+    expect(state.recordCalls).toBe(0);
+    db.close();
+  });
+
+  test("an abort during the provider resolve discards the reveal and keeps consumed", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "vault_login", true);
+    const controller = new AbortController();
+    const state = makeState();
+    const counter = { calls: 0 };
+    // The Hub deadline fires while the provider reveal is in flight.
+    const mock = mockProvider(() => {
+      controller.abort();
+      return okReveal({ username: "alice", password: EXTERNAL_PASSWORD });
+    });
+    const registry = spyRegistry(mock, counter);
+    const { deps } = makeRig(db, state, registry);
+
+    const operation = createFillOperation(deps, db, secretId, "vault_login");
+    approve(deps, operation.id);
+
+    const error = await claimExpectError(deps, operation.id, controller.signal);
+    expect(error.code).toBe("operation_failed");
+    // The reveal ran (one provider call) but its answer was discarded at the
+    // abort boundary; the fill never reached the navigator; consumed stays.
+    expect(counter.calls).toBe(1);
+    expect(state.fillCalls).toHaveLength(0);
+    const row = rowOf(db, operation.id);
+    expect(row.status).toBe("consumed");
+    expect(row.error_message).toBe("Browser fill was aborted before the secret was resolved.");
+    expect(JSON.stringify(error.details)).not.toContain(EXTERNAL_PASSWORD);
+    db.close();
+  });
+
+  test("a session that expires while the provider resolve is pending fails the post-consume re-check", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "vault_login", true);
+    const state = makeState();
+    const counter = { calls: 0 };
+    // The grant expires while the (slow) provider reveal is in flight: the
+    // post-consume session re-check must catch it before any value is sent.
+    const mock = mockProvider(() => {
+      state.grantExpiresAt = Date.now() - 1_000;
+      return okReveal({ username: "alice", password: EXTERNAL_PASSWORD });
+    });
+    const registry = spyRegistry(mock, counter);
+    const { deps } = makeRig(db, state, registry);
+
+    const operation = createFillOperation(deps, db, secretId, "vault_login");
+    approve(deps, operation.id);
+
+    const error = await claimExpectError(deps, operation.id);
+    expect(error.code).toBe("operation_failed");
+    // Post-consume TOCTOU: consumed is never reverted, and the fill never
+    // reached the navigator.
+    const row = rowOf(db, operation.id);
+    expect(row.status).toBe("consumed");
+    expect(row.error_message).toBe("Browser session was terminated during the fill.");
+    expect(state.fillCalls).toHaveLength(0);
+    expect(state.recordCalls).toBe(0);
     db.close();
   });
 });

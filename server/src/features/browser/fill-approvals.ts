@@ -40,9 +40,9 @@ import {
 } from "../operations";
 import { getSecretRow } from "../secrets";
 import { preflightBrowserFill, resolveBrowserFill } from "./fill-policy";
-import type { NavigatorFillSecret } from "./navigator-client";
+import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
 import { urlHost } from "./ops";
-import type { BrowserService, BrowserSession } from "./service";
+import { asBrowserServiceError, type BrowserService, type BrowserSession } from "./service";
 
 /** The parsed `details_json` of a secret.browser operation; `null` means unreadable. */
 interface BrowserFillDetails {
@@ -126,6 +126,10 @@ function claimSession(
     throw operationFailed("Browser session not found.", "session_not_found", ctx);
   }
   if (session.grantExpiresAt <= Date.now()) {
+    // Parity with the ops layer's requireSession: an expired grant terminates
+    // the session on first touch (best-effort async close; the idle sweep
+    // catches it otherwise).
+    void deps.service.close(details.sessionId, "grant_expired").catch(() => {});
     throw operationFailed("Browser session grant expired.", "session_expired", ctx);
   }
   if (session.status !== "active") {
@@ -285,11 +289,27 @@ export function createBrowserFillMaterializer(
         }
       }
 
-      const result = await deps.service.navigator.fillSecret(
-        details.sessionId,
-        fillRequest,
-        ...(ctx.signal !== undefined ? [{ signal: ctx.signal }] : []),
-      );
+      // The navigator call is the last I/O hop. A NavigatorError is mapped
+      // through the single owned catalog (asBrowserServiceError) so raw
+      // transport/navigator strings are NEVER stamped into
+      // operations.error_message or returned to the agent; an unreachable
+      // navigator additionally terminates the session fail-closed, mirroring
+      // the ops layer's failOp.
+      const result = await deps.service.navigator
+        .fillSecret(
+          details.sessionId,
+          fillRequest,
+          ...(ctx.signal !== undefined ? [{ signal: ctx.signal }] : []),
+        )
+        .catch((error: unknown): never => {
+          if (error instanceof NavigatorError) {
+            if (error.code === "unreachable") {
+              deps.service.markTerminated(session.sessionId, "navigator unreachable");
+            }
+            throw new Error(asBrowserServiceError(error).message);
+          }
+          throw error;
+        });
       const recorded = deps.service.recordFillSecret(session, details.secretKey, result.filled);
       if (!recorded.ok) {
         throw new Error(

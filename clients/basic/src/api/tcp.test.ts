@@ -2178,6 +2178,26 @@ describe("browser op result readers (challenge / act state / fill status)", () =
     answerResult(session, { status: "waiting_human", operationId: "op_abc" });
     await expect(pending).rejects.toThrow("malformed result");
   });
+
+  test("browserFillSecret attaches a fresh per-call idempotencyKey (0.10.0 PR 3)", async () => {
+    const { session, api } = apiWithBrowserOps();
+
+    const first = api.browserFillSecret("sess-1", "poc-login");
+    const firstOp = session.lastOp();
+    expect(firstOp.method).toBe("browser.fill_secret");
+    expect(firstOp.idempotencyKey).toMatch(/^fill_[0-9a-f-]{36}$/);
+    answerResult(session, { filled: ["password"], status: "filled" });
+    await expect(first).resolves.toEqual({ filled: ["password"], status: "filled" });
+
+    // A second call carries a DIFFERENT fresh key (never a reused one), so a
+    // safe retry cannot be deduped against an earlier fill.
+    const second = api.browserFillSecret("sess-1", "poc-login");
+    const secondOp = session.lastOp();
+    expect(secondOp.idempotencyKey).toMatch(/^fill_[0-9a-f-]{36}$/);
+    expect(secondOp.idempotencyKey).not.toBe(firstOp.idempotencyKey);
+    answerResult(session, { filled: ["password"], status: "filled" });
+    await expect(second).resolves.toEqual({ filled: ["password"], status: "filled" });
+  });
 });
 
 // ---------------------------------------------------------------------------

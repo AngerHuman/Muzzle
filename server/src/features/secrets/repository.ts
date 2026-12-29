@@ -92,7 +92,8 @@ export interface PolicyCreateInput {
   allowedBins: string[];
   note: string;
   /**
-   * Approval gating for plain/inject access (PR 2). Optional so existing
+   * Approval gating for plain/inject/browser access (PR 2; browser since PR 3).
+   * Optional so existing
    * callers (external-source imports, seeds) keep the default: absent means
    * false, the column default.
    */

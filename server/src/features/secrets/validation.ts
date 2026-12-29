@@ -65,7 +65,7 @@ export interface ValidatedSecretPatch {
   allowedBins?: string[];
   /** Non-secret annotation; an explicit `null` clears it to "". */
   note?: string;
-  /** Route plain/inject access through the operations approval queue (PR 2). */
+  /** Route plain/inject/browser access through the operations approval queue (PR 2; browser since PR 3). */
   requireApproval?: boolean;
 }
 
@@ -253,9 +253,10 @@ class SecretCreateEnvelopeDto extends Validator {
   allowedBins: string[];
 
   /**
-   * Approval gating for plain/inject access (0.10.0 PR 2): when true,
-   * `secrets.get`/`secrets.inject` create a waiting_human operation instead
-   * of revealing synchronously. Absent means false (the column default).
+   * Approval gating for plain/inject/browser access (0.10.0 PR 2; browser
+   * since PR 3): when true, `secrets.get`/`secrets.inject`/browser fill
+   * create a waiting_human operation instead of serving synchronously.
+   * Absent means false (the column default).
    */
   @IsBoolean(REQUIRE_APPROVAL_MESSAGE)
   @Default(false)

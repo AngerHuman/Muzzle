@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS secrets (
   -- is its domain policy (allowed_bins does not apply).
   browser INTEGER NOT NULL DEFAULT 1 CHECK (browser IN (0,1)),
   -- 0.10.0 PR 2: route plain/inject access through the unified operations
-  -- approval queue instead of serving the value synchronously.
+  -- approval queue instead of serving the value synchronously (PR 3 extends
+  -- the gate to browser fill).
   require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1)),
   allowed_domains TEXT NOT NULL DEFAULT '[]',
   allowed_bins TEXT NOT NULL DEFAULT '[]',
@@ -367,7 +368,8 @@ function migrateSecretsTable(db: Database): void {
     db.exec("ALTER TABLE secrets ADD COLUMN note TEXT NOT NULL DEFAULT ''");
   }
   // 0.10.0 PR 2: route plain/inject access through the unified operations
-  // approval queue instead of serving the value synchronously. Default 0
+  // approval queue instead of serving the value synchronously (PR 3 extends
+  // the gate to browser fill). Default 0
   // keeps every existing secret on the sync fast-path.
   if (!names.has("require_approval")) {
     db.exec(

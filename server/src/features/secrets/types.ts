@@ -24,7 +24,7 @@ export interface ValidatedSecretCreate {
   allowedDomains: string[];
   allowedBins: string[];
   note: string;
-  /** Route plain/inject access through the operations approval queue (PR 2). */
+  /** Route plain/inject/browser access through the operations approval queue (PR 2; browser since PR 3). */
   requireApproval: boolean;
 }
 
@@ -138,7 +138,7 @@ export interface SecretPolicyRow {
   plain: number;
   inject: number;
   browser: number;
-  /** 1 routes plain/inject access through the operations approval queue (PR 2). */
+  /** 1 routes plain/inject/browser access through the operations approval queue (PR 2; browser since PR 3). */
   require_approval: number;
   allowed_domains: string;
   allowed_bins: string;
