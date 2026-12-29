@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { cleanup, click, render, submitForm, submitFormAsync, type } from "../../test/render";
 import {
   BOUND_FIELD_ABSENT,
@@ -263,5 +265,36 @@ describe("BoundSecretDialog require approval (PR 4)", () => {
 
     await submitFormAsync(document.body as unknown as HTMLElement);
     expect(submitted[0]?.requireApproval).toBe(true);
+  });
+});
+
+describe("BoundSecretDialog first-render state (PR 4 CI fix)", () => {
+  test("the toggle shows the stored state on the FIRST paint, before any effect", () => {
+    // Same guard as LocalSecretDialog: flushSync commits the render without
+    // running passive effects, so this reads the first paint. The dialog must
+    // initialize from the record by construction, not via a post-mount effect.
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    // Holder object: TS does not track assignments inside the act closure, so
+    // a plain `let` would be narrowed to `null` at the assertion.
+    const observed: { firstPaint: string | null } = { firstPaint: null };
+    act(() => {
+      flushSync(() => {
+        root.render(
+          <BoundSecretDialog
+            open
+            secret={{ ...baseBound, requireApproval: true }}
+            onClose={() => {}}
+            onSubmit={async () => {}}
+          />,
+        );
+      });
+      observed.firstPaint =
+        document.querySelector("#secret-require-approval")?.getAttribute("aria-pressed") ?? null;
+    });
+    expect(observed.firstPaint).toBe("true");
+    act(() => root.unmount());
+    container.remove();
   });
 });

@@ -262,7 +262,9 @@ describe("console approvals browser smoke (production bundle, isolated Hub)", ()
       await dialog.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
       // The shell renders before the detail read lands; wait for loaded
       // content (the note field mounts with the snapshot), not just the shell.
-      await dialog.locator("#approval-note").waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
+      await dialog
+        .locator("#approval-note")
+        .waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
 
       const text = await dialog.textContent();
       // Sanitized metadata only: the key and mode, never the value.
@@ -432,13 +434,30 @@ describe("console approvals browser smoke (production bundle, isolated Hub)", ()
 
       const dialog = page.getByRole("dialog");
       await dialog.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
-      const toggle = dialog.locator(".mode-picker__option", { hasText: "Require approval" });
-      await toggle.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
+      const toggle = dialog.locator("#secret-require-approval");
+      // Wait for the HYDRATED state, not just visibility: the dialog
+      // initializes the toggle from the record on its first render, and this
+      // wait makes the assertion deterministic even if a slower build ever
+      // reintroduces a post-mount sync (PR 4 CI fix).
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#secret-require-approval")?.getAttribute("aria-pressed") ===
+          "true",
+        undefined,
+        { timeout: PAGE_TIMEOUT_MS },
+      );
       // Created with requireApproval: true through the API.
       expect(await toggle.getAttribute("aria-pressed")).toBe("true");
 
       // Turn it off through the UI and save.
       await toggle.click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#secret-require-approval")?.getAttribute("aria-pressed") ===
+          "false",
+        undefined,
+        { timeout: PAGE_TIMEOUT_MS },
+      );
       expect(await toggle.getAttribute("aria-pressed")).toBe("false");
       await dialog.getByRole("button", { name: "Save changes" }).click();
       await dialog.waitFor({ state: "hidden", timeout: PAGE_TIMEOUT_MS });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { apiErrorMessage } from "../api";
 import { Icon } from "../icons";
 import {
@@ -60,45 +60,38 @@ interface Props {
 
 export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const editing = secret !== null;
-  const [key, setKey] = useState("");
-  const [type, setType] = useState<SecretType>("text");
-  const [fields, setFields] = useState<Record<string, string>>({});
-  const [initialFields, setInitialFields] = useState<Record<string, string>>({});
-  const [uris, setUris] = useState("");
-  const [uriMatches, setUriMatches] = useState<Record<string, string>>({});
-  const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, browser: true });
-  const [requireApproval, setRequireApproval] = useState(false);
-  const [domains, setDomains] = useState("");
-  const [bins, setBins] = useState("");
-  const [note, setNote] = useState("");
+  // Every field initializes from the `secret` prop in its useState
+  // initializer. The parent mounts this dialog fresh for each opening, so the
+  // FIRST render already shows the stored record — a post-mount sync effect
+  // would paint one frame of default (or previous-secret) state first, a
+  // visible flicker and a race for automation reading the form (PR 4 CI fix).
+  const [key, setKey] = useState(() => secret?.key ?? "");
+  const [type, setType] = useState<SecretType>(() => secret?.type ?? "text");
+  // On edit only the visible fields can be prefilled; sensitive fields stay
+  // blank and an empty input means "keep the stored value".
+  const [fields, setFields] = useState<Record<string, string>>(() =>
+    editing ? visibleFieldsOf(secret) : {},
+  );
+  // Snapshot of the prefilled fields: erasing one of them later is an
+  // explicit delete (the draft sends null for it).
+  const [initialFields, setInitialFields] = useState<Record<string, string>>(() =>
+    editing ? visibleFieldsOf(secret) : {},
+  );
+  const [uris, setUris] = useState(() => (editing ? urisTextOf(secret) : ""));
+  const [uriMatches, setUriMatches] = useState<Record<string, string>>(() =>
+    editing ? uriMatchesOf(secret) : {},
+  );
+  const [modes, setModes] = useState<SecretModes>(
+    () => secret?.modes ?? { plain: false, inject: true, browser: true },
+  );
+  // Absent on servers that predate the column: reads as false.
+  const [requireApproval, setRequireApproval] = useState(() => secret?.requireApproval ?? false);
+  const [domains, setDomains] = useState(() => scopeText(secret?.allowedDomains ?? []));
+  const [bins, setBins] = useState(() => scopeText(secret?.allowedBins ?? []));
+  const [note, setNote] = useState(() => secret?.note ?? "");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const keyRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-
-    const storedType = secret?.type ?? "text";
-    setKey(secret?.key ?? "");
-    setType(storedType);
-    // On edit only the visible fields can be prefilled; sensitive fields stay
-    // blank and an empty input means "keep the stored value".
-    const prefilled = editing ? visibleFieldsOf(secret ?? null) : {};
-    setFields(prefilled);
-    // Snapshot of the prefilled fields: erasing one of them later is an
-    // explicit delete (the draft sends null for it).
-    setInitialFields(prefilled);
-    setUris(editing ? urisTextOf(secret ?? null) : "");
-    setUriMatches(editing ? uriMatchesOf(secret ?? null) : {});
-    setModes(secret?.modes ?? { plain: false, inject: true, browser: true });
-    // Absent on servers that predate the column: reads as false.
-    setRequireApproval(secret?.requireApproval ?? false);
-    setDomains(scopeText(secret?.allowedDomains ?? []));
-    setBins(scopeText(secret?.allowedBins ?? []));
-    setNote(secret?.note ?? "");
-    setError(null);
-    setSaving(false);
-  }, [open, secret, editing]);
 
   if (!open) return null;
 

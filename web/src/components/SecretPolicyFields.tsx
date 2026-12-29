@@ -131,6 +131,7 @@ export function SecretPolicyFields({
           <span className="field__label">Approval</span>
           <div className="mode-picker">
             <button
+              id="secret-require-approval"
               className={`mode-picker__option ${requireApproval === true ? "is-on" : ""}`}
               type="button"
               aria-pressed={requireApproval === true}

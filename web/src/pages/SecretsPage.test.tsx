@@ -393,6 +393,19 @@ describe("SecretsPage access modes", () => {
     expect(picker).toEqual(legend);
   });
 
+  test("editing a gated secret opens the dialog with the toggle already pressed", async () => {
+    // The dialog mounts fresh per opening and initializes from the record on
+    // its first render — no post-mount sync frame (PR 4 CI fix).
+    stubSecrets([localSecret({ requireApproval: true })]);
+    await renderPage();
+
+    click('button[aria-label="Edit media_api_key"]');
+    await settle();
+
+    const toggle = document.querySelector("#secret-require-approval");
+    expect(toggle?.getAttribute("aria-pressed")).toBe("true");
+  });
+
   test("the form offers the require-approval toggle outside the mode list", async () => {
     stubSecrets([localSecret()]);
     await renderPage();

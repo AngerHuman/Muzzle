@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { cleanup, render, submitForm, submitFormAsync, type } from "../../test/render";
 import { MAX_URIS, type SecretDraft, type SecretRecord } from "../shared/types";
 import { LocalSecretDialog } from "./LocalSecretDialog";
@@ -182,5 +184,46 @@ describe("LocalSecretDialog require approval (PR 4)", () => {
   test("a record without the field (older server) reads as off", () => {
     renderDialog({ secret: existing });
     expect(approvalToggle().getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+describe("LocalSecretDialog first-render state (PR 4 CI fix)", () => {
+  const existing: SecretRecord = {
+    id: "sec_1",
+    key: "media_key",
+    type: "text",
+    maskedFields: { value: "sk-proj-••••••••" },
+    modes: { plain: false, inject: true, browser: true },
+    allowedDomains: [],
+    allowedBins: [],
+    note: "",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    requireApproval: true,
+  };
+
+  test("the toggle shows the stored state on the FIRST paint, before any effect", () => {
+    // flushSync commits the render but NOT passive effects, so reading the DOM
+    // inside the same act batch observes the first paint. The old post-mount
+    // sync effect painted defaults first (aria-pressed="false") and corrected
+    // them after paint — the race CI caught. Initializing from props in the
+    // useState initializer makes the first paint correct by construction.
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    // Holder object: TS does not track assignments inside the act closure, so
+    // a plain `let` would be narrowed to `null` at the assertion.
+    const observed: { firstPaint: string | null } = { firstPaint: null };
+    act(() => {
+      flushSync(() => {
+        root.render(
+          <LocalSecretDialog open secret={existing} onClose={() => {}} onSubmit={async () => {}} />,
+        );
+      });
+      observed.firstPaint =
+        document.querySelector("#secret-require-approval")?.getAttribute("aria-pressed") ?? null;
+    });
+    expect(observed.firstPaint).toBe("true");
+    act(() => root.unmount());
+    container.remove();
   });
 });
