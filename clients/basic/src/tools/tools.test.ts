@@ -149,6 +149,21 @@ class MockApi extends Api {
   waitForReady(): Promise<boolean> {
     return Promise.resolve(true);
   }
+
+  // The secrets-only tools never call the operations plane; the stubs exist
+  // so MockApi stays a valid `Api`.
+  operationGet(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  operationWait(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  operationClaim(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  operationCancel(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
 }
 
 describe("client tools", () => {

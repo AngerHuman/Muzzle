@@ -298,6 +298,8 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     sessionId: () => sessionId,
     isReady: () => state === "ready",
     capabilities: () => [...capabilities],
+    /** 0.10.0 PR 1: feature gating on the Welcome capabilities (e.g. operations.v1). */
+    hasCapability: (capability: string) => capabilities.includes(capability),
     limits: () => ({ ...limits }),
 
     sudoEnabled: () => sudoEnabled,

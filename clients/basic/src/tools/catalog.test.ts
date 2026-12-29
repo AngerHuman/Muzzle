@@ -28,6 +28,12 @@ import {
 import { Tool } from "./index";
 import { InjectInputDto, InjectSecretTool } from "./inject";
 import { ListPagingDto, ListSecretsTool } from "./list";
+import {
+  CancelOperationInputDto,
+  CancelOperationTool,
+  WaitForOperationInputDto,
+  WaitForOperationTool,
+} from "./operations";
 import { GetPlainSecretInputDto, GetPlainSecretTool } from "./plain";
 import {
   CATALOG_TOOL_NAMES,
@@ -48,6 +54,8 @@ const ALL_TOOLS: Tool[] = [
   new InjectSecretTool(stubApi),
   ...BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(stubApi)),
   new SudoExecTool(stubApi, stubExecd),
+  new WaitForOperationTool(stubApi),
+  new CancelOperationTool(stubApi),
 ];
 
 /** Recursively collects every object schema node in an inputSchema. */
@@ -208,6 +216,17 @@ const PARITY: Record<CatalogToolName, ToolParityFixture> = {
     dto: BrowserProfileDeleteInputDto,
     validInputs: [{ profile: "work" }],
   },
+  wait_for_operation: {
+    dto: WaitForOperationInputDto,
+    validInputs: [
+      { operationId: `op_${"a".repeat(48)}` },
+      { operationId: `op_${"0123456789abcdef".repeat(3)}`, timeoutMs: 5000 },
+    ],
+  },
+  cancel_operation: {
+    dto: CancelOperationInputDto,
+    validInputs: [{ operationId: `op_${"a".repeat(48)}` }],
+  },
 };
 
 /**
@@ -238,7 +257,7 @@ const PROBE_UNIVERSE = [
 ];
 
 describe("tool catalog serialization (0.9.7)", () => {
-  test("the catalog is the 16 agent-facing tools", () => {
+  test("the catalog is the 18 agent-facing tools", () => {
     expect(ALL_TOOLS.map((t) => t.name).sort()).toEqual(
       [
         "browser_act",
@@ -253,10 +272,12 @@ describe("tool catalog serialization (0.9.7)", () => {
         "browser_reload",
         "browser_snapshot",
         "browser_screenshot",
+        "cancel_operation",
         "get_plain_secret",
         "inject_secret",
         "list_secrets",
         "sudo_exec",
+        "wait_for_operation",
       ].sort(),
     );
   });
@@ -336,7 +357,7 @@ describe("tool catalog serialization (0.9.7)", () => {
 });
 
 describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
-  test("the registry covers exactly the 16 catalog tools and each tool advertises its entry", () => {
+  test("the registry covers exactly the 18 catalog tools and each tool advertises its entry", () => {
     expect(Object.keys(TOOL_SCHEMA_CONTRACTS).sort()).toEqual([...CATALOG_TOOL_NAMES].sort());
     const byName = new Map(ALL_TOOLS.map((tool) => [tool.name, tool]));
     for (const name of CATALOG_TOOL_NAMES) {

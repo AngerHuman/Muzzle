@@ -6,6 +6,8 @@ import {
   OP_DEADLINE_BROWSER_SCREENSHOT,
   OP_DEADLINE_DEFAULT,
   OP_DEADLINE_MATRIX,
+  OP_DEADLINE_OPERATIONS_CLAIM,
+  OP_DEADLINE_OPERATIONS_WAIT,
   OP_DEADLINE_UPDATE_FETCH,
   opClientDeadlineMs,
   opDeadlineSpec,
@@ -70,6 +72,28 @@ describe("op deadline matrix", () => {
     expect(OP_DEADLINE_UPDATE_FETCH.navigatorMs).toBeUndefined();
   });
 
+  test("operations.wait is 30s client / 25s Hub (bounded long-poll slice)", () => {
+    expect(opClientDeadlineMs("operations.wait")).toBe(30_000);
+    expect(opHubDeadlineMs("operations.wait")).toBe(25_000);
+    expect(OP_DEADLINE_OPERATIONS_WAIT).toEqual({ clientMs: 30_000, hubMs: 25_000 });
+  });
+
+  test("operations.claim is 40s client / 35s Hub, above the browser-op group", () => {
+    expect(opClientDeadlineMs("operations.claim")).toBe(40_000);
+    expect(opHubDeadlineMs("operations.claim")).toBe(35_000);
+    expect(OP_DEADLINE_OPERATIONS_CLAIM).toEqual({ clientMs: 40_000, hubMs: 35_000 });
+    expect(opHubDeadlineMs("operations.claim")).toBeGreaterThanOrEqual(
+      OP_DEADLINE_BROWSER_OP.hubMs,
+    );
+  });
+
+  test("operations.get and operations.cancel take the default group", () => {
+    expect(opClientDeadlineMs("operations.get")).toBe(OP_DEADLINE_DEFAULT.clientMs);
+    expect(opHubDeadlineMs("operations.get")).toBe(OP_DEADLINE_DEFAULT.hubMs);
+    expect(opClientDeadlineMs("operations.cancel")).toBe(OP_DEADLINE_DEFAULT.clientMs);
+    expect(opHubDeadlineMs("operations.cancel")).toBe(OP_DEADLINE_DEFAULT.hubMs);
+  });
+
   test("unlisted methods take the 10s client / 9s Hub default", () => {
     expect(opClientDeadlineMs("secrets.list")).toBe(OP_DEADLINE_DEFAULT.clientMs);
     expect(opClientDeadlineMs("secrets.list")).toBe(10_000);
@@ -99,6 +123,8 @@ describe("isRetryableOp", () => {
       "browser.downloads",
       "browser.profiles.list",
       "browser.close",
+      "operations.get",
+      "operations.wait",
     ]) {
       expect(isRetryableOp(method)).toBe(true);
     }
@@ -116,6 +142,8 @@ describe("isRetryableOp", () => {
       "browser.act",
       "browser.fill_secret",
       "browser.profile.delete",
+      "operations.claim",
+      "operations.cancel",
     ]) {
       expect(isRetryableOp(method)).toBe(false);
     }
@@ -140,6 +168,8 @@ describe("isRetryableOp", () => {
       "browser.downloads",
       "browser.profiles.list",
       "browser.close",
+      "operations.get",
+      "operations.wait",
     ] as const;
     for (const method of retryable) {
       expect(OPS_METHOD_NAMES).toContain(method);

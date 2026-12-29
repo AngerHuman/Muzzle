@@ -216,6 +216,10 @@ describe("compiled binary against a separate server process", () => {
         "browser_profiles_list",
         "browser_profile_delete",
         "browser_reload",
+        // 0.10.0 PR 1: the unified-operations tools, statically listed like
+        // the secrets tools (a Hub without operations.* rejects the calls).
+        "wait_for_operation",
+        "cancel_operation",
         // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();
@@ -527,6 +531,10 @@ describe("compiled binary against a separate server process", () => {
         "browser_profiles_list",
         "browser_profile_delete",
         "browser_reload",
+        // 0.10.0 PR 1: the unified-operations tools, statically listed like
+        // the secrets tools (a Hub without operations.* rejects the calls).
+        "wait_for_operation",
+        "cancel_operation",
         // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();

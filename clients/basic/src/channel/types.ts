@@ -139,6 +139,12 @@ export interface ExclaveSession {
   isReady(): boolean;
   /** Methods advertised by `welcome.capabilities`; empty before the first one. */
   capabilities(): string[];
+  /**
+   * 0.10.0 PR 1: whether the Hub advertised one capability token in
+   * `welcome.capabilities` (e.g. `operations.v1`). False before the first
+   * welcome — fail-closed feature gating for handlers and tools.
+   */
+  hasCapability(capability: string): boolean;
   /** Limits from the last `welcome`, or the server defaults before one arrives. */
   limits(): ExclaveLimits;
   /** `Ready.sudoEnabled` of the live tunnel; false before READY and after a drop. */

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import type { AdminEvent } from "@muzzle/protocol";
+import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
 import { SPKI_PIN_RE } from "@muzzle/protocol/wire-shapes";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
@@ -51,6 +52,14 @@ import {
   type SocketData,
 } from "./features/hub";
 import { pruneOpLogs, registerLogRoutes } from "./features/logs";
+import {
+  createOperationsOpsHandler,
+  expireDueOperations,
+  type OperationsServiceDeps,
+  pruneOperations,
+  revokeExclaveOperations,
+  WaiterHub,
+} from "./features/operations";
 import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import {
@@ -92,6 +101,8 @@ export interface MuzzleServer {
   exclaveTcpPort: number;
   /** The exclave TCP transport; exposes `capRefusals` for tests. */
   exclaveTransport: ExclaveTcpTransport;
+  /** The operations service deps (waiter hub included); exposed for tests. */
+  operations: OperationsServiceDeps;
   /** POC navigator handles; null when the feature is disabled. Exposed for tests. */
   browserService: BrowserService | null;
   server: Bun.Server<SocketData>;
@@ -160,6 +171,7 @@ interface ServerHandle {
   stopPairingBanner: () => void;
   stopLogPrune: () => void;
   stopSudoExpiry: () => void;
+  stopOperationsExpiry: () => void;
   stopSources: () => void;
   browserService: BrowserService | null;
 }
@@ -194,6 +206,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   // the database that closes below. (The coordinator's own `stopped` flag is
   // the backstop; this ordering keeps the drain from re-arming at all.)
   handle.stopSudoExpiry();
+  handle.stopOperationsExpiry();
   handle.hub.shutdown();
   try {
     await handle.server.stop(true);
@@ -441,6 +454,15 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     });
   }
   const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
+  // 0.10.0 PR 1: the unified operations plane. The waiter hub is in-process
+  // only (a Hub restart drops waiters; active rows follow their normal
+  // expires_at — no boot sweep, no hub_restarted status). No production
+  // materializer is registered in PR 1: a ready operation of an unregistered
+  // kind fails closed at claim (operation_unsupported) without being consumed;
+  // PR 2/3 adapters register theirs through OperationMaterializerRegistry.
+  const operationsHub = new WaiterHub();
+  const operationsDeps: OperationsServiceDeps = { db, config, hub: operationsHub };
+  const operationsOps = createOperationsOpsHandler(operationsDeps);
   // Forced termination of browser sessions on browser-relevant policy or
   // credential changes (secret/source/binding edits, exclave revoke/delete/
   // credential rotation), plus the Phase 1 persistent-profile cascade (the
@@ -470,7 +492,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
       );
     }
   };
-  const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps], config);
+  const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps, operationsOps], config);
   hub = new Hub(db, config);
   exclaveTransport = new ExclaveTcpTransport({
     auth,
@@ -600,6 +622,21 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   sudoExpiry.arm();
 
   const stopPairingBanner = startPairingBanner(pairing, server.port ?? config.port);
+  // The operations expiry sweeper (0.10.0 PR 1): every 15 s, active rows past
+  // their expires_at become expired and their waiters wake. unref()'d so it
+  // never keeps the process alive, and stopped cleanly on shutdown (below).
+  const operationsExpiryTimer = setInterval(() => {
+    try {
+      expireDueOperations(operationsDeps);
+    } catch (error) {
+      console.warn(
+        `[muzzle-server] operations expiry sweep failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }, OPERATION_LIMITS.sweeperIntervalMs);
+  operationsExpiryTimer.unref?.();
   const logPruneTimer = setInterval(
     () => {
       pruneOpLogs(db);
@@ -608,6 +645,14 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
       if (prunedSudoRequests > 0) {
         console.log(
           `[muzzle-server] pruned ${prunedSudoRequests} sudo request row(s) past the retention window`,
+        );
+      }
+      // 0.10.0 PR 1: the operations retention prune — TERMINAL rows only,
+      // active rows are never pruned (they expire through their own TTL).
+      const prunedOperations = pruneOperations(operationsDeps);
+      if (prunedOperations > 0) {
+        console.log(
+          `[muzzle-server] pruned ${prunedOperations} terminal operation row(s) past the retention window`,
         );
       }
     },
@@ -628,7 +673,36 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     sourceCredentialNames: () => listCredentialRefs(db),
     // The 4403 cascade: a soft revoke closes the sudo gate and scrubs the
     // exclave's grants. Injected here — exclaves never imports sudo.
-    onRevoked: (id) => onExclaveRevoked(sudoDeps, id),
+    // 0.10.0 PR 1: the same revoke cancels the exclave's active operations
+    // (status revoked) in one transaction and wakes their waiters after the
+    // commit. Legacy sudo revocation behavior is unchanged.
+    onRevoked: (id) => {
+      onExclaveRevoked(sudoDeps, id);
+      try {
+        revokeExclaveOperations(operationsDeps, id);
+      } catch (error) {
+        // The cascade must never take the revoke route down with it (F52).
+        console.warn(
+          `[muzzle-server] operations revocation cascade failed for exclave "${id}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    },
+    // 0.10.0 PR 1: a hard delete revokes the exclave's active operations too
+    // (the rows carry no FK and outlive the exclave). Operations only — the
+    // legacy sudo cascade stays on the soft-revoke path.
+    onDeleted: (id) => {
+      try {
+        revokeExclaveOperations(operationsDeps, id);
+      } catch (error) {
+        console.warn(
+          `[muzzle-server] operations delete cascade failed for exclave "${id}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    },
     // Revoke/delete/credential-rotation terminate the exclave's browser
     // sessions (the route names the scope; fleet updates use global scope).
     onBrowserPolicyChanged: terminateBrowserSessions,
@@ -702,6 +776,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     serverCertificate,
     exclaveTcpPort,
     exclaveTransport,
+    operations: operationsDeps,
     browserService,
     server,
     stop: () =>
@@ -714,6 +789,13 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
           stopSudoExpiry: () => sudoExpiry.stop(),
+          stopOperationsExpiry: () => {
+            clearInterval(operationsExpiryTimer);
+            // Hub shutdown drops the in-memory waiters (they resolve with a
+            // benign wake); the rows themselves are untouched and follow
+            // their normal TTL on the next boot.
+            operationsHub.dropAll();
+          },
           stopSources: () => {
             sourceSync.stop();
             providers.dispose();

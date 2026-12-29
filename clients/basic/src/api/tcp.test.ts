@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EgressGrantDto } from "@muzzle/protocol/egress-dto";
+import type { OperationSnapshot } from "@muzzle/protocol/operations";
 import type {
   SudoReportParams,
   SudoRequestParams,
@@ -31,7 +32,7 @@ import type {
   ExclaveSessionState,
   ExclaveSessionStateChange,
 } from "../exclave/session";
-import { ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
+import { ApiOpError, ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
 import { EGRESS_IDENTITY_OPEN_WAIT_MS, isRetryableOp, TcpApi } from "./tcp";
 
 /**
@@ -103,6 +104,9 @@ class FakeExclaveSession implements ExclaveSession {
   }
   capabilities(): string[] {
     return this.advertisedCapabilities;
+  }
+  hasCapability(capability: string): boolean {
+    return this.advertisedCapabilities.includes(capability);
   }
   limits(): ExclaveLimits {
     return this.advertisedLimits;
@@ -3696,3 +3700,158 @@ async function waitForOps(session: FakeExclaveSession, count: number): Promise<v
     await Bun.sleep(5);
   }
 }
+
+describe("TcpApi operations plane (0.10.0 PR 1)", () => {
+  const OPERATION_ID = `op_${"0123456789abcdef".repeat(3)}`;
+  const SNAPSHOT: OperationSnapshot = {
+    operationId: OPERATION_ID,
+    kind: "sudo.exec",
+    status: "waiting_human",
+    requiresApproval: true,
+    summary: "Run cat as root",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    expiresAt: "2026-01-01T00:05:00.000Z",
+  };
+
+  function makeOperationsApi(): { session: FakeExclaveSession; api: TcpApi } {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [
+      ...session.advertisedCapabilities,
+      "operations.get",
+      "operations.wait",
+      "operations.claim",
+      "operations.cancel",
+      "operations.v1",
+    ];
+    return { session, api: new TcpApi(CONFIG, session) };
+  }
+
+  test("operationGet sends operations.get and parses the structured snapshot", async () => {
+    const { session, api } = makeOperationsApi();
+    const pending = api.operationGet(OPERATION_ID);
+    const op = session.lastOp();
+    expect(op.method).toBe("operations.get");
+    expect(op.params).toEqual({ operationId: OPERATION_ID });
+
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: SNAPSHOT }));
+    expect(await pending).toEqual(SNAPSHOT);
+  });
+
+  test("operationWait forwards waitMs and parses the snapshot", async () => {
+    const { session, api } = makeOperationsApi();
+    const pending = api.operationWait(OPERATION_ID, 5000);
+    const op = session.lastOp();
+    expect(op.method).toBe("operations.wait");
+    expect(op.params).toEqual({ operationId: OPERATION_ID, waitMs: 5000 });
+
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: SNAPSHOT }));
+    expect(await pending).toEqual(SNAPSHOT);
+  });
+
+  test("operationWait omits waitMs when absent", async () => {
+    const { session, api } = makeOperationsApi();
+    const pending = api.operationWait(OPERATION_ID);
+    const op = session.lastOp();
+    expect(op.params).toEqual({ operationId: OPERATION_ID });
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: SNAPSHOT }));
+    await pending;
+  });
+
+  test("operationClaim sends operations.claim and parses the claim result", async () => {
+    const { session, api } = makeOperationsApi();
+    const claimResult = {
+      operationId: OPERATION_ID,
+      kind: "sudo.exec",
+      requestId: OPERATION_ID,
+      grant: { payloadB64: "p", sigB64: "s" },
+      timeoutMs: 30_000,
+      grantExpiresAt: "2026-01-01T00:01:00.000Z",
+    };
+    const pending = api.operationClaim(OPERATION_ID);
+    const op = session.lastOp();
+    expect(op.method).toBe("operations.claim");
+    expect(op.params).toEqual({ operationId: OPERATION_ID });
+
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: claimResult }));
+    expect(await pending).toEqual(claimResult);
+  });
+
+  test("operationCancel sends operations.cancel and parses the snapshot", async () => {
+    const { session, api } = makeOperationsApi();
+    const pending = api.operationCancel(OPERATION_ID);
+    const op = session.lastOp();
+    expect(op.method).toBe("operations.cancel");
+    expect(op.params).toEqual({ operationId: OPERATION_ID });
+
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { ...SNAPSHOT, status: "cancelled" },
+      }),
+    );
+    expect((await pending).status).toBe("cancelled");
+  });
+
+  test("a malformed snapshot result is rejected", async () => {
+    const { session, api } = makeOperationsApi();
+    const pending = api.operationGet(OPERATION_ID);
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({ opId: op.opId, durationMs: 1, result: { operationId: 42 } }),
+    );
+    await expect(pending).rejects.toThrow("muzzle: operations.get returned a malformed result");
+  });
+
+  test("a server without operations.* refuses the call locally", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+    await expect(api.operationGet(OPERATION_ID)).rejects.toBeInstanceOf(ApiUnsupportedMethodError);
+    expect(session.sentOps).toHaveLength(0);
+  });
+
+  test("an error frame answers ApiOpError carrying the machine code and details", async () => {
+    const { session, api } = makeOperationsApi();
+    const pending = api.operationClaim(OPERATION_ID);
+    const op = session.lastOp();
+    session.emitAnswer(
+      ErrorMessage.build({
+        opId: op.opId,
+        code: "operation_already_consumed",
+        message: "Operation was already consumed.",
+        retryable: false,
+        details: { operationId: OPERATION_ID, status: "consumed" },
+      }),
+    );
+
+    // The rendered message is unchanged (message-based assertions keep working).
+    await expect(pending).rejects.toThrow(
+      "muzzle: operation_already_consumed: Operation was already consumed.",
+    );
+    // The typed error carries the machine code and the frame details.
+    const rejection = api.operationClaim(OPERATION_ID);
+    const second = session.lastOp();
+    session.emitAnswer(
+      ErrorMessage.build({
+        opId: second.opId,
+        code: "operation_already_consumed",
+        message: "Operation was already consumed.",
+        retryable: false,
+        details: { operationId: OPERATION_ID, status: "consumed" },
+      }),
+    );
+    const error = await rejection.catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiOpError);
+    const opError = error as ApiOpError;
+    expect(opError.code).toBe("operation_already_consumed");
+    expect(opError.details).toEqual({ operationId: OPERATION_ID, status: "consumed" });
+  });
+
+  test("hasCapability reflects the advertised welcome capabilities", () => {
+    const { session } = makeOperationsApi();
+    expect(session.hasCapability("operations.v1")).toBe(true);
+    expect(session.hasCapability("operations.get")).toBe(true);
+    expect(session.hasCapability("browser.open")).toBe(false);
+  });
+});

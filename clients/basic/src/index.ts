@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy";
+import { OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
 import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS } from "@muzzle/tunnel";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
@@ -25,6 +26,7 @@ import { Tool } from "./tools";
 import { BROWSER_TOOLS } from "./tools/browser";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
+import { CancelOperationTool, WaitForOperationTool } from "./tools/operations";
 import { GetPlainSecretTool } from "./tools/plain";
 import { SudoExecTool } from "./tools/sudo";
 import {
@@ -178,15 +180,16 @@ function getState() {
     // the browser tools are statically listed and fail closed against a Hub
     // without browser.*, and a Hub that sees the capability answers
     // browser.screenshot with an artifact descriptor the client fetches over
-    // the direct :9444 media path via its EgressManager.
-    let helloCapabilities: string[] = [];
+    // the direct :9444 media path via its EgressManager. 0.10.0 PR 1:
+    // `operations.v1` is always advertised — the operations tools are
+    // statically listed and fail closed against a Hub without them.
+    const helloCapabilities: string[] = [OPERATIONS_CAPABILITY];
     try {
       egressOptionsFromEnv();
-      helloCapabilities = [BROWSER_DIRECT_MEDIA_CAPABILITY];
+      helloCapabilities.push(BROWSER_DIRECT_MEDIA_CAPABILITY);
     } catch {
-      // Egress misconfigured: advertise nothing — the TcpApi constructor
-      // below fails loudly on the same env anyway.
-      helloCapabilities = [];
+      // Egress misconfigured: advertise nothing browser-related — the TcpApi
+      // constructor below fails loudly on the same env anyway.
     }
     // 0.9.13: an optional MUZZLE_TRAFFIC_TAG marks harness/test traffic so the
     // Hub tags its ops_log rows (traffic_tag) without overloading source_id;
@@ -256,6 +259,13 @@ function getState() {
       // browser.* capabilities rejects the calls locally; a disabled feature
       // answers browser_disabled. Fail-closed.
       ...BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(api)),
+      // 0.10.0 PR 1: the unified-operations tools, statically listed like the
+      // secrets tools; a Hub without operations.* rejects the calls locally.
+      // No production continuation is registered in PR 1 — a ready operation
+      // fails closed at wait_for_operation without being claimed (PR 2/3
+      // adapters register theirs through OperationContinuationRegistry).
+      new WaitForOperationTool(api),
+      new CancelOperationTool(api),
     ];
     // Linux-only: every other platform has no executor socket, so the tool
     // is absent from `tools/list` entirely and the catalog stays static.

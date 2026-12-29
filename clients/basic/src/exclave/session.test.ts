@@ -1236,6 +1236,19 @@ describe("TcpApi over the exclave session", () => {
     expect(hub.ops()).toHaveLength(0);
   });
 
+  test("hasCapability reads the welcome capabilities (0.10.0 PR 1 feature gating)", async () => {
+    const hub = startFakeHub({ capabilities: ["secrets.list", "operations.v1"] });
+    const { session } = createApi(hub);
+    // Fail-closed before the welcome arrives.
+    expect(session.hasCapability("operations.v1")).toBe(false);
+    await waitFor(() => session.isReady());
+
+    expect(session.hasCapability("operations.v1")).toBe(true);
+    expect(session.hasCapability("secrets.list")).toBe(true);
+    expect(session.hasCapability("secrets.get")).toBe(false);
+    expect(session.hasCapability("browser.open")).toBe(false);
+  });
+
   test("an error frame without a code is malformed_response", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);

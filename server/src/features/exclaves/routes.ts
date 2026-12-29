@@ -68,6 +68,15 @@ export interface ExclaveRouteDeps {
    */
   onRevoked?: (exclaveId: string) => void;
   /**
+   * Cascade hook after a successful hard delete: the operations feature
+   * revokes the deleted exclave's active operations here (the rows carry no
+   * foreign key, so the delete route must cascade explicitly, like the soft
+   * revoke does). Injected by the composition root; fail-open, never thrown
+   * into the request path. Deliberately separate from `onRevoked` so the
+   * legacy sudo cascade behavior is unchanged by a hard delete.
+   */
+  onDeleted?: (exclaveId: string) => void;
+  /**
    * Called after a browser-relevant credential change for this exclave
    * (revoke, hard delete, self-update/rollback — each mints or reinstates
    * different client credentials). The composition root force-terminates the
@@ -372,6 +381,18 @@ async function deleteExclave(id: string, deps: ExclaveRouteDeps): Promise<void> 
   deps.runtime.evictExclave(id);
   if (!deleteExclaveRow(deps.db, id)) throw new HttpError(404, "Exclave not found.");
   deps.runtime.exclaveDeleted(id);
+  // 0.10.0 PR 1: the operations cascade — the deleted exclave's active
+  // operations are revoked (rows outlive the exclave by design, like
+  // ops_log). Same fail-open pattern as the revoke cascade: logged, never
+  // thrown into the request path.
+  try {
+    deps.onDeleted?.(id);
+  } catch (error) {
+    console.warn(
+      `[exclaves] operations cascade failed for deleted exclave "${id}": ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
   // The row (and with it the client credential) is gone — terminate this
   // exclave's browser sessions so none keep running under a deleted identity.
   await deps.onBrowserPolicyChanged?.({ exclaveId: id }, "exclave deleted");

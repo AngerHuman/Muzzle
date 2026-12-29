@@ -267,6 +267,55 @@ CREATE INDEX IF NOT EXISTS idx_sudo_requests_grant_exp
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sudo_requests_idempotency
   ON sudo_requests(exclave_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
+-- 0.10.0 PR 1: the unified async-operations table (docs/design/operations.md).
+-- The single source of truth for an operation's lifecycle and human decision;
+-- capability adapters (sudo, secrets, browser — PR 2/3) project onto it
+-- through the operations service, never through their own approval tables.
+-- kind carries only CHECK (length(kind) > 0): the allowed enum is validated
+-- at the DTO surfaces (@muzzle/protocol/operations OPERATION_KINDS), so a new
+-- kind is a list extension, never a table rebuild. exclave_id deliberately
+-- has no foreign key (like ops_log): the audit must outlive a hard-deleted
+-- exclave, and the revoke route cancels the exclave's active rows explicitly.
+-- NO secrets, grants or revealed values ever live here: details_json is
+-- sanitized non-secret metadata only.
+CREATE TABLE IF NOT EXISTS operations (
+  id TEXT PRIMARY KEY,
+  exclave_id TEXT NOT NULL,
+  session_id TEXT,
+  kind TEXT NOT NULL CHECK (length(kind) > 0),
+  requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (requires_approval IN (0,1)),
+  idempotency_key TEXT,
+  request_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','waiting_human','ready','consumed','denied','expired','cancelled','revoked','failed')),
+  summary TEXT NOT NULL,
+  details_json TEXT NOT NULL DEFAULT '{}',
+  policy_meta_json TEXT,
+  decision_actor TEXT,
+  decision_note TEXT,
+  decided_at TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  expires_at TEXT,
+  consumed_at TEXT
+);
+-- The approval queue: pending human decisions, oldest first.
+CREATE INDEX IF NOT EXISTS idx_operations_queue
+  ON operations(status, created_at DESC) WHERE requires_approval = 1;
+CREATE INDEX IF NOT EXISTS idx_operations_exclave ON operations(exclave_id, created_at DESC);
+-- Newest-first listing and the retention prune both lead with created_at;
+-- the id tiebreaks a shared millisecond exactly like the keyset cursor.
+CREATE INDEX IF NOT EXISTS idx_operations_created ON operations(created_at DESC, id DESC);
+-- The expiry sweeper and lazy expiry lead with the status filter.
+CREATE INDEX IF NOT EXISTS idx_operations_expiry
+  ON operations(expires_at) WHERE status IN ('pending','waiting_human','ready');
+-- The PERMANENT idempotency guard (not partial active-only): a delayed retry
+-- after consumed/denied must never create a second operation. The key is
+-- freed only by the 30-day terminal retention prune.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_idem
+  ON operations(exclave_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
 -- Phase 1 persistent browser profiles (docs/design/navigator.md). Hub-side
 -- METADATA ONLY: the profile bytes (cookies, storage) live on the navigator's
 -- dedicated volume, never here. exclave_id deliberately has no foreign key
@@ -774,14 +823,14 @@ export function isSqliteConstraintError(
  * ops_log` hazard, documented in e2e/db-downgrade.e2e.ts), so the open is
  * refused before anything writes.
  *
- * Releases up to v0.9.13 never read or wrote `user_version` — their schema
- * code is byte-identical to the pre-guard tree — so an old binary cannot emit
- * this refusal itself; the guard protects every database opened by THIS and
- * later builds, while the actual old-binary compatibility path stays covered
- * by the v0.9.13 tests in e2e/db-downgrade.e2e.ts (the old binary ignores
- * the stamp, so its runs still leave the file byte-identical).
+ * Version history: 1 = the pre-operations schema (every release up to
+ * v0.9.22); 2 = 0.10.0 PR 1, the unified `operations` table. Releases up to
+ * v0.9.13 never read or wrote `user_version`; v0.9.21+ enforces this guard,
+ * which is why e2e/db-downgrade.e2e.ts pins OLD_TAG to v0.9.21 — the old
+ * binary refuses a version-2 database with the stable message below, leaving
+ * the file byte-identical.
  */
-export const DB_SCHEMA_VERSION = 1;
+export const DB_SCHEMA_VERSION = 2;
 
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
@@ -817,7 +866,11 @@ export function openDatabase(path: string): Database {
   migrateSecretsTable(db);
   migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);
-  db.exec("INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '1');");
+  // OR REPLACE (not OR IGNORE): a v1 -> v2 upgrade must UPDATE the stamped
+  // version, not keep the stale '1' next to a version-2 user_version.
+  db.exec(
+    `INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '${DB_SCHEMA_VERSION}');`,
+  );
   // Stamp databases this build migrated up (or created fresh) so a future
   // binary can refuse a downgrade instead of guessing from column shape.
   if (currentVersion < DB_SCHEMA_VERSION) {
