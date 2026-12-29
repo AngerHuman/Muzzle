@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## [0.10.0](https://github.com/AngerHuman/Muzzle/compare/v0.9.22...v0.10.0) (2026-12-29)
+
+
+### Features
+
+* **approvals:** unify sudo_requests into operations and add capability approvals ([6f19dc0](https://github.com/AngerHuman/Muzzle/commit/6f19dc01d44a986bfbc33b8773c85d2164af4b7d))
+* **approvals:** unify sudo_requests into operations and add capability approvals ([6bbd115](https://github.com/AngerHuman/Muzzle/commit/6bbd115426acf1770604402686b00a7dcbf17daf))
+* **browser:** gate browser_fill_secret with capability approvals ([f86d5eb](https://github.com/AngerHuman/Muzzle/commit/f86d5eb04cbf0b5be0bedea6223e2f923ccc5659))
+* **browser:** rename rest mode to browser and gate browser_fill_secret with approvals ([0924b57](https://github.com/AngerHuman/Muzzle/commit/0924b57e4c2cfb769b2b4cd13375224142ceee4e))
+* **browser:** rename rest secret mode to browser ([500b66a](https://github.com/AngerHuman/Muzzle/commit/500b66afa14e748ac95f41506a03b6a529a6a395))
+* **ops:** add unified operations table, wire ops, and MCP wait/cancel tools ([5b3342f](https://github.com/AngerHuman/Muzzle/commit/5b3342fd30a7b4984a2cf0728489f610e84aecfa))
+* **ops:** add unified operations table, wire ops, and MCP wait/cancel tools ([1688d1c](https://github.com/AngerHuman/Muzzle/commit/1688d1cb1284f3b038d869eff5989173a6499cca))
+* **web:** add approval queue, live notifications, and policy toggles ([9d4dce7](https://github.com/AngerHuman/Muzzle/commit/9d4dce72d56c6fb0e7b968172e9ed367fe528e1c))
+* **web:** add approval queue, live notifications, and policy toggles ([213092f](https://github.com/AngerHuman/Muzzle/commit/213092f47cecd290941315a94cb9f08f739f27ca))
+
+
+### Bug Fixes
+
+* **approvals:** apply PR2 review blockers and should-fix items ([d2b99ca](https://github.com/AngerHuman/Muzzle/commit/d2b99cadc4dd25869a8f2a51994d7fc7c64a0ef3))
+* **browser:** apply PR3 review should-fix items and nits ([b551a5c](https://github.com/AngerHuman/Muzzle/commit/b551a5c8f6c563d5add3bc1db178620e992bfb06))
+* **ops:** apply PR1 review should-fix items and close test gaps ([e2c5520](https://github.com/AngerHuman/Muzzle/commit/e2c5520af6f3f34810c8abee6d21782f5d16174c))
+* **web:** apply PR4 review should-fix items and nits ([a83336f](https://github.com/AngerHuman/Muzzle/commit/a83336fec8a66865dc636af9b9ee3b4099424bbf))
+* **web:** initialize secret dialogs from props on first render; format E2E ([0893bc2](https://github.com/AngerHuman/Muzzle/commit/0893bc2ccb2c8a7af8882d4636214d50b786497f))
+
 ## [0.9.22](https://github.com/AngerHuman/Muzzle/compare/v0.9.21...v0.9.22) (2026-12-28)
 
 
