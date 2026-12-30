@@ -893,7 +893,11 @@ export class SessionService {
             store.discardStaging(sessionId);
           } else {
             try {
-              store.commit(session.profileId, sessionId, {
+              // 0.10.9 (T31): commit is async — it accounts the staged tree
+              // and the rest of the store with a bounded, event-loop-yielding
+              // walk and fails closed (profile_storage_quota_exceeded) before
+              // any rename when a byte/inode quota would be exceeded.
+              await store.commit(session.profileId, sessionId, {
                 browserVersion: store.browserVersion,
                 fingerprint: session.profileFingerprint ?? {},
                 // 0.9.18: freeze the session's EFFECTIVE egress identity

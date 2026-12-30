@@ -1,10 +1,10 @@
 import { ArtifactStore } from "./artifact-store";
 import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
-import { envControlHost, envControlToken, envOptionalPath, envPort } from "./env";
+import { envControlHost, envControlToken, envOptionalPath, envPort, envQuota } from "./env";
 import { resolveNavigatorKnobEnv } from "./env-knobs";
 import { startPidsGauge } from "./pids-gauge";
-import { ProfileStore } from "./profile-store";
+import { DEFAULT_PROFILE_STORE_QUOTAS, ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
 import { CAMOUCAT_ENTRY, logLine } from "./sessions";
 
@@ -39,6 +39,16 @@ import { CAMOUCAT_ENTRY, logLine } from "./sessions";
  *   NAVIGATOR_BROWSER_VERSION          browser version stamped into saved
  *                                     profiles' meta.json (set by the
  *                                     entrypoint from the build's version.json)
+ *   NAVIGATOR_PROFILE_QUOTA_BYTES / NAVIGATOR_PROFILE_QUOTA_INODES
+ *                                     per-profile byte/inode caps enforced at
+ *                                     commit (0.10.9 T31; defaults 512 MiB /
+ *                                     65536 entries; 0 disables)
+ *   NAVIGATOR_PROFILES_QUOTA_BYTES / NAVIGATOR_PROFILES_QUOTA_INODES
+ *                                     store-wide byte/inode caps (defaults
+ *                                     8 GiB / 1048576 entries; 0 disables)
+ *   NAVIGATOR_PROFILE_STAGING_TTL_SECONDS
+ *                                     orphan staging/commit-temp reclamation
+ *                                     TTL (default 3600; 0 disables)
  *
  * Fail-closed: the navigator REFUSES to start without both TLS key and
  * cert unless NAVIGATOR_ALLOW_INSECURE_HTTP=1 is explicitly set — and that
@@ -172,7 +182,38 @@ const browserVersion = envOptionalPath(process.env.NAVIGATOR_BROWSER_VERSION) ??
 let profileStore: ProfileStore | null = null;
 if (profilesDir !== undefined) {
   try {
-    const store = new ProfileStore({ rootDir: profilesDir, browserVersion, log: logLine });
+    // 0.10.9 (T31) quotas: env-resolved through the @muzzle/validator DTOs in
+    // ./env (absent/blank/junk reads as the ProfileStore default — a
+    // malformed value never disables a cap; explicit "0" is the documented
+    // opt-out). The TTL knob is seconds in the env, ms in the store.
+    const store = new ProfileStore({
+      rootDir: profilesDir,
+      browserVersion,
+      log: logLine,
+      quotas: {
+        profileBytes: envQuota(
+          process.env.NAVIGATOR_PROFILE_QUOTA_BYTES,
+          DEFAULT_PROFILE_STORE_QUOTAS.profileBytes,
+        ),
+        profileInodes: envQuota(
+          process.env.NAVIGATOR_PROFILE_QUOTA_INODES,
+          DEFAULT_PROFILE_STORE_QUOTAS.profileInodes,
+        ),
+        storeBytes: envQuota(
+          process.env.NAVIGATOR_PROFILES_QUOTA_BYTES,
+          DEFAULT_PROFILE_STORE_QUOTAS.storeBytes,
+        ),
+        storeInodes: envQuota(
+          process.env.NAVIGATOR_PROFILES_QUOTA_INODES,
+          DEFAULT_PROFILE_STORE_QUOTAS.storeInodes,
+        ),
+        stagingTtlMs:
+          envQuota(
+            process.env.NAVIGATOR_PROFILE_STAGING_TTL_SECONDS,
+            DEFAULT_PROFILE_STORE_QUOTAS.stagingTtlMs / 1000,
+          ) * 1000,
+      },
+    });
     store.wipeStaging();
     profileStore = store;
     logLine({ event: "navigator.profiles_enabled", rootDir: profilesDir });

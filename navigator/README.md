@@ -327,7 +327,27 @@ recommendation, not hard-enforced. Profiles are scoped per exclave: max 10
 (`MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE`, Hub env, default 10), idle TTL
 30 days (`MUZZLE_BROWSER_PROFILE_TTL_DAYS`, Hub env, default 30;
 `last_used_at` refreshed on every open, expired profiles swept at Hub
-startup). There is **NO per-profile size cap** in Phase 1.
+startup). Since 0.10.9 the navigator enforces **per-profile and store-wide
+byte/inode quotas at commit time** (defaults 512 MiB / 65536 entries per
+profile, 8 GiB / 1048576 entries store-wide; knobs in the env table above) —
+an over-quota commit fails closed with `profile_storage_quota_exceeded`,
+never silently truncating.
+
+0.10.9 knobs (navigator env; compose-parameterized as `MUZZLE_NAVIGATOR_*`):
+`NAVIGATOR_PROFILE_QUOTA_BYTES` (default 536870912 = 512 MiB) /
+`NAVIGATOR_PROFILE_QUOTA_INODES` (65536) per profile;
+`NAVIGATOR_PROFILES_QUOTA_BYTES` (8589934592 = 8 GiB) /
+`NAVIGATOR_PROFILES_QUOTA_INODES` (1048576) store-wide;
+`NAVIGATOR_PROFILE_STAGING_TTL_SECONDS` (3600) for orphan staging /
+commit-temp reclamation. `0` disables the respective cap; a malformed
+value reads as the default — it never disables a quota. Separately,
+`NAVIGATOR_BROWSER_PER_SESSION_UID` selects the uid-split wrapper mode:
+`0` (default) keeps the shared browser uid 1001 with a group-scoped
+profile grant (no world bits) — NO sibling-session isolation; `1`
+derives a per-session uid+gid from the profile dir path — real sibling
+isolation, opt-in pending e2e validation. See
+[docs/design/navigator.md](../docs/design/navigator.md) for the precise
+enforced/residual statement.
 
 ### Volume setup (compose)
 
@@ -404,21 +424,31 @@ with `profile_storage_disabled` — non-profile sessions are unaffected.
   encrypted**.
 - Profile data contains **cookies/session tokens** — treat the volume as
   sensitive as the secrets vault (same backup and access policy).
-- **NO per-profile size cap**: monitor the volume's disk usage (alert on
-  the filesystem backing the Docker volume) — operators may enforce a
-  host-level filesystem quota.
+- **Byte/inode quotas are enforced at commit (0.10.9)**: per-profile and
+  store-wide caps (defaults 512 MiB / 65536 entries per profile, 8 GiB /
+  1048576 entries store-wide) fail the commit closed with
+  `profile_storage_quota_exceeded` — the previous committed profile stays
+  intact. Operators may still add a host-level filesystem quota on top, and
+  should alert on the filesystem backing the Docker volume.
 - Backups must preserve uid-1000 ownership and the 0700/0711 modes, or
   restores will fail the permission checks.
 
 ### Troubleshooting
 
-| symptom                                                     | meaning                                                                                            | action                                                                                                                                            |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `profile_storage_disabled` on `browser_open` with `profile` | `NAVIGATOR_PROFILES_DIR` unset or the volume not mounted                                           | set the env var + mount the `navigator-profiles` volume, restart the navigator                                                                    |
-| `profile_unrestorable`                                      | `meta.json` `schemaVersion`/`browserVersion` mismatch (e.g. the camoucat browser was upgraded)     | the agent deletes the profile (`browser_profile_delete`) and opens a fresh session — old profile data is NOT migrated                             |
-| `profile_in_use` on `browser_profile_delete`                | a live session is using the profile                                                                | `browser_close` the session first, then delete                                                                                                    |
-| `profile_quota_exceeded`                                    | more than `MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE` (default 10) profiles on the exclave           | delete unused profiles (`browser_profiles_list` shows `lastUsedAt`/`expiresAt`/`inUse`) or raise the Hub env — and watch disk usage (no size cap) |
-| a profile was silently not saved                            | the session ended on a no-save path (crash/taint/timeout/grant expiry/forced termination/teardown) | expected behavior — only a normal `browser_close` auto-saves (`profileSaved: true`)                                                               |
+| symptom                                                     | meaning                                                                                            | action                                                                                                                                       |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `profile_storage_disabled` on `browser_open` with `profile` | `NAVIGATOR_PROFILES_DIR` unset or the volume not mounted                                           | set the env var + mount the `navigator-profiles` volume, restart the navigator                                                               |
+| `profile_unrestorable`                                      | `meta.json` `schemaVersion`/`browserVersion` mismatch (e.g. the camoucat browser was upgraded)     | the agent deletes the profile (`browser_profile_delete`) and opens a fresh session — old profile data is NOT migrated                        |
+| `profile_in_use` on `browser_profile_delete`                | a live session is using the profile                                                                | `browser_close` the session first, then delete                                                                                               |
+| `profile_quota_exceeded`                                    | more than `MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE` (default 10) profiles on the exclave           | delete unused profiles (`browser_profiles_list` shows `lastUsedAt`/`expiresAt`/`inUse`) or raise the Hub env — size quotas enforced (0.10.9) |
+| a profile was silently not saved                            | the session ended on a no-save path (crash/taint/timeout/grant expiry/forced termination/teardown) | expected behavior — only a normal `browser_close` auto-saves (`profileSaved: true`)                                                          |
+
+Since 0.10.9 an over-quota commit also fails with
+`profile_storage_quota_exceeded` (it surfaces as a generic
+`navigator_error` until the Hub maps the code): the staged profile would
+exceed a navigator byte/inode quota — delete data from the profile or
+raise `NAVIGATOR_PROFILE_QUOTA_*` / `NAVIGATOR_PROFILES_QUOTA_*`; the
+previous saved profile stays intact.
 
 ## Security notes
 
@@ -539,8 +569,12 @@ not the restarts.
   holds cookies/session tokens). Dormant profiles are mode 0700 uid 1000 —
   the browser uid (1001) cannot read them — and `.staging` is 0711
   traverse-only, so concurrent browsers cannot list sibling session dirs;
-  symlink walks reject planted links on both restore and commit. There is
-  NO per-profile size cap — monitor the volume's disk usage. Full operator
+  symlink walks reject planted links on both restore and commit. Since
+  0.10.9, byte/inode quotas are enforced at commit (see the env table) and
+  the uid-split wrapper grants profile dirs group-scoped access (no world
+  bits); sibling-session isolation requires the opt-in
+  `NAVIGATOR_BROWSER_PER_SESSION_UID=1` mode — see docs/design/navigator.md
+  for the precise enforced/residual statement. Full operator
   notes: "Persistent browser profiles (Phase 1) — operator guide" above
   and [docs/design/navigator.md](../docs/design/navigator.md).
 - Firefox proxy-refusal (`NS_ERROR_PROXY_FORBIDDEN`, i.e. an egress-policy

@@ -1079,13 +1079,13 @@ describe("closeSession(saveProfile) racing killAll and a duplicate close", () =>
     rmSync(profilesDir, { recursive: true, force: true });
   });
 
-  /** Counting wrapper around the real store commit (commit itself is sync). */
+  /** Counting wrapper around the real store commit (commit is async since 0.10.9 T31). */
   function countCommits(): { calls: number } {
     const counter = { calls: 0 };
     const realCommit = store.commit.bind(store);
-    store.commit = (profileId, sessionId, meta): void => {
+    store.commit = async (profileId, sessionId, meta): Promise<void> => {
       counter.calls += 1;
-      realCommit(profileId, sessionId, meta);
+      await realCommit(profileId, sessionId, meta);
     };
     return counter;
   }
@@ -4169,10 +4169,10 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
   }
 
   /** Seed a saved profile directly through the store (frozen identity optional). */
-  function seedProfile(identity: { locale?: string; timezone?: string } = {}): void {
+  async function seedProfile(identity: { locale?: string; timezone?: string } = {}): Promise<void> {
     const prepared = store.prepare(PROFILE_ID, "bs_seed");
     writeFileSync(join(prepared.stagingDir, "prefs.js"), "// seeded");
-    store.commit(PROFILE_ID, "bs_seed", {
+    await store.commit(PROFILE_ID, "bs_seed", {
       browserVersion: "test-browser-1",
       fingerprint: prepared.fingerprint,
       ...identity,
@@ -4236,7 +4236,7 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
   });
 
   test("a restore prefers the profile's frozen values over the incoming per-open ones", async () => {
-    seedProfile({ locale: "pl-PL", timezone: "Europe/Warsaw" });
+    await seedProfile({ locale: "pl-PL", timezone: "Europe/Warsaw" });
     const launch = captureLaunch();
     // The exclave now resolves a DIFFERENT region (VPN flip): the incoming
     // values must NOT flap the restored profile's frozen identity.
@@ -4262,7 +4262,7 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
   });
 
   test("an old profile without frozen fields adopts the live values and freezes them at commit", async () => {
-    seedProfile(); // pre-0.9.18 meta: no locale/timezone keys
+    await seedProfile(); // pre-0.9.18 meta: no locale/timezone keys
     const launch = captureLaunch();
     const opened = await openSession(
       openInput({

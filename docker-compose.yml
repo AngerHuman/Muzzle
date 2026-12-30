@@ -128,10 +128,32 @@ services:
       # Phase 1 persistent browser profiles: the dedicated profile volume
       # (named volume navigator-profiles below). Saved profiles contain
       # cookies/session tokens in PLAINTEXT — encrypt the host disk and its
-      # backups, and monitor the volume's disk usage (no per-profile size
-      # cap; see docs/design/navigator.md). Unset this to disable profile
-      # opens (they fail closed with profile_storage_disabled).
+      # backups. Unset this to disable profile opens (they fail closed with
+      # profile_storage_disabled).
       NAVIGATOR_PROFILES_DIR: "/var/lib/navigator/profiles"
+      # 0.10.9 (T31) profile quotas, enforced by the navigator's ProfileStore
+      # at commit time (fail-closed, never silently truncated; see
+      # docs/design/navigator.md). Defaults below match the store defaults;
+      # "0" disables the respective cap. A malformed value reads as the
+      # default — it never disables a quota.
+      #   per-profile byte / inode caps (default 512 MiB / 65536 entries):
+      NAVIGATOR_PROFILE_QUOTA_BYTES: "${MUZZLE_NAVIGATOR_PROFILE_QUOTA_BYTES:-536870912}"
+      NAVIGATOR_PROFILE_QUOTA_INODES: "${MUZZLE_NAVIGATOR_PROFILE_QUOTA_INODES:-65536}"
+      #   store-wide byte / inode caps (default 8 GiB / 1048576 entries):
+      NAVIGATOR_PROFILES_QUOTA_BYTES: "${MUZZLE_NAVIGATOR_PROFILES_QUOTA_BYTES:-8589934592}"
+      NAVIGATOR_PROFILES_QUOTA_INODES: "${MUZZLE_NAVIGATOR_PROFILES_QUOTA_INODES:-1048576}"
+      #   orphan staging/commit-temp reclamation TTL, seconds (default 3600):
+      NAVIGATOR_PROFILE_STAGING_TTL_SECONDS: "${MUZZLE_NAVIGATOR_PROFILE_STAGING_TTL_SECONDS:-3600}"
+      # 0.10.9 (T31) browser session isolation mode for the uid-split
+      # wrapper. "0" (default): shared browser uid 1001, group-scoped profile
+      # grant (no world bits) — NO sibling-session isolation (same-uid
+      # processes cannot be isolated by POSIX modes). "1": per-session
+      # uid+gid derived from the profile dir path — real sibling isolation,
+      # OPT-IN pending e2e validation against the pinned camoucat build (the
+      # entrypoint then also opens /home/browser mode 1777 sticky; see
+      # navigator/browser-launcher.sh and docs/design/navigator.md for the
+      # precise enforced/residual statement).
+      NAVIGATOR_BROWSER_PER_SESSION_UID: "${MUZZLE_NAVIGATOR_PER_SESSION_UID:-0}"
     # Networks: navigator_net (internal) carries ONLY the Hub control
     # channel; egress_net carries the inbound exclave ingress. The
     # entrypoint's OUTPUT default-drop makes the navigator unable to
@@ -184,7 +206,9 @@ services:
     #   browser uid-split wrapper) + CAP_DAC_OVERRIDE (so Playwright can
     #   delete the browser-uid-owned profile tree at close — Firefox umask
     #   077 makes its subdirs 0700); the browser child runs as uid 1001 with
-    #   zero capabilities. /app is root-owned and read-only for both.
+    #   zero capabilities (or a derived per-session uid when
+    #   MUZZLE_NAVIGATOR_PER_SESSION_UID=1, 0.10.9 T31). /app is root-owned
+    #   and read-only for both.
     shm_size: "${MUZZLE_NAVIGATOR_SHM_SIZE:-1gb}"
     mem_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-8g}"
     memswap_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-8g}"
@@ -218,8 +242,10 @@ services:
       # sessions cannot exhaust the 256m /home/browser tmpfs. The
       # entrypoint prepares the root (uid 1000, mode 0711) and .staging
       # (0711) while still root; saved profile dirs are 0700 uid 1000 —
-      # inaccessible to the browser uid (1001). PLAINTEXT cookies/session
-      # tokens: encrypt the host disk and backups; monitor disk usage.
+      # inaccessible to the browser uid. PLAINTEXT cookies/session
+      # tokens: encrypt the host disk and backups. Byte/inode quotas are
+      # enforced at commit (NAVIGATOR_PROFILE_QUOTA_* /
+      # NAVIGATOR_PROFILES_QUOTA_* above, 0.10.9 T31).
       - navigator-profiles:/var/lib/navigator/profiles
     # Writable runtime paths via tmpfs (container-local, lost on restart;
     # required because the rootfs is read-only):
@@ -271,8 +297,9 @@ networks:
 volumes:
   # Phase 1 persistent browser profiles (navigator service): saved Firefox
   # profiles + the .staging area. PLAINTEXT cookies/session tokens — encrypt
-  # the host disk and its backups, and monitor disk usage (no per-profile
-  # size cap in Phase 1; see docs/design/navigator.md). Remove with
+  # the host disk and its backups. Per-profile and store-wide byte/inode
+  # quotas are enforced by the navigator at commit time (0.10.9 T31; knobs
+  # in the navigator environment above). Remove with
   # `docker compose down -v` only when you intend to destroy every saved
   # profile.
   navigator-profiles:
