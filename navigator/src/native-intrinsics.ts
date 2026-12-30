@@ -77,7 +77,11 @@
  * script failure, pre-installation frame, interface missing in the realm),
  * each op read falls back to the direct property access — the shipped
  * 0.10.4 T19a baseline — so absence never weakens below the previous
- * release and never bricks a session. A captured native that THROWS (only
+ * release and never bricks a session. The vault object has a NULL
+ * PROTOTYPE (Object.create(null)): an absent entry reads as `undefined`,
+ * never as a value page JS planted on Object.prototype after load (a
+ * plain-object vault would resolve missing keys through the prototype
+ * chain and let a polluted Object.prototype spoof an intrinsic). A captured native that THROWS (only
  * possible when the receiver is not a genuine instance of the captured
  * interface — page JS cannot brand-forge a genuine element) also falls
  * back to the direct read for that node; for genuine instances the
@@ -183,7 +187,13 @@ export function installNativeIntrinsics(): void {
   const KEY = "__muzzle_native_intrinsics__";
   if (g[KEY] !== undefined) return; // already installed in this frame
 
-  const vault: Record<string, unknown> = {};
+  // Null-prototype vault (review follow-up): an entry the capture could not
+  // install (interface missing in this realm) must read as `undefined` so the
+  // ops take their documented direct-read fallback. A plain `{}` vault would
+  // resolve absent keys through Object.prototype — which page JS can pollute
+  // AFTER load — letting a planted `Object.prototype.<key>` spoof an
+  // intrinsic the ops would then call through the captured Reflect.apply.
+  const vault: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 
   // Everything read below is still native: this script runs at
   // document-start, before any page script in the frame.

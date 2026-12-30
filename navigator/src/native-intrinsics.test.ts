@@ -188,6 +188,34 @@ describe("installNativeIntrinsics — serialized init script", () => {
       ),
     ).toBe("true-value");
   });
+
+  test("a polluted Object.prototype cannot spoof a missing vault entry (null-prototype vault)", () => {
+    const ctx = vm.createContext({});
+    // REALM_JS defines no HTMLTextAreaElement, so the capture cannot install
+    // textareaValueGet — the entry is genuinely absent from the vault.
+    vm.runInContext(REALM_JS, ctx);
+    runSerialized(installNativeIntrinsics as never, "", ctx);
+    expect(
+      vm.runInContext(`"textareaValueGet" in globalThis["${NATIVE_INTRINSICS_KEY}"]`, ctx),
+    ).toBe(false);
+    // Page JS pollutes Object.prototype AFTER load with a fake intrinsic —
+    // the attack a plain-object vault would fall for: the absent key would
+    // resolve through the prototype chain and the ops would call the plant
+    // through the captured Reflect.apply.
+    vm.runInContext(`Object.prototype.textareaValueGet = function () { return "spoofed"; };`, ctx);
+    // Control: a plain-object read DOES resolve the plant (the pre-fix
+    // behavior this regression test pins) — the test is load-bearing.
+    expect(vm.runInContext(`typeof ({}).textareaValueGet`, ctx)).toBe("function");
+    // The null-prototype vault reads the absent entry as undefined, so the
+    // ops take their documented direct-read fallback instead of calling the
+    // planted function.
+    expect(
+      vm.runInContext(`globalThis["${NATIVE_INTRINSICS_KEY}"].textareaValueGet`, ctx),
+    ).toBeUndefined();
+    expect(
+      vm.runInContext(`Object.getPrototypeOf(globalThis["${NATIVE_INTRINSICS_KEY}"])`, ctx),
+    ).toBeNull();
+  });
 });
 
 describe("fillTargetProbeOp — main-world tampering cannot spoof the fill gate", () => {

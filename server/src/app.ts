@@ -372,9 +372,17 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // encrypted database) and registers the ring on the handle for every
   // repository read/write.
   const db = openDatabase(config.dbPath, { secretKeyRing: config.secretKeyRing });
-  // 0.10.9 T25: built artifacts embed the exclave's client private key, so
-  // the artifact directory must be as private as the database directory.
-  assertPrivateArtifactDir(config.artifactDir);
+  try {
+    // 0.10.9 T25: built artifacts embed the exclave's client private key, so
+    // the artifact directory must be as private as the database directory.
+    // Review follow-up: on refusal the freshly opened handle is closed before
+    // the error propagates — otherwise the failed start leaks the DB fd (and
+    // its WAL sidecars) for the lifetime of the process.
+    assertPrivateArtifactDir(config.artifactDir);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   // Sessions left open by a crash are closed before the server accepts traffic.
   closeAllOpenSessions(db, "server_restart");
 
