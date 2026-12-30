@@ -364,8 +364,14 @@ export interface SecretFieldDef {
   mono?: boolean;
 }
 
-/** Console presentation per form field: labels, placeholders and mono rendering. */
-const FIELD_UI: Record<
+/**
+ * Console presentation per form field, in display order: labels, placeholders
+ * and mono rendering. Presentation only — the field NAMES, masking and
+ * requiredness are derived from the protocol's field dictionary below
+ * (0.10.14 T44), so a field added to the dictionary can never be omitted
+ * from the form silently.
+ */
+const FIELD_PRESENTATION: Record<
   SecretType,
   readonly { name: string; label: string; placeholder?: string; mono?: boolean }[]
 > = {
@@ -388,17 +394,52 @@ const FIELD_UI: Record<
 };
 
 /**
- * The form fields per secret type: names, masking and requiredness come from
- * the protocol's field dictionary; labels, placeholders and mono rendering are
- * console presentation. `uris` is not an input — the dialog edits it apart.
+ * Dictionary fields the form deliberately does not render as inputs. `uris`
+ * is not an input — the dialog edits it apart from the field list.
+ */
+export const SECRET_FIELDS_NOT_RENDERED: Record<SecretType, readonly string[]> = {
+  text: [],
+  note: [],
+  login: ["uris"],
+  custom: [],
+  card: [],
+};
+
+/**
+ * The form fields per secret type, DERIVED from the protocol's field
+ * dictionary (SECRET_FIELDS_BY_TYPE): names, masking and requiredness come
+ * from the dictionary; labels, placeholders, mono rendering and display order
+ * are console presentation (FIELD_PRESENTATION). A dictionary field with no
+ * presentation entry and no exclusion is appended with its name as the label,
+ * so a field added to the protocol can never be omitted from the form
+ * silently; a presentation entry naming a field the dictionary does not carry
+ * fails loudly at module load instead of rendering a dead input.
  */
 export const SECRET_FIELDS: Record<SecretType, SecretFieldDef[]> = (() => {
   const out = {} as Record<SecretType, SecretFieldDef[]>;
   for (const type of SECRET_TYPES) {
-    out[type] = FIELD_UI[type].map((ui) => {
-      const spec = SECRET_FIELDS_BY_TYPE[type].find((field) => field.name === ui.name);
-      return { ...ui, secret: spec?.sensitive, required: spec?.required };
-    });
+    const specs = SECRET_FIELDS_BY_TYPE[type];
+    const notRendered = new Set<string>(SECRET_FIELDS_NOT_RENDERED[type]);
+    const presented = new Set<string>();
+    const fields: SecretFieldDef[] = [];
+    for (const ui of FIELD_PRESENTATION[type]) {
+      const spec = specs.find((field) => field.name === ui.name);
+      if (spec === undefined) {
+        throw new Error(`SECRET_FIELDS: presentation names unknown field ${type}.${ui.name}`);
+      }
+      presented.add(ui.name);
+      fields.push({ ...ui, secret: spec.sensitive, required: spec.required });
+    }
+    for (const spec of specs) {
+      if (presented.has(spec.name) || notRendered.has(spec.name)) continue;
+      fields.push({
+        name: spec.name,
+        label: spec.name,
+        secret: spec.sensitive,
+        required: spec.required,
+      });
+    }
+    out[type] = fields;
   }
   return out;
 })();

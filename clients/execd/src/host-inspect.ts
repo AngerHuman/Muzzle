@@ -31,16 +31,17 @@ import {
   type GroupRow,
   groupIdsOf,
   groupNamesOf,
+  PRIVILEGED_GROUPS,
   parseGroupRows,
   parsePasswdRows,
   type SudoersSubject,
   type UserAliasTable,
 } from "@muzzle/protocol/os-accounts";
 
-export { groupNamesOf };
-
-/** Groups whose membership is root-equivalent on the platforms v2 supports. */
-export const PRIVILEGED_GROUPS = ["root", "sudo", "wheel", "admin"] as const;
+// Root-equivalent groups are the shared host policy in
+// `@muzzle/protocol/os-accounts` (0.10.14 T44), re-exported for the callers
+// that read them from this module.
+export { groupNamesOf, PRIVILEGED_GROUPS };
 
 export interface HostAccount {
   name: string;

@@ -17,7 +17,11 @@
  */
 
 import { connect, type Socket } from "node:net";
-import { type ExecdProbeResult, isExecdProbeResult } from "@muzzle/protocol/execd";
+import {
+  type ExecdProbeResult,
+  encodeExecdRequest,
+  isExecdProbeResult,
+} from "@muzzle/protocol/execd";
 
 /** How long one probe may take end to end (connect + answer). */
 export const PROBE_TIMEOUT_MS = 2_000;
@@ -95,7 +99,10 @@ export function probeSocket(
       finish({ ok: true, result: record.result });
     });
     socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ id: 1, op: "probe", params: {} })}\n`);
+      // Shared frame encoder (0.10.14 T44). The read side above stays local:
+      // this probe is an event-based FIRST-frame read with no byte cap,
+      // unlike the agent client's capped async-iterator loop.
+      socket.write(encodeExecdRequest(1, "probe", {}));
     });
   });
 }

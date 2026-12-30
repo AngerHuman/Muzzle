@@ -72,19 +72,10 @@ export const SUDO_GATE_PATHS: SudoGatePaths = {
  */
 export const EXECD_SOCKET_GROUP = DEFAULT_EXECD_SOCKET_GROUP;
 
-/**
- * `/usr/bin/sudo`, `/bin/sudo`: the first way to become the agent uid for the
- * posture probe. Mirrored from `clients/execd/src/paths.ts` because the two
- * packages must not link each other (the root executor never links the agent).
- */
-export const SUDO_CANDIDATES = ["/usr/bin/sudo", "/bin/sudo"] as const;
-
-/** The fallback when sudo is absent: `/usr/sbin/runuser`, `/sbin/runuser`, … */
-export const RUNUSER_CANDIDATES = [
-  "/usr/sbin/runuser",
-  "/sbin/runuser",
-  "/usr/bin/runuser",
-] as const;
+// The probe binaries are the shared host policy in
+// `@muzzle/protocol/os-accounts` (0.10.14 T44) — the two client packages must
+// not link each other, so neither declares its own copy.
+export { RUNUSER_CANDIDATES, SUDO_CANDIDATES } from "@muzzle/protocol/os-accounts";
 
 /**
  * The user-owned runtime directory of one exclave (`docs/design/self-update.md`):

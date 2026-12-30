@@ -8,7 +8,7 @@
  */
 
 import type { OpLogStatus } from "@muzzle/protocol";
-import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
+import { OPERATION_LIMITS, type OperationErrorCode } from "@muzzle/protocol/operations";
 import { IsOptional, IsString, MaxLength, Validator } from "@muzzle/validator";
 import { MAX_OP_ID, OP_REQUEST_MAX_BYTES, OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "./config";
@@ -221,6 +221,37 @@ export const COMPOSE_ERROR_MESSAGES = {
 } as const;
 
 type ComposeErrorCode = keyof typeof COMPOSE_ERROR_MESSAGES;
+
+/**
+ * Maps an operations-domain error code onto the wire vocabulary the ops
+ * handlers answer with (0.10.14 T44). The browser and vault handlers each
+ * kept an identical switch; this is the single copy. Codes both wire
+ * vocabularies carry pass through unchanged; every other domain code
+ * (`operation_expired`, `exclave_revoked`, …) fails closed to `server_error`
+ * — the exclave is not trusted with a domain-code oracle. The return union
+ * is a subset of both handlers' wire code unions, so call sites need no
+ * cast.
+ */
+export function mapOperationErrorCode(
+  code: OperationErrorCode,
+):
+  | "bad_request"
+  | "not_found"
+  | "rate_limited"
+  | "operation_already_consumed"
+  | "operation_already_terminal"
+  | "server_error" {
+  switch (code) {
+    case "bad_request":
+    case "not_found":
+    case "rate_limited":
+    case "operation_already_consumed":
+    case "operation_already_terminal":
+      return code;
+    default:
+      return "server_error";
+  }
+}
 
 /**
  * Frame admission stays hand-written, like the feature handlers: `opId` echoes `null` when unusable.

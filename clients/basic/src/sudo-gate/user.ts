@@ -67,15 +67,13 @@ import {
   findSudoersGrant,
   groupIdsOf,
   groupNamesOf,
+  PRIVILEGED_GROUPS,
   parseGroupRows,
   parsePasswdRows,
   type UserAliasTable,
 } from "@muzzle/protocol/os-accounts";
 
 export { groupIdsOf, groupNamesOf };
-
-/** Groups whose membership is root-equivalent on the platforms we support. */
-const PRIVILEGED_GROUPS = ["root", "sudo", "wheel", "admin"] as const;
 
 /** One `/etc/passwd` row, in field order. */
 export interface PasswdEntry {

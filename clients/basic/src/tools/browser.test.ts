@@ -18,6 +18,7 @@ import {
   type InjectResult,
   type SecretSummaryList,
 } from "../api";
+import { DEST_PATH_MAX_LENGTH } from "../api/download-root";
 import { createMcpHandler, type McpResponse } from "../mcp";
 import {
   BROWSER_TOOLS,
@@ -1681,6 +1682,23 @@ describe("browser_download_save", () => {
       );
     }
     expect(api.calls).toEqual([]);
+  });
+
+  test("enforces the shared destPath length cap (0.10.14 T44)", async () => {
+    // The cap is the api layer's DEST_PATH_MAX_LENGTH, imported by this tool —
+    // pin the boundary behaviorally so the two surfaces cannot drift.
+    const api = new MockBrowserApi();
+    const tool = new BrowserDownloadSaveTool(api);
+    const atCap = `/tmp/${"a".repeat(DEST_PATH_MAX_LENGTH - 5)}`;
+    expect(atCap).toHaveLength(DEST_PATH_MAX_LENGTH);
+    await tool.execute({ ...VALID, destPath: atCap });
+    expect(api.calls).toHaveLength(1);
+
+    const overCap = `${atCap}a`;
+    await expect(tool.execute({ ...VALID, destPath: overCap })).rejects.toThrow(
+      `at most ${DEST_PATH_MAX_LENGTH} chars`,
+    );
+    expect(api.calls).toHaveLength(1);
   });
 
   test("rejects dotfile and muzzle-internal destPath before any call (0.10.4 T26a)", async () => {

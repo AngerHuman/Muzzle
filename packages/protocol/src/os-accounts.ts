@@ -24,6 +24,25 @@
  * as the `@muzzle/protocol/os-accounts` subpath.
  */
 
+// --- host-policy constants (0.10.14 T44) -------------------------------------
+// The privilege-escalation probe policy both client packages used to declare
+// independently (clients/basic/src/sudo-gate and clients/execd must not link
+// each other, so the policy lives here where neither can drift). Pure data —
+// no Node imports — like the parsers below.
+
+/** Candidate `sudo` binaries, in probe order, for becoming an allowed uid. */
+export const SUDO_CANDIDATES = ["/usr/bin/sudo", "/bin/sudo"] as const;
+
+/** Fallback candidates when `sudo` is absent (`runuser` needs no password). */
+export const RUNUSER_CANDIDATES = [
+  "/usr/sbin/runuser",
+  "/sbin/runuser",
+  "/usr/bin/runuser",
+] as const;
+
+/** Groups whose membership is root-equivalent on the platforms we support. */
+export const PRIVILEGED_GROUPS = ["root", "sudo", "wheel", "admin"] as const;
+
 /** One `/etc/passwd` row, in field order: `name:passwd:uid:gid:gecos:home:shell`. */
 export interface PasswdRow {
   name: string;

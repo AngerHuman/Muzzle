@@ -304,6 +304,25 @@ export function parseExecdRequest(line: string): ExecdRequest {
   return { id, op: op as ExecdOp, params: params as Record<string, unknown> };
 }
 
+/**
+ * Encodes one request frame with its trailing newline — the write half of the
+ * NDJSON framing `parseExecdRequest` reads (0.10.14 T44). The three execd
+ * clients (clients/basic/src/execd/client.ts, clients/execd/src/probe.ts,
+ * scripts/smoke-execd-client.ts) each hand-rolled this exact byte shape; the
+ * encoder is the single owner so the wire contract cannot drift. The READ
+ * sides deliberately stay local: their stream semantics differ (async-iterator
+ * multi-frame with byte caps and abort handling vs event-based first-frame
+ * reads), which a shared reader would have to parameterize into noise.
+ */
+export function encodeExecdRequest(
+  id: number,
+  op: ExecdOp,
+  params: Record<string, unknown>,
+): string {
+  const frame: ExecdRequest = { id, op, params };
+  return `${JSON.stringify(frame)}\n`;
+}
+
 /** Encodes one success frame with its trailing newline. */
 export function encodeExecdOk(id: number, result: unknown): string {
   return `${JSON.stringify({ id, ok: true, result })}\n`;

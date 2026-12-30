@@ -5,10 +5,10 @@
  * Tests skip themselves when openssl is unavailable.
  */
 
-import { createHash, X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fingerprintOfPem, spkiPinOfPem } from "@muzzle/protocol/x509";
 
 export const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -27,15 +27,6 @@ export interface TestCertificates {
   clientPin: string;
   serverSpkiPin: string;
   cleanup(): void;
-}
-
-function fingerprintOf(certPem: string): string {
-  return new X509Certificate(certPem).fingerprint256.replace(/:/g, "").toLowerCase();
-}
-
-function spkiPinOf(certPem: string): string {
-  const spki = new X509Certificate(certPem).publicKey.export({ type: "spki", format: "der" });
-  return `sha256/${createHash("sha256").update(spki).digest("base64")}`;
 }
 
 export function createTestCertificates(): TestCertificates {
@@ -90,10 +81,10 @@ export function createTestCertificates(): TestCertificates {
     clientKey: client.key,
     otherClientCert: other.cert,
     otherClientKey: other.key,
-    serverPin: fingerprintOf(server.cert),
-    mismatchServerPin: fingerprintOf(mismatch.cert),
-    clientPin: fingerprintOf(client.cert),
-    serverSpkiPin: spkiPinOf(server.cert),
+    serverPin: fingerprintOfPem(server.cert),
+    mismatchServerPin: fingerprintOfPem(mismatch.cert),
+    clientPin: fingerprintOfPem(client.cert),
+    serverSpkiPin: spkiPinOfPem(server.cert),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
