@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 import type { ServerConfig } from "../../core/config";
+import { ensurePrivateDir, safeWriteFile } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import { PRODUCT_VERSION } from "../../core/version";
 import type { BuildTarget } from "./types";
@@ -66,9 +67,24 @@ export interface ArtifactBuildInput {
 
 export class BuildQueue {
   private running = 0;
-  private readonly waiters: Array<() => void> = [];
+  private readonly waiters: Array<{
+    resolve: () => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
 
-  constructor(private readonly limit = 2) {}
+  /**
+   * @param limit concurrent builds allowed at once.
+   * @param maxWaiters queued builds beyond this are rejected (503) instead of
+   *   waiting unboundedly (0.10.5 security batch: a flood of build requests
+   *   must not pin unbounded memory in pending waiters).
+   * @param waitTimeoutMs a queued build waiting longer than this is rejected
+   *   (503) — a slot that never frees must not hold a waiter forever.
+   */
+  constructor(
+    private readonly limit = 2,
+    private readonly maxWaiters = 16,
+    private readonly waitTimeoutMs = 600_000,
+  ) {}
 
   async run<T>(task: () => Promise<T>): Promise<T> {
     await this.acquire();
@@ -84,24 +100,49 @@ export class BuildQueue {
       this.running += 1;
       return Promise.resolve();
     }
+    if (this.waiters.length >= this.maxWaiters) {
+      return Promise.reject(new HttpError(503, "Exclave build queue is full; try again shortly."));
+    }
 
-    return new Promise((resolve) => {
-      this.waiters.push(resolve);
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          clearTimeout(waiter.timer);
+          resolve();
+        },
+        timer: setTimeout(() => {
+          // The waiter never acquired a slot, so no release is owed; drop it
+          // so a later release() cannot hand a slot to a dead waiter.
+          const index = this.waiters.indexOf(waiter);
+          if (index !== -1) this.waiters.splice(index, 1);
+          reject(new HttpError(503, "Timed out waiting for the exclave build queue."));
+        }, this.waitTimeoutMs),
+      };
+      this.waiters.push(waiter);
     });
   }
 
   private release(): void {
     const next = this.waiters.shift();
     if (next) {
-      next();
+      next.resolve();
       return;
     }
     this.running -= 1;
   }
 }
 
-function redact(text: string, token: string): string {
-  return token.length > 0 ? text.split(token).join("[redacted]") : text;
+/**
+ * Redacts every secret value from text before it reaches a build-failure
+ * diagnostic (0.10.5 security batch). Empty values are skipped — redacting
+ * "" would splice "[redacted]" between every character.
+ */
+export function redactSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length > 0) out = out.split(secret).join("[redacted]");
+  }
+  return out;
 }
 
 function tail(text: string, max = 4_000): string {
@@ -140,11 +181,67 @@ export function removeIfPresent(path: string): void {
 }
 
 /**
+ * Hub environment variables the build subprocess may inherit (0.10.5 security
+ * batch). Everything else — `MUZZLE_NAVIGATOR_TOKEN`, the sudo signing key
+ * paths, TLS key paths, web passwords, source credentials — is deliberately
+ * absent: the subprocess gets an explicit allowlist instead of
+ * `...process.env`, so a compromised or malicious build script cannot read Hub
+ * credentials straight from its environment.
+ */
+const BUILD_ENV_ALLOWLIST = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"] as const;
+
+/**
+ * Builds the environment for the build subprocess: the allowlist picked from
+ * the Hub environment plus the explicit `MUZZLE_EMBED_*` build inputs. The
+ * multi-pin rotation list (`MUZZLE_EMBED_SERVER_CERTS`) is a build input, not
+ * a credential — it is validated by `checkForwardedServerCerts` before the
+ * build runs and forwarded verbatim like the other `MUZZLE_EMBED_*` values.
+ */
+export function buildSpawnEnv(
+  input: Pick<
+    ArtifactBuildInput,
+    | "target"
+    | "baseUrl"
+    | "exclaveTcpPort"
+    | "clientCert"
+    | "clientKey"
+    | "serverCertPem"
+    | "exclaveId"
+  >,
+  outfile: string,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of BUILD_ENV_ALLOWLIST) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+  const serverCerts = process.env.MUZZLE_EMBED_SERVER_CERTS;
+  if (serverCerts !== undefined) env.MUZZLE_EMBED_SERVER_CERTS = serverCerts;
+  env.BUN_BIN = process.execPath;
+  env.OUTFILE = outfile;
+  env.BUILD_TARGET = input.target;
+  env.MUZZLE_EMBED_BASE_URL = input.baseUrl;
+  env.MUZZLE_EMBED_EXCLAVE_TCP_PORT = String(input.exclaveTcpPort);
+  env.MUZZLE_EMBED_CLIENT_CERT = input.clientCert;
+  env.MUZZLE_EMBED_CLIENT_KEY = input.clientKey;
+  env.MUZZLE_EMBED_SERVER_CERT = input.serverCertPem;
+  // The product version of the Hub that builds the artifact: a compiled
+  // binary cannot read `version.txt`, so its version is whatever was
+  // embedded here (build.sh passes every `MUZZLE_EMBED_*` through `--env`).
+  env.MUZZLE_EMBED_VERSION = PRODUCT_VERSION;
+  // The exclave's own id, so `--sudo-gate` knows which `<exclave>` entry of
+  // host.json's allowedExclaves (and which `~/.local/share/muzzle/<id>/`
+  // runtime dir) belongs to the running binary.
+  env.MUZZLE_EMBED_EXCLAVE_ID = input.exclaveId;
+  return env;
+}
+
+/**
  * Builds the exclave artifact. The raw token is only ever passed to the build
  * script through the environment (or embedded in the mock manifest).
  */
 export async function buildArtifact(input: ArtifactBuildInput): Promise<number> {
-  mkdirSync(input.config.artifactDir, { recursive: true });
+  ensurePrivateDir(input.config.artifactDir);
   const outfile = join(input.config.artifactDir, input.fileName);
 
   if (input.config.buildMock) {
@@ -173,34 +270,19 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
       generatedAt: new Date().toISOString(),
     };
 
-    await Bun.write(outfile, `${JSON.stringify(manifest, null, 2)}\n`);
+    // The mock manifest embeds the client key: write it owner-only (0600).
+    safeWriteFile(outfile, `${JSON.stringify(manifest, null, 2)}\n`);
     return statSync(outfile).size;
   }
 
-  const env: Record<string, string | undefined> = {
-    ...process.env,
-    BUN_BIN: process.execPath,
-    OUTFILE: outfile,
-    BUILD_TARGET: input.target,
-    MUZZLE_EMBED_BASE_URL: input.baseUrl,
-    MUZZLE_EMBED_EXCLAVE_TCP_PORT: String(input.exclaveTcpPort),
-    MUZZLE_EMBED_CLIENT_CERT: input.clientCert,
-    MUZZLE_EMBED_CLIENT_KEY: input.clientKey,
-    MUZZLE_EMBED_SERVER_CERT: input.serverCertPem,
-    // The product version of the Hub that builds the artifact: a compiled
-    // binary cannot read `version.txt`, so its version is whatever was
-    // embedded here (build.sh passes every `MUZZLE_EMBED_*` through `--env`).
-    MUZZLE_EMBED_VERSION: PRODUCT_VERSION,
-    // The exclave's own id, so `--sudo-gate` knows which `<exclave>` entry of
-    // host.json's allowedExclaves (and which `~/.local/share/muzzle/<id>/`
-    // runtime dir) belongs to the running binary.
-    MUZZLE_EMBED_EXCLAVE_ID: input.exclaveId,
-  };
-  delete env.MUZZLE_WEB_PASSWORD;
-  delete env.MUZZLE_SERVER_PASSWORD;
-  delete env.MUZZLE_TLS_KEY_PATH;
-  const secretValues = scrubBuildEnv(env, input.secretEnvNames ?? []);
+  // 0.10.5 security batch: explicit allowlist instead of ...process.env.
+  const env = buildSpawnEnv(input, outfile);
   checkForwardedServerCerts(env, input.name);
+  // Redaction values only: the allowlist never forwards gateway source
+  // credentials or MUZZLE_SOURCE_* to the subprocess, but a custom build
+  // script could still echo them from elsewhere — collect their Hub-side
+  // values (on a throwaway copy) so failure diagnostics can redact them.
+  const secretValues = scrubBuildEnv({ ...process.env }, input.secretEnvNames ?? []);
 
   const proc = Bun.spawn(["sh", input.config.buildScript], {
     env,
@@ -212,9 +294,13 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
 
   if (exitCode !== 0) {
     removeIfPresent(outfile);
-    let scrubbed = redact(redact(stderr, input.clientKey), input.clientCert);
-    scrubbed = redact(scrubbed, input.config.password);
-    for (const value of secretValues) scrubbed = redact(scrubbed, value);
+    const scrubbed = redactSecrets(stderr, [
+      input.clientKey,
+      input.clientCert,
+      input.config.password,
+      input.config.navigatorToken ?? "",
+      ...secretValues,
+    ]);
     const detail = tail(scrubbed);
     throw new HttpError(
       502,
@@ -227,6 +313,10 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
   if (!existsSync(outfile)) {
     throw new HttpError(502, "Exclave build finished without producing an artifact.");
   }
+
+  // The artifact embeds the exclave's client key: keep it owner-only even when
+  // the build script wrote it with a permissive umask.
+  chmodSync(outfile, 0o600);
 
   return statSync(outfile).size;
 }

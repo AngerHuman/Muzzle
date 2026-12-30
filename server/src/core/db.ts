@@ -1,5 +1,5 @@
 import { Database, SQLiteError } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   computeOperationRequestHash,
@@ -1157,9 +1157,76 @@ export function isSqliteConstraintError(
  */
 export const DB_SCHEMA_VERSION = 3;
 
+// --- 0.10.5 security batch (T11): file permission hardening --------------------------------
+
+/** Mode for every directory the Hub creates for its own data (DB dir, artifactDir). */
+const PRIVATE_DIR_MODE = 0o700;
+/** Mode for every file the Hub writes that carries secret material. */
+const PRIVATE_FILE_MODE = 0o600;
+
+/**
+ * The unified safe-write path (0.10.5 security batch): parent directories are
+ * created 0700 and the file is written and then chmod'ed to `mode`. The
+ * `writeFileSync` mode option is masked by the process umask, so the trailing
+ * chmod is what makes the resulting mode exact. Pre-existing directories are
+ * never chmod'ed here — the Hub must not silently change the mode of a
+ * directory it did not create (that could be a shared system directory); the
+ * startup check in `openDatabase` refuses those instead.
+ */
+export function safeWriteFile(
+  path: string,
+  data: string | Uint8Array,
+  mode: number = PRIVATE_FILE_MODE,
+): void {
+  mkdirSync(dirname(path), { recursive: true, mode: PRIVATE_DIR_MODE });
+  writeFileSync(path, data, { mode });
+  chmodSync(path, mode);
+}
+
+/** Creates `dir` (and any missing parents) with mode 0700; a no-op when it exists. */
+export function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+}
+
+/**
+ * Startup check (0.10.5 security batch): the database holds every secret
+ * value, so its directory must be 0700 and the DB, -wal and -shm files 0600.
+ * The check fails closed on a group/world-accessible database directory —
+ * files inside it are reachable by other users whatever their own mode — and
+ * names the remediation instead of silently chmod'ing a directory the Hub does
+ * not own. A group/world-readable FILE inside a 0700 directory (the mkdtemp
+ * dirs tests create under the default umask) is unreachable by other users, so
+ * it is tightened to 0600 on open rather than refused. `:memory:` databases
+ * touch no files and skip the check entirely.
+ */
+function assertPrivateDbLocation(path: string): void {
+  const dir = dirname(path);
+  if (!existsSync(dir)) return;
+  const mode = statSync(dir).mode & 0o777;
+  if ((mode & 0o077) === 0) return;
+  throw new Error(
+    `[muzzle-server] refusing to open database ${path}: its directory ${dir} is ` +
+      `group/world-accessible (mode 0${mode.toString(8)}). The database holds secret ` +
+      `values, so the directory must be 0700 and the database files 0600. ` +
+      `Run: chmod 700 ${dir} && chmod 600 ${path} ${path}-wal ${path}-shm — then restart.`,
+  );
+}
+
+/** Forces the DB file and its WAL sidecars to 0600 (they hold database pages). */
+function tightenDbFileModes(path: string): void {
+  chmodSync(path, PRIVATE_FILE_MODE);
+  for (const suffix of ["-wal", "-shm"] as const) {
+    const sidecar = `${path}${suffix}`;
+    if (existsSync(sidecar)) chmodSync(sidecar, PRIVATE_FILE_MODE);
+  }
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
-    mkdirSync(dirname(path), { recursive: true });
+    // New directories are created 0700; a pre-existing group/world-accessible
+    // directory is refused by the startup check before anything is opened.
+    ensurePrivateDir(dirname(path));
+    assertPrivateDbLocation(path);
   }
 
   const db = new Database(path, { create: true });
@@ -1173,6 +1240,10 @@ export function openDatabase(path: string): Database {
       `Refusing to open database: schema version ${currentVersion} is newer than supported version ${DB_SCHEMA_VERSION} (downgrade not supported)`,
     );
   }
+  // bun:sqlite creates the file with the process umask (0644 under the default
+  // 022); the database holds secret values, so force 0600 before any write.
+  // Runs after the version refusal above so a refused database stays untouched.
+  if (path !== ":memory:") tightenDbFileModes(path);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
@@ -1212,6 +1283,9 @@ export function openDatabase(path: string): Database {
   if (currentVersion < DB_SCHEMA_VERSION) {
     db.exec(`PRAGMA user_version = ${DB_SCHEMA_VERSION}`);
   }
+  // The WAL sidecars only exist once the journal mode and the migrations above
+  // have written; tighten them now that they are on disk.
+  if (path !== ":memory:") tightenDbFileModes(path);
   return db;
 }
 
