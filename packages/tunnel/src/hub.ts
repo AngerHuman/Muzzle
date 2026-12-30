@@ -529,6 +529,14 @@ export function createHubServer(options: HubServerOptions): HubServer {
      * the kernel's first-line filter.
      */
     const acceptedOpIds = new Set<number>();
+    /**
+     * Review follow-up (T21): opIds cancelled after acceptance but before
+     * the handler ran — shifted off the queue with the `onOp` microtask
+     * still pending. The dispatcher checks this set so a cancelled op never
+     * reaches a handler; entries clear when the op settles. (Ops still
+     * sitting in `opQueue` are spliced out directly at the cancel.)
+     */
+    const cancelledOpIds = new Set<number>();
     let dispatching = false;
     /** Set once the peer answers DRAIN; the close then waits for every accepted op. */
     let drainAcked = false;
@@ -609,13 +617,29 @@ export function createHubServer(options: HubServerOptions): HubServer {
           if (op === undefined) break;
           inflight++;
           void Promise.resolve()
-            .then(() => ops.onOp(id, tunnel, op))
+            .then(() => {
+              // Review follow-up (T21): a cancel that landed after the shift
+              // but before this microtask ran must still keep the op away
+              // from the handler — the port has no invocation to claim yet,
+              // so the kernel answers the cancel itself.
+              if (cancelledOpIds.has(op.opId)) {
+                sendErrorFrame(tunnel, {
+                  opId: op.opId,
+                  code: "cancelled",
+                  message: "Operation cancelled.",
+                  retryable: false,
+                });
+                return;
+              }
+              return ops.onOp(id, tunnel, op);
+            })
             .catch(() => {
               tunnel.close(1011, "port failure", { hard: true });
             })
             .finally(() => {
               inflight--;
               acceptedOpIds.delete(op.opId);
+              cancelledOpIds.delete(op.opId);
               closeIfDrained();
               kickDispatcher(id);
             });
@@ -890,16 +914,39 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         case MESSAGE_TYPE.OP_CANCEL: {
-          // T21: ready/draining only — a cancel references an in-flight op,
-          // which exists only after admission. The port owns the cancel
-          // semantics; an unwired port ignores the frame (capability-gated
-          // peers never send it to a host that cannot serve it).
+          // T21: ready/draining only — a cancel references an accepted op,
+          // which exists only after admission. An unwired port ignores the
+          // frame (capability-gated peers never send it to a host that
+          // cannot serve it).
           if (phaseState.phase === "handshaking") {
             closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }
+          const onOpCancel = ops.onOpCancel;
+          if (onOpCancel === undefined) break;
+          // Review follow-up (T21): a cancel for an op still sitting in the
+          // queue never reached the port, so its invocation registry cannot
+          // see the cancel — splice the op out here so it never reaches a
+          // handler when a slot opens, and answer it exactly once.
+          const queuedIndex = opQueue.findIndex((op) => op.opId === msg.opId);
+          if (queuedIndex !== -1) {
+            opQueue.splice(queuedIndex, 1);
+            acceptedOpIds.delete(msg.opId);
+            sendErrorFrame(tunnel, {
+              opId: msg.opId,
+              code: "cancelled",
+              message: "Operation cancelled.",
+              retryable: false,
+            });
+            closeIfDrained();
+          } else if (acceptedOpIds.has(msg.opId)) {
+            // In flight, or shifted with the onOp microtask still pending:
+            // remember the cancel so the dispatcher skips the handler; the
+            // port answers in-flight invocations itself.
+            cancelledOpIds.add(msg.opId);
+          }
           try {
-            ops.onOpCancel?.(exclaveId, msg);
+            onOpCancel(exclaveId, msg);
           } catch {
             tunnel.close(1011, "port failure", { hard: true });
             break readLoop;

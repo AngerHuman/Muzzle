@@ -1435,9 +1435,6 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // from a resolvePeer side table: a concurrent peer resolution for the
       // same exclave cannot overwrite it before the admit lands.
       const connection = connectionFor(exclaveId, tunnel, peer.remoteAddress ?? null);
-      // The admitted tunnel owns the slot from here on: index it for the
-      // exclave-id-only lookups (`opsPort.onEventAck`).
-      tunnelsByExclave.set(exclaveId, tunnel);
       appContext.run(connection.identity.ctx, () => {
         // T3: revoked_at is re-checked at the commit point — a revocation
         // that landed mid-handshake (after resolvePeer/onAttest) must not
@@ -1472,6 +1469,14 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           connection.close("error");
           return;
         }
+        // Review follow-up: index the tunnel for the exclave-id-only
+        // lookups (`opsPort.onEventAck`, `opsPort.onOpCancel`) only NOW —
+        // after the domain accepted. A refused admission (revoked_at
+        // re-check, domain refusal) must never be reachable through the
+        // index, even briefly; the kernel notifies `onAdmitted`
+        // synchronously, so no exclave-id-only frame can arrive before
+        // this point anyway.
+        tunnelsByExclave.set(exclaveId, tunnel);
         // F01: the domain accepted the session — this is the transaction's
         // commit point. Apply every staged DB mutation atomically, including
         // the cert promotion guarded by the admitted peer's own fingerprint.

@@ -987,6 +987,62 @@ describe("createHubServer", () => {
     await teardown(hub2);
   });
 
+  test("13e. OP_CANCEL splices a still-queued op so it never reaches the handler (T21 follow-up)", async () => {
+    const gates: Array<() => void> = [];
+    let started = 0;
+    const cancels: number[] = [];
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({ ok: true, welcome: makeWelcome({ maxInflight: 1 }) }),
+      },
+      ops: {
+        onOp: () => {
+          started++;
+          return new Promise<void>((resolve) => {
+            gates.push(resolve);
+          });
+        },
+        onOpCancel: (_id, cancel) => {
+          cancels.push(cancel.opId);
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    // Op 1 takes the only inflight slot; op 2 waits in the queue.
+    client.send(makeOp(1));
+    await waitFor("the first op starts", () => started === 1);
+    client.send(makeOp(2));
+    await sleep(20);
+    expect(started).toBe(1);
+
+    // Cancel the QUEUED op: the kernel splices it out (the port has no
+    // invocation to claim yet) and answers it exactly once.
+    client.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 2 });
+    await waitFor("the cancelled answer arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 2),
+    );
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 2)).toMatchObject({
+      code: "cancelled",
+      retryable: false,
+    });
+    expect(cancels).toEqual([2]);
+
+    // The slot opens: op 2 was spliced, so nothing new dispatches.
+    gates[0]?.();
+    await sleep(20);
+    expect(started).toBe(1);
+
+    // The spliced opId is free again immediately.
+    client.send(makeOp(2));
+    await waitFor("the reused opId dispatches", () => started === 2);
+    gates[1]?.();
+
+    await teardown(hub);
+  });
+
   test("14. close racing resolvePeer leaves no tunnel behind", async () => {
     let release!: (value: { ok: true; exclaveId: string }) => void;
     const hub = createTestHub({

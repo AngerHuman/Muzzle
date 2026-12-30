@@ -2350,6 +2350,34 @@ describe("T3 admission atomicity", () => {
     expect(rig.hub.getPresence("ex_1").connected).toBe(false);
   });
 
+  test("a refused admission never indexes the tunnel for exclave-id lookups (review follow-up)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    await handshake(rig, tunnel);
+    // The revocation lands after the attest staged its mutations.
+    rig.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = 'ex_1'")
+      .run(new Date().toISOString());
+
+    // Spy on the domain heartbeat: an exclave-id-only frame (EVENT_ACK)
+    // reaches the connection only through the tunnelsByExclave index.
+    const heartbeats: unknown[] = [];
+    const originalHeartbeat = rig.hub.heartbeat.bind(rig.hub);
+    rig.hub.heartbeat = (peer, at) => {
+      heartbeats.push(peer);
+      originalHeartbeat(peer, at);
+    };
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+    expect(tunnel.state).toBe("closed");
+
+    // A late exclave-id-only frame must not reach the refused connection:
+    // the index is populated only on accept, never for a rejected tunnel.
+    rig.ports.opsPort.onEventAck?.("ex_1", { type: MESSAGE_TYPE.EVENT_ACK, eventId: 1 });
+    expect(heartbeats).toEqual([]);
+  });
+
   test("a conflict displace supersedes the old session row instead of hard-evicting (T3)", async () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
