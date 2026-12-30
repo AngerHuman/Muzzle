@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [0.10.9](https://github.com/AngerHuman/Muzzle/compare/v0.10.8...v0.10.9) (2026-12-30)
+
+
+### Bug Fixes
+
+* **ci:** run the docker-smoke exclave build from a writable workdir ([f6197e4](https://github.com/AngerHuman/Muzzle/commit/f6197e44fe10d452ec3799995905eea37e9515c7))
+* **deploy:** run Hub container non-root with hardened compose ([bd124c4](https://github.com/AngerHuman/Muzzle/commit/bd124c43b21b05fbd57591a032177744336d7308))
+* **navigator:** add profile quotas and OS-level browser isolation ([26257b2](https://github.com/AngerHuman/Muzzle/commit/26257b245d4ac4fcace5148a3a90d6f06cf6e619))
+* **navigator:** harden reveal/fill checks against page main-world JS ([3b5286d](https://github.com/AngerHuman/Muzzle/commit/3b5286d903fddf27e9043d0cf5523338d47b6117))
+* **security:** 0.10.9 encryption at rest, non-root deploy, quotas and navigator hardening ([feb03eb](https://github.com/AngerHuman/Muzzle/commit/feb03eb804fb02cfd490ea0ccd175792d1f43e2c))
+* **security:** address 0.10.9 batch review follow-ups ([dfefc1e](https://github.com/AngerHuman/Muzzle/commit/dfefc1e52ab2ed7b9a3b922887126fabcecd7215))
+* **storage:** encrypt secrets and source credentials at rest ([a3d2f2a](https://github.com/AngerHuman/Muzzle/commit/a3d2f2af4b0019d2e49f141f524fb224998ce502))
+
 ## [0.10.8](https://github.com/AngerHuman/Muzzle/compare/v0.10.7...v0.10.8) (2026-12-30)
 
 
