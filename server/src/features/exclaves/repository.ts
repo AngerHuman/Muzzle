@@ -109,8 +109,9 @@ export function insertExclave(db: Database, exclave: NewExclaveRow): ExclaveRow 
   db.query(
     `INSERT INTO exclaves
       (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target, artifact_path,
-       artifact_size, downloads, created_at, revoked_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`,
+       artifact_size, artifact_version, artifact_sha256, artifact_cert_fingerprint,
+       downloads, created_at, revoked_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`,
   ).run(
     exclave.id,
     exclave.name,
@@ -121,6 +122,9 @@ export function insertExclave(db: Database, exclave: NewExclaveRow): ExclaveRow 
     exclave.target,
     exclave.artifactPath,
     exclave.artifactSize,
+    exclave.artifactVersion,
+    exclave.artifactSha256,
+    exclave.artifactCertFingerprint,
     exclave.createdAt,
   );
 

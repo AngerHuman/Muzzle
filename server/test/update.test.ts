@@ -70,6 +70,14 @@ async function fetchChunk(
 describe("update.check over the exclave channel", () => {
   test("a row built before release metadata offers nothing", async () => {
     const built = await ctx.buildMockExclave();
+    // Simulate the installer-era row: 0.10.5 records artifact_version /
+    // artifact_sha256 on the initial build, so a genuinely pre-metadata row is
+    // produced here by clearing the release columns.
+    ctx.instance.db
+      .query(
+        "UPDATE exclaves SET artifact_version = NULL, artifact_sha256 = NULL, artifact_cert_fingerprint = NULL WHERE id = ?",
+      )
+      .run(built.exclave.id);
     const { connection } = await openExclave(ctx, built.credentials);
 
     // The installer-era row has an artifact but no `artifact_version`: the Hub
@@ -277,9 +285,9 @@ describe("admin release routes", () => {
       rollbackVersion?: string;
     };
     expect(record.availableVersion).toBe(PRODUCT_VERSION);
-    // The mock row had no release metadata, so there is nothing to roll back to
-    // yet — the previous artifact exists but was never a labelled release.
-    expect(record.rollbackVersion).toBeUndefined();
+    // The initial build already records its release metadata (0.10.5), so the
+    // first update has a labelled release to roll back to: the initial artifact.
+    expect(record.rollbackVersion).toBe(PRODUCT_VERSION);
 
     const after = getExclaveRow(ctx.instance.db, built.exclave.id);
     expect(after?.artifact_version).toBe(PRODUCT_VERSION);
@@ -311,9 +319,9 @@ describe("admin release routes", () => {
 
   test("rollback needs an explicit downgrade confirmation and swaps the release", async () => {
     const built = await ctx.buildMockExclave();
-    // Two rebuilds: the first upgrades the legacy row to a labelled release, the
-    // second gives that release a version — only then is there a target with a
-    // version to roll back to.
+    // Two rebuilds: the initial build is already a labelled release (0.10.5),
+    // the first update makes it the rollback target, and the second gives that
+    // target a successor to roll back from.
     await ctx.api(`/api/exclaves/${built.exclave.id}/update`, { method: "POST" });
     const updated = getExclaveRow(ctx.instance.db, built.exclave.id);
     await ctx.api(`/api/exclaves/${built.exclave.id}/update`, { method: "POST" });

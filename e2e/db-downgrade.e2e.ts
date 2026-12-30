@@ -31,13 +31,13 @@ import { drainStream, OutputTail } from "./helpers/io";
  *   with `git show v0.9.21:server/src/core/db.ts`: `DB_SCHEMA_VERSION = 1`
  *   and the same refusal message this build uses.
  * - EXPECTED_OLD_VERSION / the assertions below pin the expected result: the
- *   old binary REFUSES a current-schema (version 2) database — non-zero exit
- *   before readiness, the stable refusal message on stderr
- *   ("Refusing to open database: schema version 2 is newer than supported
- *   version 1 (downgrade not supported)"), and the database file left
- *   byte-identical (sha256) with its full schema and every row unchanged.
- *   The guard reads the stamp before any pragma or migration that could
- *   write, so the refusal itself never mutates the file.
+ *   old binary REFUSES a current-schema (DB_SCHEMA_VERSION) database — non-zero
+ *   exit before readiness, the stable refusal message on stderr
+ *   ("Refusing to open database: schema version <DB_SCHEMA_VERSION> is newer
+ *   than supported version 1 (downgrade not supported)"), and the database
+ *   file left byte-identical (sha256) with its full schema and every row
+ *   unchanged. The guard reads the stamp before any pragma or migration that
+ *   could write, so the refusal itself never mutates the file.
  * - If the launcher ever exits before printing its readiness line, startServer
  *   fails with the exact exit code and stderr — that is where the old
  *   binary's refusal surfaces.
@@ -47,7 +47,11 @@ import { drainStream, OutputTail } from "./helpers/io";
  * (the extra `traffic_tag` column) and falls through to `DROP TABLE ops_log` —
  * a silent, destructive downgrade. Pinning that destruction as expected
  * behavior would enshrine data loss in a green test, so it is reported for a
- * supported guard instead of being asserted here.
+ * supported guard instead of being asserted here. Fixed in this build
+ * (0.10.5): migrateOpsLogTable preserves an unrecognized layout as a backup
+ * table with a loud diagnostic instead of dropping it, and the schema version
+ * bump makes pre-0.10.5 binaries refuse the database outright — see
+ * server/src/core/db-migrations.test.ts.
  */
 
 const OLD_TAG = "v0.9.21";
@@ -424,7 +428,7 @@ afterAll(() => {
 
 describe("downgrade with the actual previous-release binary", () => {
   test(
-    "old binary refuses a current-schema (v2) DB: non-zero exit, stable refusal message, byte-identical file",
+    "old binary refuses a current-schema DB: non-zero exit, stable refusal message, byte-identical file",
     async () => {
       // Re-record at test start so the test is self-contained.
       expect(sha256File(copyPath)).toBe(copyShaBefore);

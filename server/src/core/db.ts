@@ -424,12 +424,29 @@ function tableNames(db: Database): Set<string> {
   );
 }
 
-function columnNames(db: Database, table: string): Set<string> {
-  return new Set(
-    (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(
-      (column) => column.name,
-    ),
+/** The table's column names in DDL order (PRAGMA table_info orders by cid). */
+function orderedColumnNames(db: Database, table: string): string[] {
+  return (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(
+    (column) => column.name,
   );
+}
+
+function columnNames(db: Database, table: string): Set<string> {
+  return new Set(orderedColumnNames(db, table));
+}
+
+/**
+ * A backup table name for `table` that collides with nothing in the database:
+ * `<table>_backup`, then `<table>_backup_2`, `_3`, … so a repeated migration
+ * never clobbers the backup an earlier run left behind.
+ */
+function nextBackupTableName(db: Database, table: string): string {
+  const tables = tableNames(db);
+  if (!tables.has(`${table}_backup`)) return `${table}_backup`;
+  for (let suffix = 2; ; suffix += 1) {
+    const candidate = `${table}_backup_${suffix}`;
+    if (!tables.has(candidate)) return candidate;
+  }
 }
 
 // --- 0.10.0 PR 2: legacy sudo_requests -> operations + sudo_executions --------------------
@@ -660,34 +677,60 @@ const OPS_LOG_COLUMNS = `${OPS_LOG_COLUMNS_WITH_SOURCE},traffic_tag`;
 
 /**
  * Brings `ops_log` to the current layout: adds `source_id` and/or
- * `traffic_tag` in place for older databases (rows preserved), or drops and
- * recreates an incompatible stale layout.
+ * `traffic_tag` in place for the known older layouts (rows preserved), all
+ * inside one transaction so a crash cannot leave a half-added layout.
+ *
+ * An UNRECOGNIZED layout is never dropped — the pre-0.10.5 behavior (`DROP
+ * TABLE ops_log`, the v0.9.12 hazard documented in e2e/db-downgrade.e2e.ts)
+ * destroyed audit history on a downgrade. Instead the table is renamed to a
+ * backup table (rows and shape fully preserved), a loud diagnostic names the
+ * actual columns, and SCHEMA recreates a fresh `ops_log` next to it; recovery
+ * is a manual copy out of the backup. The rename runs before SCHEMA, which is
+ * why the stale index names are dropped here: indexes follow the renamed
+ * table and would otherwise make SCHEMA's `CREATE INDEX IF NOT EXISTS` skip
+ * the fresh table's indexes.
  */
 function migrateOpsLogTable(db: Database): void {
   if (!tableNames(db).has("ops_log")) return;
-  const current = [...columnNames(db, "ops_log")].join(",");
+  const current = orderedColumnNames(db, "ops_log").join(",");
   if (current === OPS_LOG_COLUMNS) return;
-  if (current === OPS_LOG_COLUMNS_BASE) {
-    db.exec("ALTER TABLE ops_log ADD COLUMN source_id TEXT;");
-    db.exec("ALTER TABLE ops_log ADD COLUMN traffic_tag TEXT;");
-    return;
-  }
-  if (current === OPS_LOG_COLUMNS_WITH_SOURCE) {
-    db.exec("ALTER TABLE ops_log ADD COLUMN traffic_tag TEXT;");
-    return;
-  }
-  db.exec("DROP TABLE ops_log;");
+  db.transaction(() => {
+    if (current === OPS_LOG_COLUMNS_BASE) {
+      db.exec("ALTER TABLE ops_log ADD COLUMN source_id TEXT;");
+      db.exec("ALTER TABLE ops_log ADD COLUMN traffic_tag TEXT;");
+      return;
+    }
+    if (current === OPS_LOG_COLUMNS_WITH_SOURCE) {
+      db.exec("ALTER TABLE ops_log ADD COLUMN traffic_tag TEXT;");
+      return;
+    }
+    const backup = nextBackupTableName(db, "ops_log");
+    db.exec(`ALTER TABLE ops_log RENAME TO ${backup};`);
+    db.exec("DROP INDEX IF EXISTS idx_ops_log_ts;");
+    db.exec("DROP INDEX IF EXISTS idx_ops_log_exclave_id;");
+    console.warn(
+      `[muzzle-server] ops_log has an unrecognized layout (columns: ${current}); ` +
+        `the table was preserved as ${backup} and recreated with the current schema. ` +
+        `Copy any needed rows out of ${backup} manually.`,
+    );
+  })();
 }
-
-const SECRET_SOURCES_COLUMNS =
-  "id,name,kind,base_url,config_json,credential_ref,refresh_mode,refresh_ttl_ms," +
-  "max_concurrent,enabled,decryptable,last_sync_at,last_error,created_at,updated_at";
 
 /**
  * Rewrites `secret_sources` when it was created with the CHECK that named
  * providers. SQLite cannot alter a constraint, so the table is rebuilt: foreign
  * keys off (a no-op inside a transaction, hence outside `BEGIN`), rebuild and
  * rename inside one transaction, then verify the child rows still resolve.
+ *
+ * The copy is DYNAMIC: whatever columns the existing table has are carried
+ * over when the current layout can hold them (read back from the freshly
+ * built table, so the copy cannot drift from `secretSourcesDdl`), and
+ * `default_rest` is carried onto `default_browser` — the rename
+ * `migrateSecretsRestToBrowser` performs, which runs only AFTER this
+ * migration. A fixed column list here silently reset operator-set `default_*`
+ * modes to the DDL defaults. A column the current layout cannot hold at all
+ * is not silently lost either: the original table is first preserved as a
+ * backup (data copy) with a loud diagnostic, then dropped as usual.
  *
  * Kinds are registered from the rows themselves before the copy, so a kind whose
  * driver this build no longer has survives as `no_driver` instead of vanishing.
@@ -698,6 +741,8 @@ function migrateSourceKindsTable(db: Database): void {
     .get() as { sql: string } | null;
   if (!schema?.sql.includes("CHECK (kind IN")) return;
 
+  const existing = orderedColumnNames(db, "secret_sources");
+
   db.exec("PRAGMA foreign_keys = OFF;");
   try {
     db.exec("BEGIN;");
@@ -707,9 +752,37 @@ function migrateSourceKindsTable(db: Database): void {
     // over it would fail on a column mismatch and brick every start.
     db.exec("DROP TABLE IF EXISTS secret_sources_new;");
     db.exec(secretSourcesDdl("secret_sources_new"));
+
+    // [target column, source column] pairs; same name wins, default_rest is
+    // carried onto default_browser unless the table already has one.
+    const target = orderedColumnNames(db, "secret_sources_new");
+    const copies: Array<[string, string]> = [];
+    const unmappable: string[] = [];
+    for (const column of existing) {
+      if (target.includes(column)) {
+        copies.push([column, column]);
+      } else if (
+        column === "default_rest" &&
+        target.includes("default_browser") &&
+        !existing.includes("default_browser")
+      ) {
+        copies.push(["default_browser", "default_rest"]);
+      } else {
+        unmappable.push(column);
+      }
+    }
+    if (unmappable.length > 0) {
+      const backup = nextBackupTableName(db, "secret_sources");
+      db.exec(`CREATE TABLE ${backup} AS SELECT * FROM secret_sources;`);
+      console.warn(
+        `[muzzle-server] secret_sources has column(s) the current layout cannot hold ` +
+          `(${unmappable.join(", ")}); the original rows were preserved as ${backup} ` +
+          `before the rebuild. Copy any needed values out of ${backup} manually.`,
+      );
+    }
     db.exec(
-      `INSERT INTO secret_sources_new (${SECRET_SOURCES_COLUMNS})
-       SELECT ${SECRET_SOURCES_COLUMNS} FROM secret_sources;`,
+      `INSERT INTO secret_sources_new (${copies.map(([to]) => to).join(",")})
+       SELECT ${copies.map(([, from]) => from).join(",")} FROM secret_sources;`,
     );
     db.exec("DROP TABLE secret_sources;");
     db.exec("ALTER TABLE secret_sources_new RENAME TO secret_sources;");
@@ -735,11 +808,11 @@ function migrateSourceKindsTable(db: Database): void {
  * Adds the per-source default access modes to databases created before they
  * existed. Defaults match the fresh-table DDL (inject only), so a migrated
  * source imports exactly like a new one. `migrateSourceKindsTable`'s rebuild
- * never sees these columns: it copies `SECRET_SOURCES_COLUMNS` (the 15 legacy
- * columns) into a table built by `secretSourcesDdl`, whose defaults fill the
- * remainder — this migration is what covers a post-`source_kinds` database.
- * The `default_browser` arm also covers databases whose `default_rest` column
- * was renamed by `migrateSecretsRestToBrowser` (it runs first).
+ * copies whatever columns the old table has (including any `default_*` values
+ * already set), so this migration only covers a post-`source_kinds` database
+ * that never had the columns. The `default_browser` arm also covers databases
+ * whose `default_rest` column was renamed by `migrateSecretsRestToBrowser`
+ * (it runs first).
  */
 function migrateSecretSourcesTable(db: Database): void {
   if (!tableNames(db).has("secret_sources")) return;
@@ -840,12 +913,15 @@ function migrateSecretBindingsTable(db: Database): void {
 function migrateExclavesRotationColumns(db: Database): void {
   if (!tableNames(db).has("exclaves")) return;
   const cols = columnNames(db, "exclaves");
-  if (!cols.has("last_seen_at")) {
-    db.exec("ALTER TABLE exclaves ADD COLUMN last_seen_at TEXT;");
-  }
-  if (!cols.has("last_pins_hash")) {
-    db.exec("ALTER TABLE exclaves ADD COLUMN last_pins_hash TEXT;");
-  }
+  if (cols.has("last_seen_at") && cols.has("last_pins_hash")) return;
+  db.transaction(() => {
+    if (!cols.has("last_seen_at")) {
+      db.exec("ALTER TABLE exclaves ADD COLUMN last_seen_at TEXT;");
+    }
+    if (!cols.has("last_pins_hash")) {
+      db.exec("ALTER TABLE exclaves ADD COLUMN last_pins_hash TEXT;");
+    }
+  })();
 }
 
 /**
@@ -858,12 +934,15 @@ function migrateExclavesRotationColumns(db: Database): void {
 function migrateExclavesPostureColumns(db: Database): void {
   if (!tableNames(db).has("exclaves")) return;
   const cols = columnNames(db, "exclaves");
-  if (!cols.has("last_posture_json")) {
-    db.exec("ALTER TABLE exclaves ADD COLUMN last_posture_json TEXT;");
-  }
-  if (!cols.has("last_posture_at")) {
-    db.exec("ALTER TABLE exclaves ADD COLUMN last_posture_at TEXT;");
-  }
+  if (cols.has("last_posture_json") && cols.has("last_posture_at")) return;
+  db.transaction(() => {
+    if (!cols.has("last_posture_json")) {
+      db.exec("ALTER TABLE exclaves ADD COLUMN last_posture_json TEXT;");
+    }
+    if (!cols.has("last_posture_at")) {
+      db.exec("ALTER TABLE exclaves ADD COLUMN last_posture_at TEXT;");
+    }
+  })();
 }
 
 /**
@@ -879,22 +958,32 @@ function migrateExclavesPostureColumns(db: Database): void {
 function migrateExclavesSudoColumns(db: Database): void {
   if (!tableNames(db).has("exclaves")) return;
   const cols = columnNames(db, "exclaves");
-  if (!cols.has("sudo_enabled")) {
-    db.exec(
-      "ALTER TABLE exclaves ADD COLUMN sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1));",
-    );
+  if (
+    cols.has("sudo_enabled") &&
+    cols.has("sudo_policy") &&
+    cols.has("sudo_allowed_bins") &&
+    cols.has("sudo_lease_expires_at")
+  ) {
+    return;
   }
-  if (!cols.has("sudo_policy")) {
-    db.exec(
-      "ALTER TABLE exclaves ADD COLUMN sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN ('always','approve','lease'));",
-    );
-  }
-  if (!cols.has("sudo_allowed_bins")) {
-    db.exec("ALTER TABLE exclaves ADD COLUMN sudo_allowed_bins TEXT NOT NULL DEFAULT '[]';");
-  }
-  if (!cols.has("sudo_lease_expires_at")) {
-    db.exec("ALTER TABLE exclaves ADD COLUMN sudo_lease_expires_at TEXT;");
-  }
+  db.transaction(() => {
+    if (!cols.has("sudo_enabled")) {
+      db.exec(
+        "ALTER TABLE exclaves ADD COLUMN sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1));",
+      );
+    }
+    if (!cols.has("sudo_policy")) {
+      db.exec(
+        "ALTER TABLE exclaves ADD COLUMN sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN ('always','approve','lease'));",
+      );
+    }
+    if (!cols.has("sudo_allowed_bins")) {
+      db.exec("ALTER TABLE exclaves ADD COLUMN sudo_allowed_bins TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!cols.has("sudo_lease_expires_at")) {
+      db.exec("ALTER TABLE exclaves ADD COLUMN sudo_lease_expires_at TEXT;");
+    }
+  })();
 }
 
 /**
@@ -1055,13 +1144,18 @@ export function isSqliteConstraintError(
  * ship INSIDE version 2: their migrations (sudo_executions, the legacy
  * sudo_requests move, secrets.require_approval, the PR 3 rest -> browser
  * column rename) are guarded by sqlite_master / PRAGMA table_info, never by
- * `currentVersion`. Releases up
+ * `currentVersion`. 3 = the 0.10.5 security batch: non-destructive,
+ * transactional migrations (an unrecognized `ops_log` layout is backed up
+ * instead of dropped, the `secret_sources` rebuild copies whatever columns
+ * exist) and initial-build artifact metadata. The 0.10.5 migrations
+ * themselves are likewise guarded by sqlite_master / PRAGMA table_info.
+ * Releases up
  * to v0.9.13 never read or wrote `user_version`; v0.9.21+ enforces this
  * guard, which is why e2e/db-downgrade.e2e.ts pins OLD_TAG to v0.9.21 — the
- * old binary refuses a version-2 database with the stable message below,
+ * old binary refuses a version-3 database with the stable message below,
  * leaving the file byte-identical.
  */
-export const DB_SCHEMA_VERSION = 2;
+export const DB_SCHEMA_VERSION = 3;
 
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
