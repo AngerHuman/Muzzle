@@ -12,7 +12,6 @@ import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
 import { IsOptional, IsString, MaxLength, Validator } from "@muzzle/validator";
 import { MAX_OP_ID, OP_REQUEST_MAX_BYTES, OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "./config";
-import { recentInWindow } from "./ratelimit";
 import { isRecord } from "./validation";
 
 /** The slice of a live connection an ops handler is allowed to touch. */
@@ -188,6 +187,14 @@ export function ordinaryAuditRow(ctx: OpAuditContext): OpAuditRow {
 export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   describe(): ExclaveOpsDescriptor;
   handle(conn: Peer, payload: Record<string, unknown>): Promise<OpOutcome>;
+  /**
+   * Session-end notification (T15): the hub calls this once per ended session
+   * (close, supersede, evict, shutdown) so a handler can drop the ended peer's
+   * in-memory state — the composed handler clears that exclave's rate windows
+   * instead of leaking one table entry per exclave ever seen. Optional:
+   * handlers without per-peer state omit it.
+   */
+  onSessionEnd?(exclaveId: string): void;
 }
 
 /**
@@ -506,10 +513,20 @@ export function composeExclaveOps(
   handlers: ExclaveOpsHandler[],
   config: ServerConfig,
 ): ExclaveOpsHandler {
-  /** One shared sliding window across every composed handler, keyed by exclave id. */
-  const opWindows: Map<string, number[]> = new Map();
-  /** Isolated per-method windows: exclave id -> method -> timestamps. */
-  const methodWindows: Map<string, Map<string, number[]>> = new Map();
+  /**
+   * One shared sliding window across every composed handler, keyed by exclave
+   * id. `Object.create(null)` (T15): the key is peer-supplied, so the table
+   * must have no prototype chain — a `__proto__`/`constructor` exclave id can
+   * neither pollute `Object.prototype` nor read inherited members. Entries are
+   * dropped on session end (`onSessionEnd` below), so a disconnected peer
+   * leaves nothing behind.
+   */
+  const opWindows: Record<string, number[]> = Object.create(null);
+  /**
+   * Isolated per-method windows: exclave id -> method -> timestamps. Same
+   * null-prototype rule; the method key is peer-supplied too.
+   */
+  const methodWindows: Record<string, Record<string, number[]>> = Object.create(null);
   const dispatch: Record<string, ExclaveOpsHandler> = {};
   const capabilities: string[] = [];
   const methodRateLimits: Record<string, MethodRateLimit> = {};
@@ -534,12 +551,31 @@ export function composeExclaveOps(
     }
   }
 
+  /**
+   * The null-prototype window read/prune (T15): the entries of `table[key]`
+   * still inside the window, pruning the key when nothing recent remains.
+   * `Object.hasOwn` guards the read so an absent key never sees an inherited
+   * member even if a table were ever built with a prototype.
+   */
+  function recentInTable(
+    table: Record<string, number[]>,
+    key: string,
+    now: number,
+    windowMs: number,
+  ): number[] {
+    const entries = Object.hasOwn(table, key) ? table[key] : undefined;
+    const recent = (entries ?? []).filter((ts) => now - ts < windowMs);
+    if (recent.length === 0) delete table[key];
+    else table[key] = recent;
+    return recent;
+  }
+
   /** Records one op; returns the milliseconds until the window frees up, or `null` when admitted. */
   function rateGate(conn: OpsPeer, now: number): number | null {
     const exclaveId = conn.identity.exclaveId;
-    const recent = recentInWindow(opWindows, exclaveId, now, config.opsWindowMs);
+    const recent = recentInTable(opWindows, exclaveId, now, config.opsWindowMs);
     if (recent.length < config.opsLimit) {
-      opWindows.set(exclaveId, [...recent, now]);
+      opWindows[exclaveId] = [...recent, now];
       return null;
     }
     const oldest = recent[0] ?? now;
@@ -555,14 +591,17 @@ export function composeExclaveOps(
   ): number | null {
     const windowMs = rule.windowMs ?? config.opsWindowMs;
     const exclaveId = conn.identity.exclaveId;
-    let byMethod = methodWindows.get(exclaveId);
+    let byMethod: Record<string, number[]> | undefined = Object.hasOwn(methodWindows, exclaveId)
+      ? methodWindows[exclaveId]
+      : undefined;
     if (byMethod === undefined) {
-      byMethod = new Map();
-      methodWindows.set(exclaveId, byMethod);
+      const fresh: Record<string, number[]> = Object.create(null);
+      methodWindows[exclaveId] = fresh;
+      byMethod = fresh;
     }
-    const recent = recentInWindow(byMethod, method, now, windowMs);
+    const recent = recentInTable(byMethod, method, now, windowMs);
     if (recent.length < rule.limit) {
-      byMethod.set(method, [...recent, now]);
+      byMethod[method] = [...recent, now];
       return null;
     }
     const oldest = recent[0] ?? now;
@@ -622,6 +661,16 @@ export function composeExclaveOps(
       } catch {
         return sendComposeErr(conn, opId, "server_error");
       }
+    },
+    /**
+     * Session end (T15): drop the ended exclave's windows from BOTH tables so a
+     * disconnected peer leaves no per-connection state behind. The hub holds at
+     * most one live connection per exclave (SlotRegistry), so clearing on
+     * session end cannot reset a still-live peer's budget.
+     */
+    onSessionEnd(exclaveId: string): void {
+      delete opWindows[exclaveId];
+      delete methodWindows[exclaveId];
     },
   };
 }

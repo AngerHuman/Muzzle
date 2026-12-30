@@ -32,11 +32,15 @@ afterEach(async () => {
 
 async function createSecret(body: Record<string, unknown>): Promise<string> {
   const key = (body.key as string | undefined) ?? `op_${crypto.randomUUID().slice(0, 8)}`;
+  // 0.10.8 T22: new secrets default to approval-ON and a deny-all exclave
+  // scope. These tests exercise admission/scope hardening, so they opt out
+  // explicitly: approval off in the body, legacy-style access after create.
   const response = await ctx.api("/api/secrets", {
     method: "POST",
-    body: JSON.stringify({ ...body, key }),
+    body: JSON.stringify({ ...body, key, requireApproval: false }),
   });
   expect(response.status).toBe(201);
+  updateSecretRow(dbPath(ctx), key, "exclave_scope", "all");
   return key;
 }
 
@@ -111,7 +115,7 @@ describe("ops admission hardening", () => {
     expect(JSON.stringify(frame)).not.toContain("scope-corrupt-value");
   });
 
-  test("an empty allowed_bins array is allow-all however it is serialised", async () => {
+  test("0.10.8 T22: an empty allowed_bins array is deny-all however it is serialised", async () => {
     const key = await createSecret({
       value: "spaced-empty-value",
       modes: { plain: false, inject: true, browser: false },
@@ -122,9 +126,11 @@ describe("ops admission hardening", () => {
     const connection = await connectExclave();
     sendOp(connection, 1, "secrets.inject", { key, env: { TOKEN: "value" }, command: "curl" });
 
-    const frame = await opResponse<OkFrame>(connection, 1);
-    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
-    expect(frame.result.values).toEqual({ value: "spaced-empty-value" });
+    // Fail-closed: an empty list used to mean "no restriction"; it now denies.
+    const frame = await opResponse<ErrFrame>(connection, 1);
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(frame.code).toBe("bin_not_allowed");
+    expect(JSON.stringify(frame)).not.toContain("spaced-empty-value");
   });
 
   test("a path command is rejected when an allow-list exists", async () => {

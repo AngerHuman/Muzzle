@@ -158,6 +158,17 @@ describe("mintExecdDownloadTokenOverMtls", () => {
     expect(recorded[0]?.params).toEqual({});
   });
 
+  test("carries the release signature (T24a) through the validated result", async () => {
+    // A well-formed base64 Ed25519 signature shape (88 chars, "==" padding).
+    const signatureB64 = `${"A".repeat(86)}==`;
+    const dialer = fakeDialer(
+      (op) => [resultFrame({ ...VALID_RESULT, signatureB64 }, op.opId)],
+      {},
+    );
+    const result = await mintExecdDownloadTokenOverMtls(CONFIG, { dialer });
+    expect(result.signatureB64).toBe(signatureB64);
+  });
+
   const REJECTION_CASES: {
     name: string;
     script: Script;
@@ -187,6 +198,11 @@ describe("mintExecdDownloadTokenOverMtls", () => {
     {
       name: "rejects a malformed result (wrong token shape)",
       script: { kind: "result", result: { ...VALID_RESULT, token: "not-a-token" } },
+      expect: /malformed/,
+    },
+    {
+      name: "rejects a malformed signatureB64 (T24a)",
+      script: { kind: "result", result: { ...VALID_RESULT, signatureB64: "not-a-signature" } },
       expect: /malformed/,
     },
     {

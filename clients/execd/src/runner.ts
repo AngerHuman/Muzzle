@@ -24,6 +24,7 @@ import {
   IsArrayOf,
   IsOptional,
   IsString,
+  isAbsolutePath,
   MaxLength,
   MinLength,
   Validator,
@@ -38,7 +39,7 @@ import { assertNotInterpreter, assertSafeEnv, FIXED_PATH, InvariantError } from 
 import { type JtiStore } from "./jti-store";
 import { EXECD_PATHS } from "./paths";
 import { verifyGrant } from "./verify";
-import { ARGS_SHAPE_MESSAGE, CWD_SHAPE_MESSAGE } from "./wire-messages";
+import { ARGS_SHAPE_MESSAGE, CWD_ABSOLUTE_MESSAGE, CWD_SHAPE_MESSAGE } from "./wire-messages";
 
 /**
  * The execution half of the sudo gate: one HostSnapshot per operation,
@@ -181,6 +182,176 @@ export function assertRootOwnedPathChain(execPath: string): void {
     if (directory === "/") return;
     directory = dirname(directory);
   }
+}
+
+/**
+ * The run identity `prepare` verifies the target binary against (T15). The Hub
+ * mints every grant with `runAsUid` 0 (server/src/features/sudo/service.ts
+ * `mintGrant`), so the binary a prepare pins is verified under the root-run
+ * identity; `exec` re-applies {@link verifyTargetBinary} with the grant's
+ * ACTUAL `runAsUid` before the spawn, which is where a non-root run's setuid
+ * escalation is refused. Refusing setuid/setgid binaries at prepare time would
+ * break legitimate root use — mount, passwd, crontab run as root through the
+ * gate — so the runAsUid-dependent rule is enforced at exec, where the
+ * identity is known, never guessed.
+ */
+const PREPARE_RUN_AS_UID = 0;
+
+/**
+ * The ONE target-binary verification both op paths apply (T15) — `runPrepare`
+ * and `runExec` used to carry drifting copies (prepare had no setuid/setgid
+ * rule at all while exec's comment claimed parity). The checks, in order:
+ *
+ * 1. the path still stats (a vanished binary is `binary_not_found`);
+ * 2. a root-owned, non-group/world-writable regular file;
+ * 3. no setuid/setgid bit when the run identity is non-root — a setuid-root
+ *    binary executed as a non-root uid silently becomes root, which is exactly
+ *    the unmediated escalation the gate exists to prevent. A ROOT run
+ *    (`runAsUid` 0) legitimately executes setuid binaries (mount, passwd,
+ *    crontab), so the rule respects `runAsUid` instead of refusing blindly;
+ * 4. every directory above the binary is root-owned and non-writable
+ *    ({@link assertRootOwnedPathChain}).
+ *
+ * `details` is spread into every refusal's details (prepare adds `command`,
+ * exec adds nothing beyond `execPath`), so the audit trail keeps its locators.
+ */
+export function verifyTargetBinary(
+  execPath: string,
+  runAsUid: number,
+  details: Record<string, unknown>,
+): Stats {
+  let stats: Stats;
+  try {
+    stats = statSync(execPath);
+  } catch {
+    throw new RunnerError("binary_not_found", `\`${execPath}\` vanished.`, {
+      ...details,
+      execPath,
+    });
+  }
+  if (!stats.isFile() || stats.uid !== 0 || (stats.mode & 0o022) !== 0) {
+    throw new RunnerError(
+      "binary_unsafe",
+      `\`${execPath}\` is not a root-owned, non-writable regular file.`,
+      { ...details, execPath },
+    );
+  }
+  if (runAsUid !== 0 && (stats.mode & 0o6000) !== 0) {
+    throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
+      ...details,
+      execPath,
+    });
+  }
+  assertRootOwnedPathChain(execPath);
+  return stats;
+}
+
+/**
+ * Every ancestor of the working directory must be a real directory, never a
+ * symlink (T15). The cwd itself is realpath-resolved and (on the exec path)
+ * identity-checked, but an ancestor swapped for a symlink between that check
+ * and the spawn would redirect the run — the same swap class
+ * {@link assertRootOwnedPathChain} closes for the binary path. Ownership is
+ * deliberately NOT required here (legitimate cwds live under operator homes
+ * and `/tmp`); only the symlink/non-directory escape is refused, and the
+ * lexical `.`/`..` escape is refused by {@link verifyWorkingDir} up front.
+ */
+export function assertSafeCwdAncestors(cwd: string, details: Record<string, unknown>): void {
+  let directory = dirname(cwd);
+  for (;;) {
+    let stats: Stats;
+    try {
+      stats = lstatSync(directory);
+    } catch {
+      throw new RunnerError("bad_request", `\`${directory}\` on the cwd path cannot be stat'd.`, {
+        ...details,
+        reason: "cwd",
+        directory,
+      });
+    }
+    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+      throw new RunnerError(
+        "bad_request",
+        `\`${directory}\` on the cwd path is a symlink or not a directory.`,
+        { ...details, reason: "cwd", directory },
+      );
+    }
+    if (directory === "/") return;
+    directory = dirname(directory);
+  }
+}
+
+/**
+ * The ONE working-directory verification both op paths apply (T15) — the two
+ * copies had drifted (prepare accepted relative and `..` cwds that the grant
+ * DTO refuses, exec answered a non-directory with the writable message, and
+ * neither validated the ancestors). The checks, in order:
+ *
+ * 1. lexical shape: absolute and `..`-free — the same `isAbsolutePath` rule
+ *    the grant DTO enforces on `exec`, so prepare never accepts what exec
+ *    would refuse (the DTO re-checks it too; this is the fail-closed backstop);
+ * 2. the path resolves (realpath) to an existing entry;
+ * 3. with `requireIdentity` (the exec path): it still resolves to ITSELF — the
+ *    grant pinned this exact path at prepare time, so a swapped symlink must
+ *    not silently redirect the spawn;
+ * 4. a directory, not writable by the caller (owner-write bit when the caller
+ *    owns it, or any group/world-write bit — caller groups are unknown);
+ * 5. no symlink or non-directory ancestor ({@link assertSafeCwdAncestors}).
+ *
+ * Returns the canonical (realpath-resolved) cwd. Refusals are `bad_request`
+ * with `reason: "cwd"`, the vocabulary both paths already answer.
+ */
+export function verifyWorkingDir(
+  requestedCwd: string,
+  callerUid: number,
+  options: { requireIdentity: boolean; details?: Record<string, unknown> },
+): string {
+  const details = options.details ?? {};
+  if (!isAbsolutePath(requestedCwd)) {
+    throw new RunnerError("bad_request", "`cwd` must be an absolute path without `..` segments.", {
+      ...details,
+      reason: "cwd",
+    });
+  }
+  let cwd: string;
+  try {
+    cwd = realpathSync(requestedCwd);
+  } catch {
+    throw new RunnerError("bad_request", "`cwd` does not resolve to an existing path.", {
+      ...details,
+      reason: "cwd",
+    });
+  }
+  if (options.requireIdentity && cwd !== requestedCwd) {
+    throw new RunnerError("bad_request", "`cwd` now resolves elsewhere.", {
+      ...details,
+      reason: "cwd",
+    });
+  }
+  let stats: Stats;
+  try {
+    stats = statSync(cwd);
+  } catch {
+    throw new RunnerError("bad_request", "`cwd` does not resolve to an existing path.", {
+      ...details,
+      reason: "cwd",
+    });
+  }
+  if (!stats.isDirectory()) {
+    throw new RunnerError("bad_request", "`cwd` is not a directory.", {
+      ...details,
+      reason: "cwd",
+    });
+  }
+  // Conservative: caller groups are unknown, so any caller-writable bit refuses.
+  if ((stats.uid === callerUid && (stats.mode & 0o200) !== 0) || (stats.mode & 0o022) !== 0) {
+    throw new RunnerError("bad_request", "`cwd` is writable by the caller.", {
+      ...details,
+      reason: "cwd",
+    });
+  }
+  assertSafeCwdAncestors(cwd, details);
+  return cwd;
 }
 
 /**
@@ -422,6 +593,10 @@ class PrepareCommandDto extends Validator {
 
 class PrepareCwdDto extends Validator {
   @MaxLength(SUDO_REQUEST_LIMITS.maxCwdLength, { message: CWD_LENGTH_MESSAGE })
+  // The same lexical rule the grant DTO enforces on `exec` (T15): prepare must
+  // not accept a relative or `..` cwd that exec would refuse — realpathSync
+  // would otherwise resolve it against the daemon's own working directory.
+  @Custom(isAbsolutePath, { message: CWD_ABSOLUTE_MESSAGE })
   @IsString({ message: CWD_SHAPE_MESSAGE })
   @IsOptional()
   cwd?: string;
@@ -578,46 +753,18 @@ export class Executor {
         });
       }
 
-      let binaryStats: Stats;
-      try {
-        binaryStats = statSync(execPath);
-      } catch {
-        throw new RunnerError("binary_not_found", `\`${execPath}\` vanished while resolving.`, {
-          command,
-        });
-      }
-      if (!binaryStats.isFile() || binaryStats.uid !== 0 || (binaryStats.mode & 0o022) !== 0) {
-        throw new RunnerError(
-          "binary_unsafe",
-          `\`${execPath}\` is not a root-owned, non-writable regular file.`,
-          { command, execPath },
-        );
-      }
-      assertRootOwnedPathChain(execPath);
+      // The one shared target-binary verification (T15): root-owned,
+      // non-writable regular file, setuid/setgid rule respecting the run
+      // identity, root-owned path chain. `prepare` verifies under the Hub's
+      // root-run contract (PREPARE_RUN_AS_UID); `exec` re-checks with the
+      // grant's actual runAsUid before the spawn.
+      verifyTargetBinary(execPath, PREPARE_RUN_AS_UID, { command });
 
-      let cwd: string;
-      let cwdStats: Stats;
       if (prepared.cwdError !== undefined) throw prepared.cwdError;
-      try {
-        cwd = realpathSync(prepared.cwd ?? "/");
-        cwdStats = statSync(cwd);
-      } catch {
-        throw new RunnerError("bad_request", "`cwd` does not resolve to an existing path.", {
-          reason: "cwd",
-        });
-      }
-      if (!cwdStats.isDirectory()) {
-        throw new RunnerError("bad_request", "`cwd` is not a directory.", { reason: "cwd" });
-      }
-      // Conservative: caller groups are unknown, so any caller-writable bit refuses.
-      if (
-        (cwdStats.uid === callerUid && (cwdStats.mode & 0o200) !== 0) ||
-        (cwdStats.mode & 0o022) !== 0
-      ) {
-        throw new RunnerError("bad_request", "`cwd` is writable by the caller.", {
-          reason: "cwd",
-        });
-      }
+      // The one shared working-directory verification (T15): lexical shape,
+      // resolution, directory-ness, caller-writability and symlink-free
+      // ancestors — the same rules `exec` re-applies to the pinned cwd.
+      const cwd = verifyWorkingDir(prepared.cwd ?? "/", callerUid, { requireIdentity: false });
 
       if (prepared.argsError !== undefined) throw prepared.argsError;
       const args = prepared.args;
@@ -701,31 +848,12 @@ export class Executor {
           real,
         });
       }
-      let binaryStats: Stats;
-      try {
-        binaryStats = lstatSync(payload.execPath);
-      } catch {
-        throw new RunnerError("binary_not_found", "`execPath` vanished.", {
-          execPath: payload.execPath,
-        });
-      }
-      if (!binaryStats.isFile() || binaryStats.uid !== 0 || (binaryStats.mode & 0o022) !== 0) {
-        throw new RunnerError("binary_unsafe", "`execPath` is no longer a safe binary.", {
-          execPath: payload.execPath,
-        });
-      }
-      // Same setuid/setgid rule as `prepare` (F08): the grant's `runAsUid`
-      // is the authority, and a non-root run must not escalate silently.
-      if (payload.runAsUid !== 0 && (binaryStats.mode & 0o6000) !== 0) {
-        throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
-          execPath: payload.execPath,
-        });
-      }
-      // Same path-chain check as `prepare`: the directories above the binary
-      // must still be root-owned and non-writable — the grant was minted
-      // against a snapshot of the host, and a user-writable parent could have
-      // been made writable (or the file swapped) since.
-      assertRootOwnedPathChain(payload.execPath);
+      // The one shared target-binary verification (T15), with the grant's
+      // ACTUAL runAsUid: a non-root run refuses a setuid/setgid binary before
+      // the jti is spent, while a root run (the Hub's contract) legitimately
+      // executes mount/passwd/crontab. Same root-owned/writable/path-chain
+      // rules `prepare` applied.
+      verifyTargetBinary(payload.execPath, payload.runAsUid, {});
       // Same denylist rule as `prepare`: a signed grant must not be able to
       // hand the executor a shell it would have refused to prepare.
       assertDenylisted(payload.execPath, { execPath: payload.execPath });
@@ -762,36 +890,11 @@ export class Executor {
       }
 
       // The cwd passed `prepare`, but the filesystem can change between the
-      // two calls: re-apply the same conservative "not writable by the caller"
-      // predicate so root never runs inside a directory the caller just made
-      // writable. Realpath identity matters too — a swapped symlink must not
-      // silently redirect the spawn.
-      let cwdReal: string;
-      try {
-        cwdReal = realpathSync(payload.cwd);
-      } catch {
-        throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
-      }
-      if (cwdReal !== payload.cwd) {
-        throw new RunnerError("bad_request", "`cwd` now resolves elsewhere.", {
-          reason: "cwd",
-        });
-      }
-      let cwdStats: Stats;
-      try {
-        cwdStats = statSync(payload.cwd);
-      } catch {
-        throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
-      }
-      if (
-        !cwdStats.isDirectory() ||
-        (cwdStats.uid === caller.uid && (cwdStats.mode & 0o200) !== 0) ||
-        (cwdStats.mode & 0o022) !== 0
-      ) {
-        throw new RunnerError("bad_request", "`cwd` is writable by the caller.", {
-          reason: "cwd",
-        });
-      }
+      // two calls: re-apply the one shared working-directory verification
+      // (T15) with the identity rule — the grant pinned this exact path, so a
+      // swapped symlink must not silently redirect the spawn — plus the
+      // symlink-free ancestor walk right before the spawn.
+      verifyWorkingDir(payload.cwd, caller.uid, { requireIdentity: true });
 
       advance(attempt, "verify");
 

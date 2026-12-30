@@ -471,3 +471,137 @@ moving.
   order against a fake transport, and the exec's pid/stdio guarantee against the
   real runtime. The full loop — Hub offers, exclave stages, exec's itself, Hub
   promotes `next` — is exercised on a host, which is what §8's migration is.
+
+## 11. muzzle-execd release signing (0.10.8 T24a)
+
+The execd binaries the Hub distributes for `--sudo-gate` installs come from
+the public GitHub releases (`.github/workflows/execd-release.yml`), not from
+the Hub's own build — so the release channel itself is a trust boundary. Since
+0.10.8 every execd release is **Ed25519-signed**, and both the Hub and the
+installer verify the signature against a pinned public key before a single
+byte is cached, served or installed.
+
+### What is signed
+
+The workflow signs, with one Ed25519 key, the raw bytes of:
+
+- `sha256sums.txt` → detached signature asset `sha256sums.txt.sig`;
+- each binary `muzzle-execd-<ver>-linux-<arch>` → `<binary>.sig`.
+
+Each `.sig` asset carries the base64 of the raw 64-byte Ed25519 signature
+(PureEdDSA — the file bytes are signed directly, no prehash), one line,
+optional trailing newline. Ed25519 was chosen because the repo already uses it
+for grant signatures and exclave certificates, and Bun/Node verify it natively
+(`sign(null, bytes, key)` / `verify(null, bytes, key, sig)`).
+
+### The keys
+
+- **Private half**: exists ONLY as the GitHub Actions repository secret
+  `EXECD_RELEASE_SIGNING_KEY` — the base64 (single line) of the PKCS8 PEM
+  private key. It is never committed anywhere in this repository.
+- **Public half**: pinned as a pure constant in
+  `packages/protocol/src/execd-signing.ts` (`EXECD_RELEASE_PUBLIC_KEY_PEM`,
+  SPKI PEM, plus the algorithm name, the `<asset>.sig` naming rule and the
+  signature base64 shape). The module is runtime-pure (no `node:` imports), so
+  the web console can import it; the `node:crypto` verify code itself lives in
+  a small documented copy on each verification side
+  (`server/src/features/sudo/execd-signing.ts` and
+  `clients/basic/src/sudo-gate/execd-signing.ts` — the same accepted
+  duplication pattern as `writeAtomicRootOwned`).
+
+### Secret setup (operator)
+
+1. Generate the keypair once (any of these; the PEM forms are equivalent):
+
+   ```bash
+   # bun (repo toolchain)
+   bun -e 'import {generateKeyPairSync} from "node:crypto";
+   const k = generateKeyPairSync("ed25519");
+   console.log(k.publicKey.export({type:"spki",format:"pem"}).toString());
+   console.error(k.privateKey.export({type:"pkcs8",format:"pem"}).toString());'
+
+   # or openssl
+   openssl genpkey -algorithm ed25519 -out execd-release-key.pem
+   openssl pkey -in execd-release-key.pem -pubout
+   ```
+
+2. Put the **private** key into the repository secret: GitHub repo →
+   Settings → Secrets and variables → Actions → New repository secret, name
+   `EXECD_RELEASE_SIGNING_KEY`, value = the base64 of the PKCS8 PEM, single
+   line:
+
+   ```bash
+   base64 -w0 execd-release-key.pem    # paste this single line as the secret
+   ```
+
+3. Pin the matching **public** key in `packages/protocol/src/execd-signing.ts`
+   (`EXECD_RELEASE_PUBLIC_KEY_PEM`) — for the keypair generated for 0.10.8 it
+   is already pinned; a rotation means replacing that constant in the same
+   change that rolls out the new secret, so old and new releases are never
+   verified against the wrong key. The release workflow enforces this
+   pairing: it derives the public key from `EXECD_RELEASE_SIGNING_KEY` and
+   refuses to publish unless it matches the pinned constant (fail closed on
+   mismatch).
+4. Delete the local private-key file after storing the secret.
+
+### Fail-closed release publishing
+
+The workflow's signing step runs BEFORE the publish step and exits 1 when the
+secret is absent, the base64 does not decode, the key is not a valid
+Ed25519 private key, **or the public key derived from the secret does not
+match the pinned `EXECD_RELEASE_PUBLIC_KEY_PEM`** in
+`packages/protocol/src/execd-signing.ts` — an unsigned or wrongly-keyed
+release is never published silently. The temp key file is created `0600`
+(`umask 077`) and removed on every exit path (`trap EXIT`). The `.sig`
+assets are uploaded with the release (create and `--clobber` upload
+alike).
+
+### How the Hub verifies (server/src/features/sudo/execd-dist.ts)
+
+1. downloads `sha256sums.txt` **and** `sha256sums.txt.sig` through the shared
+   T14 outbound helper (`outboundFetch`: https-only, per-hop redirect
+   validation, streamed byte cap) and verifies the sums signature against the
+   pinned key BEFORE reading the sums — the sums are the trust root for the
+   content address;
+2. downloads the binary and `<binary>.sig` the same way, checks the sha256
+   against the verified sums, and verifies the binary signature against the
+   pinned key BEFORE caching or serving anything;
+3. stores the verified signature as a `.sig` sidecar next to the
+   content-addressed cache entry (a cache entry without its sidecar is
+   re-downloaded and re-verified, never served unsigned), carries it in the
+   mint result (`SudoExecdDownloadTokenResult.signatureB64`) and serves it as
+   the `x-execd-signature` header on `/api/execd/download`.
+
+A missing signature asset, a malformed base64 signature, a wrong-key
+signature, or tampered sums/binary all fail closed with a clear `HttpError`
+(502) — the mint answers `sudo_unavailable` and nothing is cached.
+
+### How the installer verifies (clients/basic/src/sudo-gate/index.ts)
+
+The installer does not just trust the Hub: after the existing `x-execd-sha256`
+cross-checks (header vs mint promise vs actual bytes), it reads
+`x-execd-signature`, cross-checks it against the mint result's `signatureB64`,
+and verifies it over the downloaded bytes against the pinned public key
+BEFORE writing anything. A missing header, a malformed signature, a
+header/mint disagreement or a failed verification refuses the install; a mint
+that promised a signature but a download that carries none is also refused.
+
+### The unsigned opt-in (TEMPORARY migration path)
+
+Unsigned releases are accepted only through an explicit opt-in on **both**
+sides, default OFF, clearly named as temporary:
+
+- Hub: `MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES=1` (config flag
+  `execdAllowUnsignedReleases`) — the Hub then serves unsigned artifacts,
+  honestly labelled (no `signatureB64` in the mint, no `x-execd-signature`
+  header);
+- installer: `sudo ./muzzle-mcp --sudo-gate … --allow-unsigned-execd` —
+  accepts a download without a signature and logs a warning line.
+
+Both knobs exist only to migrate a fleet across the signing rollout and are
+meant to be removed again; an unsigned release is otherwise refused end to
+end. The wire-level suite (`server/test/tcp-mtls-sudo-download.test.ts`) runs
+the Hub with the opt-in against an unsigned stub release and pins the honest
+labelling; the signed path is pinned in `execd-dist.test.ts`, `routes.test.ts`
+and the installer tests, which inject their own generated test keypairs
+through the verify seams (the production pinned key cannot sign test fakes).

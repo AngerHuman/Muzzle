@@ -86,15 +86,22 @@ function makeFakeService(
 
 function makeDb(withGatedSecret: boolean) {
   const db = openDatabase(":memory:");
-  const row = insertSecretRow(
-    db,
-    validateSecretCreate({
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
       key: "gated_login",
       type: "login",
       data: { type: "login", username: "alice", password: SECRET_PASSWORD },
-      ...(withGatedSecret ? { requireApproval: true } : {}),
+      // 0.10.8 T22: new secrets default to all modes off, approval ON,
+      // deny-all ACL and empty-domain deny. These tests exercise the
+      // approval flow, so they opt in explicitly: browser mode on, the live
+      // host allowed, approval only when the test asks for it, and
+      // legacy-style exclave access.
+      modes: { plain: false, inject: false, browser: true },
+      allowedDomains: ["login.test"],
+      requireApproval: withGatedSecret,
     }),
-  );
+    exclaveScope: "all",
+  });
   return { db, secretId: row.id };
 }
 

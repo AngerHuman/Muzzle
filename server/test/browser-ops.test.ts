@@ -42,7 +42,7 @@ const NAVIGATOR_TOKEN = "test-navigator-token";
 const SECRET_PASSWORD = "s3cret-poc-password";
 const INGRESS_HOST = "navigator.test";
 const INGRESS_PORT = 9444;
-const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw=="];
+const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cyE="];
 
 /** The fake navigator's default snapshot body (browser-helpers.ts) and its UTF-8 byte length. */
 const FAKE_SNAPSHOT_TEXT = '- heading "Fake"\n- textbox "user" [ref=e1]';
@@ -137,15 +137,23 @@ async function createLoginSecret(
   key: string,
   extra: Record<string, unknown> = {},
 ): Promise<void> {
+  // 0.10.8 T22: new secrets default to all modes off, approval ON, a
+  // deny-all exclave scope and an empty-domain deny. These tests exercise
+  // the fill flow, so they opt in explicitly: browser mode on, the test host
+  // allowed, approval off, and legacy-style exclave access after create.
   const response = await stack.ctx.api("/api/secrets", {
     method: "POST",
     body: JSON.stringify({
       key,
       type: "login",
       data: { type: "login", username: "alice", password: SECRET_PASSWORD, ...extra },
+      modes: { plain: false, inject: false, browser: true },
+      allowedDomains: ["login.test"],
+      requireApproval: false,
     }),
   });
   expect(response.status).toBe(201);
+  stack.ctx.instance.db.query("UPDATE secrets SET exclave_scope = 'all' WHERE key = ?").run(key);
 }
 
 /**
@@ -179,22 +187,25 @@ function insertExternalLoginSecret(
     db.query("INSERT OR IGNORE INTO source_kinds (kind) VALUES (?)").run("no-such-driver");
     db.query("UPDATE secret_sources SET kind = ? WHERE id = ?").run("no-such-driver", source.id);
   }
-  const row = insertSecretRow(
-    db,
-    validateSecretCreate({
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
       key,
       type: "login",
       data: { type: "login", username: "alice", password: SECRET_PASSWORD },
+      // 0.10.8 T22: see createLoginSecret — explicit browser mode, approval
+      // off and legacy-style exclave access; the domain policy defaults to
+      // the test host (empty now means deny-all).
+      modes: { plain: false, inject: false, browser: true },
+      requireApproval: false,
     }),
-  );
+    exclaveScope: "all",
+  });
   // A pure external secret carries no local value payload.
   db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
-  if (opts.allowedDomains && opts.allowedDomains.length > 0) {
-    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
-      JSON.stringify(opts.allowedDomains),
-      row.id,
-    );
-  }
+  db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+    JSON.stringify(opts.allowedDomains ?? ["login.test"]),
+    row.id,
+  );
   insertBindingRow(db, {
     secretId: row.id,
     sourceId: source.id,
@@ -1277,15 +1288,20 @@ describe("browser.fill_secret", () => {
   test("fill_secret uses the live page URL, not the cached host", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
+    // 0.10.8 T22: the domain policy is deny-unless-listed now, so the redirect
+    // target must be explicitly covered for the fill to follow the live host.
+    stack.ctx.instance.db
+      .query("UPDATE secrets SET allowed_domains = ? WHERE key = 'poc-login'")
+      .run(JSON.stringify(["login.test", "evil.test"]));
     const opened = await openSession(stack);
     await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
       url: "https://login.test/",
     });
     // Simulate a client-side redirect to a different HTTPS/443 host: the fake
-    // navigator's live URL changes without a Hub-mediated navigate. There is
-    // no host allowlist, so the fill follows the live host — the navigator
-    // receives the LIVE host as expectedHost, not the cached one.
+    // navigator's live URL changes without a Hub-mediated navigate. The domain
+    // policy covers both hosts, so the fill follows the live host — the
+    // navigator receives the LIVE host as expectedHost, not the cached one.
     stack.navigator.sessionUrls.set(opened.sessionId, "https://evil.test/phish");
     const res = await callOp(stack.conn, "browser.fill_secret", {
       sessionId: opened.sessionId,

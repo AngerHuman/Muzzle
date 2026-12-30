@@ -9,6 +9,7 @@
  * rides only the `Authorization: Bearer` header.
  */
 
+import { EXECD_SIGNATURE_B64_RE } from "@muzzle/protocol/execd-signing";
 import { type SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
 import { SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
@@ -71,6 +72,12 @@ class MintResultDto extends Validator {
   @Matches(SHA256_RE, "sha256 must be a 64-char lowercase hex digest")
   @IsString("sha256 must be a string")
   sha256: string;
+
+  /** T24a: the release signature over the binary bytes; absent on an unsigned release. */
+  @Matches(EXECD_SIGNATURE_B64_RE, "signatureB64 must be a base64 Ed25519 signature")
+  @IsString("signatureB64 must be a string")
+  @IsOptional()
+  signatureB64?: string;
 
   @Custom(isTokenFreeUrl, "url must be token-free (the token rides the Authorization header)")
   @IsString("url must be a string")

@@ -8,6 +8,7 @@ import { EXECD_PATHS } from "./paths";
 import {
   allWarnings,
   collectStatus,
+  EXECD_ROOT_PATH,
   type ExecResult,
   renderStatus,
   runStatus,
@@ -424,5 +425,19 @@ describe("selfCommand", () => {
       "/home/u/.bun/bin/bun",
       "/srv/index.ts",
     ]);
+  });
+});
+
+describe("the root command PATH (T5)", () => {
+  test("system directories precede /usr/local, so a dropped binary cannot shadow them", () => {
+    // `status`, `keys set` and `uninstall` run root commands through this
+    // PATH: a binary planted in /usr/local/sbin must never be picked instead
+    // of the system /usr/sbin one.
+    expect(EXECD_ROOT_PATH).toBe("/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin");
+    const entries = EXECD_ROOT_PATH.split(":");
+    expect(entries.indexOf("/usr/sbin")).toBeLessThan(entries.indexOf("/usr/local/sbin"));
+    expect(entries.indexOf("/usr/bin")).toBeLessThan(entries.indexOf("/usr/local/bin"));
+    expect(entries.indexOf("/sbin")).toBeLessThan(entries.indexOf("/usr/local/sbin"));
+    expect(entries.indexOf("/bin")).toBeLessThan(entries.indexOf("/usr/local/bin"));
   });
 });

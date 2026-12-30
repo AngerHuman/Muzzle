@@ -194,8 +194,27 @@ export function secretModesFromFlags(plain: number, inject: number, browser: num
   return { plain: plain === 1, inject: inject === 1, browser: browser === 1 };
 }
 
-/** The `modes` defaults a create payload receives. */
-export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, browser: true };
+/**
+ * The `modes` defaults a create payload receives (0.10.8 T22): ALL OFF.
+ * Fail-closed — a new secret is unreachable through every access mode until
+ * an admin explicitly enables one. Existing rows keep their stored flags.
+ */
+export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: false, browser: false };
+
+// --- per-exclave access scope (0.10.8 T22) ------------------------------------------------
+
+/**
+ * The per-exclave access scope of a secret. `all` allows every exclave (the
+ * legacy-grandfathered value the migration stamps on pre-existing rows),
+ * `granted` allows only the exclaves holding a row in the Hub's
+ * `secret_exclave_grants` table, `none` denies every exclave. Enforcement is
+ * fail-closed: an unknown or unreadable scope value denies.
+ */
+export const SECRET_EXCLAVE_SCOPES = ["all", "granted", "none"] as const;
+export type SecretExclaveScope = (typeof SECRET_EXCLAVE_SCOPES)[number];
+
+/** The scope a NEW secret receives: deny-all until an admin grants access. */
+export const DEFAULT_SECRET_EXCLAVE_SCOPE: SecretExclaveScope = "none";
 
 /**
  * Modes a newly imported source item receives. Mirrors the pre-import bind
@@ -447,6 +466,8 @@ export const MAX_URIS = 16;
 export const MAX_URI_BYTES = 2048;
 export const MAX_SCOPE_ITEMS = 32;
 export const MAX_SCOPE_LENGTH = 255;
+/** Cap for the per-exclave grant list of one secret (0.10.8 T22). */
+export const MAX_SECRET_EXCLAVE_GRANTS = 256;
 
 // --- ops frame limits ----------------------------------------------------------------------
 

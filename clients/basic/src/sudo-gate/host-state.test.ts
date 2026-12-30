@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { validateHostState } from "@muzzle/protocol/host-state";
@@ -172,5 +180,80 @@ describe("ensureHostState", () => {
       newHostId: sequenceHostIds(),
     });
     expect(outcome.state.allowedUids).toEqual([1001, 1002]);
+  });
+
+  test("a concurrent reader cannot steal a lock whose pid is complete from the instant it appears (T5)", () => {
+    // The lock is created by staging the pid in a temp file and hard-linking
+    // it into place, so the pid is complete the instant the lock file exists.
+    // Simulate the concurrent second --sudo-gate from inside the owner's
+    // critical section (the read seam runs while the lock is held): the
+    // reader sees the complete, live pid and must NOT steal — it waits and
+    // fails with the timeout error instead. The old create-then-write
+    // sequence exposed an empty lock file in this window, which the stale
+    // rule read as "no live pid" and stole.
+    const path = tempState();
+    // Object holder rather than `let` bindings: the assignments happen inside
+    // the read seam closure, which the control-flow analysis cannot track.
+    const reader: { view: string | null; error: string | null } = { view: null, error: null };
+
+    const outcome = ensureHostState({
+      path,
+      uid: 1001,
+      exclaveId: "ex_a",
+      newHostId: sequenceHostIds(),
+      readFile: (target) => {
+        if (target !== path) return readFileSync(target, "utf8");
+        // The owner holds the lock here. A concurrent reader's view of the
+        // lock file at this instant:
+        reader.view = readFileSync(`${path}.lock`, "utf8");
+        // …and the concurrent reader itself, attempting the same acquisition:
+        let clock = 0;
+        try {
+          ensureHostState({
+            path,
+            uid: 1002,
+            exclaveId: "ex_b",
+            newHostId: sequenceHostIds(),
+            // The reader's clock jumps past its deadline on the first retry.
+            now: () => (clock += 20_000),
+            sleep: () => {},
+          });
+        } catch (error) {
+          reader.error = error instanceof Error ? error.message : String(error);
+        }
+        // The owner's own read: no host.json yet (fresh file).
+        const enoent = new Error("ENOENT") as NodeJS.ErrnoException;
+        enoent.code = "ENOENT";
+        throw enoent;
+      },
+    });
+
+    // The reader saw a complete pid — never an empty/partial file.
+    expect(reader.view).toBe(`${process.pid}\n`);
+    // …so it could not steal the live lock and timed out instead.
+    expect(reader.error).toContain("held by another --sudo-gate run");
+    // The owner completed normally and released the lock.
+    expect(outcome.state.allowedUids).toEqual([1001]);
+    expect(() => statSync(`${path}.lock`)).toThrow();
+    // No staging temp file is left behind on any path.
+    expect(readdirSync(dirname(path)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  test("a crashed run leaves no lock file behind, only an inert temp file (T5)", () => {
+    // If a run dies between staging the pid and linking it, the leftover is a
+    // `<lock>.<pid>.tmp` file — NOT a lock file — so the next run sees no lock
+    // at all and proceeds instead of reading a half-written pid.
+    const path = tempState();
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(`${path}.lock.2147483647.tmp`, "2147483647\n");
+
+    const outcome = ensureHostState({
+      path,
+      uid: 1001,
+      exclaveId: "ex_a",
+      newHostId: sequenceHostIds(),
+    });
+    expect(outcome.created).toBe(true);
+    expect(outcome.state.allowedUids).toEqual([1001]);
   });
 });

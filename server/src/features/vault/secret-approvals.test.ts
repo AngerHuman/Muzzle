@@ -36,6 +36,14 @@ interface Harness {
 
 function makeHarness(): Harness {
   const db = openDatabase(":memory:");
+  // Grant rows FK-reference exclaves(id): the caller identity must exist.
+  db.query(
+    `INSERT INTO exclaves
+      (id, name, token_hash, token_prefix, base_url, target, artifact_path,
+       artifact_size, downloads, created_at, revoked_at)
+     VALUES (?, ?, ?, ?, 'http://127.0.0.1:8081', 'bun-linux-x64', NULL, 0, 0,
+             '2026-01-01T00:00:00.000Z', NULL)`,
+  ).run(EXCLAVE, "materializer", "hash-materializer", "material");
   const config = loadConfig({ dbPath: ":memory:" }, {});
   const hub = new WaiterHub();
   const materializers = new OperationMaterializerRegistry();
@@ -79,47 +87,68 @@ function createApprovedOperation(
 }
 
 function insertText(h: Harness, key: string, value: string) {
-  return insertSecretRow(
-    h.db,
-    validateSecretCreate({
+  return insertSecretRow(h.db, {
+    ...validateSecretCreate({
       key,
       value,
       modes: { plain: true, inject: true, browser: true },
+      allowedBins: ["curl"],
       requireApproval: true,
     }),
-  );
+    // 0.10.8 T22: these tests exercise the approval/materializer flow, not
+    // the per-exclave ACL — opt into legacy-style access explicitly.
+    exclaveScope: "all",
+  });
 }
 
 function insertLogin(h: Harness, key: string, username: string, password: string) {
-  return insertSecretRow(
-    h.db,
-    validateSecretCreate({
+  return insertSecretRow(h.db, {
+    ...validateSecretCreate({
       key,
       type: "login",
       data: { type: "login", username, password },
       modes: { plain: true, inject: true, browser: true },
+      allowedBins: ["curl"],
       requireApproval: true,
     }),
-  );
+    // 0.10.8 T22: see insertText — explicit legacy-style access.
+    exclaveScope: "all",
+  });
 }
 
 describe("preflightSecretAccess", () => {
   test("missing secret, forbidden mode and unknown field fail closed", () => {
     const h = makeHarness();
-    expect(preflightSecretAccess(h.db, "no_such_key", "plain", undefined, [undefined])).toEqual({
+    expect(
+      preflightSecretAccess(h.db, "no_such_key", "plain", undefined, [undefined], EXCLAVE),
+    ).toEqual({
       ok: false,
       failure: { error: "not_found" },
     });
 
     const row = insertText(h, uniqueKey("pf"), "v");
     h.db.query("UPDATE secrets SET plain = 0 WHERE id = ?").run(row.id);
-    const modeDenied = preflightSecretAccess(h.db, row.key, "plain", undefined, [undefined]);
+    const modeDenied = preflightSecretAccess(
+      h.db,
+      row.key,
+      "plain",
+      undefined,
+      [undefined],
+      EXCLAVE,
+    );
     expect(modeDenied).toEqual({
       ok: false,
       failure: { error: "mode_forbidden", mode: "plain" },
     });
 
-    const fieldDenied = preflightSecretAccess(h.db, row.key, "inject", "curl", ["no_such_field"]);
+    const fieldDenied = preflightSecretAccess(
+      h.db,
+      row.key,
+      "inject",
+      "curl",
+      ["no_such_field"],
+      EXCLAVE,
+    );
     expect(fieldDenied).toEqual({
       ok: false,
       failure: { error: "field_not_found", field: "no_such_field" },
@@ -130,12 +159,58 @@ describe("preflightSecretAccess", () => {
   test("a servable request passes with resolved targets", () => {
     const h = makeHarness();
     const row = insertText(h, uniqueKey("pf"), "v");
-    const result = preflightSecretAccess(h.db, row.key, "plain", undefined, [undefined]);
+    const result = preflightSecretAccess(h.db, row.key, "plain", undefined, [undefined], EXCLAVE);
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.row.id).toBe(row.id);
       expect(result.targets).toEqual(["value"]);
     }
+    h.cleanup();
+  });
+
+  test("0.10.8 T22: an exclave without a grant is denied before any policy work", () => {
+    const h = makeHarness();
+    // A deny-all secret (the new-secret default): no grant, scope 'none'.
+    const row = insertSecretRow(
+      h.db,
+      validateSecretCreate({
+        key: uniqueKey("pf"),
+        value: "v",
+        modes: { plain: true, inject: true, browser: true },
+        allowedBins: ["curl"],
+        requireApproval: true,
+      }),
+    );
+    expect(row.exclave_scope).toBe("none");
+    const denied = preflightSecretAccess(h.db, row.key, "plain", undefined, [undefined], EXCLAVE);
+    expect(denied).toEqual({
+      ok: false,
+      failure: { error: "exclave_not_granted" },
+    });
+
+    // Scope 'granted' without a matching grant row still denies.
+    h.db.query("UPDATE secrets SET exclave_scope = 'granted' WHERE id = ?").run(row.id);
+    const stillDenied = preflightSecretAccess(
+      h.db,
+      row.key,
+      "plain",
+      undefined,
+      [undefined],
+      EXCLAVE,
+    );
+    expect(stillDenied).toEqual({
+      ok: false,
+      failure: { error: "exclave_not_granted" },
+    });
+
+    // An explicit grant for the caller exclave allows.
+    h.db
+      .query(
+        "INSERT INTO secret_exclave_grants (secret_id, exclave_id, created_at) VALUES (?, ?, ?)",
+      )
+      .run(row.id, EXCLAVE, new Date().toISOString());
+    const allowed = preflightSecretAccess(h.db, row.key, "plain", undefined, [undefined], EXCLAVE);
+    expect(allowed.ok).toBe(true);
     h.cleanup();
   });
 });

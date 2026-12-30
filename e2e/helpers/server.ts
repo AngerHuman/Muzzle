@@ -195,12 +195,25 @@ export class E2eServer {
   }
 
   async createSecret(body: Record<string, unknown>): Promise<void> {
+    // 0.10.8 T22: production defaults are deny-by-default (modes off, no
+    // exclave grants, approval required). E2E fixture secrets exist to be
+    // exercised by the test exclave, so the helper opts each one into access
+    // explicitly — scope 'all' (every exclave, the legacy-grandfathered
+    // value) and approval off unless the test asks for it.
     const response = await this.api("/api/secrets", {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({ requireApproval: false, ...body }),
     });
     if (response.status !== 201) {
       throw new Error(`create secret failed: ${response.status} ${await response.text()}`);
+    }
+    const record = (await response.json()) as { id?: string };
+    const acl = await this.api(`/api/secrets/${record.id}/exclave-acl`, {
+      method: "PATCH",
+      body: JSON.stringify({ scope: "all", exclaveIds: [] }),
+    });
+    if (acl.status !== 200) {
+      throw new Error(`grant secret access failed: ${acl.status} ${await acl.text()}`);
     }
   }
 

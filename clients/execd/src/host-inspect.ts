@@ -11,10 +11,13 @@
  * The rules are a mirror of `clients/basic/src/sudo-gate/user.ts` (the
  * installer's refusal list), with one deliberate difference: the installer
  * **refuses**, this module only **warns** — `status` is a report, and a report
- * that cannot run on a misconfigured host is useless. The two copies live in
- * different packages on purpose: `clients/execd` is the root-only side and must
- * not link the agent binary (`@muzzle/exclave`), and the parsing is 60 lines of
- * `/etc/passwd`-shape reading rather than a shared contract.
+ * that cannot run on a misconfigured host is useless. The parsing is NOT a
+ * local copy: both packages import the single shared implementation from
+ * `@muzzle/protocol/os-accounts` (they must not link each other), so the
+ * executor sees exactly the sudoers forms the installer refuses — line
+ * continuations, quoted and escaped subjects, comma-separated user lists,
+ * `#<uid>`/`%#<gid>` numeric specs, bang-negation with last-match-wins, and
+ * `User_Alias` resolution across the main file and every drop-in.
  *
  * Everything here is best-effort and non-fatal: a missing file, an unparseable
  * row or an unreachable LDAP-backed user simply produces no verdict.
@@ -22,7 +25,19 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type GroupRow, parseGroupRows, parsePasswdRows } from "@muzzle/protocol/os-accounts";
+import {
+  collectUserAliases,
+  findSudoersGrant,
+  type GroupRow,
+  groupIdsOf,
+  groupNamesOf,
+  parseGroupRows,
+  parsePasswdRows,
+  type SudoersSubject,
+  type UserAliasTable,
+} from "@muzzle/protocol/os-accounts";
+
+export { groupNamesOf };
 
 /** Groups whose membership is root-equivalent on the platforms v2 supports. */
 export const PRIVILEGED_GROUPS = ["root", "sudo", "wheel", "admin"] as const;
@@ -85,76 +100,12 @@ export function parsePasswd(text: string): HostAccount[] {
   }));
 }
 
-/** One `/etc/group` row: `name:x:gid:member,member`. */
 /** One `/etc/group` row: `name:x:gid:member,member` — the shared os-accounts shape. */
 export type { GroupRow };
 
 /** Parses `/etc/group`; malformed rows are skipped, not fatal (the shared os-accounts parser). */
 export function parseGroup(text: string): GroupRow[] {
   return parseGroupRows(text);
-}
-
-/** Every group name an account belongs to: primary first, then supplementary. */
-export function groupNamesOf(account: HostAccount, groups: GroupRow[]): string[] {
-  const names: string[] = [];
-  for (const group of groups) {
-    if (group.gid === account.gid) names.push(group.name);
-    if (group.members.includes(account.name) && !names.includes(group.name)) names.push(group.name);
-  }
-  return names;
-}
-
-/**
- * The sudoers subjects one line grants to, or `null` when the line grants to
- * nobody (a comment, a blank line, a `Defaults` line or a directive).
- */
-function sudoersSubjects(line: string): string[] | null {
-  const trimmed = line.trim();
-  if (trimmed === "" || trimmed.startsWith("#") || trimmed.startsWith("@")) return null;
-  if (/^Defaults([:@>!]|[\s]|$)/i.test(trimmed)) return null;
-  const aliasMatch = /^User_Alias\s+([A-Za-z0-9_]+)\s*=\s*(.+)$/i.exec(trimmed);
-  if (aliasMatch !== null) {
-    return [`alias:${aliasMatch[1]}`, ...(aliasMatch[2] ?? "").split(",").map((s) => s.trim())];
-  }
-  const subject = trimmed.split(/\s+/)[0];
-  return subject === undefined ? null : [subject];
-}
-
-/** True when one sudoers subject covers the account (mirror of the installer's rule). */
-function subjectCovers(subject: string, account: HostAccount, aliases: Set<string>): boolean {
-  const value = subject.trim();
-  if (value === "*" || value.toUpperCase() === "ALL") return true;
-  if (value === account.name) return true;
-  if (value.startsWith("%%")) return false;
-  if (value.startsWith("%:")) return account.groups.includes(value.slice(2));
-  if (value.startsWith("%#")) return false;
-  if (value.startsWith("%")) return account.groups.includes(value.slice(1));
-  return aliases.has(value);
-}
-
-/** The first sudoers line in `text` that grants something to `account`, or `null`. */
-export function findSudoersGrant(
-  text: string,
-  account: HostAccount,
-  aliases: Set<string>,
-  where: string,
-): string | null {
-  for (const line of text.split("\n")) {
-    const subjects = sudoersSubjects(line);
-    if (subjects === null) continue;
-    const [head, ...members] = subjects;
-    if (head?.startsWith("alias:")) {
-      const aliasName = head.slice("alias:".length);
-      if (members.some((member) => subjectCovers(member, account, new Set()))) {
-        aliases.add(aliasName);
-      }
-      continue;
-    }
-    if (head !== undefined && subjectCovers(head, account, aliases)) {
-      return `${where}: ${line.trim()}`;
-    }
-  }
-  return null;
 }
 
 /**
@@ -171,6 +122,22 @@ export function inspectAllowedUids(
 
   const passwd = parsePasswd(readOptional(read, paths.passwd));
   const groups = parseGroup(readOptional(read, paths.group));
+
+  // Every sudoers source, read up front: an alias defined in the main file may
+  // be used by a drop-in (and vice versa), so all definitions are collected
+  // into one table before any grant is looked up — the same two-pass rule the
+  // installer applies.
+  const sources = [
+    { path: paths.sudoers, text: readOptional(read, paths.sudoers) },
+    ...listDirSafe(listDir, paths.sudoersDir)
+      .sort()
+      .map((name) => {
+        const path = join(paths.sudoersDir, name);
+        return { path, text: readOptional(read, path) };
+      }),
+  ];
+  const aliases: UserAliasTable = new Map();
+  for (const source of sources) collectUserAliases(source.text, aliases);
 
   return uids.map((uid) => {
     const entry = passwd.find((candidate) => candidate.uid === uid);
@@ -198,21 +165,18 @@ export function inspectAllowedUids(
       }
     }
 
-    const aliases = new Set<string>();
+    // The shared matcher's projection: the report shape stays HostAccount, the
+    // gid set rides along for the `%#<gid>` subjects only.
+    const subject: SudoersSubject = {
+      name: account.name,
+      uid: account.uid,
+      groups: account.groups,
+      gids: groupIdsOf(entry, groups),
+    };
     const grant =
-      findSudoersGrant(readOptional(read, paths.sudoers), account, aliases, paths.sudoers) ??
-      listDirSafe(listDir, paths.sudoersDir)
-        .sort()
-        .map((name) =>
-          findSudoersGrant(
-            readOptional(read, join(paths.sudoersDir, name)),
-            account,
-            aliases,
-            join(paths.sudoersDir, name),
-          ),
-        )
-        .find((found) => found !== null) ??
-      null;
+      sources
+        .map((source) => findSudoersGrant(source.text, subject, aliases, source.path))
+        .find((found) => found !== null) ?? null;
     if (grant !== null) {
       warnings.push(
         `${account.name} (uid ${account.uid}) has a sudoers rule — ${grant}. ` +

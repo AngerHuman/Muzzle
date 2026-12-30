@@ -565,3 +565,158 @@ describe("schema version stamp", () => {
     }
   });
 });
+
+// --- 0.10.8 T22: the per-exclave secret ACL migration -------------------------------------
+
+/** The pre-T22 `secrets` layout (every current column except exclave_scope). */
+const SECRETS_PRE_ACL_DDL = `
+CREATE TABLE secrets (
+  id TEXT PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL DEFAULT 'text',
+  plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
+  inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
+  browser INTEGER NOT NULL DEFAULT 1 CHECK (browser IN (0,1)),
+  require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1)),
+  allowed_domains TEXT NOT NULL DEFAULT '[]',
+  allowed_bins TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+
+describe("migrateSecretsExclaveScope (0.10.8 T22 per-exclave ACL)", () => {
+  test("grandfathers legacy rows to scope 'all', keeps every other column, warns once", () => {
+    const path = legacyDb(SECRETS_PRE_ACL_DDL, (db) => {
+      const insert = db.query(
+        `INSERT INTO secrets
+          (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insert.run(
+        "sec_legacy_1",
+        "legacy_one",
+        "login",
+        1,
+        0,
+        1,
+        1,
+        '["example.com"]',
+        '["curl"]',
+        "keep-this-note",
+        NOW,
+        NOW,
+      );
+      insert.run("sec_legacy_2", "legacy_two", "text", 0, 1, 1, 0, "[]", "[]", "", NOW, NOW);
+    });
+
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const db = openDatabase(path);
+      try {
+        // The column exists and every legacy row was grandfathered to 'all'.
+        expect(columnList(db, "secrets")).toContain("exclave_scope");
+        const rows = db.query("SELECT * FROM secrets ORDER BY key").all() as Array<
+          Record<string, unknown>
+        >;
+        expect(rows).toHaveLength(2);
+        for (const row of rows) expect(row.exclave_scope).toBe("all");
+
+        // Every other column is untouched: modes, require_approval, the
+        // allowed_* lists and the note keep their stored values.
+        const one = rows.find((row) => row.key === "legacy_one");
+        expect(one).toMatchObject({
+          type: "login",
+          plain: 1,
+          inject: 0,
+          browser: 1,
+          require_approval: 1,
+          allowed_domains: '["example.com"]',
+          allowed_bins: '["curl"]',
+          note: "keep-this-note",
+        });
+        const two = rows.find((row) => row.key === "legacy_two");
+        expect(two).toMatchObject({
+          type: "text",
+          plain: 0,
+          inject: 1,
+          browser: 1,
+          require_approval: 0,
+          allowed_domains: "[]",
+          allowed_bins: "[]",
+        });
+
+        // The grant table exists (created by the fresh SCHEMA on every open).
+        expect(tableExists(db, "secret_exclave_grants")).toBe(true);
+
+        // The explicit grandfathering warning was emitted.
+        expect(warn).toHaveBeenCalledTimes(1);
+        const message = String(warn.mock.calls[0]?.[0] ?? "");
+        expect(message).toContain("grandfathered");
+        expect(message).toContain("exclave_scope='all'");
+      } finally {
+        db.close();
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("is idempotent: a re-run never re-flips an operator's re-scope", () => {
+    const path = legacyDb(SECRETS_PRE_ACL_DDL, (db) => {
+      db.query(
+        `INSERT INTO secrets (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
+         VALUES ('sec_legacy_1', 'legacy_one', 'text', 0, 1, 1, 0, '[]', '[]', '', ?, ?)`,
+      ).run(NOW, NOW);
+    });
+
+    // First open: the migration runs and grandfathers the row.
+    const first = openDatabase(path);
+    first.close();
+
+    // The operator re-scopes the secret before the next startup.
+    const between = new Database(path);
+    between.query("UPDATE secrets SET exclave_scope = 'granted' WHERE id = 'sec_legacy_1'").run();
+    between.close();
+
+    // Second open: the column guard skips the migration entirely — the
+    // operator's re-scope survives and no second warning is emitted.
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const db = openDatabase(path);
+      try {
+        const row = db
+          .query("SELECT exclave_scope FROM secrets WHERE id = 'sec_legacy_1'")
+          .get() as {
+          exclave_scope: string;
+        };
+        expect(row.exclave_scope).toBe("granted");
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        db.close();
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("fresh databases default new rows to deny-all ('none')", () => {
+    const db = openDatabase(":memory:");
+    try {
+      expect(columnList(db, "secrets")).toContain("exclave_scope");
+      expect(tableExists(db, "secret_exclave_grants")).toBe(true);
+      // A raw insert that omits the column gets the deny-all DDL default.
+      db.query(
+        `INSERT INTO secrets (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
+         VALUES ('sec_new', 'new_secret', 'text', 0, 0, 0, 1, '[]', '[]', '', ?, ?)`,
+      ).run(NOW, NOW);
+      const row = db.query("SELECT exclave_scope FROM secrets WHERE id = 'sec_new'").get() as {
+        exclave_scope: string;
+      };
+      expect(row.exclave_scope).toBe("none");
+    } finally {
+      db.close();
+    }
+  });
+});

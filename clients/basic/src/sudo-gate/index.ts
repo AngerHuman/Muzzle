@@ -19,7 +19,9 @@
  *   4. install `muzzle-execd` — downloaded with a single-use token the
  *      installer mints itself over the embedded mTLS credentials (one
  *      ephemeral Hub op, then `GET /api/execd/download` with the token in the
- *      Authorization header, sha256 from `x-execd-sha256`), or copied from
+ *      Authorization header, sha256 from `x-execd-sha256` and the Ed25519
+ *      release signature from `x-execd-signature`, verified against the
+ *      pinned release public key BEFORE anything is written), or copied from
  *      `--execd-file` (pinned with `--execd-sha256`); a downgrade needs
  *      `--force-downgrade`. An installed binary with a valid SemVer inside
  *      `execdVersionAllowed` is reused — a host.json/unit update needs no
@@ -28,9 +30,16 @@
  *      (immutable `hostId`, exclusive lock);
  *   6. write `/etc/muzzle/grant-keys.json` only when absent (`--grant-keys-file`,
  *      or fetched from `GET /api/sudo/signing-keys` with the same minted token);
+ *      the candidate key set is validated with the same shared validator the
+ *      daemon runs at startup BEFORE anything is written, and a
+ *      `--grant-keys-file` source must pass the same trusted-source check as
+ *      `--execd-file`;
  *   7. ensure the `muzzle-sudo` group exists and the agent is in it;
  *   8. write the systemd unit, `daemon-reload`, then reload the running service
- *      (same/older binary) or `enable --now` / `restart` it (absent / upgrade);
+ *      (same binary, byte-identical) or `enable --now` / `restart` it (absent /
+ *      upgrade / same-version byte change — the SHA-256 of the installed binary
+ *      is compared against the new artifact, a bare version-string match is not
+ *      enough);
  *   9. print the posture the operator should see in the Console — including a
  *      `probe` run *as the agent uid* (`sudo -n -u #<uid> -- … --probe`), since
  *      the daemon admits nobody else and a root probe would be a refused line
@@ -62,10 +71,13 @@ import {
   isExecdProbeResult,
   parseSemVer,
 } from "@muzzle/protocol/execd";
+import { EXECD_SIGNATURE_B64_RE, EXECD_SIGNATURE_HEADER } from "@muzzle/protocol/execd-signing";
 import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
+import { validateGrantKeysRecord } from "@muzzle/protocol/x509";
 import { type Config, getConfig } from "../config";
 import { writeAtomicRootOwned } from "./atomic-write";
+import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "./execd-signing";
 import { ensureHostState } from "./host-state";
 import { mintExecdDownloadTokenOverMtls } from "./mtls-mint";
 import {
@@ -97,7 +109,11 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --execd-sha256 <hex>    with --execd-file: require this sha256 of the file
   --allow-unverified-execd-file
                            explicit opt-in: install --execd-file WITHOUT a digest
+  --allow-unsigned-execd   TEMPORARY migration opt-in (0.10.8 T24a): accept a
+                           Hub download WITHOUT an Ed25519 release signature
+                           (default: refuse). Remove once every release is signed.
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
+                           (trusted source only, validated before install)
   --force-downgrade       allow installing an older muzzle-execd than the installed one
   --help                  this text
 
@@ -106,8 +122,12 @@ never written by this installer; it installs execd/host.json/grant-keys/unit onl
 Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
 Without --execd-file the installer downloads muzzle-execd itself: it mints a single-use
 download token over the binary's embedded mTLS credentials (no Console token, nothing in
-argv or URLs) and fetches the binary with that token in the Authorization header. An
-installed muzzle-execd whose reported version is a valid SemVer within this exclave's
+argv or URLs) and fetches the binary with that token in the Authorization header. The
+downloaded bytes must carry the Hub's Ed25519 release signature (x-execd-signature header,
+cross-checked against the mint result) and verify against the release public key pinned
+into this binary (@muzzle/protocol/execd-signing) BEFORE anything is written; a missing or
+invalid signature refuses the install unless --allow-unsigned-execd is passed explicitly.
+An installed muzzle-execd whose reported version is a valid SemVer within this exclave's
 execdVersionAllowed range is reused, so a host.json/unit update needs no network.
 muzzle-execd has its own version (clients/execd/version.txt);
 there is no protocol-version comparison here.
@@ -149,6 +169,12 @@ export interface SudoGateDeps {
   fetch?: FetchFn;
   /** One-shot mTLS token mint seam (tests inject a fake); at most once per run. */
   mintDownloadToken?: (config: Config) => Promise<SudoExecdDownloadTokenResult>;
+  /**
+   * Ed25519 release-signature verification seam (T24a). Production verifies
+   * against the pinned release public key (@muzzle/protocol/execd-signing);
+   * tests inject a verifier built on their own generated test keypair.
+   */
+  verifyExecdSignature?: ExecdSignatureVerifyFn;
   readFile?: (path: string) => string;
   /** `host_<uuidv7>` generator for a fresh `host.json`. */
   uuid?: () => string;
@@ -171,6 +197,8 @@ export interface SudoGateOptions {
   execdFile: string | null;
   execdSha256: string | null;
   allowUnverifiedExecdFile: boolean;
+  /** TEMPORARY migration opt-in (T24a): accept a download without a release signature. */
+  allowUnsignedExecd: boolean;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
   help: boolean;
@@ -193,6 +221,7 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
     execdFile: null,
     execdSha256: null,
     allowUnverifiedExecdFile: false,
+    allowUnsignedExecd: false,
     grantKeysFile: null,
     forceDowngrade: false,
     help: false,
@@ -266,6 +295,9 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
       case "--allow-unverified-execd-file":
         options.allowUnverifiedExecdFile = true;
         break;
+      case "--allow-unsigned-execd":
+        options.allowUnsignedExecd = true;
+        break;
       case "--grant-keys-file": {
         const [value, at] = takeValue(flag, inline, i);
         options.grantKeysFile = value;
@@ -283,6 +315,11 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
   }
   if (options.allowUnverifiedExecdFile && options.execdFile === null) {
     throw new Error("--allow-unverified-execd-file only makes sense with --execd-file");
+  }
+  if (options.allowUnsignedExecd && options.execdFile !== null) {
+    throw new Error(
+      "--allow-unsigned-execd only makes sense for the Hub download path, not with --execd-file",
+    );
   }
   return options;
 }
@@ -302,13 +339,22 @@ export function redactToken(line: string): string {
   return line.replace(/exd_[0-9a-f]{16,}/g, "exd_<redacted>");
 }
 
-/** The production command runner: no shell, inherited `PATH`, captured output. */
+/**
+ * The `PATH` every root command of this installer runs with. System
+ * directories come FIRST: a binary dropped into `/usr/local/sbin` (or
+ * `/usr/local/bin`) must never shadow the system `/usr/sbin` / `/usr/bin`
+ * one for a root command, so the `/usr/local` entries come last, after
+ * `/sbin:/bin` (T5).
+ */
+export const SUDO_GATE_ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin";
+
+/** The production command runner: no shell, fixed `PATH`, captured output. */
 const defaultExec: ExecFn = (argv) => {
   const proc = Bun.spawnSync(argv, {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" },
+    env: { PATH: SUDO_GATE_ROOT_PATH, LC_ALL: "C" },
   });
   return {
     status: proc.exitCode ?? 1,
@@ -387,7 +433,12 @@ interface ExecdArtifact {
  * `--execd-file` bytes, or a download with the installer-minted token.
  * `x-execd-sha256` is mandatory (truncated-binary guard) and cross-checked
  * against the sha256 the mTLS mint promised; the URL is token-free — the
- * token rides only the Authorization header.
+ * token rides only the Authorization header. T24a: the download must also
+ * carry the Ed25519 release signature (`x-execd-signature`, cross-checked
+ * against the mint result's `signatureB64`), verified over the downloaded
+ * bytes against the pinned release public key BEFORE anything is written;
+ * a missing/invalid signature refuses the install unless the explicit
+ * temporary `--allow-unsigned-execd` opt-in is on.
  */
 async function resolveExecdArtifact(options: {
   paths: SudoGatePaths;
@@ -396,6 +447,8 @@ async function resolveExecdArtifact(options: {
   execdSha256: string | null;
   /** Explicit opt-in to install `--execd-file` without a digest. */
   allowUnverifiedExecdFile: boolean;
+  /** Explicit temporary opt-in to accept a download without a release signature. */
+  allowUnsignedExecd: boolean;
   /** Ownership inputs for the `--execd-file` trusted-source check. */
   check: CheckPathOptions;
   /** `statSync` seam for the trusted-source check. */
@@ -403,6 +456,8 @@ async function resolveExecdArtifact(options: {
   /** The cached mTLS mint (once per run): token + the promised sha256. */
   getMint: () => Promise<SudoExecdDownloadTokenResult>;
   fetch: FetchFn;
+  /** Ed25519 release-signature verifier (pinned key in production, test seam in tests). */
+  verifySignature: ExecdSignatureVerifyFn;
   config: Config;
   log: (line: string) => void;
 }): Promise<ExecdArtifact> {
@@ -471,23 +526,74 @@ async function resolveExecdArtifact(options: {
       `muzzle-execd download failed its sha256 check (expected ${pinned}, got ${actual})`,
     );
   }
+  // T24a: the installer verifies the release signature itself — it does not
+  // just trust the Hub. Fail-closed: missing, malformed, mismatched or
+  // wrong-key signatures all refuse the install before anything is written.
+  const signatureHeader = response.header(EXECD_SIGNATURE_HEADER)?.trim() ?? "";
+  const mintedSignature = mint.signatureB64 ?? null;
+  if (signatureHeader === "") {
+    if (mintedSignature !== null) {
+      throw new Error(
+        "the mTLS mint promised an Ed25519 release signature but the download carried no " +
+          `${EXECD_SIGNATURE_HEADER} header; refusing to install`,
+      );
+    }
+    if (!options.allowUnsignedExecd) {
+      throw new Error(
+        `the download carried no ${EXECD_SIGNATURE_HEADER} header; refusing to install an ` +
+          "unsigned muzzle-execd (--allow-unsigned-execd is the documented temporary " +
+          "migration opt-in)",
+      );
+    }
+    options.log(
+      "warning — installing a download WITHOUT an Ed25519 release signature " +
+        "(explicit --allow-unsigned-execd)",
+    );
+  } else {
+    if (!EXECD_SIGNATURE_B64_RE.test(signatureHeader)) {
+      throw new Error(
+        `the ${EXECD_SIGNATURE_HEADER} header is not a base64 Ed25519 signature; refusing to install`,
+      );
+    }
+    if (mintedSignature !== null && mintedSignature !== signatureHeader) {
+      throw new Error(
+        `the download's ${EXECD_SIGNATURE_HEADER} does not match the signature the mTLS mint ` +
+          "promised; refusing to install",
+      );
+    }
+    if (!options.verifySignature(bytes, signatureHeader)) {
+      throw new Error(
+        "muzzle-execd download failed its Ed25519 release-signature check against the pinned " +
+          "public key; refusing to install",
+      );
+    }
+  }
   return { bytes, source: "download" };
 }
 
 /**
  * What the binary step settled on: the version the host now runs, and which
- * systemd verb that implies. `unchanged` covers both an equal-version reinstall
- * and the reuse path, where nothing was written at all.
+ * systemd verb that implies. `unchanged` covers both an equal-version
+ * reinstall with IDENTICAL bytes and the reuse path, where nothing was
+ * written at all; `replaced` is an equal-version reinstall whose bytes
+ * differ — the daemon must be restarted, because the running process keeps
+ * the old image until then.
  */
 interface ExecdInstall {
   version: string;
-  action: "installed" | "upgraded" | "unchanged";
+  action: "installed" | "upgraded" | "replaced" | "unchanged";
 }
 
 /**
  * Installs the artifact and reports the version transition. A downgrade is
  * refused unless `--force-downgrade`: versions are compared by the execd's own
  * SemVer, and an older executor is a deliberate operator decision, not a default.
+ *
+ * T5: an equal reported version is NOT automatically "unchanged" — the
+ * SHA-256 of the installed binary is compared against the SHA-256 of the new
+ * artifact bytes. A same-version binary with different bytes is installed and
+ * the daemon restarted (the version string alone cannot detect a rebuilt or
+ * patched binary); identical bytes are genuinely unchanged.
  */
 function installExecd(options: {
   paths: SudoGatePaths;
@@ -533,6 +639,22 @@ function installExecd(options: {
       }
     }
 
+    // Classify the transition BEFORE the rename: the byte comparison must read
+    // the installed file while it is still the old one.
+    let action: ExecdInstall["action"];
+    if (!installed) {
+      action = "installed";
+    } else if (previous !== null && previous === version) {
+      // Same reported version: only the bytes decide. A rebuilt/patched
+      // binary carries the same --version string, so comparing versions
+      // alone would report "unchanged" and never restart the daemon while
+      // the on-disk image changed under it.
+      const installedSha256 = sha256Hex(new Uint8Array(readFileSync(options.paths.execdBinary)));
+      action = installedSha256 === sha256Hex(options.artifact.bytes) ? "unchanged" : "replaced";
+    } else {
+      action = "upgraded";
+    }
+
     renameSync(staged, options.paths.execdBinary);
     chmodSync(options.paths.execdBinary, 0o755);
     try {
@@ -541,10 +663,10 @@ function installExecd(options: {
       // Non-root tests only.
     }
 
-    const action = !installed ? "installed" : previous === version ? "unchanged" : "upgraded";
     options.log(
       `muzzle-execd ${options.paths.execdBinary} — ${action}` +
-        (installed ? ` ${previous ?? "no version"} -> ${version}` : ` ${version}`),
+        (installed ? ` ${previous ?? "no version"} -> ${version}` : ` ${version}`) +
+        (action === "replaced" ? " (same version, different bytes)" : ""),
     );
     return { version, action };
   } catch (error) {
@@ -588,10 +710,23 @@ function reusableInstalledExecdVersion(options: {
  * The content comes from `--grant-keys-file`, or from the Hub's
  * `GET /api/sudo/signing-keys` with the same minted token (keys only validate
  * it, so keys are fetched before the single-use download).
+ *
+ * T5: the candidate key set is validated with the SHARED
+ * `@muzzle/protocol/x509` validator — the same one the daemon runs at
+ * startup — BEFORE anything is written, so a malformed set is refused here in
+ * the operator's terminal instead of as a journald startup failure after the
+ * next reload. The `--grant-keys-file` source goes through the same
+ * `assertTrustedSource` check as `--execd-file`: the file becomes root-owned
+ * configuration, so a location the agent user could write is refused before a
+ * single byte is read.
  */
 async function ensureGrantKeys(options: {
   paths: SudoGatePaths;
   grantKeysFile: string | null;
+  /** Ownership inputs for the `--grant-keys-file` trusted-source check. */
+  check: CheckPathOptions;
+  /** `statSync` seam for the trusted-source check. */
+  stat?: (path: string) => { isDirectory(): boolean; isFile(): boolean; uid: number; mode: number };
   /** Mints (once per run) the single-use token over the embedded mTLS credentials. */
   getToken: () => Promise<string>;
   fetch: FetchFn;
@@ -605,8 +740,15 @@ async function ensureGrantKeys(options: {
   }
 
   let raw: string;
+  let source: string;
   if (options.grantKeysFile !== null) {
+    assertTrustedSource({
+      binaryPath: options.grantKeysFile,
+      check: options.check,
+      ...(options.stat === undefined ? {} : { stat: options.stat }),
+    });
     raw = readFileSync(options.grantKeysFile, "utf8");
+    source = options.grantKeysFile;
   } else {
     let token: string;
     try {
@@ -638,9 +780,10 @@ async function ensureGrantKeys(options: {
       );
     }
     raw = body.grantKeysJson;
+    source = "the Hub signing-keys response";
   }
 
-  const kids = readKidsJson(raw);
+  const kids = validateGrantKeysContent(raw, source);
   if (kids.length === 0) {
     throw new Error(
       "the grant-keys.json content pins no keys; a keyless executor denies every grant. " +
@@ -654,26 +797,33 @@ async function ensureGrantKeys(options: {
   return { action: "installed", kids };
 }
 
-function readKids(path: string): string[] {
+/**
+ * The kids of a candidate key set, validated with the same shared validator
+ * the daemon runs at startup (`validateGrantKeysRecord`,
+ * `@muzzle/protocol/x509`) — writer and reader cannot drift. Throws a clear
+ * error naming the source and the broken field; the caller turns it into the
+ * run's refusal, before anything is written.
+ */
+function validateGrantKeysContent(raw: string, source: string): string[] {
+  let parsed: unknown;
   try {
-    return readKidsJson(readFileSync(path, "utf8"));
+    parsed = JSON.parse(raw);
   } catch {
-    return [];
+    throw new Error(
+      `refusing to install grant-keys.json from ${source}: the content is not valid JSON.`,
+    );
   }
+  const validation = validateGrantKeysRecord(parsed);
+  if (!validation.ok) {
+    throw new Error(`refusing to install grant-keys.json from ${source}: ${validation.message}`);
+  }
+  return validation.keys.map((key) => key.kid);
 }
 
-function readKidsJson(raw: string): string[] {
+/** The kids of an already-installed file, for the posture line; lenient. */
+function readKids(path: string): string[] {
   try {
-    const parsed = JSON.parse(raw) as { keys?: unknown };
-    if (!Array.isArray(parsed.keys)) return [];
-    const kids: string[] = [];
-    for (const entry of parsed.keys as unknown[]) {
-      if (typeof entry === "object" && entry !== null) {
-        const kid = (entry as Record<string, unknown>).kid;
-        if (typeof kid === "string") kids.push(kid);
-      }
-    }
-    return kids;
+    return validateGrantKeysContent(readFileSync(path, "utf8"), path);
   } catch {
     return [];
   }
@@ -759,7 +909,7 @@ function archiveV1Config(options: { paths: SudoGatePaths; log: (line: string) =>
 
 function applyService(options: {
   paths: SudoGatePaths;
-  execdAction: "installed" | "upgraded" | "unchanged";
+  execdAction: "installed" | "upgraded" | "replaced" | "unchanged";
   exec: ExecFn;
   log: (line: string) => void;
 }): string {
@@ -792,19 +942,20 @@ function applyService(options: {
     }
     return "enabled + started";
   }
-  if (options.execdAction === "upgraded" || unitChanged) {
+  if (options.execdAction === "upgraded" || options.execdAction === "replaced" || unitChanged) {
     const restarted = options.exec(["systemctl", "restart", "muzzle-execd"]);
     if (restarted.status !== 0) {
       throw new Error(`systemctl restart muzzle-execd failed: ${restarted.stderr.trim()}`);
     }
     const reasons = [
       options.execdAction === "upgraded" ? "binary upgraded" : null,
+      options.execdAction === "replaced" ? "binary replaced (same version, different bytes)" : null,
       unitChanged ? "unit changed" : null,
     ].filter((reason): reason is string => reason !== null);
     return `restarted (${reasons.join(" + ")})`;
   }
-  // Same binary (or an equal-version reinstall): a SIGHUP re-reads host.json and
-  // grant-keys.json, which is exactly what changed.
+  // Same binary, byte-identical (or an in-range reuse): a SIGHUP re-reads
+  // host.json and grant-keys.json, which is exactly what changed.
   const signalled = options.exec(["systemctl", "reload", "muzzle-execd"]);
   if (signalled.status !== 0) {
     throw new Error(`systemctl reload muzzle-execd failed: ${signalled.stderr.trim()}`);
@@ -979,6 +1130,9 @@ export async function runSudoGate(
   const log = (line: string) => rawLog(redactToken(line));
   const exec = deps.exec ?? defaultExec;
   const fetchFn = deps.fetch ?? defaultFetch;
+  // T24a: the release-signature verifier; production pins the release public
+  // key, tests inject their own keypair's verifier.
+  const verifySignature = deps.verifyExecdSignature ?? verifyExecdReleaseSignature;
   const exists = deps.exists ?? ((path: string) => existsSync(path));
   const getuid =
     deps.getuid ?? (() => (typeof process.getuid === "function" ? process.getuid() : null));
@@ -1057,6 +1211,12 @@ export async function runSudoGate(
     const keys = await ensureGrantKeys({
       paths,
       grantKeysFile: options.grantKeysFile,
+      check: {
+        passwdPath: paths.passwd,
+        groupPath: paths.group,
+        ...(deps.readFile === undefined ? {} : { read: deps.readFile }),
+      },
+      ...(deps.stat === undefined ? {} : { stat: deps.stat }),
       getToken,
       fetch: fetchFn,
       config: cfg,
@@ -1082,6 +1242,7 @@ export async function runSudoGate(
           execdFile: options.execdFile,
           execdSha256: options.execdSha256,
           allowUnverifiedExecdFile: options.allowUnverifiedExecdFile,
+          allowUnsignedExecd: options.allowUnsignedExecd,
           check: {
             passwdPath: paths.passwd,
             groupPath: paths.group,
@@ -1090,6 +1251,7 @@ export async function runSudoGate(
           ...(deps.stat === undefined ? {} : { stat: deps.stat }),
           getMint,
           fetch: fetchFn,
+          verifySignature,
           config: cfg,
           log,
         }),

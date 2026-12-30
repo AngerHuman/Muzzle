@@ -12,10 +12,11 @@ import {
   getSecretRow,
   listSecrets,
   updateSecret,
+  updateSecretExclaveAcl,
   updateSecretPolicy,
 } from "./service";
 import { asSecretType } from "./types";
-import { validateSecretCreate, validateSecretPatch } from "./validation";
+import { validateSecretCreate, validateSecretExclaveAcl, validateSecretPatch } from "./validation";
 
 export interface SecretEvents {
   /** Admin broadcast; the route names the event, the hub fans it out. */
@@ -107,6 +108,26 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       policyEpoch.bump("secret");
       await deps.onBrowserPolicyChanged?.({ secretKey: record.key }, "secret deleted");
       return empty(204);
+    }),
+  });
+
+  // 0.10.8 T22: the per-exclave ACL. PATCH (the router has no PUT verb)
+  // replaces the whole ACL state — scope plus grant list — in one call.
+  router.add("/api/secrets/:id/exclave-acl", {
+    PATCH: withAdmin(deps.auth, async (req, ctx) => {
+      const id = decodeParam(ctx.params.id);
+      const row = getSecretRow(deps.db, id);
+      if (!row) return errorJson("Secret not found.", 404);
+
+      const input = validateSecretExclaveAcl(await readJsonObject(req));
+      const record = updateSecretExclaveAcl(deps.db, row, input);
+      deps.events.broadcast({ type: "secret.updated", secret: record });
+      // An ACL change is browser-relevant policy: in-flight reveals/fills
+      // re-validate fail-closed (T16), and filled-profile cascades key on the
+      // secret key like every other policy edit.
+      policyEpoch.bump("secret");
+      await deps.onBrowserPolicyChanged?.({ secretKey: row.key }, "secret exclave ACL updated");
+      return json(record);
     }),
   });
 }

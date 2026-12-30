@@ -23,12 +23,14 @@ function uniqueKey(prefix: string): string {
 }
 
 describe("requireApproval DTO (create)", () => {
-  test("accepts a boolean and defaults to false when absent", () => {
+  test("accepts a boolean and defaults to TRUE when absent (0.10.8 T22 fail-closed)", () => {
     const on = validateSecretCreate({ key: uniqueKey("ra"), value: "v", requireApproval: true });
     expect(on.requireApproval).toBe(true);
 
-    const off = validateSecretCreate({ key: uniqueKey("ra"), value: "v" });
-    expect(off.requireApproval).toBe(false);
+    // 0.10.8 T22: a new secret routes through the approval queue unless the
+    // admin explicitly turns approval off.
+    const absent = validateSecretCreate({ key: uniqueKey("ra"), value: "v" });
+    expect(absent.requireApproval).toBe(true);
 
     const explicitOff = validateSecretCreate({
       key: uniqueKey("ra"),
@@ -83,12 +85,13 @@ describe("require_approval row shape and projection", () => {
       db,
       validateSecretCreate({ key: uniqueKey("ra"), value: "v" }),
     );
-    expect(defaultRow.require_approval).toBe(0);
-    expect(toSecretRecord(defaultRow).requireApproval).toBe(false);
+    // 0.10.8 T22: the create default is now approval-ON.
+    expect(defaultRow.require_approval).toBe(1);
+    expect(toSecretRecord(defaultRow).requireApproval).toBe(true);
     db.close();
   });
 
-  test("policy-only rows default to 0 and can be toggled", () => {
+  test("policy-only rows default to 1 (fail-closed) and can be toggled", () => {
     const db = makeDb();
     const row = insertPolicyRow(db, {
       key: uniqueKey("ra"),
@@ -98,7 +101,8 @@ describe("require_approval row shape and projection", () => {
       allowedBins: [],
       note: "",
     });
-    expect(row.require_approval).toBe(0);
+    // 0.10.8 T22: an absent requireApproval means ON for new policy rows.
+    expect(row.require_approval).toBe(1);
 
     const toggled = updateSecretPolicy(db, row, { requireApproval: true });
     expect(toggled.requireApproval).toBe(true);

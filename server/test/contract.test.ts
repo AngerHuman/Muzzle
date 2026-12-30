@@ -41,6 +41,13 @@ interface ContractSecret {
   modes: { plain: boolean; inject: boolean; browser: boolean };
   allowedBins?: string[];
   allowedDomains?: string[];
+  /**
+   * 0.10.8 T22: the per-exclave ACL scope applied after creation (never posted
+   * — the create wire deliberately does not accept it). Absent means 'all':
+   * the contract vectors exercise ops semantics (modes, bins, fields), not the
+   * ACL, so they opt into legacy-style access explicitly.
+   */
+  exclaveScope?: "all" | "granted" | "none";
 }
 
 /** Every plaintext string a fixture carries, for `noValue` leak checks. */
@@ -262,11 +269,20 @@ function checkResponse(vector: ContractVector, response: unknown, path: string):
 
 async function runVector(vector: ContractVector): Promise<void> {
   for (const secret of vector.secrets ?? []) {
+    // 0.10.8 T22: new secrets default to approval-ON and a deny-all exclave
+    // scope. The contract vectors exercise ops semantics, so they opt out
+    // explicitly: approval off in the posted body, and the ACL scope applied
+    // directly ('all' unless the fixture names one — the create wire
+    // deliberately does not accept a scope).
+    const { exclaveScope, ...body } = secret;
     const response = await ctx.api("/api/secrets", {
       method: "POST",
-      body: JSON.stringify(secret),
+      body: JSON.stringify({ ...body, requireApproval: false }),
     });
     expect(response.status, `${vector.id} fixture ${secret.key}`).toBe(201);
+    ctx.instance.db
+      .query("UPDATE secrets SET exclave_scope = ? WHERE key = ?")
+      .run(exclaveScope ?? "all", secret.key);
   }
 
   for (const corruption of vector.corrupt ?? []) {
@@ -373,6 +389,11 @@ describe("Ops imported-failure wire mappings", () => {
       allowedDomains: [],
       allowedBins: ["curl"],
       note: "",
+      // 0.10.8 T22: new policy rows default to approval-ON and a deny-all
+      // scope; these wire-mapping tests exercise the failure mappings, so
+      // they opt out explicitly.
+      requireApproval: false,
+      exclaveScope: "all",
     });
     const checkedAt = new Date().toISOString();
     insertBindingRow(ctx.instance.db, {

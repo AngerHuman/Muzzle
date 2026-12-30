@@ -263,6 +263,14 @@ export interface SudoExecdDownloadTokenResult {
   target: BuildTarget;
   version: string;
   sha256: string;
+  /**
+   * The base64 Ed25519 signature over the binary bytes (0.10.8 T24a), which
+   * the installer verifies against the pinned release public key
+   * (`@muzzle/protocol/execd-signing`) before installing. Absent on an
+   * unsigned release — which both the Hub and the installer refuse unless
+   * their explicit, documented temporary opt-in is on.
+   */
+  signatureB64?: string;
   /** Token-free download path; the token rides the Authorization header. */
   url: string;
   /** ISO expiry of the single-use token. */

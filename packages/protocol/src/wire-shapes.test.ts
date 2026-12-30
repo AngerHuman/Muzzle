@@ -83,12 +83,20 @@ describe("wire-shapes: canonical wire shape regexes", () => {
     }
   });
 
-  test("SPKI_PIN_RE matches the RFC 7469 sha256/<base64> pin shape", () => {
+  test("SPKI_PIN_RE matches only the canonical 32-byte sha256/<base64> pin shape", () => {
+    // The base64 of exactly 32 bytes: 43 chars + one '=' pad (44 total).
     expect(SPKI_PIN_RE.test("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")).toBe(true);
-    expect(SPKI_PIN_RE.test("sha256/AAAA")).toBe(true);
+    expect(SPKI_PIN_RE.test("sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=")).toBe(true);
+    // Non-canonical pins describe a digest length that cannot exist.
+    expect(SPKI_PIN_RE.test("sha256/AAAA")).toBe(false); // far too short
+    expect(SPKI_PIN_RE.test("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")).toBe(false); // 43 chars, unpadded
+    expect(SPKI_PIN_RE.test("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==")).toBe(false); // 44 chars + 2 pads
+    expect(SPKI_PIN_RE.test("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")).toBe(false); // 44 chars + 1 pad
+    expect(SPKI_PIN_RE.test("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==")).toBe(false); // 42 chars + 2 pads (31 bytes)
     expect(SPKI_PIN_RE.test("sha256/")).toBe(false);
-    expect(SPKI_PIN_RE.test("SHA256/AAAA")).toBe(false);
-    expect(SPKI_PIN_RE.test("sha256/AA A")).toBe(false);
+    expect(SPKI_PIN_RE.test("SHA256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")).toBe(false);
+    expect(SPKI_PIN_RE.test("sha256/AA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")).toBe(false);
+    expect(SPKI_PIN_RE.test("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-_")).toBe(false); // base64url alphabet
   });
 
   test("BASE64URL_RE is the strict unpadded base64url alphabet", () => {

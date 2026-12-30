@@ -10,15 +10,20 @@ const capabilities = [
   {
     icon: "shield" as const,
     title: "Zero-exposure by default",
-    text: "Secrets stay on the gateway until an explicit policy allows otherwise.",
+    // 0.10.8 T22: new secrets are deny-by-default — every access mode off,
+    // approval required, no exclave grants. Legacy secrets created before
+    // per-exclave ACLs were grandfathered with access for every paired
+    // exclave until an admin re-scopes them.
+    text: "New secrets start fully locked: modes off, approval required, no exclave grants.",
   },
   {
     icon: "key" as const,
     title: "Scoped to every action",
-    // Secret policy (allowed domains/binaries, mode flags) is stored on the
-    // secret itself and applies hub-wide — it is NOT pinned per exclave, so
-    // the copy must not claim per-exclave scoping.
-    text: "Pin allowed domains and binaries on each secret, per access mode.",
+    // Secret policy (mode flags, allowed domains/binaries) is stored on the
+    // secret itself; since 0.10.8 T22 each secret also carries a per-exclave
+    // access scope with explicit grants, so the copy can claim per-exclave
+    // scoping.
+    text: "Pin modes, domains and binaries per secret — and grant access per exclave.",
   },
   {
     icon: "server" as const,

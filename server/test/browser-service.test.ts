@@ -20,7 +20,7 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
       // Dev opt-in: the stub navigator is not a real TLS endpoint.
       browserAllowInsecureNavigator: true,
       browserEgressIngressHost: "navigator.test",
-      browserEgressIngressSpkiPins: ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw=="],
+      browserEgressIngressSpkiPins: ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cyE="],
       browserGrantTtlMs: 60_000,
       browserSessionIdleMs: 60_000,
       browserHealthMs: 60_000,

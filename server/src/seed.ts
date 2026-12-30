@@ -74,8 +74,8 @@ export async function seedDemo(
 
   const insertSecret = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, exclave_scope, created_at, updated_at)
+     VALUES (?, ?, 'text', ?, ?, ?, ?, ?, 'all', ?, ?)`,
   );
   const insertSecretValue = db.prepare(
     `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
@@ -98,6 +98,10 @@ export async function seedDemo(
 
   db.transaction(() => {
     for (const secret of DEMO_SECRETS) {
+      // 0.10.8 T22: the demo dataset predates per-exclave ACLs and exists to
+      // demonstrate access, so its rows are explicitly grandfathered to scope
+      // 'all' (the same value the migration stamps on legacy rows) instead of
+      // the deny-all default new secrets receive.
       insertSecret.run(
         secret.id,
         secret.key,

@@ -78,11 +78,22 @@ describe("op request forms", () => {
 
   test("a denied env name is bad_request before the vault is read", async () => {
     const key = `op_${crypto.randomUUID().slice(0, 8)}`;
+    // 0.10.8 T22: new secrets default to all modes off, approval ON and a
+    // deny-all exclave scope. This test exercises the env-name denylist gate,
+    // so the secret opts in explicitly (inject on, sh allowed, approval off,
+    // legacy-style access).
     const created = await ctx.api("/api/secrets", {
       method: "POST",
-      body: JSON.stringify({ key, value: "denylist-probe-value" }),
+      body: JSON.stringify({
+        key,
+        value: "denylist-probe-value",
+        modes: { plain: false, inject: true, browser: false },
+        allowedBins: ["sh"],
+        requireApproval: false,
+      }),
     });
     expect(created.status).toBe(201);
+    ctx.instance.db.query("UPDATE secrets SET exclave_scope = 'all' WHERE key = ?").run(key);
 
     const connection = await connect();
 

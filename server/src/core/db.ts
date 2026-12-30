@@ -95,6 +95,12 @@ CREATE TABLE IF NOT EXISTS secrets (
   require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1)),
   allowed_domains TEXT NOT NULL DEFAULT '[]',
   allowed_bins TEXT NOT NULL DEFAULT '[]',
+  -- 0.10.8 T22: the per-exclave access scope. 'all' allows every exclave (the
+  -- legacy-grandfathered value migrateSecretsExclaveScope stamps on
+  -- pre-existing rows), 'granted' allows only the exclaves holding a row in
+  -- secret_exclave_grants, 'none' denies every exclave. New rows default to
+  -- 'none' (deny-all): fail-closed until an admin grants access.
+  exclave_scope TEXT NOT NULL DEFAULT 'none' CHECK (exclave_scope IN ('all','granted','none')),
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -210,6 +216,19 @@ CREATE TABLE IF NOT EXISTS exclaves (
   previous_cert_fingerprint TEXT,
   previous_cert_expires_at TEXT
 );
+
+-- 0.10.8 T22: per-exclave grants for secrets whose exclave_scope is
+-- 'granted'. Enforcement reads this table ONLY when the scope is 'granted';
+-- 'all' and 'none' ignore it. Both foreign keys CASCADE: deleting a secret
+-- or an exclave removes its grants, so no orphaned access can outlive either
+-- row (fail-closed).
+CREATE TABLE IF NOT EXISTS secret_exclave_grants (
+  secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,
+  exclave_id TEXT NOT NULL REFERENCES exclaves(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (secret_id, exclave_id)
+);
+CREATE INDEX IF NOT EXISTS idx_secret_exclave_grants_exclave ON secret_exclave_grants(exclave_id);
 
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
@@ -413,6 +432,50 @@ function migrateSecretsTable(db: Database): void {
       }
     })();
     db.exec("ALTER TABLE secrets DROP COLUMN data");
+  }
+}
+
+/**
+ * 0.10.8 T22: adds `secrets.exclave_scope` and GRANDFATHERS every
+ * pre-existing secret to 'all', so legacy access keeps working exactly as
+ * before the per-exclave ACL existed.
+ *
+ * Guarded by PRAGMA table_info (NOT the schema version): a fresh database
+ * already has the column (SCHEMA) and skips; a migrated database keeps it, so
+ * a re-run skips too — the backfill can never re-flip an operator's manual
+ * re-scope on a later restart. The ADD COLUMN and the backfill run in ONE
+ * transaction (SQLite DDL is transactional): a crash mid-migration rolls
+ * back cleanly instead of leaving a half-migrated table. Existing rows keep
+ * their modes, require_approval and allowed_* values untouched.
+ *
+ * GRANDFATHERING (deliberate backward compatibility): every row that exists
+ * at migration time predates per-exclave ACLs, so it keeps the access every
+ * paired exclave had — scope 'all'. An explicit console warning names the
+ * count and tells the admin to review and re-scope each secret; NEW secrets
+ * default to 'none' (deny-all). The `secret_exclave_grants` table itself is
+ * created by the fresh SCHEMA (CREATE TABLE IF NOT EXISTS) on every open.
+ */
+function migrateSecretsExclaveScope(db: Database): void {
+  if (!tableNames(db).has("secrets")) return;
+  if (columnNames(db, "secrets").has("exclave_scope")) return;
+  let grandfathered = 0;
+  db.transaction(() => {
+    db.exec(
+      "ALTER TABLE secrets ADD COLUMN exclave_scope TEXT NOT NULL DEFAULT 'none' " +
+        "CHECK (exclave_scope IN ('all','granted','none'));",
+    );
+    // The one-time grandfathering backfill rides in the SAME transaction as
+    // the ADD COLUMN, under the SAME column guard: every row present at
+    // migration time is legacy and keeps its existing access ('all').
+    grandfathered = db.query("UPDATE secrets SET exclave_scope = 'all'").run().changes;
+  })();
+  if (grandfathered > 0) {
+    console.warn(
+      `[muzzle-server] ${grandfathered} legacy secret(s) grandfathered with ` +
+        `exclave_scope='all' (per-exclave ACL migration): every paired exclave keeps its ` +
+        `existing access. Review each secret in the console and re-scope it ('granted' ` +
+        `with explicit exclave grants, or 'none'); new secrets default to deny-all.`,
+    );
   }
 }
 
@@ -1148,7 +1211,10 @@ export function isSqliteConstraintError(
  * transactional migrations (an unrecognized `ops_log` layout is backed up
  * instead of dropped, the `secret_sources` rebuild copies whatever columns
  * exist) and initial-build artifact metadata. The 0.10.5 migrations
- * themselves are likewise guarded by sqlite_master / PRAGMA table_info.
+ * themselves are likewise guarded by sqlite_master / PRAGMA table_info, and
+ * so are the 0.10.8 batch migrations (e.g. the T22 per-exclave secret ACL:
+ * secrets.exclave_scope + secret_exclave_grants, guarded by PRAGMA
+ * table_info).
  * Releases up
  * to v0.9.13 never read or wrote `user_version`; v0.9.21+ enforces this
  * guard, which is why e2e/db-downgrade.e2e.ts pins OLD_TAG to v0.9.21 — the
@@ -1264,6 +1330,11 @@ export function openDatabase(path: string): Database {
   // databases; the marker makes it a no-op on every later startup.
   purgeLegacyUpdateFetchOpsLog(db);
   migrateSecretsTable(db);
+  // 0.10.8 T22: after migrateSecretsTable (the secrets table is in its current
+  // shape on every path); PRAGMA-guarded, so fresh databases and re-runs skip
+  // it entirely. Grandfathers legacy rows to exclave_scope='all' with an
+  // explicit console warning.
+  migrateSecretsExclaveScope(db);
   // 0.10.0 PR 3: after SCHEMA (so `secret_bindings` exists for the backfill)
   // and after migrateSecretsTable (so the pre-typed `type` column the
   // backfill filters on exists on every path), but before

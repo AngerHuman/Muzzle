@@ -80,18 +80,27 @@ function insertExternalLogin(
       config: { email: "ops@example.com", masterPassword: "test-master-password" },
     }),
   );
-  const row = insertSecretRow(
-    db,
-    validateSecretCreate({
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
       key,
       type: "login",
       data: { type: "login", username: "alice", password: "local-placeholder" },
       modes: { plain: true, inject: true, browser: true },
-      ...(requireApproval ? { requireApproval: true } : {}),
+      // 0.10.8 T22: requireApproval now defaults to TRUE, so pass it
+      // explicitly; opt into legacy-style exclave access (these tests
+      // exercise the revalidate gate, not the ACL).
+      requireApproval,
     }),
-  );
+    exclaveScope: "all",
+  });
   // A pure external secret carries no local value payload.
   db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
+  // 0.10.8 T22: an empty allowed_domains is deny-all; the fill tests opt in
+  // to the test host explicitly.
+  db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+    JSON.stringify([HOST]),
+    row.id,
+  );
   insertBindingRow(db, {
     secretId: row.id,
     sourceId: source.id,
@@ -108,16 +117,19 @@ function insertExternalLogin(
 }
 
 function insertLocalLogin(db: Database, key: string, requireApproval: boolean) {
-  return insertSecretRow(
-    db,
-    validateSecretCreate({
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
       key,
       type: "login",
       data: { type: "login", username: "alice", password: "sk-proj-local-gate-value" },
       modes: { plain: true, inject: true, browser: true },
-      ...(requireApproval ? { requireApproval: true } : {}),
+      // 0.10.8 T22: explicit requireApproval (default is now true) + access.
+      requireApproval,
+      allowedDomains: [HOST],
     }),
-  );
+    exclaveScope: "all",
+  });
+  return row;
 }
 
 interface GatedCall {
@@ -155,9 +167,15 @@ describe("vault read-model revalidation gate (T16)", () => {
       const key = uniqueKey("bind_gate_read");
       const { sourceId } = insertExternalLogin(db, key, false);
       const calls: GatedCall[] = [];
-      const pending = revealFieldsFromVault(db, makeGatedRegistry(calls), key, "plain", undefined, [
-        "password",
-      ]);
+      const pending = revealFieldsFromVault(
+        db,
+        makeGatedRegistry(calls),
+        key,
+        EXCLAVE,
+        "plain",
+        undefined,
+        ["password"],
+      );
       await waitFor(() => calls.length === 1);
       // A policy mutation lands while the provider round-trip is in flight.
       policyEpoch.bump("secret");
@@ -181,9 +199,15 @@ describe("vault read-model revalidation gate (T16)", () => {
       const key = uniqueKey("bind_gate_read_ok");
       const { sourceId } = insertExternalLogin(db, key, false);
       const calls: GatedCall[] = [];
-      const pending = revealFieldsFromVault(db, makeGatedRegistry(calls), key, "plain", undefined, [
-        "password",
-      ]);
+      const pending = revealFieldsFromVault(
+        db,
+        makeGatedRegistry(calls),
+        key,
+        EXCLAVE,
+        "plain",
+        undefined,
+        ["password"],
+      );
       await waitFor(() => calls.length === 1);
       calls[0]?.resolve(okReveal({ password: "sk-proj-gate-read-ok-value" }));
       const result = await pending;
@@ -206,7 +230,9 @@ describe("browser fill-policy revalidation gate (T16)", () => {
       const key = uniqueKey("bind_gate_fill");
       insertExternalLogin(db, key, false);
       const calls: GatedCall[] = [];
-      const pending = resolveBrowserFill(db, key, HOST, { registry: makeGatedRegistry(calls) });
+      const pending = resolveBrowserFill(db, key, HOST, EXCLAVE, {
+        registry: makeGatedRegistry(calls),
+      });
       await waitFor(() => calls.length === 1);
       policyEpoch.bump("source");
       calls[0]?.resolve(okReveal({ username: "alice", password: "sk-proj-gate-fill-value" }));
@@ -228,7 +254,9 @@ describe("browser fill-policy revalidation gate (T16)", () => {
       const key = uniqueKey("bind_gate_fill_ok");
       insertExternalLogin(db, key, false);
       const calls: GatedCall[] = [];
-      const pending = resolveBrowserFill(db, key, HOST, { registry: makeGatedRegistry(calls) });
+      const pending = resolveBrowserFill(db, key, HOST, EXCLAVE, {
+        registry: makeGatedRegistry(calls),
+      });
       await waitFor(() => calls.length === 1);
       calls[0]?.resolve(okReveal({ username: "alice", password: "sk-proj-gate-fill-ok-value" }));
       const result = await pending;

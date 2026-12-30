@@ -256,19 +256,30 @@ export function updateSecret(
  * External sources (`GET /api/sources`, admin). The wire is an envelope, not a
  * bare array, so health fields can be added without a new endpoint. Created and
  * renamed from this console; the rest of a row is edited through the API.
+ *
+ * A reply whose `sources` is not an array is MALFORMED, not empty (T15): the
+ * page must state the failure as its own kind of wrong instead of degrading
+ * into "no sources configured".
  */
 export async function listSources(): Promise<SourceSummary[]> {
-  const payload = await request<{ sources?: SourceSummary[] }>("/api/sources");
-  return Array.isArray(payload?.sources) ? payload.sources : [];
+  const payload = await request<{ sources?: unknown }>("/api/sources");
+  if (!Array.isArray(payload?.sources)) {
+    throw new MalformedReply("GET /api/sources did not answer a `sources` array.");
+  }
+  return payload.sources as SourceSummary[];
 }
 
 /**
  * Every supported kind with the config it expects. The page renders its create
- * form from this, so the SPA holds no provider-specific field lists.
+ * form from this, so the SPA holds no provider-specific field lists. A reply
+ * whose `kinds` is not an array is malformed, not an empty form (T15).
  */
 export async function listSourceKinds(): Promise<SourceKindDescriptor[]> {
-  const payload = await request<{ kinds?: SourceKindDescriptor[] }>("/api/sources/kinds");
-  return Array.isArray(payload?.kinds) ? payload.kinds : [];
+  const payload = await request<{ kinds?: unknown }>("/api/sources/kinds");
+  if (!Array.isArray(payload?.kinds)) {
+    throw new MalformedReply("GET /api/sources/kinds did not answer a `kinds` array.");
+  }
+  return payload.kinds as SourceKindDescriptor[];
 }
 
 export interface CreateSourceInput {

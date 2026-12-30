@@ -33,6 +33,8 @@ import { validateSourceCreate } from "../src/features/sources/validation";
 const HOST = "login.test";
 const SECRET_PASSWORD = "s3cret-fill-password";
 const EXTERNAL_PASSWORD = "ext-s3cret-password";
+/** The caller exclave of every fill in this file (0.10.8 T22 ACL gate). */
+const EXCLAVE_ID = "ex_browser_fill_test";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -54,18 +56,25 @@ function insertLocalLogin(
   db: Database,
   key: string,
   data: { username?: string; password?: string; totp?: string | null },
-  allowedDomains: string[] = [],
+  allowedDomains: string[] = [HOST],
 ): string {
-  const row = insertSecretRow(
-    db,
-    validateSecretCreate({ key, type: "login", data: { type: "login", ...data } }),
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
+      key,
+      type: "login",
+      data: { type: "login", ...data },
+      // 0.10.8 T22: new secrets default to all modes off / deny-all ACL /
+      // empty-domain deny. These tests exercise the fill policy itself, so
+      // they opt into browser mode + legacy-style access explicitly, and
+      // default the domain policy to the test host.
+      modes: { plain: false, inject: false, browser: true },
+    }),
+    exclaveScope: "all",
+  });
+  db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+    JSON.stringify(allowedDomains),
+    row.id,
   );
-  if (allowedDomains.length > 0) {
-    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
-      JSON.stringify(allowedDomains),
-      row.id,
-    );
-  }
   return row.id;
 }
 
@@ -112,22 +121,25 @@ function insertExternalLogin(
       source.id,
     );
   }
-  const row = insertSecretRow(
-    db,
-    validateSecretCreate({
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
       key,
       type: "login",
       data: { type: "login", username: "alice", password: "local-placeholder" },
+      // 0.10.8 T22: see insertLocalLogin — explicit browser mode + access.
+      modes: { plain: false, inject: false, browser: true },
     }),
-  );
+    exclaveScope: "all",
+  });
   // A pure external secret carries no local value payload.
   db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
-  if (opts.allowedDomains && opts.allowedDomains.length > 0) {
-    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
-      JSON.stringify(opts.allowedDomains),
-      row.id,
-    );
-  }
+  // 0.10.8 T22: an absent domain policy defaults to the test host (empty now
+  // means deny-all); tests that exercise the empty/corrupt policy overwrite
+  // the column directly.
+  db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+    JSON.stringify(opts.allowedDomains ?? [HOST]),
+    row.id,
+  );
   insertBindingRow(db, {
     secretId: row.id,
     sourceId: source.id,
@@ -209,7 +221,7 @@ async function resolve(
   host: string | null = HOST,
   requestedField?: "username" | "password",
 ) {
-  return resolveBrowserFill(db, key, host, providers, requestedField);
+  return resolveBrowserFill(db, key, host, EXCLAVE_ID, providers, requestedField);
 }
 
 describe("resolveBrowserFill — local vault (regression)", () => {
@@ -229,10 +241,18 @@ describe("resolveBrowserFill — local vault (regression)", () => {
 
   test("refuses a non-login local secret", async () => {
     const db = createTestDb();
-    insertSecretRow(
-      db,
-      validateSecretCreate({ key: "poc-login", type: "text", data: { type: "text", value: "x" } }),
-    );
+    insertSecretRow(db, {
+      ...validateSecretCreate({
+        key: "poc-login",
+        type: "text",
+        data: { type: "text", value: "x" },
+        // 0.10.8 T22: opt into browser mode + access so the TYPE check (not
+        // the ACL/mode/domain gates) is what refuses this secret.
+        modes: { plain: false, inject: false, browser: true },
+        allowedDomains: [HOST],
+      }),
+      exclaveScope: "all",
+    });
     const res = await resolve(db, "poc-login");
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.code).toBe("secret_unsupported");
@@ -269,13 +289,16 @@ describe("resolveBrowserFill — local vault (regression)", () => {
 });
 
 describe("resolveBrowserFill — policy order (provider never called on deny)", () => {
-  test("unconfigured allowed_domains fills on any host", async () => {
+  test("0.10.8 T22: an empty allowed_domains denies every host (fail-closed), provider untouched", async () => {
     const db = createTestDb();
-    insertExternalLogin(db, "ext-login");
+    // Explicitly empty policy: under the fail-closed defaults an empty list
+    // is deny-all — it used to mean "no restriction".
+    insertExternalLogin(db, "ext-login", { allowedDomains: [] });
     const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
     const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) }, "evil.test");
-    expect(res.ok).toBe(true);
-    expect(mock.calls).toHaveLength(1);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(0);
   });
 
   test("no session host yet with a configured domain policy → not_allowed, provider untouched", async () => {
@@ -372,22 +395,26 @@ describe("resolveBrowserFill — policy order (provider never called on deny)", 
     expect(mock.calls).toHaveLength(0);
   });
 
-  test("empty string allowed_domains means unconfigured (no restriction)", async () => {
+  test("0.10.8 T22: empty string allowed_domains denies (fail-closed)", async () => {
     const db = createTestDb();
     const { secretId } = insertExternalLogin(db, "ext-login");
     db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run("", secretId);
     const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
     const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
-    expect(res.ok).toBe(true);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(0);
   });
 
-  test("empty array allowed_domains means unconfigured (no restriction)", async () => {
+  test("0.10.8 T22: empty array allowed_domains denies (fail-closed)", async () => {
     const db = createTestDb();
     const { secretId } = insertExternalLogin(db, "ext-login");
     db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run("[]", secretId);
     const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
     const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
-    expect(res.ok).toBe(true);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(0);
   });
 });
 
@@ -886,6 +913,7 @@ describe("resolveBrowserFill — abort signal (0.10.0 PR 3)", () => {
       db,
       "abort-ext-login",
       HOST,
+      EXCLAVE_ID,
       { registry: spyRegistry },
       undefined,
       controller.signal,
@@ -913,6 +941,7 @@ describe("resolveBrowserFill — abort signal (0.10.0 PR 3)", () => {
       db,
       "abort-local-login",
       HOST,
+      EXCLAVE_ID,
       {},
       undefined,
       controller.signal,
@@ -942,6 +971,7 @@ describe("resolveBrowserFill — abort signal (0.10.0 PR 3)", () => {
       db,
       "abort-mid-login",
       HOST,
+      EXCLAVE_ID,
       { registry },
       undefined,
       controller.signal,

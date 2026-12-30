@@ -3,10 +3,12 @@
  *
  * The secret is addressed by its key only. Every policy check runs FIRST and
  * fail-closed, before any provider is touched: (1) the secret exists,
- * (2) the secret's `browser` mode flag is set (0.10.0 PR 3 — the fill opt-in;
- * renamed from the never-enforced `rest` placeholder), (3) the secret's own
- * `allowed_domains` policy (when configured) covers the session's live host,
- * (4) login secret type, (5) no TOTP/MFA material, (6) binding/source state.
+ * (2) the CALLER exclave holds access under the per-exclave ACL (0.10.8 T22),
+ * (3) the secret's `browser` mode flag is set (0.10.0 PR 3 — the fill opt-in;
+ * renamed from the never-enforced `rest` placeholder), (4) the secret's own
+ * `allowed_domains` policy covers the session's live host (an empty list is
+ * deny-all since 0.10.8 T22), (5) login secret type, (6) no TOTP/MFA
+ * material, (7) binding/source state.
  * There is no separate opt-in key list and no egress domain allowlist — the
  * fill policy relies on the secret itself and its existing attributes.
  * Session binding (exclave + Hub tunnel session) and the HTTPS live-URL
@@ -40,7 +42,12 @@ import {
 } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { type BindingView, getBindingView, revealExternalBinding } from "../external";
-import { getSecretRowByKey, parseStoredData, type SecretRow } from "../secrets";
+import {
+  authorizeExclaveAccess,
+  getSecretRowByKey,
+  parseStoredData,
+  type SecretRow,
+} from "../secrets";
 import { BrowserServiceError, type BrowserServiceErrorCode } from "./service";
 
 export interface BrowserFillValues {
@@ -85,10 +92,14 @@ export type BrowserFillPreflightResult =
  * no external provider I/O, in the order the request path answers them.
  *
  * - the secret exists;
+ * - the CALLER exclave holds access under the per-exclave ACL (0.10.8 T22) —
+ *   fail-closed `not_allowed` BEFORE any mode, domain or provider work, so an
+ *   ungranted exclave cannot oracle the policy flags either;
  * - the `browser` mode flag is set (0.10.0 PR 3) — fail-closed `not_allowed`
  *   BEFORE any domain or provider work;
- * - the `allowed_domains` policy (when configured) covers the session host —
- *   corrupt policy JSON denies, it never becomes allow-all;
+ * - the `allowed_domains` policy covers the session host — an EMPTY list is
+ *   deny-all (0.10.8 T22; it used to mean "no restriction"), corrupt policy
+ *   JSON denies, it never becomes allow-all;
  * - binding/source state (external) or the local payload shape (local):
  *   source enabled, not deleted/missing upstream, decryptable, no pending
  *   reason, login item type, no TOTP/MFA material, and the requested
@@ -98,11 +109,14 @@ export type BrowserFillPreflightResult =
  * caller asking for "password" must not fail because the item's username is
  * missing (and vice versa). When absent, password is required and username
  * is optional — the pre-existing behavior.
+ *
+ * `exclaveId` (0.10.8 T22) is the CALLER exclave the ACL gate checks.
  */
 export function preflightBrowserFill(
   db: Database,
   secretKey: string,
   sessionHost: string | null,
+  exclaveId: string,
   requestedField?: "username" | "password",
 ): BrowserFillPreflightResult {
   const fail = (code: BrowserServiceErrorCode, message: string): BrowserFillPreflightResult => ({
@@ -113,6 +127,13 @@ export function preflightBrowserFill(
   const row = getSecretRowByKey(db, secretKey);
   if (!row) return fail("secret_unsupported", "Secret not found.");
 
+  // 0.10.8 T22: the per-exclave ACL gate — the caller exclave must hold a
+  // grant (or the secret's scope must be 'all') before anything else.
+  const acl = authorizeExclaveAccess(db, row, exclaveId);
+  if ("error" in acl) {
+    return fail("not_allowed", "This exclave is not granted access to this secret.");
+  }
+
   // 0.10.0 PR 3: the browser mode flag is the fill opt-in. A secret whose
   // operator left it off is refused HERE — before the domain policy, before
   // any binding read that could lead to provider I/O, and before any value
@@ -121,14 +142,11 @@ export function preflightBrowserFill(
     return fail("not_allowed", "Browser fill is disabled for this secret.");
   }
 
-  // The secret's own domain policy (when configured) must cover the live
-  // host. Corrupt policy JSON denies (fail-closed), it never becomes
-  // allow-all. An unconfigured policy means NO domain restriction.
+  // The secret's own domain policy must cover the live host. 0.10.8 T22: an
+  // EMPTY list is deny-all (fail-closed) — it used to mean "no domain
+  // restriction". Corrupt policy JSON denies too, never becomes allow-all.
   const allowedDomains = parseAllowedDomains(row.allowed_domains);
-  if (
-    allowedDomains.configured &&
-    (sessionHost === null || !hostMatchesDomains(allowedDomains.domains, sessionHost))
-  ) {
+  if (sessionHost === null || !hostMatchesDomains(allowedDomains, sessionHost)) {
     return fail("not_allowed", "Secret domain policy does not cover the session host.");
   }
 
@@ -215,11 +233,15 @@ export function preflightBrowserFill(
  * must not fail because the external item's username is missing (and vice
  * versa). When absent, the existing behavior is preserved: password is
  * required, username is included when present.
+ *
+ * `exclaveId` (0.10.8 T22) is the CALLER exclave, threaded into the shared
+ * preflight so the ACL gate runs on this path too.
  */
 export async function resolveBrowserFill(
   db: Database,
   secretKey: string,
   sessionHost: string | null,
+  exclaveId: string,
   providers: BrowserFillProviders = {},
   requestedField?: "username" | "password",
   signal?: AbortSignal,
@@ -233,7 +255,7 @@ export async function resolveBrowserFill(
     return fail("fill_aborted", "Browser fill was aborted before the secret was resolved.");
   }
 
-  const preflight = preflightBrowserFill(db, secretKey, sessionHost, requestedField);
+  const preflight = preflightBrowserFill(db, secretKey, sessionHost, exclaveId, requestedField);
   if (!preflight.ok) return preflight;
 
   if (preflight.binding) {
@@ -429,9 +451,9 @@ function mapProviderError(code: ProviderError): BrowserServiceErrorCode {
 /**
  * Secret `allowed_domains` matching: exact host or "*.example.com"
  * (subdomains only), case-insensitive, entries trimmed. There is deliberately
- * NO allow-all entry — an unconfigured list already means "no domain
- * restriction", and degenerate entries (empty, "*.") never match anything, so
- * a legacy "*" entry denies rather than allowing everything.
+ * NO allow-all entry — an EMPTY list matches nothing (0.10.8 T22: empty means
+ * deny-all, fail-closed), and degenerate entries (empty, "*.") never match
+ * anything, so a legacy "*" entry denies rather than allowing everything.
  */
 function hostMatchesDomains(domains: string[], host: string): boolean {
   const h = host.toLowerCase();
@@ -451,32 +473,34 @@ function hostMatchesDomains(domains: string[], host: string): boolean {
  * The stored allowed_domains JSON list. Handwritten parse of an
  * operator-configured policy blob (domain logic, not a wire DTO shape).
  *
- * Fail-closed semantics: "unconfigured" (empty string, whitespace, "[]")
- * means NO domain restriction. "Corrupt" (invalid JSON, non-array, or
- * entries that are not non-empty strings) means the policy blob is
- * unreadable and must DENY, not silently become "no restriction" (which
- * would be allow-all).
+ * Fail-closed semantics (0.10.8 T22): an EMPTY list (empty string,
+ * whitespace, "[]") is DENY-ALL — it used to mean "no domain restriction".
+ * Only an explicit non-empty list allows the hosts it names. "Corrupt"
+ * (invalid JSON, non-array, or entries that are not non-empty strings) means
+ * the policy blob is unreadable and must DENY, not silently become "no
+ * restriction" (which would be allow-all): it parses to a list that matches
+ * no host.
  */
-function parseAllowedDomains(raw: string): { configured: boolean; domains: string[] } {
+function parseAllowedDomains(raw: string): string[] {
   const trimmed = raw.trim();
-  if (trimmed === "" || trimmed === "[]") return { configured: false, domains: [] };
+  if (trimmed === "" || trimmed === "[]") return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    // Corrupt JSON: deny. Returning "configured with an impossible domain"
-    // makes every hostMatchesDomains check fail.
-    return { configured: true, domains: ["\0corrupt\0"] };
+    // Corrupt JSON: deny. An impossible domain makes every
+    // hostMatchesDomains check fail.
+    return ["\0corrupt\0"];
   }
-  if (!Array.isArray(parsed)) return { configured: true, domains: ["\0corrupt\0"] };
+  if (!Array.isArray(parsed)) return ["\0corrupt\0"];
   // Fail closed on ANY invalid entry — a partially-corrupt policy blob
   // (e.g. `["example.com", 123]`) must deny, not silently drop the bad entry
   // and proceed with the remaining ones.
   for (const entry of parsed) {
     if (typeof entry !== "string" || entry.trim() === "") {
-      return { configured: true, domains: ["\0corrupt\0"] };
+      return ["\0corrupt\0"];
     }
   }
-  const domains = parsed as string[];
-  return { configured: domains.length > 0, domains };
+  // An empty array denies every host (fail-closed), like the empty string.
+  return parsed as string[];
 }

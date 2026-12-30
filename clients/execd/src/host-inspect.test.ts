@@ -2,19 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  findSudoersGrant,
-  groupNamesOf,
-  inspectAllowedUids,
-  parseGroup,
-  parsePasswd,
-} from "./host-inspect";
+import { findSudoersGrant } from "@muzzle/protocol/os-accounts";
+import { groupNamesOf, inspectAllowedUids, parseGroup, parsePasswd } from "./host-inspect";
 
 /**
  * The read-only mirror of the installer's account rules. These tests pin the
  * two halves that matter for `status`: a uid is resolved to its account, and
  * anything that already makes that account root-equivalent produces a warning
- * (never a silent pass).
+ * (never a silent pass). The sudoers grant detection is the SHARED
+ * @muzzle/protocol/os-accounts parser, so the bypass forms the executor's old
+ * local parser missed (continuations, quoted subjects, comma lists, negation,
+ * numeric specs, cross-file aliases) are pinned here as detected.
  */
 
 const dirs: string[] = [];
@@ -174,14 +172,113 @@ describe("inspectAllowedUids", () => {
   });
 });
 
-describe("findSudoersGrant", () => {
+describe("the sudoers forms the old local parser missed (now detected)", () => {
+  /** The warnings of uid 1001 under one sudoers/drop-in fixture. */
+  function warningsFor(files: {
+    group?: string;
+    sudoers?: string;
+    dropins?: Record<string, string>;
+  }): string[] {
+    return inspectAllowedUids([1001], hostFiles(files))[0]?.warnings ?? [];
+  }
+
+  test("a rule hidden behind a backslash line continuation is still read", () => {
+    // sudo drops the backslash+newline, so `agent\` + ` ALL=(ALL) ALL` is one
+    // rule granting agent; the old parser read the physical lines separately
+    // and saw the tokens `agent\` and `ALL=(ALL)`, neither of which matched.
+    const warnings = warningsFor({ sudoers: "agent\\\n ALL=(ALL) ALL\n" });
+    expect(warnings.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+  });
+
+  test("a quoted subject names the account (the quotes are syntax)", () => {
+    const warnings = warningsFor({ sudoers: '"agent" ALL=(ALL) ALL\n' });
+    expect(warnings.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+  });
+
+  test("every subject of a comma-separated user list counts, not just the first", () => {
+    const warnings = warningsFor({ sudoers: "ada, agent ALL=(ALL) ALL\n" });
+    expect(warnings.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+  });
+
+  test("bang-negation keeps sudo's last-match-wins verdict", () => {
+    // `!agent, ALL` grants agent (ALL is the last match) — the old parser saw
+    // only the first token `!agent,` and reported nothing.
+    const granted = warningsFor({ sudoers: "!agent, ALL ALL=(ALL) ALL\n" });
+    expect(granted.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+    // `ALL, !agent` denies agent — no warning, and no false positive either.
+    const denied = warningsFor({ sudoers: "ALL, !agent ALL=(ALL) ALL\n" });
+    expect(denied.some((warning) => warning.includes("has a sudoers rule"))).toBe(false);
+  });
+
+  test("a #<uid> spec at the start of a line is a user spec, not a comment", () => {
+    const warnings = warningsFor({ sudoers: "#1001 ALL=(ALL) ALL\n" });
+    expect(warnings.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+    // Another uid's spec grants nothing.
+    const other = warningsFor({ sudoers: "#1002 ALL=(ALL) ALL\n" });
+    expect(other.some((warning) => warning.includes("has a sudoers rule"))).toBe(false);
+  });
+
+  test("a %#<gid> spec matches every gid the account holds", () => {
+    const primary = warningsFor({ sudoers: "%#1001 ALL=(ALL) ALL\n" });
+    expect(primary.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+    const supplementary = warningsFor({
+      group: ["agent:x:1001:", "ops:x:995:agent", ""].join("\n"),
+      sudoers: "%#995 ALL=(ALL) ALL\n",
+    });
+    expect(supplementary.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+    const foreign = warningsFor({ sudoers: "%#27 ALL=(ALL) ALL\n" });
+    expect(foreign.some((warning) => warning.includes("has a sudoers rule"))).toBe(false);
+  });
+
+  test("an alias defined in another file (or below its use) still resolves", () => {
+    // The rule sits in the main file, the definition in a drop-in: the old
+    // parser scanned the main file before the alias existed and never looked
+    // back.
+    const acrossFiles = warningsFor({
+      sudoers: "OPS ALL=(ALL) ALL\n",
+      dropins: { "10-aliases": "User_Alias OPS = agent\n" },
+    });
+    expect(acrossFiles.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+
+    const belowUse = warningsFor({
+      sudoers: ["OPS ALL=(ALL) ALL", "User_Alias OPS = agent", ""].join("\n"),
+    });
+    expect(belowUse.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+  });
+
+  test("an inline comment cannot hide the rule it trails", () => {
+    const warnings = warningsFor({ sudoers: "ada ALL=(ALL) ALL # agent ALL=(ALL) ALL\n" });
+    // The commented-out tail grants nothing...
+    expect(warnings.some((warning) => warning.includes("has a sudoers rule"))).toBe(false);
+    // ...but a rule in front of its own comment is still seen.
+    const trailed = warningsFor({ sudoers: "agent ALL=(ALL) ALL # note\n" });
+    expect(trailed.some((warning) => warning.includes("has a sudoers rule"))).toBe(true);
+  });
+});
+
+describe("findSudoersGrant (the shared @muzzle/protocol/os-accounts parser)", () => {
+  const account = {
+    name: "agent",
+    uid: 1001,
+    gid: 1001,
+    groups: ["agent", "muzzle-sudo"],
+    gids: [1001, 995],
+  };
+  const aliases = new Map<string, string[]>();
+
   test("matches the bare name, a %group and ALL", () => {
-    const account = { name: "agent", uid: 1001, gid: 1001, groups: ["agent", "muzzle-sudo"] };
-    expect(findSudoersGrant("agent ALL=(ALL) ALL", account, new Set(), "s")).toContain("agent ALL");
-    expect(findSudoersGrant("ALL ALL=(ALL) ALL", account, new Set(), "s")).toContain("ALL");
-    expect(findSudoersGrant("%%weird ALL=(ALL) ALL", account, new Set(), "s")).toBeNull();
-    expect(findSudoersGrant("%:muzzle-sudo ALL=(ALL) ALL", account, new Set(), "s")).toContain(
+    expect(findSudoersGrant("agent ALL=(ALL) ALL", account, aliases, "s")).toContain("agent ALL");
+    expect(findSudoersGrant("ALL ALL=(ALL) ALL", account, aliases, "s")).toContain("ALL");
+    expect(findSudoersGrant("%%weird ALL=(ALL) ALL", account, aliases, "s")).toBeNull();
+    expect(findSudoersGrant("%:muzzle-sudo ALL=(ALL) ALL", account, aliases, "s")).toContain(
       "%:muzzle-sudo",
     );
+  });
+
+  test("matches numeric #<uid> and %#<gid> specs against the account", () => {
+    expect(findSudoersGrant("#1001 ALL=(ALL) ALL", account, aliases, "s")).toContain("#1001");
+    expect(findSudoersGrant("#1002 ALL=(ALL) ALL", account, aliases, "s")).toBeNull();
+    expect(findSudoersGrant("%#995 ALL=(ALL) ALL", account, aliases, "s")).toContain("%#995");
+    expect(findSudoersGrant("%#27 ALL=(ALL) ALL", account, aliases, "s")).toBeNull();
   });
 });

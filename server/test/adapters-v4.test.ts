@@ -47,6 +47,9 @@ function createTestDb(): { db: Database; cleanup: () => void } {
   };
 }
 
+/** The caller exclave of every reveal in this file (0.10.8 T22 ACL gate). */
+const EXCLAVE_ID = "ex_adapters_v4_test";
+
 const SOURCE_DEFAULT_MODES = { plain: false, inject: true, browser: false } as const;
 
 function makeFakeProvider(options: {
@@ -198,13 +201,14 @@ describe("v4 Policy vs Value separation", () => {
       const importedRow = getSecretRowByKey(db, "ext_vw_github_prod");
       if (!importedRow) throw new Error("item-1 was not imported");
       // The only operator-owned field the test needs: the binary allow-list.
-      updateSecretPolicy(db, importedRow, { allowedBins: ["curl"] });
+      updateSecretPolicy(db, importedRow, { allowedBins: ["curl"], exclaveScope: "all" });
 
       // 1. Forbidden mode (plain=false) -> 0 provider calls
       const plainRes = await revealFromVault(
         db,
         registry,
         "ext_vw_github_prod",
+        EXCLAVE_ID,
         "plain",
         undefined,
         "password",
@@ -217,6 +221,7 @@ describe("v4 Policy vs Value separation", () => {
         db,
         registry,
         "ext_vw_github_prod",
+        EXCLAVE_ID,
         "inject",
         "cat",
         "password",
@@ -229,6 +234,7 @@ describe("v4 Policy vs Value separation", () => {
         db,
         registry,
         "ext_vw_github_prod",
+        EXCLAVE_ID,
         "inject",
         "curl",
         "uris",
@@ -241,6 +247,7 @@ describe("v4 Policy vs Value separation", () => {
         db,
         registry,
         "ext_vw_github_prod",
+        EXCLAVE_ID,
         "inject",
         "curl",
         "password",
@@ -285,12 +292,39 @@ describe("v4 Policy vs Value separation", () => {
       await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_github_prod");
       if (!importedRow) throw new Error("item-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true }, exclaveScope: "all" });
 
       const results = await Promise.all([
-        revealFromVault(db, registry, "ext_vw_github_prod", "plain", undefined, "username", flight),
-        revealFromVault(db, registry, "ext_vw_github_prod", "plain", undefined, "password", flight),
-        revealFromVault(db, registry, "ext_vw_github_prod", "plain", undefined, "password", flight),
+        revealFromVault(
+          db,
+          registry,
+          "ext_vw_github_prod",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "username",
+          flight,
+        ),
+        revealFromVault(
+          db,
+          registry,
+          "ext_vw_github_prod",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+          flight,
+        ),
+        revealFromVault(
+          db,
+          registry,
+          "ext_vw_github_prod",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+          flight,
+        ),
       ]);
 
       expect(revealCalls).toBe(1);
@@ -503,6 +537,9 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
       updateSecretPolicy(db, importedRow, {
         key: "ext_item_1",
         modes: { plain: true, inject: false, browser: false },
+        // 0.10.8 T22: opt into legacy-style access (these tests exercise
+        // reveal/policy behavior, not the per-exclave ACL).
+        exclaveScope: "all",
       });
 
       const row = () =>
@@ -540,7 +577,15 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
       expect(trashed.missing).toEqual([]);
       expect(row().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
       expect(
-        await revealFromVault(db, registry, "ext_item_1", "plain", undefined, "password"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_item_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+        ),
       ).toEqual({
         error: "external_error",
         code: "deleted",
@@ -574,7 +619,15 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
       // The trash flag outlives the item upstream, so it keeps winning over
       // the absence: both facts are recorded, the stronger one answers.
       expect(
-        await revealFromVault(db, registry, "ext_item_1", "plain", undefined, "password"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_item_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+        ),
       ).toEqual({
         error: "external_error",
         code: "deleted",
@@ -634,7 +687,7 @@ describe("import reconciliation", () => {
       });
       const importedRow = getSecretRowByKey(db, "ext_vw_item_1");
       if (!importedRow) throw new Error("item-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true }, exclaveScope: "all" });
 
       // Nothing changed upstream: the row is only touched by the check clock.
       const second = await syncSourcePresence(db, directory, source.id, registry);
@@ -667,7 +720,15 @@ describe("import reconciliation", () => {
       expect(getSecretRowByKey(db, "ext_vw_item_1")).toBeDefined();
       // Ops against the dropped item fail closed with a clear reason.
       expect(
-        await revealFromVault(db, registry, "ext_vw_item_1", "plain", undefined, "password"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_vw_item_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+        ),
       ).toEqual({
         error: "external_error",
         code: "missing",
@@ -712,6 +773,7 @@ describe("import reconciliation", () => {
         modes: { plain: true, inject: false, browser: false },
         allowedBins: ["curl"],
         note: "operator note",
+        exclaveScope: "all",
       });
       const sourceRow = getSource(db, source.id);
       if (!sourceRow) throw new Error("source row missing");
@@ -777,7 +839,7 @@ describe("import reconciliation", () => {
       await syncSourcePresence(db, directory, source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_ssh_key");
       if (!importedRow) throw new Error("ssh-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true }, exclaveScope: "all" });
 
       const binding = getBindingView(db, importedRow.id);
       expect(binding?.itemType).toBe("custom");
@@ -787,7 +849,15 @@ describe("import reconciliation", () => {
 
       // Fail closed with a clear reason, before any provider call.
       expect(
-        await revealFromVault(db, registry, "ext_vw_ssh_key", "plain", undefined, "privateKey"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_vw_ssh_key",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "privateKey",
+        ),
       ).toEqual({
         error: "secret_pending",
         reason: "unknown_type",
@@ -810,7 +880,15 @@ describe("import reconciliation", () => {
       expect(cleared?.pending).toBe(false);
       expect(cleared?.pendingReason).toBeNull();
       expect(
-        await revealFromVault(db, registry, "ext_vw_ssh_key", "plain", undefined, "username"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_vw_ssh_key",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "username",
+        ),
       ).toMatchObject({ value: "PRIVATE" });
       expect(revealCalls).toBe(1);
     } finally {
@@ -849,13 +927,21 @@ describe("import reconciliation", () => {
       await syncSourcePresence(db, directory, source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_empty_1");
       if (!importedRow) throw new Error("empty-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true }, exclaveScope: "all" });
 
       const binding = getBindingView(db, importedRow.id);
       expect(binding?.pending).toBe(true);
       expect(binding?.pendingReason).toBe("empty_fields");
       expect(
-        await revealFromVault(db, registry, "ext_vw_empty_1", "plain", undefined, "password"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_vw_empty_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+        ),
       ).toEqual({
         error: "secret_pending",
         reason: "empty_fields",
@@ -900,7 +986,7 @@ describe("import reconciliation", () => {
       await syncSourcePresence(db, directory, source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_item_1");
       if (!importedRow) throw new Error("item-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+      updateSecretPolicy(db, importedRow, { modes: { plain: true }, exclaveScope: "all" });
 
       const before = db
         .query(
@@ -954,7 +1040,15 @@ describe("import reconciliation", () => {
         maxConcurrent: 4,
       }));
       expect(
-        await revealFromVault(db, revealRegistry, "ext_vw_item_1", "plain", undefined, "password"),
+        await revealFromVault(
+          db,
+          revealRegistry,
+          "ext_vw_item_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+        ),
       ).toEqual({
         error: "external_error",
         code: "not_decryptable",
@@ -1053,7 +1147,11 @@ describe("multi-field reveal (revealFieldsFromVault)", () => {
     await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
     const importedRow = getSecretRowByKey(db, "ext_vw_github_prod");
     if (!importedRow) throw new Error("item-1 was not imported");
-    updateSecretPolicy(db, importedRow, { allowedBins: ["curl"], modes: { inject: true } });
+    updateSecretPolicy(db, importedRow, {
+      allowedBins: ["curl"],
+      modes: { inject: true },
+      exclaveScope: "all",
+    });
 
     return {
       db,
@@ -1072,6 +1170,7 @@ describe("multi-field reveal (revealFieldsFromVault)", () => {
         ctx.db,
         ctx.registry,
         ctx.key,
+        EXCLAVE_ID,
         "inject",
         "curl",
         ["username", "password"],
@@ -1097,6 +1196,7 @@ describe("multi-field reveal (revealFieldsFromVault)", () => {
         ctx.db,
         ctx.registry,
         ctx.key,
+        EXCLAVE_ID,
         "inject",
         "curl",
         ["username", "uris"],
@@ -1111,6 +1211,7 @@ describe("multi-field reveal (revealFieldsFromVault)", () => {
         ctx.db,
         ctx.registry,
         ctx.key,
+        EXCLAVE_ID,
         "inject",
         "curl",
         ["username", "cvv"],
@@ -1130,6 +1231,7 @@ describe("multi-field reveal (revealFieldsFromVault)", () => {
           emptyCtx.db,
           emptyCtx.registry,
           emptyCtx.key,
+          EXCLAVE_ID,
           "inject",
           "curl",
           ["username", "password"],
@@ -1153,6 +1255,7 @@ describe("multi-field reveal (revealFieldsFromVault)", () => {
         ctx.db,
         ctx.registry,
         ctx.key,
+        EXCLAVE_ID,
         "inject",
         "cat", // not in allowedBins ["curl"]
         ["username", "password"],
@@ -1170,7 +1273,15 @@ describe("multi-field reveal (revealFieldsFromVault)", () => {
     try {
       // The wrapper walks the same path: mode + binary gate, one provider call.
       expect(
-        await revealFromVault(ctx.db, ctx.registry, ctx.key, "inject", "curl", "password"),
+        await revealFromVault(
+          ctx.db,
+          ctx.registry,
+          ctx.key,
+          EXCLAVE_ID,
+          "inject",
+          "curl",
+          "password",
+        ),
       ).toEqual({ value: "ext-multi-pw", sourceId: expect.any(String) });
       expect(ctx.revealCalls()).toBe(1);
     } finally {

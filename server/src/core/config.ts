@@ -71,6 +71,15 @@ export interface ServerConfig {
   execdGithubRepo: string;
   /** GitHub REST API base (override for GitHub Enterprise / tests). */
   execdGithubApiBase: string;
+  /**
+   * TEMPORARY migration opt-in (0.10.8 T24a): accept UNSIGNED execd releases
+   * (no `.sig` assets) when resolving and serving them. Default false — the
+   * Hub fails closed on a missing/invalid release signature. Env
+   * MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES. Set it only while migrating a
+   * fleet to signed releases, together with the installer's
+   * --allow-unsigned-execd; both are meant to be removed again.
+   */
+  execdAllowUnsignedReleases: boolean;
   buildMock: boolean;
   staticDir: string;
   corsOrigins: string[];
@@ -389,17 +398,31 @@ class PortEnvDto extends Validator {
   value?: number;
 }
 
+/**
+ * Reads one integer env value through its DTO. A present but INVALID value
+ * warns loudly (T15) — naming the variable, the raw text and the fallback —
+ * instead of silently falling back: a misconfigured knob must not look like it
+ * took effect. Blank reads as absent (the DTO omits it) and stays silent,
+ * exactly like the warn-and-fallback algorithm knobs.
+ */
 function envInt(
   Dto: ValidatorClass<{ value?: number }>,
   raw: string | undefined,
   fallback: number,
+  key: string,
 ): number {
   const result = Dto.validate<{ value?: number }>({ value: raw });
-  return result.ok && result.value.value !== undefined ? result.value.value : fallback;
+  if (result.ok && result.value.value !== undefined) return result.value.value;
+  if (!result.ok && raw !== undefined && String(raw).trim() !== "") {
+    console.warn(
+      `[config] ${key}: ${JSON.stringify(raw)} is not a valid integer; falling back to ${fallback}.`,
+    );
+  }
+  return fallback;
 }
 
-function positiveInt(raw: string | undefined, fallback: number): number {
-  return envInt(PositiveIntEnvDto, raw, fallback);
+function positiveInt(raw: string | undefined, fallback: number, key: string): number {
+  return envInt(PositiveIntEnvDto, raw, fallback, key);
 }
 
 /**
@@ -422,13 +445,13 @@ function clampBrowserOpenReadyTimeout(requested: number): number {
 }
 
 /** Like positiveInt but allows 0 (ephemeral port, used by tests). */
-function nonNegativeInt(raw: string | undefined, fallback: number): number {
-  return envInt(NonNegativeIntEnvDto, raw, fallback);
+function nonNegativeInt(raw: string | undefined, fallback: number, key: string): number {
+  return envInt(NonNegativeIntEnvDto, raw, fallback, key);
 }
 
 /** TCP port env value (1..65535); junk and out-of-range read as absent → fallback. */
-function portEnv(raw: string | undefined, fallback: number): number {
-  return envInt(PortEnvDto, raw, fallback);
+function portEnv(raw: string | undefined, fallback: number, key: string): number {
+  return envInt(PortEnvDto, raw, fallback, key);
 }
 
 /**
@@ -447,8 +470,8 @@ class EphemeralPortEnvDto extends Validator {
   value?: number;
 }
 
-function ephemeralPortEnv(raw: string | undefined, fallback: number): number {
-  return envInt(EphemeralPortEnvDto, raw, fallback);
+function ephemeralPortEnv(raw: string | undefined, fallback: number, key: string): number {
+  return envInt(EphemeralPortEnvDto, raw, fallback, key);
 }
 
 /**
@@ -487,8 +510,9 @@ function clampedInt(
   raw: string | undefined,
   fallback: number,
   Dto: ValidatorClass<{ value?: number }>,
+  key: string,
 ): number {
-  return envInt(Dto, raw, fallback);
+  return envInt(Dto, raw, fallback, key);
 }
 
 /**
@@ -794,7 +818,8 @@ export function loadConfig(
   const corsRaw =
     env.MUZZLE_CORS_ORIGIN ?? (isProd ? "" : "http://localhost:3000,http://localhost:5173");
   const heartbeatIntervalMs =
-    overrides.heartbeatIntervalMs ?? positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000);
+    overrides.heartbeatIntervalMs ??
+    positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000, "MUZZLE_SESSION_HEARTBEAT_MS");
   // A session timeout at or below one heartbeat would reap a live peer
   // between pings (and the tunnel kernel rejects deadWindowMs <= heartbeatMs),
   // so the env value is floored at heartbeat + 1 ms — the same rule the stale
@@ -802,23 +827,30 @@ export function loadConfig(
   // other override.
   const sessionTimeoutMs =
     overrides.sessionTimeoutMs ??
-    Math.max(positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000), heartbeatIntervalMs + 1);
+    Math.max(
+      positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000, "MUZZLE_SESSION_TIMEOUT_MS"),
+      heartbeatIntervalMs + 1,
+    );
   // A stale window shorter than one heartbeat would let a live peer be displaced
   // between pings, so the floor is heartbeat + 1 ms.
   const sessionStaleMs =
     overrides.sessionStaleMs ??
     Math.max(
-      positiveInt(env.MUZZLE_SESSION_STALE_MS, heartbeatIntervalMs * 2),
+      positiveInt(env.MUZZLE_SESSION_STALE_MS, heartbeatIntervalMs * 2, "MUZZLE_SESSION_STALE_MS"),
       heartbeatIntervalMs + 1,
     );
   // F28: compute the global browser session cap once so the derived navigator
   // memory budget (navigatorMemoryBytes) always agrees with it.
   const browserMaxSessions =
     overrides.browserMaxSessions ??
-    positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS, DEFAULT_BROWSER_MAX_SESSIONS);
+    positiveInt(
+      env.MUZZLE_BROWSER_MAX_SESSIONS,
+      DEFAULT_BROWSER_MAX_SESSIONS,
+      "MUZZLE_BROWSER_MAX_SESSIONS",
+    );
 
   return {
-    port: overrides.port ?? portEnv(env.API_PORT, DEFAULT_API_PORT),
+    port: overrides.port ?? portEnv(env.API_PORT, DEFAULT_API_PORT, "API_PORT"),
     host: overrides.host ?? (trimmedEnv(env.MUZZLE_HTTP_HOST) || "127.0.0.1"),
     trustProxy: overrides.trustProxy ?? trustProxyEnv(env.MUZZLE_TRUST_PROXY),
     username: overrides.username ?? (trimmedEnv(env.MUZZLE_WEB_USERNAME) || "operator"),
@@ -843,6 +875,10 @@ export function loadConfig(
         env.MUZZLE_EXECD_GITHUB_API_BASE,
         DEFAULT_EXECD_GITHUB_API_BASE,
       ),
+    // Truthy-set parser (boolEnv) — the documented domain exception above
+    // covers it; default OFF, so unsigned releases fail closed.
+    execdAllowUnsignedReleases:
+      overrides.execdAllowUnsignedReleases ?? boolEnv(env.MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES),
     buildMock: overrides.buildMock ?? boolEnv(env.MUZZLE_BUILD_MOCK),
     staticDir: overrides.staticDir ?? (trimmedEnv(env.MUZZLE_STATIC_DIR) || "web/dist"),
     corsOrigins:
@@ -854,50 +890,74 @@ export function loadConfig(
     heartbeatIntervalMs,
     sessionTimeoutMs,
     sessionStaleMs,
-    opsLimit: overrides.opsLimit ?? positiveInt(env.MUZZLE_OPS_LIMIT, 20),
-    opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
+    opsLimit: overrides.opsLimit ?? positiveInt(env.MUZZLE_OPS_LIMIT, 20, "MUZZLE_OPS_LIMIT"),
+    opsWindowMs:
+      overrides.opsWindowMs ??
+      positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000, "MUZZLE_OPS_WINDOW_MS"),
     opsFrameBytes:
       // T20 lower bound: never below the ErrorMessage wire cap, so a
       // structured error answer always fits the operator's frame budget.
       Math.max(
-        overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, OP_RESULT_MAX_BYTES),
+        overrides.opsFrameBytes ??
+          positiveInt(env.MUZZLE_OPS_FRAME_BYTES, OP_RESULT_MAX_BYTES, "MUZZLE_OPS_FRAME_BYTES"),
         ERROR_MESSAGE_MAX_BYTES,
       ),
     opsMaxConcurrent:
       overrides.opsMaxConcurrent ??
-      positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, DEFAULT_OPS_MAX_CONCURRENT),
+      positiveInt(
+        env.MUZZLE_OPS_MAX_CONCURRENT,
+        DEFAULT_OPS_MAX_CONCURRENT,
+        "MUZZLE_OPS_MAX_CONCURRENT",
+      ),
     exclaveTcpPort:
       overrides.exclaveTcpPort ??
       ephemeralPortEnv(
         renamedEnv(env, "MUZZLE_EXCLAVE_TCP_PORT", "MUZZLE_ENCLAVE_TCP_PORT"),
         DEFAULT_EXCLAVE_TCP_PORT,
+        // Name the variable that actually carried the value, so the
+        // invalid-value warning points at the right knob (renamedEnv already
+        // warned about the deprecated name when the legacy one was used).
+        env.MUZZLE_EXCLAVE_TCP_PORT?.trim() ? "MUZZLE_EXCLAVE_TCP_PORT" : "MUZZLE_ENCLAVE_TCP_PORT",
       ),
     exclaveTcpHost:
       overrides.exclaveTcpHost ??
       (trimmedEnv(renamedEnv(env, "MUZZLE_EXCLAVE_TCP_HOST", "MUZZLE_ENCLAVE_TCP_HOST")) ||
         "0.0.0.0"),
     exclaveMaxConnections:
-      overrides.exclaveMaxConnections ?? positiveInt(env.MUZZLE_EXCLAVE_MAX_CONNECTIONS, 256),
-    exclaveMaxPerIp: overrides.exclaveMaxPerIp ?? positiveInt(env.MUZZLE_EXCLAVE_MAX_PER_IP, 128),
+      overrides.exclaveMaxConnections ??
+      positiveInt(env.MUZZLE_EXCLAVE_MAX_CONNECTIONS, 256, "MUZZLE_EXCLAVE_MAX_CONNECTIONS"),
+    exclaveMaxPerIp:
+      overrides.exclaveMaxPerIp ??
+      positiveInt(env.MUZZLE_EXCLAVE_MAX_PER_IP, 128, "MUZZLE_EXCLAVE_MAX_PER_IP"),
     rotationWindowMs:
-      overrides.rotationWindowMs ?? positiveInt(env.MUZZLE_ROTATION_WINDOW_MS, 86_400_000),
+      overrides.rotationWindowMs ??
+      positiveInt(env.MUZZLE_ROTATION_WINDOW_MS, 86_400_000, "MUZZLE_ROTATION_WINDOW_MS"),
     updateCertGraceMs:
-      overrides.updateCertGraceMs ?? positiveInt(env.MUZZLE_UPDATE_CERT_GRACE_MS, 7 * 86_400_000),
+      overrides.updateCertGraceMs ??
+      positiveInt(env.MUZZLE_UPDATE_CERT_GRACE_MS, 7 * 86_400_000, "MUZZLE_UPDATE_CERT_GRACE_MS"),
     tlsCertPath: overrides.tlsCertPath ?? trimmedEnv(env.MUZZLE_TLS_CERT_PATH),
     tlsKeyPath: overrides.tlsKeyPath ?? trimmedEnv(env.MUZZLE_TLS_KEY_PATH),
     tlsCertAlg:
       overrides.tlsCertAlg ??
       certAlgEnv("MUZZLE_TLS_CERT_ALG", env.MUZZLE_TLS_CERT_ALG, DEFAULT_CERT_ALG),
-    tlsCertDays: overrides.tlsCertDays ?? positiveInt(env.MUZZLE_TLS_CERT_DAYS, DEFAULT_CERT_DAYS),
+    tlsCertDays:
+      overrides.tlsCertDays ??
+      positiveInt(env.MUZZLE_TLS_CERT_DAYS, DEFAULT_CERT_DAYS, "MUZZLE_TLS_CERT_DAYS"),
     exclaveCertAlg,
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
-    sourceSyncMs: overrides.sourceSyncMs ?? positiveInt(env.MUZZLE_SOURCE_SYNC_MS, 60_000),
+    sourceSyncMs:
+      overrides.sourceSyncMs ??
+      positiveInt(env.MUZZLE_SOURCE_SYNC_MS, 60_000, "MUZZLE_SOURCE_SYNC_MS"),
     sourceMaxConcurrent:
-      overrides.sourceMaxConcurrent ?? positiveInt(env.MUZZLE_SOURCE_MAX_CONCURRENT, 4),
-    sourceTimeoutMs: overrides.sourceTimeoutMs ?? positiveInt(env.MUZZLE_SOURCE_TIMEOUT_MS, 15_000),
+      overrides.sourceMaxConcurrent ??
+      positiveInt(env.MUZZLE_SOURCE_MAX_CONCURRENT, 4, "MUZZLE_SOURCE_MAX_CONCURRENT"),
+    sourceTimeoutMs:
+      overrides.sourceTimeoutMs ??
+      positiveInt(env.MUZZLE_SOURCE_TIMEOUT_MS, 15_000, "MUZZLE_SOURCE_TIMEOUT_MS"),
     sourceOutputCapBytes:
-      overrides.sourceOutputCapBytes ?? positiveInt(env.MUZZLE_SOURCE_OUTPUT_CAP, 4_194_304),
+      overrides.sourceOutputCapBytes ??
+      positiveInt(env.MUZZLE_SOURCE_OUTPUT_CAP, 4_194_304, "MUZZLE_SOURCE_OUTPUT_CAP"),
     // `|| undefined`: a whitespace-only env value trims to `""`, which must
     // read as "not set" (the Boolean() pairing checks treat `""` as set).
     sudoSigningKeyPath:
@@ -913,10 +973,20 @@ export function loadConfig(
     sudoSigningAlg: overrides.sudoSigningAlg ?? sudoAlgEnv(env.MUZZLE_SUDO_SIGNING_ALG),
     sudoGrantTtlSec:
       overrides.sudoGrantTtlSec ??
-      clampedInt(env.MUZZLE_SUDO_GRANT_TTL_SEC, SUDO_REQUEST_LIMITS.maxGrantTtlSec, GRANT_TTL_ENV),
+      clampedInt(
+        env.MUZZLE_SUDO_GRANT_TTL_SEC,
+        SUDO_REQUEST_LIMITS.maxGrantTtlSec,
+        GRANT_TTL_ENV,
+        "MUZZLE_SUDO_GRANT_TTL_SEC",
+      ),
     sudoDefaultTimeoutMs:
       overrides.sudoDefaultTimeoutMs ??
-      clampedInt(env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS, 60_000, DEFAULT_TIMEOUT_ENV),
+      clampedInt(
+        env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS,
+        60_000,
+        DEFAULT_TIMEOUT_ENV,
+        "MUZZLE_SUDO_DEFAULT_TIMEOUT_MS",
+      ),
     // POC navigator. A configured MUZZLE_NAVIGATOR_URL is itself the enable
     // signal (no separate master switch); absent URL ⇒ browser disabled,
     // fail-closed. A present URL with missing mandatory pieces fails Hub
@@ -929,7 +999,11 @@ export function loadConfig(
       overrides.browserEgressIngressHost ?? trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_HOST),
     browserEgressIngressPort:
       overrides.browserEgressIngressPort ??
-      portEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_PORT, DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT),
+      portEnv(
+        env.MUZZLE_BROWSER_EGRESS_INGRESS_PORT,
+        DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
+        "MUZZLE_BROWSER_EGRESS_INGRESS_PORT",
+      ),
     browserEgressIngressSpkiPins:
       overrides.browserEgressIngressSpkiPins ??
       // Accepted-pin list for zero-downtime ingress cert rotation. The
@@ -940,34 +1014,55 @@ export function loadConfig(
         env.MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN,
       ),
     browserGrantTtlMs:
-      overrides.browserGrantTtlMs ?? positiveInt(env.MUZZLE_BROWSER_GRANT_TTL_MS, 3_600_000),
+      overrides.browserGrantTtlMs ??
+      positiveInt(env.MUZZLE_BROWSER_GRANT_TTL_MS, 3_600_000, "MUZZLE_BROWSER_GRANT_TTL_MS"),
     browserOpenReadyTimeoutMs: clampBrowserOpenReadyTimeout(
       overrides.browserOpenReadyTimeoutMs ??
         // Must stay above the navigator launch timeout (120 s) + setup and
         // below the F05 cap — see the field doc. 150 s default.
-        positiveInt(env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS, 150_000),
+        positiveInt(
+          env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS,
+          150_000,
+          "MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS",
+        ),
     ),
     browserSessionIdleMs:
-      overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
-    browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),
+      overrides.browserSessionIdleMs ??
+      positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000, "MUZZLE_BROWSER_SESSION_IDLE_MS"),
+    browserHealthMs:
+      overrides.browserHealthMs ??
+      positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000, "MUZZLE_BROWSER_HEALTH_MS"),
     browserMaxSessions,
     navigatorMemoryBytes: navigatorMemoryBytes(browserMaxSessions),
     browserMaxSessionsPerExclave:
       overrides.browserMaxSessionsPerExclave ??
-      positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 2),
+      positiveInt(
+        env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE,
+        2,
+        "MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE",
+      ),
     browserIgnoreHTTPSErrors,
     browserAutoScreenshot:
       overrides.browserAutoScreenshot ??
       browserAutoScreenshotEnv(env.MUZZLE_BROWSER_AUTO_SCREENSHOT),
     browserMaxRecordingSessions:
       overrides.browserMaxRecordingSessions ??
-      nonNegativeInt(env.MUZZLE_BROWSER_MAX_RECORDING_SESSIONS, 1),
+      nonNegativeInt(
+        env.MUZZLE_BROWSER_MAX_RECORDING_SESSIONS,
+        1,
+        "MUZZLE_BROWSER_MAX_RECORDING_SESSIONS",
+      ),
     browserMaxProfilesPerExclave:
       overrides.browserMaxProfilesPerExclave ??
-      positiveInt(env.MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE, 10),
+      positiveInt(
+        env.MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE,
+        10,
+        "MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE",
+      ),
     browserProfileTtlMs:
       overrides.browserProfileTtlMs ??
       // Env is in DAYS (operator-facing); the config carries milliseconds.
-      positiveInt(env.MUZZLE_BROWSER_PROFILE_TTL_DAYS, 30) * 86_400_000,
+      positiveInt(env.MUZZLE_BROWSER_PROFILE_TTL_DAYS, 30, "MUZZLE_BROWSER_PROFILE_TTL_DAYS") *
+        86_400_000,
   };
 }

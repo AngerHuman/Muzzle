@@ -47,6 +47,28 @@ describe("configuration", () => {
     ).toBe("a/b");
   });
 
+  test("execd release signing: the unsigned opt-in defaults OFF and is explicit (T24a)", () => {
+    // Fail closed by default: unsigned releases are refused.
+    expect(loadConfig({}, {}).execdAllowUnsignedReleases).toBe(false);
+    expect(
+      loadConfig({}, { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "0" }).execdAllowUnsignedReleases,
+    ).toBe(false);
+    // The explicit temporary migration opt-in (truthy-set parser).
+    expect(
+      loadConfig({}, { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "1" }).execdAllowUnsignedReleases,
+    ).toBe(true);
+    expect(
+      loadConfig({}, { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "true" }).execdAllowUnsignedReleases,
+    ).toBe(true);
+    // Overrides still win over env.
+    expect(
+      loadConfig(
+        { execdAllowUnsignedReleases: false },
+        { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "1" },
+      ).execdAllowUnsignedReleases,
+    ).toBe(false);
+  });
+
   test("cert algorithms default to ML-DSA-65 and ed25519 stays a valid explicit value", () => {
     const defaults = loadConfig({}, {});
     expect(defaults.tlsCertAlg).toBe("ml-dsa-65");
@@ -424,6 +446,28 @@ describe("configuration", () => {
     // A non-string (untyped caller) is invalid, not coerced.
     const wrongType = loadConfig({}, { API_PORT: 42 as unknown as string });
     expect(wrongType.port).toBe(8081);
+  });
+
+  test("a present but invalid integer env warns loudly, naming the variable (T15)", () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      // Junk and out-of-range values still fall back — but now they WARN.
+      const junk = loadConfig({}, { API_PORT: "nope", MUZZLE_OPS_LIMIT: "0" });
+      expect(junk.port).toBe(8081);
+      expect(junk.opsLimit).toBe(20);
+      // Blank and absent values read as absent and stay silent.
+      const blank = loadConfig({}, { API_PORT: "   ", MUZZLE_OPS_LIMIT: "" });
+      expect(blank.port).toBe(8081);
+      expect(blank.opsLimit).toBe(20);
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnings).toEqual([
+      '[config] API_PORT: "nope" is not a valid integer; falling back to 8081.',
+      '[config] MUZZLE_OPS_LIMIT: "0" is not a valid integer; falling back to 20.',
+    ]);
   });
 
   test("non-negative port env allows 0 (ephemeral) but not negatives, blanks or floats", () => {

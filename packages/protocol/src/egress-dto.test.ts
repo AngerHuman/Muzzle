@@ -164,7 +164,7 @@ const VALID_GRANT = {
   hubBootId: "123e4567-e89b-42d3-a456-426614174000",
   ingressHost: "navigator.example",
   ingressPort: 9444,
-  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
   allowedPorts: [443],
 };
 
@@ -259,7 +259,12 @@ describe("EgressGrantDto (shared grant contract, F04)", () => {
       { ...VALID_GRANT, ingressPort: "9444" },
       { ...VALID_GRANT, ingressSpkiPins: [] },
       { ...VALID_GRANT, ingressSpkiPins: ["not-a-pin"] },
-      { ...VALID_GRANT, ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=" },
+      // Non-canonical pins (T15): the tightened SPKI_PIN_RE accepts only the
+      // base64 of exactly 32 bytes — 43 chars + one '=' pad.
+      { ...VALID_GRANT, ingressSpkiPins: ["sha256/AAAA"] },
+      { ...VALID_GRANT, ingressSpkiPins: ["sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] },
+      { ...VALID_GRANT, ingressSpkiPins: ["sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="] },
+      { ...VALID_GRANT, ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=" },
       { ...VALID_GRANT, allowedPorts: [] },
       { ...VALID_GRANT, allowedPorts: [80] },
       { ...VALID_GRANT, allowedPorts: [443, 80] },

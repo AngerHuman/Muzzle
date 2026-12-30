@@ -45,7 +45,7 @@ const GRANT = {
   hubBootId: "123e4567-e89b-42d3-a456-426614174000",
   ingressHost: "navigator.example",
   ingressPort: 9444,
-  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
   allowedPorts: [443],
 };
 

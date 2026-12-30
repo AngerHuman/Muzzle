@@ -12,6 +12,7 @@
     "./sudo": "./src/sudo.ts",
     "./secrets": "./src/secrets.ts",
     "./execd": "./src/execd.ts",
+    "./execd-signing": "./src/execd-signing.ts",
     "./daemon-unit": "./src/daemon-unit.ts",
     "./egress-policy": "./src/egress-policy.ts",
     "./egress-dto": "./src/egress-dto.ts",

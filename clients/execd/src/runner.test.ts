@@ -10,11 +10,13 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,10 +44,13 @@ import { JtiStore } from "./jti-store";
 import { EXECD_PATHS } from "./paths";
 import {
   assertRootOwnedPathChain,
+  assertSafeCwdAncestors,
   type ExecdSpawnFn,
   Executor,
   type ExecutorSeams,
   systemdScopeArgs,
+  verifyTargetBinary,
+  verifyWorkingDir,
 } from "./runner";
 
 /**
@@ -1523,6 +1528,184 @@ describe("assertRootOwnedPathChain", () => {
     const error = chainError(join(tmpdir(), "muzzle-chain-probe"));
     expect(error.code).toBe("binary_unsafe");
     expect(error.details).toMatchObject({ directory: tmpdir() });
+  });
+});
+
+// --- the unified target-binary / working-directory verification (T15) ---------------------
+
+function syncRefusal(fn: () => unknown): RunnerError {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof RunnerError) return error;
+    throw error;
+  }
+  throw new Error("expected the cwd verification to refuse");
+}
+
+describe("verifyWorkingDir / assertSafeCwdAncestors (the shared cwd verification)", () => {
+  test("refuses a relative cwd and a dotdot cwd — the lexical rule the grant DTO enforces", () => {
+    for (const cwd of ["relative/dir", "../escape", "/tmp/../etc", ".."]) {
+      const error = syncRefusal(() =>
+        verifyWorkingDir(cwd, CALLER_UID, { requireIdentity: false }),
+      );
+      expect(error.code).toBe("bad_request");
+      expect(error.message).toBe("`cwd` must be an absolute path without `..` segments.");
+      expect(error.details).toEqual({ reason: "cwd" });
+    }
+  });
+
+  test("returns the canonical cwd of a clean directory and refuses a writable one", () => {
+    const dir = realpathSync(tempDir());
+    chmodSync(dir, 0o555);
+    expect(verifyWorkingDir(dir, CALLER_UID, { requireIdentity: false })).toBe(dir);
+
+    const writable = tempDir(); // mkdtemp is 0700, owned by the caller
+    const error = syncRefusal(() =>
+      verifyWorkingDir(writable, CALLER_UID, { requireIdentity: false }),
+    );
+    expect(error.message).toBe("`cwd` is writable by the caller.");
+    expect(error.details).toEqual({ reason: "cwd" });
+  });
+
+  test("refuses a cwd that is not a directory with its own message", () => {
+    const file = join(tempDir(), "file.txt");
+    writeFileSync(file, "x");
+    const error = syncRefusal(() => verifyWorkingDir(file, CALLER_UID, { requireIdentity: false }));
+    expect(error.message).toBe("`cwd` is not a directory.");
+  });
+
+  test("the identity rule refuses a cwd that now resolves elsewhere (a swapped symlink)", () => {
+    const base = tempDir();
+    const real = join(base, "real");
+    mkdirSync(real);
+    chmodSync(real, 0o555);
+    const link = join(base, "link");
+    symlinkSync(real, link);
+    // Without the identity rule the symlink would normalize silently...
+    expect(verifyWorkingDir(link, CALLER_UID, { requireIdentity: false })).toBe(real);
+    // ...with it (the exec path) the swap is refused.
+    const error = syncRefusal(() => verifyWorkingDir(link, CALLER_UID, { requireIdentity: true }));
+    expect(error.message).toBe("`cwd` now resolves elsewhere.");
+    expect(error.details).toEqual({ reason: "cwd" });
+  });
+
+  test("assertSafeCwdAncestors refuses a symlink ancestor and accepts a clean chain", () => {
+    const base = tempDir();
+    const real = join(base, "real");
+    mkdirSync(real);
+    const link = join(base, "link");
+    symlinkSync(real, link);
+
+    const error = syncRefusal(() => assertSafeCwdAncestors(join(link, "sub"), {}));
+    expect(error.code).toBe("bad_request");
+    expect(error.details).toMatchObject({ reason: "cwd", directory: link });
+
+    const clean = realpathSync(tempDir());
+    chmodSync(clean, 0o555);
+    expect(() => assertSafeCwdAncestors(clean, {})).not.toThrow();
+  });
+});
+
+describe("verifyTargetBinary (the shared binary verification)", () => {
+  testWithBinary("accepts a real fixed-PATH binary for any run identity", () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    expect(() => verifyTargetBinary(target.execPath, 0, {})).not.toThrow();
+    expect(() => verifyTargetBinary(target.execPath, CALLER_UID, {})).not.toThrow();
+  });
+
+  testWithSetuid(
+    "respects runAsUid: a root run may execute a setuid binary, a non-root run may not",
+    () => {
+      const target = requireTarget(setuidTarget, "setuid binary");
+      expect(statSync(target.execPath).mode & 0o6000).not.toBe(0);
+      // The legitimate root use (mount/passwd/crontab run as root through the
+      // gate) must not be refused...
+      expect(() => verifyTargetBinary(target.execPath, 0, {})).not.toThrow();
+      // ...while the non-root run refuses before anything is spent.
+      const error = syncRefusal(() => verifyTargetBinary(target.execPath, CALLER_UID, {}));
+      expect(error.code).toBe("binary_unsafe");
+      expect(error.message).toBe("`execPath` carries a setuid/setgid bit.");
+      expect(error.details).toEqual({ execPath: target.execPath });
+    },
+  );
+});
+
+describe("the prepare/exec verification parity (T15)", () => {
+  testWithBinary("prepare refuses a relative or dotdot cwd like the grant DTO does", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup();
+    for (const cwd of ["relative/dir", "/tmp/../etc"]) {
+      const error = await expectRunnerError(
+        harness.executor.prepare({ command: target.command, cwd }, CALLER_UID),
+        "bad_request",
+      );
+      expect(error.message).toBe("`cwd` must be an absolute path without `..` segments.");
+      expect(error.details).toEqual({ reason: "cwd" });
+    }
+  });
+
+  testWithSetuid(
+    "prepare still pins a setuid binary (legitimate root use) — exec re-checks the run identity",
+    async () => {
+      const target = requireTarget(setuidTarget, "setuid binary");
+      const harness = setup();
+      // Prepare verifies under the Hub's root-run contract and must not refuse
+      // the setuid binary — refusing here would break mount/passwd/crontab run
+      // as root through the gate.
+      const prepared = await harness.executor.prepare({ command: target.command }, CALLER_UID);
+      expect(prepared.execPath).toBe(target.execPath);
+
+      // Exec with a ROOT runAsUid passes the setuid rule (the spawn seam strips
+      // the uid so the unprivileged test runner can carry the root claim).
+      const rootHarness = setup({
+        seams: {
+          spawn: (_argv, options) =>
+            Bun.spawn(["/bin/sh", "-c", "exit 0"], { ...options, uid: undefined, gid: undefined }),
+        },
+      });
+      const rootClaim = grantPayload(rootHarness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+        argv: ["x"],
+        runAsUid: 0,
+        runAsGid: 0,
+      });
+      const result = await rootHarness.execClaim(rootClaim);
+      expect(result.exitCode).toBe(0);
+
+      // Exec with a NON-root runAsUid refuses the same binary (the existing
+      // setuid test pins the refusal; this pins that prepare did not prevent the
+      // grant from reaching that check).
+      const nonRootClaim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+        argv: ["x"],
+        runAsUid: RUN_AS.uid,
+        runAsGid: RUN_AS.gid,
+      });
+      const error = await expectRunnerError(harness.execClaim(nonRootClaim), "binary_unsafe");
+      expect(error.message).toBe("`execPath` carries a setuid/setgid bit.");
+    },
+  );
+
+  testWithBinary("exec refuses a grant whose cwd is a symlink (the identity rule)", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const base = tempDir();
+    const real = join(base, "real");
+    mkdirSync(real);
+    chmodSync(real, 0o555);
+    const link = join(base, "link");
+    symlinkSync(real, link);
+    const harness = setup();
+    const claim = grantPayload(harness.keys, {
+      execPath: target.execPath,
+      binarySha256: sha256Of(target.execPath),
+      cwd: link,
+    });
+    const error = await expectRunnerError(harness.execClaim(claim), "bad_request");
+    expect(error.message).toBe("`cwd` now resolves elsewhere.");
+    expect(error.details).toEqual({ reason: "cwd" });
   });
 });
 

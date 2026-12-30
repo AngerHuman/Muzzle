@@ -13,10 +13,21 @@ name: execd Release
 #
 # The tag must equal `clients/execd/version.txt` (checked below). The
 # workflow builds linux-x64 and linux-arm64 through `clients/execd/build.sh`
-# (which embeds the version into the binary), writes `sha256sums.txt`, and
-# uploads `muzzle-execd-<ver>-linux-x64`, `muzzle-execd-<ver>-linux-arm64` and
-# `sha256sums.txt` to the release — creating the release if release-please (or
+# (which embeds the version into the binary), writes `sha256sums.txt`, SIGNS
+# every artifact with Ed25519 (detached base64 `<asset>.sig` assets — see
+# below), and uploads `muzzle-execd-<ver>-linux-x64`,
+# `muzzle-execd-<ver>-linux-arm64`, `sha256sums.txt` and their `.sig`
+# signatures to the release — creating the release if release-please (or
 # nobody) has not created it yet. Exclave binaries are NOT published here.
+#
+# Release signing (0.10.8 T24a, docs/design/self-update.md §11): the Ed25519
+# PRIVATE key comes ONLY from the repository secret `EXECD_RELEASE_SIGNING_KEY`
+# (base64 of the PKCS8 PEM, single line). The matching PUBLIC key is pinned in
+# `packages/protocol/src/execd-signing.ts` and verified by the Hub and the
+# installer. The signing step FAILS CLOSED: an absent or malformed secret
+# aborts the workflow before anything is published — an unsigned release is
+# never published silently. Secret setup (generate + store):
+# docs/design/self-update.md §11.
 on:
   push:
     tags: ["execd-v*"]
@@ -83,6 +94,79 @@ jobs:
           cd dist
           sha256sum muzzle-execd-* > sha256sums.txt
 
+      # Ed25519 release signing (0.10.8 T24a). The PRIVATE key comes ONLY from
+      # the repository secret EXECD_RELEASE_SIGNING_KEY (base64 of the PKCS8
+      # PEM). FAIL-CLOSED: an absent secret, undecodable base64, a key that
+      # is not a valid Ed25519 private key, or a secret whose derived public
+      # key does not match the pinned EXECD_RELEASE_PUBLIC_KEY_PEM aborts the
+      # workflow HERE, before the publish step — an unsigned or wrongly-keyed
+      # release is never published silently. The temp key file is created
+      # 0600 (umask 077) and removed on every exit path (trap EXIT).
+      # Each artifact gets a detached base64 signature asset `<asset>.sig`
+      # (sha256sums.txt.sig, muzzle-execd-<ver>-linux-<arch>.sig); the Hub and
+      # the installer verify them against the public key pinned in
+      # packages/protocol/src/execd-signing.ts. Setup: docs/design/self-update.md §11.
+      - name: Sign the release artifacts (Ed25519)
+        env:
+          EXECD_RELEASE_SIGNING_KEY: ${{ secrets.EXECD_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # The temp key file is created 0600 (umask 077) and removed on every
+          # exit path, including failures (trap EXIT).
+          umask 077
+          if [ -z "${EXECD_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::secret EXECD_RELEASE_SIGNING_KEY is absent; refusing to publish an unsigned execd release (fail closed)"
+            exit 1
+          fi
+          key_file="${RUNNER_TEMP}/execd-release-signing-key.pem"
+          trap 'rm -f "${key_file}"' EXIT
+          # Undecodable base64 fails here (set -e) — fail closed.
+          printf '%s' "${EXECD_RELEASE_SIGNING_KEY}" | base64 -d > "${key_file}"
+          export EXECD_SIGN_KEY_FILE="${key_file}"
+          bun -e '
+            import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+            import { createPrivateKey, createPublicKey, sign } from "node:crypto";
+            import { join } from "node:path";
+            const keyPem = readFileSync(process.env.EXECD_SIGN_KEY_FILE, "utf8");
+            let key;
+            try {
+              key = createPrivateKey({ key: keyPem, format: "pem" });
+            } catch {
+              console.error("::error::EXECD_RELEASE_SIGNING_KEY does not decode to a valid PEM private key; refusing to publish (fail closed)");
+              process.exit(1);
+            }
+            if (key.asymmetricKeyType !== "ed25519") {
+              console.error("::error::EXECD_RELEASE_SIGNING_KEY must be an Ed25519 private key; refusing to publish (fail closed)");
+              process.exit(1);
+            }
+            // The secret must match the pinned trust anchor: derive the public
+            // half from the private key and compare it with
+            // EXECD_RELEASE_PUBLIC_KEY_PEM in packages/protocol/src/execd-signing.ts.
+            // A mismatch means the secret was rotated without updating the pin
+            // (or vice versa) — refuse to publish rather than ship signatures
+            // no verifier would accept (fail closed). Rotation updates the
+            // secret and the pinned constant in the same change.
+            const derivedPem = createPublicKey(key).export({ format: "pem", type: "spki" });
+            const signingSrc = readFileSync("packages/protocol/src/execd-signing.ts", "utf8");
+            const pinnedMatch = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/.exec(signingSrc);
+            const normalizePem = (pem) => pem.split("\n").map((line) => line.trim()).filter((line) => line !== "").join("\n");
+            if (pinnedMatch === null || normalizePem(derivedPem) !== normalizePem(pinnedMatch[0])) {
+              console.error("::error::EXECD_RELEASE_SIGNING_KEY does not match the pinned EXECD_RELEASE_PUBLIC_KEY_PEM in packages/protocol/src/execd-signing.ts; refusing to publish (fail closed). Rotate both together — see docs/design/self-update.md §11.");
+              process.exit(1);
+            }
+            console.log("signing key matches the pinned EXECD_RELEASE_PUBLIC_KEY_PEM");
+            const dist = "dist";
+            // Sign sha256sums.txt and every binary; Ed25519 is PureEdDSA
+            // (algorithm null): the raw file bytes are signed directly.
+            const names = ["sha256sums.txt", ...readdirSync(dist).filter((n) => n.startsWith("muzzle-execd-") && !n.endsWith(".sig"))];
+            for (const name of names) {
+              const bytes = readFileSync(join(dist, name));
+              const signatureB64 = sign(null, bytes, key).toString("base64");
+              writeFileSync(join(dist, `${name}.sig`), `${signatureB64}\n`);
+              console.log(`signed ${name} -> ${name}.sig`);
+            }
+          '
+
       - name: Publish the release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -91,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/muzzle-execd-"${VER}"-linux-x64 dist/muzzle-execd-"${VER}"-linux-arm64 dist/sha256sums.txt --clobber
+            gh release upload "${TAG}" dist/muzzle-execd-"${VER}"-linux-x64 dist/muzzle-execd-"${VER}"-linux-arm64 dist/sha256sums.txt dist/sha256sums.txt.sig dist/muzzle-execd-"${VER}"-linux-x64.sig dist/muzzle-execd-"${VER}"-linux-arm64.sig --clobber
           else
             # --latest=false: an execd-v* release must never take the "Latest"
             # marker away from the newest product v* release.
@@ -99,7 +183,10 @@ jobs:
               dist/muzzle-execd-"${VER}"-linux-x64 \
               dist/muzzle-execd-"${VER}"-linux-arm64 \
               dist/sha256sums.txt \
+              dist/sha256sums.txt.sig \
+              dist/muzzle-execd-"${VER}"-linux-x64.sig \
+              dist/muzzle-execd-"${VER}"-linux-arm64.sig \
               --title "${TAG}" \
               --latest=false \
-              --notes "Generic muzzle-execd ${VER} binaries (linux-x64, linux-arm64) + sha256sums.txt. Downloaded by the Muzzle Hub for host sudo-gate installs."
+              --notes "Generic muzzle-execd ${VER} binaries (linux-x64, linux-arm64) + sha256sums.txt, all Ed25519-signed (<asset>.sig, verified by the Hub and the installer against the pinned release public key). Downloaded by the Muzzle Hub for host sudo-gate installs."
           fi

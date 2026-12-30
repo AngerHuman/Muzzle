@@ -196,6 +196,25 @@ async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
   return JSON.parse(text) as T;
 }
 
+/**
+ * 0.10.8 T22: production secret defaults are deny-by-default (no exclave
+ * grants, approval required, empty allowed_bins deny-all). Bench secrets that
+ * a mock exclave must read or inject opt into access explicitly — scope
+ * 'all' plus approval off, and the bins the check injects through — the same
+ * explicit opt-in the e2e helpers use.
+ */
+async function createBenchSecret(body: Record<string, unknown>): Promise<{ id: string }> {
+  const created = await json<{ id: string }>("/api/secrets", {
+    method: "POST",
+    body: JSON.stringify({ requireApproval: false, ...body }),
+  });
+  await json(`/api/secrets/${created.id}/exclave-acl`, {
+    method: "PATCH",
+    body: JSON.stringify({ scope: "all", exclaveIds: [] }),
+  });
+  return created;
+}
+
 function wsAdminUrl(): string {
   return `ws://127.0.0.1:${args.port}/ws/admin`;
 }
@@ -1091,24 +1110,16 @@ async function main(): Promise<Metrics> {
     const plainKey = `bench_plain_${stamp}`;
     const injectKey = `bench_inject_${stamp}`;
 
-    const plain = await api("/api/secrets", {
-      method: "POST",
-      body: JSON.stringify({
-        key: plainKey,
-        value: "plain-bench-value",
-        modes: { plain: true, inject: false, browser: false },
-      }),
+    await createBenchSecret({
+      key: plainKey,
+      value: "plain-bench-value",
+      modes: { plain: true, inject: false, browser: false },
     });
-    assert(plain.status === 201, `plain create -> ${plain.status}`);
-    const inject = await api("/api/secrets", {
-      method: "POST",
-      body: JSON.stringify({
-        key: injectKey,
-        value: "inject-bench-value",
-        modes: { plain: false, inject: true, browser: false },
-      }),
+    await createBenchSecret({
+      key: injectKey,
+      value: "inject-bench-value",
+      modes: { plain: false, inject: true, browser: false },
     });
-    assert(inject.status === 201, `inject create -> ${inject.status}`);
 
     const exclave = await buildMockExclave(`ops${stamp}`);
     const ws = await exclaveConnect(exclave.exclaveId);
@@ -1216,16 +1227,12 @@ async function main(): Promise<Metrics> {
   await check("inject gate + revoke breaks live session", async () => {
     const stamp = Date.now().toString(36);
     const key = `bench_inject_gate_${stamp}`;
-    const created = await api("/api/secrets", {
-      method: "POST",
-      body: JSON.stringify({
-        key,
-        value: "gated-inject-value",
-        modes: { plain: false, inject: true, browser: false },
-        allowedBins: ["sh"],
-      }),
+    await createBenchSecret({
+      key,
+      value: "gated-inject-value",
+      modes: { plain: false, inject: true, browser: false },
+      allowedBins: ["sh"],
     });
-    assert(created.status === 201, `create -> ${created.status}`);
 
     const exclave = await buildMockExclave(`gate${stamp}`);
     const ws = await exclaveConnect(exclave.exclaveId);
