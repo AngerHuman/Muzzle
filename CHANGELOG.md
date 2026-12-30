@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [0.10.8](https://github.com/AngerHuman/Muzzle/compare/v0.10.7...v0.10.8) (2026-12-30)
+
+
+### Bug Fixes
+
+* **execd:** hash-based restart, safe PID lock and grant-key validation ([248b907](https://github.com/AngerHuman/Muzzle/commit/248b907f7d86d5433e8494e977402c8d1d30ec12))
+* **execd:** unify host parsers, SPKI validation and server hygiene ([ee8f6fd](https://github.com/AngerHuman/Muzzle/commit/ee8f6fdc81e72bf83d8781f94ffa8446f3d98e24))
+* **secrets:** add per-exclave ACLs and fail-closed secret defaults ([4228d9e](https://github.com/AngerHuman/Muzzle/commit/4228d9e79594c8e552d4ce03e8e3abdb080df9ee))
+* **security:** 0.10.8 execd signing, ACLs and parser hardening ([8800b76](https://github.com/AngerHuman/Muzzle/commit/8800b76d72229dafe5bf74f580eac5620b6f5bd2))
+* **security:** rotate and pin execd release signing key ([05a276e](https://github.com/AngerHuman/Muzzle/commit/05a276e9521db245e9adb8d0d83a801a240a9b30))
+* **security:** sign execd releases and verify signature on install ([3d3a4f4](https://github.com/AngerHuman/Muzzle/commit/3d3a4f488b431484a086e2c35958e1a1ea5f85e2))
+* **security:** verify release signing key matches the pinned public key ([6cc7e14](https://github.com/AngerHuman/Muzzle/commit/6cc7e14dc7182e6beeec773c37fd14605b3ce44c))
+
 ## [0.10.7](https://github.com/AngerHuman/Muzzle/compare/v0.10.6...v0.10.7) (2026-12-30)
 
 
