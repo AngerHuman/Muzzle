@@ -4,6 +4,7 @@ import {
   ACTIVE_OPERATION_STATUSES,
   computeOperationRequestHash,
   OPERATION_LIMITS,
+  OPERATION_STAMPED_ERROR_CODES,
   type OperationSnapshot,
   type OperationsWaitParams,
   TERMINAL_OPERATION_STATUSES,
@@ -573,7 +574,7 @@ export async function handleOperationsClaim(
         const failed = markOperationFailed(
           deps.db,
           row.id,
-          "operation_failed",
+          OPERATION_STAMPED_ERROR_CODES.failed,
           error.message,
           nowIso,
         );
@@ -622,7 +623,7 @@ export async function handleOperationsClaim(
     stampOperationError(
       deps.db,
       row.id,
-      "materialization_failed",
+      OPERATION_STAMPED_ERROR_CODES.materializationFailed,
       message,
       new Date(nowMs(deps)).toISOString(),
     );

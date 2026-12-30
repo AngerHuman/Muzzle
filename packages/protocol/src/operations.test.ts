@@ -8,9 +8,11 @@ import {
   isOperationId,
   isOperationSnapshot,
   OPERATION_ERROR_CODES,
+  OPERATION_EXPIRED_ERROR_CODE,
   OPERATION_ID_RE,
   OPERATION_KINDS,
   OPERATION_LIMITS,
+  OPERATION_STAMPED_ERROR_CODES,
   OPERATION_STATUSES,
   OPERATIONS_CAPABILITY,
   OPERATIONS_METHODS,
@@ -181,6 +183,13 @@ describe("operation vocabulary", () => {
     }
   });
 
+  test("OPERATIONS_METHODS is exactly the operations.* slice of the catalog (SSOT-04)", () => {
+    const slice = OPS_METHOD_NAMES.filter((name) => name.startsWith("operations."));
+    expect([...OPERATIONS_METHODS] as readonly string[]).toEqual(slice);
+    // And the derivation is complete in both directions.
+    expect(OPERATIONS_METHODS.length).toBe(slice.length);
+  });
+
   test("the capability token is not a wire method", () => {
     expect(OPERATIONS_CAPABILITY).toBe("operations.v1");
     expect(OPS_METHOD_NAMES as readonly string[]).not.toContain(OPERATIONS_CAPABILITY);
@@ -221,6 +230,27 @@ describe("operation vocabulary", () => {
     ] as const) {
       expect(OPERATION_ERROR_CODES).toContain(code);
     }
+  });
+
+  test("the one error-code table contains every stamped code (SSOT-06)", () => {
+    // The pre-0.10.13 gap: the server stamped operation_expired while the
+    // advertised list omitted it. Every stamped code now belongs to the table.
+    for (const code of Object.values(OPERATION_STAMPED_ERROR_CODES)) {
+      expect(OPERATION_ERROR_CODES).toContain(code);
+    }
+    expect(OPERATION_ERROR_CODES).toContain("operation_expired");
+    expect(OPERATION_EXPIRED_ERROR_CODE).toBe("operation_expired");
+    expect(OPERATION_ERROR_CODES).toContain(OPERATION_EXPIRED_ERROR_CODE);
+  });
+
+  test("the stamped-code singletons keep their documented values", () => {
+    expect(OPERATION_STAMPED_ERROR_CODES).toEqual({
+      expired: "operation_expired",
+      failed: "operation_failed",
+      materializationFailed: "materialization_failed",
+      exclaveRevoked: "exclave_revoked",
+      sudoGateClosed: "sudo_gate_closed",
+    });
   });
 
   test("the active limits match the ticket (10 per exclave / 50 global)", () => {

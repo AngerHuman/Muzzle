@@ -1,11 +1,10 @@
 import { OP_DEADLINE_OPERATIONS_WAIT } from "@muzzle/protocol/op-deadlines";
 import {
-  OPERATION_ID_RE,
   OPERATIONS_CAPABILITY,
   OPERATIONS_METHODS,
   type OperationsMethod,
 } from "@muzzle/protocol/operations";
-import { IsOptional, IsString, Matches, Validator } from "@muzzle/validator";
+import { OperationIdRefBaseDto } from "@muzzle/protocol/operations-dto";
 import type {
   ExclaveOpsDescriptor,
   ExclaveOpsHandler,
@@ -80,7 +79,11 @@ class OperationsAuditPolicy {
   constructor(private readonly deps: OperationsServiceDeps) {}
 
   onOp(ctx: OpAuditContext): OpAuditRow[] {
-    const parsed = AuditOperationRefDto.validate(ctx.params);
+    // The lenient audit-side read of the operation id, straight from the
+    // shared base (DRY-14): default (non-strict) options strip unknown keys,
+    // so the same DTO reads get/wait/claim/cancel params; a malformed id
+    // simply logs no metadata.
+    const parsed = OperationIdRefBaseDto.validate(ctx.params);
     const operationId = parsed.ok ? parsed.value.operationId : undefined;
     let meta: Record<string, unknown> = {};
     if (operationId !== undefined) {
@@ -105,18 +108,6 @@ class OperationsAuditPolicy {
       },
     ];
   }
-}
-
-/**
- * The lenient audit-side read of the operation id: default (non-strict)
- * options strip unknown keys, so the same DTO reads get/wait/claim/cancel
- * params; a malformed id simply logs no metadata.
- */
-class AuditOperationRefDto extends Validator {
-  @Matches(OPERATION_ID_RE, "operationId must match op_<48 lowercase hex chars>.")
-  @IsString("operationId must match op_<48 lowercase hex chars>.")
-  @IsOptional()
-  operationId?: string;
 }
 
 /**

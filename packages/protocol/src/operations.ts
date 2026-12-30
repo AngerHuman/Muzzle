@@ -17,6 +17,7 @@
 
 import { isNullableString, isOneOf, isRecord, isString } from "./guards";
 import type { SudoGrantEnvelope } from "./sudo";
+import { OPS_METHOD_NAMES, type OpsMethodName } from "./vocabulary";
 
 // --- kinds ---------------------------------------------------------------------
 
@@ -84,14 +85,17 @@ export const OPERATION_ID_LENGTH = 51;
  */
 export const OPERATIONS_CAPABILITY = "operations.v1";
 
-/** The operations wire methods (also joined to `OPS_METHOD_NAMES`). */
-export const OPERATIONS_METHODS = [
-  "operations.get",
-  "operations.wait",
-  "operations.claim",
-  "operations.cancel",
-] as const;
-export type OperationsMethod = (typeof OPERATIONS_METHODS)[number];
+/**
+ * The operations wire methods — DERIVED from the shared `OPS_METHOD_NAMES`
+ * catalog (SSOT-04), never listed by hand: the `operations.*` slice of the
+ * catalog is this list, so a method added to the catalog is advertised here
+ * automatically and a renamed one cannot drift. The equality contract test
+ * pins the derivation at runtime.
+ */
+export type OperationsMethod = Extract<OpsMethodName, `operations.${string}`>;
+export const OPERATIONS_METHODS: readonly OperationsMethod[] = OPS_METHOD_NAMES.filter(
+  (name): name is OperationsMethod => name.startsWith("operations."),
+);
 
 // --- limits -------------------------------------------------------------------------
 
@@ -127,6 +131,18 @@ export const OPERATION_LIMITS = {
 } as const;
 
 // --- error codes ----------------------------------------------------------------------
+//
+// SSOT-06: ONE table holds every code the operations plane answers on the
+// wire AND every code persisted on an `operations` row — the list, the type
+// and the singleton constants all derive from it, so a stamped code can
+// never fall outside the advertised vocabulary (the pre-0.10.13 gap: the
+// server stamped `operation_expired` while the advertised list omitted it).
+//
+// Wire codes answer `operations.*` frames (an `OperationsError` carries
+// them). Persisted-only codes are stamped by the lifecycle cascades — the
+// expiry sweeper, the claim materialization guard, the exclave-revocation
+// cascade and the sudo gate-close cascade — and surface through the
+// snapshot's `errorCode` field; they are never answered as a wire error.
 
 /**
  * The error codes the operations wire answers with. `not_found` covers both
@@ -144,6 +160,10 @@ export const OPERATION_LIMITS = {
  * race (0.10.0 PR 2): the atomic approve/deny matched zero rows because the
  * operation left `waiting_human` or expired first — the admin REST maps it
  * to 409 with the current status; the exclave wire never answers it.
+ *
+ * The persisted-only members (`operation_expired`, `materialization_failed`,
+ * `exclave_revoked`, `sudo_gate_closed`) are documented on
+ * `OPERATION_STAMPED_ERROR_CODES` below.
  */
 export const OPERATION_ERROR_CODES = [
   "not_found",
@@ -155,13 +175,41 @@ export const OPERATION_ERROR_CODES = [
   "operation_failed",
   "operation_unsupported",
   "operation_conflict",
+  "operation_expired",
+  "materialization_failed",
+  "exclave_revoked",
+  "sudo_gate_closed",
   "rate_limited",
   "server_error",
 ] as const;
 export type OperationErrorCode = (typeof OPERATION_ERROR_CODES)[number];
 
+/**
+ * The error codes stamped onto `operations.error_code` by the lifecycle
+ * cascades — the persisted subset of the one table above (`satisfies` keeps
+ * every member inside the table at compile time; the contract test re-checks
+ * it at runtime and drives each stamp path against a real database).
+ *
+ * - `expired`: an active operation passed its `expires_at` (sweeper or lazy
+ *   expiry).
+ * - `failed`: the pre-consume TOCTOU guard failed (`ready → failed`).
+ * - `materializationFailed`: the post-consume materializer threw; the row
+ *   stays `consumed` (strictly terminal) and carries the failure.
+ * - `exclaveRevoked`: the exclave-revocation cascade revoked every active
+ *   operation of the exclave.
+ * - `sudoGateClosed`: the sudo gate-close cascade revoked the exclave's
+ *   active `sudo.exec` operations.
+ */
+export const OPERATION_STAMPED_ERROR_CODES = {
+  expired: "operation_expired",
+  failed: "operation_failed",
+  materializationFailed: "materialization_failed",
+  exclaveRevoked: "exclave_revoked",
+  sudoGateClosed: "sudo_gate_closed",
+} as const satisfies Record<string, OperationErrorCode>;
+
 /** The `error_code` stamped when an active operation passes its `expires_at`. */
-export const OPERATION_EXPIRED_ERROR_CODE = "operation_expired";
+export const OPERATION_EXPIRED_ERROR_CODE = OPERATION_STAMPED_ERROR_CODES.expired;
 
 // --- wire params ------------------------------------------------------------------------
 

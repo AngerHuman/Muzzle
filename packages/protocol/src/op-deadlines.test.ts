@@ -108,6 +108,23 @@ describe("op deadline matrix", () => {
       expect(spec.hubMs).toBeGreaterThan(0);
     }
   });
+
+  test("the browser-op group is derived from the catalog (SSOT-15)", () => {
+    // Every browser.* method except the two with explicit specs (open,
+    // screenshot) takes the shared browser-op group — derived from
+    // OPS_METHOD_NAMES, so a newly cataloged browser method cannot silently
+    // fall back to the default group.
+    const browserMethods = OPS_METHOD_NAMES.filter((name) => name.startsWith("browser."));
+    expect(browserMethods.length).toBeGreaterThan(2);
+    for (const method of browserMethods) {
+      if (method === "browser.open" || method === "browser.screenshot") continue;
+      expect(opDeadlineSpec(method)).toEqual(OP_DEADLINE_BROWSER_OP);
+    }
+    // The two explicit specs stay separate from the group.
+    expect(opDeadlineSpec("browser.open")).toEqual(OP_DEADLINE_BROWSER_OPEN);
+    expect(opDeadlineSpec("browser.screenshot")).toEqual(OP_DEADLINE_BROWSER_SCREENSHOT);
+    expect(opDeadlineSpec("browser.open")).not.toEqual(OP_DEADLINE_BROWSER_OP);
+  });
 });
 
 describe("isRetryableOp", () => {

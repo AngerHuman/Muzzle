@@ -43,7 +43,7 @@
  * would orphan the first session).
  */
 
-import type { OpsMethodName } from "./vocabulary";
+import { OPS_METHOD_NAMES, type OpsMethodName } from "./vocabulary";
 
 /** One method group's three-layer deadline contract, in milliseconds. */
 export interface OpDeadlineSpec {
@@ -117,18 +117,17 @@ export const OP_DEADLINE_OPERATIONS_CLAIM: OpDeadlineSpec = {
   hubMs: 35_000,
 };
 
-/** The browser ops that share the 30 s navigator bound group. */
-const BROWSER_OP_GROUP: readonly OpsMethodName[] = [
-  "browser.navigate",
-  "browser.reload",
-  "browser.act",
-  "browser.snapshot",
-  "browser.fill_secret",
-  "browser.downloads",
-  "browser.close",
-  "browser.profiles.list",
-  "browser.profile.delete",
-];
+/**
+ * The browser ops that share the 30 s navigator bound group — DERIVED from
+ * the shared catalog (SSOT-15), never listed by hand: every `browser.*`
+ * method except the two with their own explicit specs below (open and
+ * screenshot) belongs to this group, so a newly cataloged browser method
+ * cannot silently fall back to the 10 s/9 s default. The contract test pins
+ * the derivation at runtime.
+ */
+const BROWSER_OP_GROUP: readonly OpsMethodName[] = OPS_METHOD_NAMES.filter(
+  (name) => name.startsWith("browser.") && name !== "browser.open" && name !== "browser.screenshot",
+);
 
 /**
  * The per-method matrix. Methods absent from it take `OP_DEADLINE_DEFAULT`.

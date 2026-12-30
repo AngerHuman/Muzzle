@@ -1,6 +1,5 @@
 import { isRecord } from "@muzzle/protocol/guards";
 import {
-  OPERATION_ID_RE,
   OPERATION_LIMITS,
   type OperationClaimResult,
   type OperationSnapshot,
@@ -9,17 +8,15 @@ import {
   type SecretPlainClaimResult,
   type SudoExecClaimResult,
 } from "@muzzle/protocol/operations";
+import { OperationIdBaseDto, operationWaitMessage } from "@muzzle/protocol/operations-dto";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import {
   type CompileOptions,
   IsInt,
   IsOptional,
-  IsString,
-  Matches,
   Max,
   Min,
   STRICT_VALIDATE_OPTIONS,
-  Validator,
 } from "@muzzle/validator";
 import { type Api, ApiOpError, type BrowserFillStatus } from "../api";
 import { Tool } from ".";
@@ -32,11 +29,14 @@ import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
  * let the agent wait for its result or cancel it. Input validation goes
  * through @muzzle/validator DTOs (AGENTS.md) with strict unknown-key
  * rejection; the advertised schemas are owned by TOOL_SCHEMA_CONTRACTS (F16).
+ *
+ * The operation-id and wait-bounds rules are NOT redeclared here: the DTOs
+ * subclass the shared `@muzzle/protocol/operations-dto` bases (DRY-14), which
+ * own the regex, the bounds and the refusal texts. The MCP-specific parts
+ * stay on the subclasses: the `timeoutMs` field name (the wire name is
+ * `waitMs`) and the MCP root message. The field refusal texts are therefore
+ * the shared canonical ones, not MCP-prefixed copies.
  */
-
-export const OPERATION_ID_MESSAGE =
-  "muzzle: operationId must match op_<48 lowercase hex chars> (from the tool that created the operation)";
-const TIMEOUT_MESSAGE = `muzzle: timeoutMs must be a whole number of milliseconds between ${OPERATION_LIMITS.minWaitMs} and ${OPERATION_LIMITS.maxWaitMs}`;
 
 /** The default overall wait budget of `wait_for_operation` (25 s). */
 export const DEFAULT_WAIT_TIMEOUT_MS = 25_000;
@@ -51,15 +51,13 @@ const DEFAULT_RETRY_AFTER_MS = 5_000;
  * STRICT options: unknown keys are rejected — a typo must fail loudly.
  * `timeoutMs` absent reads as the caller default (DEFAULT_WAIT_TIMEOUT_MS) —
  * handled in execute(), not via @Default (AGENTS.md: prefer the caller).
+ * `timeoutMs` keeps the MCP field name; its bounds and refusal text come
+ * from the shared wait-field rule under that name.
  */
-export class WaitForOperationInputDto extends Validator {
-  @Matches(OPERATION_ID_RE, OPERATION_ID_MESSAGE)
-  @IsString(OPERATION_ID_MESSAGE)
-  operationId: string;
-
-  @Max(OPERATION_LIMITS.maxWaitMs, TIMEOUT_MESSAGE)
-  @Min(OPERATION_LIMITS.minWaitMs, TIMEOUT_MESSAGE)
-  @IsInt(TIMEOUT_MESSAGE)
+export class WaitForOperationInputDto extends OperationIdBaseDto {
+  @Max(OPERATION_LIMITS.maxWaitMs, operationWaitMessage("timeoutMs"))
+  @Min(OPERATION_LIMITS.minWaitMs, operationWaitMessage("timeoutMs"))
+  @IsInt(operationWaitMessage("timeoutMs"))
   @IsOptional()
   timeoutMs?: number;
 
@@ -70,11 +68,7 @@ export class WaitForOperationInputDto extends Validator {
 }
 
 /** The `cancel_operation` tool input: one operation id, nothing else. */
-export class CancelOperationInputDto extends Validator {
-  @Matches(OPERATION_ID_RE, OPERATION_ID_MESSAGE)
-  @IsString(OPERATION_ID_MESSAGE)
-  operationId: string;
-
+export class CancelOperationInputDto extends OperationIdBaseDto {
   static override readonly validateOptions: CompileOptions = {
     ...STRICT_VALIDATE_OPTIONS,
     rootMessage: "arguments must be an object",
