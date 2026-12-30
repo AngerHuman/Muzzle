@@ -7,6 +7,7 @@ import {
   OPERATION_LIMITS,
   type OperationStatus,
 } from "@muzzle/protocol/operations";
+import { parseArgsJson } from "./args";
 import {
   decryptSecretValue,
   encryptSecretValue,
@@ -603,19 +604,6 @@ function mapLegacySudoStatus(row: LegacySudoRequestRow): {
   return { status, consumedAt: null, errorCode: null };
 }
 
-/** Decodes a legacy args_json blob; a corrupt blob degrades to []. */
-function parseLegacyArgs(argsJson: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(argsJson);
-    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      return parsed as string[];
-    }
-  } catch {
-    // A corrupt args blob reads as empty; the rest of the row is preserved.
-  }
-  return [];
-}
-
 /**
  * 0.10.0 PR 2: migrates the legacy `sudo_requests` audit table into the
  * unified `operations` + `sudo_executions` tables and drops it. Guarded by
@@ -651,7 +639,7 @@ function migrateLegacySudoRequests(db: Database): void {
   db.transaction(() => {
     for (const row of legacy) {
       const mapped = mapLegacySudoStatus(row);
-      const args = parseLegacyArgs(row.args_json);
+      const args = parseArgsJson(row.args_json);
       const requestHash = computeOperationRequestHash("sudo.exec", {
         command: row.command,
         execPath: row.exec_path,

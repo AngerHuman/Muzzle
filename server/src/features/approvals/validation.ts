@@ -13,6 +13,12 @@ import {
   Trim,
   Validator,
 } from "@muzzle/validator";
+import {
+  BEFORE_CURSOR_MESSAGE,
+  decodeCursor,
+  encodeCursor,
+  type PageCursor,
+} from "../../core/pagination";
 import { invalid, parseDto } from "../../core/validation";
 
 /**
@@ -42,14 +48,8 @@ export const DECISION_NOTE_MAX_CHARS = 512;
 const LIMIT_MESSAGE = `limit must be a whole number between 1 and ${MAX_APPROVALS_LIMIT}.`;
 const DECISION_MESSAGE = 'decision must be one of: "approve", "deny".';
 const NOTE_MESSAGE = `note must be a string of at most ${DECISION_NOTE_MAX_CHARS} chars.`;
-const BEFORE_CURSOR_MESSAGE =
-  "before must be a base64url cursor of { createdAt, id } from a previous page.";
-
 /** The keyset cursor of one page boundary: the `(created_at, id)` pair. */
-export interface ApprovalsCursor {
-  createdAt: string;
-  id: string;
-}
+export type ApprovalsCursor = PageCursor;
 
 /** The validated `GET /api/approvals` query. */
 export interface ApprovalsQuery {
@@ -107,46 +107,22 @@ class DecideBodyDto extends Validator {
 }
 
 // --- cursor (documented exception) -------------------------------------------------
+//
+// 0.10.12 (DRY-02): the codec itself is the shared core/pagination contract
+// (byte-exact base64url + canonical-ISO round-trip, handwritten there with
+// the documented reason); this feature keeps only its error adapter.
 
 /** Encodes one page boundary as an opaque, padding-free base64url cursor. */
 export function encodeApprovalsCursor(cursor: ApprovalsCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return encodeCursor(cursor);
 }
 
 /**
- * Decodes and validates a `before` param. Everything that is not a canonical
- * cursor — noise, non-JSON, a missing or empty `id`, a non-canonical ISO
- * `createdAt` — answers one named 422, so a broken paging loop surfaces
- * instead of silently restarting from the first page.
- *
- * Documented exception to the AGENTS.md validator rule: this is a byte-exact
- * base64url + canonical-ISO round-trip parser, not a field-shape check — the
- * `new Date(createdAt).toISOString() === createdAt` re-encode test has no
- * decorator equivalent, so it stays handwritten with a reason.
+ * Decodes a `before` param or lifts the named 422. Everything that is not a
+ * canonical cursor — noise, non-JSON, a missing or empty `id`, a
+ * non-canonical ISO `createdAt` — answers one named 422, so a broken paging
+ * loop surfaces instead of silently restarting from the first page.
  */
-function decodeCursor(raw: string): ApprovalsCursor | undefined {
-  // Byte-exact canonical form first: Node's base64url decoder silently
-  // ignores `=` padding and non-alphabet bytes, so without this re-encode
-  // check a padded or noise-injected cursor would decode to a valid value
-  // and the pagination would silently continue from a non-canonical string.
-  if (Buffer.from(raw, "base64url").toString("base64url") !== raw) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null) return undefined;
-  const { createdAt, id } = parsed as Record<string, unknown>;
-  if (typeof createdAt !== "string" || typeof id !== "string" || id === "") return undefined;
-  // Canonical ISO or nothing: `Date.parse` also accepts loose shapes whose
-  // re-encoding would not match, and a cursor must round-trip byte-exact.
-  if (!Number.isFinite(Date.parse(createdAt))) return undefined;
-  if (new Date(createdAt).toISOString() !== createdAt) return undefined;
-  return { createdAt, id };
-}
-
-/** Decodes a `before` param or lifts the named 422. */
 export function parseBeforeCursor(raw: string): ApprovalsCursor {
   const cursor = decodeCursor(raw);
   if (cursor === undefined) invalid(BEFORE_CURSOR_MESSAGE);

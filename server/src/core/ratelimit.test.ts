@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_RATE_LIMIT_CONFIGS, RateLimiterRegistry, WindowRateLimiter } from "./ratelimit";
+import {
+  DEFAULT_RATE_LIMIT_CONFIGS,
+  RateLimiterRegistry,
+  recentInTable,
+  WindowRateLimiter,
+} from "./ratelimit";
 
 describe("WindowRateLimiter", () => {
   test("trips after maxAttempts inside the window and recovers after it", () => {
@@ -85,5 +90,34 @@ describe("RateLimiterRegistry", () => {
   test("an unknown domain fails loudly", () => {
     const registry = new RateLimiterRegistry();
     expect(() => registry.limiter("nope" as never)).toThrow(/Unknown rate-limit domain/);
+  });
+});
+
+describe("recentInTable — the Record-shaped window (DRY-08)", () => {
+  test("prunes expired entries and drops the key when nothing recent remains", () => {
+    const table: Record<string, number[]> = Object.create(null);
+    const now = 1_000_000;
+    table.ex_1 = [now - 70_000, now - 30_000, now - 1_000];
+    const recent = recentInTable(table, "ex_1", now, 60_000);
+    expect(recent).toEqual([now - 30_000, now - 1_000]);
+    expect(table.ex_1).toEqual([now - 30_000, now - 1_000]);
+
+    // Everything expired: the key is deleted, not left as an empty array.
+    expect(recentInTable(table, "ex_1", now + 120_000, 60_000)).toEqual([]);
+    expect(Object.hasOwn(table, "ex_1")).toBe(false);
+  });
+
+  test("an absent key reads as empty without creating an entry", () => {
+    const table: Record<string, number[]> = Object.create(null);
+    expect(recentInTable(table, "ex_missing", 1_000, 60_000)).toEqual([]);
+    expect(Object.hasOwn(table, "ex_missing")).toBe(false);
+  });
+
+  test("the Object.hasOwn guard never sees an inherited member", () => {
+    // A table built WITH a prototype must not read inherited entries.
+    const proto = { inherited: [1, 2, 3] };
+    const table: Record<string, number[]> = Object.create(proto);
+    expect(recentInTable(table, "inherited", 1_000, 60_000)).toEqual([]);
+    expect(Object.hasOwn(table, "inherited")).toBe(false);
   });
 });

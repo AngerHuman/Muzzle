@@ -46,6 +46,11 @@ import {
   Validator,
   type ValidatorClass,
 } from "@muzzle/validator";
+import {
+  BEFORE_CURSOR_MESSAGE,
+  decodeCursor,
+  encodeCursor as encodePageCursor,
+} from "../../core/pagination";
 import { SudoError, type SudoRequestsCursor } from "./types";
 
 /**
@@ -350,19 +355,22 @@ export function validateSudoExecdDownloadTokenParams(
   return parseSudoDto(SudoExecdDownloadTokenParamsDto, params);
 }
 
-const BEFORE_CURSOR_MESSAGE =
-  "before must be a base64url cursor of { createdAt, id } from a previous page.";
+// --- cursor (documented exception) -------------------------------------------------
+//
+// 0.10.12 (DRY-02): the codec itself is the shared core/pagination contract
+// (byte-exact base64url + canonical-ISO round-trip, handwritten there with
+// the documented reason); this feature keeps only its error adapter.
 
 /** Encodes one page boundary as an opaque, padding-free base64url cursor. */
 export function encodeCursor(cursor: SudoRequestsCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return encodePageCursor(cursor);
 }
 
 /**
- * Decodes and validates a `before` param. Everything that is not a canonical
- * cursor — noise, non-JSON, a missing or empty `id`, a non-canonical ISO
- * `createdAt` — answers one named `bad_request`, so a broken paging loop
- * surfaces instead of silently restarting from the first page.
+ * Decodes a `before` param or lifts the named `bad_request`. Everything that
+ * is not a canonical cursor — noise, non-JSON, a missing or empty `id`, a
+ * non-canonical ISO `createdAt` — answers one named error, so a broken paging
+ * loop surfaces instead of silently restarting from the first page.
  */
 export function parseBeforeCursor(raw: string): SudoRequestsCursor {
   const cursor = decodeCursor(raw);
@@ -370,38 +378,6 @@ export function parseBeforeCursor(raw: string): SudoRequestsCursor {
     throw new SudoError("bad_request", BEFORE_CURSOR_MESSAGE, { reason: "before" });
   }
   return cursor;
-}
-
-/**
- * The cursor the raw string hides, or `undefined` for anything malformed.
- *
- * Documented exception to the AGENTS.md validator rule: this is a byte-exact
- * base64url + canonical-ISO round-trip parser, not a field-shape check — the
- * `new Date(createdAt).toISOString() === createdAt` re-encode test has no
- * decorator equivalent, so it stays handwritten with a reason.
- */
-function decodeCursor(raw: string): SudoRequestsCursor | undefined {
-  // Byte-exact canonical form first: Node's base64url decoder silently
-  // ignores `=` padding and non-alphabet bytes, so without this re-encode
-  // check a padded or noise-injected cursor would decode to a valid value
-  // and the pagination would silently continue from a non-canonical string.
-  // `encodeCursor` always emits the padding-free canonical form, so a
-  // legitimate cursor round-trips through this check unchanged.
-  if (Buffer.from(raw, "base64url").toString("base64url") !== raw) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null) return undefined;
-  const { createdAt, id } = parsed as Record<string, unknown>;
-  if (typeof createdAt !== "string" || typeof id !== "string" || id === "") return undefined;
-  // Canonical ISO or nothing: `Date.parse` also accepts loose shapes whose
-  // re-encoding would not match, and a cursor must round-trip byte-exact.
-  if (!Number.isFinite(Date.parse(createdAt))) return undefined;
-  if (new Date(createdAt).toISOString() !== createdAt) return undefined;
-  return { createdAt, id };
 }
 
 /** `GET /api/sudo/requests` query params: filters, an opaque `(created_at, id)` cursor, a page cap. */

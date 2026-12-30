@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { keysetBeforeClause } from "../../core/pagination";
 import type { OperationRow } from "../operations";
 
 /**
@@ -58,8 +59,14 @@ export function listApprovalRows(
     values.push(query.status);
   }
   if (query.before !== undefined) {
-    clauses.push("(o.created_at < ? OR (o.created_at = ? AND o.id < ?))");
-    values.push(query.before.createdAt, query.before.createdAt, query.before.id);
+    // 0.10.12 (DRY-02): the keyset clause is the shared core/pagination contract.
+    const { clause, values: beforeValues } = keysetBeforeClause(
+      "o.created_at",
+      "o.id",
+      query.before,
+    );
+    clauses.push(clause);
+    values.push(...beforeValues);
   }
   values.push(query.limit);
   return db
