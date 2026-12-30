@@ -28,6 +28,7 @@
     "./network": "./src/network.ts",
     "./env": "./src/env.ts",
     "./op-deadlines": "./src/op-deadlines.ts",
+    "./source-config": "./src/source-config.ts",
     "./update": "./src/update.ts",
     "./version-dto": "./src/version-dto.ts"
   },

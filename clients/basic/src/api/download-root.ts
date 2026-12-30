@@ -80,9 +80,16 @@ export const FORBIDDEN_DOWNLOAD_BASENAMES = [
   "activate.json",
 ] as const;
 
-const DEST_PATH_MAX_LENGTH = 4096;
+/**
+ * Download destination shape constants (0.10.14 T44): the length cap and the
+ * control-character ban are the shared rule for every destPath surface — the
+ * env-supplied download root here and the MCP browser download tool
+ * (clients/basic/src/tools/browser.ts), which imports them so the two cannot
+ * drift.
+ */
+export const DEST_PATH_MAX_LENGTH = 4096;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
-const NO_CONTROL_RE = /^[^\x00-\x1f\x7f]+$/;
+export const NO_CONTROL_RE = /^[^\x00-\x1f\x7f]+$/;
 
 const ENV_PATH_MESSAGE =
   "must be an absolute path without .. segments or control characters " +

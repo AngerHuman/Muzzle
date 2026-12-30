@@ -2,8 +2,20 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findSudoersGrant } from "@muzzle/protocol/os-accounts";
-import { groupNamesOf, inspectAllowedUids, parseGroup, parsePasswd } from "./host-inspect";
+import {
+  findSudoersGrant,
+  PRIVILEGED_GROUPS as PROTOCOL_PRIVILEGED_GROUPS,
+  RUNUSER_CANDIDATES as PROTOCOL_RUNUSER_CANDIDATES,
+  SUDO_CANDIDATES as PROTOCOL_SUDO_CANDIDATES,
+} from "@muzzle/protocol/os-accounts";
+import {
+  groupNamesOf,
+  inspectAllowedUids,
+  PRIVILEGED_GROUPS,
+  parseGroup,
+  parsePasswd,
+} from "./host-inspect";
+import { RUNUSER_CANDIDATES, SUDO_CANDIDATES } from "./paths";
 
 /**
  * The read-only mirror of the installer's account rules. These tests pin the
@@ -280,5 +292,14 @@ describe("findSudoersGrant (the shared @muzzle/protocol/os-accounts parser)", ()
     expect(findSudoersGrant("#1002 ALL=(ALL) ALL", account, aliases, "s")).toBeNull();
     expect(findSudoersGrant("%#995 ALL=(ALL) ALL", account, aliases, "s")).toContain("%#995");
     expect(findSudoersGrant("%#27 ALL=(ALL) ALL", account, aliases, "s")).toBeNull();
+  });
+});
+
+describe("host-policy constants parity (0.10.14 T44)", () => {
+  test("the executor re-exports ARE the protocol owners, not local copies", () => {
+    expect(PRIVILEGED_GROUPS).toBe(PROTOCOL_PRIVILEGED_GROUPS);
+    expect(SUDO_CANDIDATES).toBe(PROTOCOL_SUDO_CANDIDATES);
+    expect(RUNUSER_CANDIDATES).toBe(PROTOCOL_RUNUSER_CANDIDATES);
+    expect(PRIVILEGED_GROUPS).toEqual(["root", "sudo", "wheel", "admin"]);
   });
 });

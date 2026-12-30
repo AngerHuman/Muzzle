@@ -15,6 +15,7 @@ import type {
 import {
   buildOpsLimits,
   composeExclaveOps,
+  mapOperationErrorCode,
   OP_SEND_FAILED_ERROR_CODE,
   OpsIdempotencyKeyError,
   ordinaryAuditRow,
@@ -657,5 +658,34 @@ describe("composeExclaveOps session-end cleanup and table safety (T15)", () => {
       (await composed.handle(makePeer("__proto__"), { opId: 7, method: "a.one", params: {} }))
         .status,
     ).toBe("ok");
+  });
+});
+
+describe("mapOperationErrorCode — the shared operations-to-wire mapping (0.10.14 T44)", () => {
+  test("codes both wire vocabularies carry pass through unchanged", () => {
+    expect(mapOperationErrorCode("bad_request")).toBe("bad_request");
+    expect(mapOperationErrorCode("not_found")).toBe("not_found");
+    expect(mapOperationErrorCode("rate_limited")).toBe("rate_limited");
+    expect(mapOperationErrorCode("operation_already_consumed")).toBe("operation_already_consumed");
+    expect(mapOperationErrorCode("operation_already_terminal")).toBe("operation_already_terminal");
+  });
+
+  test("every other domain code fails closed to server_error", () => {
+    // The full domain vocabulary minus the passthrough codes: an exclave must
+    // not learn domain internals (operation_expired, exclave_revoked, ...).
+    for (const code of [
+      "operation_not_ready",
+      "operation_terminal",
+      "operation_failed",
+      "operation_unsupported",
+      "operation_conflict",
+      "operation_expired",
+      "materialization_failed",
+      "exclave_revoked",
+      "sudo_gate_closed",
+      "server_error",
+    ] as const) {
+      expect(mapOperationErrorCode(code), code).toBe("server_error");
+    }
   });
 });

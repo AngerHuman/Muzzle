@@ -37,6 +37,7 @@ import {
   type ExecdPrepareParams,
   type ExecdPrepareResult,
   type ExecdProbeResult,
+  encodeExecdRequest,
   isExecdErrorPayload,
   isExecdExecResult,
   isExecdPrepareResult,
@@ -250,7 +251,11 @@ class UdsExecdClient implements ExecdClient {
 
       const id = this.nextId++;
       written = true;
-      socket.write(`${JSON.stringify({ id, op, params })}\n`);
+      // The frame bytes come from the shared protocol encoder (0.10.14 T44);
+      // the READ side below stays local on purpose — its async-iterator
+      // multi-frame semantics (byte cap, abort, id-mismatch skip) differ from
+      // the other clients' first-frame event reads.
+      socket.write(encodeExecdRequest(id, op, params));
 
       for await (const line of readLines(socket, {
         maxBytes: MAX_UDS_RESPONSE_BYTES,

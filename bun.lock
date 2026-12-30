@@ -62,6 +62,7 @@
     "packages/tunnel": {
       "name": "@muzzle/tunnel",
       "dependencies": {
+        "@muzzle/protocol": "workspace:*",
         "@muzzle/wire": "workspace:*",
       },
     },

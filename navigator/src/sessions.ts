@@ -51,6 +51,7 @@ import {
   revealScanOp,
   textContainsInjectedPassword,
 } from "./reveal-scan";
+import { withSerializedParts } from "./serialized-ops";
 
 /**
  * Shared stateless surface for the navigator session layer: types, constants,
@@ -3564,6 +3565,23 @@ function trackInjectedPassword(session: Session, page: Page, value: string): voi
 }
 
 /**
+ * Ambient bindings for the shared serialized-op sources (serialized-ops.ts,
+ * 0.10.14 T43 / DRY-20): withSerializedParts splices the vault prelude into
+ * the probe's serialized source, so these names resolve inside the generated
+ * function, in the page exactly as in the tests. Declared only (erased at
+ * runtime); the raw body below is never called, only the generated export
+ * is. Other functions in this module keep their own local bindings.
+ */
+declare const g: Record<string, unknown>;
+declare function vget(key: string, obj: unknown, prop: string): unknown;
+declare function vcall(
+  key: string,
+  thisArg: unknown,
+  args: unknown[],
+  fallback: () => unknown,
+): unknown;
+
+/**
  * Verifies a fill target before injection (tickets T4/T5). The element must
  * be the right kind of input for the field, and its frame must be SAME-ORIGIN
  * with the top (main) frame — a frame-qualified ref into a cross-origin
@@ -3632,55 +3650,17 @@ export interface FillTargetProbeResult {
  * globalThis — no module-scope runtime values, no imports, no closures.
  *
  * 0.10.9 T19b: every assertion-critical read goes through the
- * native-intrinsics vault prelude below (captured document-start natives
- * invoked via the captured Reflect.apply — a direct call that
- * Function.prototype.call tampering cannot intercept). When the vault or an
- * entry is absent, each read falls back to the direct access (the 0.10.4
+ * native-intrinsics vault prelude (captured document-start natives invoked
+ * via the captured Reflect.apply — a direct call that
+ * Function.prototype.call tampering cannot intercept), spliced in from
+ * serialized-ops.ts by withSerializedParts (0.10.14 T43). When the vault or
+ * an entry is absent, each read falls back to the direct access (the 0.10.4
  * T19a baseline). The same-origin probe deliberately stays a direct read:
  * `top` is [Unforgeable] on Window, so page JS cannot fake it.
  *
  * Exported for the vm serialization/tamper tests (native-intrinsics.test.ts).
  */
-export function fillTargetProbeOp(el: unknown): FillTargetProbeResult {
-  const g = globalThis as unknown as Record<string, unknown>;
-
-  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
-  // function contract; drift-guarded by native-intrinsics.test.ts).
-  const vault = (() => {
-    const v = g.__muzzle_native_intrinsics__;
-    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
-  })();
-  const vaultApply = vault?.reflectApply as
-    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
-    | undefined;
-  const vget = (key: string, obj: unknown, prop: string): unknown => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        return vaultApply(fn, obj, []);
-      } catch {
-        // Not a genuine instance of the captured interface — baseline read.
-      }
-    }
-    return (obj as Record<string, unknown> | null | undefined)?.[prop];
-  };
-  const vcall = (
-    key: string,
-    thisArg: unknown,
-    args: unknown[],
-    fallback: () => unknown,
-  ): unknown => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        return vaultApply(fn, thisArg, args);
-      } catch {
-        // Not a genuine instance of the captured interface — baseline call.
-      }
-    }
-    return fallback();
-  };
-
+const fillTargetProbeOpBody = (el: unknown): FillTargetProbeResult => {
   const node = el as {
     tagName?: string;
     type?: string;
@@ -3750,7 +3730,18 @@ export function fillTargetProbeOp(el: unknown): FillTargetProbeResult {
     ownTagAccessor,
     sameOriginWithTop,
   };
-}
+};
+
+/**
+ * The generated fill-target probe: the body above plus the shared vault
+ * prelude spliced in from serialized-ops.ts (0.10.14 T43 / DRY-20).
+ * Playwright serializes this function's source, so the generated source
+ * carries everything inline; the raw body is never called.
+ */
+export const fillTargetProbeOp = withSerializedParts(
+  fillTargetProbeOpBody,
+  "fillTargetProbeOp",
+) as (el: unknown) => FillTargetProbeResult;
 
 async function assertFillTarget(handle: ElementHandle, field: SecretField): Promise<void> {
   // Read the element's tag/type and run the same-origin probe via a single

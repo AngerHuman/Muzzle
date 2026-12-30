@@ -74,10 +74,7 @@ export function installedBinaryPath(paths: ExecdPaths, exclaveId: string): strin
   return `${paths.agentsDir}/${exclaveId}/muzzle-mcp`;
 }
 
-/** `/usr/bin/sudo`, `/bin/runuser`: the two ways to become an allowed uid for one probe. */
-export const SUDO_CANDIDATES = ["/usr/bin/sudo", "/bin/sudo"] as const;
-export const RUNUSER_CANDIDATES = [
-  "/usr/sbin/runuser",
-  "/sbin/runuser",
-  "/usr/bin/runuser",
-] as const;
+// The probe binaries are the shared host policy in
+// `@muzzle/protocol/os-accounts` (0.10.14 T44) — the two client packages must
+// not link each other, so neither declares its own copy.
+export { RUNUSER_CANDIDATES, SUDO_CANDIDATES } from "@muzzle/protocol/os-accounts";

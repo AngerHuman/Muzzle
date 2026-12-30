@@ -1,6 +1,12 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, updateSource } from "../api";
-import { type SecretModes, type SourceSummary, sourceDefaultModes } from "../shared/types";
+import {
+  type SecretModes,
+  SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_RE,
+  type SourceSummary,
+  sourceDefaultModes,
+} from "../shared/types";
 import { ModesFieldset, SOURCE_PLAIN_WARNING } from "./ModesFieldset";
 import { DialogShell } from "./Ui";
 
@@ -12,9 +18,6 @@ interface Props {
   /** Reloads the source list after the server accepted the patch. */
   onSaved: () => void;
 }
-
-/** Mirrors NAME_RE in server/src/features/sources/validation.ts. */
-const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /**
  * Edit dialog for an external source: the name and the default access modes.
@@ -61,7 +64,7 @@ export function EditSourceDialog({ open, source, onClose, onSaved }: Props) {
       onClose();
       return;
     }
-    if (nameChanged && !NAME_RE.test(nextName)) {
+    if (nameChanged && !SOURCE_NAME_RE.test(nextName)) {
       setError("Use 1–32 lowercase letters, digits or dashes, starting with a letter or digit.");
       return;
     }
@@ -117,7 +120,7 @@ export function EditSourceDialog({ open, source, onClose, onSaved }: Props) {
             setName(event.target.value);
             if (error) setError(null);
           }}
-          maxLength={32}
+          maxLength={SOURCE_NAME_MAX_LENGTH}
           aria-required="true"
           autoComplete="off"
         />

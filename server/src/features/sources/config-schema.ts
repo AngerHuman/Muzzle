@@ -13,7 +13,7 @@ import type {
   SourceConfigDescriptor,
   SourceConfigFieldDescriptor,
 } from "@muzzle/protocol";
-import { SOURCE_ENV_NAME_RE } from "@muzzle/protocol";
+import { interpretSourceConfig, type SourceConfigIssue } from "@muzzle/protocol/source-config";
 import { invalid, isRecord } from "../../core/validation";
 
 export type { ConfigFieldType, SourceConfigDescriptor, SourceConfigFieldDescriptor };
@@ -51,71 +51,45 @@ export interface ConfigSchema {
 // Source-config env names use the shared protocol rule (SOURCE_ENV_NAME_RE,
 // 128 chars total) — deliberately tighter than the protocol's ENV_VAR_RE (256)
 // for `secrets.inject` names. The why lives with the rule in
-// packages/protocol/src/vocabulary.ts; both the server and the web console
-// read it from there so the surfaces cannot drift.
+// packages/protocol/src/vocabulary.ts; the interpreter in
+// @muzzle/protocol/source-config reads it from there so the surfaces cannot
+// drift.
 
-function isAbsent(value: unknown): boolean {
-  return value === undefined || value === null || value === "";
-}
-
-/** `maxLength` is a promise the console also renders, so the server enforces it. */
-function checkMaxLength(field: ConfigField, value: string): void {
-  if (field.maxLength !== undefined && value.length > field.maxLength) {
-    invalid(`Field "config.${field.name}" must be at most ${field.maxLength} characters.`);
-  }
-}
-
-function readField(field: ConfigField, raw: Record<string, unknown>): string | number | undefined {
-  const value = raw[field.name];
-  if (isAbsent(value)) {
-    if (field.required) invalid(`Field "config.${field.name}" is required.`);
-    return undefined;
-  }
-  switch (field.type) {
-    case "email": {
-      const maxLength = field.maxLength ?? 255;
-      if (typeof value !== "string" || !value.includes("@") || value.length > maxLength) {
-        invalid(`Field "config.${field.name}" must be a valid email address.`);
-      }
-      return value.trim();
+/**
+ * Maps a shared interpreter issue to the server's error wording. The rules
+ * themselves live in @muzzle/protocol/source-config; this adapter only owns
+ * the `Field "config.x" …` phrasing the API has always returned.
+ */
+function issueMessage(issue: SourceConfigIssue): string {
+  switch (issue.code) {
+    case "not_an_object":
+      return 'Field "config" must be an object.';
+    case "required":
+      return `Field "config.${issue.field}" is required.`;
+    case "email_format":
+    case "email_too_long":
+      return `Field "config.${issue.field}" must be a valid email address.`;
+    case "env_name":
+      return `Field "config.${issue.field}" must be an environment variable name.`;
+    case "secret_empty":
+      return `Field "config.${issue.field}" must be a non-empty string.`;
+    case "not_string":
+      return `Field "config.${issue.field}" must be a string.`;
+    case "too_long":
+      return `Field "config.${issue.field}" must be at most ${issue.maxLength} characters.`;
+    case "int_range":
+      return `Field "config.${issue.field}" must be an integer between ${issue.min} and ${issue.max}.`;
+    case "enum_membership":
+      return `Field "config.${issue.field}" must be one of: ${issue.values.join(", ")}.`;
+    case "unknown_field_type":
+      return `Unknown config field type for "${issue.field}".`;
+    case "together_partial": {
+      const names = issue.group.map((name) => `"config.${name}"`).join(" and ");
+      return `Provide both ${names}, or neither.`;
     }
-    case "env": {
-      if (typeof value !== "string" || !SOURCE_ENV_NAME_RE.test(value)) {
-        invalid(`Field "config.${field.name}" must be an environment variable name.`);
-      }
-      return value;
-    }
-    case "secret": {
-      if (typeof value !== "string" || value.length === 0) {
-        invalid(`Field "config.${field.name}" must be a non-empty string.`);
-      }
-      checkMaxLength(field, value);
-      return value;
-    }
-    case "int": {
-      const min = field.min ?? Number.MIN_SAFE_INTEGER;
-      const max = field.max ?? Number.MAX_SAFE_INTEGER;
-      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
-        invalid(`Field "config.${field.name}" must be an integer between ${min} and ${max}.`);
-      }
-      return value;
-    }
-    case "enum": {
-      const values = field.values ?? [];
-      if (typeof value !== "string" || !values.includes(value)) {
-        invalid(`Field "config.${field.name}" must be one of: ${values.join(", ")}.`);
-      }
-      return value;
-    }
-    case "string": {
-      if (typeof value !== "string") invalid(`Field "config.${field.name}" must be a string.`);
-      checkMaxLength(field, value);
-      return value;
-    }
-    default: {
-      const never: never = field.type;
-      void never;
-      invalid(`Unknown config field type for "${field.name}".`);
+    case "at_least_one_missing": {
+      const names = issue.fields.map((name) => `"config.${name}"`).join(" or ");
+      return `Provide either ${names}.`;
     }
   }
 }
@@ -128,35 +102,20 @@ function readField(field: ConfigField, raw: Record<string, unknown>): string | n
  *
  * Documented exception to the AGENTS.md validator rule: the field set is data
  * (each provider declares its own schema), so no static DTO class can describe
- * it — this interpreter is the declarative table itself.
+ * it. The interpretation itself lives in the shared interpreter
+ * (@muzzle/protocol/source-config); this adapter only lifts the first
+ * structured issue into the server's `invalid` error.
  */
 export function validateConfig(
   schema: ConfigSchema,
   raw: unknown,
 ): Record<string, string | number> {
-  if (!isRecord(raw)) invalid('Field "config" must be an object.');
-
-  const out: Record<string, string | number> = {};
-  for (const field of schema.fields) {
-    const value = readField(field, raw);
-    if (value !== undefined) out[field.name] = value;
+  const result = interpretSourceConfig(schema, raw);
+  if (!result.ok) {
+    const first = result.issues[0];
+    invalid(first === undefined ? 'Field "config" is invalid.' : issueMessage(first));
   }
-
-  for (const group of schema.together ?? []) {
-    const present = group.filter((name) => out[name] !== undefined);
-    if (present.length !== 0 && present.length !== group.length) {
-      const names = group.map((name) => `"config.${name}"`).join(" and ");
-      invalid(`Provide both ${names}, or neither.`);
-    }
-  }
-
-  const atLeastOne = schema.atLeastOneOf;
-  if (atLeastOne && atLeastOne.length > 0 && atLeastOne.every((name) => out[name] === undefined)) {
-    const names = atLeastOne.map((name) => `"config.${name}"`).join(" or ");
-    invalid(`Provide either ${names}.`);
-  }
-
-  return out;
+  return result.value;
 }
 
 /** Config keys that name environment variables (scrubbed from the build env). */

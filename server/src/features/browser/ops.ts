@@ -35,6 +35,7 @@ import {
   buildOpsLimits,
   createOpsResponder,
   dispatchOpFrame,
+  mapOperationErrorCode,
   OpsIdempotencyKeyError,
   readOpIdempotencyKey,
   sendOpsError,
@@ -182,24 +183,6 @@ function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcom
 }
 
 type SessionGate = { ok: true; session: BrowserSession } | { ok: false; outcome: OpOutcome };
-
-/** Maps an operations-domain error code onto the browser wire vocabulary. */
-function mapOperationErrorCode(code: string): BrowserErrorCode {
-  switch (code) {
-    case "bad_request":
-      return "bad_request";
-    case "not_found":
-      return "not_found";
-    case "rate_limited":
-      return "rate_limited";
-    case "operation_already_consumed":
-      return "operation_already_consumed";
-    case "operation_already_terminal":
-      return "operation_already_terminal";
-    default:
-      return "server_error";
-  }
-}
 
 /**
  * The session binding gate every session-scoped op runs: the session must

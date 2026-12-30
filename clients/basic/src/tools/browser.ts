@@ -64,7 +64,11 @@ import type {
   BrowserScreenshotResult,
 } from "../api";
 import { type Api, isWaitingHumanResult } from "../api";
-import { isConfinedDownloadDestShape } from "../api/download-root";
+import {
+  DEST_PATH_MAX_LENGTH,
+  isConfinedDownloadDestShape,
+  NO_CONTROL_RE,
+} from "../api/download-root";
 import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
 import {
@@ -226,7 +230,6 @@ export class FillSecretDto extends Validator {
  * logic in the Api layer's confined atomic write, not DTO shape validation.
  */
 const ARTIFACT_ID_MESSAGE = "artifactId must be 32 lowercase hex characters";
-const DEST_PATH_MAX_LENGTH = 4096;
 const DEST_PATH_MESSAGE =
   "destPath must be an absolute path without .. segments or control characters " +
   `(at most ${DEST_PATH_MAX_LENGTH} chars)`;
@@ -234,8 +237,6 @@ const DEST_PATH_CONFINED_MESSAGE =
   "destPath must not contain dotfile components (like .ssh or .bashrc) or muzzle-internal " +
   "file names (muzzle-mcp, muzzle-mcp.prev, activate.json), and must stay inside the safe " +
   "download root (MUZZLE_DOWNLOAD_DIR, default <workspace>/muzzle-downloads)";
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
-const DEST_PATH_NO_CONTROL_RE = /^[^\x00-\x1f\x7f]+$/;
 
 export class BrowserDownloadSaveDto extends Validator {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
@@ -251,7 +252,7 @@ export class BrowserDownloadSaveDto extends Validator {
   // confinement shape (dotfile components / muzzle-internal basenames).
   @Custom(isConfinedDownloadDestShape, DEST_PATH_CONFINED_MESSAGE)
   @Custom(isAbsolutePath, DEST_PATH_MESSAGE)
-  @Matches(DEST_PATH_NO_CONTROL_RE, DEST_PATH_MESSAGE)
+  @Matches(NO_CONTROL_RE, DEST_PATH_MESSAGE)
   @MaxLength(DEST_PATH_MAX_LENGTH, DEST_PATH_MESSAGE)
   @IsString(DEST_PATH_MESSAGE)
   destPath: string;

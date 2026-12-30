@@ -19,6 +19,7 @@
 import { sign as cryptoSign, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
+import { type ExecdOp, encodeExecdRequest } from "@muzzle/protocol/execd";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantEnvelope,
@@ -86,7 +87,7 @@ function open(socketPath: string): Promise<Socket> {
 
 let nextId = 1;
 
-function call(socket: Socket, op: string, params: Record<string, unknown>): Promise<Frame> {
+function call(socket: Socket, op: ExecdOp, params: Record<string, unknown>): Promise<Frame> {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     let buffer = "";
@@ -101,7 +102,10 @@ function call(socket: Socket, op: string, params: Record<string, unknown>): Prom
     };
     socket.on("data", onData);
     socket.once("error", reject);
-    socket.write(`${JSON.stringify({ id, op, params })}\n`);
+    // Shared frame encoder (0.10.14 T44). The read side stays local: this
+    // smoke script takes the FIRST frame and rejects on an id mismatch,
+    // unlike the agent client's skip-and-continue loop.
+    socket.write(encodeExecdRequest(id, op, params));
   });
 }
 

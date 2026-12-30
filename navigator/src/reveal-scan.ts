@@ -110,6 +110,20 @@
  *   frame — same-origin or not — ever receives the password values.
  */
 
+import { withSerializedParts } from "./serialized-ops";
+
+/**
+ * Ambient bindings for the shared serialized-op sources (serialized-ops.ts,
+ * 0.10.14 T43 / DRY-20): withSerializedParts splices the vault prelude into
+ * the op's serialized source, so these names resolve inside the generated
+ * function, in the page exactly as in the tests. Declared only (erased at
+ * runtime); the raw body below is never called, only the generated export
+ * is. installClosedShadowRegistry keeps its own local `g` — it is a real
+ * init script, not a generated op.
+ */
+declare const g: Record<string, unknown>;
+declare function vget(key: string, obj: unknown, prop: string): unknown;
+
 /**
  * The in-page extraction request. 0.10.4 T19a: NO password values — the
  * request carries only the non-secret includePasswordInputs flag, so page
@@ -274,7 +288,9 @@ export function installClosedShadowRegistry(): void {
  * (Type-only references are erased at runtime and are safe.) Every constant
  * is an INLINE LITERAL below (the bounds, the registry key) — a module-scope
  * binding would throw ReferenceError in a real page and fail every
- * post-secret screenshot closed. Keep every helper inline below.
+ * post-secret screenshot closed. The vault prelude is spliced in from
+ * serialized-ops.ts (0.10.14 T43); the body references it through ambient
+ * declares.
  *
  * Mutable-prototype hardening (0.10.4 T19a): the walk uses indexed loops
  * and direct comparisons only — no Array.prototype.push/slice, no
@@ -283,7 +299,8 @@ export function installClosedShadowRegistry(): void {
  * (and never observes a secret: none is passed).
  *
  * Main-world tamper hardening (0.10.9 T19b): every assertion-critical READ
- * goes through the native-intrinsics vault when present (vget/vcall below) —
+ * goes through the native-intrinsics vault when present (vget below, from the
+ * shared prelude) —
  * the captured native accessors are invoked via the captured Reflect.apply,
  * so a page that redefined the DOM getters after load is never consulted.
  * When the vault or an entry is absent the read falls back to the direct
@@ -297,37 +314,7 @@ export function installClosedShadowRegistry(): void {
  * node:vm context (no module scope) so serialization breakage is caught
  * (see reveal-scan.test.ts).
  */
-export function revealScanOp(request: RevealScanRequest): RevealScanResult {
-  const g = globalThis as unknown as Record<string, unknown>;
-
-  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
-  // function contract; keep in sync with native-intrinsics.ts, drift-guarded
-  // by native-intrinsics.test.ts). When the vault entry is present the read
-  // calls the captured native via the captured Reflect.apply (a direct call
-  // Function.prototype.call tampering cannot intercept); when absent — or
-  // when the captured native throws because the receiver is not a genuine
-  // instance of the captured interface — the read falls back to the direct
-  // property access (the 0.10.4 T19a baseline).
-  const vault = (() => {
-    const v = g.__muzzle_native_intrinsics__;
-    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
-  })();
-  const vaultApply = vault?.reflectApply as
-    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
-    | undefined;
-  const vget = (key: string, obj: unknown, prop: string): unknown => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        return vaultApply(fn, obj, []);
-      } catch {
-        // Not a genuine instance of the captured interface (SVG/namespaced
-        // node) — direct-read baseline for this node kind.
-      }
-    }
-    return (obj as Record<string, unknown> | null | undefined)?.[prop];
-  };
-
+const revealScanOpBody = (request: RevealScanRequest): RevealScanResult => {
   const doc = g.document as RevealDomNode | undefined;
   if (doc === undefined || vget("childNodesGet", doc, "childNodes") === undefined) {
     // Detached frame / no document — the caller maps the throw to
@@ -559,4 +546,14 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
     scanTree(trees[i] as TreeRef, trees);
   }
   return { candidates, truncated };
-}
+};
+
+/**
+ * The generated reveal-scan op: the body above plus the shared vault
+ * prelude spliced in from serialized-ops.ts (0.10.14 T43 / DRY-20).
+ * Playwright serializes this function's source, so the generated source
+ * carries everything inline; the raw body is never called.
+ */
+export const revealScanOp = withSerializedParts(revealScanOpBody, "revealScanOp") as (
+  request: RevealScanRequest,
+) => RevealScanResult;

@@ -3,6 +3,9 @@ import {
   KEY_RE as PROTOCOL_KEY_RE,
   MAX_KEY_LENGTH as PROTOCOL_MAX_KEY_LENGTH,
   MAX_SCOPE_ITEMS as PROTOCOL_MAX_SCOPE_ITEMS,
+  SOURCE_NAME_MAX_LENGTH as PROTOCOL_SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_MIN_LENGTH as PROTOCOL_SOURCE_NAME_MIN_LENGTH,
+  SOURCE_NAME_RE as PROTOCOL_SOURCE_NAME_RE,
   SECRET_FIELDS_BY_TYPE,
   SECRET_TYPES,
 } from "@muzzle/protocol/vocabulary";
@@ -26,6 +29,10 @@ import {
   MAX_SCOPE_ITEMS,
   requiredFieldsFor,
   SECRET_FIELDS,
+  SECRET_FIELDS_NOT_RENDERED,
+  SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_MIN_LENGTH,
+  SOURCE_NAME_RE,
   SUDO_REQUEST_STATUSES,
 } from "./types";
 
@@ -456,5 +463,63 @@ describe("secret key and scope limit parity, web side (DRY-17)", () => {
     expect(KEY_RE.test("a".repeat(MAX_KEY_LENGTH + 1))).toBe(false);
     expect(KEY_RE.test("bad key")).toBe(false);
     expect(KEY_RE.test("")).toBe(false);
+  });
+});
+
+describe("source-name rule parity, web side (DRY-16 / SSOT-18)", () => {
+  test("the web re-exports ARE the protocol owners, not local copies", () => {
+    expect(SOURCE_NAME_RE).toBe(PROTOCOL_SOURCE_NAME_RE);
+    expect(SOURCE_NAME_MIN_LENGTH).toBe(PROTOCOL_SOURCE_NAME_MIN_LENGTH);
+    expect(SOURCE_NAME_MAX_LENGTH).toBe(PROTOCOL_SOURCE_NAME_MAX_LENGTH);
+  });
+
+  test("the shared name rule accepts and rejects the same shapes as the protocol", () => {
+    expect(SOURCE_NAME_RE.test("home-vault")).toBe(true);
+    expect(SOURCE_NAME_RE.test("a")).toBe(true);
+    expect(SOURCE_NAME_RE.test("a".repeat(SOURCE_NAME_MAX_LENGTH))).toBe(true);
+    expect(SOURCE_NAME_RE.test("a".repeat(SOURCE_NAME_MAX_LENGTH + 1))).toBe(false);
+    expect(SOURCE_NAME_RE.test("Home-Vault")).toBe(false);
+    expect(SOURCE_NAME_RE.test("-leading-dash")).toBe(false);
+    expect(SOURCE_NAME_RE.test("under_score")).toBe(false);
+    expect(SOURCE_NAME_RE.test("")).toBe(false);
+  });
+});
+
+describe("SECRET_FIELDS derivation from the protocol dictionary (0.10.14 T44)", () => {
+  test("every dictionary field appears in the form unless explicitly not rendered", () => {
+    for (const type of SECRET_TYPES) {
+      const formNames = SECRET_FIELDS[type].map((field) => field.name);
+      for (const spec of SECRET_FIELDS_BY_TYPE[type]) {
+        if (SECRET_FIELDS_NOT_RENDERED[type].includes(spec.name)) {
+          // The deliberate exclusion (uris is edited apart) stays excluded.
+          expect(formNames, `${type}.${spec.name}`).not.toContain(spec.name);
+          continue;
+        }
+        // A field added to the protocol dictionary can never be omitted
+        // silently: it must show up here with the dictionary's policy.
+        expect(formNames, `${type}.${spec.name}`).toContain(spec.name);
+        const field = SECRET_FIELDS[type].find((entry) => entry.name === spec.name);
+        expect(field?.secret, `${type}.${spec.name} secret`).toBe(spec.sensitive);
+        expect(field?.required, `${type}.${spec.name} required`).toBe(spec.required);
+      }
+    }
+  });
+
+  test("the display order and presentation survive the derivation", () => {
+    expect(SECRET_FIELDS.card.map((field) => field.name)).toEqual([
+      "number",
+      "cardholderName",
+      "brand",
+      "expMonth",
+      "expYear",
+      "code",
+    ]);
+    expect(SECRET_FIELDS.login.map((field) => field.name)).toEqual([
+      "username",
+      "password",
+      "totp",
+    ]);
+    expect(SECRET_FIELDS.text[0]?.label).toBe("Value");
+    expect(SECRET_FIELDS.note[0]?.label).toBe("Note");
   });
 });

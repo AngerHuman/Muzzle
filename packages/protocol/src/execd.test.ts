@@ -12,6 +12,7 @@ import {
   ExecdProtocolError,
   encodeExecdError,
   encodeExecdOk,
+  encodeExecdRequest,
   execdVersionSatisfies,
   isExecdErrorPayload,
   isExecdExecResult,
@@ -362,5 +363,33 @@ describe("shared execd install constants (SSOT-12)", () => {
     expect(DEFAULT_EXECD_JTI_DB_PATH).toBe("/var/lib/muzzle-execd/jti.db");
     // Derived from the shared state directory, not a re-typed literal.
     expect(DEFAULT_EXECD_JTI_DB_PATH).toBe(`${DEFAULT_EXECD_STATE_DIR}/jti.db`);
+  });
+});
+
+describe("encodeExecdRequest — the shared NDJSON request framing (0.10.14 T44)", () => {
+  test("round-trips through parseExecdRequest", () => {
+    const line = encodeExecdRequest(7, "prepare", { command: "/bin/echo", args: ["hi"] });
+    expect(parseExecdRequest(line)).toEqual({
+      id: 7,
+      op: "prepare",
+      params: { command: "/bin/echo", args: ["hi"] },
+    });
+  });
+
+  test("is exactly one NDJSON line: no raw newline inside, one trailing newline", () => {
+    const line = encodeExecdRequest(1, "probe", {});
+    expect(line.endsWith("\n")).toBe(true);
+    expect(line.slice(0, -1)).not.toContain("\n");
+    expect(line.split("\n")).toHaveLength(2);
+    // Params carrying newlines stay inside the JSON string, never raw bytes.
+    const embedded = encodeExecdRequest(2, "exec", { grant: "line1\nline2" });
+    expect(embedded.split("\n")).toHaveLength(2);
+    expect(parseExecdRequest(embedded).params).toEqual({ grant: "line1\nline2" });
+  });
+
+  test("matches the byte shape the three clients used to hand-roll", () => {
+    expect(encodeExecdRequest(3, "cancel", { id: 9 })).toBe(
+      `${JSON.stringify({ id: 3, op: "cancel", params: { id: 9 } })}\n`,
+    );
   });
 });

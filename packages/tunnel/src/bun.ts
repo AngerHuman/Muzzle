@@ -14,7 +14,8 @@
  *   and throws `ExclavePinError`, which the session maps to 4402.
  */
 
-import { createHash, type X509Certificate } from "node:crypto";
+import { type X509Certificate } from "node:crypto";
+import { normalizeFingerprint, spkiPinOfCertificate } from "@muzzle/protocol/x509";
 import { type ConnectedSocket, type ExclaveDialer, ExclavePinError } from "./exclave";
 import type { AcceptedSocket, HubListener, PeerIdentity } from "./hub";
 import type { ByteSocket, SocketHooks } from "./types";
@@ -31,22 +32,12 @@ const DEFAULT_PRE_TLS_TIMEOUT_MS = 10_000;
  */
 export type BunTlsOptions = Bun.TLSOptions & { sigalgs?: string };
 
-/** Lowercase hex, no colons — the form hosts embed as a pin. */
-function normalizeFingerprint(fingerprint: string): string {
-  return fingerprint.replace(/:/g, "").toLowerCase();
-}
-
 function peerCertificate(socket: Bun.Socket<undefined>): X509Certificate | null {
   try {
     return socket.getPeerX509Certificate() ?? null;
   } catch {
     return null;
   }
-}
-
-function spkiPinOf(certificate: X509Certificate): string {
-  const spki = certificate.publicKey.export({ type: "spki", format: "der" });
-  return `sha256/${createHash("sha256").update(spki).digest("base64")}`;
 }
 
 function matchesPins(
@@ -57,7 +48,7 @@ function matchesPins(
   const certificate = peerCertificate(socket);
   if (certificate === null) return false;
   if (fingerprints.has(normalizeFingerprint(certificate.fingerprint256))) return true;
-  return spkiPins.has(spkiPinOf(certificate));
+  return spkiPins.has(spkiPinOfCertificate(certificate));
 }
 
 /**
