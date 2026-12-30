@@ -13,6 +13,7 @@ import {
   type BuildTarget,
   type OpLogStatus,
   type RefreshMode,
+  type SecretExclaveScope,
   type SecretModes,
   type SecretType,
 } from "./vocabulary";
@@ -238,6 +239,14 @@ export interface SecretRecord {
    * (0.10.0 PR 2); absent on servers that predate the column (reads as false).
    */
   requireApproval?: boolean;
+  /**
+   * The per-exclave access scope (0.10.8 T22): `all` allows every exclave,
+   * `granted` only the exclaves in `grantedExclaves`, `none` denies all.
+   * Absent on servers that predate the ACL (exclave ops fail closed there).
+   */
+  exclaveScope?: SecretExclaveScope;
+  /** The exclave ids holding an explicit grant; read only when the scope is `granted`. */
+  grantedExclaves?: string[];
   /** Non-secret annotation (e.g. the host an API key belongs to), plaintext. */
   note: string;
   updatedAt: string;

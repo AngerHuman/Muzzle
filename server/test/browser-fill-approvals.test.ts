@@ -54,15 +54,21 @@ function createTestDb(): Database {
 
 /** Inserts a local login secret (browser mode on by default); returns its row id. */
 function insertLocalLogin(db: Database, key: string, gated: boolean): string {
-  const row = insertSecretRow(
-    db,
-    validateSecretCreate({
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
       key,
       type: "login",
       data: { type: "login", username: "alice", password: SECRET_PASSWORD },
-      ...(gated ? { requireApproval: true } : {}),
+      // 0.10.8 T22: new secrets default to all modes off, approval ON,
+      // deny-all ACL and empty-domain deny. These tests exercise the claim
+      // flow, so they opt in explicitly: browser mode on, the test host
+      // allowed, approval only when gated, legacy-style exclave access.
+      modes: { plain: false, inject: false, browser: true },
+      allowedDomains: [HOST],
+      requireApproval: gated,
     }),
-  );
+    exclaveScope: "all",
+  });
   return row.id;
 }
 
@@ -77,15 +83,18 @@ function insertExternalLogin(db: Database, key: string, gated: boolean): { secre
       config: { email: "ops@example.com", masterPassword: "test-master-password" },
     }),
   );
-  const row = insertSecretRow(
-    db,
-    validateSecretCreate({
+  const row = insertSecretRow(db, {
+    ...validateSecretCreate({
       key,
       type: "login",
       data: { type: "login", username: "alice", password: "local-placeholder" },
-      ...(gated ? { requireApproval: true } : {}),
+      // 0.10.8 T22: see insertLocalLogin — explicit opt-in.
+      modes: { plain: false, inject: false, browser: true },
+      allowedDomains: [HOST],
+      requireApproval: gated,
     }),
-  );
+    exclaveScope: "all",
+  });
   // A pure external secret carries no local value payload.
   db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
   insertBindingRow(db, {

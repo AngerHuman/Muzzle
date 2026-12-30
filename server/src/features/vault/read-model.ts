@@ -5,6 +5,7 @@ import type { SingleFlight } from "../../core/providers/singleflight";
 import { bindingsForSecrets, getBindingView, revealExternalBinding } from "../external";
 import {
   asSecretType,
+  authorizeExclaveAccess,
   authorizePolicyAccess,
   authorizePolicyField,
   FIELD_EMPTY,
@@ -81,6 +82,10 @@ export type VaultFieldsRevealResult = VaultFieldsValue | VaultFailure;
  * `signal` (T21) is the calling op's Hub-internal cancellation signal, threaded
  * into the external reveal so an aborted op stops the upstream fetch.
  *
+ * `exclaveId` (0.10.8 T22) is the CALLER exclave: the per-exclave ACL gate
+ * runs immediately after the row lookup, before any policy or provider work,
+ * so an exclave without a grant never reaches a value store.
+ *
  * T16: a RevalidateGate is opened synchronously at entry and checked after
  * the external reveal await — a policy mutation (secret/source/exclave edit,
  * a presence sync that changed bindings) that landed during the provider
@@ -91,6 +96,7 @@ export async function revealFieldsFromVault(
   db: Database,
   registry: ProviderRegistry | undefined,
   key: string,
+  exclaveId: string,
   mode: "plain" | "inject",
   command: string | undefined,
   fields: readonly (string | undefined)[],
@@ -101,6 +107,11 @@ export async function revealFieldsFromVault(
   const gate = openRevalidateGate();
   const row = getSecretRowByKey(db, key);
   if (!row) return { error: "not_found" };
+
+  // 0.10.8 T22: the per-exclave ACL gate — fail-closed, before any policy,
+  // binding or provider work.
+  const acl = authorizeExclaveAccess(db, row, exclaveId);
+  if ("error" in acl) return acl;
 
   const binding = getBindingView(db, row.id);
 
@@ -211,6 +222,7 @@ export async function revealFromVault(
   db: Database,
   registry: ProviderRegistry | undefined,
   key: string,
+  exclaveId: string,
   mode: "plain" | "inject",
   command?: string,
   field?: string,
@@ -221,6 +233,7 @@ export async function revealFromVault(
     db,
     registry,
     key,
+    exclaveId,
     mode,
     command,
     [field],

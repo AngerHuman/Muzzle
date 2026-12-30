@@ -960,12 +960,19 @@ function buildMethods(
         return failOp(ctx, gate.session, error);
       }
 
-      // 0.10.0 PR 3: the shared cheap policy gate — browser mode flag,
-      // allowed_domains vs the live host, login type, no TOTP, binding/source
-      // state — with ZERO external provider I/O. A request that would fail
-      // anyway answers now, without burning an operation or touching a
-      // provider. The same preflight re-runs pre-consume at claim time.
-      const preflight = preflightBrowserFill(db, secretKey, liveHost, field);
+      // 0.10.0 PR 3: the shared cheap policy gate — per-exclave ACL (0.10.8
+      // T22), browser mode flag, allowed_domains vs the live host, login
+      // type, no TOTP, binding/source state — with ZERO external provider
+      // I/O. A request that would fail anyway answers now, without burning
+      // an operation or touching a provider. The same preflight re-runs
+      // pre-consume at claim time.
+      const preflight = preflightBrowserFill(
+        db,
+        secretKey,
+        liveHost,
+        ctx.conn.identity.exclaveId,
+        field,
+      );
       if (!preflight.ok) {
         return sendErr(ctx.conn, ctx.opId, preflight.error.code, {
           reason: preflight.error.message,
@@ -1093,6 +1100,7 @@ function buildMethods(
         db,
         secretKey,
         liveHost,
+        ctx.conn.identity.exclaveId,
         {
           registry: providers.registry,
           flight: providers.flight,

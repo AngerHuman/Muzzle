@@ -2,13 +2,22 @@ import {
   ALL_SECRET_FIELD_NAMES,
   FIELD_RE,
   type LoginUri,
+  SECRET_EXCLAVE_SCOPES,
   SECRET_FIELD_NAMES_BY_TYPE,
   SECRET_TYPES,
+  type SecretExclaveScope,
   type SecretModes,
   type SecretType,
 } from "@muzzle/protocol";
 
-export type { LoginUri, SecretModes, SecretRecord, SecretType, UriMatch } from "@muzzle/protocol";
+export type {
+  LoginUri,
+  SecretExclaveScope,
+  SecretModes,
+  SecretRecord,
+  SecretType,
+  UriMatch,
+} from "@muzzle/protocol";
 export { ALL_SECRET_FIELD_NAMES, SECRET_TYPES, URI_MATCHES } from "@muzzle/protocol";
 
 /**
@@ -26,6 +35,13 @@ export interface ValidatedSecretCreate {
   note: string;
   /** Route plain/inject/browser access through the operations approval queue (PR 2; browser since PR 3). */
   requireApproval: boolean;
+  /**
+   * Per-exclave access scope (0.10.8 T22). INTERNAL ONLY: the create wire DTO
+   * never sets it — new secrets are deny-all ('none') until an admin grants
+   * access through the ACL route. Optional so internal callers (tests, seeds)
+   * can opt in explicitly.
+   */
+  exclaveScope?: SecretExclaveScope;
 }
 
 /** Resolved patch handed to the repository: type and data are final. */
@@ -43,6 +59,17 @@ export interface ResolvedSecretPatch {
 /** Row values may predate the enum or come from outside: keep known types, fall back otherwise. */
 export function asSecretType(value: string, fallback: SecretType): SecretType {
   return (SECRET_TYPES as readonly string[]).includes(value) ? (value as SecretType) : fallback;
+}
+
+/**
+ * Lenient read of the stored `exclave_scope` (0.10.8 T22): known values only,
+ * anything else — an unknown or hand-edited value — reads as 'none', the
+ * deny-all fallback (fail-closed).
+ */
+export function asSecretExclaveScope(value: string): SecretExclaveScope {
+  return (SECRET_EXCLAVE_SCOPES as readonly string[]).includes(value)
+    ? (value as SecretExclaveScope)
+    : "none";
 }
 
 export type SecretData =
@@ -142,6 +169,10 @@ export interface SecretPolicyRow {
   require_approval: number;
   allowed_domains: string;
   allowed_bins: string;
+  /** Per-exclave access scope ('all' | 'granted' | 'none'); unknown values read as deny. */
+  exclave_scope: string;
+  /** JSON array of exclave ids holding an explicit grant (projected by the repository SELECT). */
+  exclave_grants_json: string;
   note: string;
   created_at: string;
   updated_at: string;

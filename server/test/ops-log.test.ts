@@ -210,9 +210,13 @@ describe("ops log", () => {
         data: { username: "log-audit-user", password: "log-audit-pw" },
         modes: { plain: false, inject: true, browser: false },
         allowedBins: ["sh"],
+        // 0.10.8 T22: approval defaults to ON and the exclave scope to
+        // deny-all; this audit test opts out explicitly.
+        requireApproval: false,
       }),
     });
     expect(created.status).toBe(201);
+    ctx.instance.db.query("UPDATE secrets SET exclave_scope = 'all' WHERE key = ?").run(key);
 
     const { connection } = await connectExclave(ctx);
     const conn = trackConnection(connection);

@@ -102,6 +102,8 @@ describe("secret masking", () => {
       require_approval: 0,
       allowed_domains: '["example.com"]',
       allowed_bins: '["curl"]',
+      exclave_scope: "granted",
+      exclave_grants_json: '["ex_one","ex_two"]',
       note: "http://192.0.2.10:8096",
       created_at: "2026-01-01T00:00:00.000Z",
       updated_at: "2026-01-02T00:00:00.000Z",
@@ -116,6 +118,8 @@ describe("secret masking", () => {
       allowedDomains: ["example.com"],
       allowedBins: ["curl"],
       requireApproval: false,
+      exclaveScope: "granted",
+      grantedExclaves: ["ex_one", "ex_two"],
       note: "http://192.0.2.10:8096",
       updatedAt: "2026-01-02T00:00:00.000Z",
     });
@@ -142,7 +146,10 @@ describe("secret service", () => {
         row,
         validateSecretPatch({ modes: { plain: true } }, row.type as SecretType),
       );
-      expect(updated.modes).toEqual({ plain: true, inject: true, browser: true });
+      // 0.10.8 T22: new secrets default to ALL modes off, so the patch merges
+      // plain:true over the deny-all defaults instead of the old inject/browser
+      // defaults.
+      expect(updated.modes).toEqual({ plain: true, inject: false, browser: false });
 
       const deleted = deleteSecret(db, created.id);
       expect(deleted.id).toBe(created.id);
@@ -786,6 +793,11 @@ describe("typed secrets", () => {
         const row = getSecretRow(db, "sec_a");
         expect(row?.type).toBe("text");
         expect(JSON.parse(row?.data ?? "{}")).toEqual({ type: "text", value: "old-secret-value" });
+        // 0.10.8 T22: an empty allowed_bins is deny-all now (it used to mean
+        // "no restriction"), so the inject reveal opts in explicitly.
+        db.query("UPDATE secrets SET allowed_bins = ? WHERE id = 'sec_a'").run(
+          JSON.stringify(["sh"]),
+        );
         expect(revealSecret(db, "old_key", "inject", "sh")).toEqual({ value: "old-secret-value" });
         expect(toSecretRecord(row as SecretRow).type).toBe("text");
         // The legacy flat column is gone: `data` is the single source of truth.
@@ -836,10 +848,12 @@ describe("multi-field reveal (revealSecretFields)", () => {
           type: "card",
           data: { number: "4111111111111111", code: "321", expMonth: "05", brand: "Visa" },
           modes: { plain: false, inject: true, browser: false },
+          // 0.10.8 T22: empty allowed_bins is deny-all; opt in explicitly.
+          allowedBins: ["sh"],
         }),
       );
       expect(
-        revealSecretFields(db, "site_card", "inject", undefined, [
+        revealSecretFields(db, "site_card", "inject", "sh", [
           "number",
           "code",
           "expMonth",

@@ -48,7 +48,7 @@ import {
   OperationsError,
   type OperationsServiceDeps,
 } from "../operations";
-import { getSecretRowByKey, parseSecretKey } from "../secrets";
+import { authorizeExclaveAccess, getSecretRowByKey, parseSecretKey } from "../secrets";
 import { listVault, revealFieldsFromVault, revealFromVault, type VaultFailure } from "./read-model";
 import {
   buildSecretOperationDetails,
@@ -77,6 +77,9 @@ export const OPS_ERROR_CODES = [
   "not_found",
   "mode_forbidden",
   "bin_not_allowed",
+  // 0.10.8 T22: the caller exclave holds no grant for the secret (per-exclave
+  // ACL deny) — fail-closed, distinct from a disabled mode.
+  "not_allowed",
   "secret_pending",
   "busy",
   "rate_limited",
@@ -105,6 +108,7 @@ const CODE_MESSAGES: Record<OpErrorCode, string> = {
   not_found: "Secret not found.",
   mode_forbidden: "Secret mode is disabled for this key.",
   bin_not_allowed: "Command is not allowed for this secret.",
+  not_allowed: "This exclave is not granted access to this secret.",
   secret_pending: "Secret is pending metadata from its external source.",
   busy: "Too many concurrent operations.",
   upstream_unavailable: "External secret source is unavailable.",
@@ -224,6 +228,9 @@ function sendRevealFailure(conn: OpsPeer, opId: number, failure: VaultFailure): 
         scope: "bins",
         command: failure.command,
       });
+    case "exclave_not_granted":
+      // 0.10.8 T22: the per-exclave ACL deny — clear, and no value material.
+      return sendOpErr(conn, opId, "not_allowed", { reason: "exclave_not_granted" });
     case "field_not_found":
       return sendOpErr(conn, opId, "bad_request", { reason: "field", field: failure.field });
     case "field_required":
@@ -313,6 +320,14 @@ async function runSecretApprovalGate(
   const row = getSecretRowByKey(db, req.key);
   if (row === undefined || row.require_approval !== 1) return null;
 
+  // 0.10.8 T22: the per-exclave ACL gate runs FIRST — an ungranted caller is
+  // denied with a clear not_allowed before any approval wiring or capability
+  // check, and no operation is created for a denied request. (The shared
+  // preflight below re-checks it, and the claim materializer re-checks it
+  // pre-consume, so the paths cannot drift.)
+  const acl = authorizeExclaveAccess(db, row, ctx.conn.identity.exclaveId);
+  if ("error" in acl) return sendRevealFailure(ctx.conn, ctx.opId, acl);
+
   const approvals = ctx.approvals;
   if (approvals === undefined) {
     // Fail closed: an approval-gated row without the approval plane wired
@@ -337,6 +352,7 @@ async function runSecretApprovalGate(
     req.kind === "secret.plain" ? "plain" : "inject",
     req.command,
     requestedFields(req),
+    ctx.conn.identity.exclaveId,
     row,
   );
   if (!preflight.ok) return sendRevealFailure(ctx.conn, ctx.opId, preflight.failure);
@@ -526,6 +542,7 @@ async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
     db,
     ctx.registry,
     key,
+    ctx.conn.identity.exclaveId,
     "plain",
     undefined,
     field,
@@ -565,6 +582,7 @@ async function opSecretsInject(
     db,
     ctx.registry,
     key,
+    ctx.conn.identity.exclaveId,
     "inject",
     command,
     fields,

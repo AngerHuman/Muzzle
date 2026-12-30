@@ -309,13 +309,22 @@ The `exclaves` row stores `token_hash`/`token_prefix` for API masking
 
 Single file (`MUZZLE_DB_PATH`), WAL mode, `foreign_keys=ON`,
 `busy_timeout=5000`. Tables: `secrets`, `secret_values`, `secret_sources`,
-`secret_bindings`, `source_kinds`, `exclaves`, `sessions`, `admin_sessions`,
-`ops_log`, `operations`, `sudo_executions`, `browser_profiles`,
-`browser_profile_secrets`, `schema_meta`. (The legacy `sudo_requests` table
-is migrated into `operations` + `sudo_executions` on open and dropped.)
-Migrations are idempotent and run on database open; the schema stamp is
-`PRAGMA user_version` = `DB_SCHEMA_VERSION` (2 since 0.10.0), and a database
-stamped HIGHER is refused before anything writes.
+`secret_bindings`, `source_kinds`, `secret_exclave_grants`, `exclaves`,
+`sessions`, `admin_sessions`, `ops_log`, `operations`, `sudo_executions`,
+`browser_profiles`, `browser_profile_secrets`, `schema_meta`. (The legacy
+`sudo_requests` table is migrated into `operations` + `sudo_executions` on
+open and dropped.) Migrations are idempotent and run on database open; the
+schema stamp is `PRAGMA user_version` = `DB_SCHEMA_VERSION` (2 since 0.10.0),
+and a database stamped HIGHER is refused before anything writes.
+
+- **`secret_exclave_grants` (0.10.8 T22):** the per-exclave secret ACL.
+  `secrets.exclave_scope` is `all` (every exclave), `granted` (only the
+  exclaves with a row here) or `none` (deny-all). New secrets default to
+  deny-by-default: every mode off, `require_approval` on, scope `none`, and an
+  empty `allowed_bins`/`allowed_domains` denies the corresponding path.
+  Secrets that existed before the ACL migration are grandfathered to scope
+  `all` (with a startup console warning) so legacy access keeps working until
+  an admin re-scopes them via `PATCH /api/secrets/:id/exclave-acl`.
 
 - **`operations`:** the unified async-operations plane (0.10.0) — the
   lifecycle and human decision of every approval-gated capability request.
@@ -370,6 +379,7 @@ credentials. Errors are JSON `{ "error": "..." }`, request bodies are capped at
 | `GET /api/secrets`                                           | masked entries + provenance (origin, source, freshness, pending…)                                                                                                                                   |
 | `POST /api/secrets`                                          | `201`; `data` up to 256 KiB, `note` up to 4 KiB                                                                                                                                                     |
 | `PATCH /api/secrets/:id`                                     | editing `value`/`data`/`type` on a bound secret → `422 value_managed_by_source`                                                                                                                     |
+| `PATCH /api/secrets/:id/exclave-acl`                         | `{scope: "all"\|"granted"\|"none", exclaveIds?}`; replaces the per-exclave ACL (0.10.8 T22); ids only with scope `granted`, each must exist → `422` otherwise                                       |
 | `DELETE /api/secrets/:id`                                    | `204`                                                                                                                                                                                               |
 | `GET /api/sources`                                           | `{sources}` + `bindingCount`                                                                                                                                                                        |
 | `POST /api/sources`                                          | `201`                                                                                                                                                                                               |

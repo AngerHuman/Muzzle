@@ -7,6 +7,7 @@ import {
   MAX_LIST_ENTRIES,
   SECRET_FIELD_NAMES_BY_TYPE,
   SENSITIVE_FIELD_NAMES_BY_TYPE,
+  type SecretExclaveScope,
   type SecretSummary,
   type SecretSummaryList,
   secretModesFromFlags,
@@ -18,18 +19,23 @@ import type { PolicyPatchInput, SecretSummaryRow } from "./repository";
 import {
   countSecrets,
   deleteSecretRow,
+  existingExclaveIds,
   getSecretRow,
   getSecretRowByKey,
+  hasSecretExclaveGrant,
   insertPolicyRow,
   insertSecretRow,
   insertSeedSecretRows,
+  listSecretExclaveGrants,
   listSecretRows,
   listSecretSummaryRows,
   updatePolicyRow,
   updatePolicyType,
+  updateSecretExclaveAclRow,
   updateSecretRow,
 } from "./repository";
 import {
+  asSecretExclaveScope,
   asSecretType,
   defaultFieldFor,
   isProviderFieldName,
@@ -96,16 +102,20 @@ function parseList(raw: string): string[] {
   }
 }
 
-type AllowedBins = { kind: "allow_all" } | { kind: "list"; bins: string[] } | { kind: "invalid" };
+type AllowedBins = { kind: "deny_all" } | { kind: "list"; bins: string[] } | { kind: "invalid" };
 
 /**
  * Enforcement-grade parser for `allowed_bins`; fail-closed. `parseList` above
  * stays deliberately lenient because it only feeds the non-authoritative REST
  * view (`toSecretRecord`), never a release decision.
+ *
+ * 0.10.8 T22: an EMPTY list is DENY-ALL — it used to mean "no restriction".
+ * Only an explicit non-empty list allows the binaries it names; a corrupt
+ * blob stays a deny (`scope_corrupt`), never an allow.
  */
 function parseAllowedBins(raw: string): AllowedBins {
   const trimmed = raw.trim();
-  if (trimmed === "" || trimmed === "[]") return { kind: "allow_all" };
+  if (trimmed === "" || trimmed === "[]") return { kind: "deny_all" };
 
   let parsed: unknown;
   try {
@@ -115,8 +125,8 @@ function parseAllowedBins(raw: string): AllowedBins {
   }
 
   if (!Array.isArray(parsed)) return { kind: "invalid" };
-  // Any empty array is allow-all, however it was serialised (`[]`, `[ ]`).
-  if (parsed.length === 0) return { kind: "allow_all" };
+  // Any empty array is deny-all, however it was serialised (`[]`, `[ ]`).
+  if (parsed.length === 0) return { kind: "deny_all" };
   if (!parsed.every((item): item is string => typeof item === "string")) {
     return { kind: "invalid" };
   }
@@ -172,6 +182,9 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
     allowedDomains: parseList(row.allowed_domains),
     allowedBins: parseList(row.allowed_bins),
     requireApproval: row.require_approval === 1,
+    // 0.10.8 T22: the per-exclave ACL state, projected for the admin console.
+    exclaveScope: asSecretExclaveScope(row.exclave_scope),
+    grantedExclaves: parseList(row.exclave_grants_json),
     note: row.note,
     updatedAt: row.updated_at,
   };
@@ -454,6 +467,41 @@ export function updateSecretPolicy(
   }
 }
 
+/** The validated admin ACL payload (0.10.8 T22): scope plus the grant list. */
+export interface SecretExclaveAclInput {
+  scope: SecretExclaveScope;
+  exclaveIds: string[];
+}
+
+/**
+ * Admin per-exclave ACL update (0.10.8 T22): sets the scope and replaces the
+ * grant set in ONE transaction. Grants are only meaningful under scope
+ * 'granted', so a contradictory payload (ids with 'all'/'none') is rejected
+ * loudly instead of storing inert rows; every grant target must reference an
+ * existing exclave. Scope 'granted' with an empty list is valid and denies
+ * every exclave (fail-closed).
+ */
+export function updateSecretExclaveAcl(
+  db: Database,
+  row: SecretRow,
+  input: SecretExclaveAclInput,
+): SecretRecord {
+  if (input.scope !== "granted" && input.exclaveIds.length > 0) {
+    throw new HttpError(422, "exclaveIds are only allowed when the scope is 'granted'.");
+  }
+  if (input.scope === "granted") {
+    const existing = existingExclaveIds(db, input.exclaveIds);
+    const unknown = input.exclaveIds.filter((id) => !existing.has(id));
+    if (unknown.length > 0) {
+      throw new HttpError(422, `Unknown exclave id(s): ${unknown.join(", ")}.`);
+    }
+  }
+  updateSecretExclaveAclRow(db, row.id, input.scope, input.exclaveIds);
+  const updated = getSecretRow(db, row.id);
+  if (!updated) throw new Error("Secret row disappeared after ACL update");
+  return toSecretRecord(updated);
+}
+
 export function deleteSecret(db: Database, id: string): SecretRecord {
   const row = getSecretRow(db, id);
   if (!row) throw new HttpError(404, "Secret not found.");
@@ -476,7 +524,27 @@ export type SecretRevealResult =
   | { value: string }
   | { error: "not_found" }
   | { error: "data_corrupt" }
+  | { error: "exclave_not_granted" }
   | PolicyAuthFailure;
+
+/**
+ * The per-exclave ACL gate (0.10.8 T22): the CALLER exclave must hold access
+ * to the secret before any value is revealed, injected or filled. Fail-closed:
+ * scope 'all' allows every exclave (the legacy-grandfathered value), scope
+ * 'granted' requires a matching row in `secret_exclave_grants`, and anything
+ * else — 'none' or an unknown/hand-edited scope value — denies.
+ */
+export function authorizeExclaveAccess(
+  db: Database,
+  policy: Pick<SecretPolicyRow, "id" | "exclave_scope">,
+  exclaveId: string,
+): { ok: true } | { error: "exclave_not_granted" } {
+  if (policy.exclave_scope === "all") return { ok: true };
+  if (policy.exclave_scope === "granted" && hasSecretExclaveGrant(db, policy.id, exclaveId)) {
+    return { ok: true };
+  }
+  return { error: "exclave_not_granted" };
+}
 
 /**
  * Policy gate, access half: mode (`plain`/`inject`) and binary allow-list
@@ -493,12 +561,15 @@ export function authorizePolicyAccess(
   if (mode === "inject") {
     const allowed = parseAllowedBins(policy.allowed_bins);
     if (allowed.kind === "invalid") return { error: "scope_corrupt" };
-    if (allowed.kind === "list") {
-      const commandText = command ?? "";
-      if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
-      const binary = basename(commandText);
-      if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
+    // 0.10.8 T22: an empty allow-list denies every binary (fail-closed) — it
+    // used to mean "no restriction".
+    if (allowed.kind === "deny_all") {
+      return { error: "bin_not_allowed", command: command ?? "" };
     }
+    const commandText = command ?? "";
+    if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
+    const binary = basename(commandText);
+    if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
   }
   return { ok: true };
 }
@@ -678,9 +749,13 @@ export async function importFlatSeedFile(db: Database, path: string): Promise<nu
 export {
   countSecrets,
   deleteSecretRow,
+  existingExclaveIds,
   getSecretRow,
   getSecretRowByKey,
+  hasSecretExclaveGrant,
   insertPolicyRow,
+  listSecretExclaveGrants,
   stripUriForAgents,
   updatePolicyType,
+  updateSecretExclaveAclRow,
 };

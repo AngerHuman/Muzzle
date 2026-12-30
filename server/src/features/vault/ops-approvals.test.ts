@@ -103,15 +103,20 @@ function insertText(
   value: string,
   opts: { requireApproval?: boolean; plain?: boolean; inject?: boolean } = {},
 ) {
-  return insertSecretRow(
-    h.db,
-    validateSecretCreate({
+  return insertSecretRow(h.db, {
+    ...validateSecretCreate({
       key,
       value,
       modes: { plain: opts.plain ?? true, inject: opts.inject ?? true, browser: true },
-      ...(opts.requireApproval !== undefined ? { requireApproval: opts.requireApproval } : {}),
+      allowedBins: ["curl"],
+      // 0.10.8 T22: requireApproval now defaults to TRUE and new secrets are
+      // deny-all for exclaves with empty allow-lists. These tests exercise
+      // the approval gate, so they opt out explicitly: approval off unless
+      // the test asks for it, legacy-style exclave access, curl allowed.
+      requireApproval: opts.requireApproval ?? false,
     }),
-  );
+    exclaveScope: "all",
+  });
 }
 
 function operationRows(h: Harness): Array<Record<string, unknown>> {

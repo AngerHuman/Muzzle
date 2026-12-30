@@ -60,7 +60,9 @@ beforeAll(async () => {
     key: "e2e_inject",
     value: values.inject,
     modes: { plain: false, inject: true, browser: false },
-    allowedBins: [],
+    // 0.10.8 T22: an empty allowedBins is deny-all now, so the fixture names
+    // the one bin its test injects through.
+    allowedBins: ["sh"],
   });
   await server.createSecret({
     key: "e2e_gated",

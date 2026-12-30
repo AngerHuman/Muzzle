@@ -12,6 +12,7 @@ import {
   OperationsError,
 } from "../operations";
 import {
+  authorizeExclaveAccess,
   authorizePolicyAccess,
   authorizePolicyField,
   getSecretRow,
@@ -74,6 +75,9 @@ export type SecretPreflightResult =
  *
  * `existingRow` lets a caller that already read the row (the ops gate, the
  * materializer's by-id re-read) skip the second SELECT and pin one snapshot.
+ *
+ * `exclaveId` (0.10.8 T22) is the CALLER exclave: the per-exclave ACL gate
+ * runs immediately after the row lookup, before any policy or binding work.
  */
 export function preflightSecretAccess(
   db: Database,
@@ -81,10 +85,16 @@ export function preflightSecretAccess(
   mode: "plain" | "inject",
   command: string | undefined,
   fields: readonly (string | undefined)[],
+  exclaveId: string,
   existingRow?: SecretRow,
 ): SecretPreflightResult {
   const row = existingRow ?? getSecretRowByKey(db, key);
   if (!row) return { ok: false, failure: { error: "not_found" } };
+
+  // 0.10.8 T22: the per-exclave ACL gate — fail-closed, before any policy,
+  // binding or provider work.
+  const acl = authorizeExclaveAccess(db, row, exclaveId);
+  if ("error" in acl) return { ok: false, failure: acl };
 
   const binding = getBindingView(db, row.id);
 
@@ -254,6 +264,8 @@ function preflightReason(failure: VaultFailure): string {
       return "mode_forbidden";
     case "bin_not_allowed":
       return "bin_not_allowed";
+    case "exclave_not_granted":
+      return "exclave_not_granted";
     case "scope_corrupt":
       return "scope_corrupt";
     case "field_required":
@@ -278,6 +290,8 @@ function preflightMessage(failure: VaultFailure): string {
       return "Secret mode is disabled for this key.";
     case "bin_not_allowed":
       return "Command is not allowed for this secret.";
+    case "exclave_not_granted":
+      return "This exclave is not granted access to this secret.";
     case "scope_corrupt":
       return "Secret scope policy is unreadable.";
     case "field_required":
@@ -339,7 +353,15 @@ function recheckSecretRequest(
 
   const command = details.mode === "inject" ? details.bin : undefined;
   const fields = details.mode === "plain" ? [details.field] : Object.values(details.envKeys ?? {});
-  const preflight = preflightSecretAccess(deps.db, row.key, details.mode, command, fields, row);
+  const preflight = preflightSecretAccess(
+    deps.db,
+    row.key,
+    details.mode,
+    command,
+    fields,
+    ctx.exclaveId,
+    row,
+  );
   if (!preflight.ok) {
     throw new OperationsError("operation_failed", preflightMessage(preflight.failure), {
       reason: preflightReason(preflight.failure),
@@ -398,6 +420,7 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
         deps.db,
         deps.registry,
         row.key,
+        ctx.exclaveId,
         "plain",
         undefined,
         details.field,
@@ -438,6 +461,7 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
         deps.db,
         deps.registry,
         row.key,
+        ctx.exclaveId,
         "inject",
         details.bin,
         fields,

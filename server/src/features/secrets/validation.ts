@@ -1,5 +1,6 @@
 import {
   DEFAULT_SECRET_MODES,
+  EXCLAVE_ID_MAX_CHARS,
   KEY_RE,
   MAX_DATA_BYTES,
   MAX_FIELD_BYTES,
@@ -7,8 +8,11 @@ import {
   MAX_NOTE_BYTES,
   MAX_SCOPE_ITEMS,
   MAX_SCOPE_LENGTH,
+  MAX_SECRET_EXCLAVE_GRANTS,
   MAX_URI_BYTES,
   MAX_URIS,
+  SECRET_EXCLAVE_SCOPES,
+  type SecretExclaveScope,
 } from "@muzzle/protocol";
 
 /**
@@ -256,10 +260,10 @@ class SecretCreateEnvelopeDto extends Validator {
    * Approval gating for plain/inject/browser access (0.10.0 PR 2; browser
    * since PR 3): when true, `secrets.get`/`secrets.inject`/browser fill
    * create a waiting_human operation instead of serving synchronously.
-   * Absent means false (the column default).
+   * 0.10.8 T22: absent means TRUE — the fail-closed default for new secrets.
    */
   @IsBoolean(REQUIRE_APPROVAL_MESSAGE)
-  @Default(false)
+  @Default(true)
   requireApproval: boolean;
 
   @MaxBytes(MAX_NOTE_BYTES, NOTE_BYTES_MESSAGE)
@@ -459,4 +463,44 @@ export function validateSecretPatch(
   }
 
   return patch;
+}
+
+// --- per-exclave ACL (0.10.8 T22) ------------------------------------------------------------
+
+const EXCLAVE_SCOPE_MESSAGE = `Scope must be one of: ${SECRET_EXCLAVE_SCOPES.join(", ")}.`;
+const EXCLAVE_IDS_MESSAGE = "exclaveIds must be an array of exclave id strings.";
+
+/**
+ * The admin ACL payload of `PATCH /api/secrets/:id/exclave-acl`: the scope
+ * plus the grant list. `exclaveIds` is only meaningful under scope 'granted'
+ * (the service rejects a contradictory payload); absent means an empty list.
+ */
+class SecretExclaveAclDto extends Validator {
+  @IsEnum(SECRET_EXCLAVE_SCOPES, EXCLAVE_SCOPE_MESSAGE)
+  scope: SecretExclaveScope;
+
+  @IsArrayOf("string", {
+    message: EXCLAVE_IDS_MESSAGE,
+    maxSize: MAX_SECRET_EXCLAVE_GRANTS,
+    maxSizeMessage: `exclaveIds must contain at most ${MAX_SECRET_EXCLAVE_GRANTS} ids.`,
+    itemTrim: true,
+    itemNonEmpty: true,
+    itemMaxLength: EXCLAVE_ID_MAX_CHARS,
+    itemMaxLengthMessage: `exclaveIds items must be at most ${EXCLAVE_ID_MAX_CHARS} characters.`,
+  })
+  @Default(() => [])
+  exclaveIds: string[];
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+export interface ValidatedSecretExclaveAcl {
+  scope: SecretExclaveScope;
+  exclaveIds: string[];
+}
+
+/** Validates the admin ACL body; throws 422 on any violation. */
+export function validateSecretExclaveAcl(body: Record<string, unknown>): ValidatedSecretExclaveAcl {
+  const dto = parseDto(SecretExclaveAclDto, body);
+  return { scope: dto.scope, exclaveIds: dto.exclaveIds };
 }

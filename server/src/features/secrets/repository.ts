@@ -1,5 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { secretModesFromFlags } from "@muzzle/protocol";
+import {
+  DEFAULT_SECRET_EXCLAVE_SCOPE,
+  type SecretExclaveScope,
+  secretModesFromFlags,
+} from "@muzzle/protocol";
 import { randomHex } from "../../core/crypto";
 import type {
   ResolvedSecretPatch,
@@ -11,7 +15,11 @@ import type {
 
 const SECRET_SELECT = `
   SELECT s.id, s.key, s.type, sv.data AS data, s.plain, s.inject, s.browser,
-         s.require_approval, s.allowed_domains, s.allowed_bins, s.note, s.created_at, s.updated_at
+         s.require_approval, s.allowed_domains, s.allowed_bins,
+         s.exclave_scope,
+         COALESCE((SELECT json_group_array(g.exclave_id) FROM secret_exclave_grants g
+                   WHERE g.secret_id = s.id), '[]') AS exclave_grants_json,
+         s.note, s.created_at, s.updated_at
   FROM secrets s
   LEFT JOIN secret_values sv ON sv.secret_id = s.id
 `;
@@ -93,11 +101,17 @@ export interface PolicyCreateInput {
   note: string;
   /**
    * Approval gating for plain/inject/browser access (PR 2; browser since PR 3).
-   * Optional so existing
-   * callers (external-source imports, seeds) keep the default: absent means
-   * false, the column default.
+   * Optional so existing callers (external-source imports, seeds) keep working:
+   * absent means TRUE (0.10.8 T22 fail-closed default) — a new secret routes
+   * through the approval queue until an admin explicitly turns it off.
    */
   requireApproval?: boolean;
+  /**
+   * Per-exclave access scope (0.10.8 T22). Absent means 'none' (deny-all):
+   * a new policy row is unreachable by every exclave until an admin grants
+   * access through the ACL route.
+   */
+  exclaveScope?: SecretExclaveScope;
 }
 
 export interface PolicyPatchInput {
@@ -107,6 +121,8 @@ export interface PolicyPatchInput {
   allowedBins?: string[];
   note?: string;
   requireApproval?: boolean;
+  /** Per-exclave access scope (0.10.8 T22); set through the admin ACL route. */
+  exclaveScope?: SecretExclaveScope;
 }
 
 /**
@@ -148,6 +164,10 @@ function policyAssignments(
     columns.push("require_approval = ?");
     values.push(patch.requireApproval ? 1 : 0);
   }
+  if (patch.exclaveScope !== undefined) {
+    columns.push("exclave_scope = ?");
+    values.push(patch.exclaveScope);
+  }
   return { columns, values };
 }
 
@@ -158,8 +178,8 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
 
   db.query(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, exclave_scope, note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.key,
@@ -167,9 +187,11 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
     input.modes.plain ? 1 : 0,
     input.modes.inject ? 1 : 0,
     input.modes.browser ? 1 : 0,
-    input.requireApproval === true ? 1 : 0,
+    // Fail-closed (0.10.8 T22): an absent requireApproval means ON.
+    input.requireApproval === false ? 0 : 1,
     JSON.stringify(input.allowedDomains),
     JSON.stringify(input.allowedBins),
+    input.exclaveScope ?? DEFAULT_SECRET_EXCLAVE_SCOPE,
     input.note,
     now,
     now,
@@ -217,8 +239,8 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
   db.transaction(() => {
     db.query(
       `INSERT INTO secrets
-        (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, note, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, exclave_scope, note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.key,
@@ -229,6 +251,9 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
       input.requireApproval ? 1 : 0,
       JSON.stringify(input.allowedDomains),
       JSON.stringify(input.allowedBins),
+      // Fail-closed (0.10.8 T22): a new secret is deny-all for every exclave
+      // unless the (internal) caller explicitly opted into a scope.
+      input.exclaveScope ?? DEFAULT_SECRET_EXCLAVE_SCOPE,
       input.note,
       now,
       now,
@@ -283,10 +308,13 @@ export function insertSeedSecretRows(
   entries: Array<[string, string]>,
   now: string,
 ): void {
+  // 0.10.8 T22 fail-closed defaults: seeded rows are NEW secrets, so every
+  // mode is off, approval is required and the exclave scope is deny-all
+  // ('none') until an admin explicitly opens access.
   const insertPolicy = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, note, created_at, updated_at)
-     VALUES (?, ?, 'text', 0, 1, 1, '[]', '[]', '', ?, ?)`,
+      (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, exclave_scope, note, created_at, updated_at)
+     VALUES (?, ?, 'text', 0, 0, 0, 1, '[]', '[]', 'none', '', ?, ?)`,
   );
   const insertValue = db.prepare(
     `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
@@ -299,4 +327,64 @@ export function insertSeedSecretRows(
       insertValue.run(id, JSON.stringify({ type: "text", value }), now);
     }
   })();
+}
+
+// --- per-exclave ACL (0.10.8 T22) ----------------------------------------------------------
+
+/** The exclave ids holding an explicit grant for one secret (stable order). */
+export function listSecretExclaveGrants(db: Database, secretId: string): string[] {
+  const rows = db
+    .query("SELECT exclave_id FROM secret_exclave_grants WHERE secret_id = ? ORDER BY exclave_id")
+    .all(secretId) as { exclave_id: string }[];
+  return rows.map((row) => row.exclave_id);
+}
+
+/** True when the exclave holds an explicit grant row for the secret. */
+export function hasSecretExclaveGrant(db: Database, secretId: string, exclaveId: string): boolean {
+  return (
+    db
+      .query(
+        "SELECT 1 AS granted FROM secret_exclave_grants WHERE secret_id = ? AND exclave_id = ?",
+      )
+      .get(secretId, exclaveId) !== null
+  );
+}
+
+/**
+ * Sets the per-exclave scope and replaces the whole grant set of one secret
+ * in ONE transaction (0.10.8 T22). Grants are stored verbatim; enforcement
+ * reads them only when the scope is 'granted'. An empty `exclaveIds` clears
+ * every grant.
+ */
+export function updateSecretExclaveAclRow(
+  db: Database,
+  secretId: string,
+  scope: SecretExclaveScope,
+  exclaveIds: readonly string[],
+): void {
+  const now = new Date().toISOString();
+  db.transaction(() => {
+    db.query("UPDATE secrets SET exclave_scope = ?, updated_at = ? WHERE id = ?").run(
+      scope,
+      now,
+      secretId,
+    );
+    db.query("DELETE FROM secret_exclave_grants WHERE secret_id = ?").run(secretId);
+    const insert = db.prepare(
+      "INSERT INTO secret_exclave_grants (secret_id, exclave_id, created_at) VALUES (?, ?, ?)",
+    );
+    for (const exclaveId of new Set(exclaveIds)) {
+      insert.run(secretId, exclaveId, now);
+    }
+  })();
+}
+
+/** The subset of `ids` that exists in `exclaves` (grant targets must exist). */
+export function existingExclaveIds(db: Database, ids: readonly string[]): Set<string> {
+  if (ids.length === 0) return new Set();
+  const placeholders = ids.map(() => "?").join(",");
+  const rows = db.query(`SELECT id FROM exclaves WHERE id IN (${placeholders})`).all(...ids) as {
+    id: string;
+  }[];
+  return new Set(rows.map((row) => row.id));
 }

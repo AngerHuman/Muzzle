@@ -496,7 +496,7 @@
     }
   },
   {
-    "id": "inject.empty_bins_allow_all",
+    "id": "inject.empty_bins_deny_all",
     "secrets": [
       {
         "key": "m_inject_any",
@@ -519,14 +519,44 @@
       }
     },
     "expect": {
-      "type": "ok",
+      "type": "err",
       "opId": 1,
-      "result": {
-        "values": {
-          "value": "inject-any-value"
+      "code": "bin_not_allowed",
+      "details": {
+        "reason": "scope",
+        "scope": "bins",
+        "command": "/opt/tools/anything"
+      },
+      "noValue": true
+    }
+  },
+  {
+    "id": "get.exclave_not_granted",
+    "secrets": [
+      {
+        "key": "m_get_acl_denied",
+        "value": "get-acl-denied-value",
+        "modes": {
+          "plain": true,
+          "inject": false,
+          "browser": false
         },
-        "sensitiveFields": ["value"]
+        "exclaveScope": "none"
       }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_get_acl_denied"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "not_allowed",
+      "details": { "reason": "exclave_not_granted" },
+      "noValue": true
     }
   },
   {

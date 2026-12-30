@@ -240,7 +240,13 @@ export function createBrowserFillMaterializer(
       if (row.key !== details.secretKey) {
         throw operationFailed("Secret key changed since the request.", "secret_key_changed", ctx);
       }
-      const preflight = preflightBrowserFill(deps.db, details.secretKey, liveHost, details.field);
+      const preflight = preflightBrowserFill(
+        deps.db,
+        details.secretKey,
+        liveHost,
+        ctx.exclaveId,
+        details.field,
+      );
       if (!preflight.ok) {
         throw operationFailed(preflight.error.message, preflight.error.code, ctx);
       }
@@ -263,6 +269,7 @@ export function createBrowserFillMaterializer(
         deps.db,
         details.secretKey,
         details.expectedHost,
+        ctx.exclaveId,
         { registry: deps.registry, flight: deps.flight },
         details.field,
         ctx.signal,

@@ -1,8 +1,14 @@
 // Cross-feature test consumers (the vault/browser approval tests) reach these
 // through the barrel — the architecture test forbids deep feature imports.
-export { insertSecretRow } from "./repository";
+export {
+  hasSecretExclaveGrant,
+  insertSecretRow,
+  listSecretExclaveGrants,
+  updateSecretExclaveAclRow,
+} from "./repository";
 export { registerSecretRoutes } from "./routes";
 export {
+  authorizeExclaveAccess,
   authorizePolicy,
   authorizePolicyAccess,
   authorizePolicyField,
@@ -17,6 +23,7 @@ export {
   listSecretSummaries,
   revealSecret,
   revealSecretFields,
+  type SecretExclaveAclInput,
   type SecretFieldsReveal,
   type SecretFieldsRevealResult,
   type SecretListQuery,
@@ -26,9 +33,11 @@ export {
   stripUriForAgents,
   toSecretRecord,
   updatePolicyType,
+  updateSecretExclaveAcl,
   updateSecretPolicy,
 } from "./service";
 export {
+  asSecretExclaveScope,
   asSecretType,
   isProviderFieldName,
   isSafeFieldName,
@@ -36,6 +45,7 @@ export {
   parseStoredData,
   SECRET_FIELD_NAMES,
   SECRET_TYPES,
+  type SecretExclaveScope,
   type SecretModes,
   type SecretRecord,
   type SecretRow,
@@ -43,4 +53,9 @@ export {
   URI_MATCHES,
   type UriMatch,
 } from "./types";
-export { parseSecretKey, validateSecretCreate } from "./validation";
+export {
+  parseSecretKey,
+  type ValidatedSecretExclaveAcl,
+  validateSecretCreate,
+  validateSecretExclaveAcl,
+} from "./validation";

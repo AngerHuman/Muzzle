@@ -370,11 +370,15 @@ describe("exclave WebSocket", () => {
 describe("exclave ops", () => {
   async function createSecret(body: Record<string, unknown>): Promise<string> {
     const key = (body.key as string | undefined) ?? `op_${crypto.randomUUID().slice(0, 8)}`;
+    // 0.10.8 T22: new secrets default to approval-ON and a deny-all exclave
+    // scope. These tests exercise ops semantics, so they opt out explicitly:
+    // approval off in the body, legacy-style access applied after create.
     const response = await ctx.api("/api/secrets", {
       method: "POST",
-      body: JSON.stringify({ ...body, key }),
+      body: JSON.stringify({ ...body, key, requireApproval: false }),
     });
     expect(response.status).toBe(201);
+    ctx.instance.db.query("UPDATE secrets SET exclave_scope = 'all' WHERE key = ?").run(key);
     return key;
   }
 
@@ -705,7 +709,7 @@ describe("exclave ops", () => {
     await connection.closed;
   });
 
-  test("an empty allowed_bins list allows any binary", async () => {
+  test("0.10.8 T22: an empty allowed_bins list denies any binary (fail-closed)", async () => {
     const key = await createSecret({
       value: "inject-open-value",
       modes: { plain: false, inject: true, browser: false },
@@ -718,9 +722,11 @@ describe("exclave ops", () => {
       env: { OPEN_VAL: "value" },
       command: "/opt/tools/anything",
     });
-    const frame = await opResponse<OkFrame>(connection, 23);
-    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
-    expect(frame.result.values).toEqual({ value: "inject-open-value" });
+    // An empty list used to mean "no restriction"; it now denies every binary.
+    const frame = await opResponse<ErrFrame>(connection, 23);
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(frame.code).toBe("bin_not_allowed");
+    expect(JSON.stringify(frame)).not.toContain("inject-open-value");
 
     connection.close();
     await connection.closed;
@@ -875,7 +881,8 @@ describe("exclave ops", () => {
         cardholderName: "Ws Holder",
       },
       modes: { plain: false, inject: true, browser: false },
-      allowedBins: [],
+      // 0.10.8 T22: empty allowed_bins is deny-all; opt in explicitly.
+      allowedBins: ["curl"],
     });
     const { connection } = await connectExclave(ctx);
 

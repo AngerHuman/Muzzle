@@ -52,6 +52,9 @@ function createTestDb(): { db: Database; cleanup: () => void } {
   };
 }
 
+/** The caller exclave of every reveal in this file (0.10.8 T22 ACL gate). */
+const EXCLAVE_ID = "ex_provider_kinds_test";
+
 const VAULT_SOURCE = {
   name: "vw",
   kind: "vaultwarden",
@@ -306,6 +309,9 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
         allowedDomains: [],
         allowedBins: [],
         note: "",
+        // 0.10.8 T22: these tests exercise policy/reveal behavior, not the
+        // per-exclave ACL — opt into legacy-style access explicitly.
+        exclaveScope: "all",
       });
       const presence = {
         value: true,
@@ -357,7 +363,10 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
       await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_db_prod");
       if (!importedRow) throw new Error("db-prod was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, browser: true } });
+      updateSecretPolicy(db, importedRow, {
+        modes: { plain: true, inject: true, browser: true },
+        exclaveScope: "all",
+      });
       const binding = getBindingView(db, importedRow.id);
       if (!binding) throw new Error("binding missing after import");
 
@@ -369,6 +378,7 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
         db,
         registry,
         "ext_vw_db_prod",
+        EXCLAVE_ID,
         "plain",
         undefined,
         "DB_PASSWORD",
@@ -379,6 +389,7 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
         db,
         registry,
         "ext_vw_db_prod",
+        EXCLAVE_ID,
         "plain",
         undefined,
         "totp",
@@ -463,7 +474,10 @@ describe("the provider's own item type survives the import", () => {
       await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_ssh_1");
       if (!importedRow) throw new Error("ssh-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, browser: true } });
+      updateSecretPolicy(db, importedRow, {
+        modes: { plain: true, inject: true, browser: true },
+        exclaveScope: "all",
+      });
 
       // Policy gets the `custom` projection; the provider's word is kept, so the
       // coercion can be undone without a second trip upstream. Until a mapping
@@ -479,6 +493,7 @@ describe("the provider's own item type survives the import", () => {
         db,
         registry,
         "ext_vw_ssh_1",
+        EXCLAVE_ID,
         "plain",
         undefined,
         "privateKey",
@@ -511,6 +526,7 @@ describe("the provider's own item type survives the import", () => {
         db,
         registry,
         "ext_vw_ssh_1",
+        EXCLAVE_ID,
         "plain",
         undefined,
         "value",
@@ -542,6 +558,7 @@ describe("revisions are part of the reveal contract", () => {
         allowedDomains: [],
         allowedBins: [],
         note: "",
+        exclaveScope: "all",
       });
       insertBindingRow(db, {
         secretId: policy.id,
@@ -570,7 +587,15 @@ describe("revisions are part of the reveal contract", () => {
       };
       const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 1 }));
 
-      const result = await revealFromVault(db, registry, "ext_rev", "plain", undefined, "value");
+      const result = await revealFromVault(
+        db,
+        registry,
+        "ext_rev",
+        EXCLAVE_ID,
+        "plain",
+        undefined,
+        "value",
+      );
       expect(result).toMatchObject({ value: "v1" });
       expect(seen.at(-1)?.revision).toBe("r1");
       expect(httpStatusForProvider("revision_mismatch")).toBe(409);
@@ -578,7 +603,7 @@ describe("revisions are part of the reveal contract", () => {
       // Same binding, an on-demand source: no token is demanded, because the
       // value read now is not a cached copy that could be stale.
       db.query("UPDATE secret_sources SET refresh_mode = 'op' WHERE id = ?").run(source.id);
-      await revealFromVault(db, registry, "ext_rev", "plain", undefined, "value");
+      await revealFromVault(db, registry, "ext_rev", EXCLAVE_ID, "plain", undefined, "value");
       expect(seen.at(-1)?.revision).toBeUndefined();
     } finally {
       cleanup();
@@ -620,7 +645,10 @@ describe("a custom item keeps its own field names until a type maps them", () =>
       await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
       const importedRow = getSecretRowByKey(db, "ext_vw_kv_1");
       if (!importedRow) throw new Error("kv-1 was not imported");
-      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, browser: true } });
+      updateSecretPolicy(db, importedRow, {
+        modes: { plain: true, inject: true, browser: true },
+        exclaveScope: "all",
+      });
 
       const binding = getBindingView(db, importedRow.id);
       expect(binding?.itemType).toBe("custom");
@@ -630,7 +658,15 @@ describe("a custom item keeps its own field names until a type maps them", () =>
       // Fail closed before any provider call: the type mapping is out of scope,
       // so a custom item serves nothing, not even its own field names.
       expect(
-        await revealFromVault(db, registry, "ext_vw_kv_1", "plain", undefined, "password"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_vw_kv_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+        ),
       ).toEqual({
         error: "secret_pending",
         reason: "unknown_type",
@@ -664,10 +700,26 @@ describe("a custom item keeps its own field names until a type maps them", () =>
       // `password` belongs to `login`; the provider's own `DB_PASSWORD` keeps
       // its provider-declared readability under the mapped type.
       expect(
-        await revealFromVault(db, registry, "ext_vw_kv_1", "plain", undefined, "password"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_vw_kv_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "password",
+        ),
       ).toMatchObject({ value: "p" });
       expect(
-        await revealFromVault(db, registry, "ext_vw_kv_1", "plain", undefined, "DB_PASSWORD"),
+        await revealFromVault(
+          db,
+          registry,
+          "ext_vw_kv_1",
+          EXCLAVE_ID,
+          "plain",
+          undefined,
+          "DB_PASSWORD",
+        ),
       ).toMatchObject({ value: "d" });
       expect(revealCalls).toBe(2);
     } finally {
