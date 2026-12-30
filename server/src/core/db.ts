@@ -82,25 +82,35 @@ function secretSourcesDdl(table: string): string {
 );`;
 }
 
-const SCHEMA = `
--- Policy layer: Muzzle's own authority (key, type, modes, scopes, note).
--- Values never live here: a key's value lives either in \`secret_values\`
--- (local store) or behind \`secret_bindings\` (external provider).
-CREATE TABLE IF NOT EXISTS secrets (
+/**
+ * `secrets` in its current layout, built by ONE function so the fresh SCHEMA
+ * and the `migrateSecretsPolicyDefaults` rebuild cannot drift apart.
+ *
+ * 0.10.12 (SSOT-01): the column defaults are the protocol/DTO fail-closed
+ * policy — every access mode OFF and approval REQUIRED (`DEFAULT_SECRET_MODES`
+ * all false, absent `requireApproval` means true). A raw INSERT that omits the
+ * policy columns can no longer silently open inject/browser access or disable
+ * the approval gate. Existing rows keep their stored flags; only the DEFAULT
+ * clause a column-less insert would receive changed.
+ */
+function secretsDdl(table: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${table} (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
   type TEXT NOT NULL DEFAULT 'text',
   plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
-  inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
+  inject INTEGER NOT NULL DEFAULT 0 CHECK (inject IN (0,1)),
   -- 0.10.0 PR 3: the Hub-side browser-fill mode (renamed from the never-
   -- enforced \`rest\` placeholder by migrateSecretsRestToBrowser). The Hub
   -- resolves the value and types it into the navigator itself; allowed_domains
   -- is its domain policy (allowed_bins does not apply).
-  browser INTEGER NOT NULL DEFAULT 1 CHECK (browser IN (0,1)),
+  browser INTEGER NOT NULL DEFAULT 0 CHECK (browser IN (0,1)),
   -- 0.10.0 PR 2: route plain/inject access through the unified operations
   -- approval queue instead of serving the value synchronously (PR 3 extends
-  -- the gate to browser fill).
-  require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0,1)),
+  -- the gate to browser fill). 0.10.12 (SSOT-01): default 1 — a new secret
+  -- is approval-gated until an admin explicitly opts out, matching the DTO
+  -- default (absent requireApproval means true).
+  require_approval INTEGER NOT NULL DEFAULT 1 CHECK (require_approval IN (0,1)),
   allowed_domains TEXT NOT NULL DEFAULT '[]',
   allowed_bins TEXT NOT NULL DEFAULT '[]',
   -- 0.10.8 T22: the per-exclave access scope. 'all' allows every exclave (the
@@ -112,7 +122,14 @@ CREATE TABLE IF NOT EXISTS secrets (
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
-);
+);`;
+}
+
+const SCHEMA = `
+-- Policy layer: Muzzle's own authority (key, type, modes, scopes, note).
+-- Values never live here: a key's value lives either in \`secret_values\`
+-- (local store) or behind \`secret_bindings\` (external provider).
+${secretsDdl("secrets")}
 
 -- Local value store: one payload row per locally-stored secret.
 -- External secrets have no row here (never a fake '{}').
@@ -964,6 +981,96 @@ function migrateSecretsRestToBrowser(db: Database): void {
   })();
 }
 
+/**
+ * 0.10.12 (SSOT-01): rebuilds `secrets` so its COLUMN DEFAULTS match the
+ * protocol/DTO fail-closed policy (every mode off, require_approval on) on
+ * databases created by older builds, whose DDL defaulted inject/browser to 1
+ * and require_approval to 0. SQLite cannot alter a column default in place,
+ * so the table is rebuilt through the same `secretsDdl` builder the fresh
+ * SCHEMA uses.
+ *
+ * Existing rows are preserved exactly: every column the old table has is
+ * copied by name, so an operator's stored modes, require_approval and scope
+ * values survive untouched — only the DEFAULT a column-less INSERT would
+ * receive changes. A column the current layout cannot hold is not silently
+ * lost: the original table is first preserved as a backup with a loud
+ * diagnostic, then dropped as usual (the same policy as
+ * `migrateSourceKindsTable`).
+ *
+ * Guarded by PRAGMA table_info's dflt_value (NOT the schema version): a fresh
+ * database already has the fail-closed defaults and skips; a migrated database
+ * keeps them, so a re-run skips too. Runs AFTER migrateSecretsTable,
+ * migrateSecretsExclaveScope and migrateSecretsRestToBrowser, so the table is
+ * in its current column shape on every path before the rebuild. The rebuild
+ * runs in ONE transaction with foreign_keys off (SQLite DDL is transactional):
+ * a crash mid-migration rolls back cleanly, and `foreign_key_check` verifies
+ * the child references (secret_values, secret_bindings, secret_exclave_grants)
+ * still resolve afterwards.
+ */
+function migrateSecretsPolicyDefaults(db: Database): void {
+  if (!tableNames(db).has("secrets")) return;
+  const info = db.query("PRAGMA table_info(secrets)").all() as Array<{
+    name: string;
+    dflt_value: string | null;
+  }>;
+  const dflt = (name: string): string | null =>
+    info.find((column) => column.name === name)?.dflt_value?.trim() ?? null;
+  if (dflt("inject") === "0" && dflt("browser") === "0" && dflt("require_approval") === "1") {
+    return;
+  }
+
+  const existing = orderedColumnNames(db, "secrets");
+  db.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    db.exec("BEGIN;");
+    // A half-finished earlier attempt can leave this name behind; recreating
+    // over it would fail on a column mismatch and brick every start.
+    db.exec("DROP TABLE IF EXISTS secrets_new;");
+    db.exec(secretsDdl("secrets_new"));
+
+    const target = orderedColumnNames(db, "secrets_new");
+    const copies: Array<[string, string]> = [];
+    const unmappable: string[] = [];
+    for (const column of existing) {
+      if (target.includes(column)) {
+        copies.push([column, column]);
+      } else {
+        unmappable.push(column);
+      }
+    }
+    if (unmappable.length > 0) {
+      const backup = nextBackupTableName(db, "secrets");
+      db.exec(`CREATE TABLE ${backup} AS SELECT * FROM secrets;`);
+      console.warn(
+        `[muzzle-server] secrets has column(s) the current layout cannot hold ` +
+          `(${unmappable.join(", ")}); the original rows were preserved as ${backup} ` +
+          `before the rebuild. Copy any needed values out of ${backup} manually.`,
+      );
+    }
+    db.exec(
+      `INSERT INTO secrets_new (${copies.map(([to]) => to).join(",")})
+       SELECT ${copies.map(([, from]) => from).join(",")} FROM secrets;`,
+    );
+    db.exec("DROP TABLE secrets;");
+    db.exec("ALTER TABLE secrets_new RENAME TO secrets;");
+    db.exec("COMMIT;");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // The transaction may not have started; the original error is the useful one.
+    }
+    throw error;
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+
+  const violations = db.query("PRAGMA foreign_key_check(secrets)").all();
+  if (violations.length > 0) {
+    throw new Error("secrets policy-defaults migration left unresolved foreign keys");
+  }
+}
+
 /** Brings `secret_bindings` up to the current column set, one column at a time. */
 function migrateSecretBindingsTable(db: Database): void {
   if (!tableNames(db).has("secret_bindings")) return;
@@ -1598,6 +1705,11 @@ export function openDatabase(path: string, options: OpenDatabaseOptions = {}): D
   // column behind the rename. PRAGMA-guarded, so fresh databases and re-runs
   // skip it entirely.
   migrateSecretsRestToBrowser(db);
+  // 0.10.12 (SSOT-01): after every migration above has brought `secrets` to
+  // its current column shape; rebuilds the table so its column DEFAULTS match
+  // the fail-closed protocol/DTO policy on databases created by older builds.
+  // Existing rows keep their stored policy flags untouched.
+  migrateSecretsPolicyDefaults(db);
   migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);
   // 0.10.9 T23: after EVERY schema migration above (the legacy payload moves

@@ -105,7 +105,7 @@ class BaseUrlDto extends Validator {
   baseUrl: string;
 }
 
-class DefaultModesDto {
+export class DefaultModesDto extends Validator {
   @IsBoolean(MODES_MESSAGE)
   @Default(DEFAULT_SOURCE_MODES.plain)
   plain: boolean;
@@ -117,9 +117,11 @@ class DefaultModesDto {
   @IsBoolean(MODES_MESSAGE)
   @Default(DEFAULT_SOURCE_MODES.browser)
   browser: boolean;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-class RefreshDto {
+export class RefreshDto extends Validator {
   @IsEnum(REFRESH_MODES, REFRESH_MODE_MESSAGE)
   mode: RefreshMode;
 
@@ -129,6 +131,8 @@ class RefreshDto {
   @IsNullable()
   @IsOptional()
   ttlMs?: number | null;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class SourceCreateBaseDto extends Validator {

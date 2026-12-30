@@ -98,9 +98,12 @@ export { isUpdateStatus, UPDATE_STATUSES } from "@muzzle/protocol/update";
 export type { OpLogStatus, OpsMethodName } from "@muzzle/protocol/vocabulary";
 export {
   compareProductVersions,
+  KEY_RE,
   MAX_FIELD_BYTES,
+  MAX_KEY_LENGTH,
   MAX_NOTE_BYTES,
   MAX_PORT,
+  MAX_SCOPE_ITEMS,
   MAX_SCOPE_LENGTH as MAX_SCOPE_ITEM_LENGTH,
   MAX_URI_BYTES,
   MAX_URIS,
