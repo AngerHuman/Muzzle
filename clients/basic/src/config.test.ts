@@ -31,6 +31,8 @@ const ENV_KEYS = [
   "MUZZLE_EMBED_ENROLL_TOKEN",
   "MUZZLE_ENROLL_TOKEN",
   "ENROLL_TOKEN",
+  "MUZZLE_EMBED_ENROLL_ALLOW_HTTP",
+  "MUZZLE_ENROLL_ALLOW_HTTP",
 ] as const;
 
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -67,6 +69,7 @@ describe("getConfig", () => {
       execdSocketPath: "/run/muzzle/exec.sock",
       execdVersionAllowed: "*",
       version: "unknown",
+      enrollAllowHttp: false,
     });
   });
 
@@ -87,6 +90,7 @@ describe("getConfig", () => {
       execdSocketPath: "/run/muzzle/exec.sock",
       execdVersionAllowed: "*",
       version: "unknown",
+      enrollAllowHttp: false,
     });
   });
 
@@ -106,6 +110,7 @@ describe("getConfig", () => {
       execdSocketPath: "/run/muzzle/exec.sock",
       execdVersionAllowed: "*",
       version: "unknown",
+      enrollAllowHttp: false,
     });
   });
 
@@ -276,6 +281,51 @@ describe("getConfig enrollToken", () => {
     withBaseEnv();
     process.env.MUZZLE_EMBED_ENROLL_TOKEN = "";
     expect(getConfig().enrollToken).toBeUndefined();
+  });
+});
+
+describe("getConfig enrollAllowHttp (0.10.11 HTTP-enrollment opt-in)", () => {
+  function withBaseEnv() {
+    process.env.BASE_URL = "http://env.example";
+    process.env.SERVER_CERT = CREDS.serverCert;
+    delete process.env.CLIENT_CERT;
+    delete process.env.CLIENT_KEY;
+    delete process.env.MUZZLE_EMBED_CLIENT_CERT;
+    delete process.env.MUZZLE_EMBED_CLIENT_KEY;
+  }
+
+  test("defaults to false (fail-closed)", () => {
+    withBaseEnv();
+    expect(getConfig().enrollAllowHttp).toBe(false);
+  });
+
+  test("the embedded build flag or the runtime env enables it; an explicit input wins", () => {
+    withBaseEnv();
+    process.env.MUZZLE_ENROLL_ALLOW_HTTP = "1";
+    expect(getConfig().enrollAllowHttp).toBe(true);
+    process.env.MUZZLE_EMBED_ENROLL_ALLOW_HTTP = "true";
+    expect(getConfig().enrollAllowHttp).toBe(true);
+    expect(getConfig({ enrollAllowHttp: false }).enrollAllowHttp).toBe(false);
+    expect(getConfig({ enrollAllowHttp: true }).enrollAllowHttp).toBe(true);
+  });
+
+  test("strict parse: explicit falsy reads as false, junk warns and fails closed", () => {
+    withBaseEnv();
+    process.env.MUZZLE_EMBED_ENROLL_ALLOW_HTTP = "0";
+    expect(getConfig().enrollAllowHttp).toBe(false);
+    process.env.MUZZLE_EMBED_ENROLL_ALLOW_HTTP = "no";
+    expect(getConfig().enrollAllowHttp).toBe(false);
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      process.env.MUZZLE_EMBED_ENROLL_ALLOW_HTTP = "yep";
+      expect(getConfig().enrollAllowHttp).toBe(false);
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnings.some((line) => line.includes("yep"))).toBe(true);
   });
 });
 

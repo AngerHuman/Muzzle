@@ -63,15 +63,18 @@ const HUB_CREDENTIAL_VARS = {
   MUZZLE_SOURCE_TIMEOUT_MS: "15000",
 };
 
+const SPAWN_CONFIG = loadConfig({ password: "test-password" }, {});
+
 const SPAWN_INPUT = {
-  target: "bun-linux-x64",
+  target: "bun-linux-x64" as const,
   baseUrl: "https://hub.example",
   exclaveTcpPort: 9443,
   clientCert: "CLIENT-CERT-PEM",
   clientKey: "CLIENT-KEY-PEM",
   serverCertPem: "SERVER-CERT-PEM",
   exclaveId: "ex_1",
-} as const;
+  config: SPAWN_CONFIG,
+};
 
 describe("buildSpawnEnv allowlist", () => {
   test("enrollment-era builds embed the enrollment token and no client key (0.10.10 T24b)", () => {
@@ -83,6 +86,7 @@ describe("buildSpawnEnv allowlist", () => {
         enrollToken: "ex_live_enroll-token-value",
         serverCertPem: "SERVER-CERT-PEM",
         exclaveId: "ex_1",
+        config: SPAWN_CONFIG,
       },
       "/tmp/out/artifact",
     );
@@ -116,6 +120,112 @@ describe("buildSpawnEnv allowlist", () => {
         }
       },
     );
+  });
+
+  test("the HTTP-enrollment opt-in embeds MUZZLE_EMBED_ENROLL_ALLOW_HTTP=1 only when enabled (0.10.11)", () => {
+    const base = {
+      target: "bun-linux-x64" as const,
+      baseUrl: "http://muzzle",
+      exclaveTcpPort: 9443,
+      enrollToken: "ex_live_enroll-token-value",
+      serverCertPem: "SERVER-CERT-PEM",
+      exclaveId: "ex_1",
+    };
+    // Default (fail-closed): no flag in the build env.
+    const off = buildSpawnEnv({ ...base, config: SPAWN_CONFIG }, "/tmp/out/artifact");
+    expect(off.MUZZLE_EMBED_ENROLL_ALLOW_HTTP).toBeUndefined();
+    // Explicit opt-in: the flag travels into the artifact alongside the token.
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    let on: Record<string, string>;
+    try {
+      on = buildSpawnEnv(
+        {
+          ...base,
+          config: loadConfig({ password: "test-password", enrollAllowHttp: true }, {}),
+        },
+        "/tmp/out/artifact",
+      );
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(on.MUZZLE_EMBED_ENROLL_ALLOW_HTTP).toBe("1");
+    expect(on.MUZZLE_EMBED_ENROLL_TOKEN).toBe("ex_live_enroll-token-value");
+    expect(warnings.some((line) => line.includes("MUZZLE_ENROLL_ALLOW_HTTP"))).toBe(true);
+  });
+
+  test("the raw MUZZLE_ENROLL_ALLOW_HTTP Hub env never reaches the build subprocess (0.10.11)", async () => {
+    await withHubEnv({ MUZZLE_ENROLL_ALLOW_HTTP: "1" }, async () => {
+      const warnings: string[] = [];
+      const originalWarn = console.warn;
+      console.warn = (message?: unknown) => warnings.push(String(message));
+      try {
+        // The parsed config carries the opt-in…
+        const config = loadConfig({ password: "test-password" }, process.env);
+        expect(config.enrollAllowHttp).toBe(true);
+        const env = buildSpawnEnv({ ...SPAWN_INPUT, config }, "/tmp/out/artifact");
+        expect(env.MUZZLE_EMBED_ENROLL_ALLOW_HTTP).toBe("1");
+        // …but the raw Hub-side variable itself is not forwarded.
+        expect(env.MUZZLE_ENROLL_ALLOW_HTTP).toBeUndefined();
+      } finally {
+        console.warn = originalWarn;
+      }
+      expect(warnings.some((line) => line.includes("MUZZLE_ENROLL_ALLOW_HTTP"))).toBe(true);
+    });
+  });
+
+  test("a mock build mirrors the HTTP-enrollment opt-in into the manifest (0.10.11)", async () => {
+    const base = {
+      exclaveId: "ex_1",
+      name: "demo",
+      target: "bun-linux-x64" as const,
+      baseUrl: "http://muzzle",
+      exclaveTcpPort: 9443,
+      enrollToken: "ex_live_enroll-token-value",
+      serverCertPem: "SERVER-CERT-PEM",
+      fileName: "artifact.json",
+      createdAt: new Date().toISOString(),
+    };
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      const onDir = tempDir();
+      const onConfig = loadConfig(
+        {
+          dbPath: join(onDir, "muzzle.db"),
+          artifactDir: join(onDir, "artifacts"),
+          buildMock: true,
+          password: "test-password",
+          enrollAllowHttp: true,
+        },
+        {},
+      );
+      await buildArtifact({ ...base, config: onConfig });
+      const onManifest = JSON.parse(
+        readFileSync(join(onDir, "artifacts", "artifact.json"), "utf8"),
+      ) as { runtime: Record<string, unknown> };
+      expect(onManifest.runtime.enrollAllowHttp).toBe(true);
+
+      const offDir = tempDir();
+      const offConfig = loadConfig(
+        {
+          dbPath: join(offDir, "muzzle.db"),
+          artifactDir: join(offDir, "artifacts"),
+          buildMock: true,
+          password: "test-password",
+        },
+        {},
+      );
+      await buildArtifact({ ...base, config: offConfig });
+      const offManifest = JSON.parse(
+        readFileSync(join(offDir, "artifacts", "artifact.json"), "utf8"),
+      ) as { runtime: Record<string, unknown> };
+      expect(offManifest.runtime.enrollAllowHttp).toBeUndefined();
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 
   test("the spawned build script never sees the navigator token or signing key paths", async () => {

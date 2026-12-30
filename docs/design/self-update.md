@@ -137,6 +137,20 @@ Default builds embed no private key. The lifecycle:
    `MUZZLE_REENROLL=1`) issues a fresh certificate; a rebuild additionally
    rotates the enrollment token, killing artifacts cloned before it.
 
+**Scheme gate (0.10.10; explicit opt-in added in 0.10.11).** The enrollment
+request is gated on the Hub URL scheme (`assertEnrollHubScheme`,
+`clients/basic/src/channel/enroll.ts`): `https://` only, with loopback
+`http://` as the local-dev opt-in. 0.10.11 adds the explicit
+`MUZZLE_ENROLL_ALLOW_HTTP` opt-in for Hubs reached over plain HTTP inside an
+already-encrypted private network (Tailscale/WireGuard, e.g. `http://muzzle`),
+which the https-only gate disconnected after the 0.10.10 self-update: when the
+Hub config enables it, builds embed `MUZZLE_EMBED_ENROLL_ALLOW_HTTP=1` and the
+binary allows `http:` enrollment for non-loopback hosts (a non-secret warning
+is logged); the runtime env `MUZZLE_ENROLL_ALLOW_HTTP` enables it without a
+rebuild. The default stays fail-closed (https/loopback only), and the opt-in
+is only for HTTP inside an already-encrypted private network — never plaintext
+internet. See `docs/ops/upgrade-0.10.11.md`.
+
 The root installer (`--sudo-gate`) resolves the identity read-only — embedded
 legacy credentials or the stored files — and never writes the agent's runtime
 dir: an operator runs the agent once first so it enrolls, then installs.

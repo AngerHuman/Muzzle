@@ -148,6 +148,24 @@ export interface ServerConfig {
    * fleet that cannot enroll yet; meant to be removed again.
    */
   exclaveLegacyEmbed: boolean;
+  /**
+   * Explicit HTTP-enrollment opt-in (0.10.11 hotfix): when true, built exclave
+   * artifacts embed `MUZZLE_EMBED_ENROLL_ALLOW_HTTP=1` and the binary may
+   * enroll over a plain `http://` Hub baseUrl — the case of production
+   * exclaves whose Hub is HTTP inside an ALREADY-ENCRYPTED private network
+   * (Tailscale/WireGuard, e.g. `http://muzzle`), which the 0.10.10 https-only
+   * enrollment scheme gate disconnected. Default false: enrollment stays
+   * https-only (loopback http excepted), fail-closed.
+   *
+   * SECURITY WARNING: only enable this when the HTTP path is inside an
+   * already-encrypted private network (Tailscale/WireGuard). Never expose
+   * plaintext HTTP to the internet — the enrollment token and the CSR would
+   * travel unencrypted. HTTPS remains the preferred default.
+   *
+   * Env: MUZZLE_ENROLL_ALLOW_HTTP — strict boolean DTO parse (explicit
+   * keywords only; junk warns and fails closed to false).
+   */
+  enrollAllowHttp: boolean;
   seedFilePath?: string;
   seedDemo: boolean;
   /** Interval of the background health + presence sync timer for enabled sources. */
@@ -771,6 +789,47 @@ function flagEnv(raw: string | undefined): boolean {
   return result.ok && result.value.value === "1";
 }
 
+/**
+ * Strict boolean env DTO (0.10.11): only the explicit keywords parse — blank
+ * reads as absent, anything else is junk the caller warns about and fails
+ * closed on. Unlike the boolEnv truthy-set exception, a security opt-in must
+ * not let a typo or a stray value read as enabled. Decorator order is TC39
+ * bottom-up, mirroring algEnvDto.
+ */
+class StrictBooleanEnvDto extends Validator {
+  @IsIn(["1", "true", "yes", "0", "false", "no"], "expected a boolean (1/0, true/false, yes/no)")
+  @Transform((value: never) =>
+    typeof value === "string" ? (value as string).toLowerCase() : value,
+  )
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  @IsOptional()
+  value?: string;
+}
+
+const STRICT_BOOLEAN_TRUTHY = new Set(["1", "true", "yes"]);
+
+/**
+ * Strict boolean env read (0.10.11): the explicit truthy keywords enable,
+ * everything else — absent, blank, an explicit falsy keyword, junk — reads as
+ * false. Junk warns loudly, naming the variable and the raw value. Fail-closed
+ * by construction: a misconfigured security opt-in can never silently enable.
+ */
+function strictBooleanEnv(raw: string | undefined, key: string): boolean {
+  const result = StrictBooleanEnvDto.validate<{ value?: string }>({ value: raw });
+  if (result.ok) {
+    const value = result.value.value;
+    return value !== undefined && STRICT_BOOLEAN_TRUTHY.has(value);
+  }
+  if (raw !== undefined && raw.trim() !== "") {
+    console.warn(
+      `[config] ${key}: ${JSON.stringify(raw)} is not a boolean; failing closed (false).`,
+    );
+  }
+  return false;
+}
+
 /** Whether the given env reads as production (`NODE_ENV=production`). */
 export function isProductionEnv(env: Record<string, string | undefined>): boolean {
   return (env.NODE_ENV ?? "development") === "production";
@@ -1073,6 +1132,21 @@ export function loadConfig(
       "MUZZLE_BROWSER_MAX_SESSIONS",
     );
 
+  // 0.10.11: the explicit HTTP-enrollment opt-in, hoisted so the security
+  // warning below can see the RESOLVED value (override or env) — the same
+  // pattern the insecure-knob production gate uses.
+  const enrollAllowHttp =
+    overrides.enrollAllowHttp ??
+    strictBooleanEnv(env.MUZZLE_ENROLL_ALLOW_HTTP, "MUZZLE_ENROLL_ALLOW_HTTP");
+  if (enrollAllowHttp) {
+    console.warn(
+      "[muzzle-server] WARNING: MUZZLE_ENROLL_ALLOW_HTTP is enabled — built exclave " +
+        "artifacts embed MUZZLE_EMBED_ENROLL_ALLOW_HTTP=1 and may enroll over plain HTTP. " +
+        "Only safe inside an already-encrypted private network (Tailscale/WireGuard); " +
+        "never expose plaintext HTTP to the internet. HTTPS remains the preferred default.",
+    );
+  }
+
   return {
     port: overrides.port ?? portEnv(env.API_PORT, DEFAULT_API_PORT, "API_PORT"),
     host: overrides.host ?? (trimmedEnv(env.MUZZLE_HTTP_HOST) || "127.0.0.1"),
@@ -1169,6 +1243,7 @@ export function loadConfig(
       positiveInt(env.MUZZLE_TLS_CERT_DAYS, DEFAULT_CERT_DAYS, "MUZZLE_TLS_CERT_DAYS"),
     exclaveCertAlg,
     exclaveLegacyEmbed: overrides.exclaveLegacyEmbed ?? boolEnv(env.MUZZLE_EXCLAVE_LEGACY_EMBED),
+    enrollAllowHttp,
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
     sourceSyncMs:
