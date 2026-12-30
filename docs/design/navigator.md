@@ -1163,11 +1163,18 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   such as SVG falling back to direct reads for interface-specific getters,
   frames whose document committed before the init scripts were installed)
   are accepted and documented in native-intrinsics.ts. Unit tests
-  (native-intrinsics.test.ts, reveal-scan.test.ts, editable-content.test.ts)
+  (native-intrinsics.test.ts, reveal-scan.test.ts, editable-content.test.ts,
+  serialized-ops.test.ts)
   prove post-load tampering with JSON.stringify / Object.keys /
   Array.prototype.map / value setters / getComputedStyle no longer blinds
   the assertions, with control runs showing the same tampering blinds the
-  vault-less baseline. Cross-origin frames are
+  vault-less baseline. 0.10.14 (T43): the vault read/call prelude and the
+  challenge detector are no longer copied inline into each op —
+  `withSerializedParts` (navigator/src/serialized-ops.ts) splices their
+  single shared sources into every op's serialized source at module load,
+  so the generated function's `toString()` (what Playwright ships to the
+  page) carries everything inline while the op bodies stay typechecked
+  TypeScript. Cross-origin frames are
   SKIPPED (scan scope), and about:blank/about:srcdoc frames are scanned
   only when a no-argument SOP probe proves they INHERIT the parent origin
   — a sandboxed one has an opaque origin and is excluded. A truncated or

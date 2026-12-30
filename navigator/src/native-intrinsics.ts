@@ -91,9 +91,11 @@
  * SELF-CONTAINED BY CONTRACT: Playwright serializes this function's source
  * and runs it inside the page, so it may reference ONLY globalThis — no
  * module-scope runtime values, no imports, no closures. The vault key and
- * every entry name are INLINE LITERALs duplicated in the ops (they cannot
- * reference this module's bindings); native-intrinsics.test.ts drift-guards
- * that every key an op uses appears in this source and vice versa.
+ * every entry name are inline literals here; the ops read the vault through
+ * the shared prelude source in serialized-ops.ts (0.10.14 T43), which
+ * withSerializedParts splices into every op — native-intrinsics.test.ts
+ * drift-guards that every key an op uses appears in this source and vice
+ * versa.
  */
 
 /**
@@ -105,9 +107,10 @@
  *
  * Exported for the unit tests. The serialized in-page functions CANNOT
  * reference this binding (Playwright serializes only the function source),
- * so the init script and every op carry the key as an inline literal — keep
- * all of them in sync (the drift-guard test in native-intrinsics.test.ts
- * catches drift).
+ * so the init script carries the key as an inline literal and the shared
+ * op prelude in serialized-ops.ts carries the same literal — the
+ * drift-guard test in native-intrinsics.test.ts checks every generated op
+ * source against this constant.
  */
 export const NATIVE_INTRINSICS_KEY = "__muzzle_native_intrinsics__";
 

@@ -115,7 +115,38 @@
  * out-of-realm evaluation is NOT achievable over Juggler; the residual
  * threat model is documented in native-intrinsics.ts and
  * docs/design/navigator.md.
+ *
+ * 0.10.14 T43 (DRY-19, DRY-20): the vault prelude and the challenge
+ * detector are no longer copied inline into these ops — withSerializedParts
+ * (serialized-ops.ts) splices their single shared sources into each op's
+ * serialized source, so the copies cannot drift.
  */
+
+import { CHALLENGE_DETECTOR_SOURCE, withSerializedParts } from "./serialized-ops";
+
+/**
+ * Ambient bindings for the shared serialized-op sources (serialized-ops.ts,
+ * 0.10.14 T43 / DRY-19, DRY-20): withSerializedParts splices the vault
+ * prelude — and, for snapshotPrepOp, the challenge detector — into each
+ * op's serialized source, so these names resolve inside the generated
+ * function, in the page exactly as in the tests. Declared only (erased at
+ * runtime); the raw bodies below are never called, only the generated
+ * exports are.
+ */
+declare const g: Record<string, unknown>;
+declare const vault: Record<string, unknown> | undefined;
+declare function vget(key: string, obj: unknown, prop: string): unknown;
+declare function vcall(
+  key: string,
+  thisArg: unknown,
+  args: unknown[],
+  fallback: () => unknown,
+): unknown;
+declare function vset(key: string, obj: unknown, value: unknown, fallback: () => void): void;
+declare function strOf(v: unknown): string;
+declare function lower(s: string): string;
+declare function trimStr(s: string): string;
+declare function detectChallengeKind(): string | null;
 
 export type EditableContentOp =
   | "clear"
@@ -205,10 +236,11 @@ export interface EditableStash {
 /**
  * 0.9.21: the fused pre-capture op. Merges what used to be three separate
  * IPC rounds into ONE self-contained frame.evaluate per frame:
- * - challenge detection (the detectChallengeInPage logic from challenge.ts,
- *   duplicated inline because Playwright serializes this function standalone
- *   — editable-content.test.ts runs BOTH functions over the same fixture
- *   matrix and asserts identical kinds, keeping the copies in sync);
+ * - challenge detection (the shared detector from serialized-ops.ts —
+ *   CHALLENGE_DETECTOR_SOURCE, spliced into this op by withSerializedParts,
+ *   0.10.14 T43 — the same source detectChallengeInPage in challenge.ts
+ *   runs; editable-content.test.ts runs BOTH ops over the same fixture
+ *   matrix and asserts identical kinds);
  * - the main-frame aria-capture root selector ("body" / ":root", the
  *   snapshotRootSelector logic from sessions.ts);
  * - the phase-1 editable-content op (clear / hide) with one addition: it
@@ -227,7 +259,9 @@ export interface EditableStash {
  *   phase-4 restore entirely (0 IPC).
  *
  * SELF-CONTAINED BY CONTRACT — same rule as editableContentOp: only the
- * parameter and globalThis may be referenced. Keep every helper inline.
+ * parameter and globalThis may be referenced. The vault prelude and the
+ * challenge detector are spliced in from serialized-ops.ts (0.10.14 T43);
+ * the body below references them through ambient declares.
  */
 export interface SnapshotPrepRequest {
   /** Discriminator (always "prep") — distinguishes this request from an EditableContentRequest in per-frame hooks and tests. */
@@ -266,76 +300,7 @@ interface PrepDomDocument extends EditableDomDocument {
   querySelectorAll?: (selector: string) => ArrayLike<unknown>;
 }
 
-export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult {
-  const g = globalThis as unknown as Record<string, unknown>;
-
-  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
-  // function contract; keep in sync with native-intrinsics.ts, drift-guarded
-  // by native-intrinsics.test.ts). Vault entries are captured at
-  // document-start, before any page script; reads and calls go through the
-  // captured natives via the captured Reflect.apply (a direct call that
-  // Function.prototype.call tampering cannot intercept). Absent entries — or
-  // captured natives that throw because the receiver is not a genuine
-  // instance of the captured interface (SVG/namespaced nodes, shadow roots
-  // for Element-captured methods) — fall back to the direct access, the
-  // 0.10.4 T19a baseline. See native-intrinsics.ts for the threat model.
-  const vault = (() => {
-    const v = g.__muzzle_native_intrinsics__;
-    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
-  })();
-  const vaultApply = vault?.reflectApply as
-    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
-    | undefined;
-  const vget = (key: string, obj: unknown, prop: string): unknown => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        return vaultApply(fn, obj, []);
-      } catch {
-        // Not a genuine instance of the captured interface — baseline read.
-      }
-    }
-    return (obj as Record<string, unknown> | null | undefined)?.[prop];
-  };
-  const vcall = (
-    key: string,
-    thisArg: unknown,
-    args: unknown[],
-    fallback: () => unknown,
-  ): unknown => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        return vaultApply(fn, thisArg, args);
-      } catch {
-        // Not a genuine instance of the captured interface — baseline call.
-      }
-    }
-    return fallback();
-  };
-  const vset = (key: string, obj: unknown, value: unknown, fallback: () => void): void => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        vaultApply(fn, obj, [value]);
-        return;
-      } catch {
-        // Not a genuine instance of the captured interface — baseline write.
-      }
-    }
-    fallback();
-  };
-  // String helpers over the captured String.prototype methods — page JS can
-  // replace those prototypes after load; the vault path cannot be blinded.
-  const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
-  const lower = (s: string): string =>
-    vcall("strToLowerCase", s, [], () => s.toLowerCase()) as string;
-  const includesStr = (haystack: string, needle: string): boolean =>
-    vcall("strIncludes", haystack, [needle], () => haystack.includes(needle)) as boolean;
-  const sliceStr = (s: string, start: number, end: number): string =>
-    vcall("strSlice", s, [start, end], () => s.slice(start, end)) as string;
-  const trimStr = (s: string): string => vcall("strTrim", s, [], () => s.trim()) as string;
-
+const snapshotPrepOpBody = (request: SnapshotPrepRequest): SnapshotPrepResult => {
   const doc = g.document as PrepDomDocument | undefined;
   if (doc === undefined || vget("childNodesGet", doc, "childNodes") === undefined) {
     // Detached frame / no document — fail closed like the phase-1 op; the
@@ -353,122 +318,13 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   };
 
   // --- 1. Challenge detection FIRST (real innerText, before any mutation).
-  // Mirror of detectChallengeInPage (challenge.ts) — see the parity test in
-  // editable-content.test.ts that keeps the two copies in sync. Only the
-  // matched kind crosses into the navigator process, never page text.
-  // 0.10.9 T19b: every read below goes through the vault prelude, so page JS
-  // that tampered with String.prototype, the Document methods or the title /
-  // body / innerText getters after load cannot blind the detection.
-  let challengeKind: string | null = null;
-  {
-    const title = lower(strOf(vget("titleGet", doc, "title")));
-    let fullText = "";
-    try {
-      // innerText (rendered, visible text) is deliberate: challenge markers
-      // must match what the user sees, not hidden DOM text. (The read goes
-      // through the vault prelude, so no useDomNodeTextContent suppression
-      // is needed on this line.)
-      const body = vget("bodyGet", doc, "body") as { innerText?: string } | null | undefined;
-      fullText = body != null ? strOf(vget("innerTextGet", body, "innerText")) : "";
-    } catch {
-      fullText = "";
-    }
-    const text = lower(sliceStr(fullText, 0, 4096));
-
-    if (includesStr(title, "just a moment") || includesStr(title, "attention required")) {
-      challengeKind = "cloudflare";
-    } else {
-      const WALL_TEXT_MAX_CHARS = 2000;
-      let interactive = false;
-      try {
-        const found = vcall(
-          "docQuerySelector",
-          doc,
-          ["input, button, select, textarea, form, [role=checkbox], [role=button]"],
-          () =>
-            typeof doc.querySelector === "function"
-              ? doc.querySelector(
-                  "input, button, select, textarea, form, [role=checkbox], [role=button]",
-                )
-              : null,
-        );
-        interactive = found != null;
-      } catch {
-        interactive = false;
-      }
-      const wallShaped = fullText.length <= WALL_TEXT_MAX_CHARS && interactive;
-
-      if (wallShaped) {
-        const vendorNeedles: Array<[string, string]> = [
-          ["cloudflare", "challenges.cloudflare.com"],
-          ["cloudflare", "turnstile/v0"],
-          ["generic", "hcaptcha.com"],
-          ["generic", "recaptcha/api.js"],
-          ["generic", "google.com/recaptcha"],
-          ["generic", "captcha-delivery.com"],
-          ["generic", "datadome"],
-        ];
-        let nodes: ArrayLike<unknown>;
-        try {
-          nodes = vcall("docQuerySelectorAll", doc, ["script[src], link[href]"], () =>
-            typeof doc.querySelectorAll === "function"
-              ? doc.querySelectorAll("script[src], link[href]")
-              : [],
-          ) as ArrayLike<unknown>;
-        } catch {
-          nodes = [];
-        }
-        // Indexed loops only — for..of and array destructuring use the Array
-        // iterator protocol, which page JS can override after load.
-        for (let i = 0; i < nodes.length && challengeKind === null; i++) {
-          const node = nodes[i] as { src?: unknown; href?: unknown };
-          // Captured IDL getters; a captured getter throws for the wrong
-          // interface (a link has no script src), which vget maps to the
-          // direct-read baseline for that node.
-          const url = lower(
-            `${strOf(vget("scriptSrcGet", node, "src"))} ${strOf(vget("linkHrefGet", node, "href"))}`,
-          );
-          for (let n = 0; n < vendorNeedles.length; n++) {
-            const pair = vendorNeedles[n] as [string, string];
-            if (includesStr(url, pair[1])) {
-              challengeKind = pair[0];
-              break;
-            }
-          }
-        }
-      }
-
-      if (challengeKind === null && wallShaped) {
-        // Marker table: [kind, needle], lowercase needles over lowercased
-        // haystacks; first match wins within a frame. The Anubis
-        // Russian-locale markers stay \u escapes (Latin-only repo text).
-        const markers: Array<[string, string]> = [
-          ["cloudflare", "verify you are human"],
-          ["cloudflare", "verify that you are human"],
-          ["anubis", "making sure you're not a bot"],
-          [
-            "anubis",
-            "\u043f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u043c, \u0447\u0442\u043e \u0432\u044b \u043d\u0435 \u0431\u043e\u0442",
-          ],
-          [
-            "anubis",
-            "\u0434\u043e\u0441\u0442\u0443\u043f \u0437\u0430\u043f\u0440\u0435\u0449\u0451\u043d",
-          ],
-          ["generic", "checking your browser"],
-          ["generic", "confirm you are human"],
-          ["generic", "are you a robot"],
-          ["generic", "complete the security check"],
-        ];
-        for (let m = 0; m < markers.length; m++) {
-          const pair = markers[m] as [string, string];
-          if (includesStr(title, pair[1]) || includesStr(text, pair[1])) {
-            challengeKind = pair[0];
-            break;
-          }
-        }
-      }
-    }
-  }
+  // The shared detector (CHALLENGE_DETECTOR_SOURCE in serialized-ops.ts,
+  // spliced into this op by withSerializedParts) owns the title markers,
+  // wall-shape heuristic, vendor signals and marker table — the same source
+  // detectChallengeInPage (challenge.ts) runs, so the two cannot drift; the
+  // parity matrix in editable-content.test.ts keeps proving they agree.
+  // Only the matched kind crosses into the navigator process, never page text.
+  const challengeKind = detectChallengeKind();
 
   // --- 2. Root selector (main frame only): "body" for HTML documents with a
   // body, ":root" for non-HTML/bodiless documents (raw SVG/XML) — the
@@ -642,7 +498,17 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
     }
   }
   return withStash({ ...base, cleared: chosen.length, stashed: true });
-}
+};
+
+/**
+ * The generated fused pre-capture op: the body above plus the shared vault
+ * prelude and challenge detector spliced in from serialized-ops.ts
+ * (0.10.14 T43). Playwright serializes this function's source, so the
+ * generated source carries everything inline; the raw body is never called.
+ */
+export const snapshotPrepOp = withSerializedParts(snapshotPrepOpBody, "snapshotPrepOp", [
+  CHALLENGE_DETECTOR_SOURCE,
+]) as (request: SnapshotPrepRequest) => SnapshotPrepResult;
 
 /**
  * The in-page half of the editable-content handling, executed via
@@ -655,69 +521,14 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
  * helper inline below.
  *
  * 0.10.9 T19b: all assertion-critical reads go through the native-intrinsics
- * vault prelude below (captured document-start natives; direct-read
- * fallback when absent) — see native-intrinsics.ts for the threat model.
+ * vault prelude (captured document-start natives; direct-read fallback when
+ * absent), spliced in from serialized-ops.ts by withSerializedParts
+ * (0.10.14 T43) — see native-intrinsics.ts for the threat model.
  *
  * Unit tests call this function directly in Bun against a fake
  * globalThis.document (see editable-content.test.ts).
  */
-export function editableContentOp(request: EditableContentRequest): EditableContentResult {
-  const g = globalThis as unknown as Record<string, unknown>;
-
-  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
-  // function contract; keep in sync with native-intrinsics.ts and the
-  // snapshotPrepOp copy, drift-guarded by native-intrinsics.test.ts).
-  const vault = (() => {
-    const v = g.__muzzle_native_intrinsics__;
-    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
-  })();
-  const vaultApply = vault?.reflectApply as
-    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
-    | undefined;
-  const vget = (key: string, obj: unknown, prop: string): unknown => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        return vaultApply(fn, obj, []);
-      } catch {
-        // Not a genuine instance of the captured interface — baseline read.
-      }
-    }
-    return (obj as Record<string, unknown> | null | undefined)?.[prop];
-  };
-  const vcall = (
-    key: string,
-    thisArg: unknown,
-    args: unknown[],
-    fallback: () => unknown,
-  ): unknown => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        return vaultApply(fn, thisArg, args);
-      } catch {
-        // Not a genuine instance of the captured interface — baseline call.
-      }
-    }
-    return fallback();
-  };
-  const vset = (key: string, obj: unknown, value: unknown, fallback: () => void): void => {
-    const fn = vault?.[key];
-    if (typeof fn === "function" && typeof vaultApply === "function") {
-      try {
-        vaultApply(fn, obj, [value]);
-        return;
-      } catch {
-        // Not a genuine instance of the captured interface — baseline write.
-      }
-    }
-    fallback();
-  };
-  const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
-  const lower = (s: string): string =>
-    vcall("strToLowerCase", s, [], () => s.toLowerCase()) as string;
-  const trimStr = (s: string): string => vcall("strTrim", s, [], () => s.trim()) as string;
-
+const editableContentOpBody = (request: EditableContentRequest): EditableContentResult => {
   const doc = g.document as EditableDomDocument | undefined;
   const op = request.op;
 
@@ -1017,4 +828,15 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   }
 
   return withStash({ cleared: chosen.length });
-}
+};
+
+/**
+ * The generated editable-content op: the body above plus the shared vault
+ * prelude spliced in from serialized-ops.ts (0.10.14 T43). Playwright
+ * serializes this function's source, so the generated source carries
+ * everything inline; the raw body is never called.
+ */
+export const editableContentOp = withSerializedParts(
+  editableContentOpBody,
+  "editableContentOp",
+) as (request: EditableContentRequest) => EditableContentResult;
