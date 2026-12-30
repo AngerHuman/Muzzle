@@ -18,7 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isRecord } from "@muzzle/protocol/guards";
 import { opClientDeadlineMs } from "@muzzle/protocol/op-deadlines";
-import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
+import { createCsr, TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import {
   Attest,
   Bye,
@@ -80,12 +80,43 @@ export async function mintExclave(name = "browser-e2e-driver"): Promise<ExclaveC
   const download = await hubApi(`/api/exclaves/${body.exclave.id}/download`);
   if (download.status !== 200) throw new Error(`exclave download failed: ${download.status}`);
   const artifact = (await download.json()) as {
-    runtime: { clientCert: string; clientKey: string; serverCert: string; exclaveTcpPort: number };
+    runtime: {
+      clientCert?: string;
+      clientKey?: string;
+      enrollToken?: string;
+      serverCert: string;
+      exclaveTcpPort: number;
+    };
   };
+  let clientCert = artifact.runtime.clientCert;
+  let clientKey = artifact.runtime.clientKey;
+  if (clientCert === undefined || clientKey === undefined) {
+    // 0.10.10 T24b: the default mock artifact carries no client key — only an
+    // enrollment token. Enroll a freshly generated keypair through the real
+    // enrollment endpoint, exactly like the compiled binary does at first run.
+    if (artifact.runtime.enrollToken === undefined) {
+      throw new Error("mock artifact carries neither client credentials nor an enrollment token");
+    }
+    const csr = createCsr({ cn: body.exclave.id, algorithm: "ml-dsa-65" });
+    const enroll = await fetch(`${HUB}/api/exclaves/${body.exclave.id}/enroll`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${artifact.runtime.enrollToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ csr: csr.csrPem }),
+    });
+    if (enroll.status !== 200) {
+      throw new Error(`exclave enrollment failed: ${enroll.status} ${await enroll.text()}`);
+    }
+    const issued = (await enroll.json()) as { certificate: string };
+    clientCert = issued.certificate;
+    clientKey = csr.keyPem;
+  }
   return {
     exclaveId: body.exclave.id,
-    clientCert: artifact.runtime.clientCert,
-    clientKey: artifact.runtime.clientKey,
+    clientCert,
+    clientKey,
     serverCert: artifact.runtime.serverCert,
     tcpPort: HUB_TCP_PORT,
   };

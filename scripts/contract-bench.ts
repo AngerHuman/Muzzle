@@ -22,6 +22,7 @@ import { basename, join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol/vocabulary";
 import {
   type BunTlsOptionsWithSigalgs,
+  createCsr,
   TLS_SIGALGS_WITH_MLDSA,
   tlsSigalgsForCerts,
 } from "@muzzle/protocol/x509";
@@ -591,19 +592,40 @@ async function buildMockExclave(name: string): Promise<BuiltExclave> {
         exclaveTcpPort?: number;
         clientCert?: string;
         clientKey?: string;
+        enrollToken?: string;
         serverCert?: string;
       };
     };
-    if (
-      artifact.runtime?.clientCert &&
-      artifact.runtime?.clientKey &&
-      artifact.runtime?.serverCert
-    ) {
+    const runtime = artifact.runtime;
+    if (runtime?.clientCert && runtime?.clientKey && runtime?.serverCert) {
       credsByExclaveId.set(payload.exclave.id, {
-        clientCert: artifact.runtime.clientCert,
-        clientKey: artifact.runtime.clientKey,
-        serverCert: artifact.runtime.serverCert,
-        tcpPort: artifact.runtime.exclaveTcpPort || args.port + 1,
+        clientCert: runtime.clientCert,
+        clientKey: runtime.clientKey,
+        serverCert: runtime.serverCert,
+        tcpPort: runtime.exclaveTcpPort || args.port + 1,
+      });
+    } else if (runtime?.enrollToken && runtime?.serverCert) {
+      // 0.10.10 T24b: the default mock artifact carries no client key — only an
+      // enrollment token. Enroll a fresh keypair through the real endpoint,
+      // exactly like the compiled binary does at first run.
+      const csr = createCsr({ cn: payload.exclave.id, algorithm: "ml-dsa-65" });
+      const enroll = await fetch(`${base}/api/exclaves/${payload.exclave.id}/enroll`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${runtime.enrollToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ csr: csr.csrPem }),
+      });
+      if (enroll.status !== 200) {
+        throw new Error(`enrollment failed: ${enroll.status} ${await enroll.text()}`);
+      }
+      const issued = (await enroll.json()) as { certificate: string };
+      credsByExclaveId.set(payload.exclave.id, {
+        clientCert: issued.certificate,
+        clientKey: csr.keyPem,
+        serverCert: runtime.serverCert,
+        tcpPort: runtime.exclaveTcpPort || args.port + 1,
       });
     }
   } catch {

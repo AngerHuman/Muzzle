@@ -17,6 +17,8 @@ import {
   Max,
   Min,
   Trim,
+  ValidateBy,
+  type ValidationArguments,
   Validator,
   type ValidatorClass,
 } from "@muzzle/validator";
@@ -42,10 +44,26 @@ export interface Config {
   exclaveId: string;
   /** Exclave mTLS TCP port (muzzle-tcp-v2). */
   tcpPort: number;
-  /** Self-signed client certificate (PEM), embedded at build time. */
-  clientCert: string;
-  /** Private key (PEM) matching `clientCert`, embedded at build time. */
-  clientKey: string;
+  /**
+   * Legacy embedded mTLS identity (pre-0.10.10 provisioning): the self-signed
+   * client certificate (PEM), embedded at build time (`MUZZLE_EMBED_CLIENT_CERT`).
+   * OPTIONAL since 0.10.10: enrollment-era binaries carry no private key and
+   * enroll their own keypair at first run (see `channel/enroll.ts`), so both
+   * `clientCert` and `clientKey` may be absent — exactly one present is a
+   * config error. When present, this identity wins over any stored or
+   * enrolled one.
+   */
+  clientCert?: string;
+  /** Private key (PEM) matching `clientCert`; same legacy-embed semantics. */
+  clientKey?: string;
+  /**
+   * 0.10.10 enrollment credential (`MUZZLE_EMBED_ENROLL_TOKEN`): the Bearer
+   * token the binary presents to `POST /api/exclaves/:id/enroll` to get a
+   * client certificate for its own freshly generated keypair at first run.
+   * A secret — never logged. Absent on legacy-embed builds; required only
+   * when no embedded or stored identity exists.
+   */
+  enrollToken?: string;
   /** Primary server TLS certificate (PEM), pinned as a trust anchor. */
   serverCert: string;
   /** All trusted server certs (PEM); any fingerprint256 match is accepted (rotation: [current, next]). */
@@ -76,6 +94,7 @@ export interface ConfigInput {
   tcpPort?: number;
   clientCert?: string;
   clientKey?: string;
+  enrollToken?: string;
   serverCert?: string;
   serverCerts?: string[];
   execdSocketPath?: string;
@@ -153,8 +172,10 @@ export function trafficTagCapabilityFromEnv(env: NodeJS.ProcessEnv = process.env
 // inlines those. The assembled candidate is what goes through the DTO.
 
 const BASE_URL_MESSAGE = "BASE_URL is required";
-const MTLS_MESSAGE =
-  "Incomplete mTLS credentials: CLIENT_CERT, CLIENT_KEY and SERVER_CERT are all required";
+const SERVER_CERT_MESSAGE = "SERVER_CERT is required";
+const LEGACY_MTLS_MESSAGE =
+  "Incomplete legacy mTLS credentials: CLIENT_CERT and CLIENT_KEY must be set together";
+const ENROLL_TOKEN_MESSAGE = "ENROLL_TOKEN must be a string";
 
 /** `BASE_URL`: present and non-empty (no trim — a padded URL is kept verbatim). */
 class BaseUrlDto extends Validator {
@@ -176,19 +197,46 @@ class TcpPortDto extends Validator {
   value: number;
 }
 
-/** The three mTLS credentials must all be present, non-empty strings. */
-class MtlsCredentialsDto extends Validator {
-  @IsNotEmpty(MTLS_MESSAGE)
-  @IsString(MTLS_MESSAGE)
-  clientCert: string;
+/** `undefined`, `null` or `""` mean "not set" — the same rule `@IsBlankAsAbsent` applies. */
+function isPresent(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== "";
+}
 
-  @IsNotEmpty(MTLS_MESSAGE)
-  @IsString(MTLS_MESSAGE)
-  clientKey: string;
+/**
+ * The legacy mTLS identity pair and the server pin. Since 0.10.10 the client
+ * cert/key are OPTIONAL (enrollment-era binaries carry no private key): both
+ * non-empty or both absent is valid, exactly one present is not. The pair
+ * rule is a cross-field check, so it rides `@ValidateBy` on `clientKey`
+ * (declared closest to the field, so it runs BEFORE `@IsBlankAsAbsent` can
+ * stop the chain on a blank value) and reads the raw sibling from
+ * `args.object`. `serverCert` stays REQUIRED — the pin is the trust anchor
+ * every identity mode needs.
+ */
+class LegacyIdentityDto extends Validator {
+  @IsString(LEGACY_MTLS_MESSAGE)
+  @IsBlankAsAbsent()
+  @ValidateBy({
+    name: "legacyIdentityPair",
+    validator: (value: unknown, args: ValidationArguments) =>
+      isPresent((args.object as Record<string, unknown>).clientCert) === isPresent(value),
+    defaultMessage: LEGACY_MTLS_MESSAGE,
+  })
+  clientKey?: string;
 
-  @IsNotEmpty(MTLS_MESSAGE)
-  @IsString(MTLS_MESSAGE)
+  @IsString(LEGACY_MTLS_MESSAGE)
+  @IsBlankAsAbsent()
+  clientCert?: string;
+
+  @IsNotEmpty(SERVER_CERT_MESSAGE)
+  @IsString(SERVER_CERT_MESSAGE)
   serverCert: string;
+}
+
+/** The 0.10.10 enrollment token: an optional string, blank reads as absent. */
+class EnrollTokenDto extends Validator {
+  @IsString(ENROLL_TOKEN_MESSAGE)
+  @IsBlankAsAbsent()
+  value?: string;
 }
 
 /** Trimmed optional string: blank reads as absent, so the caller applies the default. */
@@ -252,6 +300,14 @@ export function getConfig(input: ConfigInput = {}): Config {
     input.clientCert ?? process.env.MUZZLE_EMBED_CLIENT_CERT ?? process.env.CLIENT_CERT;
   const clientKey =
     input.clientKey ?? process.env.MUZZLE_EMBED_CLIENT_KEY ?? process.env.CLIENT_KEY;
+  // 0.10.10: the enrollment credential. Same literal-member-expression rule
+  // as the other embedded values — build.sh inlines `MUZZLE_EMBED_*` via
+  // `--env="MUZZLE_EMBED_*"`, so the reads must stay literal.
+  const enrollToken =
+    input.enrollToken ??
+    process.env.MUZZLE_EMBED_ENROLL_TOKEN ??
+    process.env.MUZZLE_ENROLL_TOKEN ??
+    process.env.ENROLL_TOKEN;
   const pinsEnv = inspectServerCertsEnv(
     process.env.MUZZLE_EMBED_SERVER_CERTS ?? process.env.SERVER_CERTS,
   );
@@ -269,10 +325,15 @@ export function getConfig(input: ConfigInput = {}): Config {
     process.env.SERVER_CERT ??
     serverCertsInput?.[0];
 
-  const mtlsResult = MtlsCredentialsDto.validate({ clientCert, clientKey, serverCert });
-  if (!mtlsResult.ok) throwFirstIssue(mtlsResult);
-  // The validated values are narrowed to non-empty strings from here on.
-  const creds = mtlsResult.value;
+  const identityResult = LegacyIdentityDto.validate({ clientCert, clientKey, serverCert });
+  if (!identityResult.ok) throwFirstIssue(identityResult);
+  // serverCert is narrowed to a non-empty string; clientCert/clientKey stay
+  // optional (both present, or both absent since 0.10.10).
+  const creds = identityResult.value;
+
+  const enrollTokenResult = EnrollTokenDto.validate({ value: enrollToken });
+  if (!enrollTokenResult.ok) throwFirstIssue(enrollTokenResult);
+  const validatedEnrollToken = enrollTokenResult.value.value;
 
   // With both set, the single pin stays authoritative as `serverCert` and is always trusted too.
   const serverCerts =
@@ -327,6 +388,7 @@ export function getConfig(input: ConfigInput = {}): Config {
     tcpPort,
     clientCert: creds.clientCert,
     clientKey: creds.clientKey,
+    enrollToken: validatedEnrollToken,
     serverCert: creds.serverCert,
     serverCerts,
     execdSocketPath,

@@ -44,24 +44,31 @@ export async function createExclaveCredentials(
   target: BuildTarget,
   algorithm: SelfSignedCertAlgorithm = DEFAULT_CERT_ALG,
   days: number = DEFAULT_CERT_DAYS,
+  legacyEmbed = false,
 ): Promise<ExclaveCredentials> {
   const token = `ex_live_${randomHex(24)}`;
   const tokenPrefix = token.slice(-8);
   const id = `ex_${randomHex(4)}`;
-  // mTLS identity: self-signed client cert per exclave (algorithm + days from
-  // config). Only the fingerprint is stored server-side; the key is embedded in
-  // the built binary and never leaves this process otherwise.
-  const client = generateSelfSignedCert({ cn: id, days, algorithm });
-
-  return {
+  const base = {
     id,
     token,
     tokenHash: await sha256Hex(token),
     tokenPrefix,
+    fileName: artifactFileName(name, tokenPrefix, target),
+  };
+  // 0.10.10 T24b: the enrollment token above is the artifact's only secret by
+  // default — the binary generates its own keypair at first run and enrolls
+  // through POST /api/exclaves/:id/enroll, so no private key is ever embedded.
+  // Legacy embed (config.exclaveLegacyEmbed) keeps the pre-0.10.10 behavior:
+  // a self-signed client cert minted here, key embedded in the binary, only
+  // the fingerprint stored server-side.
+  if (!legacyEmbed) return base;
+  const client = generateSelfSignedCert({ cn: id, days, algorithm });
+  return {
+    ...base,
     clientCert: client.certPem,
     clientKey: client.keyPem,
     certFingerprint: client.fingerprint,
-    fileName: artifactFileName(name, tokenPrefix, target),
   };
 }
 
@@ -233,13 +240,16 @@ export {
   getExclaveRow,
   getExclaveRowByCertFingerprint,
   getExclaveRowByName,
+  getExclaveRowByTokenHash,
   incrementDownloads,
   insertExclave,
   listExclaveRows,
   promoteNextCertFingerprint,
   recordConflict,
+  recordEnrolledIdentity,
   resolveExclaveByCertFingerprint,
   revokeExclave,
+  rotateEnrollmentToken,
   setArtifactSha256,
   swapArtifactRelease,
   touchExclaveSeen,

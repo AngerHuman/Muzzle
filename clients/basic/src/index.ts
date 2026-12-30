@@ -4,6 +4,7 @@ import { OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
 import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS } from "@muzzle/tunnel";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
+import { resolveClientIdentity } from "./channel/enroll";
 import { type Config, getConfig, trafficTagCapabilityFromEnv } from "./config";
 import { EgressIdentityWorker, egressIdentityModeFromEnv } from "./egress/egress-identity";
 import { egressOptionsFromEnv } from "./egress/manager";
@@ -184,9 +185,15 @@ function recoverFromActivation(
   }
 }
 
-function getState() {
+async function getState(): Promise<State> {
   if (!state) {
     const config = getConfig();
+    // 0.10.10: the mTLS identity is resolved before the session exists —
+    // embedded legacy credentials, a stored enrollment from a previous run,
+    // or a fresh CSR enrollment against the Hub (channel/enroll.ts). The
+    // resolved identity — not the raw config fields — is what the session
+    // dials with.
+    const identity = await resolveClientIdentity(config, { log });
     // The execd client is a pure UDS façade (one short-lived connection per
     // call, no timers), so it needs no home in `State`: it lives as long as
     // the tools that hold it.
@@ -220,8 +227,8 @@ function getState() {
     const session = createExclaveSession({
       baseUrl: config.baseUrl,
       tcpPort: config.tcpPort,
-      clientCert: config.clientCert,
-      clientKey: config.clientKey,
+      clientCert: identity.clientCert,
+      clientKey: identity.clientKey,
       serverCert: config.serverCert,
       serverCerts: config.serverCerts,
       // Explicit kernel fallback, aligned with the Hub defaults: until the
@@ -349,8 +356,15 @@ function getState() {
 }
 
 // Bootstrap: the WS session connects (and retries) in the background while
-// stdio stays free to answer initialize/tools immediately.
-const { api, config, session, tools, updater, runtime, egressIdentity } = getState();
+// stdio stays free to answer initialize/tools immediately. A startup failure
+// (unreadable config, identity resolution or enrollment) is fatal and must be
+// diagnosable: log the message and exit non-zero rather than limp on with no
+// session — the gateway restarts the binary and the error stays in the log.
+const boot = await getState().catch((error: unknown) => {
+  log(`startup failed: ${messageOf(error)}`);
+  process.exit(1);
+});
+const { api, config, session, tools, updater, runtime, egressIdentity } = boot;
 const handler: McpHandler = createMcpHandler({
   tools,
   log,

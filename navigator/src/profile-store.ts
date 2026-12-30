@@ -900,7 +900,10 @@ export class ProfileStore {
           this.failNextCommitSwapWith = null;
           throw seam;
         }
-        fs.writeFileSync(path.join(newDir, "meta.json"), metaJson);
+        // 0.10.10 T9b: explicit mode — the meta write must not depend on the
+        // process umask (mechanical invariant gate). Profile metadata is
+        // owner-only like the profile directory itself (0700 below).
+        fs.writeFileSync(path.join(newDir, "meta.json"), metaJson, { mode: 0o600 });
         fs.chmodSync(newDir, 0o700);
 
         // Atomic swap: move the old saved profile aside, rename the new one into

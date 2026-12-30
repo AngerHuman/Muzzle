@@ -7,7 +7,7 @@ import type { ServerConfig } from "../../core/config";
 import { isSqliteConstraintError } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
-import { empty, errorJson, json } from "../../core/http/response";
+import { attachment, empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { policyEpoch } from "../../core/policy-epoch";
 import type { ServerCertificate } from "../../core/tls";
@@ -15,6 +15,7 @@ import { PRODUCT_VERSION } from "../../core/version";
 import { type Auth, withAdmin } from "../auth";
 import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
+import { enrollExclaveCertificate } from "./enrollment";
 import {
   createExclaveCredentials,
   deleteExclaveRow,
@@ -29,7 +30,6 @@ import {
   toExclaveRecord,
 } from "./service";
 import type { BuildExclaveResponse, ExclaveRecord, PresenceSource } from "./types";
-import { SHA256_HEX_LENGTH, SHA256_HEX_RE } from "./types";
 import {
   type ExclaveUpdateDeps,
   releaseInfo,
@@ -37,7 +37,7 @@ import {
   updateAllExclaves,
   updateExclave,
 } from "./update";
-import { validateBuildInput } from "./validation";
+import { RotationStatusQueryDto, validateBuildInput } from "./validation";
 
 /** The parts of the WS hub the exclaves feature is allowed to use. */
 export interface ExclaveRuntime extends PresenceSource {
@@ -109,10 +109,13 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
       // binaries. With it, safeToRotate requires every exclave to be both fresh
       // AND attested to run a binary carrying that pin set — liveness alone
       // cannot prove the fleet was upgraded (docs/cert-rotation.md).
-      const expectPinsHash = ctx.url.searchParams.get("pinsHash");
-      if (expectPinsHash !== null && !SHA256_HEX_RE.test(expectPinsHash)) {
-        return errorJson(`pinsHash must be a sha256 hex digest (${SHA256_HEX_LENGTH} chars)`, 400);
+      const query = RotationStatusQueryDto.validate({
+        pinsHash: ctx.url.searchParams.get("pinsHash") ?? undefined,
+      });
+      if (!query.ok) {
+        return errorJson(query.issues[0]?.message ?? "Invalid pinsHash.", 400);
       }
+      const expectPinsHash = query.value.pinsHash ?? null;
       const now = Date.now();
       const windowMs = deps.config.rotationWindowMs;
       const exclaves = listExclaveRows(deps.db)
@@ -219,6 +222,39 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
     GET: withAdmin(deps.auth, (_req, ctx) => downloadExclave(decodeParam(ctx.params.id), deps)),
   });
 
+  // CSR enrollment (0.10.10 T24b): the binary generates its own keypair and
+  // sends a CSR here, authenticated with the enrollment token embedded in the
+  // artifact. Deliberately NOT withAdmin: the token is the credential, it
+  // rides only the Authorization header (never a URL), and attempts budget in
+  // the dedicated exclave_enroll domain — gated here before the credential
+  // check (review follow-up, matching the execd download route pattern) and
+  // re-checked read-only inside the service before the token is verified.
+  router.add("/api/exclaves/:id/enroll", {
+    POST: async (req, ctx) => {
+      const retryAfter = deps.auth.rateLimit(ctx.ip, "exclave_enroll");
+      if (retryAfter !== undefined) {
+        return errorJson("Too many enrollment attempts. Try again in a minute.", 429, {
+          "retry-after": String(retryAfter),
+        });
+      }
+      const token = readBearerToken(req);
+      if (token === null) {
+        return errorJson("A Bearer enrollment token is required.", 401);
+      }
+      const body = await readJsonObject(req);
+      const result = await enrollExclaveCertificate(
+        {
+          config: deps.config,
+          db: deps.db,
+          auth: deps.auth,
+          serverCertificate: deps.serverCertificate,
+        },
+        { exclaveId: decodeParam(ctx.params.id), token, body, ip: ctx.ip },
+      );
+      return json(result);
+    },
+  });
+
   router.add("/api/exclaves/:id/revoke", {
     POST: withAdmin(deps.auth, async (_req, ctx) => {
       const record = await revokeExclave(decodeParam(ctx.params.id), deps);
@@ -248,6 +284,18 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
   });
 }
 
+/**
+ * The Bearer credential of a request, or null when absent/malformed.
+ * Documented AGENTS.md exception: low-level wire framing (Authorization header
+ * parsing), not DTO-shaped input — same category as the sudo routes' token read.
+ */
+function readBearerToken(req: Request): string | null {
+  const header = req.headers.get("authorization");
+  if (header === null || !header.startsWith("Bearer ")) return null;
+  const token = header.slice("Bearer ".length).trim();
+  return token.length > 0 ? token : null;
+}
+
 /** sha256 of a file, streamed: a compiled Bun binary is tens of MiB. */
 function sha256File(path: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -271,6 +319,7 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
     input.target,
     deps.config.exclaveCertAlg,
     deps.config.tlsCertDays,
+    deps.config.exclaveLegacyEmbed,
   );
   const createdAt = new Date().toISOString();
   const artifactPath = join(deps.config.artifactDir, credentials.fileName);
@@ -283,8 +332,11 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       target: input.target,
       baseUrl: input.baseUrl,
       exclaveTcpPort: deps.exclaveTcpPort,
-      clientCert: credentials.clientCert,
-      clientKey: credentials.clientKey,
+      // 0.10.10 T24b: legacy-embed builds carry the minted client cert/key;
+      // enrollment-era builds carry the enrollment token instead — never both.
+      ...(credentials.clientCert !== undefined && credentials.clientKey !== undefined
+        ? { clientCert: credentials.clientCert, clientKey: credentials.clientKey }
+        : { enrollToken: credentials.token }),
       serverCertPem: deps.serverCertificate.certPem,
       fileName: credentials.fileName,
       createdAt,
@@ -304,14 +356,14 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       name: input.name,
       tokenHash: credentials.tokenHash,
       tokenPrefix: credentials.tokenPrefix,
-      certFingerprint: credentials.certFingerprint,
+      certFingerprint: credentials.certFingerprint ?? null,
       baseUrl: input.baseUrl,
       target: input.target,
       artifactPath,
       artifactSize: size,
       artifactVersion: PRODUCT_VERSION,
       artifactSha256,
-      artifactCertFingerprint: credentials.certFingerprint,
+      artifactCertFingerprint: credentials.certFingerprint ?? null,
       createdAt,
     });
 
@@ -348,15 +400,7 @@ async function downloadExclave(id: string, deps: ExclaveRouteDeps): Promise<Resp
   if (!(await file.exists())) return errorJson("Artifact not found.", 404);
 
   incrementDownloads(deps.db, id);
-  const fileName = basename(row.artifact_path);
-  return new Response(file, {
-    headers: {
-      "content-type": "application/octet-stream",
-      "content-length": String(file.size),
-      "content-disposition": `attachment; filename="${fileName}"`,
-      "cache-control": "no-store",
-    },
-  });
+  return attachment(file, basename(row.artifact_path));
 }
 
 async function revokeExclave(id: string, deps: ExclaveRouteDeps): Promise<ExclaveRecord> {

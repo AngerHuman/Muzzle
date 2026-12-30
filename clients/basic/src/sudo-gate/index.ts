@@ -75,6 +75,7 @@ import { EXECD_SIGNATURE_B64_RE, EXECD_SIGNATURE_HEADER } from "@muzzle/protocol
 import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { validateGrantKeysRecord } from "@muzzle/protocol/x509";
+import { resolveStoredIdentity } from "../channel/enroll";
 import { type Config, getConfig } from "../config";
 import { writeAtomicRootOwned } from "./atomic-write";
 import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "./execd-signing";
@@ -1202,9 +1203,37 @@ export async function runSudoGate(
     //    download because the minted token is single-use (keys only validate
     //    it, the download consumes it). The mint is lazy and cached: a run
     //    needing no remote fetch never opens a connection.
+    //
+    // 0.10.10: the mint needs an mTLS identity, and an enrollment-era binary
+    // carries no embedded key. The identity is resolved READ-ONLY here —
+    // embedded legacy credentials, else the identity the agent enrolled on
+    // its first run and stored in its own runtime dir. The installer runs as
+    // root via sudo, where process.env.HOME may be /root, so the agent
+    // runtime dir is resolved with the AGENT user's home (MUZZLE_RUNTIME_DIR
+    // still wins when set). Root never writes that dir: an operator who never
+    // started the agent gets an actionable error, not a confusing mTLS
+    // failure. The resolution stays inside the lazy mint so an offline
+    // install (--execd-file/--grant-keys-file) never needs an identity.
+    const mintConfig = (): Config => {
+      const identity = resolveStoredIdentity(cfg, {
+        env: { ...process.env, HOME: user.home },
+      });
+      if (identity === null) {
+        throw new Error(
+          "no mTLS identity available: this binary carries no embedded client certificate " +
+            "and no enrolled identity was found in the agent's runtime directory. Start the " +
+            "agent once first — it enrolls with its embedded enrollment token and stores the " +
+            "identity 0600 agent-owned — then re-run the installer.",
+        );
+      }
+      return { ...cfg, clientCert: identity.clientCert, clientKey: identity.clientKey };
+    };
     let minted: Promise<SudoExecdDownloadTokenResult> | null = null;
     const getMint = (): Promise<SudoExecdDownloadTokenResult> => {
-      minted ??= (deps.mintDownloadToken ?? mintExecdDownloadTokenOverMtls)(cfg);
+      minted ??=
+        deps.mintDownloadToken !== undefined
+          ? deps.mintDownloadToken(cfg)
+          : mintExecdDownloadTokenOverMtls(mintConfig());
       return minted;
     };
     const getToken = async (): Promise<string> => (await getMint()).token;

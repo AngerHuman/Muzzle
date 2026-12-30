@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
+import { createCsr, TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import {
   decodeFrame,
   encodeWireFrame,
@@ -59,6 +59,34 @@ export interface TestContext {
 
 const TEST_PASSWORD = "test-password";
 const credentialsByExclaveId = new Map<string, MockExclaveCredentials>();
+
+/**
+ * Enrolls a freshly generated keypair through the real enrollment endpoint
+ * (0.10.10 T24b) — the same flow the compiled binary runs at first start.
+ * Returns the issued certificate plus the generated private key, ready to
+ * dial the exclave TCP channel with.
+ */
+async function enrollMockIdentity(
+  baseUrl: string,
+  exclaveId: string,
+  enrollToken: string,
+  algorithm: "ed25519" | "ml-dsa-65",
+): Promise<{ clientCert: string; clientKey: string }> {
+  const csr = createCsr({ cn: exclaveId, algorithm });
+  const response = await fetch(`${baseUrl}/api/exclaves/${exclaveId}/enroll`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${enrollToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ csr: csr.csrPem }),
+  });
+  if (response.status !== 200) {
+    throw new Error(`Enrollment failed: ${response.status} ${await response.text()}`);
+  }
+  const body = (await response.json()) as { certificate: string };
+  return { clientCert: body.certificate, clientKey: csr.keyPem };
+}
 
 /**
  * The `deadlineMs` every test OP frame carries. The v2 schema requires it; the
@@ -147,15 +175,40 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
       const artifact = (await artifactResponse.json()) as {
         runtime: {
           exclaveTcpPort: number;
-          clientCert: string;
-          clientKey: string;
+          clientCert?: string;
+          clientKey?: string;
+          enrollToken?: string;
           serverCert: string;
         };
       };
+      let clientCert = artifact.runtime.clientCert;
+      let clientKey = artifact.runtime.clientKey;
+      if (clientCert === undefined || clientKey === undefined) {
+        // 0.10.10 T24b: the default mock artifact carries no client key — only
+        // an enrollment token. Enroll a freshly generated keypair through the
+        // real enrollment endpoint, exactly like the compiled binary does at
+        // first run, and dial with the issued certificate.
+        if (artifact.runtime.enrollToken === undefined) {
+          throw new Error(
+            "Mock artifact carries neither client credentials nor an enrollment token",
+          );
+        }
+        const enrolled = await enrollMockIdentity(
+          ctx.baseUrl,
+          body.exclave.id,
+          artifact.runtime.enrollToken,
+          // Mirror the fleet config: a binary built under this Hub's
+          // exclaveCertAlg generates its keypair with that algorithm (the Hub
+          // accepts both ed25519 and ml-dsa-65 CSR keys at enrollment).
+          ctx.instance.config.exclaveCertAlg,
+        );
+        clientCert = enrolled.clientCert;
+        clientKey = enrolled.clientKey;
+      }
       const credentials: MockExclaveCredentials = {
         exclaveId: body.exclave.id,
-        clientCert: artifact.runtime.clientCert,
-        clientKey: artifact.runtime.clientKey,
+        clientCert,
+        clientKey,
         serverCert: artifact.runtime.serverCert,
         tcpPort: artifact.runtime.exclaveTcpPort || ctx.tcpPort,
       };

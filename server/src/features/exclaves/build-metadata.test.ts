@@ -46,11 +46,14 @@ afterEach(() => {
   }
 });
 
-async function makeHarness(): Promise<Harness> {
+async function makeHarness(overrides: Partial<ServerConfig> = {}): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "muzzle-build-metadata-test-"));
   const dbPath = join(dir, "muzzle.db");
   const db = openDatabase(dbPath);
-  const config = loadConfig({ dbPath, artifactDir: join(dir, "artifacts"), buildMock: true }, {});
+  const config = loadConfig(
+    { dbPath, artifactDir: join(dir, "artifacts"), buildMock: true, ...overrides },
+    {},
+  );
   const auth = new Auth(db, config);
   const { token } = await auth.createSession();
 
@@ -104,7 +107,7 @@ async function call(
 }
 
 describe("initial exclave build artifact metadata", () => {
-  test("POST /api/exclaves/build persists artifact_version, artifact_sha256 and the artifact cert fingerprint", async () => {
+  test("POST /api/exclaves/build persists artifact_version and artifact_sha256 (enrollment-era: no fingerprint yet)", async () => {
     const harness = await makeHarness();
     const response = await call(harness, "POST", "/api/exclaves/build", {
       name: "build-box",
@@ -124,7 +127,11 @@ describe("initial exclave build artifact metadata", () => {
 
     // The release metadata is recorded on the initial row.
     expect(row.artifact_version).toBe(PRODUCT_VERSION);
-    expect(row.artifact_cert_fingerprint).toBe(row.cert_fingerprint);
+    // 0.10.10 T24b: an enrollment-era artifact carries no identity — both
+    // fingerprint columns stay NULL until the binary enrolls at first run
+    // (recordEnrolledIdentity) — so no private key exists server-side at all.
+    expect(row.artifact_cert_fingerprint).toBeNull();
+    expect(row.cert_fingerprint).toBeNull();
     expect(row.artifact_path).not.toBeNull();
     if (row.artifact_path === null) throw new Error("artifact path missing after build");
 
@@ -145,6 +152,26 @@ describe("initial exclave build artifact metadata", () => {
     expect(manifest?.sizeBytes).toBe(fileBytes.length);
     expect(manifest?.allowDowngrade).toBe(false);
   }, 30_000);
+
+  test("legacy-embed builds still persist the embedded client cert fingerprint (0.10.10 T24b opt-in)", async () => {
+    const harness = await makeHarness({ exclaveLegacyEmbed: true });
+    const response = await call(harness, "POST", "/api/exclaves/build", {
+      name: "legacy-box",
+      baseUrl: "http://127.0.0.1",
+      port: 8081,
+      target: "bun-linux-x64",
+    });
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { exclave: { id: string } };
+
+    const row = getExclaveRow(harness.db, body.exclave.id);
+    expect(row).toBeDefined();
+    if (!row) throw new Error("exclave row missing after build");
+    // The opt-in legacy path mints the client cert server-side and persists
+    // its fingerprint, exactly like pre-0.10.10 builds.
+    expect(row.cert_fingerprint).not.toBeNull();
+    expect(row.artifact_cert_fingerprint).toBe(row.cert_fingerprint);
+  });
 
   test("manifestFor still returns null for a pre-metadata row (artifact_version NULL)", async () => {
     const harness = await makeHarness();

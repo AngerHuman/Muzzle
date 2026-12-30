@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol";
 import { McpProcess } from "./helpers/mcp";
 import { type BuiltExclave, E2eServer } from "./helpers/server";
@@ -39,7 +40,12 @@ let primary: McpProcess;
 let primaryExclave: BuiltExclave;
 
 function spawn(binaryPath: string): McpProcess {
-  const child = new McpProcess(binaryPath);
+  // 0.10.10: a spawned binary enrolls on first run and WRITES its identity
+  // into its runtime dir — keep that inside the e2e temp dir, never the real
+  // $HOME. (runtimePaths appends the exclave id under MUZZLE_RUNTIME_DIR.)
+  const child = new McpProcess(binaryPath, {
+    MUZZLE_RUNTIME_DIR: join(server.dir, "runtime"),
+  });
   children.add(child);
   return child;
 }
@@ -193,12 +199,16 @@ describe("compiled binary against a separate server process", () => {
     async () => {
       expect(primary.alive()).toBe(true);
 
-      // The binary receives PATH/HOME only; the token and URL are baked in.
+      // The binary receives PATH/HOME plus the benign MUZZLE_RUNTIME_DIR the
+      // spawn helper sets (0.10.10: the enrolled identity must not land in
+      // the real $HOME); every secret — token, URL, embedded build var — is
+      // baked in, never passed at runtime.
       if (process.platform === "linux") {
         const environ = await Bun.file(`/proc/${primary.pid()}/environ`).text();
-        for (const forbidden of ["TOKEN=", "BASE_URL=", "MUZZLE_"]) {
+        for (const forbidden of ["TOKEN=", "BASE_URL=", "MUZZLE_EMBED_", "MUZZLE_ENROLL"]) {
           expect(environ).not.toContain(forbidden);
         }
+        expect(environ).toContain("MUZZLE_RUNTIME_DIR=");
       }
 
       const tools = await primary.toolsList();

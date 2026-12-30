@@ -63,7 +63,11 @@ export interface ExclaveRow {
   artifact_version: string | null;
   /** sha256 of the offered artifact file (lowercase hex); computed on first check when NULL. */
   artifact_sha256: string | null;
-  /** The client-certificate fingerprint the offered artifact carries. */
+  /**
+   * The client-certificate fingerprint the offered artifact carries; null for
+   * enrollment-era artifacts (0.10.10 T24b), which carry no identity — the
+   * running binary's fingerprint arrives through CSR enrollment instead.
+   */
   artifact_cert_fingerprint: string | null;
   /** 1 = an operator rolled this exclave back, so a lower version may install once. */
   artifact_allow_downgrade: number;
@@ -90,7 +94,12 @@ export interface NewExclaveRow {
   name: string;
   tokenHash: string;
   tokenPrefix: string;
-  certFingerprint: string;
+  /**
+   * Fingerprint of the embedded client certificate; null for enrollment-era
+   * artifacts, which carry no identity — the fingerprint arrives later through
+   * CSR enrollment (`recordEnrolledIdentity`).
+   */
+  certFingerprint: string | null;
   baseUrl: string;
   target: BuildTarget;
   artifactPath: string;
@@ -99,8 +108,8 @@ export interface NewExclaveRow {
   artifactVersion: string;
   /** sha256 of the artifact file (lowercase hex), computed right after the build. */
   artifactSha256: string;
-  /** Fingerprint of the client certificate the artifact carries. */
-  artifactCertFingerprint: string;
+  /** Fingerprint of the client certificate the artifact carries; null when it carries none. */
+  artifactCertFingerprint: string | null;
   createdAt: string;
 }
 
@@ -109,11 +118,16 @@ export interface ExclaveCredentials {
   token: string;
   tokenHash: string;
   tokenPrefix: string;
-  /** Self-signed client certificate (PEM) for the exclave TCP channel; ML-DSA-65 by default. */
-  clientCert: string;
-  /** PKCS#8 PEM private key matching `clientCert`; embedded in the binary at build time. */
-  clientKey: string;
+  /**
+   * Self-signed client certificate (PEM) for the exclave TCP channel; ML-DSA-65
+   * by default. Present only for legacy-embed builds
+   * (`config.exclaveLegacyEmbed`); enrollment-era builds carry no identity and
+   * the binary enrolls at first run instead.
+   */
+  clientCert?: string;
+  /** PKCS#8 PEM private key matching `clientCert`; embedded in legacy-embed binaries only. */
+  clientKey?: string;
   /** Normalized sha256 fingerprint of `clientCert`; stored server-side for mTLS lookup. */
-  certFingerprint: string;
+  certFingerprint?: string;
   fileName: string;
 }

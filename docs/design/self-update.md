@@ -2,11 +2,15 @@
 
 Status: implemented (this document describes the shipped behavior).
 
-An exclave binary carries its whole identity — exclave id, mTLS certificate and
-key, server pin set, base URL — so "updating an exclave" is not a patch: it is a
-rebuild with a new key pair, pulled by the running binary itself and swapped in
-under its own pid. This document is the contract between the three parts of
-that:
+Since 0.10.10 (T24b) an exclave binary carries its provisioning — exclave id,
+server pin set, base URL and an **enrollment token** — but no private key: on
+first start the binary generates its own keypair, sends a PKCS#10 CSR to the
+Hub's enrollment endpoint, and stores the Hub-issued certificate owner-only
+(0600) in its runtime directory. "Updating an exclave" is still not a patch: it
+is a rebuild, pulled by the running binary itself and swapped in under its own
+pid — but the identity now lives on the host, not in the artifact, so a rebuild
+no longer mints a new key pair (see §1). This document is the contract between
+the three parts of that:
 
 - the **Hub** (`server/src/features/exclaves/update.ts`, `update-ops.ts`,
   `features/hub/ports-v2.ts`), which builds the release and hands it out over
@@ -21,14 +25,24 @@ that:
 ## 1. Why per-exclave binaries stay
 
 The alternative — one shared binary plus an external `identity.json` — was
-considered and rejected. The identity is what makes a stolen artifact useless:
-the certificate and key live inside the compiled file, the Hub accepts only
-certificates it minted, and `--sudo-gate` knows which exclave it is installing.
-Moving the identity out would turn every exclave into a copy of one binary with
-a config file an operator (or an attacker with the same access) could repoint.
+considered and rejected. Before 0.10.10 the identity is what made a stolen
+artifact useless: the certificate and key lived inside the compiled file and
+the Hub accepted only certificates it minted. 0.10.10 (T24b) keeps that
+property while removing the private key from the artifact: the binary now
+carries an **enrollment token** (`ex_live_…`, verified by its stored sha256)
+and generates its keypair on the host at first run. A cloned artifact yields at
+most an _enrollment capability_ — not the running identity — and every rebuild
+rotates the token, so an artifact cloned before the rebuild can no longer
+enroll at all. The Hub issues the client certificate (signed with the Hub's own
+TLS key, which the client verifies against its pinned server certificate before
+trusting it), and admission still resolves peers by certificate fingerprint.
+Moving provisioning out to a repointable config file would turn every exclave
+into a copy of one binary — the same rejection as before.
 
-The price is that every update is a rebuild: a new certificate, a new artifact,
-a new fingerprint. This document is mostly about paying that price safely.
+The price is still that every update is a rebuild: a new artifact. What is no
+longer true is "a new key pair per rebuild" — the enrolled identity survives
+updates on the host, and only an explicit re-enrollment rotates it. This
+document is mostly about paying the rebuild price safely.
 
 ## 2. The runtime binary is user-owned
 
@@ -42,10 +56,10 @@ It used to be `/opt/muzzle/agents/<exclaveId>/muzzle-mcp`, root-owned.
 That cannot be updated by the process that has to update it: the agent runs as
 an unprivileged user, and a root-owned file is exactly what an unprivileged
 process must not be able to write. The trust model does not weaken, because the
-identity is baked into the artifact: an agent that can replace its own binary
-gains nothing it did not already have (its certificate, its secrets), while
-everything root-owned — `/etc/muzzle`, `host.json`, the unit, the executor —
-stays out of reach.
+identity is provisioned per exclave: an agent that can replace its own binary
+gains nothing it did not already have (its enrolled certificate, its secrets),
+while everything root-owned — `/etc/muzzle`, `host.json`, the unit, the
+executor — stays out of reach.
 
 `sudo ./muzzle-mcp --sudo-gate` is still the admin installer for the **host**
 (execd, `host.json`, grant keys, socket group, unit). It no longer copies itself
@@ -62,13 +76,13 @@ offered):
 
 **Release metadata**
 
-| Column                                                                            | Meaning                                                                             |
-| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `artifact_version`                                                                | product SemVer embedded in the offered artifact                                     |
-| `artifact_sha256`                                                                 | digest of the offered artifact (computed on first check for a row that predates it) |
-| `artifact_cert_fingerprint`                                                       | the client identity that artifact carries                                           |
-| `artifact_allow_downgrade`                                                        | 1 only after an operator rollback                                                   |
-| `previous_artifact_path` / `_version` / `_sha256` / `_size` / `_cert_fingerprint` | one step back, for rollback                                                         |
+| Column                                                                            | Meaning                                                                                                            |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `artifact_version`                                                                | product SemVer embedded in the offered artifact                                                                    |
+| `artifact_sha256`                                                                 | digest of the offered artifact (computed on first check for a row that predates it)                                |
+| `artifact_cert_fingerprint`                                                       | the client identity a legacy-embed artifact carries; NULL for enrollment-era artifacts (0.10.10), which carry none |
+| `artifact_allow_downgrade`                                                        | 1 only after an operator rollback                                                                                  |
+| `previous_artifact_path` / `_version` / `_sha256` / `_size` / `_cert_fingerprint` | one step back, for rollback                                                                                        |
 
 **Dual fingerprint**
 
@@ -90,6 +104,42 @@ Why the grace window: after an update the fleet runs binary _N+1_ with
 certificate _C+1_. If _N+1_ misbehaves, the host can fall back to
 `muzzle-mcp.prev` — binary _N_ with certificate _C_. Without grace that host
 would be refused `4401` and the rollback would be worthless.
+
+### Enrollment lifecycle (0.10.10 T24b)
+
+Default builds embed no private key. The lifecycle:
+
+1. **Build** — the Hub mints the `ex_live_…` enrollment token (only its sha256
+   and prefix are stored) and embeds it as `MUZZLE_EMBED_ENROLL_TOKEN`. The
+   row's `cert_fingerprint` stays NULL. The opt-in `MUZZLE_EXCLAVE_LEGACY_EMBED=1`
+   keeps the pre-0.10.10 behavior (client cert/key minted server-side and
+   embedded) for fleets that cannot enroll yet.
+2. **First start** — the binary generates its own keypair (ML-DSA-65), builds a
+   PKCS#10 CSR with CN = exclave id, and POSTs it to
+   `POST /api/exclaves/:id/enroll` with the token as a Bearer credential (never
+   a URL). The Hub verifies the token hash, the CSR proof-of-possession
+   signature and the CN, then issues the client certificate signed with the
+   Hub's own TLS key. Attempts budget in the dedicated `exclave_enroll`
+   rate-limit domain; a revoked row answers 410.
+3. **Verify, then store** — the client validates the answer as a DTO and
+   verifies the issued certificate (CN, key match, issuance signature against
+   the pinned server certificate, validity window) BEFORE storing anything.
+   Key and certificate are written 0600 (atomic temp+fsync+rename) into the
+   0700 runtime dir as `identity-key.pem` / `identity-cert.pem`.
+4. **Connect** — mTLS with the issued certificate; the fingerprint resolves
+   through the same three columns as always. The first enrollment sets
+   `cert_fingerprint` directly; a re-enrollment stages `next_cert_fingerprint`
+   and promotes on first handshake, retiring the old identity into its grace
+   window — so legacy embedded identities and enrolled ones coexist during
+   migration, and revocation refuses everything (4403 at admission, 410 at
+   enrollment).
+5. **Rotate** — re-enrollment (delete the stored identity, or start once with
+   `MUZZLE_REENROLL=1`) issues a fresh certificate; a rebuild additionally
+   rotates the enrollment token, killing artifacts cloned before it.
+
+The root installer (`--sudo-gate`) resolves the identity read-only — embedded
+legacy credentials or the stored files — and never writes the agent's runtime
+dir: an operator runs the agent once first so it enrolls, then installs.
 
 ## 4. What `update.check` and `update.fetch` do
 
@@ -228,7 +278,8 @@ they break:
 
 - **the runtime directory is 0700 after `mkdir`**, not only by `mkdir`: the mode
   argument does not re-apply to a directory that already exists, and this one
-  holds a binary with a private key baked in. A directory that cannot be
+  holds the binary and — since 0.10.10 — the enrolled identity files
+  (`identity-cert.pem` / `identity-key.pem`, 0600). A directory that cannot be
   restricted fails the stage (`dir_insecure`) before a byte is written;
 - **the chunks tile the file exactly** (`offset === received`). A gap would leave
   a hole of zeros that the size check cannot see, and an overlap would hash the
@@ -263,8 +314,9 @@ $ ./muzzle-mcp --self-check
 The child hashes its own executable, so a binary swapped between the parent's
 digest check and the exec is caught by the binary itself. The child also runs
 with `MUZZLE_EMBED_*` and credential variables stripped: a compiled binary
-carries its identity inside itself, and a broken artifact must not appear to
-work because the parent's environment filled in the gaps.
+carries its provisioning inside itself (since 0.10.10: the enrollment token,
+not a private key), and a broken artifact must not appear to work because the
+parent's environment filled in the gaps.
 
 ## 6. Activation: no action from the user
 

@@ -1,21 +1,35 @@
 #!/usr/bin/env bun
 /**
- * Coverage manifest gate (no percentage thresholds).
+ * Coverage manifest gate (0.10.10 T9b ratchet).
  *
  * lcov records are only produced for modules the test run loaded, so the gate
  * asserts something stronger and more stable than a number: every product file
  * under `server/src/**`, `clients/basic/src/**`, `clients/execd/src/**`,
  * `navigator/src/**`, `packages/protocol/src/**`, `packages/validator/src/**`,
  * `packages/wire/src/**`, `packages/tunnel/src/**` and `web/src/**` has an
- * `SF` record.
+ * `SF` record — and, since 0.10.10, at least one hit line (`LH > 0`): a file
+ * that is imported but never executed is dead weight the manifest alone would
+ * not catch. On top of the per-file floor, the PRODUCT-wide lines-hit
+ * percentage must not drop below `MIN_PRODUCT_LINES_HIT_PCT` — a ratchet that
+ * only ever moves UP (lower it never; raise it when the suite grows).
  * Files that exist but were never loaded (dead code, missing tests) fail the
- * gate by name. Percentages are printed as advisory output only.
+ * gate by name.
  *
  * `clients/basic/src/index.ts`, `navigator/src/main.ts` and
  * `web/src/frontend.tsx` are the entry-point exemptions: they are executed
  * exclusively as spawned/built artifacts (compiled binary / compose service /
  * navigator entry point / the browser bundle mounted from `web/src/index.html`
  * by `bun run build:web`), which `bun test` cannot instrument.
+ *
+ * E2E_ONLY review (0.10.10 T9b, re-confirmed): all three entries are still
+ * entry points with import-time side effects (process.exit paths, top-level
+ * bootstrap, DOM mount) — importing them in a test would run the artifact, not
+ * test it. `clients/basic/src/index.ts` additionally performs network
+ * enrollment at startup since 0.10.10, which no unit test may trigger.
+ * TYPES_ONLY entries are erased at compile time (`export type` only), so no
+ * test can ever load them; `server/test/coverage-manifest.test.ts` side-effect
+ * imports the declaration-only modules that CAN be loaded, keeping the
+ * exemption list minimal.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -59,6 +73,16 @@ const TYPES_ONLY = new Set([
   "packages/validator/src/types.ts",
   "server/src/core/browser-policy.ts",
 ]);
+
+/**
+ * The PRODUCT-wide lines-hit percentage floor (0.10.10 T9b ratchet). Set from
+ * the measured suite result when the ratchet landed (92.7% at 0.10.10, floored
+ * at 92 to absorb run-to-run variance); ONLY EVER RAISE it — lowering the
+ * floor to make a regression pass is exactly what the gate exists to prevent.
+ * Per-file `LH > 0` above is the hard floor; this percentage is the
+ * fleet-level backstop.
+ */
+const MIN_PRODUCT_LINES_HIT_PCT = 92;
 
 function toPosix(path: string): string {
   return path.split(sep).join("/");
@@ -172,6 +196,39 @@ function main(): void {
     process.exit(1);
   }
 
+  // 0.10.10 T9b: a loaded file with zero hit lines is dead weight — the SF
+  // record alone would let it through.
+  const neverExecuted = product.filter((path) => {
+    const stats = records.get(path);
+    return stats !== undefined && stats.linesFound > 0 && stats.linesHit === 0;
+  });
+  if (neverExecuted.length > 0) {
+    console.error("coverage manifest: product files loaded but never executed (LH = 0):");
+    for (const path of neverExecuted) console.error(`  - ${path}`);
+    console.error(
+      `\n${neverExecuted.length} file(s) with no hit lines. Add a test that executes the module, or document a real exemption.`,
+    );
+    process.exit(1);
+  }
+
+  // 0.10.10 T9b: the PRODUCT-wide lines-hit floor (ratchet — only ever up).
+  let productFound = 0;
+  let productHit = 0;
+  for (const [path, stats] of records) {
+    if (!productFiles.has(path)) continue;
+    productFound += stats.linesFound;
+    productHit += stats.linesHit;
+  }
+  const productPct = productFound === 0 ? 0 : (productHit / productFound) * 100;
+  if (productPct < MIN_PRODUCT_LINES_HIT_PCT) {
+    console.error(
+      `coverage manifest: product lines-hit ${productPct.toFixed(1)}% is below the ratchet floor ` +
+        `${MIN_PRODUCT_LINES_HIT_PCT}% (${productHit}/${productFound}). ` +
+        "Add tests; do not lower the floor.",
+    );
+    process.exit(1);
+  }
+
   console.log(`coverage manifest: ${product.length} product files present in lcov`);
   console.log(
     `entry-point exemption: ${[...E2E_ONLY].join(", ")} (spawned/built artifact; not instrumentable by bun test)`,
@@ -179,7 +236,10 @@ function main(): void {
   console.log(
     `type-only exemption: ${[...TYPES_ONLY].join(", ")} (erased at compile time; never loaded)`,
   );
-  console.log("advisory percentages (no threshold is enforced):");
+  console.log(
+    `product lines-hit floor: ${productPct.toFixed(1)}% (ratchet minimum ${MIN_PRODUCT_LINES_HIT_PCT}%)`,
+  );
+  console.log("advisory percentages (per-tree breakdown):");
   advisory("product", records, productFiles, "");
   advisory("server", records, productFiles, "server/src/");
   advisory("client", records, productFiles, "clients/basic/src/");

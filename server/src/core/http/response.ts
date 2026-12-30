@@ -53,6 +53,30 @@ export function empty(status: number): Response {
   return new Response(null, { status, headers });
 }
 
+/**
+ * A file download answer (0.10.10 T9b): the one shape feature routes may use
+ * for binary bodies, so content-disposition/cache-control stay uniform and
+ * raw `new Response` stays out of feature code (architecture gate). The file
+ * name is baseline-sanitized here — quotes and CR/LF can never reach the
+ * header value.
+ */
+export function attachment(
+  file: ReturnType<typeof Bun.file>,
+  fileName: string,
+  extraHeaders?: ExtraHeaders,
+): Response {
+  const safeName = fileName.replace(/["\r\n]/gu, "_");
+  const headers = new Headers({
+    "content-type": "application/octet-stream",
+    "content-length": String(file.size),
+    "content-disposition": `attachment; filename="${safeName}"`,
+    "cache-control": "no-store",
+  });
+  applyExtraHeaders(headers, extraHeaders);
+  setRequestId(headers);
+  return new Response(file, { headers });
+}
+
 /** Stamps `x-request-id` from the ambient AsyncLocalStorage context, if any. */
 function setRequestId(headers: Headers): void {
   const requestId = currentContext()?.requestId;

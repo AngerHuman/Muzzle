@@ -40,11 +40,17 @@ process.on("exit", () => {
   for (const child of children) child.killNow();
 });
 
-function spawnClient(binaryPath: string, socketPath?: string): McpProcess {
-  const child = new McpProcess(
-    binaryPath,
-    socketPath === undefined ? {} : { MUZZLE_EXECD_SOCKET: socketPath },
-  );
+function spawnClient(
+  binaryPath: string,
+  options: { socketPath?: string; runtimeDir: string },
+): McpProcess {
+  // 0.10.10: a spawned binary enrolls on first run and WRITES its identity
+  // into its runtime dir — keep that inside the e2e temp dir, never the real
+  // $HOME. (runtimePaths appends the exclave id under MUZZLE_RUNTIME_DIR.)
+  const child = new McpProcess(binaryPath, {
+    MUZZLE_RUNTIME_DIR: options.runtimeDir,
+    ...(options.socketPath === undefined ? {} : { MUZZLE_EXECD_SOCKET: options.socketPath }),
+  });
   children.add(child);
   return child;
 }
@@ -87,7 +93,7 @@ describe("A1: unprivileged client without muzzle-execd", () => {
       modes: { plain: true, inject: false, browser: false },
     });
     built = await server.buildExclave("noexecd");
-    client = spawnClient(built.binaryPath);
+    client = spawnClient(built.binaryPath, { runtimeDir: join(server.dir, "runtime") });
     await client.initialize();
     await server.waitForConnected(built.exclaveId);
   }, SETUP_TIMEOUT);
@@ -237,7 +243,10 @@ describe("B: real root muzzle-execd + real Hub", () => {
         allowedUid: uid,
       });
 
-      client = spawnClient(built.binaryPath, execd.socketPath);
+      client = spawnClient(built.binaryPath, {
+        socketPath: execd.socketPath,
+        runtimeDir: join(server.dir, "runtime"),
+      });
       await client.initialize();
       await server.waitForConnected(built.exclaveId);
       await waitFor(async () => {

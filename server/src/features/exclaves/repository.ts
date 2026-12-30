@@ -84,6 +84,68 @@ export function getExclaveRowByCertFingerprint(
   return row ?? undefined;
 }
 
+/**
+ * Enrollment-token lookup (0.10.10 T24b): the raw `ex_live_…` token is never
+ * stored — only its sha256 — so the enrollment endpoint hashes the presented
+ * Bearer token and resolves the row here. The hash column is UNIQUE, so one
+ * token names exactly one exclave.
+ */
+export function getExclaveRowByTokenHash(db: Database, tokenHash: string): ExclaveRow | undefined {
+  const row = db
+    .query(`${EXCLAVE_SELECT} WHERE token_hash = ?`)
+    .get(tokenHash) as ExclaveRow | null;
+  return row ?? undefined;
+}
+
+/**
+ * Rotates the enrollment token of an existing exclave (0.10.10 T24b): a
+ * rebuild mints a fresh token, persists its hash here and embeds the raw
+ * value into the new artifact. The previous token dies with this write, so
+ * an artifact cloned before the rebuild can no longer enroll.
+ */
+export function rotateEnrollmentToken(
+  db: Database,
+  id: string,
+  tokenHash: string,
+  tokenPrefix: string,
+): boolean {
+  return (
+    db
+      .query("UPDATE exclaves SET token_hash = ?, token_prefix = ? WHERE id = ?")
+      .run(tokenHash, tokenPrefix, id).changes > 0
+  );
+}
+
+/**
+ * Records the fingerprint of a certificate the Hub just issued through CSR
+ * enrollment (0.10.10 T24b).
+ *
+ * - Initial enrollment (the row has no identity yet): the fingerprint becomes
+ *   `cert_fingerprint` directly — there is no running binary to protect.
+ * - Rotation (the row already has an identity): the fingerprint lands in
+ *   `next_cert_fingerprint`, which admission already accepts and whose first
+ *   successful handshake promotes it (`promoteNextCertFingerprint`), retiring
+ *   the previous identity into its grace window. Last writer wins on the
+ *   pending slot: a re-enrollment replaces a stale pending identity.
+ *
+ * Returns which of the two happened, so the caller can report it.
+ */
+export function recordEnrolledIdentity(
+  db: Database,
+  id: string,
+  fingerprint: string,
+): "initial" | "rotation" {
+  const initial = db
+    .query("UPDATE exclaves SET cert_fingerprint = ? WHERE id = ? AND cert_fingerprint IS NULL")
+    .run(fingerprint, id).changes;
+  if (initial > 0) return "initial";
+  db.query(
+    `UPDATE exclaves SET next_cert_fingerprint = ?
+      WHERE id = ? AND cert_fingerprint IS NOT NULL AND cert_fingerprint <> ?`,
+  ).run(fingerprint, id, fingerprint);
+  return "rotation";
+}
+
 export function latestHeartbeatMap(db: Database): Map<string, string> {
   const rows = db
     .query(
@@ -231,8 +293,13 @@ export interface ArtifactRelease {
   version: string;
   sha256: string;
   sizeBytes: number;
-  /** Fingerprint of the client certificate embedded in this artifact. */
-  certFingerprint: string;
+  /**
+   * Fingerprint of the client certificate embedded in this artifact; null for
+   * enrollment-era artifacts (0.10.10 T24b), which carry no identity — the
+   * running binary enrolls at first start and `recordEnrolledIdentity` stores
+   * the issued fingerprint then.
+   */
+  certFingerprint: string | null;
 }
 
 /**
@@ -244,6 +311,10 @@ export interface ArtifactRelease {
  * completes a handshake and is promoted (`promoteNextCertFingerprint`).
  * `artifact_allow_downgrade` is cleared here — a new build cancels the
  * operator's rollback exception.
+ *
+ * With a null `certFingerprint` (enrollment-era artifact) no pending identity
+ * is staged: `next_cert_fingerprint` is left untouched and the enrollment
+ * endpoint stages the issued fingerprint when the new binary first runs.
  */
 export function writeArtifactRelease(db: Database, id: string, release: ArtifactRelease): void {
   db.query(
@@ -258,8 +329,7 @@ export function writeArtifactRelease(db: Database, id: string, release: Artifact
             artifact_sha256 = ?,
             artifact_size = ?,
             artifact_cert_fingerprint = ?,
-            artifact_allow_downgrade = 0,
-            next_cert_fingerprint = ?
+            artifact_allow_downgrade = 0
       WHERE id = ?`,
   ).run(
     release.path,
@@ -267,9 +337,15 @@ export function writeArtifactRelease(db: Database, id: string, release: Artifact
     release.sha256,
     release.sizeBytes,
     release.certFingerprint,
-    release.certFingerprint,
     id,
   );
+  if (release.certFingerprint !== null) {
+    db.query(
+      `UPDATE exclaves
+          SET next_cert_fingerprint = ?
+        WHERE id = ?`,
+    ).run(release.certFingerprint, id);
+  }
 }
 
 /**

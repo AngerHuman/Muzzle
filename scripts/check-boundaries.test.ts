@@ -102,3 +102,194 @@ describe("boundaries: the egress tree is self-contained", () => {
     expect(offenders).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Mechanical invariant gates, repo-wide (0.10.10 T9b). Each ban has an explicit
+// allowlist whose entries carry the documented reason; a new violation fails
+// the gate by path.
+// ---------------------------------------------------------------------------
+
+/** Repo-relative posix path of an absolute file under REPO_ROOT. */
+function repoPath(file: string): string {
+  return file
+    .slice(REPO_ROOT.length + 1)
+    .split("\\")
+    .join("/");
+}
+
+/**
+ * Private-key material must never be committed. The allowlist is exactly the
+ * reviewed set of PUBLIC test vectors (generated for tests, known to anyone
+ * with repo access); any new file carrying key material fails the gate and
+ * forces a deliberate allowlist decision.
+ */
+const PRIVATE_KEY_VECTOR_FILES: Record<string, string> = {
+  "clients/basic/src/config.test.ts": "public test vector (config parsing fixture)",
+  "packages/protocol/src/csr.test.ts": "public test vector (CSR round-trip fixture)",
+  "packages/protocol/src/x509.test.ts": "public test vector (x509 fixture)",
+  "e2e/execd-golden.test.ts": "public test vector (execd grant-envelope golden vector)",
+  "server/test/tls-cert.test.ts": "public test vector (TLS fixture)",
+  "server/test/x509.test.ts": "public test vector (x509 fixture)",
+  "server/test/fixtures/rsa-selfsigned.key": "public test vector (RSA fixture key)",
+};
+
+describe("boundaries: no private key material in the repository", () => {
+  test("no BEGIN PRIVATE KEY outside the reviewed public test vectors", () => {
+    const patterns = [
+      "**/*.ts",
+      "**/*.tsx",
+      "**/*.js",
+      "**/*.json",
+      "**/*.md",
+      "**/*.pem",
+      "**/*.key",
+      "**/*.sh",
+      "**/*.yml",
+      "**/*.yaml",
+      "**/*.txt",
+    ];
+    const skipped = /^(node_modules|\.git|docs\/archive|coverage|dist)\//;
+    const offenders: string[] = [];
+    for (const pattern of patterns) {
+      for (const file of listFiles(pattern)) {
+        const rel = repoPath(file);
+        if (skipped.test(rel)) continue;
+        if (rel in PRIVATE_KEY_VECTOR_FILES) continue;
+        let text: string;
+        try {
+          text = readFileSync(file, "utf8");
+        } catch {
+          continue; // binary asset matched by an extension glob
+        }
+        if (/-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/u.test(text)) offenders.push(rel);
+      }
+    }
+    expect([...new Set(offenders)].sort()).toEqual([]);
+  });
+});
+
+describe("boundaries: no ...process.env spread into a spawned subprocess", () => {
+  test("no Bun.spawn/Bun.spawnSync options hand the subprocess the whole parent env", () => {
+    // The rule is spawn-scoped (0.10.10 T9b): a compromised or malicious build
+    // script must not read Hub credentials straight from its environment, so a
+    // spawn gets an explicit allowlist instead of `...process.env`. Spreading
+    // process.env into a plain data record (e.g. a path resolver's env) is not
+    // a subprocess env and is out of scope. Harnesses (scripts/, e2e/) are
+    // tooling, not production code.
+    const roots = [
+      "server/src/**/*.ts",
+      "clients/basic/src/**/*.ts",
+      "clients/execd/src/**/*.ts",
+      "navigator/src/**/*.ts",
+      "packages/*/src/**/*.ts",
+      "web/src/**/*.{ts,tsx}",
+    ];
+    const offenders: string[] = [];
+    for (const pattern of roots) {
+      for (const file of listFiles(pattern)) {
+        if (file.endsWith(".test.ts") || file.endsWith(".test.tsx")) continue;
+        const rel = repoPath(file);
+        const text = stripComments(readFileSync(file, "utf8"));
+        for (const name of ["Bun.spawn", "Bun.spawnSync"]) {
+          for (const call of findCalls(text, name)) {
+            if (/\.\.\.\s*process\.env\b/u.test(call.args)) {
+              offenders.push(`${rel} ${name} spreads process.env into the child env`);
+            }
+          }
+        }
+      }
+    }
+    expect([...new Set(offenders)].sort()).toEqual([]);
+  });
+});
+
+/**
+ * The argument text of the call whose open paren sits at `openIndex`:
+ * depth- and quote-aware, so nested calls and parens inside strings do not
+ * confuse the scan.
+ */
+function callArguments(source: string, openIndex: number): string {
+  let depth = 0;
+  let quote = "";
+  let index = openIndex;
+  while (index < source.length) {
+    const char = source[index] ?? "";
+    if (quote !== "") {
+      if (char === "\\") {
+        index += 2;
+        continue;
+      }
+      if (char === quote) quote = "";
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === "`") {
+      quote = char;
+      index += 1;
+      continue;
+    }
+    if (char === "(") depth += 1;
+    else if (char === ")") {
+      depth -= 1;
+      if (depth === 0) return source.slice(openIndex + 1, index);
+    }
+    index += 1;
+  }
+  return source.slice(openIndex + 1);
+}
+
+/** Every `name(` call site in `source` as {index, args}. */
+function findCalls(source: string, name: string): Array<{ index: number; args: string }> {
+  const calls: Array<{ index: number; args: string }> = [];
+  const re = new RegExp(`\\b${name}\\s*\\(`, "gu");
+  for (const match of source.matchAll(re)) {
+    const index = match.index ?? 0;
+    calls.push({ index, args: callArguments(source, index + match[0].length - 1) });
+  }
+  return calls;
+}
+
+/** Strips line and block comments while preserving strings (lexical scans). */
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/\/\/[^\n]*/gu, "");
+}
+
+describe("boundaries: no sync file creation without an explicit mode", () => {
+  test("production writes are umask-independent (explicit mode on every creation)", () => {
+    // Safe-write homes carry explicit modes already; the gate fails any NEW
+    // creation-flag write that relies on the process umask. Harnesses
+    // (scripts/, e2e/) are out of scope.
+    const roots = [
+      "server/src/**/*.ts",
+      "clients/basic/src/**/*.ts",
+      "clients/execd/src/**/*.ts",
+      "navigator/src/**/*.ts",
+      "packages/*/src/**/*.ts",
+      "web/src/**/*.{ts,tsx}",
+    ];
+    const offenders: string[] = [];
+    for (const pattern of roots) {
+      for (const file of listFiles(pattern)) {
+        if (file.endsWith(".test.ts") || file.endsWith(".test.tsx")) continue;
+        const rel = repoPath(file);
+        const text = stripComments(readFileSync(file, "utf8"));
+        for (const call of findCalls(text, "writeFileSync")) {
+          if (!/\bmode\b/u.test(call.args)) {
+            offenders.push(`${rel} writeFileSync without an explicit mode`);
+          }
+        }
+        for (const call of findCalls(text, "openSync")) {
+          const creation = /["'](?:w|wx|w\+|a|ax|a\+)["']/u.test(call.args);
+          const hasMode =
+            /\bmode\b/u.test(call.args) ||
+            /0o[0-7]+/u.test(call.args) ||
+            /\bO_[A-Z_]+/u.test(call.args);
+          if (creation && !hasMode) {
+            offenders.push(`${rel} openSync creation flag without an explicit mode`);
+          }
+        }
+      }
+    }
+    expect([...new Set(offenders)].sort()).toEqual([]);
+  });
+});

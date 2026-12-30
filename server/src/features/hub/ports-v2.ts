@@ -7,9 +7,11 @@
  * domain.
  *
  * Wiring notes:
- * - Enrollment/renewal stay off: client certificates are baked into the
- *   binaries, so `onEnroll`/`onRenew` are simply not provided and
- *   `resolvePeer` never answers `{ ok: true, exclaveId: null }`.
+ * - Enrollment/renewal stay off the tunnel kernel: since 0.10.10 T24b they
+ *   ride HTTPS (features/exclaves/enrollment.ts) with the artifact's
+ *   enrollment token, so `onEnroll`/`onRenew` are simply not provided and
+ *   `resolvePeer` never answers `{ ok: true, exclaveId: null }`. Issued
+ *   identities reach this admission through the same fingerprint columns.
  * - The domain is reused as-is: `notifyPort.onAdmitted` calls `hub.admit()`,
  *   which creates the session row, installs the slot and broadcasts
  *   `exclave.connected`. Ops go through `deps.ops.handle()` with the audit
@@ -1041,8 +1043,12 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         ready,
       };
     },
-    // onEnroll/onRenew intentionally absent: client certificates stay baked
-    // into the binaries, so an unknown certificate is a 4401, never an enroll.
+    // onEnroll/onRenew intentionally absent from the tunnel kernel: since
+    // 0.10.10 T24b enrollment rides HTTPS (`POST /api/exclaves/:id/enroll`,
+    // features/exclaves/enrollment.ts) with the artifact's enrollment token,
+    // not the wire protocol — an unknown certificate is still a 4401 here,
+    // never an in-band enroll. The issued fingerprints reach admission
+    // through the same cert_fingerprint/next/previous columns.
   };
 
   // ---------------------------------------------------------------------------

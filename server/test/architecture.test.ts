@@ -451,3 +451,107 @@ describe("architecture: neutral ops core", () => {
     expect(offenders).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Mechanical invariant gates (0.10.10 T9b)
+//
+// Lexical tripwires over server/src production code: each ban has an explicit
+// allowlist whose entries carry the documented reason (AGENTS.md "documented
+// exceptions"). A new violation fails the gate by file:line; an allowlist
+// entry is a reviewed exception, not a blind spot.
+// ---------------------------------------------------------------------------
+
+/** Production (non-test) TypeScript files under `dir`, relative to SRC (extension kept). */
+function productionFiles(dir: string): string[] {
+  return listTypeScriptFiles(dir)
+    .filter((file) => !file.endsWith(".test.ts"))
+    .map((file) => relative(SRC, file).split(sep).join("/"))
+    .sort();
+}
+
+/** Line number (1-based) of `index` within `source`. */
+function lineOf(source: string, index: number): number {
+  let line = 1;
+  for (let i = 0; i < index && i < source.length; i += 1) {
+    if (source[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+/** `file:line` entries for every file matching `re` (comments stripped). */
+function patternViolations(files: string[], re: RegExp): string[] {
+  const global = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+  const violations: string[] = [];
+  for (const file of files) {
+    const text = stripComments(readFileSync(join(SRC, file), "utf8"));
+    for (const match of text.matchAll(global)) {
+      violations.push(`${file}:${lineOf(text, match.index ?? 0)}`);
+    }
+  }
+  return violations.sort();
+}
+
+const RAW_RESPONSE_EXCEPTIONS: Record<string, string> = {
+  "features/browser/routes.ts":
+    "streaming reverse-proxy pass-through: upstream body/headers are forwarded verbatim",
+  "features/browser/navigator-client.ts":
+    "streaming reverse-proxy pass-through: upstream body/headers are forwarded verbatim",
+  "features/static/routes.ts": "static file and HEAD answers",
+};
+
+const HANDWRITTEN_VALIDATION_EXCEPTIONS: Record<string, string> = {
+  "features/sessions/routes.ts":
+    "@OmitWhen predicate inside the @muzzle/validator DSL, not a handwritten check",
+};
+
+describe("architecture: mechanical invariant gates (0.10.10 T9b)", () => {
+  const all = productionFiles(SRC);
+
+  test("no raw new Response outside the HTTP helper home and documented exceptions", () => {
+    // core/http is the reviewed helper home (json/errorJson/empty/attachment/
+    // finalizeResponse); feature code must go through those helpers.
+    const files = all.filter(
+      (file) => !file.startsWith("core/http/") && !(file in RAW_RESPONSE_EXCEPTIONS),
+    );
+    expect(patternViolations(files, /\bnew Response\s*\(/u)).toEqual([]);
+  });
+
+  test("no SQL json_extract over secret value columns", () => {
+    // Extracting presence metadata (presence_json/fields) is fine; pulling the
+    // secret VALUE itself through SQL would bypass the decryption path.
+    expect(
+      patternViolations(
+        all,
+        /json_extract\(\s*[\w.]+\s*\.\s*(?:data|value|plaintext|ciphertext)\b/u,
+      ),
+    ).toEqual([]);
+  });
+
+  test("no handwritten input validation in feature routes outside documented exceptions", () => {
+    const routes = all.filter(
+      (file) =>
+        /^features\/[^/]+\/routes\.ts$/u.test(file) && !(file in HANDWRITTEN_VALIDATION_EXCEPTIONS),
+    );
+    const patterns = [
+      /\btypeof\s+[\w.[\]]+\s*[!=]==?/u,
+      /\bNumber\.is(?:Integer|Finite|NaN|SafeInteger)\s*\(/u,
+      /\.test\s*\(/u,
+    ];
+    const violations = patterns.flatMap((re) => patternViolations(routes, re));
+    expect(violations.sort()).toEqual([]);
+  });
+
+  test("feature validation modules go through @muzzle/validator", () => {
+    const featuresDir = join(SRC, "features");
+    const offenders: string[] = [];
+    for (const entry of readdirSync(featuresDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const validation = join(featuresDir, entry.name, "validation.ts");
+      if (!existsSync(validation)) continue;
+      if (!readFileSync(validation, "utf8").includes("@muzzle/validator")) {
+        offenders.push(`features/${entry.name}/validation.ts`);
+      }
+    }
+    expect(offenders.sort()).toEqual([]);
+  });
+});

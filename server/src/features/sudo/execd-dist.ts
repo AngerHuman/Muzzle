@@ -566,8 +566,13 @@ export class ExecdDistribution {
             "pinned public key; refusing the release.",
         );
       }
-      writeFileSync(tmpPath, bytes);
-      if (binarySignature !== null) writeFileSync(`${tmpPath}.sig`, `${binarySignature}\n`);
+      // 0.10.10 T9b: explicit modes — the cache writes must not depend on the
+      // process umask (mechanical invariant gate). These are public,
+      // signature-verified release artifacts, so 0644 is the right mode.
+      writeFileSync(tmpPath, bytes, { mode: 0o644 });
+      if (binarySignature !== null) {
+        writeFileSync(`${tmpPath}.sig`, `${binarySignature}\n`, { mode: 0o644 });
+      }
       const finalPath = join(dir, this.artifactName(version, target, actual));
       if (existsSync(finalPath)) {
         unlinkSync(tmpPath);
@@ -576,7 +581,7 @@ export class ExecdDistribution {
           // A pre-T24a cache entry at the same content address gains its
           // sidecar instead of being re-served unsigned.
           if (!existsSync(`${finalPath}.sig`)) {
-            writeFileSync(`${finalPath}.sig`, `${binarySignature}\n`);
+            writeFileSync(`${finalPath}.sig`, `${binarySignature}\n`, { mode: 0o644 });
           }
         }
       } else {

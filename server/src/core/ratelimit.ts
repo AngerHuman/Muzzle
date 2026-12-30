@@ -37,13 +37,16 @@ export function retryAfterSeconds(oldest: number, windowMs: number, now: number)
  * out a valid mTLS exclave from the same IP, a stale-cookie
  * `/api/auth/session` probe must not burn the pairing budget, and an expiring
  * execd download token must not touch the admin API budget. No domain shares
- * state with another.
+ * state with another. 0.10.10 T24b: `exclave_enroll` separates CSR enrollment
+ * token guesses from both the mTLS handshake budget and the execd download
+ * budget, so a flooded enrollment endpoint cannot lock out live exclaves.
  */
 export const RATE_LIMIT_DOMAINS = [
   "auth_login",
   "admin_api_auth",
   "auth_pairing",
   "exclave_mtls_auth",
+  "exclave_enroll",
   "execd_download",
 ] as const;
 
@@ -64,6 +67,7 @@ export const DEFAULT_RATE_LIMIT_CONFIGS: Record<RateLimitDomain, RateLimitDomain
   admin_api_auth: { maxAttempts: 8, windowMs: 60_000, maxKeys: 4096 },
   auth_pairing: { maxAttempts: 5, windowMs: 60_000, maxKeys: 4096 },
   exclave_mtls_auth: { maxAttempts: 8, windowMs: 60_000, maxKeys: 4096 },
+  exclave_enroll: { maxAttempts: 8, windowMs: 60_000, maxKeys: 4096 },
   execd_download: { maxAttempts: 8, windowMs: 60_000, maxKeys: 4096 },
 };
 

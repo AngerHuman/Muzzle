@@ -169,15 +169,29 @@ export async function mintExecdDownloadTokenOverMtls(
   const dialer =
     deps.dialer ??
     (() => {
+      // 0.10.10: clientCert/clientKey are optional on Config (enrollment-era
+      // binaries carry no embedded key). The installer resolves the identity
+      // — embedded legacy credentials or the agent's stored enrollment —
+      // before calling the mint, so both are present here; this guard is
+      // defense in depth for any other caller.
+      const clientCert = config.clientCert;
+      const clientKey = config.clientKey;
+      if (clientCert === undefined || clientKey === undefined) {
+        throw new Error(
+          "the execd download token mint needs an mTLS client identity, but the config " +
+            "carries none (clientCert/clientKey are both absent); resolve one first " +
+            "(channel/enroll.ts resolveStoredIdentity)",
+        );
+      }
       const serverCerts = config.serverCerts;
       const pins = serverCerts.map((pem) => pinsOfPem(pem));
-      const tlsSigalgs = sigalgs([...serverCerts, config.clientCert]);
+      const tlsSigalgs = sigalgs([...serverCerts, clientCert]);
       return createBunDialer({
         hostname: host,
         port: config.tcpPort,
         tls: {
-          cert: config.clientCert,
-          key: config.clientKey,
+          cert: clientCert,
+          key: clientKey,
           // Handshake compatibility anchor; the pin check below is the identity.
           ca: caBundle(serverCerts),
           serverName: host,

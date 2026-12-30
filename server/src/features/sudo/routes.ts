@@ -8,7 +8,7 @@ import type {
 import { EXECD_SIGNATURE_HEADER } from "@muzzle/protocol/execd-signing";
 import type { ServerConfig } from "../../core/config";
 import { readJsonObject } from "../../core/http/body";
-import { errorJson, json } from "../../core/http/response";
+import { attachment, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin, withAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
@@ -200,20 +200,14 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
         return errorJson("Invalid, expired or already-used download token.", 401);
       }
       const file = Bun.file(pending.path);
-      const headers: Record<string, string> = {
-        "content-type": "application/octet-stream",
-        "content-length": String(file.size),
-        "content-disposition": `attachment; filename="muzzle-execd-${pending.target}"`,
-        "x-execd-sha256": pending.sha256,
-        "cache-control": "no-store",
-      };
+      const extraHeaders: Record<string, string> = { "x-execd-sha256": pending.sha256 };
       // T24a: the verified Ed25519 release signature reaches the installer so
       // it can verify the bytes itself against the pinned public key (absent
       // only for an unsigned release accepted through the Hub's opt-in).
       if (pending.signatureB64 !== null) {
-        headers[EXECD_SIGNATURE_HEADER] = pending.signatureB64;
+        extraHeaders[EXECD_SIGNATURE_HEADER] = pending.signatureB64;
       }
-      return new Response(file, { headers });
+      return attachment(file, `muzzle-execd-${pending.target}`, extraHeaders);
     },
   });
 }
