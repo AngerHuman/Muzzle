@@ -8,11 +8,20 @@ type MuzzleSocket<T> = Bun.ServerWebSocket<T>;
  * Bun reports the byte count it accepted (or `false` when the socket cannot take it)
  * and does not throw for either, so discarding the return value reports a dropped or
  * truncated frame as delivered.
+ *
+ * Bun reports `-1` when backpressure applied to the send buffer: the socket is
+ * alive and slowly draining, not broken. That is NOT a failed send — treating it
+ * as one evicts healthy slow admin channels in a storm (T20). The frame may be
+ * buffered or dropped by Bun either way and the console re-reads state over
+ * REST, so backpressure reads as accepted here.
  */
 export function trySendText<T>(ws: MuzzleSocket<T>, text: string): boolean {
   try {
     const accepted = ws.send(text);
-    if (typeof accepted === "number") return accepted === Buffer.byteLength(text, "utf8");
+    if (typeof accepted === "number") {
+      if (accepted === -1) return true;
+      return accepted === Buffer.byteLength(text, "utf8");
+    }
     return accepted === true;
   } catch {
     return false;

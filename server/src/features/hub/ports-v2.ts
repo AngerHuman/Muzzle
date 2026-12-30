@@ -45,7 +45,9 @@ import {
   Validator,
 } from "@muzzle/validator";
 import {
-  ErrorMessage,
+  encodeCappedErrorFrame,
+  encodeWireMessage,
+  HEADER_BYTES,
   OP_REQUEST_MAX_BYTES,
   OP_RESULT_MAX_BYTES,
   OpResult,
@@ -63,7 +65,12 @@ import type {
   OpAuditRow,
   OpOutcome,
 } from "../../core/ops";
-import { clampOpRequestBytes, ordinaryAuditRow } from "../../core/ops";
+import {
+  clampOpRequestBytes,
+  clampOpResultBytes,
+  OP_SEND_FAILED_ERROR_CODE,
+  ordinaryAuditRow,
+} from "../../core/ops";
 import { isRecord } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
@@ -198,6 +205,16 @@ const READY_TTL_MS = 60 * 60 * 1000;
  */
 const OP_TIMEOUT_ERROR_CODE = "op_timeout";
 
+/**
+ * T20: the structured code answered when an op's result overflows the frame
+ * budget (`clampOpResultBytes(config.opsFrameBytes)`). A Hub-level code like
+ * `op_timeout` — deliberately NOT in the retryable set: the result may have
+ * been partially produced server-side, and a blind retry of a non-idempotent
+ * op would orphan the first attempt. The peer renders the unknown code
+ * verbatim; the audit row records it via `takeSubstitution`.
+ */
+const OP_TOO_LARGE_ERROR_CODE = "too_large";
+
 /** The op_timeout error text (metadata only: a duration, never params). */
 function opTimeoutMessage(deadlineMs: number): string {
   return `Operation timed out after ${deadlineMs}ms.`;
@@ -229,6 +246,15 @@ class TunnelExclaveConnection implements ExclaveConnection {
    */
   private readonly timedOutOps = new Map<number, true>();
   private static readonly TIMED_OUT_OPS_CAP = 128;
+  /**
+   * T20: opIds whose requested frame was SUBSTITUTED by a structured error
+   * (an ok that overflowed the frame budget got a `too_large` answer). The
+   * audit path consumes the entry via {@link takeSubstitution} so the row
+   * records the answer the peer actually got. Bounded FIFO like the mute
+   * map; consumed on read.
+   */
+  private readonly substitutedOps = new Map<number, string>();
+  private static readonly SUBSTITUTED_OPS_CAP = 128;
   private domainLastActivity = Date.now();
   /** The tunnel's `lastActivityAt` as of the last presence write; see {@link ping}. */
   private lastSyncedAt: number;
@@ -237,6 +263,13 @@ class TunnelExclaveConnection implements ExclaveConnection {
     private readonly tunnel: Tunnel,
     readonly identity: ExclaveIdentity,
     private readonly hub: Hub,
+    /**
+     * T20: the outbound RESULT budget — `clampOpResultBytes(config.opsFrameBytes)`.
+     * Every ok frame is pre-encoded and measured against it before the
+     * kernel sees it; an overflow is answered with one structured
+     * `too_large` error, never a 1011 tunnel kill.
+     */
+    private readonly resultBudgetBytes: number,
   ) {
     // Start from the admission frame, not zero: the first heartbeat tick must
     // not rejuvenate a tunnel that has sent nothing since it was admitted.
@@ -263,6 +296,8 @@ class TunnelExclaveConnection implements ExclaveConnection {
     // prior late handler never settled must not have its new response
     // dropped by the leftover mute.
     this.timedOutOps.delete(opId);
+    // Same for a leftover substitution entry of a reused opId.
+    this.substitutedOps.delete(opId);
     this.opStartedAt.set(opId, performance.now());
   }
 
@@ -307,28 +342,74 @@ class TunnelExclaveConnection implements ExclaveConnection {
     }
   }
 
+  /**
+   * T20: remembers the structured code a send substituted for the requested
+   * frame (an ok that overflowed the frame budget got `too_large`). Bounded
+   * FIFO; consumed by {@link takeSubstitution}.
+   */
+  private rememberSubstitution(opId: number, code: string): void {
+    this.substitutedOps.set(opId, code);
+    if (this.substitutedOps.size > TunnelExclaveConnection.SUBSTITUTED_OPS_CAP) {
+      const oldest = this.substitutedOps.keys().next().value;
+      if (oldest !== undefined) this.substitutedOps.delete(oldest);
+    }
+  }
+
+  /**
+   * T20: remembers that this op's answer frame did NOT leave (a failed
+   * write, or no encodable shape at all) — unless a more specific
+   * substitution (e.g. `too_large`) was already recorded. The audit path
+   * reads it via {@link takeSubstitution}, so even a handler that ignores
+   * the send boolean is never audited as a delivered ok.
+   */
+  private rememberFailedAnswer(opId: number): void {
+    if (!this.substitutedOps.has(opId)) {
+      this.rememberSubstitution(opId, OP_SEND_FAILED_ERROR_CODE);
+    }
+  }
+
+  /**
+   * T20: the structured code a send substituted for this op's requested
+   * frame — `too_large` when an ok overflowed the frame budget, or
+   * `send_failed` when the answer frame never left — consumed once. The
+   * ports' audit path reads it after the handler settles so an ok that
+   * never left is recorded as the error the peer actually got, never as a
+   * delivered ok.
+   */
+  takeSubstitution(opId: number): string | undefined {
+    const code = this.substitutedOps.get(opId);
+    if (code !== undefined) this.substitutedOps.delete(opId);
+    return code;
+  }
+
   send(payload: unknown): boolean {
-    if (typeof payload !== "object" || payload === null) return true;
+    if (typeof payload !== "object" || payload === null) return false;
     const frame = payload as Record<string, unknown>;
 
     if (frame.type === "ok") {
       const opId = typeof frame.opId === "number" ? frame.opId : undefined;
       // An ok without a usable op id cannot be addressed on the tunnel;
       // unreachable in practice (the ops handler validates opId first).
-      if (opId === undefined) return true;
+      if (opId === undefined) return false;
       // F05: a late frame for an op that already got its op_timeout answer
-      // is dropped — exactly one response per op, never a double send.
+      // is dropped — exactly one response per op, never a double send. The
+      // op WAS answered (by the timeout frame), so this reads as delivered.
       if (this.timedOutOps.delete(opId)) return true;
       const startedAt = this.opStartedAt.get(opId);
       this.opStartedAt.delete(opId);
-      return this.tunnel.send(
+      const delivered = this.sendCappedResult(
         OpResult.build({
           opId,
           result: frame.result,
           durationMs:
             startedAt === undefined ? 0 : Math.max(0, Math.round(performance.now() - startedAt)),
         }),
+        opId,
       );
+      // T20: any undelivered answer is remembered for the audit path — a
+      // handler that ignores the boolean is still never audited as ok.
+      if (!delivered) this.rememberFailedAnswer(opId);
+      return delivered;
     }
 
     if (frame.type === "err") {
@@ -339,20 +420,70 @@ class TunnelExclaveConnection implements ExclaveConnection {
       // The err branch consumes the timing entry exactly like the ok one;
       // without this a failed op would leak its start time forever.
       if (opId !== null) this.opStartedAt.delete(opId);
-      return this.tunnel.send(
-        ErrorMessage.build({
-          opId,
-          code,
-          message: typeof frame.message === "string" ? frame.message : code,
-          retryable: RETRYABLE_OP_ERRORS.has(code),
-          ...(frame.details === undefined ? {} : { details: frame.details }),
-        }),
-      );
+      // T20: the error frame is built inside its 16 KiB wire cap — an
+      // oversized message/details is clipped to the largest shape that still
+      // encodes, so the peer learns the machine code instead of the kernel
+      // hard-closing the tunnel (1011) on the encode.
+      const capped = encodeCappedErrorFrame({
+        opId,
+        code,
+        message: typeof frame.message === "string" ? frame.message : code,
+        retryable: RETRYABLE_OP_ERRORS.has(code),
+        ...(frame.details === undefined ? {} : { details: frame.details }),
+      });
+      // No shape fits (a hostile code string): send nothing rather than let
+      // the kernel kill the tunnel on an unencodable frame.
+      if (capped === null) {
+        if (opId !== null) this.rememberFailedAnswer(opId);
+        return false;
+      }
+      const delivered = this.tunnel.send(capped.message, capped.encoded);
+      if (!delivered && opId !== null) this.rememberFailedAnswer(opId);
+      return delivered;
     }
 
     // Domain handshake frames (`welcome`/`pong`) have no wire counterpart:
-    // the tunnel handshake already answered them, so deny-by-default.
-    return true;
+    // the tunnel handshake already answered them, so deny-by-default — and
+    // nothing was delivered, so this reads false.
+    return false;
+  }
+
+  /**
+   * T20 frame budget: pre-encodes the RESULT and measures it against the
+   * operator's ops frame budget BEFORE the kernel sees it. An overflow (or
+   * an unencodable result) is answered with one structured `too_large`
+   * error — never a 1011 tunnel kill — and reads as NOT delivered (false),
+   * so the audit row cannot record an ok that never left; the substitution
+   * code is remembered for the audit path ({@link takeSubstitution}).
+   */
+  private sendCappedResult(message: OpResult, opId: number): boolean {
+    let encoded: Uint8Array;
+    try {
+      encoded = encodeWireMessage(message);
+    } catch {
+      return this.substituteTooLarge(opId);
+    }
+    if (encoded.length - HEADER_BYTES > this.resultBudgetBytes) {
+      return this.substituteTooLarge(opId);
+    }
+    return this.tunnel.send(message, encoded);
+  }
+
+  /**
+   * T20: answers an overflowing result with the one structured `too_large`
+   * error and returns false — the requested ok frame was not delivered.
+   * The error frame itself always fits its 16 KiB cap (fixed short text).
+   */
+  private substituteTooLarge(opId: number): false {
+    this.rememberSubstitution(opId, OP_TOO_LARGE_ERROR_CODE);
+    const capped = encodeCappedErrorFrame({
+      opId,
+      code: OP_TOO_LARGE_ERROR_CODE,
+      message: `Operation result exceeds the ${this.resultBudgetBytes}-byte frame budget.`,
+      retryable: false,
+    });
+    if (capped !== null) this.tunnel.send(capped.message, capped.encoded);
+    return false;
   }
 
   close(reason: CloseReason): void {
@@ -496,6 +627,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   // The shared audit recorder: one insert + broadcast path for every op row,
   // delegating to feature-owned hooks the composed descriptor declares.
   const recorder = new OpAuditRecorder(db, hub, ops.describe());
+  // T20: the single outbound RESULT budget every connection enforces —
+  // the operator's knob clamped to the OpResult wire cap.
+  const resultBudgetBytes = clampOpResultBytes(config.opsFrameBytes);
   // Feature-owned hooks learn about session ends through the hub's common
   // teardown paths (close, supersede, evict, shutdown) — exactly once each.
   hub.setSessionEndHandler((exclaveId, sessionId, reason) => {
@@ -656,6 +790,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       tunnel,
       { exclaveId, remoteAddr, userAgent: null, ctx },
       hub,
+      resultBudgetBytes,
     );
     connection.sessionId = sessionId;
     connection.helloCapabilities = helloCapabilitiesByTunnel.get(tunnel) ?? [];
@@ -714,9 +849,12 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // 0.9.13: the whitelisted traffic tag rides the same HELLO; unknown
       // values parse to null and are never emitted into ops_log.
       trafficTagByTunnel.set(tunnel, parseTrafficTag(hello.capabilities));
-      return {
-        ok: true as const,
-        welcome: Welcome.build({
+      // T20: the welcome is pre-encoded here so an over-budget frame is
+      // refused in a controlled way instead of hard-closing the tunnel
+      // inside the kernel's failEncode (1011) on the write.
+      let welcome: Welcome;
+      try {
+        welcome = Welcome.build({
           sessionId,
           serverNonce: crypto.randomUUID(),
           heartbeatMs: config.heartbeatIntervalMs,
@@ -733,7 +871,19 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           },
           capabilities: [...descriptor.capabilities],
           serverTime: new Date().toISOString(),
-        }),
+        });
+        encodeWireMessage(welcome);
+      } catch {
+        return {
+          ok: false as const,
+          code: 1011,
+          errorCode: "server_error",
+          reason: "welcome frame exceeded its wire budget",
+        };
+      }
+      return {
+        ok: true as const,
+        welcome,
       };
     },
 
@@ -792,16 +942,29 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         staged.binaryVersion = attestedVersion.value.binaryVersion;
       }
 
-      return {
-        ok: true as const,
-        ready: Ready.build({
+      // T20: same pre-encode guard as the welcome — an over-budget READY is
+      // refused in a controlled way, never a kernel 1011 on the write.
+      let ready: Ready;
+      try {
+        ready = Ready.build({
           capabilities: [...ops.describe().capabilities],
           // Absent resolver (not wired): `Boolean(undefined)` keeps every
           // exclave at `sudoEnabled: false`; app.ts wires the sudo-domain one.
           sudoEnabled: Boolean(deps.resolveSudoEnabled?.(exclaveId, attest.posture)),
           expiresAt: new Date(Date.now() + READY_TTL_MS).toISOString(),
           trustEpoch: 0,
-        }),
+        });
+        encodeWireMessage(ready);
+      } catch {
+        return {
+          ok: false as const,
+          code: 1011,
+          reason: "ready frame exceeded its wire budget",
+        };
+      }
+      return {
+        ok: true as const,
+        ready,
       };
     },
     // onEnroll/onRenew intentionally absent: client certificates stay baked
@@ -824,6 +987,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       tunnel,
       { exclaveId, remoteAddr: null, userAgent: null, ctx },
       hub,
+      resultBudgetBytes,
     );
     connection.sessionId = "";
     return connection;
@@ -956,6 +1120,14 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           connection.noteOpAbort(op.opId);
           return { status: "err", errorCode: "server_error" };
         });
+        // T20: an ok that overflowed the frame budget was answered with a
+        // structured error instead — the audit row records the answer the
+        // peer actually got, never a delivered ok.
+        const substituted = connection.takeSubstitution(op.opId);
+        const recorded: OpOutcome =
+          substituted === undefined
+            ? outcome
+            : { ...outcome, status: "err", errorCode: substituted };
         recorder.recordOp(
           {
             exclaveId,
@@ -963,7 +1135,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             method: op.method,
             opId: op.opId,
             params: op.params,
-            outcome,
+            outcome: recorded,
             startedAt,
             // 0.9.13: the tunnel's whitelisted HELLO traffic tag rides every
             // row of this op (null when absent/unknown). Ephemeral pre-HELLO
@@ -1018,6 +1190,12 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           });
           return { status: "err", errorCode: "server_error" };
         });
+        // T20: same substitution refinement as onOp (see there).
+        const substituted = connection.takeSubstitution(op.opId);
+        const recorded: OpOutcome =
+          substituted === undefined
+            ? outcome
+            : { ...outcome, status: "err", errorCode: substituted };
         recorder.recordOp(
           {
             exclaveId,
@@ -1025,7 +1203,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             method: op.method,
             opId: op.opId,
             params: op.params,
-            outcome,
+            outcome: recorded,
             startedAt,
           },
           ts,

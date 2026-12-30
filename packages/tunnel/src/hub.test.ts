@@ -1485,22 +1485,25 @@ describe("createHubServer", () => {
     await teardown(hub);
   });
 
-  test("36. sendEvent returns null and closes 1011 on an oversize payload", async () => {
+  test("36. sendEvent returns null on an oversize payload and keeps the tunnel alive", async () => {
     const hub = createTestHub();
     await hub.server.listen();
     const conn = hub.accept();
     await handshakeToReady(conn);
 
-    // The `Event` body is capped at 8 KiB: the encode failure is a hub bug
-    // path — the kernel closes the tunnel with 1011 and no eventId goes out.
+    // The `Event` body is capped at 8 KiB: the pre-encode fails here in
+    // sendEvent, so the caller gets null and the kernel never sees an
+    // unencodable frame — a healthy tunnel is NOT hard-closed (1011) over
+    // one oversized event (T20 frame budget).
     const tunnel = hub.server.getTunnel("exclave-1");
     expect(tunnel).toBeDefined();
     expect(
       hub.server.sendEvent("exclave-1", { kind: "nudge", payload: "x".repeat(9 * 1024) }),
     ).toBeNull();
 
-    const info = await tunnel?.closed;
-    expect(info?.code).toBe(1011);
+    // The tunnel stays open and keeps serving: a compact event still goes out.
+    expect(tunnel?.state).toBe("open");
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBe(1);
 
     await teardown(hub);
   });

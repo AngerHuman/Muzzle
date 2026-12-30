@@ -113,7 +113,7 @@ describe("hub admin channel failures", () => {
     }
   });
 
-  test("requests after an eviction are answered, not swallowed", () => {
+  test("requests after an eviction get silence — the channel is never resurrected (T20)", () => {
     const hub = makeHub();
     try {
       const channel = new FakeAdminChannel();
@@ -122,20 +122,21 @@ describe("hub admin channel failures", () => {
       hub.broadcast({ type: "exclave.deleted", exclaveId: "ex_1" });
       expect(channel.closed).not.toBeNull();
 
-      // Client survived the close race and asks anyway: the re-armed state
-      // gets the watch applied and the snapshot baseline goes out.
+      // The bus closed the socket honestly; a late request must not
+      // re-subscribe the evicted channel with a snapshot nobody consumed.
       channel.frames = [];
       channel.sendOk = true;
       hub.request(channel, { type: "logs.watch", exclaveId: "ex_1", reqId: "w1" });
+      hub.request(channel, { type: "resync", reqId: "r1" });
 
-      expect(channel.types()).toEqual(["snapshot"]);
-      expect(channel.frames[0]).toMatchObject({ reqId: "w1" });
+      expect(channel.frames).toEqual([]);
+      expect(channel.closed).toEqual({ code: 1001, reason: "send_failed" });
     } finally {
       hub.shutdown();
     }
   });
 
-  test("unknown frames on an evicted channel do not re-arm it", () => {
+  test("unknown frames and resync on an evicted channel do not re-arm it (T20)", () => {
     const hub = makeHub();
     try {
       const channel = new FakeAdminChannel();
@@ -149,7 +150,9 @@ describe("hub admin channel failures", () => {
       expect(channel.frames).toEqual([]); // no snapshot for unrecognized junk
 
       hub.request(channel, { type: "resync" });
-      expect(channel.types()).toEqual(["snapshot"]); // re-arm answers in full
+      // T20: no resurrection — an evicted channel gets silence, not a
+      // snapshot; the honest close stands.
+      expect(channel.frames).toEqual([]);
     } finally {
       hub.shutdown();
     }
@@ -167,11 +170,12 @@ describe("hub admin channel failures", () => {
       hub.request(channel, { type: "resync" });
       expect(channel.closed).toEqual({ code: 1001, reason: "send_failed" });
 
-      // Surviving client asks again after the close lands: clean re-arm.
+      // Surviving client asks again after the close lands: silence — the
+      // evicted channel is never resurrected (T20).
       channel.frames = [];
       channel.sendOk = true;
       hub.request(channel, { type: "resync" });
-      expect(channel.types()).toEqual(["snapshot"]);
+      expect(channel.frames).toEqual([]);
     } finally {
       hub.shutdown();
     }
@@ -257,7 +261,7 @@ describe("hub admin channel failures", () => {
     }
   });
 
-  test("a re-armed resync carries its reqId on the baseline snapshot", () => {
+  test("a resync on an evicted channel gets silence, not a resurrected snapshot (T20)", () => {
     const hub = makeHub();
     try {
       const channel = new FakeAdminChannel();
@@ -269,9 +273,9 @@ describe("hub admin channel failures", () => {
       channel.frames = [];
       channel.sendOk = true;
       hub.request(channel, { type: "resync", reqId: 21 });
-      expect(channel.frames).toEqual([expect.objectContaining({ type: "snapshot", reqId: 21 })]);
-      // Exactly one snapshot: the re-arm baseline is the answer, not a prelude.
-      expect(channel.types().filter((type) => type === "snapshot")).toHaveLength(1);
+      // No resurrection: the reqId is not answered on a channel the bus
+      // already closed honestly.
+      expect(channel.frames).toEqual([]);
     } finally {
       hub.shutdown();
     }

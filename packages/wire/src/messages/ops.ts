@@ -80,7 +80,14 @@ export class OpResult extends WireMessageBase {
   durationMs: number;
 }
 
-@WireMessage({ maxBody: 16 * 1024 })
+/**
+ * The wire cap on an `ErrorMessage` body: 16 KiB. Exported so hosts that
+ * pre-encode error frames (the frame-budget reply path) measure against the
+ * same constant the codec enforces.
+ */
+export const ERROR_MESSAGE_MAX_BYTES = 16 * 1024;
+
+@WireMessage({ maxBody: ERROR_MESSAGE_MAX_BYTES })
 export class ErrorMessage extends WireMessageBase {
   readonly type = MESSAGE_TYPE.ERROR;
 

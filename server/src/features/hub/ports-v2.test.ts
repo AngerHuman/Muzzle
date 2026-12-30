@@ -900,6 +900,145 @@ describe("opsPort.onOp", () => {
 });
 
 // ---------------------------------------------------------------------------
+// T20 frame budget: pre-encode budget, structured too_large, honest audit
+// ---------------------------------------------------------------------------
+
+describe("T20 frame budget replies", () => {
+  const limits = {
+    maxOpFrameBytes: 131_072,
+    maxConcurrentOps: 4,
+    opsPerWindow: 20,
+    windowMs: 10_000,
+    sessionStaleMs: 60_000,
+  };
+
+  /** Admits a tunnel through the notify port so the slot/session exist. */
+  function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
+    seedExclave(rig.db, exclaveId, FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
+    return tunnel;
+  }
+
+  /** A handler whose ok result is `blobBytes` of payload. */
+  function bigResultHandler(blobBytes: number): ExclaveOpsHandler {
+    return {
+      describe: () => ({ capabilities: ["secrets.list"], limits }),
+      handle: async (conn, payload) => {
+        // Deliberately ignores the send boolean — the ports layer must still
+        // audit the answer the peer actually got.
+        conn.send({
+          type: "ok",
+          opId: payload.opId,
+          result: { blob: "x".repeat(blobBytes) },
+        });
+        return { status: "ok", errorCode: null };
+      },
+    };
+  }
+
+  test("an ok over the operator frame budget is answered too_large; the tunnel stays open", async () => {
+    const rig = makeRig({ opsFrameBytes: 64 * 1024 }, { ops: bigResultHandler(100 * 1024) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(31, "secrets.list", {}));
+
+    // One structured too_large ERROR — never a RESULT, never a tunnel kill.
+    expect(tunnel.results()).toHaveLength(0);
+    const errors = tunnel.sent.filter((message) => message.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 31, code: "too_large", retryable: false });
+    expect(tunnel.state).toBe("open");
+
+    // The audit row records the answer the peer got, not a delivered ok.
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ op_id: 31, status: "err", error_code: "too_large" });
+  });
+
+  test("an ok over the OpResult wire cap is answered too_large, not a 1011 kill", async () => {
+    // Default budget (256 KiB): a 300 KiB result cannot even encode.
+    const rig = makeRig({}, { ops: bigResultHandler(300 * 1024) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(32, "secrets.list", {}));
+
+    expect(tunnel.results()).toHaveLength(0);
+    const errors = tunnel.sent.filter((message) => message.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 32, code: "too_large" });
+    expect(tunnel.state).toBe("open");
+
+    const rows = opLogRows(rig.db);
+    expect(rows[0]).toMatchObject({ op_id: 32, status: "err", error_code: "too_large" });
+  });
+
+  test("an error frame with an oversized message is clipped to its wire cap", async () => {
+    const loud: ExclaveOpsHandler = {
+      describe: () => ({ capabilities: ["secrets.list"], limits }),
+      handle: async (conn, payload) => {
+        conn.send({
+          type: "err",
+          opId: payload.opId,
+          code: "server_error",
+          message: "y".repeat(100 * 1024),
+        });
+        return { status: "err", errorCode: "server_error" };
+      },
+    };
+    const rig = makeRig({}, { ops: loud });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(33, "secrets.list", {}));
+
+    const errors = tunnel.sent.filter((message) => message.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    const error = errors[0] as unknown as { code: string; opId: number; message: string };
+    expect(error.code).toBe("server_error");
+    expect(error.opId).toBe(33);
+    // Clipped inside the 16 KiB ErrorMessage wire cap; the code survives.
+    expect(Buffer.byteLength(JSON.stringify(error), "utf8")).toBeLessThan(16 * 1024);
+    expect(tunnel.state).toBe("open");
+
+    // The clipped frame WAS delivered, so the audit keeps the op's own code.
+    const rows = opLogRows(rig.db);
+    expect(rows[0]).toMatchObject({ op_id: 33, status: "err", error_code: "server_error" });
+  });
+
+  test("an answer that never leaves is audited send_failed, never ok", async () => {
+    class FailTunnel extends FakeTunnel {
+      override send(): boolean {
+        return false;
+      }
+    }
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FailTunnel();
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(34, "secrets.list", {}));
+
+    // The vault handler answered ok; the frame never left the tunnel.
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ op_id: 34, status: "err", error_code: "send_failed" });
+  });
+
+  test("a welcome that cannot encode is refused, not a kernel 1011", async () => {
+    const huge: ExclaveOpsHandler = {
+      describe: () => ({ capabilities: ["cap".repeat(4000)], limits }),
+      handle: async () => ({ status: "ok", errorCode: null }),
+    };
+    const rig = makeRig({}, { ops: huge });
+
+    const decision = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
+    expect(decision.ok).toBe(false);
+    if (decision.ok) return;
+    expect(decision.code).toBe(1011);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // opsPort traffic tag (0.9.13: HELLO `traffic_tag:<value>` -> ops_log.traffic_tag)
 // ---------------------------------------------------------------------------
 

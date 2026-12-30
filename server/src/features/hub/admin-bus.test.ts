@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import type { AdminOperationProjection } from "@muzzle/protocol/admin";
+import type { AdminOperationProjection, OpLogEntry } from "@muzzle/protocol/admin";
+import { ADMIN_EVENT_MAX_BYTES } from "@muzzle/protocol/admin";
 import { openDatabase } from "../../core/db";
 import { type AdminApprovalsSource, AdminBus, PENDING_APPROVALS_SNAPSHOT_CAP } from "./admin-bus";
 import type { AdminChannel } from "./ports";
@@ -137,6 +138,96 @@ describe("admin bus snapshot: pendingApprovals", () => {
       expect(snapshot.pendingApprovals).toEqual([]);
     } finally {
       bus.shutdown();
+      db.close();
+    }
+  });
+});
+
+describe("admin bus frame budget (T20)", () => {
+  test("an oversized snapshot is trimmed to the admin frame cap, not evicted", () => {
+    const { bus, db } = makeBus();
+    try {
+      // One exclave with 100 sessions whose user agents blow the assembled
+      // snapshot far past the admin frame cap.
+      db.query(
+        `INSERT INTO exclaves
+          (id, name, token_hash, token_prefix, base_url, target, artifact_path,
+           artifact_size, downloads, created_at, revoked_at)
+         VALUES ('ex_1', 'laptop', 'hash', 'ex_1', 'http://127.0.0.1:8081',
+                 'bun-linux-x64', NULL, 0, 0, '2026-01-01T00:00:00.000Z', NULL)`,
+      ).run();
+      const insert = db.query(
+        `INSERT INTO sessions (id, exclave_id, connected_at, last_heartbeat_at, remote_addr, user_agent)
+         VALUES (?, 'ex_1', ?, '2026-01-01T00:00:00.000Z', '127.0.0.1', ?)`,
+      );
+      for (let i = 0; i < 100; i++) {
+        insert.run(
+          `sess_${String(i).padStart(3, "0")}`,
+          `2026-01-01T00:00:${String(i % 60).padStart(2, "0")}.000Z`,
+          "ua".repeat(1000),
+        );
+      }
+
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+
+      // Exactly one snapshot, inside the cap, and the channel stays open:
+      // trimming replaced the old send-and-evict behavior.
+      expect(channel.frames).toHaveLength(1);
+      const snapshot = channel.frames[0] as { type: string; sessions: unknown[] };
+      expect(snapshot.type).toBe("snapshot");
+      expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThanOrEqual(
+        ADMIN_EVENT_MAX_BYTES,
+      );
+      expect(snapshot.sessions.length).toBeGreaterThan(0);
+      expect(snapshot.sessions.length).toBeLessThan(100);
+      expect(channel.closed).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("an oversized logs.entry is dropped with a log, not sent into the window", () => {
+    const { bus, db } = makeBus();
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+      bus.request(channel, { type: "logs.watch" });
+      channel.frames = [];
+
+      const entry: OpLogEntry = {
+        id: 1,
+        ts: "2026-01-01T00:00:00.000Z",
+        exclaveId: "ex_1",
+        exclaveName: null,
+        sessionId: null,
+        opId: 7,
+        method: "secrets.list",
+        params: "p".repeat(ADMIN_EVENT_MAX_BYTES),
+        paramsTruncated: false,
+        status: "ok",
+        errorCode: null,
+        durationMs: 1,
+        sourceId: null,
+        trafficTag: null,
+      };
+      bus.broadcastLogEntry(entry);
+
+      // Dropped before the send: no eviction storm on a healthy channel.
+      expect(channel.frames).toEqual([]);
+      expect(channel.closed).toBeNull();
+      expect(warnings.some((line) => line.includes("dropping oversized logs.entry"))).toBe(true);
+
+      // A small entry still flows on the same channel afterwards.
+      bus.broadcastLogEntry({ ...entry, params: "{}" });
+      expect(channel.frames).toHaveLength(1);
+    } finally {
+      console.warn = original;
       db.close();
     }
   });

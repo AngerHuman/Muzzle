@@ -15,10 +15,13 @@ import type {
 import {
   buildOpsLimits,
   composeExclaveOps,
+  OP_SEND_FAILED_ERROR_CODE,
   OpsIdempotencyKeyError,
   ordinaryAuditRow,
   parseOpId,
   readOpIdempotencyKey,
+  sendOpsError,
+  sendOpsOk,
 } from "./ops";
 
 /**
@@ -417,9 +420,12 @@ describe("buildOpsLimits", () => {
     });
   });
 
-  test("a config below the wire cap advertises its own frame size", () => {
+  test("a config below the ErrorMessage cap is floored at the cap (T20)", () => {
+    // T20 lower bound: the knob never goes below the 16 KiB ErrorMessage
+    // wire cap, so a structured error answer always fits the budget.
     const config = testConfig({ opsFrameBytes: 4096 });
-    expect(buildOpsLimits(config).maxOpFrameBytes).toBe(4096);
+    expect(config.opsFrameBytes).toBe(16_384);
+    expect(buildOpsLimits(config).maxOpFrameBytes).toBe(16_384);
   });
 });
 
@@ -518,5 +524,50 @@ describe("readOpIdempotencyKey (review S5: DTO-validated, no handwritten checks)
     expect(
       readOpIdempotencyKey({ idempotencyKey: "idem-1", signal: true, deadlineMs: 5_000 }),
     ).toBe("idem-1");
+  });
+});
+
+describe("sendOpsOk/sendOpsError honest delivery contract (T20)", () => {
+  function peerWith(sendResult: boolean) {
+    const frames: Array<Record<string, unknown>> = [];
+    const peer = {
+      frames,
+      identity: { exclaveId: "ex_1" },
+      send(payload: unknown) {
+        frames.push(payload as Record<string, unknown>);
+        return sendResult;
+      },
+    };
+    return peer;
+  }
+
+  test("sendOpsOk records a delivered ok", () => {
+    const peer = peerWith(true);
+    expect(sendOpsOk(peer, 7, { handled: true })).toEqual({ status: "ok", errorCode: null });
+    expect(peer.frames).toHaveLength(1);
+  });
+
+  test("sendOpsOk never audits an ok whose frame did not leave", () => {
+    const peer = peerWith(false);
+    expect(sendOpsOk(peer, 7, { handled: true })).toEqual({
+      status: "err",
+      errorCode: OP_SEND_FAILED_ERROR_CODE,
+    });
+  });
+
+  test("sendOpsError keeps the op code when the frame was delivered", () => {
+    const peer = peerWith(true);
+    expect(sendOpsError(peer, 7, "not_found", "Secret not found.")).toEqual({
+      status: "err",
+      errorCode: "not_found",
+    });
+  });
+
+  test("sendOpsError records the delivery failure when the frame did not leave", () => {
+    const peer = peerWith(false);
+    expect(sendOpsError(peer, 7, "not_found", "Secret not found.")).toEqual({
+      status: "err",
+      errorCode: OP_SEND_FAILED_ERROR_CODE,
+    });
   });
 });
