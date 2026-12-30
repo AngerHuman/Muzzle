@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { projectSecretSummary } from "../src/core/secret-crypto";
 import { listSecretSummaries } from "../src/features/secrets/service";
 import { useTestServer } from "./helpers";
 
@@ -11,17 +12,25 @@ describe("secrets.list summary cap", () => {
         (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, created_at, updated_at)
        VALUES (?, ?, 'text', 1, 0, 0, '[]', '[]', ?, ?)`,
     );
+    // 0.10.9 T23: a raw write stores the payload AND its non-secret summary
+    // columns together — the listing reads the summary columns without
+    // decrypting `data`.
     const insertVal = ctx.instance.db.prepare(
-      `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
+      `INSERT INTO secret_values (secret_id, data, presence_json, uris_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
     );
     const now = new Date().toISOString();
     ctx.instance.db.transaction(() => {
       for (let index = 0; index < 513; index += 1) {
         const suffix = String(index).padStart(4, "0");
         insert.run(`sec_cap_${suffix}`, `cap_${suffix}`, now, now);
+        const payload = JSON.stringify({ type: "text", value: `value-${suffix}` });
+        const projection = projectSecretSummary(payload);
         insertVal.run(
           `sec_cap_${suffix}`,
-          JSON.stringify({ type: "text", value: `value-${suffix}` }),
+          payload,
+          projection.presenceJson,
+          projection.urisJson,
           now,
         );
       }

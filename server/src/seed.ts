@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { sha256Hex } from "./core/crypto";
 import { isDatabaseEmpty } from "./core/db";
+import { encryptSecretForStorage, projectSecretSummary } from "./core/secret-crypto";
 
 interface DemoSecret {
   id: string;
@@ -78,7 +79,8 @@ export async function seedDemo(
      VALUES (?, ?, 'text', ?, ?, ?, ?, ?, 'all', ?, ?)`,
   );
   const insertSecretValue = db.prepare(
-    `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
+    `INSERT INTO secret_values (secret_id, data, presence_json, uris_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)`,
   );
   const insertExclave = db.prepare(
     `INSERT INTO exclaves
@@ -113,9 +115,16 @@ export async function seedDemo(
         createdAt,
         secret.updatedAt,
       );
+      // 0.10.9 T23: route the payload through the same storage helpers as the
+      // repository — encrypted under the database's KEK when one is
+      // configured, plus the non-secret summary columns.
+      const payload = JSON.stringify({ type: "text", value: secret.value });
+      const projection = projectSecretSummary(payload);
       insertSecretValue.run(
         secret.id,
-        JSON.stringify({ type: "text", value: secret.value }),
+        encryptSecretForStorage(db, payload),
+        projection.presenceJson,
+        projection.urisJson,
         secret.updatedAt,
       );
     }
@@ -180,7 +189,7 @@ if (import.meta.main) {
   const { loadConfig } = await import("./core/config");
   const { openDatabase } = await import("./core/db");
   const config = loadConfig();
-  const db = openDatabase(config.dbPath);
+  const db = openDatabase(config.dbPath, { secretKeyRing: config.secretKeyRing });
 
   try {
     const result = await seedDemo(db, { force });

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
+import { decryptSecretFromStorage, encryptSecretForStorage } from "../../core/secret-crypto";
 import { specFor } from "./specs";
 import type { SourceRow, ValidatedSourceCreate } from "./types";
 
@@ -11,22 +12,39 @@ const SOURCE_SELECT = `
   FROM secret_sources
 `;
 
+/**
+ * Decrypts `config_json` of a source row (0.10.9 T23) — the Vaultwarden
+ * masterPassword/clientSecret live there, so it is envelope-encrypted at rest
+ * like `secret_values.data`. Decryption happens HERE in JS, never in SQL:
+ * plaintext rows pass through (legacy databases), encrypted rows decrypt
+ * through the database's registered KEK ring and throw fail-closed when the
+ * key is missing or wrong. The service layer only ever sees plaintext JSON.
+ */
+function decryptSourceRow(db: Database, row: SourceRow): SourceRow {
+  return { ...row, config_json: decryptSecretFromStorage(db, row.config_json) };
+}
+
 export function listSourceRows(db: Database): SourceRow[] {
-  return db.query(`${SOURCE_SELECT} ORDER BY created_at ASC`).all() as SourceRow[];
+  const rows = db.query(`${SOURCE_SELECT} ORDER BY created_at ASC`).all() as SourceRow[];
+  return rows.map((row) => decryptSourceRow(db, row));
 }
 
 export function listEnabledSourceRows(db: Database): SourceRow[] {
-  return db
+  const rows = db
     .query(`${SOURCE_SELECT} WHERE enabled = 1 ORDER BY created_at ASC`)
     .all() as SourceRow[];
+  return rows.map((row) => decryptSourceRow(db, row));
 }
 
 export function getSourceRow(db: Database, id: string): SourceRow | undefined {
-  return (db.query(`${SOURCE_SELECT} WHERE id = ?`).get(id) as SourceRow | null) ?? undefined;
+  const row = (db.query(`${SOURCE_SELECT} WHERE id = ?`).get(id) as SourceRow | null) ?? undefined;
+  return row ? decryptSourceRow(db, row) : undefined;
 }
 
 export function getSourceRowByName(db: Database, name: string): SourceRow | undefined {
-  return (db.query(`${SOURCE_SELECT} WHERE name = ?`).get(name) as SourceRow | null) ?? undefined;
+  const row =
+    (db.query(`${SOURCE_SELECT} WHERE name = ?`).get(name) as SourceRow | null) ?? undefined;
+  return row ? decryptSourceRow(db, row) : undefined;
 }
 
 export function listCredentialRefs(db: Database): string[] {
@@ -42,8 +60,13 @@ export function listCredentialRefs(db: Database): string[] {
     if (row.credential_ref) names.add(row.credential_ref);
     const envKeys = specFor(row.kind)?.envConfigKeys;
     if (!envKeys) continue;
+    // 0.10.9 T23: config_json may be encrypted at rest — decrypt in JS (the
+    // KEK ring is registered on the database handle), never in SQL. A decrypt
+    // failure propagates (fail-closed); only unreadable JSON is tolerated,
+    // as before.
+    const configJson = decryptSecretFromStorage(db, row.config_json);
     try {
-      const cfg = JSON.parse(row.config_json) as Record<string, unknown>;
+      const cfg = JSON.parse(configJson) as Record<string, unknown>;
       for (const field of envKeys) {
         if (typeof cfg[field] === "string" && cfg[field] !== "") {
           names.add(cfg[field] as string);
@@ -74,7 +97,8 @@ export function insertSourceRow(db: Database, input: ValidatedSourceCreate): Sou
     input.name,
     input.kind,
     input.baseUrl,
-    JSON.stringify(input.config),
+    // 0.10.9 T23: config_json carries provider credentials — encrypt at rest.
+    encryptSecretForStorage(db, JSON.stringify(input.config)),
     input.credentialRef,
     input.refreshMode,
     input.refreshTtlMs,
@@ -120,7 +144,14 @@ export function updateSourceRow(
   for (const [key, value] of Object.entries(patch)) {
     if (value !== undefined) {
       columns.push(`${key} = ?`);
-      values.push(value);
+      // 0.10.9 T23: a config_json patch arrives as plaintext JSON from the
+      // service layer and is encrypted here, so every writer of the column
+      // goes through the same helper.
+      values.push(
+        key === "config_json" && typeof value === "string"
+          ? encryptSecretForStorage(db, value)
+          : value,
+      );
     }
   }
 

@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   DEFAULT_API_PORT,
   DEFAULT_BROWSER_MAX_SESSIONS,
@@ -825,5 +828,116 @@ describe("0.9.3 MUZZLE_BROWSER_AUTO_SCREENSHOT", () => {
         /MUZZLE_BROWSER_AUTO_SCREENSHOT/,
       );
     }
+  });
+});
+
+describe("0.10.9 T23 master key (KEK) env", () => {
+  /** Synthetic key material: deterministic byte patterns, never real secrets. */
+  const KEY_A = new Uint8Array(32).fill(0xaa);
+  const KEY_B = new Uint8Array(32).fill(0xbb);
+  const HEX_A = Buffer.from(KEY_A).toString("hex");
+  const B64_A = Buffer.from(KEY_A).toString("base64");
+  const B64URL_A = Buffer.from(KEY_A).toString("base64url");
+
+  test("absent reads as no ring (backward compatibility)", () => {
+    expect(loadConfig({}, {}).secretKeyRing).toBeNull();
+    expect(loadConfig({}, { MUZZLE_MASTER_KEY: "" }).secretKeyRing).toBeNull();
+    expect(loadConfig({}, { MUZZLE_MASTER_KEY: "   " }).secretKeyRing).toBeNull();
+  });
+
+  test("accepts 64 hex chars, base64 and base64url of exactly 32 bytes", () => {
+    for (const raw of [HEX_A, B64_A, B64URL_A, `  ${HEX_A}\n`]) {
+      const ring = loadConfig({}, { MUZZLE_MASTER_KEY: raw }).secretKeyRing;
+      expect(ring).not.toBeNull();
+      expect(Buffer.from(ring?.current ?? []).equals(Buffer.from(KEY_A))).toBe(true);
+      expect(ring?.previous).toBeUndefined();
+    }
+  });
+
+  test("an invalid key fails startup fast and never echoes the key material", () => {
+    for (const bad of ["abcd", "z".repeat(64), Buffer.from(new Uint8Array(16)).toString("hex")]) {
+      try {
+        loadConfig({}, { MUZZLE_MASTER_KEY: bad });
+        throw new Error("expected loadConfig to refuse");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        expect(message).toContain("MUZZLE_MASTER_KEY");
+        expect(message).not.toContain(bad);
+      }
+    }
+  });
+
+  test("env var and keyfile set at once is refused as ambiguous", () => {
+    expect(() =>
+      loadConfig({}, { MUZZLE_MASTER_KEY: HEX_A, MUZZLE_MASTER_KEY_FILE: "/tmp/key" }),
+    ).toThrow(/both set/);
+  });
+
+  test("a previous key without a current key is refused", () => {
+    expect(() => loadConfig({}, { MUZZLE_MASTER_KEY_PREVIOUS: HEX_A })).toThrow(
+      /MUZZLE_MASTER_KEY_PREVIOUS/,
+    );
+  });
+
+  test("the previous slot carries the rotation key", () => {
+    const ring = loadConfig(
+      {},
+      { MUZZLE_MASTER_KEY: HEX_A, MUZZLE_MASTER_KEY_PREVIOUS: Buffer.from(KEY_B).toString("hex") },
+    ).secretKeyRing;
+    expect(Buffer.from(ring?.current ?? []).equals(Buffer.from(KEY_A))).toBe(true);
+    expect(Buffer.from(ring?.previous ?? []).equals(Buffer.from(KEY_B))).toBe(true);
+  });
+
+  test("an explicit override wins verbatim", () => {
+    const override = { current: KEY_B };
+    expect(
+      loadConfig({ secretKeyRing: override }, { MUZZLE_MASTER_KEY: HEX_A }).secretKeyRing,
+    ).toBe(override);
+    expect(
+      loadConfig({ secretKeyRing: null }, { MUZZLE_MASTER_KEY: HEX_A }).secretKeyRing,
+    ).toBeNull();
+  });
+});
+
+describe("0.10.9 T23 master key file (MUZZLE_MASTER_KEY_FILE)", () => {
+  const KEY_A = new Uint8Array(32).fill(0xaa);
+  const HEX_A = Buffer.from(KEY_A).toString("hex");
+
+  function withKeyFile(content: string, mode: number, run: (path: string) => void): void {
+    const dir = mkdtempSync(join(tmpdir(), "muzzle-keyfile-test-"));
+    try {
+      const path = join(dir, "master.key");
+      writeFileSync(path, content, { mode });
+      chmodSync(path, mode);
+      run(path);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("a 0600 keyfile with hex or base64 content is accepted (whitespace trimmed)", () => {
+    for (const content of [HEX_A, `${HEX_A}\n`, Buffer.from(KEY_A).toString("base64")]) {
+      withKeyFile(content, 0o600, (path) => {
+        const ring = loadConfig({}, { MUZZLE_MASTER_KEY_FILE: path }).secretKeyRing;
+        expect(Buffer.from(ring?.current ?? []).equals(Buffer.from(KEY_A))).toBe(true);
+      });
+    }
+  });
+
+  test("a group/world-readable keyfile is refused (fail-closed)", () => {
+    withKeyFile(HEX_A, 0o644, (path) => {
+      expect(() => loadConfig({}, { MUZZLE_MASTER_KEY_FILE: path })).toThrow(/0600/);
+    });
+  });
+
+  test("a missing keyfile and an invalid keyfile content are refused", () => {
+    expect(() => loadConfig({}, { MUZZLE_MASTER_KEY_FILE: "/nonexistent/master.key" })).toThrow(
+      /does not exist/,
+    );
+    withKeyFile("not-a-key", 0o600, (path) => {
+      expect(() => loadConfig({}, { MUZZLE_MASTER_KEY_FILE: path })).toThrow(
+        /MUZZLE_MASTER_KEY_FILE/,
+      );
+    });
   });
 });

@@ -1,3 +1,4 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   BROWSER_AUTO_SCREENSHOT_MESSAGE,
@@ -35,6 +36,7 @@ import {
 } from "@muzzle/validator";
 import { ERROR_MESSAGE_MAX_BYTES, OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import { isValidIpOrCidr } from "./http/edge";
+import { decodeMasterKeyText, type SecretKeyRing } from "./secret-crypto";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS } from "./tls";
 
 type PasswordSource = "env" | "demo" | "generated";
@@ -286,6 +288,23 @@ export interface ServerConfig {
    * are not in use. Env: MUZZLE_BROWSER_PROFILE_TTL_DAYS.
    */
   browserProfileTtlMs: number;
+  /**
+   * 0.10.9 T23: the KEK ring for envelope encryption of `secret_values.data`
+   * and `secret_sources.config_json` at rest (docs/design/secret-encryption-at-rest.md).
+   * The key never lives in the database. `null` means no master key is
+   * configured: existing plaintext rows keep working (the Hub warns loudly at
+   * startup) and writes stay plaintext until a key is configured; a database
+   * that already contains encrypted rows REFUSES to open without its key.
+   *
+   * Env: MUZZLE_MASTER_KEY (32 bytes as 64 hex chars or base64/base64url) or
+   * MUZZLE_MASTER_KEY_FILE (path to a 0600 keyfile holding the same text
+   * formats) for the current key; MUZZLE_MASTER_KEY_PREVIOUS /
+   * MUZZLE_MASTER_KEY_PREVIOUS_FILE for the rotation window. An invalid key,
+   * a group/world-readable keyfile, or both variants of one key set at once
+   * fail startup fast — key material never warns-and-falls-back, and it is
+   * never echoed into logs or error messages.
+   */
+  secretKeyRing: SecretKeyRing | null;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -778,6 +797,119 @@ function resolvePassword(
   return { password: generatePassword(), passwordSource: "generated" };
 }
 
+// --- 0.10.9 T23: master key (KEK) env parsing -------------------------------------
+//
+// Key material fails startup fast on any misconfiguration (unlike the
+// warn-and-fallback knobs above): a key that silently did not take effect
+// would leave secrets unencrypted while the operator believes otherwise.
+// The raw key text is NEVER echoed into warnings or error messages.
+
+/** The failure message for a malformed master key (contains no key material). */
+const MASTER_KEY_MESSAGE = "expected a 32-byte key as 64 hex characters or base64/base64url";
+
+/**
+ * Master-key env DTO: blank reads as absent, otherwise trim, decode the text
+ * format (hex / base64 / base64url — the codec is decodeMasterKeyText, a
+ * documented byte-format exception) and assert the decoded key is exactly 32
+ * bytes. Decorator order is TC39 bottom-up: IsString → Trim →
+ * IsBlankAsAbsent → Transform (text → bytes) → Custom (length check).
+ */
+class MasterKeyEnvDto extends Validator {
+  @Custom((value) => {
+    const key = value as unknown;
+    return key instanceof Uint8Array && key.byteLength === 32 ? true : MASTER_KEY_MESSAGE;
+  })
+  @Transform((value) =>
+    typeof (value as unknown) === "string"
+      ? decodeMasterKeyText(value as string)
+      : (value as unknown),
+  )
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: Uint8Array;
+}
+
+/**
+ * Validates one master-key text through the DTO. Fail-closed: an invalid key
+ * throws (naming the variable, never the key material) instead of reading as
+ * "no key configured".
+ */
+function validateMasterKey(envName: string, raw: string): Uint8Array {
+  const result = MasterKeyEnvDto.validate<{ value?: Uint8Array }>({ value: raw });
+  const key = result.ok ? result.value.value : undefined;
+  if (key instanceof Uint8Array) return key;
+  const issue = result.ok ? MASTER_KEY_MESSAGE : (result.issues[0]?.message ?? MASTER_KEY_MESSAGE);
+  throw new Error(`[config] ${envName}: ${issue}; refusing to start.`);
+}
+
+/**
+ * Reads a master key from a keyfile (MUZZLE_MASTER_KEY_FILE and friends). The
+ * file must exist, must not be group/world-accessible (0600, like the database
+ * itself — a readable keyfile defeats the encryption), and must hold the key
+ * as text in one of the accepted formats (surrounding whitespace is trimmed,
+ * so a trailing newline is fine).
+ */
+function readMasterKeyFile(envName: string, path: string): Uint8Array {
+  if (!existsSync(path)) {
+    throw new Error(`[config] ${envName}: key file ${path} does not exist; refusing to start.`);
+  }
+  const mode = statSync(path).mode & 0o777;
+  if ((mode & 0o077) !== 0) {
+    throw new Error(
+      `[config] ${envName}: key file ${path} is group/world-accessible (mode 0${mode.toString(8)}); ` +
+        `it holds the master key and must be 0600. Run: chmod 600 ${path} — then restart.`,
+    );
+  }
+  return validateMasterKey(envName, readFileSync(path, "utf8"));
+}
+
+/**
+ * Resolves one key slot (current or previous) from its env var / keyfile pair.
+ * Both set at once is an ambiguous misconfiguration and fails startup.
+ */
+function masterKeySlotEnv(
+  env: Record<string, string | undefined>,
+  envName: string,
+  fileEnvName: string,
+): Uint8Array | undefined {
+  const rawValue = trimmedEnv(env[envName]);
+  const rawFile = trimmedEnv(env[fileEnvName]);
+  if (rawValue && rawFile) {
+    throw new Error(
+      `[config] ${envName} and ${fileEnvName} are both set; configure exactly one ` +
+        `master key source; refusing to start.`,
+    );
+  }
+  if (rawValue) return validateMasterKey(envName, rawValue);
+  if (rawFile) return readMasterKeyFile(fileEnvName, rawFile);
+  return undefined;
+}
+
+/**
+ * The KEK ring for envelope encryption at rest (0.10.9 T23). A previous key
+ * without a current key is meaningless (nothing would encrypt under it) and
+ * fails startup; with both set, the startup migration re-encrypts rows that
+ * only the previous key opens (the rotation procedure — see
+ * docs/design/secret-encryption-at-rest.md).
+ */
+function masterKeyRingEnv(env: Record<string, string | undefined>): SecretKeyRing | null {
+  const current = masterKeySlotEnv(env, "MUZZLE_MASTER_KEY", "MUZZLE_MASTER_KEY_FILE");
+  const previous = masterKeySlotEnv(
+    env,
+    "MUZZLE_MASTER_KEY_PREVIOUS",
+    "MUZZLE_MASTER_KEY_PREVIOUS_FILE",
+  );
+  if (previous !== undefined && current === undefined) {
+    throw new Error(
+      "[config] MUZZLE_MASTER_KEY_PREVIOUS is set but no current master key " +
+        "(MUZZLE_MASTER_KEY / MUZZLE_MASTER_KEY_FILE) is configured; refusing to start.",
+    );
+  }
+  if (current === undefined) return null;
+  return previous === undefined ? { current } : { current, previous };
+}
+
 export function loadConfig(
   overrides: ConfigOverrides = {},
   env: Record<string, string | undefined> = process.env,
@@ -1064,5 +1196,8 @@ export function loadConfig(
       // Env is in DAYS (operator-facing); the config carries milliseconds.
       positiveInt(env.MUZZLE_BROWSER_PROFILE_TTL_DAYS, 30, "MUZZLE_BROWSER_PROFILE_TTL_DAYS") *
         86_400_000,
+    // 0.10.9 T23: an explicit override wins verbatim, like every other knob.
+    secretKeyRing:
+      overrides.secretKeyRing !== undefined ? overrides.secretKeyRing : masterKeyRingEnv(env),
   };
 }

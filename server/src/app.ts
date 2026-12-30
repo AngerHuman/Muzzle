@@ -346,7 +346,11 @@ class MuzzleApp {
 export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promise<MuzzleServer> {
   requireBunVersion();
   const config = loadConfig(overrides);
-  const db = openDatabase(config.dbPath);
+  // 0.10.9 T23: the KEK ring travels with the open — the startup migration
+  // re-encrypts plaintext rows (or refuses a keyless/wrong-key open of an
+  // encrypted database) and registers the ring on the handle for every
+  // repository read/write.
+  const db = openDatabase(config.dbPath, { secretKeyRing: config.secretKeyRing });
   // Sessions left open by a crash are closed before the server accepts traffic.
   closeAllOpenSessions(db, "server_restart");
 
