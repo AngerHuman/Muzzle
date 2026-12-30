@@ -51,7 +51,15 @@ jobs:
           exit 1
 
       - name: Build an exclave artifact inside the image
-        run: docker run --rm muzzle-smoke sh clients/basic/build.sh
+        # 0.10.9 T25 follow-up: the image entrypoint drops to the non-root
+        # bun user (uid 1000) and /app is root-owned, so the build must run
+        # from a WRITABLE workdir with an absolute OUTFILE. The script's
+        # default OUTFILE (dist/muzzle-exclave) is relative to cwd — under
+        # the image WORKDIR /app that is root-owned and the build fails with
+        # EACCES. /tmp is world-writable (1777) in the image; the source
+        # tree stays readable (the Dockerfile chmods a+rX /app) and the bun
+        # install cache lives on the bun-owned /app/data volume.
+        run: docker run --rm -w /tmp -e OUTFILE=/tmp/muzzle-exclave muzzle-smoke sh /app/clients/basic/build.sh
 
       # F84 (production SudoGateSection container coverage): drive the real
       # console Sudo gate in headless Chromium against the RUNNING muzzle-smoke
