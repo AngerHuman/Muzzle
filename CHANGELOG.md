@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.10.13](https://github.com/AngerHuman/Muzzle/compare/v0.10.12...v0.10.13) (2026-12-30)
+
+
+### Bug Fixes
+
+* 0.10.13 DRY/SSOT cleanup batch and container pairing (T36-T41, T45) ([bff3e06](https://github.com/AngerHuman/Muzzle/commit/bff3e0674af1295bd2b1d24c5ba460692e826546))
+* **deploy:** support 'docker exec -it muzzle bun run pair' in the server image (T45) ([e776d7e](https://github.com/AngerHuman/Muzzle/commit/e776d7eb83fbc23ebf31e3861bd2f6b3f6fabbc5))
+* **docker,scripts:** copy @muzzle/node-kit in every image stage and gate workspace parity ([f22e097](https://github.com/AngerHuman/Muzzle/commit/f22e097177a97fc7eb48ee409d3e6fd13fc8061f))
+* **node-kit,server,client,execd:** share node fs/crypto primitives via a new workspace package ([d8bf838](https://github.com/AngerHuman/Muzzle/commit/d8bf838a5ba6e8b9a5fbd1ab895313411e0a970f))
+* **node-kit:** load the barrel in tests so coverage records src/index.ts ([ebac251](https://github.com/AngerHuman/Muzzle/commit/ebac25175f22584fdeaaaf451c07b01310453218))
+* **protocol,execd,client:** unify host-state validation, execd dispatch and install paths ([f4953a2](https://github.com/AngerHuman/Muzzle/commit/f4953a2c467b188f8487be2705c7ee42302ab314))
+* **protocol,server,client:** single-source operation method, status and error vocabularies ([1794a0b](https://github.com/AngerHuman/Muzzle/commit/1794a0be46c1fb7db6e9cfa2eb096292f4edda7a))
+* **protocol,server,navigator,client:** single-source browser error and result vocabularies ([0f94c09](https://github.com/AngerHuman/Muzzle/commit/0f94c090e9570687b3a0a15a5791a4cb5dbb50ea))
+* **protocol,wire,server,navigator,client,web:** derive version, timer, port and quota defaults from shared constants ([1c4ef78](https://github.com/AngerHuman/Muzzle/commit/1c4ef78053d80436a199c7499556784ef5e2c358))
+* **wire,tunnel,server,client:** unify wire close-code policy across surfaces ([589aa9d](https://github.com/AngerHuman/Muzzle/commit/589aa9dd07b7d154f24c2eabb0777eb4b38388d4))
+
 ## [0.10.12](https://github.com/AngerHuman/Muzzle/compare/v0.10.11...v0.10.12) (2026-12-30)
 
 
