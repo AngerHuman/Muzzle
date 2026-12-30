@@ -220,6 +220,11 @@ const BUILD_ENV_ALLOWLIST = [
  * multi-pin rotation list (`MUZZLE_EMBED_SERVER_CERTS`) is a build input, not
  * a credential — it is validated by `checkForwardedServerCerts` before the
  * build runs and forwarded verbatim like the other `MUZZLE_EMBED_*` values.
+ * The 0.10.11 HTTP-enrollment opt-in reaches the subprocess ONLY as the
+ * explicit `MUZZLE_EMBED_ENROLL_ALLOW_HTTP=1` build input derived from the
+ * parsed Hub config (`input.config.enrollAllowHttp`) — the raw Hub-side
+ * `MUZZLE_ENROLL_ALLOW_HTTP` is never inherited, so the allowlist is
+ * unchanged.
  */
 export function buildSpawnEnv(
   input: Pick<
@@ -232,6 +237,7 @@ export function buildSpawnEnv(
     | "enrollToken"
     | "serverCertPem"
     | "exclaveId"
+    | "config"
   >,
   outfile: string,
 ): Record<string, string> {
@@ -256,6 +262,12 @@ export function buildSpawnEnv(
   }
   if (input.enrollToken !== undefined) {
     env.MUZZLE_EMBED_ENROLL_TOKEN = input.enrollToken;
+  }
+  // 0.10.11: the explicit HTTP-enrollment opt-in travels into the artifact
+  // only when the parsed Hub config enables it — the binary's enrollment
+  // scheme gate stays https-only otherwise (fail-closed default preserved).
+  if (input.config.enrollAllowHttp) {
+    env.MUZZLE_EMBED_ENROLL_ALLOW_HTTP = "1";
   }
   env.MUZZLE_EMBED_SERVER_CERT = input.serverCertPem;
   // The product version of the Hub that builds the artifact: a compiled
@@ -299,6 +311,8 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
           ? { clientCert: input.clientCert, clientKey: input.clientKey }
           : {}),
         ...(input.enrollToken !== undefined ? { enrollToken: input.enrollToken } : {}),
+        // 0.10.11: additive — present only when the Hub opted into HTTP enrollment.
+        ...(input.config.enrollAllowHttp ? { enrollAllowHttp: true } : {}),
         serverCert: input.serverCertPem,
         // Additive: present only when MUZZLE_EMBED_SERVER_CERTS is configured.
         ...(serverCerts ? { serverCerts } : {}),

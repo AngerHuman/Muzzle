@@ -72,6 +72,40 @@ describe("configuration", () => {
     ).toBe(false);
   });
 
+  test("MUZZLE_ENROLL_ALLOW_HTTP: strict boolean opt-in, default OFF, junk fails closed (0.10.11)", () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      // Fail closed by default and on explicit falsy keywords.
+      expect(loadConfig({}, {}).enrollAllowHttp).toBe(false);
+      expect(loadConfig({}, { MUZZLE_ENROLL_ALLOW_HTTP: "0" }).enrollAllowHttp).toBe(false);
+      expect(loadConfig({}, { MUZZLE_ENROLL_ALLOW_HTTP: "false" }).enrollAllowHttp).toBe(false);
+      expect(loadConfig({}, { MUZZLE_ENROLL_ALLOW_HTTP: "no" }).enrollAllowHttp).toBe(false);
+      // The explicit opt-in (any case, trimmed).
+      expect(loadConfig({}, { MUZZLE_ENROLL_ALLOW_HTTP: "1" }).enrollAllowHttp).toBe(true);
+      expect(loadConfig({}, { MUZZLE_ENROLL_ALLOW_HTTP: " TRUE " }).enrollAllowHttp).toBe(true);
+      expect(loadConfig({}, { MUZZLE_ENROLL_ALLOW_HTTP: "yes" }).enrollAllowHttp).toBe(true);
+      // Junk warns and fails closed — a typo must never enable plaintext enrollment.
+      expect(loadConfig({}, { MUZZLE_ENROLL_ALLOW_HTTP: "yep" }).enrollAllowHttp).toBe(false);
+      // Overrides still win over env.
+      expect(
+        loadConfig({ enrollAllowHttp: false }, { MUZZLE_ENROLL_ALLOW_HTTP: "1" }).enrollAllowHttp,
+      ).toBe(false);
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(
+      warnings.some((line) => line.includes("MUZZLE_ENROLL_ALLOW_HTTP") && line.includes("yep")),
+    ).toBe(true);
+    // Enabling it warns loudly at startup (the security warning).
+    expect(
+      warnings.some(
+        (line) => line.includes("WARNING") && line.includes("MUZZLE_ENROLL_ALLOW_HTTP"),
+      ),
+    ).toBe(true);
+  });
+
   test("cert algorithms default to ML-DSA-65 and ed25519 stays a valid explicit value", () => {
     const defaults = loadConfig({}, {});
     expect(defaults.tlsCertAlg).toBe("ml-dsa-65");

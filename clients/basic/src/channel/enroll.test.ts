@@ -322,6 +322,81 @@ describe("resolveClientIdentity — enrollment", () => {
     }
   });
 
+  test("plain http non-loopback needs the explicit opt-in: embedded flag or runtime env (0.10.11)", async () => {
+    // Default stays fail-closed: no flag, no runtime env.
+    const refusedDir = tempRuntimeDir();
+    await expect(
+      resolveClientIdentity(makeConfig({ baseUrl: "http://muzzle:8081" }), {
+        fetchFn: noNetwork,
+        env: { MUZZLE_RUNTIME_DIR: refusedDir },
+      }),
+    ).rejects.toThrow(/must be https/);
+    // An explicit false changes nothing.
+    await expect(
+      resolveClientIdentity(makeConfig({ baseUrl: "http://muzzle:8081", enrollAllowHttp: false }), {
+        fetchFn: noNetwork,
+        env: { MUZZLE_RUNTIME_DIR: tempRuntimeDir() },
+      }),
+    ).rejects.toThrow(/must be https/);
+
+    // The embedded build flag enables it…
+    const flagDir = tempRuntimeDir();
+    const flagHub = fakeHub();
+    const flagIdentity = await resolveClientIdentity(
+      makeConfig({ baseUrl: "http://muzzle:8081", enrollAllowHttp: true }),
+      { fetchFn: flagHub.fetchFn, env: { MUZZLE_RUNTIME_DIR: flagDir } },
+    );
+    expect(flagIdentity.source).toBe("enrolled");
+    expect(flagHub.requests).toHaveLength(1);
+    expect(flagHub.requests[0]?.url).toBe(`http://muzzle:8081/api/exclaves/${EXCLAVE_ID}/enroll`);
+
+    // …and so does the runtime env on a binary built without the flag.
+    const envDir = tempRuntimeDir();
+    const envHub = fakeHub();
+    const envIdentity = await resolveClientIdentity(makeConfig({ baseUrl: "http://muzzle:8081" }), {
+      fetchFn: envHub.fetchFn,
+      env: { MUZZLE_RUNTIME_DIR: envDir, MUZZLE_ENROLL_ALLOW_HTTP: "1" },
+    });
+    expect(envIdentity.source).toBe("enrolled");
+    expect(envHub.requests).toHaveLength(1);
+  });
+
+  test("the opt-in HTTP warning is loud but never leaks the token or the URL (0.10.11)", async () => {
+    const runtimeDir = tempRuntimeDir();
+    const hub = fakeHub();
+    const logs: string[] = [];
+    await resolveClientIdentity(
+      makeConfig({ baseUrl: "http://muzzle:8081", enrollAllowHttp: true }),
+      {
+        fetchFn: hub.fetchFn,
+        env: { MUZZLE_RUNTIME_DIR: runtimeDir },
+        log: (msg) => logs.push(msg),
+      },
+    );
+    const warning = logs.find((line) => line.includes("WARNING"));
+    expect(warning).toBeDefined();
+    expect(warning).toContain("plain HTTP");
+    // Non-secret: no enrollment token, no hub URL in any log line.
+    for (const line of logs) {
+      expect(line).not.toContain(ENROLL_TOKEN);
+      expect(line).not.toContain("muzzle:8081");
+    }
+  });
+
+  test("the https path is unchanged by the opt-in flag: no warning, same request (0.10.11)", async () => {
+    const runtimeDir = tempRuntimeDir();
+    const hub = fakeHub();
+    const logs: string[] = [];
+    const identity = await resolveClientIdentity(makeConfig({ enrollAllowHttp: true }), {
+      fetchFn: hub.fetchFn,
+      env: { MUZZLE_RUNTIME_DIR: runtimeDir },
+      log: (msg) => logs.push(msg),
+    });
+    expect(identity.source).toBe("enrolled");
+    expect(hub.requests[0]?.url).toBe(`https://hub.test:8081/api/exclaves/${EXCLAVE_ID}/enroll`);
+    expect(logs.some((line) => line.includes("WARNING"))).toBe(false);
+  });
+
   test("a non-200 answer names the status only and stores nothing", async () => {
     const runtimeDir = tempRuntimeDir();
     const hub = fakeHub({ status: 401 });

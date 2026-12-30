@@ -12,10 +12,12 @@ import {
   IsIn,
   IsInt,
   IsNotEmpty,
+  IsOptional,
   IsString,
   Matches,
   Max,
   Min,
+  Transform,
   Trim,
   ValidateBy,
   type ValidationArguments,
@@ -64,6 +66,16 @@ export interface Config {
    * when no embedded or stored identity exists.
    */
   enrollToken?: string;
+  /**
+   * 0.10.11 explicit opt-in allowing CSR enrollment over plain HTTP
+   * (`MUZZLE_EMBED_ENROLL_ALLOW_HTTP=1` embedded at build time, or the runtime
+   * env `MUZZLE_ENROLL_ALLOW_HTTP`). Absent/false is the fail-closed default:
+   * the enrollment scheme gate stays https-only (loopback http excepted).
+   * Only for HTTP inside an already-encrypted private network
+   * (Tailscale/WireGuard) — never plaintext internet. Optional in the
+   * interface so hand-built configs keep the strict default.
+   */
+  enrollAllowHttp?: boolean;
   /** Primary server TLS certificate (PEM), pinned as a trust anchor. */
   serverCert: string;
   /** All trusted server certs (PEM); any fingerprint256 match is accepted (rotation: [current, next]). */
@@ -95,6 +107,7 @@ export interface ConfigInput {
   clientCert?: string;
   clientKey?: string;
   enrollToken?: string;
+  enrollAllowHttp?: boolean;
   serverCert?: string;
   serverCerts?: string[];
   execdSocketPath?: string;
@@ -239,6 +252,47 @@ class EnrollTokenDto extends Validator {
   value?: string;
 }
 
+/**
+ * Strict boolean DTO for the 0.10.11 HTTP-enrollment opt-in: only the explicit
+ * keywords parse — blank reads as absent, anything else is junk the caller
+ * warns about and fails closed on. A security opt-in must not let a typo read
+ * as enabled. Decorator order is TC39 bottom-up (constraint on top, base
+ * decorators below), mirroring the server's StrictBooleanEnvDto.
+ */
+class EnrollAllowHttpDto extends Validator {
+  @IsIn(["1", "true", "yes", "0", "false", "no"], "expected a boolean (1/0, true/false, yes/no)")
+  @Transform((value: never) =>
+    typeof value === "string" ? (value as string).toLowerCase() : value,
+  )
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  @IsOptional()
+  value?: string;
+}
+
+/**
+ * Strict boolean parse of the HTTP-enrollment opt-in (0.10.11): the explicit
+ * truthy keywords (`1`/`true`/`yes`, any case, trimmed) enable it; absent,
+ * blank, an explicit falsy keyword or junk read as false — junk warns loudly.
+ * Fail-closed by construction: a misconfigured flag can never silently enable
+ * plaintext enrollment.
+ */
+export function parseEnrollAllowHttp(raw: string | undefined): boolean {
+  const result = EnrollAllowHttpDto.validate<{ value?: string }>({ value: raw });
+  if (result.ok) {
+    const value = result.value.value;
+    return value === "1" || value === "true" || value === "yes";
+  }
+  if (raw !== undefined && raw.trim() !== "") {
+    console.warn(
+      `[muzzle-exclave] HTTP-enrollment opt-in ${JSON.stringify(raw)} is not a boolean; ` +
+        "failing closed (plain-HTTP enrollment stays refused).",
+    );
+  }
+  return false;
+}
+
 /** Trimmed optional string: blank reads as absent, so the caller applies the default. */
 class TrimmedStringDto extends Validator {
   @IsBlankAsAbsent()
@@ -335,6 +389,16 @@ export function getConfig(input: ConfigInput = {}): Config {
   if (!enrollTokenResult.ok) throwFirstIssue(enrollTokenResult);
   const validatedEnrollToken = enrollTokenResult.value.value;
 
+  // 0.10.11: the explicit HTTP-enrollment opt-in. Same literal-member-expression
+  // rule as the other embedded values — build.sh inlines `MUZZLE_EMBED_*` via
+  // `--env="MUZZLE_EMBED_*"`, so the reads must stay literal. Either the
+  // embedded build flag or the runtime env enables it; anything else fails
+  // closed (false).
+  const enrollAllowHttp =
+    input.enrollAllowHttp ??
+    (parseEnrollAllowHttp(process.env.MUZZLE_EMBED_ENROLL_ALLOW_HTTP) ||
+      parseEnrollAllowHttp(process.env.MUZZLE_ENROLL_ALLOW_HTTP));
+
   // With both set, the single pin stays authoritative as `serverCert` and is always trusted too.
   const serverCerts =
     serverCertsInput === undefined
@@ -389,6 +453,7 @@ export function getConfig(input: ConfigInput = {}): Config {
     clientCert: creds.clientCert,
     clientKey: creds.clientKey,
     enrollToken: validatedEnrollToken,
+    enrollAllowHttp,
     serverCert: creds.serverCert,
     serverCerts,
     execdSocketPath,

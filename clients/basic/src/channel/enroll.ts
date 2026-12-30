@@ -14,7 +14,10 @@
  *   1. embedded legacy credentials (config.clientCert/clientKey) — untouched;
  *   2. a stored identity from a previous run (`identity-cert.pem` /
  *      `identity-key.pem` in the runtime dir), validated before use;
- *   3. a fresh enrollment over HTTPS against the pinned Hub certificate.
+ *   3. a fresh enrollment against the pinned Hub certificate — over HTTPS by
+ *      default (loopback http for local dev); 0.10.11 adds the explicit
+ *      `MUZZLE_ENROLL_ALLOW_HTTP` opt-in for HTTP inside an already-encrypted
+ *      private network (Tailscale/WireGuard), warned about at enrollment time.
  *
  * Everything here fails closed: an issued certificate is verified (CN, key
  * match, issuance signature against the pinned server cert, validity window)
@@ -44,7 +47,7 @@ import {
 import { join } from "node:path";
 import { createCsr } from "@muzzle/protocol/x509";
 import { IsBoolean, IsString, Matches, Validator } from "@muzzle/validator";
-import type { Config } from "../config";
+import { type Config, parseEnrollAllowHttp } from "../config";
 import { runtimePaths } from "../update/paths";
 import { clientCertCn } from "./identity";
 
@@ -99,25 +102,37 @@ class EnrollResponseDto extends Validator {
  * stay separate), and the enrollment fetch is pinned the same way (CA anchor,
  * `redirect: "error"`), so the missing piece is the same scheme rule — https
  * only, with loopback as the explicit local dev opt-in.
+ *
+ * 0.10.11 adds one more explicit opt-in: plain http for ANY host is allowed
+ * only when `allowHttp` is true (the embedded `MUZZLE_EMBED_ENROLL_ALLOW_HTTP`
+ * build flag or the runtime env `MUZZLE_ENROLL_ALLOW_HTTP`) — the case of a
+ * Hub reached over HTTP inside an already-encrypted private network
+ * (Tailscale/WireGuard, e.g. `http://muzzle`), which the https-only gate
+ * disconnected after the 0.10.10 self-update. The default stays fail-closed.
+ * Returns how the URL passed so the caller can warn on the opt-in path.
  */
-function assertEnrollHubScheme(url: string): void {
+type EnrollHubScheme = "https" | "loopback-http" | "opt-in-http";
+
+function assertEnrollHubScheme(url: string, allowHttp = false): EnrollHubScheme {
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
     throw new Error(`refusing to enroll against a hub address that is not an absolute URL: ${url}`);
   }
-  if (parsed.protocol === "https:") return;
+  if (parsed.protocol === "https:") return "https";
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
   const loopback =
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host === "::1" ||
     /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(host);
-  if (parsed.protocol === "http:" && loopback) return;
+  if (parsed.protocol === "http:" && loopback) return "loopback-http";
+  if (parsed.protocol === "http:" && allowHttp) return "opt-in-http";
   throw new Error(
     `refusing to enroll against ${parsed.origin}: the hub URL must be https ` +
-      "(plain http is only allowed for loopback dev setups)",
+      "(plain http is only allowed for loopback dev setups, or behind the explicit " +
+      "MUZZLE_ENROLL_ALLOW_HTTP opt-in for already-encrypted private networks)",
   );
 }
 
@@ -298,7 +313,21 @@ export async function resolveClientIdentity(
         "token, or set CLIENT_CERT and CLIENT_KEY for a legacy embedded identity",
     );
   }
-  assertEnrollHubScheme(config.baseUrl);
+  // 0.10.11: the explicit HTTP-enrollment opt-in — the embedded build flag
+  // carried in the config, or the runtime env. Either enables plain-http
+  // enrollment for non-loopback hosts; the default stays fail-closed.
+  const enrollAllowHttp =
+    (config.enrollAllowHttp ?? false) || parseEnrollAllowHttp(env.MUZZLE_ENROLL_ALLOW_HTTP);
+  const hubScheme = assertEnrollHubScheme(config.baseUrl, enrollAllowHttp);
+  if (hubScheme === "opt-in-http") {
+    // Non-secret warning: no token, no URL — just the fact that the enrollment
+    // credential and CSR travel unencrypted and why that is acceptable here.
+    log?.(
+      "[muzzle-exclave] WARNING: enrolling over plain HTTP (explicit MUZZLE_ENROLL_ALLOW_HTTP " +
+        "opt-in): the enrollment token and CSR travel unencrypted. Only safe inside an " +
+        "already-encrypted private network (Tailscale/WireGuard) — never on plaintext internet.",
+    );
+  }
 
   const csr = createCsr({ cn: config.exclaveId, algorithm: DEFAULT_ENROLL_ALGORITHM });
   const baseUrl = config.baseUrl.replace(/\/+$/u, "");
