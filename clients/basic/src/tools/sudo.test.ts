@@ -455,7 +455,41 @@ describe("SudoExecTool", () => {
       "muzzle: sudo_denied: access revoked before the command started",
     );
     expect(execd.execCalls).toHaveLength(0);
-    expect(api.reportCalls).toHaveLength(0);
+    // 0.10.7 T18: the Hub DID mint the grant, so the refusal reports the
+    // terminal outcome — the Hub row must not keep a live-looking grant.
+    expect(api.reportCalls).toHaveLength(1);
+    expect(api.reportCalls[0]).toMatchObject({
+      requestId: OPERATION_ID,
+      jti: "jti_1",
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+    });
+  });
+
+  test("an MCP cancel landing after the mint reports the grant terminally (0.10.7 T18)", async () => {
+    const { api, execd, tool } = harness();
+    const controller = new AbortController();
+    // The cancel lands while the sudo.request round-trip is in flight: the
+    // grant is minted, the exec never runs.
+    api.onRequest = () => controller.abort();
+
+    await expect(tool.execute(VALID_INPUT, controller.signal)).rejects.toThrow(
+      "muzzle: sudo_denied: cancelled before execution",
+    );
+    expect(execd.execCalls).toHaveLength(0);
+    expect(api.reportCalls).toHaveLength(1);
+    expect(api.reportCalls[0]).toMatchObject({
+      requestId: OPERATION_ID,
+      jti: "jti_1",
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      truncated: false,
+      outputSha256: null,
+    });
   });
 
   test("a killInFlight revoke during exec cancels the jti; a soft revoke does not", async () => {
@@ -881,7 +915,17 @@ describe("SudoExecTool", () => {
     expect(error).toBeInstanceOf(OperationContinuationError);
     expect((error as OperationContinuationError).code).toBe("sudo_aborted");
     expect(execd.execCalls).toHaveLength(0);
-    expect(api.reportCalls).toHaveLength(0);
+    // 0.10.7 T18: the claim minted the grant and the cancel landed before
+    // the exec — the terminal report goes out so the Hub row does not keep
+    // a live-looking grant.
+    expect(api.reportCalls).toHaveLength(1);
+    expect(api.reportCalls[0]).toMatchObject({
+      requestId: OPERATION_ID,
+      jti: "jti_1",
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+    });
   });
 
   test("afterClaim without a captured epoch fails closed (review S3)", async () => {

@@ -4,6 +4,7 @@ import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import { HttpError } from "../../core/errors";
 import { json } from "../../core/http/response";
 import { decodeParam, type RouteHandler, type Router } from "../../core/http/router";
+import { policyEpoch } from "../../core/policy-epoch";
 import type { ProviderRegistry, SourceDirectory } from "../../core/providers/port";
 import { type Auth, withAdmin } from "../auth";
 import {
@@ -29,10 +30,11 @@ export interface ExternalRouteDeps {
    * external secret removes the value browser.fill_secret would resolve).
    * Bindings are global, so the session scope is global ({}); the
    * composition root force-terminates affected browser sessions. Phase 1:
-   * the secret KEY also scopes the persistent-profile cascade. Deliberately
-   * NOT wired to /api/sources/:id/sync: fill_secret re-resolves the live
-   * value at fill time and fails closed (secret_pending) while an import is
-   * stale.
+   * the secret KEY also scopes the persistent-profile cascade. Since 0.10.7
+   * (T16) a presence sync that changed bindings also notifies through this
+   * hook — the composition root passes it into syncSourcePresence — and
+   * every notification site bumps the policy epoch so in-flight operations
+   * re-validate fail-closed.
    *
    * The scope/callback types are the shared core/browser-policy contract —
    * imported from core/ (not features/browser) so no cross-feature import
@@ -53,6 +55,7 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
       const secretId = decodeParam(ctx.params[param]);
       const result = unbindSecret(deps.db, secretId);
       deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
+      policyEpoch.bump("secret");
       await deps.onBrowserPolicyChanged?.(
         { secretKey: result.secret.key },
         "external secret unbound",
@@ -71,7 +74,15 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
   router.add("/api/sources/:id/sync", {
     POST: withAdmin(deps.auth, async (_req, ctx) => {
       const sourceId = decodeParam(ctx.params.id);
-      const report = await syncSourcePresence(deps.db, deps.sources, sourceId, deps.registry);
+      // T16: a pass that changed bindings bumps the policy epoch and notifies
+      // the browser-policy hook (wired by the composition root).
+      const report = await syncSourcePresence(
+        deps.db,
+        deps.sources,
+        sourceId,
+        deps.registry,
+        deps.onBrowserPolicyChanged,
+      );
       deps.events.broadcast({ type: "source.synced", report });
       return json({ report });
     }),

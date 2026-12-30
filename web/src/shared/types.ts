@@ -283,8 +283,10 @@ export function isOpLogEntry(value: unknown): value is OpLogEntry {
  * Runtime guard for the bounded operation projection crossing the wire (the
  * `operation.created`/`operation.updated` admin events and the snapshot's
  * `pendingApprovals`, 0.10.0 PR 2). Checks every required field the console
- * dereferences; the optional `details`/`decisionActor`/`decisionNote`/
- * `errorCode` are passed through unvalidated — nothing renders them yet.
+ * dereferences; the optional `details`/`decisionActor`/`decisionNote` are
+ * passed through unvalidated, and `errorCode` is validated as an optional
+ * string because the status pill renders it (0.10.7 T4: a `consumed` row
+ * that carries one is a failed materialization, never a clean consumption).
  */
 export function isAdminOperationProjection(value: unknown): value is AdminOperationProjection {
   if (value === null || typeof value !== "object") return false;

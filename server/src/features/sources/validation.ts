@@ -14,6 +14,7 @@ import {
 } from "@muzzle/protocol";
 import {
   type CompileOptions,
+  Custom,
   Default,
   IsBoolean,
   IsEnum,
@@ -28,6 +29,7 @@ import {
   ValidateNested,
   Validator,
 } from "@muzzle/validator";
+import { insecureHttpAllowedByDefault, outboundUrlProblem } from "../../core/http/outbound";
 import { invalid, parseDto, parseDtoPartial } from "../../core/validation";
 import type { SourceKindSpec } from "./driver-spec";
 import { SOURCE_SPECS, specFor } from "./specs";
@@ -47,9 +49,61 @@ const REFRESH_MODE_MESSAGE = '"refresh.mode" must be "cache" or "op".';
 const REFRESH_TTL_MESSAGE = `"refresh.ttlMs" must be an integer between ${MIN_REFRESH_TTL_MS} and ${MAX_REFRESH_TTL_MS}.`;
 const MODES_MESSAGE =
   '"defaultModes" must be an object with boolean plain, inject and browser values.';
+const KIND_MESSAGE = `Kind must be one of: ${SOURCE_KINDS.join(", ")}.`;
 const unknownModesKey = (key: string) => `Unknown "defaultModes" key "${key}".`;
 
 const REJECT_MODES = { unknownKeys: "reject", unknownKeyMessage: unknownModesKey } as const;
+
+/** `kind`: one of the driven kinds; a reserved kind says so explicitly. */
+function kindWellFormed(value: unknown): boolean | string {
+  if (typeof value === "string" && (SOURCE_KINDS as readonly string[]).includes(value)) return true;
+  if (typeof value === "string" && (KNOWN_SOURCE_KINDS as readonly string[]).includes(value)) {
+    return `Kind "${value}" is reserved and has no driver in this build.`;
+  }
+  return KIND_MESSAGE;
+}
+
+class KindDto extends Validator {
+  @Custom(kindWellFormed)
+  kind: string;
+}
+
+/**
+ * `baseUrl`: an absolute http(s) URL without userinfo, query or fragment,
+ * under the shared outbound URL policy (T14). The policy predicate is the
+ * same one the outbound HTTP helper enforces at fetch time, so what can be
+ * stored is exactly what can be fetched: plain http is refused in production
+ * outside loopback hosts (the explicit local opt-in) and outside the dev/test
+ * opt-in.
+ */
+function baseUrlWellFormed(value: unknown): boolean | string {
+  if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > MAX_URL_BYTES) {
+    return `"baseUrl" must be a string of at most ${MAX_URL_BYTES} bytes.`;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return '"baseUrl" must be an absolute URL.';
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return '"baseUrl" must use http or https.';
+  }
+  if (url.username !== "" || url.password !== "") {
+    return '"baseUrl" must not carry userinfo.';
+  }
+  if (url.search !== "" || url.hash !== "") {
+    return '"baseUrl" must not carry a query or fragment.';
+  }
+  const problem = outboundUrlProblem(url, { allowInsecureHttp: insecureHttpAllowedByDefault() });
+  if (problem !== null) return `"baseUrl" ${problem}`;
+  return true;
+}
+
+class BaseUrlDto extends Validator {
+  @Custom(baseUrlWellFormed)
+  baseUrl: string;
+}
 
 class DefaultModesDto {
   @IsBoolean(MODES_MESSAGE)
@@ -120,35 +174,16 @@ class SourceCreateBaseDto extends Validator {
 
 function parseBaseUrl(value: unknown): string | null {
   if (value === undefined || value === null) return null;
-  if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > MAX_URL_BYTES) {
-    invalid(`"baseUrl" must be a string of at most ${MAX_URL_BYTES} bytes.`);
-  }
-  let url: URL;
-  try {
-    url = new URL(value as string);
-  } catch {
-    invalid('"baseUrl" must be an absolute URL.');
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    invalid('"baseUrl" must use http or https.');
-  }
-  if (url.username !== "" || url.password !== "") {
-    invalid('"baseUrl" must not carry userinfo.');
-  }
-  if (url.search !== "" || url.hash !== "") {
-    invalid('"baseUrl" must not carry a query or fragment.');
-  }
-  return url.toString();
+  const dto = parseDto(BaseUrlDto, { baseUrl: value });
+  // The DTO proved the value is an absolute URL; re-parse for the normalized
+  // form (trailing slash) the row stores.
+  return new URL(dto.baseUrl).toString();
 }
 
 function parseKind(value: unknown): SourceKind {
-  if (typeof value !== "string" || !(SOURCE_KINDS as readonly string[]).includes(value)) {
-    if (typeof value === "string" && (KNOWN_SOURCE_KINDS as readonly string[]).includes(value)) {
-      invalid(`Kind "${value}" is reserved and has no driver in this build.`);
-    }
-    invalid(`Kind must be one of: ${SOURCE_KINDS.join(", ")}.`);
-  }
-  return value as SourceKind;
+  // `?? null`: an absent kind must still reach the predicate (absent fields
+  // are skipped by the validator), and null fails it with the kind message.
+  return parseDto(KindDto, { kind: value ?? null }).kind as SourceKind;
 }
 
 /** Parse `baseUrl` and enforce the driver's base-URL requirement. */
@@ -168,6 +203,12 @@ function parseBaseUrlFor(
  * Validate `config` against the driver schema. The credential ref is derived
  * from the parsed config, so `credential_ref` and the driver cannot disagree
  * about which variable holds the secret.
+ *
+ * Documented exception to the AGENTS.md validator rule: the config field set
+ * is data (each driver declares its own schema), so no static DTO class can
+ * describe it — the schema interpreter in config-schema.ts is the declarative
+ * table itself, and this function only sequences it with the unknown-key
+ * rejection.
  */
 function parseConfigFor(spec: SourceKindSpec, kind: string, value: unknown) {
   const unknown = spec.unknownKeys(value);

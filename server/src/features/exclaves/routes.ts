@@ -9,6 +9,7 @@ import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
+import { policyEpoch } from "../../core/policy-epoch";
 import type { ServerCertificate } from "../../core/tls";
 import { PRODUCT_VERSION } from "../../core/version";
 import { type Auth, withAdmin } from "../auth";
@@ -149,6 +150,10 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
   });
 
   router.add("/api/exclaves/build", {
+    // T16: a build mints credentials for a NEW exclave and mutates no existing
+    // principal's policy — it deliberately neither bumps the policy epoch nor
+    // notifies onBrowserPolicyChanged, so building never disturbs live browser
+    // sessions or in-flight operations.
     POST: withAdmin(deps.auth, (req) => buildExclave(req, deps)),
   });
 
@@ -159,6 +164,7 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
     POST: withAdmin(deps.auth, async (_req, _ctx) => {
       const result = await updateAllExclaves(updateDeps(deps));
       // Every rebuilt exclave minted new client credentials.
+      policyEpoch.bump("exclave");
       await deps.onBrowserPolicyChanged?.({}, "fleet update rotated exclave credentials");
       return json(result);
     }),
@@ -169,6 +175,7 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
       const id = decodeParam(ctx.params.id);
       const record = await updateExclave(updateDeps(deps), id);
       // The update minted a NEW client certificate for this exclave.
+      policyEpoch.bump("exclave");
       await deps.onBrowserPolicyChanged?.(
         { exclaveId: id },
         "exclave credentials rotated (update)",
@@ -191,6 +198,7 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
       }
       const record = await rollbackExclave(updateDeps(deps), id);
       // The rollback reinstated the previous artifact's client certificate.
+      policyEpoch.bump("exclave");
       await deps.onBrowserPolicyChanged?.(
         { exclaveId: id },
         "exclave credentials rotated (rollback)",
@@ -375,6 +383,7 @@ async function revokeExclave(id: string, deps: ExclaveRouteDeps): Promise<Exclav
   // The revoke kills this exclave's client credential — its browser
   // sessions must not keep running under it. Same fail-open-request pattern
   // as the sudo cascade: logged, never thrown into the request path.
+  policyEpoch.bump("exclave");
   try {
     await deps.onBrowserPolicyChanged?.({ exclaveId: id }, "exclave credential revoked");
   } catch (error) {
@@ -418,6 +427,7 @@ async function deleteExclave(id: string, deps: ExclaveRouteDeps): Promise<void> 
   }
   // The row (and with it the client credential) is gone — terminate this
   // exclave's browser sessions so none keep running under a deleted identity.
+  policyEpoch.bump("exclave");
   await deps.onBrowserPolicyChanged?.({ exclaveId: id }, "exclave deleted");
   if (row.artifact_path) removeIfPresent(row.artifact_path);
   // The rollback target is a whole artifact of its own: deleting the row must

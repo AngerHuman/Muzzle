@@ -16,6 +16,7 @@ import { compareSemVer, parseSemVer } from "@muzzle/protocol/execd";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import type { Config } from "../config";
 import {
+  assertSudoGateHubScheme,
   type ExecFn,
   type ExecResult,
   type FetchFn,
@@ -297,6 +298,28 @@ function fakeHostExec(options: { version?: string; probe: ExecResult }): ExecFn 
 function probeCalls(exec: ExecFn): string[][] {
   return callsOf(exec).filter((call) => call.includes("--probe"));
 }
+
+describe("the hub URL scheme gate (T14 local outbound policy)", () => {
+  test("https hub URLs are accepted", () => {
+    expect(() => assertSudoGateHubScheme("https://hub.example.com:8081")).not.toThrow();
+  });
+
+  test("plain http to a non-loopback host is refused", () => {
+    expect(() => assertSudoGateHubScheme("http://hub.example.com:8081")).toThrow(/https/u);
+    expect(() => assertSudoGateHubScheme("http://192.168.1.10:8081")).toThrow(/https/u);
+  });
+
+  test("loopback plain http is the explicit dev opt-in", () => {
+    expect(() => assertSudoGateHubScheme("http://127.0.0.1:3000")).not.toThrow();
+    expect(() => assertSudoGateHubScheme("http://localhost:3000")).not.toThrow();
+    expect(() => assertSudoGateHubScheme("http://[::1]:3000")).not.toThrow();
+  });
+
+  test("non-http(s) schemes and non-URLs are refused", () => {
+    expect(() => assertSudoGateHubScheme("ftp://hub.example.com")).toThrow(/https/u);
+    expect(() => assertSudoGateHubScheme("not a url")).toThrow(/absolute URL/u);
+  });
+});
 
 describe("parseSudoGateArgs", () => {
   test("is recognised only by the --sudo-gate marker", () => {

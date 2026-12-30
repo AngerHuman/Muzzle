@@ -11,9 +11,21 @@
  * underlying upstream fetch stops instead of lingering for a dead op. A
  * waiter without a signal never detaches early — with no signals involved
  * the behavior is exactly the pre-T21 one.
+ *
+ * T16: an optional epoch source namespaces every flight key with the CURRENT
+ * policy-epoch value, so a policy mutation that lands while a call is in
+ * flight makes the next caller start a FRESH execution instead of joining a
+ * call that began under stale policy. Waiters already attached to the old
+ * flight still settle normally (their caller's RevalidateGate refuses the
+ * result); the T21 ref-counted abort is unchanged.
  */
 export interface SingleFlight {
   run<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T>;
+}
+
+export interface SingleFlightOptions {
+  /** T16: returns the current policy-epoch value used to namespace keys. */
+  epoch?: () => number;
 }
 
 interface InflightEntry {
@@ -28,8 +40,16 @@ function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new Error("The operation was aborted");
 }
 
-export function createSingleFlight(): SingleFlight {
+export function createSingleFlight(options: SingleFlightOptions = {}): SingleFlight {
   const inflight = new Map<string, InflightEntry>();
+
+  /**
+   * T16: the map key — the caller's key namespaced with the current epoch
+   * value when an epoch source is configured.
+   */
+  function flightKey(key: string): string {
+    return options.epoch === undefined ? key : `${key}@${options.epoch()}`;
+  }
 
   /**
    * Detaches one waiter. The last detach aborts the shared call and evicts
@@ -76,20 +96,21 @@ export function createSingleFlight(): SingleFlight {
       // An already-dead waiter never starts or joins a call.
       if (signal?.aborted === true) return Promise.reject(abortReason(signal));
 
-      const existing = inflight.get(key);
-      if (existing !== undefined) return join(key, existing, signal);
+      const fk = flightKey(key);
+      const existing = inflight.get(fk);
+      if (existing !== undefined) return join(fk, existing, signal);
 
       const controller = new AbortController();
       const promise: Promise<T> = fn(controller.signal);
       const entry: InflightEntry = { promise, controller, waiters: 0 };
-      inflight.set(key, entry);
+      inflight.set(fk, entry);
       const clear = (): void => {
-        if (inflight.get(key) === entry) inflight.delete(key);
+        if (inflight.get(fk) === entry) inflight.delete(fk);
       };
       // Also marks a rejection as handled: an aborted shared call that every
       // waiter already detached from must not surface as unhandled.
       void promise.then(clear, clear);
-      return join(key, entry, signal);
+      return join(fk, entry, signal);
     },
   };
 }

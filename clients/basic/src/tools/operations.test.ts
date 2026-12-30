@@ -7,6 +7,8 @@ import {
   claimOperationOnce,
   OperationContinuationError,
   OperationContinuationRegistry,
+  operationConsumedResult,
+  operationTerminalResult,
   readSecretInjectClaim,
   readSecretPlainClaim,
   readSudoExecClaim,
@@ -616,6 +618,129 @@ describe("the inline approval wait helpers (0.10.0 PR 2)", () => {
         sensitiveFields: [],
       }),
     ).toThrow("malformed result");
+  });
+});
+
+/**
+ * 0.10.7 T4 — operations materialization truth on the client: a consumed
+ * snapshot that carries an errorCode is a post-consume materialization
+ * failure, and every structured answer must report the failure truthfully
+ * (error status, errorCode/errorMessage surfaced), never a clean
+ * "already consumed" success-shaped answer.
+ */
+describe("materialization-failure truth (0.10.7 T4)", () => {
+  test("operationConsumedResult surfaces a failed materialization, not a clean consumed", () => {
+    const failed = operationConsumedResult(
+      snapshot({
+        status: "consumed",
+        errorCode: "materialization_failed",
+        errorMessage: "signing key unavailable",
+        consumedAt: "2026-01-01T00:01:00.000Z",
+      }),
+    );
+    expect(failed.status).toBe("error");
+    expect(failed.code).toBe("operation_failed");
+    expect(failed.operationStatus).toBe("consumed");
+    expect(failed.errorCode).toBe("materialization_failed");
+    expect(failed.errorMessage).toBe("signing key unavailable");
+    expect(failed.message).toContain("materialization failed");
+    expect(failed.message).toContain("signing key unavailable");
+    expect(failed.message).toContain("fresh operation");
+  });
+
+  test("operationConsumedResult keeps the clean one-shot answer without an errorCode", () => {
+    const clean = operationConsumedResult(snapshot({ status: "consumed" }));
+    expect(clean.status).toBe("error");
+    expect(clean.code).toBe("operation_already_consumed");
+    expect(clean.errorCode).toBeUndefined();
+    expect(clean.errorMessage).toBeUndefined();
+    expect(clean.message).toContain("never re-revealed");
+  });
+
+  test("operationTerminalResult delegates a consumed snapshot to the consumed vocabulary", () => {
+    const failed = operationTerminalResult(
+      snapshot({ status: "consumed", errorCode: "materialization_failed" }),
+    );
+    expect(failed.code).toBe("operation_failed");
+    expect(failed.errorCode).toBe("materialization_failed");
+    const clean = operationTerminalResult(snapshot({ status: "consumed" }));
+    expect(clean.code).toBe("operation_already_consumed");
+  });
+
+  test("wait_for_operation answers a consumed+errorCode snapshot with the failure, no claim", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () =>
+        snapshot({
+          status: "consumed",
+          errorCode: "materialization_failed",
+          errorMessage: "signing key unavailable",
+          consumedAt: "2026-01-01T00:01:00.000Z",
+        }),
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_failed");
+    expect(result.errorCode).toBe("materialization_failed");
+    expect(result.errorMessage).toBe("signing key unavailable");
+    expect(String(result.message)).toContain("materialization failed");
+    // Not retried as if cleanly consumed: the one-shot operation is never claimed.
+    expect(fake.claimCalls).toBe(0);
+  });
+
+  test("wait_for_operation keeps the clean consumed answer for a clean snapshot", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "consumed", consumedAt: "2026-01-01T00:01:00.000Z" }),
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_already_consumed");
+    expect(result.errorCode).toBeUndefined();
+    expect(fake.claimCalls).toBe(0);
+  });
+
+  test("waitInlineForOperation classifies a failed materialization as terminal, not clean consumed", async () => {
+    const failed = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "consumed", errorCode: "materialization_failed" }),
+    });
+    const outcome = await waitInlineForOperation(failed.api, OPERATION_ID, { totalMs: 1_000 });
+    expect(outcome.outcome).toBe("terminal");
+    // The terminal route still answers truthfully (delegation to the consumed vocabulary).
+    if (outcome.outcome === "terminal") {
+      const result = operationTerminalResult(outcome.snapshot);
+      expect(result.code).toBe("operation_failed");
+      expect(result.errorCode).toBe("materialization_failed");
+    }
+    // A clean consumed snapshot still classifies as consumed (no regression).
+    const clean = makeFakeApi({ waitBehavior: () => snapshot({ status: "consumed" }) });
+    expect(
+      (await waitInlineForOperation(clean.api, OPERATION_ID, { totalMs: 1_000 })).outcome,
+    ).toBe("consumed");
+  });
+
+  test("a wire already-consumed error carries the failure metadata into the structured answer", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot(),
+      cancelBehavior: () => {
+        throw new ApiOpError(
+          "operation_already_consumed",
+          "muzzle: operation_already_consumed: Operation was already consumed, but its materialization failed (materialization_failed).",
+          {
+            operationId: OPERATION_ID,
+            status: "consumed",
+            errorCode: "materialization_failed",
+            errorMessage: "signing key unavailable",
+          },
+        );
+      },
+    });
+    const tool = new CancelOperationTool(fake.api);
+    const result = (await tool.execute({ operationId: OPERATION_ID })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_already_consumed");
+    expect(result.errorCode).toBe("materialization_failed");
+    expect(result.errorMessage).toBe("signing key unavailable");
   });
 });
 

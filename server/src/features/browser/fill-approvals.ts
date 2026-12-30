@@ -30,6 +30,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { isRecord } from "@muzzle/protocol/guards";
+import { openRevalidateGate, PolicyChangedError } from "../../core/policy-epoch";
 import type { ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
 import {
@@ -174,6 +175,9 @@ export function createBrowserFillMaterializer(
   return {
     kind: "secret.browser",
     async beforeConsume(ctx) {
+      // T16: the post-await revalidation gate, opened before the first await
+      // of the claim.
+      const gate = openRevalidateGate();
       const details = parseBrowserFillDetails(ctx.operation);
       if (details === null) {
         throw operationFailed("Operation details are unreadable.", "details_corrupt", ctx);
@@ -212,6 +216,22 @@ export function createBrowserFillMaterializer(
         throw operationFailed("Browser page host changed since the approval.", "host_changed", ctx);
       }
 
+      // T16 post-await revalidation: the navigator round-trip above can span
+      // a policy mutation — refuse the claim fail-closed (ready → failed,
+      // the approval is not burned into a fill).
+      try {
+        gate.check();
+      } catch (error) {
+        if (error instanceof PolicyChangedError) {
+          throw operationFailed(
+            "Policy changed while the claim was in flight.",
+            "policy_changed",
+            ctx,
+          );
+        }
+        throw error;
+      }
+
       // 3. The secret row identity and the full cheap preflight re-check.
       const row = getSecretRow(deps.db, details.secretId);
       if (row === undefined) {
@@ -227,6 +247,9 @@ export function createBrowserFillMaterializer(
     },
 
     async materialize(ctx) {
+      // T16: the post-await revalidation gate, opened before the first await
+      // of the post-consume phase.
+      const gate = openRevalidateGate();
       const details = parseBrowserFillDetails(ctx.operation);
       if (details === null) {
         throw new Error("Operation details are unreadable.");
@@ -248,6 +271,26 @@ export function createBrowserFillMaterializer(
         // Generic, value-free message; the consumed row keeps its status and
         // the service stamps the error onto it.
         throw new Error(resolution.error.message);
+      }
+
+      // T16 post-await revalidation: the resolve can await provider network
+      // I/O, so a policy mutation may have landed in the meantime. Refuse
+      // fail-closed — including the secretId mismatch case: the row must
+      // still be the exact secret identity the human approved (a delete +
+      // recreate under the same key invalidates the approval even when the
+      // epoch check somehow missed it). Post-consume, so this throws a plain
+      // error: `consumed` is never reverted.
+      try {
+        gate.check();
+      } catch (error) {
+        if (error instanceof PolicyChangedError) {
+          throw new Error("Policy changed while the fill was in flight.");
+        }
+        throw error;
+      }
+      const currentRow = getSecretRow(deps.db, details.secretId);
+      if (currentRow === undefined || currentRow.key !== details.secretKey) {
+        throw new Error("Secret changed while the fill was in flight.");
       }
 
       // TOCTOU: the resolve can await provider network I/O; a policy or
@@ -310,6 +353,20 @@ export function createBrowserFillMaterializer(
           }
           throw error;
         });
+      // T16 post-await revalidation: the navigator fill round-trip can span a
+      // policy mutation — refuse to report success (or record the secret
+      // link) for a fill that completed under a stale policy. The injection
+      // itself already happened navigator-side; fail-closed here means the
+      // operation answers operation_failed and the agent re-requests under
+      // the current policy.
+      try {
+        gate.check();
+      } catch (error) {
+        if (error instanceof PolicyChangedError) {
+          throw new Error("Policy changed while the fill was in flight.");
+        }
+        throw error;
+      }
       const recorded = deps.service.recordFillSecret(session, details.secretKey, result.filled);
       if (!recorded.ok) {
         throw new Error(

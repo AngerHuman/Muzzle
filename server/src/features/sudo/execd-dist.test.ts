@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerConfig } from "../../core/config";
@@ -228,6 +228,26 @@ describe("ExecdDistribution: download, sha256 verify, cache", () => {
     expect(again.sha256).toBe(artifact.sha256);
     // Cache hit: no second binary download.
     expect(github.urls.filter((url) => url.includes("/execd-")).length).toBe(binaryCalls);
+  });
+
+  test("T14 cache re-hash: a tampered cached artifact is dropped and re-downloaded", async () => {
+    const github = fakeGithub();
+    const { dist } = fixture(github);
+
+    const artifact = await dist.artifactFor("bun-linux-x64");
+    const binaryCalls = github.urls.filter((url) => url.includes("/execd-")).length;
+
+    // Tamper with the cached bytes under their content address.
+    writeFileSync(artifact.path, new TextEncoder().encode("tampered-bytes"));
+
+    // The re-hash refuses the tampered entry: the binary is fetched again and
+    // the served artifact verifies against sha256sums.txt.
+    const refreshed = await dist.artifactFor("bun-linux-x64");
+    expect(refreshed.sha256).toBe(BINARY_SHA);
+    expect(github.urls.filter((url) => url.includes("/execd-")).length).toBe(binaryCalls + 1);
+    expect(new TextDecoder().decode(readFileSync(refreshed.path))).toBe(
+      new TextDecoder().decode(BINARY),
+    );
   });
 
   test("a sha256 mismatch with sha256sums.txt refuses the download and leaves no file", async () => {

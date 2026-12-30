@@ -1,3 +1,8 @@
+import {
+  insecureHttpAllowedByDefault,
+  OutboundHttpError,
+  outboundFetch,
+} from "../../../core/http/outbound";
 import type {
   ExternalRef,
   ProviderError,
@@ -18,6 +23,7 @@ import {
   deriveMasterKey,
   deriveMasterPasswordHash,
   type KdfParams,
+  MAX_KDF_ITERATIONS,
   type SymmetricKey,
   stretchMasterKey,
   unlockOrgKey,
@@ -71,6 +77,11 @@ export interface VaultwardenDriverOptions {
   config: VaultwardenConfig;
   timeoutMs: number;
   outputCapBytes: number;
+  /**
+   * Explicit dev/test opt-in for a plain-http baseUrl (T14). Defaults to the
+   * shared NODE_ENV gate — production refuses plain http outside loopback.
+   */
+  allowInsecureHttp?: boolean;
 }
 
 interface TokenState {
@@ -94,6 +105,7 @@ export class VaultwardenDriver implements SecretProvider {
   private readonly config: VaultwardenConfig;
   private readonly timeoutMs: number;
   private readonly outputCapBytes: number;
+  private readonly allowInsecureHttp: boolean;
 
   private token: TokenState | null = null;
   private keys: UnlockedKeys | null = null;
@@ -105,6 +117,7 @@ export class VaultwardenDriver implements SecretProvider {
     this.config = options.config;
     this.timeoutMs = options.config.timeoutMs ?? options.timeoutMs;
     this.outputCapBytes = options.config.outputCapBytes ?? options.outputCapBytes;
+    this.allowInsecureHttp = options.allowInsecureHttp ?? insecureHttpAllowedByDefault();
   }
 
   private resolveCreds():
@@ -127,32 +140,34 @@ export class VaultwardenDriver implements SecretProvider {
    * (never on the wire, never logged). It is combined with this driver's own
    * timeout via `AbortSignal.any`, so EITHER the caller cancelling the op OR
    * the timeout firing aborts the fetch.
+   *
+   * T14: the request goes through the shared outbound helper — validated
+   * scheme/host, manual redirects with per-hop validation, the streamed byte
+   * cap with an incremental SHA-256, and the combined timeout.
    */
   private async fetchJson(
     path: string,
-    init: RequestInit,
+    init: { method?: string; headers?: Record<string, string>; body?: string },
     redactValues: readonly string[],
     callerSignal?: AbortSignal,
   ): Promise<
     | { ok: true; status: number; data: unknown }
     | { ok: false; error: ProviderError; detail: string; status?: number }
   > {
-    const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
-    const signal =
-      callerSignal === undefined ? timeoutSignal : AbortSignal.any([callerSignal, timeoutSignal]);
-    let res: Response;
+    let res: Awaited<ReturnType<typeof outboundFetch>>;
     try {
-      res = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        redirect: "error",
-        signal,
+      res = await outboundFetch(`${this.baseUrl}${path}`, {
+        method: init.method,
+        headers: init.headers,
+        body: init.body,
+        timeoutMs: this.timeoutMs,
+        signal: callerSignal,
+        maxBytes: this.outputCapBytes,
+        allowInsecureHttp: this.allowInsecureHttp,
       });
     } catch (error) {
-      if (
-        error instanceof Error &&
-        (error.name === "TimeoutError" || error.name === "AbortError")
-      ) {
-        if (callerSignal?.aborted === true) {
+      if (error instanceof OutboundHttpError) {
+        if (error.code === "aborted") {
           // The caller (Hub op deadline / peer OP_CANCEL / slot release)
           // cancelled the work — not an upstream failure.
           return {
@@ -161,10 +176,24 @@ export class VaultwardenDriver implements SecretProvider {
             detail: "request aborted by caller",
           };
         }
+        if (error.code === "timeout") {
+          return {
+            ok: false,
+            error: "upstream_timeout",
+            detail: `timed out after ${this.timeoutMs}ms`,
+          };
+        }
+        if (error.code === "size") {
+          return {
+            ok: false,
+            error: "size",
+            detail: `response exceeded ${this.outputCapBytes} bytes`,
+          };
+        }
         return {
           ok: false,
-          error: "upstream_timeout",
-          detail: `timed out after ${this.timeoutMs}ms`,
+          error: "upstream_unavailable",
+          detail: sanitizeDiagnostic(error.message, redactValues),
         };
       }
       const msg = error instanceof Error ? error.message : String(error);
@@ -175,18 +204,7 @@ export class VaultwardenDriver implements SecretProvider {
       };
     }
 
-    const contentLength = Number(res.headers.get("content-length") ?? "0");
-    if (contentLength > this.outputCapBytes) {
-      await res.body?.cancel().catch(() => undefined);
-      return { ok: false, error: "size", detail: `response exceeded ${this.outputCapBytes} bytes` };
-    }
-
-    const body = await readCappedBody(res, this.outputCapBytes);
-    if (body === null) {
-      return { ok: false, error: "size", detail: `response exceeded ${this.outputCapBytes} bytes` };
-    }
-
-    const text = body.toString("utf8");
+    const text = new TextDecoder().decode(res.body);
     if (res.status === 401 || res.status === 403) {
       return {
         ok: false,
@@ -201,7 +219,7 @@ export class VaultwardenDriver implements SecretProvider {
     if (res.status === 429) {
       return { ok: false, error: "upstream_rate_limited", detail: "HTTP 429", status: 429 };
     }
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       return {
         ok: false,
         error: "upstream_unavailable",
@@ -244,7 +262,7 @@ export class VaultwardenDriver implements SecretProvider {
     } else {
       const kdf = await this.ensureKdf(creds, signal);
       if (!kdf.ok) return kdf;
-      const masterKey = deriveMasterKey(creds.masterPassword, this.config.email, kdf.kdf);
+      const masterKey = await deriveMasterKey(creds.masterPassword, this.config.email, kdf.kdf);
       const pwHash = deriveMasterPasswordHash(masterKey, creds.masterPassword);
       masterKey.fill(0);
       redacts.push(pwHash);
@@ -318,6 +336,29 @@ export class VaultwardenDriver implements SecretProvider {
           ? obj.KdfIterations
           : 600_000;
 
+    // T14: the prelogin answer is untrusted upstream input. Refuse an
+    // unsupported KDF or an out-of-range iteration count HERE, before any
+    // derivation runs, so the refusal is a clean provider error instead of
+    // an exception deep in the crypto layer (which also re-checks, fail-closed).
+    if (kdf !== 0) {
+      return {
+        ok: false,
+        error: "invalid_response",
+        detail: `prelogin reported unsupported KDF type ${kdf} (only PBKDF2 kdf=0 is supported).`,
+      };
+    }
+    if (
+      !Number.isSafeInteger(kdfIterations) ||
+      kdfIterations < 1 ||
+      kdfIterations > MAX_KDF_ITERATIONS
+    ) {
+      return {
+        ok: false,
+        error: "invalid_response",
+        detail: `prelogin reported kdfIterations=${kdfIterations} outside 1..${MAX_KDF_ITERATIONS}; refusing to derive.`,
+      };
+    }
+
     this.kdfParams = { kdf, kdfIterations };
     return { ok: true, kdf: this.kdfParams };
   }
@@ -349,11 +390,13 @@ export class VaultwardenDriver implements SecretProvider {
     );
   }
 
-  private unlockFromProfile(
+  private async unlockFromProfile(
     profile: Record<string, unknown>,
     masterPassword: string,
     kdf: KdfParams,
-  ): { ok: true; keys: UnlockedKeys } | { ok: false; error: ProviderError; detail: string } {
+  ): Promise<
+    { ok: true; keys: UnlockedKeys } | { ok: false; error: ProviderError; detail: string }
+  > {
     const protectedKey =
       typeof profile.key === "string"
         ? profile.key
@@ -365,7 +408,7 @@ export class VaultwardenDriver implements SecretProvider {
     }
 
     try {
-      const masterKey = deriveMasterKey(masterPassword, this.config.email, kdf);
+      const masterKey = await deriveMasterKey(masterPassword, this.config.email, kdf);
       const stretched = stretchMasterKey(masterKey);
       const userKey = unlockUserKey(protectedKey, stretched);
       masterKey.fill(0);
@@ -447,7 +490,7 @@ export class VaultwardenDriver implements SecretProvider {
           return { ok: false, error: "invalid_response", detail: "sync response missing profile" };
         }
 
-        const unlocked = this.unlockFromProfile(profile, creds.masterPassword, kdf.kdf);
+        const unlocked = await this.unlockFromProfile(profile, creds.masterPassword, kdf.kdf);
         if (!unlocked.ok) return unlocked;
         return { ok: true, keys: unlocked.keys, syncData: data };
       },
@@ -504,6 +547,25 @@ export class VaultwardenDriver implements SecretProvider {
       };
     }
 
+    // T14: revisionDate feeds freshness and revision-mismatch decisions, so
+    // it is validated instead of trusted. An unparseable value is an upstream
+    // anomaly: fail closed — the item stays visible but undecryptable, and no
+    // revision value crosses the wire.
+    const revision = revisionDateOf(item);
+    const deletedAt = deletedDateOf(item);
+    if (revision === null) {
+      return {
+        fields: {},
+        meta: {
+          externalRef: id,
+          type,
+          fieldPresence: {},
+          deletedAt,
+          decryptable: false,
+        },
+      };
+    }
+
     // Modern Bitwarden/Vaultwarden clients wrap each cipher in its own per-item
     // 64-byte symmetric key (`cipher.key`), encrypted under `userKey` or `orgKey`.
     let key = baseKey;
@@ -534,18 +596,6 @@ export class VaultwardenDriver implements SecretProvider {
     // decrypted with the item key, exactly like a known type.
     if (!knownType) {
       const label = this.decryptOpt(item.name ?? item.Name, key);
-      const revision =
-        typeof item.revisionDate === "string"
-          ? item.revisionDate
-          : typeof item.RevisionDate === "string"
-            ? item.RevisionDate
-            : undefined;
-      const deletedAt =
-        typeof item.deletedDate === "string"
-          ? item.deletedDate
-          : typeof item.DeletedDate === "string"
-            ? item.DeletedDate
-            : null;
       if (ownedItemKey) zeroSymmetricKey(ownedItemKey);
       return {
         fields: {},
@@ -601,18 +651,6 @@ export class VaultwardenDriver implements SecretProvider {
     }
 
     const label = this.decryptOpt(item.name ?? item.Name, key);
-    const revision =
-      typeof item.revisionDate === "string"
-        ? item.revisionDate
-        : typeof item.RevisionDate === "string"
-          ? item.RevisionDate
-          : undefined;
-    const deletedAt =
-      typeof item.deletedDate === "string"
-        ? item.deletedDate
-        : typeof item.DeletedDate === "string"
-          ? item.DeletedDate
-          : null;
 
     if (ownedItemKey) zeroSymmetricKey(ownedItemKey);
 
@@ -718,12 +756,13 @@ export class VaultwardenDriver implements SecretProvider {
         detail: `item is in the upstream trash (${decoded.meta.deletedAt})`,
       };
     }
-    if (
-      ref.revision !== undefined &&
-      decoded.meta.revision !== undefined &&
-      ref.revision !== decoded.meta.revision
-    ) {
-      return { error: "revision_mismatch", detail: `item changed since ${ref.revision}` };
+    // T14: a pinned revision fail-closed — the fresh cipher must still
+    // carry a revision, and it must match. A revision that vanished (or was
+    // anomalous and withheld by decodeCipher) is treated as a change.
+    if (ref.revision !== undefined) {
+      if (decoded.meta.revision === undefined || ref.revision !== decoded.meta.revision) {
+        return { error: "revision_mismatch", detail: `item changed since ${ref.revision}` };
+      }
     }
 
     return {
@@ -749,29 +788,31 @@ export class VaultwardenDriver implements SecretProvider {
   }
 }
 
-/** Streams a Response body up to `capBytes`; cancels and returns null on overflow. */
-async function readCappedBody(res: Response, capBytes: number): Promise<Buffer | null> {
-  if (!res.body) return Buffer.alloc(0);
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      size += value.byteLength;
-      if (size > capBytes) {
-        await reader.cancel().catch(() => undefined);
-        return null;
-      }
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks, size);
-  } catch {
-    await reader.cancel().catch(() => undefined);
-    return null;
-  }
+/**
+ * T14: reads a cipher's revisionDate, validated. Returns the raw string when
+ * it parses as a date, `null` when the field is present but anomalous
+ * (unparseable — decodeCipher fails closed on it), and `undefined` when
+ * absent. The raw string is kept verbatim so revision comparisons stay
+ * stable across upgrades.
+ */
+function revisionDateOf(item: Record<string, unknown>): string | null | undefined {
+  const raw =
+    typeof item.revisionDate === "string"
+      ? item.revisionDate
+      : typeof item.RevisionDate === "string"
+        ? item.RevisionDate
+        : undefined;
+  if (raw === undefined) return undefined;
+  return Number.isNaN(Date.parse(raw)) ? null : raw;
+}
+
+/** Reads a cipher's deletedDate (absent reads as null). */
+function deletedDateOf(item: Record<string, unknown>): string | null {
+  return typeof item.deletedDate === "string"
+    ? item.deletedDate
+    : typeof item.DeletedDate === "string"
+      ? item.DeletedDate
+      : null;
 }
 
 /**

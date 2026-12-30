@@ -348,6 +348,64 @@ describe("ApprovalDetailDialog decisions", () => {
     expect(document.querySelector("#approval-note")).toBeNull();
   });
 
+  test("0.10.7 T4: a consumed operation whose materialization failed renders as an error with the failure surfaced", async () => {
+    stubApi({
+      detail: () =>
+        json(
+          snapshot({
+            status: "consumed",
+            errorCode: "materialization_failed",
+            errorMessage: "signing key unavailable",
+            consumedAt: "2026-12-12T10:00:00.000Z",
+            decidedAt: "2026-12-12T10:00:00.000Z",
+            decisionActor: "Ops",
+          }),
+        ),
+    });
+    mountDialog();
+    await settle();
+
+    const text = dialogText();
+    // The error code and the error message are both surfaced.
+    expect(text).toContain("materialization_failed");
+    expect(text).toContain("signing key unavailable");
+    // The remediation hint states the truth: the run never happened.
+    expect(text).toContain("the run never happened");
+    expect(text).toContain("no grant or value was minted");
+    expect(text).toContain("Ask the agent to send a fresh request");
+    expect(text).not.toContain("Approve");
+
+    // The status pill renders as an error labeled "failed", never a clean "ok".
+    const pill = document.querySelector('[role="dialog"] .status-pill');
+    expect(pill?.className).toContain("status-pill--err");
+    expect(pill?.className).not.toContain("status-pill--ok");
+    expect((pill?.textContent ?? "").trim()).toBe("failed");
+  });
+
+  test("0.10.7 T4: a cleanly consumed operation still renders as ok (no regression)", async () => {
+    stubApi({
+      detail: () =>
+        json(
+          snapshot({
+            status: "consumed",
+            consumedAt: "2026-12-12T10:00:00.000Z",
+            decidedAt: "2026-12-12T10:00:00.000Z",
+            decisionActor: "Ops",
+          }),
+        ),
+    });
+    mountDialog();
+    await settle();
+
+    const pill = document.querySelector('[role="dialog"] .status-pill');
+    expect(pill?.className).toContain("status-pill--ok");
+    expect((pill?.textContent ?? "").trim()).toBe("consumed");
+    const text = dialogText();
+    expect(text).not.toContain("materialization");
+    expect(text).not.toContain("Error detail");
+    expect(text).not.toContain("Approve");
+  });
+
   test("a 401 rides the global unauthorized event", async () => {
     stubApi({ decide: () => json({ error: "unauthenticated" }, 401) });
     mountDialog();

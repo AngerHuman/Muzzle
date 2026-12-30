@@ -167,6 +167,7 @@ export interface OperationErrorResult {
   operationStatus?: string;
   decisionNote?: string;
   errorCode?: string;
+  errorMessage?: string;
   details?: unknown;
 }
 
@@ -243,6 +244,10 @@ function terminalMessage(snapshot: OperationSnapshot): string {
 
 /** The structured terminal answer (denied/expired/cancelled/revoked/failed). */
 export function operationTerminalResult(snapshot: OperationSnapshot): OperationErrorResult {
+  // A consumed snapshot never answers through the generic terminal path:
+  // `operationConsumedResult` owns the consumed vocabulary — the clean
+  // one-shot guard or a surfaced materialization failure (0.10.7 T4).
+  if (snapshot.status === "consumed") return operationConsumedResult(snapshot);
   return {
     status: "error",
     code: "operation_terminal",
@@ -252,11 +257,34 @@ export function operationTerminalResult(snapshot: OperationSnapshot): OperationE
     message: terminalMessage(snapshot),
     ...(snapshot.decisionNote !== undefined ? { decisionNote: snapshot.decisionNote } : {}),
     ...(snapshot.errorCode !== undefined ? { errorCode: snapshot.errorCode } : {}),
+    ...(snapshot.errorMessage !== undefined ? { errorMessage: snapshot.errorMessage } : {}),
   };
 }
 
-/** The structured already-consumed answer — NO artifact is ever re-revealed. */
+/**
+ * The structured already-consumed answer — NO artifact is ever re-revealed.
+ * A consumed snapshot that carries an `errorCode` is a post-consume
+ * materialization failure (0.10.7 T4): the consume happened but the run
+ * never did, so the answer reports the failure truthfully (an error code,
+ * the surfaced errorCode/errorMessage and the remediation) instead of a
+ * clean "already consumed" that would read as success.
+ */
 export function operationConsumedResult(snapshot: OperationSnapshot): OperationErrorResult {
+  if (snapshot.errorCode !== undefined) {
+    return {
+      status: "error",
+      code: "operation_failed",
+      operationId: snapshot.operationId,
+      kind: snapshot.kind,
+      operationStatus: "consumed",
+      message:
+        `Operation ${snapshot.operationId} was consumed, but its materialization failed ` +
+        `(${snapshot.errorCode})${snapshot.errorMessage !== undefined ? `: ${snapshot.errorMessage}` : ""}. ` +
+        "No grant or value was minted; retry the original request to create a fresh operation.",
+      errorCode: snapshot.errorCode,
+      ...(snapshot.errorMessage !== undefined ? { errorMessage: snapshot.errorMessage } : {}),
+    };
+  }
   return {
     status: "error",
     code: "operation_already_consumed",
@@ -282,6 +310,7 @@ function mapOpError(error: unknown, operationId: string): OperationErrorResult {
       ...(typeof record.status === "string" ? { operationStatus: record.status } : {}),
       ...(typeof record.decisionNote === "string" ? { decisionNote: record.decisionNote } : {}),
       ...(typeof record.errorCode === "string" ? { errorCode: record.errorCode } : {}),
+      ...(typeof record.errorMessage === "string" ? { errorMessage: record.errorMessage } : {}),
       details,
     };
   }
@@ -313,7 +342,18 @@ export type InlineWaitOutcome =
 /** Classifies one snapshot into the inline-wait outcome vocabulary. */
 function classifySnapshot(snapshot: OperationSnapshot): InlineWaitOutcome {
   if (snapshot.status === "ready") return { outcome: "ready", snapshot };
-  if (snapshot.status === "consumed") return { outcome: "consumed", snapshot };
+  if (snapshot.status === "consumed") {
+    // 0.10.7 T4: a consumed snapshot that carries an errorCode is a
+    // post-consume materialization failure, NOT a clean consumption — it
+    // classifies as "terminal" so no caller mistakes it for the one-shot
+    // "already consumed" case. The terminal answer routes through
+    // operationTerminalResult, which delegates consumed snapshots back to
+    // operationConsumedResult, so the failure (errorCode/errorMessage) is
+    // surfaced truthfully on every path.
+    return snapshot.errorCode !== undefined
+      ? { outcome: "terminal", snapshot }
+      : { outcome: "consumed", snapshot };
+  }
   if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
     return { outcome: "still_waiting", snapshot };
   }
@@ -523,7 +563,9 @@ export function readSecretBrowserClaim(claim: OperationClaimResult): SecretBrows
  * - `ready` → the registered local continuation runs `beforeClaim`, then
  *   `operations.claim` (one-shot, never auto-retried), then `afterClaim`;
  *   no continuation registered for the kind → fail closed WITHOUT claiming;
- * - `consumed` → structured `operation_already_consumed`, no artifact;
+ * - `consumed` → structured `operation_already_consumed`, no artifact — or,
+ *   when the snapshot carries an `errorCode`, the surfaced materialization
+ *   failure (0.10.7 T4), never a clean consumed answer;
  * - terminal → structured error with the code + decisionNote.
  *
  * The AbortSignal (MCP cancellation) stops the loop between slices.

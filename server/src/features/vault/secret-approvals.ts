@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
+import { openRevalidateGate, PolicyChangedError } from "../../core/policy-epoch";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { isRecord } from "../../core/validation";
@@ -383,6 +384,11 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
       recheckSecretRequest(deps, ctx);
     },
     async materialize(ctx) {
+      // T16: the post-await revalidation gate, opened before the reveal
+      // await — a policy mutation that landed while the reveal was in flight
+      // refuses the materialization fail-closed (post-consume: the row keeps
+      // its consumed status and the service stamps the error onto it).
+      const gate = openRevalidateGate();
       const details = parseSecretDetails(ctx.operation);
       if (details === null || details.mode !== "plain") {
         throw new Error("Operation details are unreadable.");
@@ -399,6 +405,16 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
         // T21: the Hub claim-deadline signal rides the materializer context.
         ctx.signal,
       );
+      // T16: re-check the policy epoch after the await, before any revealed
+      // value is used.
+      try {
+        gate.check();
+      } catch (error) {
+        if (error instanceof PolicyChangedError) {
+          throw new Error("Policy changed while the operation was in flight.");
+        }
+        throw error;
+      }
       if ("error" in revealed) throw new Error(revealFailureMessage(revealed));
       return { kind: "secret.plain", operationId: ctx.operation.id, value: revealed.value };
     },
@@ -410,6 +426,8 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
       recheckSecretRequest(deps, ctx);
     },
     async materialize(ctx) {
+      // T16: the post-await revalidation gate (see the plain materializer).
+      const gate = openRevalidateGate();
       const details = parseSecretDetails(ctx.operation);
       if (details === null || details.mode !== "inject") {
         throw new Error("Operation details are unreadable.");
@@ -427,6 +445,16 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
         // T21: the Hub claim-deadline signal rides the materializer context.
         ctx.signal,
       );
+      // T16: re-check the policy epoch after the await, before any revealed
+      // value is used.
+      try {
+        gate.check();
+      } catch (error) {
+        if (error instanceof PolicyChangedError) {
+          throw new Error("Policy changed while the operation was in flight.");
+        }
+        throw error;
+      }
       if ("error" in revealed) throw new Error(revealFailureMessage(revealed));
       return {
         kind: "secret.inject",

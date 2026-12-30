@@ -537,6 +537,15 @@ export async function handleSudoRequest(
       // durable, so the bounded admin projection can read it).
       emitOperationCreated(deps.operations, row);
     }
+    // 0.10.7 T18 — NULL expires_at semantics, aligned with the operations
+    // plane: there NULL carries "no expiry" (the row never lazy-expires,
+    // never sweeps, still counts toward the active limits and stays
+    // claimable — the `expires_at IS NULL OR expires_at > ?` guards in
+    // operations/repository.ts). createOperation stamps expires_at on every
+    // row, so this branch is defense-in-depth; the sudo waiting wire
+    // requires a string expiresAt (the browser/vault adapters answer the
+    // same operation_expiry_missing), so a no-expiry row fails closed here
+    // rather than answer a waiting branch that misstates its lifetime.
     if (row.expires_at === null) {
       throw new SudoError("server_error", "The created operation carries no expiry.", {
         reason: "operation_expiry_missing",
@@ -592,6 +601,12 @@ export async function handleSudoRequest(
     // minted under the claim-time TOCTOU re-checks. Terminal rows never
     // reach here — createOperation answered `operation_already_consumed` /
     // `operation_already_terminal`, never a re-mint.
+    // 0.10.7 T18 — same aligned NULL semantics as the require_approval
+    // branch above: the operations plane reads NULL expires_at as "no
+    // expiry" (never lazy-expires, still claimable), while this waiting
+    // wire requires a string expiresAt — so the replay fails closed with
+    // operation_expiry_missing instead of answering a waiting branch that
+    // misstates the row's lifetime (the browser/vault adapters agree).
     if (operation.expires_at === null) {
       throw new SudoError("server_error", "The existing operation carries no expiry.", {
         reason: "operation_expiry_missing",
@@ -744,6 +759,17 @@ function failOperation(operationId: string, message: string, reason: string): ne
  *    `grant_expires_at` onto the `sudo_executions` row and returns the claim
  *    result. A failure here never reverts `consumed` — the service stamps the
  *    error onto the row and answers `operation_failed`.
+ *
+ * 0.10.7 T18 — claim-side stamp atomicity: the stamp is a single UPDATE
+ * statement (jti + grant_expires_at together, one-shot guarded by
+ * `jti IS NULL` — see stampSudoExecutionGrant), so the write itself is
+ * already atomic. A fully atomic claim+stamp is deliberately NOT attempted:
+ * the consume is owned by the operations service and this phase runs
+ * post-consume under the two-phase contract above — folding the stamp into
+ * the consume transaction would make a stamp failure revert `consumed`,
+ * violating the contract. The mint (signing) stays in memory between the
+ * read and the stamp; nothing else writes the row in between (the claim is
+ * one-shot, so only one materialize ever runs for an operation).
  */
 export function createSudoExecMaterializer(deps: SudoServiceDeps): OperationMaterializer {
   return {
@@ -972,6 +998,11 @@ function closeGateAndBroadcast(
       revokedOperationIds = revokeActiveSudoOperations(deps.db, exclaveId, nowIso);
     }
   })();
+  // Post-commit wake (0.10.7 T18): the revoked rows are durable now, so a
+  // woken operations.wait waiter re-reads the revoked state instead of
+  // hanging out its full wait slice — the same post-commit pattern as
+  // operations.revokeExclaveOperations. The admin events follow the wake.
+  deps.operations.hub.notifyAll(revokedOperationIds);
   emitRevokedOperations(deps, revokedOperationIds);
   let pushed = false;
   if (revoke !== null) {
@@ -1144,6 +1175,10 @@ export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void
     });
     return;
   }
+  // Post-commit wake (0.10.7 T18): same pattern as closeGateAndBroadcast —
+  // the revoked rows are durable, so a woken waiter re-reads the revoked
+  // state instead of hanging out its full slice.
+  deps.operations.hub.notifyAll(revokedOperationIds);
   emitRevokedOperations(deps, revokedOperationIds);
   // Best-effort state sync: a live socket learns the gate is closed; the
   // usual 4403 case has no session left, and `sendEvent` answers `null`.

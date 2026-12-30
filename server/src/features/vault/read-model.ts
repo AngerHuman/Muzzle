@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { openRevalidateGate, PolicyChangedError } from "../../core/policy-epoch";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { bindingsForSecrets, getBindingView, revealExternalBinding } from "../external";
@@ -79,6 +80,12 @@ export type VaultFieldsRevealResult = VaultFieldsValue | VaultFailure;
  *
  * `signal` (T21) is the calling op's Hub-internal cancellation signal, threaded
  * into the external reveal so an aborted op stops the upstream fetch.
+ *
+ * T16: a RevalidateGate is opened synchronously at entry and checked after
+ * the external reveal await — a policy mutation (secret/source/exclave edit,
+ * a presence sync that changed bindings) that landed during the provider
+ * round-trip refuses the reveal fail-closed instead of answering values
+ * resolved under stale policy.
  */
 export async function revealFieldsFromVault(
   db: Database,
@@ -90,6 +97,8 @@ export async function revealFieldsFromVault(
   flight?: SingleFlight,
   signal?: AbortSignal,
 ): Promise<VaultFieldsRevealResult> {
+  // T16: opened before the first await; the snapshot covers the whole op.
+  const gate = openRevalidateGate();
   const row = getSecretRowByKey(db, key);
   if (!row) return { error: "not_found" };
 
@@ -151,6 +160,16 @@ export async function revealFieldsFromVault(
   // deduped, registry concurrency gated, cache-revision guarded, and
   // validate-before-return over every requested target.
   const revealed = await revealExternalBinding(registry, flight, binding, targets, signal);
+  // T16 post-await revalidation: the provider round-trip can span a policy
+  // mutation. Refuse fail-closed, mapped onto the revision_mismatch
+  // vocabulary (the agent re-requests under the current policy) — never
+  // answer values resolved under a stale policy.
+  try {
+    gate.check();
+  } catch (error) {
+    if (error instanceof PolicyChangedError) return fail("revision_mismatch");
+    throw error;
+  }
   if (!revealed.ok) {
     const failure = revealed.failure;
     switch (failure.kind) {
@@ -180,6 +199,13 @@ export async function revealFieldsFromVault(
 /**
  * Single-field reveal: the shared core with one field, in the `{ value }` shape
  * `secrets.get` uses.
+ *
+ * T16: this delegation await needs no gate of its own — the core above opens
+ * its gate before the only real I/O boundary (the provider round-trip, which
+ * yields to macrotasks where policy mutations live) and re-checks it after.
+ * The window between the core's answer and this continuation is microtask-only
+ * (no I/O, no timers, no request handlers can interleave), so no policy
+ * mutation can land there.
  */
 export async function revealFromVault(
   db: Database,

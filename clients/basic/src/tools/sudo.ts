@@ -277,23 +277,17 @@ export class SudoExecTool extends Tool {
         // The grant was minted but never executed: report the terminal
         // outcome so the Hub row does not keep a live-looking grant, then
         // fail closed.
-        this.trackReport({
-          requestId: claim.requestId,
-          jti: grantJti(claim.grant),
-          exitCode: null,
-          signal: null,
-          durationMs: 0,
-          stdoutBytes: 0,
-          stderrBytes: 0,
-          truncated: false,
-          outputSha256: null,
-        });
+        this.reportNeverExecuted(claim.requestId, claim.grant);
         throw new OperationContinuationError(
           "sudo_revoked",
           "muzzle: sudo_denied: access revoked before the command started",
         );
       }
       if (ctx.signal?.aborted === true) {
+        // The claim minted the grant and the MCP cancel landed before the
+        // exec: report the terminal outcome (0.10.7 T18) so the Hub row does
+        // not keep a live-looking grant, then fail closed.
+        this.reportNeverExecuted(claim.requestId, claim.grant);
         throw new OperationContinuationError(
           "sudo_aborted",
           "muzzle: sudo_denied: cancelled before execution",
@@ -341,6 +335,36 @@ export class SudoExecTool extends Tool {
     this.pendingReports.add(report);
     // Self-removing: the drain only ever waits on promises still on the wire.
     void report.finally(() => this.pendingReports.delete(report));
+  }
+
+  /**
+   * The terminal report for a MINTED-BUT-NEVER-EXECUTED grant (0.10.7 T18):
+   * the pre-exec gates refuse the run AFTER the Hub minted the grant, so
+   * without this report the Hub row would keep a live-looking grant until
+   * exp. exitCode and signal are honestly null and the duration 0 — the
+   * payload never ran, so there is no outcome to report. Tracked like every
+   * report (the shutdown drain waits on it); a broken report never breaks
+   * the refusal. A malformed grant yields no readable jti, so there is
+   * nothing to report against — the refusal itself still propagates.
+   */
+  private reportNeverExecuted(requestId: string, grant: SudoGrantEnvelope): void {
+    let jti: string;
+    try {
+      jti = grantJti(grant);
+    } catch {
+      return;
+    }
+    this.trackReport({
+      requestId,
+      jti,
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      truncated: false,
+      outputSha256: null,
+    });
   }
 
   /**
@@ -481,11 +505,15 @@ export class SudoExecTool extends Tool {
     // Step 3 — the final fail-closed gate: the approval is only as good as
     // the revoke epoch it was granted in. A revoke (or an MCP cancel) that
     // landed during the round-trip refuses the exec; the grant never reaches
-    // the executor.
+    // the executor. The grant WAS minted by the Hub, so both refusals first
+    // report the terminal outcome (0.10.7 T18) — otherwise the Hub row would
+    // keep a live-looking grant until exp.
     if (this.revokeEpoch !== epochBefore) {
+      this.reportNeverExecuted(operationRequestId, grant);
       throw new Error("muzzle: sudo_denied: access revoked before the command started");
     }
     if (signal?.aborted) {
+      this.reportNeverExecuted(operationRequestId, grant);
       throw new Error("muzzle: sudo_denied: cancelled before execution");
     }
 

@@ -338,6 +338,15 @@ export interface SudoRequestListItem {
   outputSha256: string | null;
   createdAt: string;
   reportedAt: string | null;
+  /**
+   * The operation's error code when the lifecycle carries a failure (0.10.7
+   * T4). A `consumed` row that carries one is a post-consume materialization
+   * failure — the run never happened — so it projects as `expired`, never
+   * `approved`. Absent on clean rows.
+   */
+  errorCode?: string;
+  /** The human-readable failure detail; absent when the row carries none. */
+  errorMessage?: string;
 }
 
 /** One sudo audit row: the full audit trail of a sudo request (the detail shape). */
@@ -439,7 +448,9 @@ export function isSudoRequestListItem(value: unknown): value is SudoRequestListI
     typeof row.truncated === "boolean" &&
     isNullableString(row.outputSha256) &&
     isString(row.createdAt) &&
-    isNullableString(row.reportedAt)
+    isNullableString(row.reportedAt) &&
+    (row.errorCode === undefined || isString(row.errorCode)) &&
+    (row.errorMessage === undefined || isString(row.errorMessage))
   );
 }
 

@@ -13,6 +13,8 @@ import {
   decideOperation,
   getOperationById,
   handleOperationsClaim,
+  handleOperationsGet,
+  handleOperationsWait,
   OperationMaterializerRegistry,
   type OperationRow,
   OperationsError,
@@ -1184,6 +1186,86 @@ describe("the gate mutations", () => {
     // Best-effort state sync only — no admin record broadcast on this path.
     expect(h.events.map((event) => event.kind)).toEqual(["sudo.state"]);
     expect(h.broadcasts).toHaveLength(0);
+  });
+
+  test("closing the gate wakes a blocked operations.wait waiter promptly (0.10.7 T18)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const waiting = (await runRequest(h, EXCLAVE_ID, {}, "idem-wake-close", [
+      OPERATIONS_CAPABILITY,
+    ])) as WaitingResult;
+
+    // A client blocked in operations.wait on the still-active operation. The
+    // waiter registers on the hub synchronously inside the first await, so
+    // the gate close below always finds it.
+    const started = Date.now();
+    const blocked = handleOperationsWait(
+      h.operationsDeps,
+      EXCLAVE_ID,
+      { operationId: waiting.operationId, waitMs: 60_000 },
+      60_000,
+    );
+    updateExclaveSudoPolicy(h.deps, EXCLAVE_ID, { enabled: false });
+
+    // Without the post-commit wake this would hang out the full 60 s slice;
+    // the test timeout fails it long before that.
+    const snapshot = await blocked;
+    expect(Date.now() - started).toBeLessThan(10_000);
+    // The woken waiter re-reads the DURABLE post-commit state.
+    expect(snapshot.status).toBe("revoked");
+    expect(snapshot.operationId).toBe(waiting.operationId);
+  }, 15_000);
+
+  test("onExclaveRevoked wakes a blocked operations.wait waiter promptly (0.10.7 T18)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const waiting = (await runRequest(h, EXCLAVE_ID, {}, "idem-wake-4403", [
+      OPERATIONS_CAPABILITY,
+    ])) as WaitingResult;
+
+    const started = Date.now();
+    const blocked = handleOperationsWait(
+      h.operationsDeps,
+      EXCLAVE_ID,
+      { operationId: waiting.operationId, waitMs: 60_000 },
+      60_000,
+    );
+    onExclaveRevoked(h.deps, EXCLAVE_ID);
+
+    const snapshot = await blocked;
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(snapshot.status).toBe("revoked");
+  }, 15_000);
+
+  test("expires_at NULL carries 'no expiry' in the operations plane; the sudo waiting wire fails closed (0.10.7 T18)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { policy: "approve" });
+    const h = makeHarness(db);
+    const waiting = (await runRequest(h, EXCLAVE_ID, {}, "idem-null-expiry", [
+      OPERATIONS_CAPABILITY,
+    ])) as WaitingResult;
+    // A legacy/direct-write row with no expiry (createOperation itself always
+    // stamps one — this pins the semantics for the row shape the column
+    // admits).
+    db.query("UPDATE operations SET expires_at = NULL WHERE id = ?").run(waiting.operationId);
+
+    // Operations plane: NULL means "no expiry" — the read path never
+    // lazy-expires the row and the snapshot carries expiresAt null.
+    const snapshot = handleOperationsGet(h.operationsDeps, EXCLAVE_ID, waiting.operationId);
+    expect(snapshot.status).toBe("waiting_human");
+    expect(snapshot.expiresAt).toBeNull();
+
+    // Sudo plane: the waiting wire requires a string expiresAt, so the
+    // idempotent replay fails closed with operation_expiry_missing rather
+    // than answer a waiting branch that misstates the row's lifetime — the
+    // same answer the browser/vault adapters give.
+    await expectAsyncSudoError(
+      () => runRequest(h, EXCLAVE_ID, {}, "idem-null-expiry", [OPERATIONS_CAPABILITY]),
+      "server_error",
+      "operation_expiry_missing",
+    );
   });
 
   test("re-opening a revoked exclave is refused", () => {

@@ -603,6 +603,101 @@ describe("operations.claim (two-phase atomic one-shot)", () => {
   });
 });
 
+/**
+ * 0.10.7 T4 — operations materialization truth: a post-consume materialization
+ * failure leaves the row `consumed` with `error_code`/`error_message` stamped,
+ * and every replay/cancel/claim/get projection of that row must surface the
+ * failure truthfully — never as a clean consumption.
+ */
+describe("materialization-failure truth (0.10.7 T4)", () => {
+  /**
+   * Creates, approves and claims one operation whose materializer throws,
+   * leaving a consumed row with the failure stamped. Returns the operation
+   * and the materializer (for call-count assertions).
+   */
+  async function claimFailing(h: Harness, idempotencyKey?: string) {
+    const { operation } = createWaiting(h, idempotencyKey !== undefined ? { idempotencyKey } : {});
+    markReady(h, operation.id);
+    const materializer = fakeMaterializer();
+    materializer.materialize = async () => {
+      materializer.calls.push("materialize");
+      throw new Error("signing key unavailable");
+    };
+    h.materializers.register(materializer);
+    const error = await catchOpsErrorAsync(handleOperationsClaim(h.deps, EXCLAVE_A, operation.id));
+    expect(error.code).toBe("operation_failed");
+    expect(error.details?.reason).toBe("materialization_failed");
+    return { operation, materializer };
+  }
+
+  test("the consumed row's snapshot exposes errorCode/errorMessage", async () => {
+    const h = makeHarness();
+    const { operation } = await claimFailing(h);
+    const row = getOperationForExclave(h.db, EXCLAVE_A, operation.id);
+    expect(row?.status).toBe("consumed");
+    expect(row?.error_code).toBe("materialization_failed");
+    const snapshot = handleOperationsGet(h.deps, EXCLAVE_A, operation.id);
+    expect(snapshot.status).toBe("consumed");
+    expect(snapshot.errorCode).toBe("materialization_failed");
+    expect(snapshot.errorMessage).toBe("signing key unavailable");
+  });
+
+  test("an idempotent replay surfaces the failure, never a clean consumed", async () => {
+    const h = makeHarness();
+    const { operation } = await claimFailing(h, "key-matfail");
+    const error = catchOpsError(() => createWaiting(h, { idempotencyKey: "key-matfail" }));
+    // The one-shot guard still answers (never a re-create or re-mint)…
+    expect(error.code).toBe("operation_already_consumed");
+    expect(error.details?.operationId).toBe(operation.id);
+    // …but the failure is surfaced truthfully in the message and details.
+    expect(error.message).toContain("materialization failed");
+    expect(error.message).toContain("materialization_failed");
+    expect(error.details?.errorCode).toBe("materialization_failed");
+    expect(error.details?.errorMessage).toBe("signing key unavailable");
+    // Not retried as if cleanly consumed: still exactly one row.
+    const count = h.db.query("SELECT COUNT(*) AS c FROM operations").get() as { c: number };
+    expect(count.c).toBe(1);
+  });
+
+  test("a repeat claim surfaces the failure and never re-materializes", async () => {
+    const h = makeHarness();
+    const { operation, materializer } = await claimFailing(h);
+    const error = await catchOpsErrorAsync(handleOperationsClaim(h.deps, EXCLAVE_A, operation.id));
+    expect(error.code).toBe("operation_already_consumed");
+    expect(error.message).toContain("materialization failed");
+    expect(error.details?.errorCode).toBe("materialization_failed");
+    expect(error.details?.errorMessage).toBe("signing key unavailable");
+    // The one-shot guard held: the materializer never ran a second time.
+    expect(materializer.calls).toEqual(["beforeConsume", "materialize"]);
+  });
+
+  test("a cancel of the failed row surfaces the failure metadata", async () => {
+    const h = makeHarness();
+    const { operation } = await claimFailing(h);
+    const error = catchOpsError(() => handleOperationsCancel(h.deps, EXCLAVE_A, operation.id));
+    expect(error.code).toBe("operation_already_consumed");
+    expect(error.message).toContain("materialization failed");
+    expect(error.details?.errorCode).toBe("materialization_failed");
+    expect(error.details?.errorMessage).toBe("signing key unavailable");
+  });
+
+  test("a cleanly consumed row still answers the plain one-shot guard (no regression)", async () => {
+    const h = makeHarness();
+    const { operation } = createWaiting(h, { idempotencyKey: "key-clean" });
+    markReady(h, operation.id);
+    h.materializers.register(fakeMaterializer());
+    await handleOperationsClaim(h.deps, EXCLAVE_A, operation.id);
+    const error = catchOpsError(() => createWaiting(h, { idempotencyKey: "key-clean" }));
+    expect(error.code).toBe("operation_already_consumed");
+    expect(error.message).toBe("Operation was already consumed.");
+    expect(error.details?.errorCode).toBeUndefined();
+    expect(error.details?.errorMessage).toBeUndefined();
+    const repeat = await catchOpsErrorAsync(handleOperationsClaim(h.deps, EXCLAVE_A, operation.id));
+    expect(repeat.code).toBe("operation_already_consumed");
+    expect(repeat.details?.errorCode).toBeUndefined();
+  });
+});
+
 describe("operations.cancel", () => {
   test("cancels the caller's own active operation and returns the snapshot", () => {
     const h = makeHarness();

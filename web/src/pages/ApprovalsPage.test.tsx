@@ -186,6 +186,39 @@ describe("ApprovalsPage queue", () => {
     expect(chip("History").textContent).toContain("1");
   });
 
+  test("0.10.7 T4: a consumed row with an errorCode renders as failed, never ok", async () => {
+    const clean = projection({
+      operationId: "op_cccccccccccccccccccccccccccccccccccccccccccccccc",
+      status: "consumed",
+      expiresAt: null,
+    });
+    const matfail = projection({
+      operationId: "op_dddddddddddddddddddddddddddddddddddddddddddd",
+      status: "consumed",
+      errorCode: "materialization_failed",
+      expiresAt: null,
+    });
+    const { container } = await mountPage({ pending: [], all: [clean, matfail] });
+
+    clickEl(chip("History"));
+    const pills = Array.from(container.querySelectorAll("tbody tr .status-pill")).map((pill) => ({
+      className: pill.className,
+      label: (pill.textContent ?? "").trim(),
+    }));
+    expect(pills).toHaveLength(2);
+
+    // The materialization-failed row: an error tone labeled "failed".
+    const failedPill = pills.find((pill) => pill.label === "failed");
+    expect(failedPill).toBeDefined();
+    expect(failedPill?.className).toContain("status-pill--err");
+    expect(failedPill?.className).not.toContain("status-pill--ok");
+
+    // The cleanly consumed row still renders as before (no regression).
+    const cleanPill = pills.find((pill) => pill.label === "consumed");
+    expect(cleanPill).toBeDefined();
+    expect(cleanPill?.className).toContain("status-pill--ok");
+  });
+
   test("empty states name each tab honestly", async () => {
     const { container } = await mountPage({ pending: [], all: [] });
     expect(container.textContent).toContain("No pending approvals");

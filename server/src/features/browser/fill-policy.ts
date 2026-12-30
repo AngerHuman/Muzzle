@@ -32,6 +32,7 @@
  * stay generic: no secret values and no raw provider payloads.
  */
 import type { Database } from "bun:sqlite";
+import { openRevalidateGate, PolicyChangedError } from "../../core/policy-epoch";
 import {
   type ProviderError,
   type ProviderRegistry,
@@ -285,6 +286,11 @@ function resolveLocalFill(
  * A password-only request must not fail because the item's username is
  * missing upstream (and vice versa). The validate-before-return invariant is
  * preserved: every requested value is validated before any is returned.
+ *
+ * T16: a RevalidateGate opened at entry is checked after the reveal await —
+ * a policy mutation that landed during the provider round-trip refuses the
+ * fill fail-closed (fill_aborted) instead of injecting values resolved under
+ * stale policy.
  */
 async function resolveExternalFill(
   binding: BindingView,
@@ -293,6 +299,8 @@ async function resolveExternalFill(
   requestedField?: "username" | "password",
   signal?: AbortSignal,
 ): Promise<FillResolution> {
+  // T16: opened before the first await of this path.
+  const gate = openRevalidateGate();
   const registry = providers.registry;
   if (!registry) {
     return fail("upstream_unavailable", "External secret sources are disabled.");
@@ -334,6 +342,20 @@ async function resolveExternalFill(
   // revealed value is used.
   if (aborted(signal)) {
     return fail("fill_aborted", "Browser fill was aborted before the secret was resolved.");
+  }
+  // T16 post-await revalidation: a policy mutation that landed during the
+  // provider round-trip refuses the fill fail-closed, before any revealed
+  // value is used.
+  try {
+    gate.check();
+  } catch (error) {
+    if (error instanceof PolicyChangedError) {
+      return fail(
+        "fill_aborted",
+        "Browser fill was aborted because the policy changed while it was in flight.",
+      );
+    }
+    throw error;
   }
   if (!revealed.ok) {
     const failure = revealed.failure;
