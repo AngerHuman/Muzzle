@@ -5,6 +5,11 @@ import {
   secretModesFromFlags,
 } from "@muzzle/protocol";
 import { randomHex } from "../../core/crypto";
+import {
+  decryptSecretFromStorage,
+  encryptSecretForStorage,
+  projectSecretSummary,
+} from "../../core/secret-crypto";
 import type {
   ResolvedSecretPatch,
   SecretModes,
@@ -24,8 +29,37 @@ const SECRET_SELECT = `
   LEFT JOIN secret_values sv ON sv.secret_id = s.id
 `;
 
+/**
+ * Decrypts the local payload of a joined row (0.10.9 T23). Plaintext rows
+ * pass through (legacy databases); encrypted rows decrypt through the
+ * database's registered KEK ring and throw fail-closed when the key is
+ * missing or wrong — the service layer only ever sees plaintext JSON, exactly
+ * as before encryption existed.
+ */
+function decryptSecretRowData(db: Database, row: SecretRow): SecretRow {
+  if (row.data === null) return row;
+  return { ...row, data: decryptSecretFromStorage(db, row.data) };
+}
+
+/**
+ * The stored form of a local payload (0.10.9 T23): `data` encrypted under the
+ * database's current KEK when one is configured (plaintext otherwise), plus
+ * the non-secret summary projection the listing reads without decrypting.
+ * ONE builder so every write path (insert, update, seed) stores the same
+ * shape and cannot drift.
+ */
+function storedValueColumns(db: Database, plaintextJson: string) {
+  const projection = projectSecretSummary(plaintextJson);
+  return {
+    data: encryptSecretForStorage(db, plaintextJson),
+    presenceJson: projection.presenceJson,
+    urisJson: projection.urisJson,
+  };
+}
+
 export function listSecretRows(db: Database): SecretRow[] {
-  return db.query(`${SECRET_SELECT} ORDER BY s.created_at ASC`).all() as SecretRow[];
+  const rows = db.query(`${SECRET_SELECT} ORDER BY s.created_at ASC`).all() as SecretRow[];
+  return rows.map((row) => decryptSecretRowData(db, row));
 }
 
 export interface SecretSummaryRow {
@@ -44,10 +78,18 @@ export interface SecretSummaryRow {
 }
 
 /**
- * Projection used by `secrets.list`: deliberately never selects `secret_values.data`
- * as text — string fields collapse to a presence flag (1 = non-empty, 0 = empty/absent)
- * computed inside SQLite. Rows without a `secret_values` entry (external secrets)
- * have `has_local_value = 0` and `data_corrupt = 0` — never flagged corrupt.
+ * Projection used by `secrets.list`: deliberately never selects or decrypts
+ * `secret_values.data` — the NON-SECRET summary columns (`presence_json`,
+ * `uris_json`, 0.10.9 T23) carry everything the listing needs, projected at
+ * write time, so the endpoint works without a KEK and without touching
+ * ciphertext. Rows without a `secret_values` entry (external secrets) have
+ * `has_local_value = 0` and `data_corrupt = 0` — never flagged corrupt.
+ *
+ * `data_corrupt` keeps the pre-T23 semantics exactly: the payload's own type
+ * discriminator (stored in presence_json) must match the declared column type,
+ * which must be one of the typed vocabulary ('custom' payloads have no fixed
+ * shape and always list as corrupt, as before). An unreadable blob projects
+ * as `type: null`, which never matches — fail-closed, never a guess.
  */
 export function listSecretSummaryRows(db: Database, limit: number, offset = 0): SecretSummaryRow[] {
   return db
@@ -56,22 +98,12 @@ export function listSecretSummaryRows(db: Database, limit: number, offset = 0): 
               CASE WHEN sv.secret_id IS NOT NULL THEN 1 ELSE 0 END AS has_local_value,
               CASE
                 WHEN sv.secret_id IS NULL THEN 0
-                WHEN json_valid(sv.data)
-                     AND json_extract(sv.data, '$.type') = s.type
+                WHEN json_extract(sv.presence_json, '$.type') = s.type
                      AND s.type IN ('text', 'login', 'card', 'note')
                 THEN 0 ELSE 1
               END AS data_corrupt,
-              COALESCE((SELECT json_group_object(j.key,
-                        CASE
-                          WHEN j.type = 'text' AND j.value <> '' THEN 1
-                          ELSE 0
-                        END)
-                        FROM json_each(CASE WHEN sv.secret_id IS NOT NULL AND json_valid(sv.data)
-                                            THEN sv.data ELSE '{}' END) j
-                        WHERE j.key <> 'type'), '{}') AS fields_json,
-              COALESCE((SELECT j.value FROM json_each(CASE WHEN sv.secret_id IS NOT NULL AND json_valid(sv.data)
-                                                           THEN sv.data ELSE '{}' END) j
-                        WHERE j.key = 'uris' AND j.type = 'array'), '[]') AS uris_json
+              COALESCE(json_extract(sv.presence_json, '$.fields'), '{}') AS fields_json,
+              COALESCE(sv.uris_json, '[]') AS uris_json
        FROM secrets s
        LEFT JOIN secret_values sv ON sv.secret_id = s.id
        ORDER BY s.key LIMIT ? OFFSET ?`,
@@ -80,11 +112,15 @@ export function listSecretSummaryRows(db: Database, limit: number, offset = 0): 
 }
 
 export function getSecretRow(db: Database, id: string): SecretRow | undefined {
-  return (db.query(`${SECRET_SELECT} WHERE s.id = ?`).get(id) as SecretRow | null) ?? undefined;
+  const row =
+    (db.query(`${SECRET_SELECT} WHERE s.id = ?`).get(id) as SecretRow | null) ?? undefined;
+  return row ? decryptSecretRowData(db, row) : undefined;
 }
 
 export function getSecretRowByKey(db: Database, key: string): SecretRow | undefined {
-  return (db.query(`${SECRET_SELECT} WHERE s.key = ?`).get(key) as SecretRow | null) ?? undefined;
+  const row =
+    (db.query(`${SECRET_SELECT} WHERE s.key = ?`).get(key) as SecretRow | null) ?? undefined;
+  return row ? decryptSecretRowData(db, row) : undefined;
 }
 
 export function countSecrets(db: Database): number {
@@ -258,11 +294,11 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
       now,
       now,
     );
-    db.query(`INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`).run(
-      id,
-      JSON.stringify(input.data),
-      now,
-    );
+    const stored = storedValueColumns(db, JSON.stringify(input.data));
+    db.query(
+      `INSERT INTO secret_values (secret_id, data, presence_json, uris_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(id, stored.data, stored.presenceJson, stored.urisJson, now);
   })();
 
   const row = getSecretRow(db, id);
@@ -287,10 +323,14 @@ export function updateSecretRow(
 
   db.transaction(() => {
     db.query(`UPDATE secrets SET ${columns.join(", ")} WHERE id = ?`).run(...values);
+    const stored = storedValueColumns(db, JSON.stringify(patch.data));
     db.query(
-      `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(secret_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
-    ).run(row.id, JSON.stringify(patch.data), now);
+      `INSERT INTO secret_values (secret_id, data, presence_json, uris_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(secret_id) DO UPDATE SET data = excluded.data,
+         presence_json = excluded.presence_json, uris_json = excluded.uris_json,
+         updated_at = excluded.updated_at`,
+    ).run(row.id, stored.data, stored.presenceJson, stored.urisJson, now);
   })();
 
   const updated = getSecretRow(db, row.id);
@@ -317,14 +357,16 @@ export function insertSeedSecretRows(
      VALUES (?, ?, 'text', 0, 0, 0, 1, '[]', '[]', 'none', '', ?, ?)`,
   );
   const insertValue = db.prepare(
-    `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
+    `INSERT INTO secret_values (secret_id, data, presence_json, uris_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)`,
   );
 
   db.transaction(() => {
     for (const [key, value] of entries) {
       const id = `sec_${randomHex(4)}`;
       insertPolicy.run(id, key, now, now);
-      insertValue.run(id, JSON.stringify({ type: "text", value }), now);
+      const stored = storedValueColumns(db, JSON.stringify({ type: "text", value }));
+      insertValue.run(id, stored.data, stored.presenceJson, stored.urisJson, now);
     }
   })();
 }

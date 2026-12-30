@@ -107,3 +107,36 @@ export function envControlHost(raw: string | undefined): string {
   const result = ControlHostEnvDto.validate({ value: raw });
   return result.ok && result.value.value !== undefined ? result.value.value : "127.0.0.1";
 }
+
+/**
+ * Upper bound for a quota/TTL env value (bytes, inodes, seconds): 1e12.
+ * Absurdly large for any real deployment; the cap exists so a junk or
+ * malicious value cannot silently disable a quota via overflow-style
+ * inputs. Run order (bottom-up): @IsString -> @Trim -> @IsBlankAsAbsent ->
+ * @CoerceNumber -> @IsInt -> @Min/@Max, so blank reads as absent (caller
+ * fallback) instead of coercing to 0 — 0 is the explicit "disabled" value
+ * and must never be produced by accident.
+ */
+class QuotaEnvDto extends Validator {
+  @Max(1_000_000_000_000)
+  @Min(0)
+  @IsInt()
+  @CoerceNumber()
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: number;
+}
+
+/**
+ * 0.10.9 (T31) quota/TTL env (NAVIGATOR_PROFILE_QUOTA_BYTES,
+ * NAVIGATOR_PROFILE_QUOTA_INODES, NAVIGATOR_PROFILES_QUOTA_BYTES,
+ * NAVIGATOR_PROFILES_QUOTA_INODES, NAVIGATOR_PROFILE_STAGING_TTL_SECONDS):
+ * absent, blank, junk or out-of-range reads as the caller's fallback (the
+ * ProfileStore default) — a malformed value never disables a quota; an
+ * explicit "0" is the documented opt-out and passes through as 0.
+ */
+export function envQuota(raw: string | undefined, fallback: number): number {
+  const result = QuotaEnvDto.validate({ value: raw });
+  return result.ok && result.value.value !== undefined ? result.value.value : fallback;
+}

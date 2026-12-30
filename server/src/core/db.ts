@@ -7,6 +7,14 @@ import {
   OPERATION_LIMITS,
   type OperationStatus,
 } from "@muzzle/protocol/operations";
+import {
+  decryptSecretValue,
+  encryptSecretValue,
+  isEncryptedSecretValue,
+  projectSecretSummary,
+  registerSecretKeyRing,
+  type SecretKeyRing,
+} from "./secret-crypto";
 
 /**
  * Ops audit log: keeps 30 days of history per exclave (pruned by `ts` cutoff).
@@ -108,9 +116,17 @@ CREATE TABLE IF NOT EXISTS secrets (
 
 -- Local value store: one payload row per locally-stored secret.
 -- External secrets have no row here (never a fake '{}').
+-- 0.10.9 T23: data is envelope-encrypted when a master key is configured
+-- (format in core/secret-crypto.ts); presence_json/uris_json are the NON-SECRET
+-- summary of the payload, projected at write time so list/count endpoints
+-- answer without decrypting. presence_json: {"type": <payload type|null>,
+-- "fields": {<name>: 1|0}} (1 = non-empty string); uris_json: the payload's
+-- uris array or '[]'.
 CREATE TABLE IF NOT EXISTS secret_values (
   secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
   data TEXT NOT NULL,
+  presence_json TEXT NOT NULL DEFAULT '{}',
+  uris_json TEXT NOT NULL DEFAULT '[]',
   updated_at TEXT NOT NULL
 );
 
@@ -967,6 +983,209 @@ function migrateSecretBindingsTable(db: Database): void {
   })();
 }
 
+// --- 0.10.9 T23: envelope encryption of secrets at rest ---------------------------
+
+/**
+ * Adds the non-secret summary columns `secret_values.presence_json` /
+ * `secret_values.uris_json` to databases created before 0.10.9 T23. Fresh
+ * databases get them from SCHEMA. PRAGMA-guarded, one transaction, matching
+ * the other column migrations: a re-run skips, a crash rolls back cleanly.
+ */
+function migrateSecretValueSummaryColumns(db: Database): void {
+  if (!tableNames(db).has("secret_values")) return;
+  const cols = columnNames(db, "secret_values");
+  if (cols.has("presence_json") && cols.has("uris_json")) return;
+  db.transaction(() => {
+    if (!cols.has("presence_json")) {
+      db.exec("ALTER TABLE secret_values ADD COLUMN presence_json TEXT NOT NULL DEFAULT '{}';");
+    }
+    if (!cols.has("uris_json")) {
+      db.exec("ALTER TABLE secret_values ADD COLUMN uris_json TEXT NOT NULL DEFAULT '[]';");
+    }
+  })();
+}
+
+/** The outcome of `migrateSecretEncryptionAtRest`, for the startup log/warning. */
+export interface SecretEncryptionMigrationResult {
+  /** Rows that carry the encrypted format after this open. */
+  encryptedValues: number;
+  encryptedSources: number;
+  /** Rows still plaintext after this open (only possible without a KEK). */
+  plaintextValues: number;
+  plaintextSources: number;
+  /** Rows rewritten during this open (encrypted, re-encrypted or re-projected). */
+  rewritten: number;
+  /** Rows whose payload was (re-)encrypted under the current KEK during this open. */
+  encryptedNow: number;
+}
+
+/**
+ * 0.10.9 T23: brings `secret_values.data` and `secret_sources.config_json` to
+ * the encrypted-at-rest format when a KEK ring is configured, and backfills
+ * the non-secret summary columns either way.
+ *
+ * Behavior by state:
+ *
+ * - ring configured, plaintext rows: each row is projected (summary columns)
+ *   and re-encrypted under the current KEK — the plaintext→encrypted
+ *   migration. Runs in ONE transaction: a crash mid-migration rolls back
+ *   instead of leaving half-encrypted rows.
+ * - ring configured, encrypted rows: every row is decrypted to VERIFY the key
+ *   (fail-closed: a row that authenticates under neither the current nor the
+ *   previous KEK aborts the open with a clear error — a wrong key can never
+ *   corrupt data, because the transaction rolls back). Rows that only the
+ *   PREVIOUS key opens are re-encrypted under the current one (rotation);
+ *   rows already under the current key are left byte-identical, which makes
+ *   a re-run idempotent. Summary columns are re-projected from the decrypted
+ *   plaintext and rewritten only when they drifted (self-healing).
+ * - no ring, encrypted rows present: the open is REFUSED with a clear error
+ *   (fail-closed — the Hub never serves ciphertext as plaintext and never
+ *   silently skips rows).
+ * - no ring, only plaintext rows: backward compatibility — the rows keep
+ *   working, the summary columns are backfilled from the plaintext, and the
+ *   caller (openDatabase) warns loudly that secrets are stored unencrypted.
+ *
+ * The format itself (magic/version prefix, envelope layout) is defined only
+ * in core/secret-crypto.ts; this migration is the single writer that converts
+ * between the two states.
+ */
+function migrateSecretEncryptionAtRest(
+  db: Database,
+  ring: SecretKeyRing | null,
+): SecretEncryptionMigrationResult {
+  const valueRows = db
+    .query("SELECT secret_id, data, presence_json, uris_json FROM secret_values")
+    .all() as Array<{ secret_id: string; data: string; presence_json: string; uris_json: string }>;
+  const sourceRows = db.query("SELECT id, config_json FROM secret_sources").all() as Array<{
+    id: string;
+    config_json: string;
+  }>;
+
+  const encryptedValues = valueRows.filter((row) => isEncryptedSecretValue(row.data)).length;
+  const encryptedSources = sourceRows.filter((row) =>
+    isEncryptedSecretValue(row.config_json),
+  ).length;
+  const result: SecretEncryptionMigrationResult = {
+    encryptedValues,
+    encryptedSources,
+    plaintextValues: valueRows.length - encryptedValues,
+    plaintextSources: sourceRows.length - encryptedSources,
+    rewritten: 0,
+    encryptedNow: 0,
+  };
+
+  if (ring === null) {
+    if (encryptedValues + encryptedSources > 0) {
+      throw new Error(
+        `[muzzle-server] refusing to open database: ${encryptedValues + encryptedSources} ` +
+          `secret row(s) are encrypted at rest but no master key is configured. Set ` +
+          `MUZZLE_MASTER_KEY (32 bytes as 64 hex chars or base64/base64url) or ` +
+          `MUZZLE_MASTER_KEY_FILE (path to a 0600 keyfile) and restart. Without the key ` +
+          `these rows cannot be read; the Hub will not serve them as plaintext and will ` +
+          `not skip them.`,
+      );
+    }
+    // Backward compatibility: plaintext rows keep working; backfill the summary
+    // columns from the plaintext so listing works without reading `data`.
+    db.transaction(() => {
+      const update = db.prepare(
+        "UPDATE secret_values SET presence_json = ?, uris_json = ? WHERE secret_id = ?",
+      );
+      for (const row of valueRows) {
+        const projection = projectSecretSummary(row.data);
+        if (
+          projection.presenceJson !== row.presence_json ||
+          projection.urisJson !== row.uris_json
+        ) {
+          update.run(projection.presenceJson, projection.urisJson, row.secret_id);
+          result.rewritten += 1;
+        }
+      }
+    })();
+    return result;
+  }
+
+  db.transaction(() => {
+    const updateValue = db.prepare(
+      "UPDATE secret_values SET data = ?, presence_json = ?, uris_json = ? WHERE secret_id = ?",
+    );
+    for (const row of valueRows) {
+      if (isEncryptedSecretValue(row.data)) {
+        let plaintext: string;
+        let under: "current" | "previous";
+        try {
+          const decrypted = decryptSecretValue(row.data, ring);
+          plaintext = decrypted.plaintext;
+          under = decrypted.under;
+        } catch (error) {
+          throw new Error(
+            `[muzzle-server] refusing to open database: cannot decrypt secret_values row ` +
+              `${row.secret_id}: ${error instanceof Error ? error.message : String(error)} ` +
+              `Check MUZZLE_MASTER_KEY (and MUZZLE_MASTER_KEY_PREVIOUS during a rotation).`,
+          );
+        }
+        const projection = projectSecretSummary(plaintext);
+        const drifted =
+          projection.presenceJson !== row.presence_json || projection.urisJson !== row.uris_json;
+        if (under === "previous" || drifted) {
+          // Rotation: re-encrypt under the current KEK. Otherwise keep the
+          // existing ciphertext byte-identical (idempotent re-run).
+          const data =
+            under === "previous" ? encryptSecretValue(plaintext, ring.current) : row.data;
+          updateValue.run(data, projection.presenceJson, projection.urisJson, row.secret_id);
+          result.rewritten += 1;
+          if (under === "previous") result.encryptedNow += 1;
+        }
+      } else {
+        // Plaintext legacy row: project the summary and encrypt under the
+        // current KEK (the plaintext→encrypted migration).
+        const projection = projectSecretSummary(row.data);
+        updateValue.run(
+          encryptSecretValue(row.data, ring.current),
+          projection.presenceJson,
+          projection.urisJson,
+          row.secret_id,
+        );
+        result.rewritten += 1;
+        result.encryptedNow += 1;
+      }
+    }
+    const updateSource = db.prepare("UPDATE secret_sources SET config_json = ? WHERE id = ?");
+    for (const row of sourceRows) {
+      if (isEncryptedSecretValue(row.config_json)) {
+        let plaintext: string;
+        let under: "current" | "previous";
+        try {
+          const decrypted = decryptSecretValue(row.config_json, ring);
+          plaintext = decrypted.plaintext;
+          under = decrypted.under;
+        } catch (error) {
+          throw new Error(
+            `[muzzle-server] refusing to open database: cannot decrypt secret_sources row ` +
+              `${row.id}: ${error instanceof Error ? error.message : String(error)} ` +
+              `Check MUZZLE_MASTER_KEY (and MUZZLE_MASTER_KEY_PREVIOUS during a rotation).`,
+          );
+        }
+        if (under === "previous") {
+          updateSource.run(encryptSecretValue(plaintext, ring.current), row.id);
+          result.rewritten += 1;
+          result.encryptedNow += 1;
+        }
+      } else {
+        updateSource.run(encryptSecretValue(row.config_json, ring.current), row.id);
+        result.rewritten += 1;
+        result.encryptedNow += 1;
+      }
+    }
+  })();
+
+  result.encryptedValues = valueRows.length;
+  result.encryptedSources = sourceRows.length;
+  result.plaintextValues = 0;
+  result.plaintextSources = 0;
+  return result;
+}
+
 /**
  * Adds the rotation-gate columns `exclaves.last_seen_at` (set on every
  * successful mTLS handshake) and `exclaves.last_pins_hash` (set when the
@@ -1278,6 +1497,29 @@ function assertPrivateDbLocation(path: string): void {
   );
 }
 
+/**
+ * Startup check (0.10.9 T25): the artifact directory carries the same exposure
+ * class as the database directory — every built exclave binary embeds that
+ * exclave's client PRIVATE key (and the mock manifest writes it verbatim), and
+ * the execd download cache lives under it — so a group/world-accessible
+ * artifact directory lets any local user copy out client keys. Same
+ * fail-closed policy as `assertPrivateDbLocation`: refuse with the remediation
+ * named, never silently chmod a directory the Hub does not own. A directory
+ * that does not exist yet is skipped — the first build creates it 0700 via
+ * `ensurePrivateDir`.
+ */
+export function assertPrivateArtifactDir(dir: string): void {
+  if (!existsSync(dir)) return;
+  const mode = statSync(dir).mode & 0o777;
+  if ((mode & 0o077) === 0) return;
+  throw new Error(
+    `[muzzle-server] refusing to start: the artifact directory ${dir} is ` +
+      `group/world-accessible (mode 0${mode.toString(8)}). Built artifacts embed the ` +
+      `exclave's client private key, so the directory must be 0700. ` +
+      `Run: chmod 700 ${dir} — then restart.`,
+  );
+}
+
 /** Forces the DB file and its WAL sidecars to 0600 (they hold database pages). */
 function tightenDbFileModes(path: string): void {
   chmodSync(path, PRIVATE_FILE_MODE);
@@ -1287,7 +1529,21 @@ function tightenDbFileModes(path: string): void {
   }
 }
 
-export function openDatabase(path: string): Database {
+/** Options for `openDatabase` (0.10.9 T23). */
+export interface OpenDatabaseOptions {
+  /**
+   * The KEK ring for envelope encryption of `secret_values.data` and
+   * `secret_sources.config_json` at rest (core/secret-crypto.ts). When
+   * omitted or null the database opens WITHOUT a master key: plaintext rows
+   * keep working (with a loud startup warning for file-backed databases) and
+   * a database that already contains encrypted rows refuses to open. The ring
+   * is registered on the returned handle, so every repository read/write of
+   * this database encrypts/decrypts through it.
+   */
+  secretKeyRing?: SecretKeyRing | null;
+}
+
+export function openDatabase(path: string, options: OpenDatabaseOptions = {}): Database {
   if (path !== ":memory:") {
     // New directories are created 0700; a pre-existing group/world-accessible
     // directory is refused by the startup check before anything is opened.
@@ -1344,6 +1600,44 @@ export function openDatabase(path: string): Database {
   migrateSecretsRestToBrowser(db);
   migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);
+  // 0.10.9 T23: after EVERY schema migration above (the legacy payload moves
+  // in migrateSecretsTable land in `secret_values` as plaintext and are
+  // picked up here) and before the version stamp. Fail-closed: a missing or
+  // wrong KEK aborts the open with the file closed and untouched (the
+  // migration is one transaction, so a failure rolls back cleanly).
+  const secretKeyRing = options.secretKeyRing ?? null;
+  let encryption: SecretEncryptionMigrationResult;
+  try {
+    migrateSecretValueSummaryColumns(db);
+    encryption = migrateSecretEncryptionAtRest(db, secretKeyRing);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  registerSecretKeyRing(db, secretKeyRing);
+  if (encryption.encryptedNow > 0) {
+    console.log(
+      `[muzzle-server] encrypted ${encryption.encryptedNow} secret row(s) at rest ` +
+        `(envelope encryption; KEK from MUZZLE_MASTER_KEY/MUZZLE_MASTER_KEY_FILE)`,
+    );
+  }
+  if (
+    secretKeyRing === null &&
+    encryption.plaintextValues + encryption.plaintextSources > 0 &&
+    path !== ":memory:"
+  ) {
+    // Backward compatibility for pre-0.10.9 installs: plaintext rows keep
+    // working, but the operator must hear about it loudly. (:memory: databases
+    // are ephemeral — the warning would be noise for every test.)
+    console.warn(
+      `[muzzle-server] WARNING: ${encryption.plaintextValues} secret value(s) and ` +
+        `${encryption.plaintextSources} source config(s) in ${path} are stored UNENCRYPTED ` +
+        `(no master key configured). Anyone who obtains the database file or an old backup ` +
+        `can read them. Set MUZZLE_MASTER_KEY (32 bytes as 64 hex chars or base64/base64url) ` +
+        `or MUZZLE_MASTER_KEY_FILE (path to a 0600 keyfile) and restart: existing rows are ` +
+        `re-encrypted at startup. See docs/design/secret-encryption-at-rest.md.`,
+    );
+  }
   // OR REPLACE (not OR IGNORE): a v1 -> v2 upgrade must UPDATE the stamped
   // version, not keep the stale '1' next to a version-2 user_version.
   db.exec(

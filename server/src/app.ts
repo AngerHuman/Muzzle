@@ -3,9 +3,16 @@ import { existsSync } from "node:fs";
 import type { AdminEvent } from "@muzzle/protocol";
 import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
 import { SPKI_PIN_RE } from "@muzzle/protocol/wire-shapes";
-import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
+import {
+  type ConfigOverrides,
+  isProductionEnv,
+  loadConfig,
+  rootRuntimeRefusal,
+  rootRuntimeWarning,
+  type ServerConfig,
+} from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
-import { isDatabaseEmpty, openDatabase } from "./core/db";
+import { assertPrivateArtifactDir, isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
 import { type EdgeContext, resolveEdgeContext } from "./core/http/edge";
 import { strictCookieMutationBlocked } from "./core/http/origin";
@@ -346,7 +353,36 @@ class MuzzleApp {
 export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promise<MuzzleServer> {
   requireBunVersion();
   const config = loadConfig(overrides);
-  const db = openDatabase(config.dbPath);
+  // 0.10.9 T25: uid-0 gate, before anything opens. A production Hub running
+  // as root refuses to start (root reads through every 0600/0700 mode the
+  // data layer enforces); dev/test modes and the explicit MUZZLE_ALLOW_ROOT
+  // opt-out get a loud warning instead, so a root-run test container keeps
+  // working. `process.getuid` is POSIX-only — null (Windows) cannot fire.
+  const gate = {
+    uid: typeof process.getuid === "function" ? process.getuid() : null,
+    production: isProductionEnv(process.env),
+    allowRoot: config.allowRoot,
+  };
+  const rootRefusal = rootRuntimeRefusal(gate);
+  if (rootRefusal !== null) throw new Error(rootRefusal);
+  const rootWarning = rootRuntimeWarning(gate);
+  if (rootWarning !== null) console.warn(rootWarning);
+  // 0.10.9 T23: the KEK ring travels with the open — the startup migration
+  // re-encrypts plaintext rows (or refuses a keyless/wrong-key open of an
+  // encrypted database) and registers the ring on the handle for every
+  // repository read/write.
+  const db = openDatabase(config.dbPath, { secretKeyRing: config.secretKeyRing });
+  try {
+    // 0.10.9 T25: built artifacts embed the exclave's client private key, so
+    // the artifact directory must be as private as the database directory.
+    // Review follow-up: on refusal the freshly opened handle is closed before
+    // the error propagates — otherwise the failed start leaks the DB fd (and
+    // its WAL sidecars) for the lifetime of the process.
+    assertPrivateArtifactDir(config.artifactDir);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   // Sessions left open by a crash are closed before the server accepts traffic.
   closeAllOpenSessions(db, "server_restart");
 

@@ -534,7 +534,10 @@ Reconciliation covers what the synchronous tombstone cannot reach:
 - **Browser/supervisor trust split**: the browser child runs as the
   dedicated `browser` uid (1001) via the setpriv wrapper
   (`NAVIGATOR_BROWSER_EXECUTABLE_PATH`, prepared by the entrypoint in
-  /opt/browser-runtime with fonts/version.json symlinks beside it). Its
+  /opt/browser-runtime with fonts/version.json symlinks beside it) — or as
+  a derived per-session uid in the opt-in
+  `NAVIGATOR_BROWSER_PER_SESSION_UID=1` mode (0.10.9, see "Browser session
+  isolation" below). Its
   environment is scrubbed to an allowlist (HOME/PATH/TMPDIR/LANG/LC_ALL/TZ —
   no control token, no TLS paths), the TLS key material is copied to
   root:bun 0640 tmpfs files readable only by the supervisor, /app is
@@ -885,7 +888,12 @@ element type immediately before filling: password values go only into
 `<input type="password">`, username values never into password inputs
 (0.10.4 T19a: the check cross-reads the IDL `type` property AND the content
 attribute and refuses elements carrying own `type`/`tagName` accessor
-overrides, so a page-defined getter can no longer spoof a password target).
+overrides, so a page-defined getter can no longer spoof a password target;
+0.10.9 T19b: the probe reads through the native-intrinsics vault when
+present — the captured native type/tagName getters, `getAttribute` and
+`Object.getOwnPropertyDescriptor` — so a page that overrode the prototype
+getters AND `getAttribute` after load can no longer mislabel an input
+either; vault-absent frames fall back to the T19a baseline).
 Browser fill never grants or consumes the plain/inject
 policy modes to resolve external values. External binding/source/provider
 states fail closed onto the shared op error vocabulary (`not_found`,
@@ -1130,7 +1138,36 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   frame's page JS can hook an evaluate argument and steal passwords. The
   extractor and the closed-shadow registry avoid mutable prototypes
   (indexed loops, direct comparisons, no getComputedStyle), so page-side
-  prototype overrides cannot blind the scan. Cross-origin frames are
+  prototype overrides cannot blind the scan. 0.10.9 (T19b, ticket 29) added
+  the native-intrinsics vault for the remaining main-world exposure:
+  Playwright's Juggler protocol exposes NO isolated/utility world (unlike
+  CDP `Page.createIsolatedWorld`), so every `frame.evaluate` runs in the page
+  MAIN world and page JS can redefine the DOM accessors the walks read after
+  load (`HTMLInputElement.prototype.value`, `Node.prototype.textContent`,
+  `HTMLElement.prototype.isContentEditable`, the `CSSStyleDeclaration`
+  `display` accessor, `getComputedStyle`, `Document.prototype.querySelector`,
+  `String.prototype` methods, …). `installNativeIntrinsics`
+  (navigator/src/native-intrinsics.ts) therefore runs via
+  `context.addInitScript` at document-start — before any page script in
+  every frame — and captures the native function/accessor references into a
+  frozen, non-writable, non-configurable vault on globalThis; the reveal
+  scan, editable-content ops, challenge detection and the fill-target probe
+  then perform every assertion-critical read through the captured natives
+  (invoked via the captured `Reflect.apply` as a direct call, which
+  `Function.prototype.call` tampering cannot intercept), falling back to the
+  direct-read baseline when the vault or an entry is absent. Full
+  out-of-realm evaluation is NOT achievable over Juggler and no isolation is
+  claimed: the ops still execute in the page main world, page JS can still
+  deny service (every such failure fails closed), owns its own DOM, and deep
+  arms-race residuals (prototype index setters, non-genuine-interface nodes
+  such as SVG falling back to direct reads for interface-specific getters,
+  frames whose document committed before the init scripts were installed)
+  are accepted and documented in native-intrinsics.ts. Unit tests
+  (native-intrinsics.test.ts, reveal-scan.test.ts, editable-content.test.ts)
+  prove post-load tampering with JSON.stringify / Object.keys /
+  Array.prototype.map / value setters / getComputedStyle no longer blinds
+  the assertions, with control runs showing the same tampering blinds the
+  vault-less baseline. Cross-origin frames are
   SKIPPED (scan scope), and about:blank/about:srcdoc frames are scanned
   only when a no-argument SOP probe proves they INHERIT the parent origin
   — a sandboxed one has an opaque origin and is excluded. A truncated or
@@ -1803,8 +1840,10 @@ profiles (Phase 1) — operator guide").
 - **Idle TTL 30 days** (`MUZZLE_BROWSER_PROFILE_TTL_DAYS`, default 30):
   `last_used_at` is refreshed on every open and `expires_at` derives from
   it; expired profiles are swept by the Hub's startup garbage collection.
-- **NO per-profile size cap in Phase 1** — operators must monitor the
-  volume's disk usage (see the operator security notes below).
+- **Per-profile and store-wide size quotas (0.10.9)** — the navigator's
+  ProfileStore enforces byte + inode caps at commit time (defaults 512 MiB /
+  65536 entries per profile, 8 GiB / 1048576 entries store-wide; see
+  "Profile quotas and staging reclamation" below).
 
 ### Navigator storage layout
 
@@ -1910,7 +1949,11 @@ revoke it exactly like a live session:
 - Error codes: `profile_in_use`, `profile_unrestorable` (the message tells
   the agent to delete the profile and create a new session),
   `profile_quota_exceeded` (10 per exclave), `profile_storage_disabled`
-  (the navigator has no profile volume configured).
+  (the navigator has no profile volume configured),
+  `profile_storage_quota_exceeded` (0.10.9: the navigator-side byte/inode
+  quota at commit — distinct from the Hub-side per-exclave count cap;
+  until the Hub maps it, it surfaces to the agent as a generic
+  `navigator_error`).
 - All new inputs (the `profile` name, list/delete args, the gc-profiles
   body) are `@muzzle/validator` DTOs per AGENTS.md; unknown keys are
   rejected.
@@ -1920,8 +1963,12 @@ revoke it exactly like a live session:
 - **Profiles are stored PLAINTEXT on the navigator host volume** — no
   app-level encryption in Phase 1. The host disk **AND its backups** must
   be encrypted.
-- **NO per-profile size cap** — monitor the volume's disk usage; operators
-  may enforce a host-level filesystem quota.
+- **Byte/inode quotas are enforced at commit (0.10.9)** — per-profile and
+  store-wide caps (defaults 512 MiB / 65536 entries per profile, 8 GiB /
+  1048576 entries store-wide) fail the commit closed with
+  `profile_storage_quota_exceeded`; nothing is silently truncated and the
+  previous committed profile stays intact. Operators can still add a
+  host-level filesystem quota on top.
 - Profile data contains **cookies/session tokens** — treat the volume as
   sensitive as the secrets vault.
 - The browser uid (1001) **cannot read dormant profiles** (0700 uid-1000
@@ -1937,10 +1984,117 @@ revoke it exactly like a live session:
   build's `version.json`); Hub env
   `MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE` /
   `MUZZLE_BROWSER_PROFILE_TTL_DAYS`.
+- 0.10.9 quota knobs (navigator env, compose-parameterized as
+  `MUZZLE_NAVIGATOR_*`): `NAVIGATOR_PROFILE_QUOTA_BYTES` (default
+  536870912 = 512 MiB), `NAVIGATOR_PROFILE_QUOTA_INODES` (65536),
+  `NAVIGATOR_PROFILES_QUOTA_BYTES` (8589934592 = 8 GiB),
+  `NAVIGATOR_PROFILES_QUOTA_INODES` (1048576),
+  `NAVIGATOR_PROFILE_STAGING_TTL_SECONDS` (3600). "0" disables the
+  respective cap; a malformed value reads as the default — it never
+  disables a quota.
 - The entrypoint prepares the volume root (uid 1000, mode 0711) and
   `.staging` (0711) **while still root, before dropping privileges**; the
   uid split (supervisor 1000 / browser 1001), read-only rootfs, egress
   lockdown and tini reaping are unchanged.
+
+### Profile quotas and staging reclamation (0.10.9)
+
+The ProfileStore enforces hard byte + inode quotas at **commit time**,
+before any rename of the atomic swap:
+
+- **Per-profile caps** apply to the staged tree (after transient
+  cache/lock stripping) plus the meta.json payload.
+- **Store-wide caps** apply to every _other_ saved profile plus the
+  committing staged tree — the replaced profile's old tree is excluded
+  (the swap frees it), and the `.staging` area is excluded (other live
+  sessions' in-flight trees are bounded by session concurrency × the
+  per-profile cap; stale ones are reclaimed by the TTL sweep below).
+- **Fail-closed, never truncating**: an over-cap commit throws
+  `ProfileStoreError` code `profile_storage_quota_exceeded` with a fixed
+  reason (`profile_bytes` / `profile_inodes` / `store_bytes` /
+  `store_inodes`); the staging dir is left for the caller to discard and
+  the previous committed profile stays byte-identical. The code is
+  distinct from the Hub-side `profile_quota_exceeded` (the per-exclave
+  profile _count_ cap). Until the Hub adds a mapping for it, the code
+  surfaces to the agent as a generic `navigator_error` (the Hub flattens
+  unknown navigator codes fail-closed).
+- **Bounded, async accounting**: usage walks are iterative, `lstat`-only
+  (symlinks never followed), yield to the event loop every 512 entries,
+  and carry hard caps (depth 64, 1,000,000 entries). A tree that cannot
+  be fully accounted fails closed (`usage_walk_capped`) instead of being
+  under-counted; a raw fs error mid-walk maps to `profile_io`
+  (`usage_walk_failed`).
+- **Serialized commits**: the quota check + swap run under a
+  promise-chain mutex, so two concurrent closes cannot both pass the
+  store-wide check against the same saved bytes.
+- **Disk exhaustion**: ENOSPC/EDQUOT during the commit swap rolls back
+  (best-effort) and answers a clean `profile_io` with reason
+  `disk_exhausted` — the previous committed profile intact.
+- **Staging TTL reclamation**: orphaned staging dirs and commit temp
+  entries older than `NAVIGATOR_PROFILE_STAGING_TTL_SECONDS` (default
+  3600) are reclaimed opportunistically at the top of `prepare()` and
+  `commit()` (top-level readdir + one lstat per entry — never a deep
+  walk). Sessions the store tracks as live (prepared, not yet
+  committed/discarded) are never reclaimed — age alone never deletes a
+  live user-data dir — and a sweep never touches commit temp entries or
+  runs crash recovery while a commit swap is in flight (a mid-swap store
+  looks exactly like an interrupted commit). Startup/gc `wipeStaging`
+  keeps its exact previous contract (caller-provided active list).
+
+### Browser session isolation (0.10.9)
+
+The uid-split wrapper (`navigator/browser-launcher.sh`) has two modes;
+the wrapper's header comment is the authoritative enforced/residual
+statement.
+
+- **Default mode** (`NAVIGATOR_BROWSER_PER_SESSION_UID=0`, compose
+  default `MUZZLE_NAVIGATOR_PER_SESSION_UID=0`): the browser child keeps
+  the shared uid 1001, but the profile-dir grant is now **group-scoped**:
+  the wrapper chgrps the supervisor-owned profile tree to the drop gid
+  and chmods `g+rwX,o-rwx` — the old world-bits `chmod -R o+rwX` is gone
+  in both modes, and the top-dir grant fails closed (the launcher refuses
+  to start rather than falling back to world bits). **Not enforced:
+  sibling-session isolation.** All browser children share uid 1001, and
+  POSIX owner-bit precedence plus same-uid `/proc/<pid>/fd`, ptrace and
+  `process_vm_readv` access mean no directory mode can isolate two
+  same-uid processes. Per-session _groups_ alone would not change this
+  (owner bits apply to every process with the owner uid regardless of
+  group) — which is why the real fix is per-session uids.
+- **Per-session-uid mode** (`NAVIGATOR_BROWSER_PER_SESSION_UID=1`,
+  opt-in): the wrapper derives a unique uid+gid per session from the
+  profile dir path (cksum hash into the 20000..1019999 pool, avoiding all
+  system uids), chgrps the tree to that gid, and drops the child to that
+  uid/gid. Browser-created files are owned by the session uid (Firefox
+  umask 077 → 0600/0700), so a sibling session is denied at the top-dir
+  gate, by owner-bit mismatch, and by the kernel's same-uid checks on
+  `/proc/<pid>/fd` and ptrace. **This is real sibling isolation**, proven
+  by the root-gated functional test in
+  `navigator/src/browser-launcher.test.ts` (run with `sudo bun test`),
+  which recreates the exact production cap set (supervisor uid 1000 with
+  ambient CAP_SETUID/CAP_SETGID/CAP_DAC_OVERRIDE) and asserts a sibling
+  uid is denied read/list/write on another session's profile dir while
+  the supervisor retains full access for commit/cleanup. The mechanism
+  needs no new compose capabilities — only the CAP_SETUID/CAP_SETGID the
+  supervisor already holds (the chgrp uses the owner + group-membership
+  rule via a `setpriv --groups` helper; no CAP_CHOWN).
+- **Residuals, honestly stated**: (1) uid-pool collisions — two
+  concurrent sessions whose profile paths hash to the same pool id share
+  a uid (~1e-6 per pair; deterministic per path); (2) the mode is opt-in
+  and was **not e2e-validated against the pinned camoucat/Firefox build**
+  in the 0.10.9 batch environment (no Docker available) — Firefox running
+  as a uid with no /etc/passwd entry and the browser-home writes are the
+  known unknowns; the entrypoint opens `/home/browser` mode 1777 sticky
+  in this mode (mirroring the per-session downloads-dir pattern) so
+  dynamic session uids can write HOME state — validate with the browser
+  e2e suite before enabling in production; (3) **X11**: Xvfb still runs
+  with `-ac` (access control disabled) — the flag is hardcoded in the
+  upstream camoucore `virtdisplay.js` `xvfbArgs` and cannot be removed
+  without patching the pinned dependency, so any local process (any
+  session uid) can connect to any session's X display socket in
+  `/tmp/.X11-unix`. Mitigations that do hold: `-nolisten tcp` (unix
+  socket only), one display per session, loopback-only container, and the
+  entrypoint's OUTPUT default-drop. xauth-based isolation is moot while
+  `-ac` is compiled in; replacing it is an upstream camoucore change.
 
 ## Egress identity: per-session locale/timezone (0.9.18)
 
@@ -2118,7 +2272,14 @@ live values.
   the scrubbed child env, so the `buildBrowserEnv()` allowlist has no
   `DISPLAY` entry. The browser uid (1001) connects over the
   `/tmp/.X11-unix` socket (Xvfb runs `-ac -nolisten tcp`; the entrypoint
-  pre-creates the dir mode 1777). Teardown is the launcher's own:
+  pre-creates the dir mode 1777). **0.10.9 residual, stated honestly**:
+  `-ac` (X access control disabled) is hardcoded in the upstream camoucore
+  `virtdisplay.js` `xvfbArgs` and cannot be removed without patching the
+  pinned dependency, so any local process can connect to any session's
+  display socket; xauth-based isolation is moot while `-ac` is compiled
+  in. Mitigations that hold: `-nolisten tcp`, one display per session,
+  loopback-only container, the entrypoint OUTPUT default-drop. See
+  "Browser session isolation (0.10.9)" above. Teardown is the launcher's own:
   `browser.close()` is wrapped to kill Xvfb and unlink its lock/socket, a
   `disconnected` listener covers unexpected browser death, and `pdeathsig`
   kills Xvfb if the supervisor dies — every navigator close path goes

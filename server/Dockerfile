@@ -104,16 +104,59 @@ COPY packages/wire ./packages/wire
 COPY packages/tunnel ./packages/tunnel
 COPY --from=web /app/web/dist ./web/dist
 
+# 0.10.9 T25: the server now runs as the non-root `bun` user (the entrypoint
+# below drops to it), so it must be able to READ the whole tree. BuildKit
+# COPY preserves host file permissions — normalize the read bits so a
+# restrictive host umask (e.g. 0600 files) cannot lock the bun user out of
+# the code it runs. /app stays ROOT-owned (read-only for everyone at
+# runtime; compose mounts a read-only rootfs) so the server can never modify
+# its own code.
+COPY server/docker-entrypoint.sh ./server/
+RUN chmod -R a+rX /app \
+    && chmod +x ./server/docker-entrypoint.sh
+
+# Pre-create the data mountpoint owned by the runtime user (0700, like every
+# directory the Hub creates for its own data). A plain `docker run` without a
+# mount then works out of the box, and a fresh NAMED volume mounted over
+# /app/data inherits this ownership/mode (Docker copies an image directory's
+# ownership into a new volume). Bind mounts (compose ./data) shadow it — the
+# entrypoint fixes those up at start.
+RUN mkdir -p /app/data \
+    && chown bun:bun /app/data \
+    && chmod 0700 /app/data
+
 ENV NODE_ENV=production
 ENV API_PORT=8081
 ENV MUZZLE_EXCLAVE_TCP_PORT=8443
 ENV MUZZLE_DB_PATH=/app/data/muzzle.db
 ENV MUZZLE_ARTIFACT_DIR=/app/data/artifacts
 ENV MUZZLE_STATIC_DIR=/app/web/dist
+# The runtime user's home: the base image defaults HOME to /root, which the
+# dropped bun user can neither read nor write. compose mounts a tmpfs over
+# /home/bun so provider CLIs and tools that write to $HOME keep working on
+# the read-only rootfs.
+ENV HOME=/home/bun
+# Cross-target exclave builds (`bun build --compile --target=bun-darwin-arm64`
+# and friends) download the target bun runtime (~140 MB per target) into the
+# bun install cache. Point the cache at the persistent data volume so it
+# survives restarts on the read-only rootfs instead of failing with EROFS.
+# Regenerable cache — exclude it from backups. Forwarded to the build
+# subprocess via the allowlist in server/src/features/exclaves/build.ts.
+ENV BUN_INSTALL_CACHE_DIR=/app/data/.bun-cache
 
 # 8081 = HTTP/REST + /ws/admin; 8443 = exclave mTLS TCP channel (muzzle-tcp-v2).
 # No openssl needed: self-signed ML-DSA-65 certs are generated in-process
 # (MUZZLE_TLS_CERT_ALG can override; see server/src/core/config.ts).
 EXPOSE 8081 8443
 
+# 0.10.9 T25: the entrypoint starts as root ONLY to migrate /app/data
+# ownership (existing root-owned bind mounts keep working — see the script
+# header and docs/ops/docker-deployment.md), then setpriv drops to the `bun`
+# user (uid 1000) with --clear-groups --no-new-privs and execs the CMD, so
+# the server runs with an empty capability set. The compose service grants
+# the root phase exactly CHOWN/SETUID/SETGID on top of cap_drop: ALL.
+# Defense in depth: the server itself refuses to start as uid 0 under
+# NODE_ENV=production (MUZZLE_ALLOW_ROOT opt-out for disposable dev
+# containers only) — see rootRuntimeRefusal in server/src/core/config.ts.
+ENTRYPOINT ["/app/server/docker-entrypoint.sh"]
 CMD ["bun", "server/src/index.ts"]

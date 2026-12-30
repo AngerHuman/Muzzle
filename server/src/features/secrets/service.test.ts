@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { MAX_LIST_ENTRIES } from "@muzzle/protocol";
 import { isSqliteConstraintError, openDatabase } from "../../core/db";
 import { HttpError } from "../../core/errors";
+import { projectSecretSummary } from "../../core/secret-crypto";
 import {
   createSecret,
   deleteSecret,
@@ -29,6 +30,20 @@ import {
   validateSecretDataPatch,
   validateSecretPatch,
 } from "./validation";
+
+/**
+ * Hand-edits a stored payload the way an operator editing the database file
+ * would (0.10.9 T23): `data` AND its non-secret summary columns move
+ * together, because `secrets.list` reads the summary columns (presence_json /
+ * uris_json) without decrypting `data`. Tests that simulate a hand-edited or
+ * corrupt blob must keep the two in sync.
+ */
+function handEditPayload(db: Database, secretId: string, plaintextJson: string): void {
+  const projection = projectSecretSummary(plaintextJson);
+  db.query(
+    "UPDATE secret_values SET data = ?, presence_json = ?, uris_json = ? WHERE secret_id = ?",
+  ).run(plaintextJson, projection.presenceJson, projection.urisJson, secretId);
+}
 
 describe("parseSecretKey borders", () => {
   test("trims then applies KEY_RE; wrong types and bad shapes return null", () => {
@@ -212,11 +227,10 @@ describe("corrupt data blobs", () => {
         db,
         validateSecretCreate({ key: "blanked", type: "login", data: { password: "pw" } }),
       );
-      // Direct writes: a hand-edited blob and the bare schema default.
-      db.query("UPDATE secret_values SET data = '{}' WHERE secret_id IN (?, ?)").run(
-        login.id,
-        blanked.id,
-      );
+      // Direct writes: a hand-edited blob and the bare schema default (data
+      // and summary columns move together — see handEditPayload).
+      handEditPayload(db, login.id, "{}");
+      handEditPayload(db, blanked.id, "{}");
       db.query("UPDATE secrets SET plain = 1, inject = 1 WHERE id IN (?, ?)").run(
         login.id,
         blanked.id,
@@ -242,7 +256,7 @@ describe("corrupt data blobs", () => {
     try {
       createSecret(db, validateSecretCreate({ key: "healthy", value: "fine" }));
       const broken = createSecret(db, validateSecretCreate({ key: "broken", value: "x" }));
-      db.query("UPDATE secret_values SET data = 'not-json' WHERE secret_id = ?").run(broken.id);
+      handEditPayload(db, broken.id, "not-json");
 
       const listing = listSecretSummaries(db);
       expect(listing.total).toBe(2);
@@ -627,7 +641,7 @@ describe("typed secrets", () => {
   test("hand-edited blob hygiene: prototype names and extra keys never surface", () => {
     const db = openDatabase(":memory:");
     try {
-      createSecret(
+      const dirty = createSecret(
         db,
         validateSecretCreate({
           key: "dirty",
@@ -639,9 +653,9 @@ describe("typed secrets", () => {
       // Prototype-chain names and extras in the payload: the admin view is
       // whitelisted to the type's known fields, and the object prototype
       // stays clean.
-      db.query(
-        "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'dirty')",
-      ).run(
+      handEditPayload(
+        db,
+        dirty.id,
         JSON.stringify({
           type: "text",
           value: "v",
@@ -666,10 +680,9 @@ describe("typed secrets", () => {
         db,
         validateSecretCreate({ key: "dirty_login", type: "login", data: { password: "p" } }),
       );
-      void login;
-      db.query(
-        "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'dirty_login')",
-      ).run(
+      handEditPayload(
+        db,
+        login.id,
         JSON.stringify({
           type: "login",
           password: "p",

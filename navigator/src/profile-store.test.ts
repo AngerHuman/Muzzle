@@ -17,6 +17,7 @@ import {
   ProfileStore,
   ProfileStoreError,
   type ProfileStoreErrorCode,
+  type ProfileStoreQuotas,
 } from "./profile-store";
 
 const tempDirs: string[] = [];
@@ -45,11 +46,16 @@ const FAKE_FINGERPRINT = {
   os: "linux",
 };
 
-function makeStore(rootDir: string, browserVersion = "b1"): ProfileStore {
+function makeStore(
+  rootDir: string,
+  browserVersion = "b1",
+  quotas?: Partial<ProfileStoreQuotas>,
+): ProfileStore {
   return new ProfileStore({
     rootDir,
     browserVersion,
     generateFingerprint: () => FAKE_FINGERPRINT,
+    ...(quotas !== undefined ? { quotas } : {}),
   });
 }
 
@@ -78,8 +84,27 @@ function expectStoreError(fn: () => void, code: ProfileStoreErrorCode): ProfileS
   throw new Error(`expected a ProfileStoreError with code ${code}, but nothing was thrown`);
 }
 
+/**
+ * Async variant of expectStoreError for the async commit path (0.10.9 T31:
+ * commit accounts usage with an async walk before the swap).
+ */
+async function expectStoreErrorAsync(
+  fn: () => Promise<unknown>,
+  code: ProfileStoreErrorCode,
+): Promise<ProfileStoreError> {
+  try {
+    await fn();
+  } catch (err) {
+    expect(err).toBeInstanceOf(ProfileStoreError);
+    const storeErr = err as ProfileStoreError;
+    expect(storeErr.code).toBe(code);
+    return storeErr;
+  }
+  throw new Error(`expected a ProfileStoreError with code ${code}, but nothing was thrown`);
+}
+
 /** Create + commit a saved profile whose user-data dir contains the given files. */
-function commitProfile(
+async function commitProfile(
   store: ProfileStore,
   rootDir: string,
   profileId: string,
@@ -87,14 +112,14 @@ function commitProfile(
   files: Record<string, string>,
   browserVersion = "b1",
   fingerprint: Record<string, unknown> = { seed: "s" },
-): void {
+): Promise<void> {
   const prepared = store.prepare(profileId, sessionId);
   for (const [name, content] of Object.entries(files)) {
     const full = path.join(prepared.stagingDir, name);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, content);
   }
-  store.commit(profileId, sessionId, { browserVersion, fingerprint });
+  await store.commit(profileId, sessionId, { browserVersion, fingerprint });
   expect(fs.existsSync(path.join(rootDir, profileId, "profile"))).toBe(true);
 }
 
@@ -173,11 +198,11 @@ describe("ProfileStore prepare", () => {
 });
 
 describe("ProfileStore commit/prepare round-trip", () => {
-  test("commit saves profile + meta.json; a second prepare restores content and fingerprint", () => {
+  test("commit saves profile + meta.json; a second prepare restores content and fingerprint", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     const fingerprint = { seed: "abc123", ua: "test-agent" };
-    commitProfile(
+    await commitProfile(
       store,
       rootDir,
       "prof-1",
@@ -217,10 +242,10 @@ describe("ProfileStore commit/prepare round-trip", () => {
     );
   });
 
-  test("commit replaces an existing saved profile with no .new-/.old- leftovers", () => {
+  test("commit replaces an existing saved profile with no .new-/.old- leftovers", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "old.txt": "old-content" }, "b1", {
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "old.txt": "old-content" }, "b1", {
       seed: "one",
     });
 
@@ -228,7 +253,7 @@ describe("ProfileStore commit/prepare round-trip", () => {
     expect(second.status).toBe("restored");
     fs.rmSync(path.join(second.stagingDir, "old.txt"));
     fs.writeFileSync(path.join(second.stagingDir, "new.txt"), "new-content");
-    store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "two" } });
+    await store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "two" } });
 
     const savedProfile = path.join(rootDir, "prof-1", "profile");
     expect(fs.existsSync(path.join(savedProfile, "old.txt"))).toBe(false);
@@ -240,10 +265,10 @@ describe("ProfileStore commit/prepare round-trip", () => {
     expect(leftovers).toEqual([]);
   });
 
-  test("commit without a staging dir fails with profile_io", () => {
+  test("commit without a staging dir fails with profile_io", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir);
-    const err = expectStoreError(
+    const err = await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
       "profile_io",
     );
@@ -252,39 +277,39 @@ describe("ProfileStore commit/prepare round-trip", () => {
 });
 
 describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
-  test("corrupt meta.json (invalid JSON) is refused", () => {
+  test("corrupt meta.json (invalid JSON) is refused", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     fs.writeFileSync(path.join(rootDir, "prof-1", "meta.json"), "not json{");
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
   });
 
-  test("schemaVersion mismatch is refused", () => {
+  test("schemaVersion mismatch is refused", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const metaPath = path.join(rootDir, "prof-1", "meta.json");
     const meta = readMeta(rootDir, "prof-1");
     fs.writeFileSync(metaPath, JSON.stringify({ ...meta, schemaVersion: 2 }));
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
   });
 
-  test("meta.json with a wrong shape (fingerprint not an object) is refused", () => {
+  test("meta.json with a wrong shape (fingerprint not an object) is refused", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const metaPath = path.join(rootDir, "prof-1", "meta.json");
     const meta = readMeta(rootDir, "prof-1");
     fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: ["not", "an", "object"] }));
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
   });
 
-  test("browserVersion mismatch is refused; empty configured version skips the check", () => {
+  test("browserVersion mismatch is refused; empty configured version skips the check", async () => {
     const rootDir = makeRootDir();
     // Store configured for b2, profile committed with b1.
     const store = makeStore(rootDir, "b2");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" }, "b1");
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" }, "b1");
     const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
     expect(err.message).toBe("profile browser version mismatch");
 
@@ -294,10 +319,10 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expect(restored.status).toBe("restored");
   });
 
-  test("a symlinked meta.json is refused (O_NOFOLLOW)", () => {
+  test("a symlinked meta.json is refused (O_NOFOLLOW)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const outside = path.join(makeRootDir(), "meta.json");
     fs.writeFileSync(outside, fs.readFileSync(path.join(rootDir, "prof-1", "meta.json")));
     fs.rmSync(path.join(rootDir, "prof-1", "meta.json"));
@@ -305,10 +330,10 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
   });
 
-  test("a symlinked profile dir is refused", () => {
+  test("a symlinked profile dir is refused", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     // Move the real profile away and replace it with a symlink.
     const away = path.join(makeRootDir(), "away");
     fs.renameSync(path.join(rootDir, "prof-1"), away);
@@ -316,10 +341,10 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
   });
 
-  test("a symlink anywhere inside the saved profile tree is refused", () => {
+  test("a symlink anywhere inside the saved profile tree is refused", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "sub/deep.txt": "deep" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "sub/deep.txt": "deep" });
     fs.symlinkSync("/etc/passwd", path.join(rootDir, "prof-1", "profile", "sub", "evil.link"));
     const err = expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
     expect(err.message).toBe("profile contains an unsafe entry");
@@ -328,10 +353,10 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
   // Round-5 finding 1: special files and hardlinks are refused alongside
   // symlinks — the tree walk rejects ANY entry that is not a plain regular
   // file or directory, plus regular files with link count > 1.
-  test("a hardlinked regular file inside the saved profile tree is refused (round-5 finding 1)", () => {
+  test("a hardlinked regular file inside the saved profile tree is refused (round-5 finding 1)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "prefs.js": "prefs" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "prefs.js": "prefs" });
     // Create a hardlink: same inode reachable from outside the profile tree.
     const outside = path.join(makeRootDir(), "outside.txt");
     fs.writeFileSync(outside, "host-secret");
@@ -341,10 +366,10 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expect(err.entry).toBe("hardlinked.txt");
   });
 
-  test("a FIFO inside the saved profile tree is refused (round-5 finding 1)", () => {
+  test("a FIFO inside the saved profile tree is refused (round-5 finding 1)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "prefs.js": "prefs" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "prefs.js": "prefs" });
     const fifoPath = path.join(rootDir, "prof-1", "profile", "evil.fifo");
     // mkfifo via shell; skip the test when unavailable (non-POSIX).
     try {
@@ -358,7 +383,7 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expect(err.entry).toBe("evil.fifo");
   });
 
-  test("a hardlinked regular file in the staging tree refuses the commit (round-5 finding 1)", () => {
+  test("a hardlinked regular file in the staging tree refuses the commit (round-5 finding 1)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     const prepared = store.prepare("prof-1", "sess-1");
@@ -366,7 +391,7 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     const outside = path.join(makeRootDir(), "outside.txt");
     fs.writeFileSync(outside, "host-secret");
     fs.linkSync(outside, path.join(prepared.stagingDir, "hardlinked.txt"));
-    const err = expectStoreError(
+    const err = await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
       "profile_unrestorable",
     );
@@ -376,7 +401,7 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
   });
 
-  test("a FIFO in the staging tree refuses the commit and wipes the staging dir (round-5 finding 1)", () => {
+  test("a FIFO in the staging tree refuses the commit and wipes the staging dir (round-5 finding 1)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     const prepared = store.prepare("prof-1", "sess-1");
@@ -388,7 +413,7 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
       return; // mkfifo unavailable — skip
     }
     if (!fs.existsSync(fifoPath)) return; // mkfifo failed — skip
-    const err = expectStoreError(
+    const err = await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
       "profile_unrestorable",
     );
@@ -397,11 +422,11 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
   });
 
-  test("a normal regular-file/directory tree still passes the safety walk (round-5 finding 1)", () => {
+  test("a normal regular-file/directory tree still passes the safety walk (round-5 finding 1)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     // Nested dirs, regular files, empty dirs — all valid.
-    commitProfile(store, rootDir, "prof-1", "sess-1", {
+    await commitProfile(store, rootDir, "prof-1", "sess-1", {
       "prefs.js": "prefs",
       "sub/deep/nested.txt": "nested",
       "another/file.txt": "data",
@@ -410,26 +435,26 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     const prepared = store.prepare("prof-1", "sess-2");
     expect(prepared.status).toBe("restored");
     fs.mkdirSync(path.join(prepared.stagingDir, "emptydir"));
-    store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    await store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } });
     expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "emptydir"))).toBe(true);
   });
 
   // Round-5 finding 5: malformed-tree validation — empty fingerprint and
   // empty profile/ dir are refused as profile_unrestorable.
-  test("an empty fingerprint object in meta.json is refused (round-5 finding 5)", () => {
+  test("an empty fingerprint object in meta.json is refused (round-5 finding 5)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const metaPath = path.join(rootDir, "prof-1", "meta.json");
     const meta = readMeta(rootDir, "prof-1");
     fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: {} }));
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
   });
 
-  test("an empty profile/ user-data dir is refused (round-5 finding 5)", () => {
+  test("an empty profile/ user-data dir is refused (round-5 finding 5)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     // Empty out the profile/ dir (keep the dir itself).
     const profileDataDir = path.join(rootDir, "prof-1", "profile");
     for (const entry of fs.readdirSync(profileDataDir)) {
@@ -441,13 +466,13 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
 });
 
 describe("ProfileStore commit symlink fail-closed", () => {
-  test("a symlink in the staging tree refuses the commit AND wipes the staging dir", () => {
+  test("a symlink in the staging tree refuses the commit AND wipes the staging dir", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     const prepared = store.prepare("prof-1", "sess-1");
     fs.writeFileSync(path.join(prepared.stagingDir, "real.txt"), "data");
     fs.symlinkSync("/etc/passwd", path.join(prepared.stagingDir, "evil.link"));
-    const err = expectStoreError(
+    const err = await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
@@ -457,13 +482,13 @@ describe("ProfileStore commit symlink fail-closed", () => {
     expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
   });
 
-  test("a nested symlink deep in the staging tree is also caught", () => {
+  test("a nested symlink deep in the staging tree is also caught", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     const prepared = store.prepare("prof-1", "sess-1");
     fs.mkdirSync(path.join(prepared.stagingDir, "a", "b"), { recursive: true });
     fs.symlinkSync("/etc", path.join(prepared.stagingDir, "a", "b", "link"));
-    expectStoreError(
+    await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
@@ -472,7 +497,7 @@ describe("ProfileStore commit symlink fail-closed", () => {
 });
 
 describe("ProfileStore commit transient stripping", () => {
-  test("commit strips caches and locks from the saved profile", () => {
+  test("commit strips caches and locks from the saved profile", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     const prepared = store.prepare("prof-1", "sess-1");
@@ -493,12 +518,12 @@ describe("ProfileStore commit transient stripping", () => {
     }
     fs.writeFileSync(path.join(prepared.stagingDir, "keep.txt"), "keep");
     fs.mkdirSync(path.join(prepared.stagingDir, "keepdir"));
-    store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
     const saved = fs.readdirSync(path.join(rootDir, "prof-1", "profile")).sort();
     expect(saved).toEqual(["keep.txt", "keepdir"]);
   });
 
-  test("a transient lock that is a SYMLINK (real Firefox .parentlock) is stripped, not refused", () => {
+  test("a transient lock that is a SYMLINK (real Firefox .parentlock) is stripped, not refused", async () => {
     // Regression test for the isolated-e2e failure: Firefox creates
     // .parentlock as a symlink on Linux, and the commit used to walk for
     // symlinks BEFORE stripping transients — refusing every real Firefox
@@ -515,7 +540,7 @@ describe("ProfileStore commit transient stripping", () => {
     fs.mkdirSync(path.join(prepared.stagingDir, "cache2"));
     fs.symlinkSync("/etc/hostname", path.join(prepared.stagingDir, "cache2", "escape"));
 
-    store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
 
     const saved = fs.readdirSync(path.join(rootDir, "prof-1", "profile")).sort();
     expect(saved).toEqual(["prefs.js"]);
@@ -524,7 +549,7 @@ describe("ProfileStore commit transient stripping", () => {
     );
   });
 
-  test("a non-transient symlink is still refused, and the log names the entry", () => {
+  test("a non-transient symlink is still refused, and the log names the entry", async () => {
     const rootDir = makeRootDir();
     const logs: Record<string, unknown>[] = [];
     const store = new ProfileStore({
@@ -538,7 +563,7 @@ describe("ProfileStore commit transient stripping", () => {
     fs.mkdirSync(path.join(prepared.stagingDir, "sub"));
     fs.symlinkSync("/etc/hostname", path.join(prepared.stagingDir, "sub", "escape-link"));
 
-    expectStoreError(
+    await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
@@ -586,20 +611,20 @@ describe("ProfileStore staging lifecycle", () => {
 });
 
 describe("ProfileStore deleteProfile and id validation", () => {
-  test("deleteProfile removes a saved profile (true) and returns false when absent", () => {
+  test("deleteProfile removes a saved profile (true) and returns false when absent", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     expect(store.deleteProfile("prof-1")).toBe(true);
     expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
     expect(store.deleteProfile("prof-1")).toBe(false);
     expect(store.deleteProfile("never-existed")).toBe(false);
   });
 
-  test("deleteProfile unlinks a symlinked entry without touching the target", () => {
+  test("deleteProfile unlinks a symlinked entry without touching the target", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const away = path.join(makeRootDir(), "away");
     fs.renameSync(path.join(rootDir, "prof-1"), away);
     fs.symlinkSync(away, path.join(rootDir, "prof-1"));
@@ -609,18 +634,18 @@ describe("ProfileStore deleteProfile and id validation", () => {
     expect(fs.existsSync(path.join(away, "profile", "a.txt"))).toBe(true);
   });
 
-  test("every id-taking method rejects an invalid id shape with profile_io", () => {
+  test("every id-taking method rejects an invalid id shape with profile_io", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const bad = "../x";
     expectStoreError(() => store.prepare(bad, "sess-9"), "profile_io");
     expectStoreError(() => store.prepare("prof-9", bad), "profile_io");
-    expectStoreError(
+    await expectStoreErrorAsync(
       () => store.commit(bad, "sess-9", { browserVersion: "b1", fingerprint: {} }),
       "profile_io",
     );
-    expectStoreError(
+    await expectStoreErrorAsync(
       () => store.commit("prof-9", bad, { browserVersion: "b1", fingerprint: {} }),
       "profile_io",
     );
@@ -632,10 +657,10 @@ describe("ProfileStore deleteProfile and id validation", () => {
     expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "a.txt"))).toBe(true);
   });
 
-  test("leading-dot ids (path traversal: ., .., .staging, .new-*) are rejected everywhere", () => {
+  test("leading-dot ids (path traversal: ., .., .staging, .new-*) are rejected everywhere", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     // These matched the old /^[A-Za-z0-9._-]{1,64}$/ shape and would make
     // path.join(root, id) escape the store root on rmSync.
     for (const bad of [".", "..", ".staging", ".new-x", ".old-x", "..x"]) {
@@ -644,7 +669,7 @@ describe("ProfileStore deleteProfile and id validation", () => {
       expectStoreError(() => store.discardStaging(bad), "profile_io");
       expectStoreError(() => store.deleteProfile(bad), "profile_io");
       expectStoreError(() => store.gc([bad]), "profile_io");
-      expectStoreError(
+      await expectStoreErrorAsync(
         () => store.commit(bad, "sess-9", { browserVersion: "b1", fingerprint: {} }),
         "profile_io",
       );
@@ -658,11 +683,11 @@ describe("ProfileStore deleteProfile and id validation", () => {
 });
 
 describe("ProfileStore gc", () => {
-  test("gc keeps listed ids, removes unlisted and symlinked entries, wipes .staging", () => {
+  test("gc keeps listed ids, removes unlisted and symlinked entries, wipes .staging", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     for (const id of ["keep-1", "keep-2", "drop-1"]) {
-      commitProfile(store, rootDir, id, `sess-${id}`, { "a.txt": id }, "b1", { seed: id });
+      await commitProfile(store, rootDir, id, `sess-${id}`, { "a.txt": id }, "b1", { seed: id });
     }
     // A symlinked root entry: not a valid profile, must be unlinked (target kept).
     const outside = makeRootDir();
@@ -686,21 +711,21 @@ describe("ProfileStore gc", () => {
     expect(store.prepare("keep-1", "sess-new").status).toBe("restored");
   });
 
-  test("gc with an empty keep list removes every saved profile", () => {
+  test("gc with an empty keep list removes every saved profile", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
-    commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "a" });
     const result = store.gc([]);
     expect(result.removedProfiles.sort()).toEqual(["prof-1", "prof-2"]);
     expect(store.listProfileIds()).toEqual([]);
   });
 
-  test("gc never touches a live session's staging dir or its profile", () => {
+  test("gc never touches a live session's staging dir or its profile", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
-    commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "b" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "b" });
     // A live session of prof-1: its staging dir holds the running browser's
     // user-data dir; prof-1's saved dir must survive even though the Hub
     // keep-list (here: empty) does not name it.
@@ -731,12 +756,12 @@ describe("ProfileStore gc", () => {
 });
 
 describe("ProfileStore listProfileIds", () => {
-  test("lists only real saved profile dirs", () => {
+  test("lists only real saved profile dirs", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     expect(store.listProfileIds()).toEqual([]);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
-    commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-2", "sess-2", { "a.txt": "a" });
     // An uncommitted staging dir is not a saved profile.
     store.prepare("prof-3", "sess-3");
     // A symlinked root entry is not listed.
@@ -748,7 +773,7 @@ describe("ProfileStore listProfileIds", () => {
 });
 
 describe("ProfileStore logging", () => {
-  test("logs metadata only (events, ids, statuses) — never file contents", () => {
+  test("logs metadata only (events, ids, statuses) — never file contents", async () => {
     const rootDir = makeRootDir();
     const logs: Record<string, unknown>[] = [];
     const store = new ProfileStore({
@@ -759,7 +784,7 @@ describe("ProfileStore logging", () => {
     });
     const prepared = store.prepare("prof-1", "sess-1");
     fs.writeFileSync(path.join(prepared.stagingDir, "secret.txt"), "top-secret-content");
-    store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
     store.prepare("prof-1", "sess-2");
     store.deleteProfile("prof-1");
     store.gc([]);
@@ -872,10 +897,10 @@ describe("ProfileStore crash recovery for interrupted commits (round-4 finding 2
     expect(restored.fingerprint).toEqual({ seed: "new" });
   });
 
-  test("stale temp leftovers are removed when the root profile exists", () => {
+  test("stale temp leftovers are removed when the root profile exists", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "saved" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "saved" });
     // Leftovers of a completed swap (crash after the new rename, before the
     // old temp was dropped).
     makeTempEntry(rootDir, "new", "prof-1", "eeeeeeee", { files: { "x.txt": "x" } });
@@ -948,28 +973,28 @@ describe("ProfileStore crash recovery for interrupted commits (round-4 finding 2
 // ---------------------------------------------------------------------------
 
 describe("ProfileStore revocation tombstones (round-4 finding 3)", () => {
-  test("revokeProfile tombstones the id, deletes the bytes, and prepare/commit refuse it", () => {
+  test("revokeProfile tombstones the id, deletes the bytes, and prepare/commit refuse it", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     expect(store.isProfileRevoked("prof-1")).toBe(false);
     expect(store.revokeProfile("prof-1")).toBe(true);
     expect(store.isProfileRevoked("prof-1")).toBe(true);
     expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
-    expectStoreError(
+    await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
   });
 
-  test("commit refuses a revoked id even with a live staging dir (caller discards it)", () => {
+  test("commit refuses a revoked id even with a live staging dir (caller discards it)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir, "b1");
     const prepared = store.prepare("prof-1", "sess-1");
     fs.writeFileSync(path.join(prepared.stagingDir, "a.txt"), "a");
     store.revokeProfile("prof-1");
-    expectStoreError(
+    await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
@@ -991,7 +1016,7 @@ describe("ProfileStore revocation tombstones (round-4 finding 3)", () => {
 // --- 0.9.18 egress identity: additive locale/timezone in meta.json -------------
 
 describe("profile-store egress identity (0.9.18)", () => {
-  test("commit freezes the resolved locale/timezone additively into meta.json", () => {
+  test("commit freezes the resolved locale/timezone additively into meta.json", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir);
     const prepared = store.prepare("bp_1", "bs_1");
@@ -999,7 +1024,7 @@ describe("profile-store egress identity (0.9.18)", () => {
     expect(prepared.locale).toBeUndefined();
     expect(prepared.timezone).toBeUndefined();
     fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// fake");
-    store.commit("bp_1", "bs_1", {
+    await store.commit("bp_1", "bs_1", {
       browserVersion: "b1",
       fingerprint: FAKE_FINGERPRINT,
       locale: "pl-PL",
@@ -1011,14 +1036,14 @@ describe("profile-store egress identity (0.9.18)", () => {
     expect(meta.schemaVersion).toBe(PROFILE_SCHEMA_VERSION);
   });
 
-  test("a restore returns the frozen values and they win over nothing else (prepare only reads)", () => {
+  test("a restore returns the frozen values and they win over nothing else (prepare only reads)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir);
-    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    await commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
     // Re-commit WITH the identity (the creating session had resolved values).
     const preparedAgain = store.prepare("bp_1", "bs_2");
     fs.writeFileSync(path.join(preparedAgain.stagingDir, "prefs.js"), "// fake2");
-    store.commit("bp_1", "bs_2", {
+    await store.commit("bp_1", "bs_2", {
       browserVersion: "b1",
       fingerprint: FAKE_FINGERPRINT,
       locale: "pl-PL",
@@ -1030,12 +1055,12 @@ describe("profile-store egress identity (0.9.18)", () => {
     expect(restored.timezone).toBe("Europe/Warsaw");
   });
 
-  test("a re-commit preserves the frozen values (a repeat close never erases them)", () => {
+  test("a re-commit preserves the frozen values (a repeat close never erases them)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir);
     const prepared = store.prepare("bp_1", "bs_1");
     fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// fake");
-    store.commit("bp_1", "bs_1", {
+    await store.commit("bp_1", "bs_1", {
       browserVersion: "b1",
       fingerprint: FAKE_FINGERPRINT,
       locale: "pl-PL",
@@ -1046,7 +1071,7 @@ describe("profile-store egress identity (0.9.18)", () => {
     const restored = store.prepare("bp_1", "bs_2");
     expect(restored.locale).toBe("pl-PL");
     fs.writeFileSync(path.join(restored.stagingDir, "prefs.js"), "// fake2");
-    store.commit("bp_1", "bs_2", {
+    await store.commit("bp_1", "bs_2", {
       browserVersion: "b1",
       fingerprint: restored.fingerprint,
       ...(restored.locale !== undefined ? { locale: restored.locale } : {}),
@@ -1060,10 +1085,10 @@ describe("profile-store egress identity (0.9.18)", () => {
     expect(restoredAgain.timezone).toBe("Europe/Warsaw");
   });
 
-  test("a commit WITHOUT the fields (fallback create) writes no locale/timezone — nothing is poisoned", () => {
+  test("a commit WITHOUT the fields (fallback create) writes no locale/timezone — nothing is poisoned", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir);
-    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    await commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
     const meta = readMeta(rootDir, "bp_1");
     expect("locale" in meta).toBe(false);
     expect("timezone" in meta).toBe(false);
@@ -1075,10 +1100,10 @@ describe("profile-store egress identity (0.9.18)", () => {
     expect(restored.timezone).toBeUndefined();
   });
 
-  test("an OLD meta.json without the fields (pre-0.9.18) still restores", () => {
+  test("an OLD meta.json without the fields (pre-0.9.18) still restores", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir);
-    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    await commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
     // Rewrite meta.json in the old shape (no locale/timezone keys at all).
     const metaPath = path.join(rootDir, "bp_1", "meta.json");
     const old = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
@@ -1093,10 +1118,10 @@ describe("profile-store egress identity (0.9.18)", () => {
     expect(restored.fingerprint).toEqual({ seed: "s" });
   });
 
-  test("a malformed stored locale/timezone fails the restore closed (profile_unrestorable)", () => {
+  test("a malformed stored locale/timezone fails the restore closed (profile_unrestorable)", async () => {
     const rootDir = makeRootDir();
     const store = makeStore(rootDir);
-    commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
+    await commitProfile(store, rootDir, "bp_1", "bs_1", { "prefs.js": "// fake" });
     const metaPath = path.join(rootDir, "bp_1", "meta.json");
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
     meta.locale = "../etc";
@@ -1145,10 +1170,10 @@ function expectPrepareRejected(
 }
 
 describe("R09 diagnostics: profile.prepare_rejected logging", () => {
-  test("corrupt meta.json (invalid JSON) emits prepare_rejected with reason meta_corrupt_json", () => {
+  test("corrupt meta.json (invalid JSON) emits prepare_rejected with reason meta_corrupt_json", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     fs.writeFileSync(path.join(rootDir, "prof-1", "meta.json"), "not json{");
     logs.length = 0; // clear commit/prepare logs from setup
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
@@ -1160,10 +1185,10 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expect(JSON.stringify(entry)).not.toContain(FAKE_FINGERPRINT.navigator.userAgent);
   });
 
-  test("schemaVersion mismatch emits prepare_rejected with reason meta_invalid_shape and field schemaVersion", () => {
+  test("schemaVersion mismatch emits prepare_rejected with reason meta_invalid_shape and field schemaVersion", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const metaPath = path.join(rootDir, "prof-1", "meta.json");
     const meta = readMeta(rootDir, "prof-1");
     fs.writeFileSync(metaPath, JSON.stringify({ ...meta, schemaVersion: 2 }));
@@ -1172,10 +1197,10 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expectPrepareRejected(logs, "meta_invalid_shape", "schemaVersion");
   });
 
-  test("fingerprint not an object emits prepare_rejected with reason meta_invalid_shape and field fingerprint", () => {
+  test("fingerprint not an object emits prepare_rejected with reason meta_invalid_shape and field fingerprint", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const metaPath = path.join(rootDir, "prof-1", "meta.json");
     const meta = readMeta(rootDir, "prof-1");
     fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: ["not", "an", "object"] }));
@@ -1184,10 +1209,10 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expectPrepareRejected(logs, "meta_invalid_shape", "fingerprint");
   });
 
-  test("empty fingerprint object emits prepare_rejected with reason meta_invalid_shape and field fingerprint", () => {
+  test("empty fingerprint object emits prepare_rejected with reason meta_invalid_shape and field fingerprint", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const metaPath = path.join(rootDir, "prof-1", "meta.json");
     const meta = readMeta(rootDir, "prof-1");
     fs.writeFileSync(metaPath, JSON.stringify({ ...meta, fingerprint: {} }));
@@ -1196,10 +1221,10 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expectPrepareRejected(logs, "meta_invalid_shape", "fingerprint");
   });
 
-  test("malformed locale emits prepare_rejected with reason meta_invalid_shape and field locale", () => {
+  test("malformed locale emits prepare_rejected with reason meta_invalid_shape and field locale", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const metaPath = path.join(rootDir, "prof-1", "meta.json");
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
     meta.locale = "../etc";
@@ -1209,19 +1234,19 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expectPrepareRejected(logs, "meta_invalid_shape", "locale");
   });
 
-  test("browserVersion mismatch emits prepare_rejected with reason browser_version_mismatch", () => {
+  test("browserVersion mismatch emits prepare_rejected with reason browser_version_mismatch", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir, "b2");
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" }, "b1");
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" }, "b1");
     logs.length = 0;
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
     expectPrepareRejected(logs, "browser_version_mismatch");
   });
 
-  test("a symlinked meta.json emits prepare_rejected with reason meta_unreadable_open", () => {
+  test("a symlinked meta.json emits prepare_rejected with reason meta_unreadable_open", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const outside = path.join(makeRootDir(), "meta.json");
     fs.writeFileSync(outside, fs.readFileSync(path.join(rootDir, "prof-1", "meta.json")));
     fs.rmSync(path.join(rootDir, "prof-1", "meta.json"));
@@ -1231,20 +1256,20 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expectPrepareRejected(logs, "meta_unreadable_open");
   });
 
-  test("a missing meta.json emits prepare_rejected with reason meta_unreadable_open", () => {
+  test("a missing meta.json emits prepare_rejected with reason meta_unreadable_open", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     fs.rmSync(path.join(rootDir, "prof-1", "meta.json"));
     logs.length = 0;
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
     expectPrepareRejected(logs, "meta_unreadable_open");
   });
 
-  test("an oversized meta.json (> MAX_META_BYTES) emits prepare_rejected with reason meta_unreadable_stat", () => {
+  test("an oversized meta.json (> MAX_META_BYTES) emits prepare_rejected with reason meta_unreadable_stat", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     // MAX_META_BYTES is 1 MiB (1024 * 1024) in profile-store.ts; a saved
     // profile meta is tiny, so anything larger means corrupt. Pad past the
     // cap with a JSON string field full of secret-looking bytes — the log
@@ -1269,22 +1294,22 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expect(serialized).not.toContain("seed");
   });
 
-  test("a missing profile/ data dir emits prepare_rejected with reason data_dir_missing", () => {
+  test("a missing profile/ data dir emits prepare_rejected with reason data_dir_missing", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     fs.rmSync(path.join(rootDir, "prof-1", "profile"), { recursive: true, force: true });
     logs.length = 0;
     expectStoreError(() => store.prepare("prof-1", "sess-2"), "profile_unrestorable");
     expectPrepareRejected(logs, "data_dir_missing");
   });
 
-  test("branches that already log their own event do NOT double-log prepare_rejected", () => {
+  test("branches that already log their own event do NOT double-log prepare_rejected", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
 
     // Symlinked profile dir — already logs profile.unsafe_entry_rejected.
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "a.txt": "a" });
     const away = path.join(makeRootDir(), "away");
     fs.renameSync(path.join(rootDir, "prof-1"), away);
     fs.symlinkSync(away, path.join(rootDir, "prof-1"));
@@ -1296,7 +1321,7 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     // Empty data dir — already logs profile.empty_data_dir_rejected.
     const rootDir2 = makeRootDir();
     const { store: store2, logs: logs2 } = makeLoggingStore(rootDir2);
-    commitProfile(store2, rootDir2, "prof-1", "sess-1", { "a.txt": "a" });
+    await commitProfile(store2, rootDir2, "prof-1", "sess-1", { "a.txt": "a" });
     const dataDir = path.join(rootDir2, "prof-1", "profile");
     for (const entry of fs.readdirSync(dataDir)) {
       fs.rmSync(path.join(dataDir, entry), { recursive: true, force: true });
@@ -1316,14 +1341,14 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
     expect(logs3.filter((f) => f.event === "profile.revoked_refused").length).toBe(1);
   });
 
-  test("prepare_rejected logs carry metadata only — no fingerprint values, no file contents", () => {
+  test("prepare_rejected logs carry metadata only — no fingerprint values, no file contents", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
     const secretFingerprint = {
       seed: "top-secret-seed-value",
       navigator: { userAgent: "SecretAgent/1.0" },
     };
-    commitProfile(
+    await commitProfile(
       store,
       rootDir,
       "prof-1",
@@ -1346,14 +1371,14 @@ describe("R09 diagnostics: profile.prepare_rejected logging", () => {
 });
 
 describe("R09 fix: commit-time meta validation", () => {
-  test("commit rejects an invalid meta payload (empty fingerprint) before any swap", () => {
+  test("commit rejects an invalid meta payload (empty fingerprint) before any swap", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
     const prepared = store.prepare("prof-1", "sess-1");
     fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
     logs.length = 0;
     // Empty fingerprint {} fails ProfileMetaDto validation.
-    const err = expectStoreError(
+    const err = await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
@@ -1371,13 +1396,13 @@ describe("R09 fix: commit-time meta validation", () => {
     expect(rejected?.field).toBe("fingerprint");
   });
 
-  test("commit rejects an invalid locale before any swap", () => {
+  test("commit rejects an invalid locale before any swap", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
     const prepared = store.prepare("prof-1", "sess-1");
     fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
     logs.length = 0;
-    const err = expectStoreError(
+    const err = await expectStoreErrorAsync(
       () =>
         store.commit("prof-1", "sess-1", {
           browserVersion: "b1",
@@ -1392,13 +1417,13 @@ describe("R09 fix: commit-time meta validation", () => {
     expect(rejected?.field).toBe("locale");
   });
 
-  test("commit rejects an invalid timezone before any swap", () => {
+  test("commit rejects an invalid timezone before any swap", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
     const prepared = store.prepare("prof-1", "sess-1");
     fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
     logs.length = 0;
-    const err = expectStoreError(
+    const err = await expectStoreErrorAsync(
       () =>
         store.commit("prof-1", "sess-1", {
           browserVersion: "b1",
@@ -1413,11 +1438,11 @@ describe("R09 fix: commit-time meta validation", () => {
     expect(rejected?.field).toBe("timezone");
   });
 
-  test("a rejected commit leaves the previous good profile intact", () => {
+  test("a rejected commit leaves the previous good profile intact", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
     // First, commit a good profile.
-    commitProfile(store, rootDir, "prof-1", "sess-1", { "good.txt": "good-data" }, "b1", {
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "good.txt": "good-data" }, "b1", {
       seed: "good",
     });
     // Now try to commit an invalid meta over it.
@@ -1425,7 +1450,7 @@ describe("R09 fix: commit-time meta validation", () => {
     expect(prepared.status).toBe("restored");
     fs.writeFileSync(path.join(prepared.stagingDir, "bad.txt"), "bad-data");
     logs.length = 0;
-    expectStoreError(
+    await expectStoreErrorAsync(
       () => store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: {} }),
       "profile_unrestorable",
     );
@@ -1444,12 +1469,12 @@ describe("R09 fix: commit-time meta validation", () => {
     expect(store.prepare("prof-1", "sess-3").status).toBe("restored");
   });
 
-  test("a valid commit still succeeds after the validation gate", () => {
+  test("a valid commit still succeeds after the validation gate", async () => {
     const rootDir = makeRootDir();
     const { store, logs } = makeLoggingStore(rootDir);
     const prepared = store.prepare("prof-1", "sess-1");
     fs.writeFileSync(path.join(prepared.stagingDir, "prefs.js"), "// data");
-    store.commit("prof-1", "sess-1", {
+    await store.commit("prof-1", "sess-1", {
       browserVersion: "b1",
       fingerprint: { seed: "s" },
       locale: "pl-PL",
@@ -1463,5 +1488,302 @@ describe("R09 fix: commit-time meta validation", () => {
     expect(logs.filter((f) => f.event === "profile.commit_rejected").length).toBe(0);
     // The profile restores cleanly.
     expect(store.prepare("prof-1", "sess-2").status).toBe("restored");
+  });
+});
+
+describe("T31 profile quotas (0.10.9)", () => {
+  /** Write a file of exactly `bytes` zero-bytes into the staging dir. */
+  function writeSized(stagingDir: string, name: string, bytes: number): void {
+    fs.writeFileSync(path.join(stagingDir, name), Buffer.alloc(bytes));
+  }
+
+  test("per-profile byte quota: an over-cap staging tree fails closed with profile_storage_quota_exceeded", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { profileBytes: 100 });
+    const prepared = store.prepare("prof-1", "sess-1");
+    writeSized(prepared.stagingDir, "big.bin", 200);
+    const err = await expectStoreErrorAsync(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_storage_quota_exceeded",
+    );
+    expect(err.reason).toBe("profile_bytes");
+    // Fail closed: nothing was saved, no swap temp entries were left behind.
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+    expect(fs.readdirSync(path.join(rootDir, ".staging"))).toEqual(["sess-1"]);
+    // The staging dir is left for the caller to discard (never truncated).
+    expect(fs.statSync(path.join(prepared.stagingDir, "big.bin")).size).toBe(200);
+  });
+
+  test("per-profile inode quota: too many entries fails closed with reason profile_inodes", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { profileInodes: 3 });
+    const prepared = store.prepare("prof-1", "sess-1");
+    for (let i = 0; i < 5; i += 1) {
+      fs.writeFileSync(path.join(prepared.stagingDir, `f${i}.txt`), "x");
+    }
+    const err = await expectStoreErrorAsync(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_storage_quota_exceeded",
+    );
+    expect(err.reason).toBe("profile_inodes");
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("store-wide byte quota: the second profile that would push the store over the cap is refused", async () => {
+    const rootDir = makeRootDir();
+    // Cap fits one commit (100-byte tree + 90-byte meta = 190) but not two (380).
+    const store = makeStore(rootDir, "b1", { storeBytes: 250 });
+    const first = store.prepare("prof-1", "sess-1");
+    writeSized(first.stagingDir, "a.bin", 100);
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    const second = store.prepare("prof-2", "sess-2");
+    writeSized(second.stagingDir, "b.bin", 100);
+    const err = await expectStoreErrorAsync(
+      () => store.commit("prof-2", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_storage_quota_exceeded",
+    );
+    expect(err.reason).toBe("store_bytes");
+    // The first profile is untouched; the second was never saved.
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "a.bin"))).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "prof-2"))).toBe(false);
+  });
+
+  test("store-wide inode quota: reason store_inodes", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { storeInodes: 4 });
+    const first = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(first.stagingDir, "a.txt"), "a");
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    const second = store.prepare("prof-2", "sess-2");
+    fs.writeFileSync(path.join(second.stagingDir, "b.txt"), "b");
+    const err = await expectStoreErrorAsync(
+      () => store.commit("prof-2", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_storage_quota_exceeded",
+    );
+    expect(err.reason).toBe("store_inodes");
+  });
+
+  test("a replaced profile's old tree is excluded from the store-wide accounting", async () => {
+    const rootDir = makeRootDir();
+    // Cap fits exactly one commit (100-byte tree + 90-byte meta = 190):
+    // re-committing the SAME profile must not count its old tree against
+    // the new one.
+    const store = makeStore(rootDir, "b1", { storeBytes: 250 });
+    const first = store.prepare("prof-1", "sess-1");
+    writeSized(first.stagingDir, "a.bin", 100);
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    const second = store.prepare("prof-1", "sess-2");
+    writeSized(second.stagingDir, "a.bin", 100);
+    await store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "a.bin"))).toBe(true);
+  });
+
+  test("the .staging area is excluded from store-wide accounting (live/in-flight trees are bounded by concurrency x per-profile quota)", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { storeBytes: 250 });
+    // A fresh orphan staging dir holding far more than the store cap.
+    const orphan = path.join(rootDir, ".staging", "sess-orphan");
+    fs.mkdirSync(orphan, { recursive: true });
+    writeSized(orphan, "huge.bin", 10_000);
+    const prepared = store.prepare("prof-1", "sess-1");
+    writeSized(prepared.stagingDir, "a.bin", 100);
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "a.bin"))).toBe(true);
+  });
+
+  test("quota 0 disables the respective cap", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", {
+      profileBytes: 0,
+      profileInodes: 0,
+      storeBytes: 0,
+      storeInodes: 0,
+    });
+    const prepared = store.prepare("prof-1", "sess-1");
+    writeSized(prepared.stagingDir, "big.bin", 100_000);
+    await store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } });
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "big.bin"))).toBe(true);
+  });
+
+  test("an over-quota re-commit leaves the previous committed profile byte-identical (check runs before any rename)", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { profileBytes: 1000 });
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "good.txt": "good-data" });
+    const metaBefore = fs.readFileSync(path.join(rootDir, "prof-1", "meta.json"), "utf8");
+    const prepared = store.prepare("prof-1", "sess-2");
+    writeSized(prepared.stagingDir, "too-big.bin", 5000);
+    await expectStoreErrorAsync(
+      () => store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_storage_quota_exceeded",
+    );
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "meta.json"), "utf8")).toBe(metaBefore);
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "profile", "good.txt"), "utf8")).toBe(
+      "good-data",
+    );
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "too-big.bin"))).toBe(false);
+    // No .new-* / .old-* swap leftovers.
+    expect(
+      fs
+        .readdirSync(path.join(rootDir, ".staging"))
+        .filter((n) => n.startsWith(".new-") || n.startsWith(".old-")),
+    ).toEqual([]);
+  });
+
+  test("a tree too deep to account fails closed with reason usage_walk_capped", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { profileBytes: 1024 * 1024 });
+    const prepared = store.prepare("prof-1", "sess-1");
+    let deep = prepared.stagingDir;
+    for (let i = 0; i < 70; i += 1) {
+      deep = path.join(deep, "d");
+      fs.mkdirSync(deep);
+    }
+    fs.writeFileSync(path.join(deep, "leaf.txt"), "x");
+    const err = await expectStoreErrorAsync(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_storage_quota_exceeded",
+    );
+    expect(err.reason).toBe("usage_walk_capped");
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+
+  test("concurrent commits are serialized by the mutex: exactly one of two over-cap commits succeeds", async () => {
+    const rootDir = makeRootDir();
+    // Cap fits one commit (100-byte tree + 90-byte meta = 190) but not two;
+    // both commits start together.
+    const store = makeStore(rootDir, "b1", { storeBytes: 250 });
+    const a = store.prepare("prof-a", "sess-a");
+    writeSized(a.stagingDir, "a.bin", 100);
+    const b = store.prepare("prof-b", "sess-b");
+    writeSized(b.stagingDir, "b.bin", 100);
+    const results = await Promise.allSettled([
+      store.commit("prof-a", "sess-a", { browserVersion: "b1", fingerprint: { seed: "a" } }),
+      store.commit("prof-b", "sess-b", { browserVersion: "b1", fingerprint: { seed: "b" } }),
+    ]);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled.length).toBe(1);
+    expect(rejected.length).toBe(1);
+    const err = (rejected[0] as PromiseRejectedResult).reason;
+    expect(err).toBeInstanceOf(ProfileStoreError);
+    expect((err as ProfileStoreError).code).toBe("profile_storage_quota_exceeded");
+    expect((err as ProfileStoreError).reason).toBe("store_bytes");
+    // Exactly one profile was saved — the store never exceeded the cap.
+    expect(store.listProfileIds().length).toBe(1);
+  });
+
+  test("ENOSPC at the commit meta write rolls back: clean profile_io (disk_exhausted), previous profile intact, staging tree returned", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    await commitProfile(store, rootDir, "prof-1", "sess-1", { "good.txt": "good-data" });
+    const metaBefore = fs.readFileSync(path.join(rootDir, "prof-1", "meta.json"), "utf8");
+
+    // Re-open the same profile, then exhaust the "disk" at the meta write.
+    const prepared = store.prepare("prof-1", "sess-2");
+    fs.writeFileSync(path.join(prepared.stagingDir, "new.txt"), "new-data");
+    const enospc = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    (store as unknown as { failNextCommitSwapWith: Error | null }).failNextCommitSwapWith = enospc;
+    const err = await expectStoreErrorAsync(
+      () => store.commit("prof-1", "sess-2", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_io",
+    );
+    expect(err.reason).toBe("disk_exhausted");
+    // The previous committed profile is byte-identical.
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "meta.json"), "utf8")).toBe(metaBefore);
+    expect(fs.readFileSync(path.join(rootDir, "prof-1", "profile", "good.txt"), "utf8")).toBe(
+      "good-data",
+    );
+    expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "new.txt"))).toBe(false);
+    // The rollback returned the session's tree to its staging dir.
+    expect(fs.readFileSync(path.join(prepared.stagingDir, "new.txt"), "utf8")).toBe("new-data");
+    // No swap temp entries were left behind.
+    expect(
+      fs
+        .readdirSync(path.join(rootDir, ".staging"))
+        .filter((n) => n.startsWith(".new-") || n.startsWith(".old-")),
+    ).toEqual([]);
+  });
+
+  test("EDQUOT at the commit meta write maps the same way (disk_exhausted)", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1");
+    const prepared = store.prepare("prof-1", "sess-1");
+    fs.writeFileSync(path.join(prepared.stagingDir, "a.txt"), "a");
+    const edquot = Object.assign(new Error("EDQUOT: disk quota exceeded"), { code: "EDQUOT" });
+    (store as unknown as { failNextCommitSwapWith: Error | null }).failNextCommitSwapWith = edquot;
+    const err = await expectStoreErrorAsync(
+      () => store.commit("prof-1", "sess-1", { browserVersion: "b1", fingerprint: { seed: "s" } }),
+      "profile_io",
+    );
+    expect(err.reason).toBe("disk_exhausted");
+    expect(fs.existsSync(path.join(rootDir, "prof-1"))).toBe(false);
+  });
+});
+
+describe("T31 staging TTL reclamation (0.10.9)", () => {
+  /** Backdate an entry's mtime by `ms` milliseconds. */
+  function backdate(target: string, ms: number): void {
+    const old = new Date(Date.now() - ms);
+    fs.utimesSync(target, old, old);
+  }
+
+  test("an orphaned staging dir older than the TTL is reclaimed; a fresh one is kept", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { stagingTtlMs: 1000 });
+    const stale = path.join(rootDir, ".staging", "sess-stale");
+    const fresh = path.join(rootDir, ".staging", "sess-fresh");
+    fs.mkdirSync(stale, { recursive: true });
+    fs.mkdirSync(fresh, { recursive: true });
+    fs.writeFileSync(path.join(stale, "old.txt"), "old");
+    backdate(stale, 10_000);
+    store.reclaimStaleStaging();
+    expect(fs.existsSync(stale)).toBe(false);
+    expect(fs.existsSync(fresh)).toBe(true);
+  });
+
+  test("a LIVE session's staging dir is never reclaimed, even when backdated past the TTL", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { stagingTtlMs: 1000 });
+    const live = store.prepare("prof-1", "sess-live");
+    fs.writeFileSync(path.join(live.stagingDir, "live.txt"), "live");
+    backdate(live.stagingDir, 10_000);
+    store.reclaimStaleStaging();
+    expect(fs.existsSync(path.join(live.stagingDir, "live.txt"))).toBe(true);
+    // Once the session is discarded, the same dir is reclaimable.
+    store.discardStaging("sess-live");
+    expect(fs.existsSync(live.stagingDir)).toBe(false);
+  });
+
+  test("a commit temp entry older than the TTL whose profile root exists is reclaimed", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { stagingTtlMs: 1000 });
+    // A completed swap's stale .old-* leftover (root dir exists again).
+    const leftover = path.join(rootDir, ".staging", ".old-prof-1-deadbeef");
+    fs.mkdirSync(leftover, { recursive: true });
+    backdate(leftover, 10_000);
+    fs.mkdirSync(path.join(rootDir, "prof-1"), { recursive: true });
+    store.reclaimStaleStaging();
+    expect(fs.existsSync(leftover)).toBe(false);
+  });
+
+  test("TTL 0 disables the opportunistic sweep", () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { stagingTtlMs: 0 });
+    const stale = path.join(rootDir, ".staging", "sess-stale");
+    fs.mkdirSync(stale, { recursive: true });
+    backdate(stale, 10_000);
+    store.reclaimStaleStaging();
+    expect(fs.existsSync(stale)).toBe(true);
+  });
+
+  test("the sweep runs opportunistically at prepare and commit time", async () => {
+    const rootDir = makeRootDir();
+    const store = makeStore(rootDir, "b1", { stagingTtlMs: 1000 });
+    const stale = path.join(rootDir, ".staging", "sess-stale");
+    fs.mkdirSync(stale, { recursive: true });
+    backdate(stale, 10_000);
+    // No explicit reclaimStaleStaging call — prepare() sweeps on its own.
+    store.prepare("prof-1", "sess-1");
+    expect(fs.existsSync(stale)).toBe(false);
   });
 });

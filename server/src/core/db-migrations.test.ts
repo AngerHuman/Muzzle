@@ -479,10 +479,14 @@ describe("migrateSourceKindsTable", () => {
         >;
         expect(backed.legacy_blob).toBe("keep-me");
 
-        expect(warn).toHaveBeenCalledTimes(1);
-        const message = String(warn.mock.calls[0]?.[0] ?? "");
-        expect(message).toContain("legacy_blob");
-        expect(message).toContain("secret_sources_backup");
+        // The backup diagnostic is among the warnings. (The 0.10.9 T23
+        // unencrypted-storage warning may fire alongside it for the plaintext
+        // rows, so the call count is not pinned.)
+        const messages = warn.mock.calls.map((call) => String(call[0] ?? ""));
+        const diagnostic = messages.find(
+          (message) => message.includes("legacy_blob") && message.includes("secret_sources_backup"),
+        );
+        expect(diagnostic).toBeDefined();
       } finally {
         db.close();
       }

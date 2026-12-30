@@ -6,7 +6,7 @@
  * control hosts fall back to loopback, and present values are trimmed.
  */
 import { describe, expect, test } from "bun:test";
-import { envControlHost, envControlToken, envOptionalPath, envPort } from "./env";
+import { envControlHost, envControlToken, envOptionalPath, envPort, envQuota } from "./env";
 
 describe("envPort", () => {
   test("parses a valid port", () => {
@@ -76,5 +76,31 @@ describe("envControlHost", () => {
   test("accepts a host at the length cap", () => {
     const host = "a".repeat(255);
     expect(envControlHost(host)).toBe(host);
+  });
+});
+
+describe("envQuota (0.10.9 T31 profile quotas)", () => {
+  test("parses a valid non-negative integer", () => {
+    expect(envQuota("536870912", 1)).toBe(536870912);
+    expect(envQuota("3600", 1)).toBe(3600);
+  });
+
+  test("trims surrounding whitespace", () => {
+    expect(envQuota(" 256 ", 1)).toBe(256);
+  });
+
+  test("an explicit 0 passes through (the documented opt-out)", () => {
+    expect(envQuota("0", 512)).toBe(0);
+  });
+
+  test("absent, blank, junk, negative, fractional and out-of-range values read as the fallback — a malformed value never disables a quota", () => {
+    expect(envQuota(undefined, 512)).toBe(512);
+    expect(envQuota("", 512)).toBe(512);
+    expect(envQuota("   ", 512)).toBe(512);
+    expect(envQuota("abc", 512)).toBe(512);
+    expect(envQuota("12.5", 512)).toBe(512);
+    expect(envQuota("-1", 512)).toBe(512);
+    expect(envQuota("1000000000001", 512)).toBe(512);
+    expect(envQuota("99999999999999999999", 512)).toBe(512);
   });
 });

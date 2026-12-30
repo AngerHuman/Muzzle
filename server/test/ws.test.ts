@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol";
 import { MESSAGE_TYPE, OP_REQUEST_MAX_BYTES } from "@muzzle/wire";
 import { openDatabase } from "../src/core/db";
+import { projectSecretSummary } from "../src/core/secret-crypto";
 import { PRODUCT_VERSION } from "../src/core/version";
 import type { ExclaveRecord } from "../src/features/exclaves";
 import { CLOSE_CODES } from "../src/features/hub/close";
@@ -600,11 +601,15 @@ describe("exclave ops", () => {
       modes: { plain: true, inject: true, browser: false },
     });
     // Simulate a hand-edited / crashed-write blob and the bare schema default.
+    // 0.10.9 T23: `data` and its non-secret summary columns move together —
+    // the listing reads the summary columns without decrypting `data`.
+    const corruptProjection = projectSecretSummary("not-json");
     ctx.instance.db
       .query(
-        "UPDATE secret_values SET data = 'not-json' WHERE secret_id = (SELECT id FROM secrets WHERE key = ?)",
+        "UPDATE secret_values SET data = 'not-json', presence_json = ?, uris_json = ? " +
+          "WHERE secret_id = (SELECT id FROM secrets WHERE key = ?)",
       )
-      .run(corruptKey);
+      .run(corruptProjection.presenceJson, corruptProjection.urisJson, corruptKey);
     const { connection } = await connectExclave(ctx);
 
     // The listing survives and flags the row instead of dying with server_error.

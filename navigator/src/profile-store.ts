@@ -20,6 +20,7 @@ import {
   isAbsolutePath,
   Matches,
   MaxLength,
+  Min,
   Validator,
 } from "@muzzle/validator";
 
@@ -60,6 +61,24 @@ import {
  *   hardlink) at commit time is wiped, never saved (round-5 finding 1);
  * - the profile swap is rename-based on one filesystem (atomic), with
  *   best-effort rollback on mid-swap failure;
+ * - 0.10.9 (T31) per-profile and store-wide BYTE + INODE quotas are enforced
+ *   at commit time: a session whose staged tree would exceed its quota fails
+ *   CLOSED with "profile_storage_quota_exceeded" — never silently truncated —
+ *   and the previous committed profile stays intact (the check runs before
+ *   any rename). The code is distinct from the Hub-side
+ *   "profile_quota_exceeded" (the per-exclave profile COUNT cap);
+ * - usage accounting walks are bounded and ASYNC: they yield to the event
+ *   loop every WALK_YIELD_EVERY entries and carry hard depth/entry caps — a
+ *   tree that cannot be fully accounted fails closed instead of being
+ *   waved through;
+ * - orphaned staging dirs and commit temp entries older than the staging
+ *   TTL are reclaimed opportunistically (prepare/commit sweep); sessions
+ *   the store itself tracks as live are never reclaimed, and a sweep never
+ *   touches commit temp entries while a commit swap is in flight (a
+ *   mid-swap store looks exactly like an interrupted commit);
+ * - ENOSPC/EDQUOT during the commit swap rolls back and answers a clean
+ *   profile_io (reason "disk_exhausted") with the previous committed
+ *   profile intact;
  * - logs carry metadata only (ids, events, statuses) — never file contents.
  *
  * Structured input validation goes through @muzzle/validator DTO classes
@@ -79,7 +98,76 @@ export const PROFILE_ID_RE = ID_SEGMENT_RE;
 /** Version of the persisted meta.json shape; bumped on any format change. */
 export const PROFILE_SCHEMA_VERSION = 1;
 
-export type ProfileStoreErrorCode = "profile_unrestorable" | "profile_io";
+export type ProfileStoreErrorCode =
+  | "profile_unrestorable"
+  | "profile_io"
+  | "profile_storage_quota_exceeded";
+
+/**
+ * 0.10.9 (T31) store quotas. All values are hard caps; 0 DISABLES the
+ * respective cap (operator opt-out, documented in docs/design/navigator.md).
+ * Defaults are sized against a Firefox user-data dir with the transient
+ * caches stripped at commit (typically tens of MB): 512 MiB / 65k entries
+ * per profile, 8 GiB / 1M entries store-wide, 1 h orphan-staging TTL.
+ * Env knobs (parsed with @muzzle/validator DTOs in ./env.ts, wired in
+ * main.ts): NAVIGATOR_PROFILE_QUOTA_BYTES, NAVIGATOR_PROFILE_QUOTA_INODES,
+ * NAVIGATOR_PROFILES_QUOTA_BYTES, NAVIGATOR_PROFILES_QUOTA_INODES,
+ * NAVIGATOR_PROFILE_STAGING_TTL_SECONDS.
+ */
+export interface ProfileStoreQuotas {
+  /** Per-profile byte cap on the staged tree + meta.json at commit. 0 = disabled. */
+  profileBytes: number;
+  /** Per-profile entry (file + dir) cap on the staged tree at commit. 0 = disabled. */
+  profileInodes: number;
+  /** Store-wide byte cap: all saved profiles + the committing staging tree. 0 = disabled. */
+  storeBytes: number;
+  /** Store-wide entry cap (same accounting as storeBytes). 0 = disabled. */
+  storeInodes: number;
+  /** Orphan staging/commit-temp reclamation TTL in ms. 0 = disabled. */
+  stagingTtlMs: number;
+}
+
+export const DEFAULT_PROFILE_STORE_QUOTAS: ProfileStoreQuotas = {
+  profileBytes: 512 * 1024 * 1024,
+  profileInodes: 65536,
+  storeBytes: 8 * 1024 * 1024 * 1024,
+  storeInodes: 1048576,
+  stagingTtlMs: 3600 * 1000,
+};
+
+/**
+ * Constructor-opt shape for the quotas (AGENTS.md: structured configuration
+ * goes through a @muzzle/validator DTO, never handwritten typeof/Number
+ * checks). Absent fields take DEFAULT_PROFILE_STORE_QUOTAS; a present field
+ * must be a non-negative integer — a misconfigured quota is a plain Error
+ * (deployment error), like a non-absolute rootDir, never a silent disable.
+ */
+class ProfileQuotasDto extends Validator {
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  profileBytes?: number;
+
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  profileInodes?: number;
+
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  storeBytes?: number;
+
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  storeInodes?: number;
+
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  stagingTtlMs?: number;
+}
 
 export class ProfileStoreError extends Error {
   constructor(
@@ -312,12 +400,54 @@ export class ProfileStore {
   /** Bound on the revocation tombstone set (see revokedProfileIds). */
   private static readonly MAX_REVOKED_PROFILE_IDS = 1024;
 
+  /** 0.10.9 (T31) resolved quotas (defaults merged in the constructor). */
+  private readonly quotas: ProfileStoreQuotas;
+
+  /**
+   * 0.10.9 (T31) session ids whose staging dir is LIVE (prepared, not yet
+   * committed/discarded). The opportunistic TTL sweep never reclaims these —
+   * age alone must never delete a live session's user-data dir. Tracking is
+   * store-local (prepare adds, commit/discardStaging remove) so the sweep
+   * needs no caller-provided active list.
+   */
+  private readonly liveStagingSessions = new Set<string>();
+
+  /**
+   * 0.10.9 (T31) commit serialization. The quota check + swap section of
+   * commit() runs under this promise-chain mutex so two concurrent closes
+   * cannot both pass the store-wide quota check against the same saved
+   * bytes (each would walk the store before the other's swap lands).
+   */
+  private commitQueue: Promise<void> = Promise.resolve();
+
+  /**
+   * 0.10.9 (T31) true while a commit holds the mutex (quota walk + swap). A
+   * mid-swap store (old profile moved aside, .new-* not yet renamed in)
+   * looks EXACTLY like an interrupted commit to recoverInterruptedCommits —
+   * sweeps must not run recovery or touch commit temp entries in that
+   * window, or they would race the in-flight swap.
+   */
+  private commitInFlight = false;
+
+  /**
+   * Test seam (0.10.9 T31 disk-exhaustion test; same injectable-seam pattern
+   * as generateFingerprint): when set, the commit swap throws this error at
+   * the meta.json write — the realistic ENOSPC point, AFTER the staging tree
+   * has been renamed into the temp dir, so the rollback path is exercised.
+   * Cleared after one use. Tests assign it through a cast AFTER construction
+   * (the fault must fire on a later commit, not the first); never set in
+   * production.
+   */
+  private failNextCommitSwapWith: Error | null = null;
+
   constructor(opts: {
     rootDir: string;
     browserVersion: string;
     log?: (fields: Record<string, unknown>) => void;
     /** Test seam: replace the camoucore fpgen draw with a fake. */
     generateFingerprint?: () => Record<string, unknown>;
+    /** 0.10.9 (T31) quotas; absent fields take DEFAULT_PROFILE_STORE_QUOTAS. */
+    quotas?: Partial<ProfileStoreQuotas>;
   }) {
     // Plain Error (not ProfileStoreError) for a misconfigured root: this is a
     // programming/deployment error, not a runtime profile failure. isAbsolutePath
@@ -331,6 +461,22 @@ export class ProfileStore {
     this.browserVersion = opts.browserVersion;
     this.log = opts.log ?? (() => {});
     this.generateFingerprintOpt = opts.generateFingerprint ?? null;
+    // Quotas: DTO-validated (a present-but-invalid value is a deployment
+    // error, never a silent disable); absent fields take the defaults.
+    const quotasParsed = ProfileQuotasDto.validate(opts.quotas ?? {});
+    if (!quotasParsed.ok) {
+      throw new Error(
+        `ProfileStore quotas invalid: ${quotasParsed.issues[0]?.message ?? "unknown"}`,
+      );
+    }
+    const q = quotasParsed.value;
+    this.quotas = {
+      profileBytes: q.profileBytes ?? DEFAULT_PROFILE_STORE_QUOTAS.profileBytes,
+      profileInodes: q.profileInodes ?? DEFAULT_PROFILE_STORE_QUOTAS.profileInodes,
+      storeBytes: q.storeBytes ?? DEFAULT_PROFILE_STORE_QUOTAS.storeBytes,
+      storeInodes: q.storeInodes ?? DEFAULT_PROFILE_STORE_QUOTAS.storeInodes,
+      stagingTtlMs: q.stagingTtlMs ?? DEFAULT_PROFILE_STORE_QUOTAS.stagingTtlMs,
+    };
     this.stagingRoot = path.join(this.rootDir, ".staging");
     fs.mkdirSync(this.rootDir, { recursive: true });
     fs.mkdirSync(this.stagingRoot, { recursive: true });
@@ -384,6 +530,14 @@ export class ProfileStore {
   prepare(profileId: string, sessionId: string): PreparedProfile {
     assertProfileId(profileId);
     assertSessionId(sessionId);
+    // 0.10.9 (T31) opportunistic orphan sweep: staging dirs and commit temp
+    // entries older than the staging TTL that no live session owns are
+    // reclaimed here (and at commit) so crash leftovers cannot accumulate
+    // on the volume between the Hub-driven gc runs. Bounded: top-level
+    // readdir + one lstat per entry, never a deep walk. Live sessions
+    // (tracked in liveStagingSessions) and in-flight commit temp entries
+    // are never touched.
+    this.reclaimStaleStaging();
     // Round-4 finding 3: a revoked profile id is never launched — an open
     // that was in flight when the Hub revoked the profile (cascade/explicit
     // delete) must not restore deleted bytes or fresh-create under a revoked
@@ -439,6 +593,7 @@ export class ProfileStore {
         throw new ProfileStoreError("fingerprint generation failed", "profile_io");
       }
       this.log({ event: "profile.prepared", profileId, sessionId, status: "created" });
+      this.liveStagingSessions.add(sessionId);
       return { stagingDir, fingerprint, status: "created" };
     }
 
@@ -567,6 +722,7 @@ export class ProfileStore {
       throw new ProfileStoreError("profile copy failed", "profile_io");
     }
     this.log({ event: "profile.prepared", profileId, sessionId, status: "restored" });
+    this.liveStagingSessions.add(sessionId);
     return {
       stagingDir,
       fingerprint: meta.fingerprint,
@@ -588,8 +744,21 @@ export class ProfileStore {
    * rename is atomic). A mid-swap failure rolls back best-effort: the previous
    * saved profile is put back and the session's tree is returned to its
    * staging dir.
+   *
+   * 0.10.9 (T31): ASYNC — before any rename, the staged tree and the rest of
+   * the store are accounted with a bounded, event-loop-yielding walk and
+   * checked against the configured byte/inode quotas (per-profile and
+   * store-wide). An over-quota commit fails CLOSED with
+   * "profile_storage_quota_exceeded" (distinct from the Hub-side
+   * "profile_quota_exceeded" count cap): the staging dir is left for the
+   * caller to discard and the previous committed profile is untouched —
+   * nothing is ever silently truncated. The check + swap run under a
+   * promise-chain mutex so two concurrent closes cannot both pass the
+   * store-wide check against the same saved bytes. ENOSPC/EDQUOT during the
+   * swap maps to a clean profile_io (reason "disk_exhausted") after the
+   * best-effort rollback, leaving the previous committed profile intact.
    */
-  commit(
+  async commit(
     profileId: string,
     sessionId: string,
     meta: {
@@ -605,9 +774,12 @@ export class ProfileStore {
       locale?: string;
       timezone?: string;
     },
-  ): void {
+  ): Promise<void> {
     assertProfileId(profileId);
     assertSessionId(sessionId);
+    // Opportunistic orphan sweep (see prepare) — runs before the mutex so a
+    // slow quota walk never delays reclamation.
+    this.reclaimStaleStaging();
     // Round-4 finding 3 (defense in depth behind teardownSession's own
     // check): a revoked profile is never committed — the staging dir is
     // discarded by the caller and the close answers profileSaved:false, so
@@ -696,60 +868,308 @@ export class ProfileStore {
       );
     }
 
-    const profileDir = path.join(this.rootDir, profileId);
-    const newDir = path.join(
-      this.stagingRoot,
-      `.new-${profileId}-${randomBytes(4).toString("hex")}`,
-    );
-    let oldDir: string | null = null;
-    try {
-      fs.mkdirSync(newDir, { recursive: true });
-      // The staging dir becomes <profileId>/profile via rename (same fs).
-      fs.renameSync(stagingDir, path.join(newDir, "profile"));
-      fs.writeFileSync(path.join(newDir, "meta.json"), JSON.stringify(metaPayload, null, 2));
-      fs.chmodSync(newDir, 0o700);
+    const metaJson = JSON.stringify(metaPayload, null, 2);
 
-      // Atomic swap: move the old saved profile aside, rename the new one into
-      // place, then drop the old one. Both renames stay on the same filesystem
-      // (.staging lives under rootDir), so each is atomic.
-      if (lstatOrNull(profileDir) !== null) {
-        oldDir = path.join(this.stagingRoot, `.old-${profileId}-${randomBytes(4).toString("hex")}`);
-        fs.renameSync(profileDir, oldDir);
+    // 0.10.9 (T31): quota check + swap under the commit mutex (see the
+    // commitQueue/commitInFlight fields). The check runs BEFORE any rename,
+    // so an over-quota or unaccountable tree fails closed with the previous
+    // committed profile fully intact.
+    const previous = this.commitQueue;
+    let release = (): void => {};
+    this.commitQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    this.commitInFlight = true;
+    try {
+      await this.assertWithinQuotas(profileId, stagingDir, Buffer.byteLength(metaJson));
+
+      const profileDir = path.join(this.rootDir, profileId);
+      const newDir = path.join(
+        this.stagingRoot,
+        `.new-${profileId}-${randomBytes(4).toString("hex")}`,
+      );
+      let oldDir: string | null = null;
+      try {
+        fs.mkdirSync(newDir, { recursive: true });
+        // The staging dir becomes <profileId>/profile via rename (same fs).
+        fs.renameSync(stagingDir, path.join(newDir, "profile"));
+        if (this.failNextCommitSwapWith !== null) {
+          // Test seam: simulate a mid-swap failure (ENOSPC at the meta write).
+          const seam = this.failNextCommitSwapWith;
+          this.failNextCommitSwapWith = null;
+          throw seam;
+        }
+        fs.writeFileSync(path.join(newDir, "meta.json"), metaJson);
+        fs.chmodSync(newDir, 0o700);
+
+        // Atomic swap: move the old saved profile aside, rename the new one into
+        // place, then drop the old one. Both renames stay on the same filesystem
+        // (.staging lives under rootDir), so each is atomic.
+        if (lstatOrNull(profileDir) !== null) {
+          oldDir = path.join(
+            this.stagingRoot,
+            `.old-${profileId}-${randomBytes(4).toString("hex")}`,
+          );
+          fs.renameSync(profileDir, oldDir);
+        }
+        fs.renameSync(newDir, profileDir);
+      } catch (err) {
+        // Best-effort rollback: put the previous saved profile back, return the
+        // session's tree to its staging dir, and remove the temp dirs.
+        try {
+          if (oldDir !== null) fs.renameSync(oldDir, profileDir);
+        } catch {
+          // best-effort
+        }
+        try {
+          fs.renameSync(path.join(newDir, "profile"), stagingDir);
+        } catch {
+          // best-effort
+        }
+        try {
+          fs.rmSync(newDir, { recursive: true, force: true });
+        } catch {
+          // best-effort
+        }
+        try {
+          if (oldDir !== null) fs.rmSync(oldDir, { recursive: true, force: true });
+        } catch {
+          // best-effort
+        }
+        // 0.10.9 (T31) disk exhaustion fail-closed: ENOSPC/EDQUOT during the
+        // swap is a clean, coded io failure (reason "disk_exhausted") — the
+        // rollback above has put the previous committed profile back, so the
+        // close answers profileSaved:false with the old bytes intact.
+        const errno = (err as NodeJS.ErrnoException | null)?.code;
+        if (errno === "ENOSPC" || errno === "EDQUOT") {
+          this.log({ event: "profile.commit_disk_exhausted", profileId, sessionId });
+          throw new ProfileStoreError(
+            "profile commit failed: disk exhausted",
+            "profile_io",
+            undefined,
+            "disk_exhausted",
+          );
+        }
+        throw new ProfileStoreError("profile commit failed", "profile_io");
       }
-      fs.renameSync(newDir, profileDir);
+      if (oldDir !== null) {
+        try {
+          fs.rmSync(oldDir, { recursive: true, force: true });
+        } catch {
+          // best-effort; a leftover .old- dir is wiped by wipeStaging/gc
+        }
+      }
+      this.liveStagingSessions.delete(sessionId);
+      this.log({ event: "profile.committed", profileId, sessionId });
+    } finally {
+      this.commitInFlight = false;
+      release();
+    }
+  }
+
+  /**
+   * 0.10.9 (T31) quota gate for one commit, run under the commit mutex
+   * BEFORE any rename. Accounted usage:
+   *   - per-profile: the staged tree (post transient-strip, post safety
+   *     walk — so no symlinks are followed) + the meta.json payload bytes;
+   *   - store-wide: every OTHER saved profile dir (the target profile's old
+   *     tree is excluded — the swap frees it) + the staged tree + meta.
+   * The .staging area is otherwise EXCLUDED from store-wide accounting:
+   * other live sessions' in-flight trees are bounded by (session concurrency
+   * x per-profile quota) and stale ones are reclaimed by the TTL sweep —
+   * walking them mid-write would give inconsistent counts anyway.
+   * Fails closed: an over-quota tree throws ProfileStoreError with code
+   * "profile_storage_quota_exceeded" and a fixed machine-readable reason;
+   * a tree that cannot be fully accounted (walk caps hit) also fails closed
+   * rather than being waved through; a raw fs error mid-walk maps to
+   * profile_io. Never truncates, never partially commits.
+   */
+  private async assertWithinQuotas(
+    profileId: string,
+    stagingDir: string,
+    metaBytes: number,
+  ): Promise<void> {
+    const q = this.quotas;
+    if (
+      q.profileBytes === 0 &&
+      q.profileInodes === 0 &&
+      q.storeBytes === 0 &&
+      q.storeInodes === 0
+    ) {
+      return; // every cap disabled — no walk needed
+    }
+    let staged: { bytes: number; inodes: number };
+    let others: { bytes: number; inodes: number };
+    try {
+      staged = await this.walkUsage(stagingDir);
+      others = await this.walkSavedProfilesUsage(profileId);
+    } catch (err) {
+      if (err instanceof ProfileStoreError) throw err; // walk-cap refusal
+      // Raw fs error mid-walk (entry vanished, unreadable dir): fail closed
+      // — usage that cannot be accounted must not be waved through.
+      this.log({ event: "profile.quota_accounting_failed", profileId });
+      throw new ProfileStoreError(
+        "profile quota accounting failed",
+        "profile_io",
+        undefined,
+        "usage_walk_failed",
+      );
+    }
+    const bytes = staged.bytes + metaBytes;
+    const inodes = staged.inodes;
+    if (q.profileBytes > 0 && bytes > q.profileBytes) {
+      this.log({ event: "profile.quota_exceeded", profileId, scope: "profile_bytes" });
+      throw new ProfileStoreError(
+        "profile exceeds its byte quota",
+        "profile_storage_quota_exceeded",
+        undefined,
+        "profile_bytes",
+      );
+    }
+    if (q.profileInodes > 0 && inodes > q.profileInodes) {
+      this.log({ event: "profile.quota_exceeded", profileId, scope: "profile_inodes" });
+      throw new ProfileStoreError(
+        "profile exceeds its inode quota",
+        "profile_storage_quota_exceeded",
+        undefined,
+        "profile_inodes",
+      );
+    }
+    const storeBytes = others.bytes + bytes;
+    const storeInodes = others.inodes + inodes;
+    if (q.storeBytes > 0 && storeBytes > q.storeBytes) {
+      this.log({ event: "profile.quota_exceeded", profileId, scope: "store_bytes" });
+      throw new ProfileStoreError(
+        "profile store exceeds its byte quota",
+        "profile_storage_quota_exceeded",
+        undefined,
+        "store_bytes",
+      );
+    }
+    if (q.storeInodes > 0 && storeInodes > q.storeInodes) {
+      this.log({ event: "profile.quota_exceeded", profileId, scope: "store_inodes" });
+      throw new ProfileStoreError(
+        "profile store exceeds its inode quota",
+        "profile_storage_quota_exceeded",
+        undefined,
+        "store_inodes",
+      );
+    }
+  }
+
+  /**
+   * 0.10.9 (T31) bounded, async usage walk of one tree. Iterative (explicit
+   * stack — no recursion depth risk), lstat-only (symlinks are seen as
+   * links, never followed; the commit safety walk has already refused them
+   * on the staging path), yields to the event loop every WALK_YIELD_EVERY
+   * entries so a huge tree cannot block the control API, and carries hard
+   * caps: exceeding WALK_MAX_DEPTH or WALK_MAX_ENTRIES throws
+   * ProfileStoreError("profile_storage_quota_exceeded", reason
+   * "usage_walk_capped") — a tree too big to account is refused, never
+   * silently under-counted. Bytes count regular-file st.size only (directory
+   * st.size is filesystem-specific); inodes count every entry (file, dir,
+   * link). Raw fs errors propagate to the caller.
+   */
+  private async walkUsage(root: string): Promise<{ bytes: number; inodes: number }> {
+    let bytes = 0;
+    let inodes = 0;
+    let visited = 0;
+    const stack: Array<{ current: string; depth: number }> = [{ current: root, depth: 0 }];
+    while (stack.length > 0) {
+      const { current, depth } = stack.pop() as { current: string; depth: number };
+      const st = fs.lstatSync(current);
+      inodes += 1;
+      if (st.isFile()) bytes += st.size;
+      if (st.isDirectory()) {
+        if (depth >= ProfileStore.WALK_MAX_DEPTH) {
+          throw new ProfileStoreError(
+            "profile tree too deep to account",
+            "profile_storage_quota_exceeded",
+            undefined,
+            "usage_walk_capped",
+          );
+        }
+        for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+          stack.push({ current: path.join(current, entry.name), depth: depth + 1 });
+        }
+      }
+      visited += 1;
+      if (visited > ProfileStore.WALK_MAX_ENTRIES) {
+        throw new ProfileStoreError(
+          "profile tree too large to account",
+          "profile_storage_quota_exceeded",
+          undefined,
+          "usage_walk_capped",
+        );
+      }
+      if (visited % ProfileStore.WALK_YIELD_EVERY === 0) {
+        // Yield to the event loop: a huge tree must not block the control
+        // API for the duration of the walk.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    return { bytes, inodes };
+  }
+
+  /** Hard caps for walkUsage (see there). */
+  private static readonly WALK_MAX_DEPTH = 64;
+  private static readonly WALK_MAX_ENTRIES = 1_000_000;
+  private static readonly WALK_YIELD_EVERY = 512;
+
+  /**
+   * 0.10.9 (T31) store-wide usage of every saved profile EXCEPT the target
+   * (its old tree is freed by the swap). Root entries are classified by
+   * name (domain logic, not input validation); symlinked or non-directory
+   * entries contribute nothing (prepare() refuses them anyway) and are
+   * never followed.
+   */
+  private async walkSavedProfilesUsage(
+    exceptProfileId: string,
+  ): Promise<{ bytes: number; inodes: number }> {
+    let bytes = 0;
+    let inodes = 0;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.rootDir, { withFileTypes: true });
     } catch {
-      // Best-effort rollback: put the previous saved profile back, return the
-      // session's tree to its staging dir, and remove the temp dirs.
-      try {
-        if (oldDir !== null) fs.renameSync(oldDir, profileDir);
-      } catch {
-        // best-effort
-      }
-      try {
-        fs.renameSync(path.join(newDir, "profile"), stagingDir);
-      } catch {
-        // best-effort
-      }
-      try {
-        fs.rmSync(newDir, { recursive: true, force: true });
-      } catch {
-        // best-effort
-      }
-      try {
-        if (oldDir !== null) fs.rmSync(oldDir, { recursive: true, force: true });
-      } catch {
-        // best-effort
-      }
-      throw new ProfileStoreError("profile commit failed", "profile_io");
+      return { bytes, inodes };
     }
-    if (oldDir !== null) {
+    for (const entry of entries) {
+      const name = entry.name;
+      if (name === ".staging" || name === exceptProfileId) continue;
+      if (!PROFILE_ID_RE.test(name)) continue;
+      const full = path.join(this.rootDir, name);
+      let stat: fs.Stats | null;
       try {
-        fs.rmSync(oldDir, { recursive: true, force: true });
+        stat = lstatOrNull(full);
       } catch {
-        // best-effort; a leftover .old- dir is wiped by wipeStaging/gc
+        continue;
       }
+      if (stat === null || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      const usage = await this.walkUsage(full);
+      bytes += usage.bytes;
+      inodes += usage.inodes;
     }
-    this.log({ event: "profile.committed", profileId, sessionId });
+    return { bytes, inodes };
+  }
+
+  /**
+   * 0.10.9 (T31) opportunistic reclamation of orphaned staging entries:
+   * staging dirs and commit temp entries older than the configured TTL
+   * that no live session owns. Called at the top of prepare() and commit()
+   * (cheap: top-level readdir + one lstat per entry) so crash leftovers
+   * cannot accumulate between Hub-driven gc runs, and callable directly
+   * (tests, future periodic sweeps). Never throws. Live sessions
+   * (liveStagingSessions) are never reclaimed — age alone must never delete
+   * a live user-data dir — and while a commit swap is in flight the sweep
+   * skips commit temp entries and recovery entirely (a mid-swap store looks
+   * exactly like an interrupted commit).
+   */
+  reclaimStaleStaging(): void {
+    const ttlMs = this.quotas.stagingTtlMs;
+    if (ttlMs <= 0) return;
+    this.sweepStaging(this.liveStagingSessions, ttlMs);
   }
 
   /**
@@ -758,6 +1178,7 @@ export class ProfileStore {
    */
   discardStaging(sessionId: string): void {
     assertSessionId(sessionId);
+    this.liveStagingSessions.delete(sessionId);
     try {
       fs.rmSync(path.join(this.stagingRoot, sessionId), { recursive: true, force: true });
     } catch {
@@ -770,15 +1191,34 @@ export class ProfileStore {
    * is kept). Used at navigator startup (crash leftovers) and by gc. Entries
    * whose name is in exceptSessionIds are SKIPPED — those are live (or
    * in-flight) sessions whose user-data dir must not be deleted out from
-   * under them. Never throws on IO failure.
+   * under them. Never throws on IO failure. The caller's list is
+   * authoritative (session-service registers an open in inFlightOpens BEFORE
+   * prepare, so every prepared session is covered); the store's own
+   * liveStagingSessions set additionally protects the TTL sweep
+   * (reclaimStaleStaging) but does not widen this method's contract.
    *
    * Round-4 finding 2: commit temp entries (.new-* / .old-*) are recovered
    * BEFORE anything is wiped — a crash between the commit renames leaves the
    * ONLY saved bytes in those temp dirs, which a plain wipe would delete
    * (silent data loss: the next prepare would fresh-create the profile).
+   *
+   * 0.10.9 (T31): delegates to sweepStaging with no age filter (remove
+   * regardless of age).
    */
   wipeStaging(exceptSessionIds: readonly string[] = []): void {
-    const skip = new Set(exceptSessionIds);
+    this.sweepStaging(new Set(exceptSessionIds), null);
+  }
+
+  /**
+   * 0.10.9 (T31) the shared staging sweep behind wipeStaging (no age filter)
+   * and reclaimStaleStaging (TTL filter). Recovery of interrupted commits
+   * runs first (unless a commit swap is in flight — see commitInFlight);
+   * entries in `except` or kept by recovery are skipped; with maxAgeMs set,
+   * only entries whose mtime is older than the TTL are reclaimed (live
+   * sessions are excluded via `except`, never via age). Best-effort per
+   * entry; never throws.
+   */
+  private sweepStaging(except: ReadonlySet<string>, maxAgeMs: number | null): void {
     let names: string[];
     try {
       names = fs.readdirSync(this.stagingRoot);
@@ -787,12 +1227,30 @@ export class ProfileStore {
     }
     // Crash recovery for interrupted commits runs first; it answers the
     // entry names that must NOT be wiped (failed recoveries keep the only
-    // saved bytes rather than deleting them).
-    const keep = this.recoverInterruptedCommits(names);
+    // saved bytes rather than deleting them). While a commit swap is in
+    // flight the store LOOKS interrupted (old profile aside, .new-* not yet
+    // renamed in) — recovery and temp-entry removal are skipped entirely in
+    // that window so a sweep can never race the in-flight swap.
+    const keep = this.commitInFlight ? new Set<string>() : this.recoverInterruptedCommits(names);
+    const now = Date.now();
     for (const name of names) {
-      if (skip.has(name) || keep.has(name)) continue;
+      if (except.has(name) || keep.has(name)) continue;
+      if (this.commitInFlight && COMMIT_TEMP_RE.test(name)) continue;
+      if (maxAgeMs !== null) {
+        let stat: fs.Stats | null;
+        try {
+          stat = lstatOrNull(path.join(this.stagingRoot, name));
+        } catch {
+          continue;
+        }
+        if (stat === null) continue;
+        if (now - stat.mtimeMs <= maxAgeMs) continue;
+      }
       try {
         fs.rmSync(path.join(this.stagingRoot, name), { recursive: true, force: true });
+        if (maxAgeMs !== null) {
+          this.log({ event: "profile.staging_reclaimed", entry: name, reason: "stale_ttl" });
+        }
       } catch {
         this.log({ event: "profile.staging_wipe_failed", entry: name });
       }

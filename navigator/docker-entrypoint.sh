@@ -31,9 +31,10 @@
 #   - copies the TLS key/cert material into a root:bun 0640 tmpfs dir and
 #     re-points the env at the copies, so the browser uid cannot read them;
 #   - prepares /opt/browser-runtime with the camoucat-bin WRAPPER that
-#     setpriv-drops the browser child to the dedicated `browser` uid
-#     (1001) with all capabilities cleared — the supervisor keeps only
-#     ambient CAP_SETUID/CAP_SETGID so the wrapper can perform the drop
+#     setpriv-drops the browser child (shared uid 1001 by default; a
+#     derived per-session uid in the opt-in NAVIGATOR_BROWSER_PER_SESSION_UID=1
+#     mode, 0.10.9 T31) with all capabilities cleared — the supervisor keeps
+#     only ambient CAP_SETUID/CAP_SETGID so the wrapper can perform the drop
 #     (NoNewPrivs is set, so the browser can never regain privileges via
 #     setuid binaries or file capabilities).
 #
@@ -213,10 +214,32 @@ fi
 # --- Browser runtime dir (uid-split wrapper) --------------------------------
 # The Camoucat launcher reads fonts/ and version.json BESIDE the executable,
 # so the wrapper lives in a prepared dir that symlinks those from the real
-# build. The wrapper itself setpriv-drops the child to the browser uid before
-# exec'ing the real binary (path baked in below). Fail closed when the
-# pre-provisioned browser cache is missing.
+# build. The wrapper itself setpriv-drops the child before exec'ing the real
+# binary (path baked in below). Fail closed when the pre-provisioned browser
+# cache is missing.
+#
+# 0.10.9 (T31) wrapper modes: the wrapper's profile-dir grant is GROUP-SCOPED
+# (chgrp to the drop gid + g+rwX,o-rwx) — the old world-bits `chmod -R o+rwX`
+# is gone in both modes. DEFAULT mode keeps the shared browser uid 1001 (no
+# sibling isolation — same-uid processes cannot be isolated by POSIX modes;
+# see the wrapper's header comment). PER-SESSION-UID mode (opt-in,
+# NAVIGATOR_BROWSER_PER_SESSION_UID=1) derives a unique uid+gid per session
+# from the profile dir path and drops the child to it — real sibling
+# isolation, with the residuals documented in navigator/browser-launcher.sh
+# (uid-pool collisions; not e2e-validated against the pinned build in the
+# 0.10.9 batch environment — validate with the browser e2e suite before
+# enabling). The knob is baked into the wrapper here, exactly like
+# @REAL_BIN@, because the wrapper's child env is the scrubbed allowlist and
+# cannot carry a NAVIGATOR_* var (the wrapper refuses those).
 if [ "$(id -u)" = "0" ]; then
+  per_session_uid="${NAVIGATOR_BROWSER_PER_SESSION_UID:-0}"
+  case "$per_session_uid" in
+    ""|0|1) ;;
+    *)
+      echo "FATAL: NAVIGATOR_BROWSER_PER_SESSION_UID must be 0 or 1 (fail-closed on a junk security knob)" >&2
+      exit 1
+      ;;
+  esac
   real_bin=$(find /home/bun/.cache/camoucat/browsers -type f -name camoucat-bin 2>/dev/null | head -n 1)
   if [ -z "$real_bin" ]; then
     echo "FATAL: no camoucat-bin found in the browser cache (mount CAMOUCAT_CACHE_DIR)" >&2
@@ -240,7 +263,9 @@ if [ "$(id -u)" = "0" ]; then
   # uid (1001) can traverse it to exec the real binary and read sibling
   # files — the compose rootfs is read-only, so this cannot be fixed here.
   mkdir -p "$BROWSER_RUNTIME_DIR"
-  sed "s|@REAL_BIN@|$real_bin|g" /app/navigator/browser-launcher.sh \
+  sed -e "s|@REAL_BIN@|$real_bin|g" \
+      -e "s|@PER_SESSION_UID@|$per_session_uid|g" \
+      /app/navigator/browser-launcher.sh \
     > "$BROWSER_RUNTIME_DIR/camoucat-bin"
   chmod 0755 "$BROWSER_RUNTIME_DIR/camoucat-bin"
   # The launcher and Firefox read files BESIDE the executable (addons/,
@@ -258,6 +283,21 @@ if [ "$(id -u)" = "0" ]; then
   # browser uid so the cross-uid launch works.
   mkdir -p "$BROWSER_HOME/.camoucat"
   chown -R 1001:1001 "$BROWSER_HOME"
+  # 0.10.9 (T31) per-session-uid mode: the browser child runs as a DYNAMIC
+  # session uid (derived per profile dir, no /etc/passwd entry), so the
+  # fixed 1001-owned home would not be writable. Open the home the same way
+  # the per-session downloads dir is opened (mode 1777 sticky, mirroring
+  # createDownloadsDir in navigator/src/sessions.ts): any session uid can
+  # create its own entries, the sticky bit stops cross-session
+  # delete/rename, and Firefox's umask 077 keeps what each session creates
+  # private (0600/0700). This widens the browser home to world-writable —
+  # acceptable there because it holds only per-session tmpfs state, never
+  # supervisor material — and is exactly why the mode is opt-in pending
+  # e2e validation.
+  if [ "$per_session_uid" = "1" ]; then
+    chmod 1777 "$BROWSER_HOME"
+    chmod -R a+rwX "$BROWSER_HOME/.camoucat" 2>/dev/null || true
+  fi
   # Point the navigator at the wrapper and the browser home.
   export NAVIGATOR_BROWSER_EXECUTABLE_PATH="$BROWSER_RUNTIME_DIR/camoucat-bin"
   export NAVIGATOR_BROWSER_HOME="$BROWSER_HOME"
@@ -325,7 +365,10 @@ fi
 # The supervisor keeps ONLY ambient CAP_SETUID/CAP_SETGID/CAP_DAC_OVERRIDE
 # (inherits nothing else: the exec'd bun binary carries no file capabilities,
 # so its permitted set is exactly the ambient set). SETUID/SETGID let the
-# browser wrapper setpriv-drop the browser child to uid 1001. DAC_OVERRIDE
+# browser wrapper setpriv-drop the browser child (uid 1001 by default, or the
+# derived per-session uid in the opt-in per-session mode) and let the wrapper
+# chgrp the profile tree to the drop gid (owner + group-membership chgrp via
+# a setpriv --groups helper — no CAP_CHOWN needed). DAC_OVERRIDE
 # lets the supervisor's Playwright driver delete the browser profile dir at
 # close: Firefox force-sets umask 077, so the profile subdirs it creates are
 # 0700 owned by the browser uid and a cap-less supervisor could not remove

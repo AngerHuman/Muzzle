@@ -48,6 +48,21 @@
  * Russian-locale markers are written as \u escapes. They match the same
  * strings the task ticket names; the escapes are verified by round-trip in
  * challenge.test.ts.
+ *
+ * 0.10.9 T19b (ticket 29) — native-intrinsics vault: Juggler exposes no
+ * isolated world, so this scan runs in the page MAIN world and page JS can
+ * redefine what it reads after load (String.prototype methods,
+ * Document.prototype.querySelector(All), the title/body/innerText/src/href
+ * getters). installNativeIntrinsics (native-intrinsics.ts, context.addInitScript
+ * at document-start) captures the native references into a frozen,
+ * non-configurable vault, and detectChallengeInPage reads through the
+ * captured natives whenever the vault entry is present, falling back to the
+ * direct access — the previous baseline — when it is absent. Full
+ * out-of-realm evaluation is NOT achievable over Juggler; see
+ * native-intrinsics.ts for the honest threat model. The fused copy of this
+ * logic inside snapshotPrepOp (editable-content.ts) uses the same vault
+ * prelude; the parity test in editable-content.test.ts keeps the two in
+ * sync.
  */
 
 import type { Page } from "playwright-core";
@@ -92,27 +107,80 @@ export function detectChallengeInPage(): { kind: string | null } {
       querySelector?: (selector: string) => unknown;
       querySelectorAll?: (selector: string) => ArrayLike<unknown>;
     };
+    getComputedStyle?: unknown;
   };
+  const gr = g as unknown as Record<string, unknown>;
+
+  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
+  // function contract; keep in sync with native-intrinsics.ts and the
+  // snapshotPrepOp copy in editable-content.ts, drift-guarded by
+  // native-intrinsics.test.ts). Captured document-start natives via the
+  // captured Reflect.apply; direct-access fallback when an entry is absent
+  // or the receiver is not a genuine instance of the captured interface.
+  const vault = (() => {
+    const v = gr.__muzzle_native_intrinsics__;
+    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
+  })();
+  const vaultApply = vault?.reflectApply as
+    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
+    | undefined;
+  const vget = (key: string, obj: unknown, prop: string): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, obj, []);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline read.
+      }
+    }
+    return (obj as Record<string, unknown> | null | undefined)?.[prop];
+  };
+  const vcall = (
+    key: string,
+    thisArg: unknown,
+    args: unknown[],
+    fallback: () => unknown,
+  ): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, thisArg, args);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline call.
+      }
+    }
+    return fallback();
+  };
+  const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
+  const lower = (s: string): string =>
+    vcall("strToLowerCase", s, [], () => s.toLowerCase()) as string;
+  const includesStr = (haystack: string, needle: string): boolean =>
+    vcall("strIncludes", haystack, [needle], () => haystack.includes(needle)) as boolean;
+  const sliceStr = (s: string, start: number, end: number): string =>
+    vcall("strSlice", s, [start, end], () => s.slice(start, end)) as string;
+
   const doc = g.document;
   if (doc === undefined) return { kind: null };
 
-  const title = (doc.title ?? "").toLowerCase();
+  const title = lower(strOf(vget("titleGet", doc, "title")));
   let fullText = "";
   try {
     // innerText (rendered, visible text) is deliberate here: challenge
     // markers must match what the user sees, not hidden DOM text. The full
     // length drives the wall-shape heuristic; the matched text is bounded
-    // to the first 4096 chars.
-    // biome-ignore lint/performance/useDomNodeTextContent: visible rendered text is the detection signal, not raw DOM text
-    fullText = doc.body?.innerText ?? "";
+    // to the first 4096 chars. (The innerText read goes through the vault
+    // prelude below, so the useDomNodeTextContent suppression is no longer
+    // needed on this line.)
+    const body = vget("bodyGet", doc, "body") as { innerText?: string } | null | undefined;
+    fullText = body != null ? strOf(vget("innerTextGet", body, "innerText")) : "";
   } catch {
     fullText = "";
   }
-  const text = fullText.slice(0, 4096).toLowerCase();
+  const text = lower(sliceStr(fullText, 0, 4096));
 
   // Strong title markers — classic interstitial titles, title-only so
   // ordinary prose can never trigger them.
-  if (title.includes("just a moment") || title.includes("attention required")) {
+  if (includesStr(title, "just a moment") || includesStr(title, "attention required")) {
     return { kind: "cloudflare" };
   }
 
@@ -125,15 +193,21 @@ export function detectChallengeInPage(): { kind: string | null } {
   // Both vendor and text markers below require this shape.
   const WALL_TEXT_MAX_CHARS = 2000;
   let interactive = false;
-  if (typeof doc.querySelector === "function") {
-    try {
-      interactive =
-        doc.querySelector(
-          "input, button, select, textarea, form, [role=checkbox], [role=button]",
-        ) != null;
-    } catch {
-      interactive = false;
-    }
+  try {
+    const found = vcall(
+      "docQuerySelector",
+      doc,
+      ["input, button, select, textarea, form, [role=checkbox], [role=button]"],
+      () =>
+        typeof doc.querySelector === "function"
+          ? doc.querySelector(
+              "input, button, select, textarea, form, [role=checkbox], [role=button]",
+            )
+          : null,
+    );
+    interactive = found != null;
+  } catch {
+    interactive = false;
   }
   const wallShaped = fullText.length <= WALL_TEXT_MAX_CHARS && interactive;
 
@@ -142,7 +216,7 @@ export function detectChallengeInPage(): { kind: string | null } {
   // load these scripts for their own forms without being challenge walls.
   // [kind, needle] — hCaptcha/reCAPTCHA/DataDome report as "generic" (the
   // wire enum is fixed).
-  if (wallShaped && typeof doc.querySelectorAll === "function") {
+  if (wallShaped) {
     const vendorNeedles: Array<[string, string]> = [
       ["cloudflare", "challenges.cloudflare.com"],
       ["cloudflare", "turnstile/v0"],
@@ -154,16 +228,27 @@ export function detectChallengeInPage(): { kind: string | null } {
     ];
     let nodes: ArrayLike<unknown>;
     try {
-      nodes = doc.querySelectorAll("script[src], link[href]");
+      nodes = vcall("docQuerySelectorAll", doc, ["script[src], link[href]"], () =>
+        typeof doc.querySelectorAll === "function"
+          ? doc.querySelectorAll("script[src], link[href]")
+          : [],
+      ) as ArrayLike<unknown>;
     } catch {
       nodes = [];
     }
+    // Indexed loops only — for..of and array destructuring use the Array
+    // iterator protocol, which page JS can override after load.
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i] as { src?: unknown; href?: unknown };
-      const url =
-        `${typeof node.src === "string" ? node.src : ""} ${typeof node.href === "string" ? node.href : ""}`.toLowerCase();
-      for (const [kind, needle] of vendorNeedles) {
-        if (url.includes(needle)) return { kind };
+      // Captured IDL getters; a captured getter throws for the wrong
+      // interface (a link has no script src), which vget maps to the
+      // direct-read baseline for that node.
+      const url = lower(
+        `${strOf(vget("scriptSrcGet", node, "src"))} ${strOf(vget("linkHrefGet", node, "href"))}`,
+      );
+      for (let n = 0; n < vendorNeedles.length; n++) {
+        const pair = vendorNeedles[n] as [string, string];
+        if (includesStr(url, pair[1])) return { kind: pair[0] };
       }
     }
   }
@@ -203,9 +288,10 @@ export function detectChallengeInPage(): { kind: string | null } {
     ["generic", "complete the security check"],
   ];
 
-  for (const [kind, needle] of markers) {
-    if (title.includes(needle) || text.includes(needle)) {
-      return { kind };
+  for (let m = 0; m < markers.length; m++) {
+    const pair = markers[m] as [string, string];
+    if (includesStr(title, pair[1]) || includesStr(text, pair[1])) {
+      return { kind: pair[0] };
     }
   }
   return { kind: null };
