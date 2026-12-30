@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [0.10.12](https://github.com/AngerHuman/Muzzle/compare/v0.10.11...v0.10.12) (2026-12-30)
+
+
+### Bug Fixes
+
+* 0.10.12 DRY/SSOT cleanup batch (T32-T35) ([4d3ba61](https://github.com/AngerHuman/Muzzle/commit/4d3ba6137e77c4fb75ba02dc571c740fee1dbdb0))
+* **protocol,server:** remove CJK literal from sudo-dto test; check child FKs after secrets rebuild ([e922eb6](https://github.com/AngerHuman/Muzzle/commit/e922eb6881258dfbd42d0c59d289c8b75207fd3a))
+* **protocol:** share network, URL and environment policy across Hub and clients ([a2a5eb6](https://github.com/AngerHuman/Muzzle/commit/a2a5eb6278ea88931187e38ca10e2d68f563211e))
+* **secrets:** align secret policy defaults fail-closed and unify DTO/web owners ([0b3309e](https://github.com/AngerHuman/Muzzle/commit/0b3309e63bf9224c8fbce703046fb6381f4e5e60))
+* **server:** deduplicate core pagination, bearer, args and rate-limit helpers ([dcd1836](https://github.com/AngerHuman/Muzzle/commit/dcd1836ad5856a633877fddd61f6c2c4c016787f))
+* **sudo:** share grant schema and request field rules across Hub, client and execd ([44808df](https://github.com/AngerHuman/Muzzle/commit/44808df130763376c6cf91a1b6da36e0ff23ead4))
+
 ## [0.10.11](https://github.com/AngerHuman/Muzzle/compare/v0.10.10...v0.10.11) (2026-12-30)
 
 
