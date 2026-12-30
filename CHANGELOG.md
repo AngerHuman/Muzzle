@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.10.11](https://github.com/AngerHuman/Muzzle/compare/v0.10.10...v0.10.11) (2026-12-30)
+
+
+### Bug Fixes
+
+* **identity:** allow explicit HTTP enrollment opt-in for private networks ([65d1679](https://github.com/AngerHuman/Muzzle/commit/65d16797d748b993283af25f89f59b4c3580c122))
+* **identity:** allow explicit HTTP enrollment opt-in for private networks ([810b97b](https://github.com/AngerHuman/Muzzle/commit/810b97baf2a128a4a0c69c162235a8f00d91ab2b))
+
 ## [0.10.10](https://github.com/AngerHuman/Muzzle/compare/v0.10.9...v0.10.10) (2026-12-30)
 
 
