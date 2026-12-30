@@ -15,33 +15,14 @@
  * Kept separate from main.ts so the resolution/gate logic is unit-testable
  * (main.ts is a top-level script that exits the process).
  */
+import { isProductionNodeEnv, parseFlagEnv } from "@muzzle/protocol/env";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
-import { IsIn, IsOptional, IsString, Validator } from "@muzzle/validator";
 
-/** NODE_ENV value; only the exact string "production" is the production signal. */
-class NodeEnvDto extends Validator {
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
-/** A "0"/"1" flag env value; blank/absent/junk reads as unset (false). */
-class FlagEnvDto extends Validator {
-  @IsIn(["0", "1"])
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
-function flagEnv(raw: string | undefined): boolean {
-  const result = FlagEnvDto.validate({ value: raw });
-  return result.ok && result.value.value === "1";
-}
-
-function isProductionEnv(raw: string | undefined): boolean {
-  const result = NodeEnvDto.validate({ value: raw });
-  return result.ok && result.value.value === "production";
-}
+// 0.10.12 (DRY-06): the flag and NODE_ENV contracts are the shared
+// @muzzle/protocol/env parsers — one rule across the Hub, the navigator and
+// the exclave client.
+const flagEnv = parseFlagEnv;
+const isProductionEnv = isProductionNodeEnv;
 
 export interface NavigatorKnobEnv {
   /** NAVIGATOR_ALLOW_INSECURE_HTTP resolved (dev-only plaintext opt-in). */

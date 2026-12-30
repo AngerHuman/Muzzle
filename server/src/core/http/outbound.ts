@@ -1,4 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { classifyUrlScheme, isLoopbackHost } from "@muzzle/protocol/network";
+
+// Re-exported so existing importers (and the tests) keep one import site; the
+// rule itself is owned by @muzzle/protocol/network (0.10.12 DRY-04/SSOT-03).
+export { isLoopbackHost } from "@muzzle/protocol/network";
 
 /**
  * Shared outbound HTTP helper (0.10.7 T14). Every Hub-side fetch to an
@@ -47,14 +52,6 @@ export class OutboundHttpError extends Error {
   }
 }
 
-/** Loopback names and addresses: localhost, *.localhost, 127.0.0.0/8, ::1. */
-export function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/gu, "");
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(host);
-}
-
 /**
  * Link-local / cloud-metadata addresses (169.254.0.0/16, fe80::/10). These
  * must never be reached through a redirect hop — the classic SSRF target.
@@ -85,8 +82,7 @@ export function outboundUrlProblem(url: URL, policy: OutboundUrlPolicy = {}): st
   }
   if (
     url.protocol === "http:" &&
-    policy.allowInsecureHttp !== true &&
-    !isLoopbackHost(url.hostname)
+    classifyUrlScheme(url, { allowHttp: policy.allowInsecureHttp }) === null
   ) {
     return "uses plain http, which is refused outside loopback hosts and the explicit dev/test opt-in.";
   }

@@ -975,3 +975,38 @@ describe("0.10.9 T23 master key file (MUZZLE_MASTER_KEY_FILE)", () => {
     });
   });
 });
+
+describe("MUZZLE_ENROLL_ALLOW_HTTP parity: Hub and exclave agree (SSOT-14)", () => {
+  // The exclave client's parser, imported cross-package on purpose: this test
+  // is the drift guard proving the Hub's loadConfig resolution and the
+  // exclave's parseEnrollAllowHttp answer identically for every input — both
+  // now delegate to the shared @muzzle/protocol/env strict boolean contract.
+  test("every tested input resolves identically in both processes", async () => {
+    const { parseEnrollAllowHttp } = await import("../../clients/basic/src/config");
+    const matrix: Array<string | undefined> = [
+      undefined,
+      "",
+      "   ",
+      "0",
+      "1",
+      "true",
+      "TRUE",
+      "True",
+      " yes ",
+      "yes",
+      "false",
+      "FALSE",
+      "no",
+      "yep",
+      "2",
+      "on",
+      "1.0",
+    ];
+    for (const raw of matrix) {
+      const env = raw === undefined ? {} : { MUZZLE_ENROLL_ALLOW_HTTP: raw };
+      const hub = loadConfig({}, env).enrollAllowHttp;
+      const exclave = parseEnrollAllowHttp(raw);
+      expect(hub, `Hub vs exclave for ${JSON.stringify(raw)}`).toBe(exclave);
+    }
+  });
+});

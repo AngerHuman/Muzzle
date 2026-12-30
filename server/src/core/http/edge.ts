@@ -1,6 +1,14 @@
 import { isIP } from "node:net";
 import { currentContext } from "../context";
 
+// 0.10.12 (DRY-04/SSOT-03): the loopback predicate is owned by
+// @muzzle/protocol/network — one rule for the Hub, the clients and the
+// browser. Re-exported here so existing importers keep their import site.
+// Note the shared rule matches the full 127.0.0.0/8 dotted-quad form (the old
+// local copy accepted any "127." prefix) and also recognizes *.localhost and
+// the expanded IPv6 loopback, matching the outbound HTTP policy.
+export { isLoopbackHost } from "@muzzle/protocol/network";
+
 /**
  * The per-request edge context: one consistent answer for "who is the
  * client", "is this hop TLS" and "which host did the client address", shared
@@ -170,13 +178,6 @@ export function isValidIpOrCidr(value: string): boolean {
   const bits = Number(value.slice(slash + 1));
   const totalBits = isIP(address) === 4 ? 32 : 128;
   return Number.isInteger(bits) && bits >= 0 && bits <= totalBits;
-}
-
-/** True for loopback bind hosts (127.0.0.0/8, ::1, localhost). */
-export function isLoopbackHost(host: string): boolean {
-  const trimmed = host.trim().toLowerCase();
-  if (trimmed === "localhost" || trimmed === "::1" || trimmed === "[::1]") return true;
-  return trimmed.startsWith("127.");
 }
 
 function firstForwardedValue(header: string | null): string | undefined {

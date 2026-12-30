@@ -10,14 +10,14 @@
  * All parsing goes through @muzzle/validator DTOs (AGENTS.md): no handwritten
  * typeof/trim/Number.is* checks on structured input.
  */
+
 import { EGRESS_READY_POOL_CAP } from "@muzzle/protocol/egress-policy";
+import { isProductionNodeEnv, parseFlagEnv } from "@muzzle/protocol/env";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import {
   CoerceNumber,
   IsBlankAsAbsent,
-  IsIn,
   IsInt,
-  IsOptional,
   IsString,
   Max,
   Min,
@@ -61,34 +61,6 @@ class ReadyTimeoutEnvDto extends Validator {
   value?: number;
 }
 
-class AllowPrivateEnvDto extends Validator {
-  // TC39 decorators apply bottom-up: @IsString (bottom) runs first, then
-  // @Trim, then @IsBlankAsAbsent, then @IsIn — the same order as the numeric
-  // DTOs above. @IsString stays below the transforms so the type check runs
-  // first and a non-string value fails validation instead of throwing.
-  @IsIn(["0", "1"])
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  value?: string;
-}
-
-/** NODE_ENV value; only the exact string "production" is the production signal. */
-class NodeEnvDto extends Validator {
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
-/** The explicit dev/test harness allowance flag (MUZZLE_ALLOW_INSECURE_KNOBS). */
-class HarnessAllowanceEnvDto extends Validator {
-  @IsIn(["0", "1"])
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  value?: string;
-}
-
 export interface EgressEnvOptions {
   poolSize: number;
   readyTimeoutMs: number;
@@ -113,17 +85,17 @@ export interface EgressEnvOptions {
 export function egressOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): EgressEnvOptions {
   const pool = PoolSizeEnvDto.validate({ value: env.MUZZLE_EGRESS_POOL_SIZE });
   const ready = ReadyTimeoutEnvDto.validate({ value: env.MUZZLE_EGRESS_READY_TIMEOUT_MS });
-  const priv = AllowPrivateEnvDto.validate({ value: env.MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS });
-  const allowPrivateTargets = priv.ok && priv.value.value === "1";
-  const nodeEnv = NodeEnvDto.validate({ value: env.NODE_ENV });
-  const allowance = HarnessAllowanceEnvDto.validate({
-    value: env[INSECURE_KNOB_ALLOWANCE_ENV],
-  });
+  // 0.10.12 (DRY-06): the flag and NODE_ENV contracts are the shared
+  // @muzzle/protocol/env parsers — one rule across the Hub, the navigator and
+  // this client. The shared flag is deliberately STRICTER than the old local
+  // copies (no trim): a padded value now reads as unset, the fail-closed
+  // direction for these security knobs.
+  const allowPrivateTargets = parseFlagEnv(env.MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS);
   const refusal = insecureKnobRefusal({
     knob: "MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS",
     enabled: allowPrivateTargets,
-    production: nodeEnv.ok && nodeEnv.value.value === "production",
-    allowance: allowance.ok && allowance.value.value === "1",
+    production: isProductionNodeEnv(env.NODE_ENV),
+    allowance: parseFlagEnv(env[INSECURE_KNOB_ALLOWANCE_ENV]),
   });
   if (refusal !== null) {
     throw new Error(refusal);
