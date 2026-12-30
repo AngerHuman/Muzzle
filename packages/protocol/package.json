@@ -10,6 +10,7 @@
     "./wire-shapes": "./src/wire-shapes.ts",
     "./admin": "./src/admin.ts",
     "./sudo": "./src/sudo.ts",
+    "./sudo-dto": "./src/sudo-dto.ts",
     "./secrets": "./src/secrets.ts",
     "./execd": "./src/execd.ts",
     "./execd-signing": "./src/execd-signing.ts",

@@ -13,6 +13,7 @@ import {
   parseExecdRequest,
 } from "@muzzle/protocol/execd";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
+import { SudoGrantEnvelopeDto } from "@muzzle/protocol/sudo-dto";
 import {
   IsArrayOf,
   IsOptional,
@@ -127,26 +128,16 @@ class PrepareParamsDto extends Validator {
 }
 
 const GRANT_ENVELOPE_MESSAGE = "`grant` must be an envelope object.";
-const GRANT_CARRY_MESSAGE = "`grant` must carry payloadB64 and sigB64.";
 
 /**
- * The grant envelope as a nested DTO; both fields carry the exact pre-refactor
- * refusal message. Nested validation rebuilds the envelope from the two
- * declared fields and rejects unknown keys (SSOT P0 F02).
+ * The grant envelope nested DTO is the shared @muzzle/protocol/sudo-dto
+ * SudoGrantEnvelopeDto (0.10.12 DRY-01) — both fields carry the exact
+ * pre-refactor refusal message, and nested validation rebuilds the envelope
+ * from the two declared fields and rejects unknown keys (SSOT P0 F02).
  */
-class GrantEnvelopeDto extends Validator {
-  @IsString({ message: GRANT_CARRY_MESSAGE })
-  payloadB64: string;
-
-  @IsString({ message: GRANT_CARRY_MESSAGE })
-  sigB64: string;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
 class ExecParamsDto extends Validator {
   @ValidateNested({ message: GRANT_ENVELOPE_MESSAGE })
-  @Type(() => GrantEnvelopeDto)
+  @Type(() => SudoGrantEnvelopeDto)
   grant: SudoGrantEnvelope;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;

@@ -19,7 +19,11 @@ import {
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
-import { BASE64URL_RE } from "@muzzle/protocol/wire-shapes";
+import {
+  decodeGrantPayload,
+  isWellFormedGrantEnvelope,
+  SudoGrantPayloadDto,
+} from "@muzzle/protocol/sudo-dto";
 import type { ServerConfig } from "../../core/config";
 
 /**
@@ -231,35 +235,29 @@ function resolveDefaultPair(dbPath: string, requestedAlg: SudoGrantAlg): SudoKey
 /**
  * Verifies one grant envelope against a list of public keys (active + staged).
  * Returns the decoded payload or `null` — every failure mode (non-base64url
- * characters, an oversize envelope, bad JSON, `v !== 1`, unknown kid, alg
- * mismatch, bad signature) is the same answer: the exclave must not run the
- * command. Exported for the unit and contract tests; a future `clients/execd/`
- * mirrors it verbatim.
+ * characters, an oversize envelope, bad JSON, an invalid claim shape, unknown
+ * kid, alg mismatch, bad signature) is the same answer: the exclave must not
+ * run the command. Exported for the unit and contract tests.
+ *
+ * 0.10.12 (DRY-01): the envelope hardening, payload decode and claim schema
+ * are the shared @muzzle/protocol/sudo-dto contracts — the same ones
+ * clients/execd/src/verify.ts applies — instead of handwritten checks and a
+ * cast. The Hub previously checked only `v`, the kid and the algorithm before
+ * casting; the full payload DTO now validates every claim field, so the Hub
+ * and the executor reject the same malformed payloads.
  */
 export function verifyGrantSignature(
   envelope: SudoGrantEnvelope,
   keys: SudoPublicKeyInfo[],
 ): SudoGrantPayload | null {
   try {
+    if (!isWellFormedGrantEnvelope(envelope)) return null;
     const { payloadB64, sigB64 } = envelope;
-    // Wire hardening before any decoding: `Buffer.from(..., "base64url")`
-    // drops characters outside the alphabet silently and `"ascii"` truncates
-    // high bits, so both halves are only trusted once they are strict
-    // base64url within the size cap.
-    if (
-      typeof payloadB64 !== "string" ||
-      typeof sigB64 !== "string" ||
-      !BASE64URL_RE.test(payloadB64) ||
-      !BASE64URL_RE.test(sigB64) ||
-      Buffer.byteLength(payloadB64, "ascii") + Buffer.byteLength(sigB64, "ascii") >
-        MAX_GRANT_ENVELOPE_BYTES
-    ) {
-      return null;
-    }
-    const payload = JSON.parse(
-      Buffer.from(payloadB64, "base64url").toString("utf8"),
-    ) as SudoGrantPayload;
-    if (payload.v !== 1) return null;
+    const decoded = decodeGrantPayload(payloadB64);
+    if (decoded === null) return null;
+    const parsed = SudoGrantPayloadDto.validate(decoded);
+    if (!parsed.ok) return null;
+    const payload: SudoGrantPayload = parsed.value;
     const key = keys.find((candidate) => candidate.kid === payload.kid);
     if (key === undefined || payload.alg !== key.alg) return null;
     // The signature covers the envelope's payloadB64 verbatim: re-serialising

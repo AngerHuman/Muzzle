@@ -13,6 +13,12 @@ import {
 } from "@muzzle/protocol";
 import { HOST_ID_RE } from "@muzzle/protocol/host-state";
 import {
+  clampSudoTimeoutMs,
+  isBareCommandName,
+  isSudoExecPath,
+  SUDO_ARGS_LIMITS,
+} from "@muzzle/protocol/sudo-dto";
+import {
   type ArrayOfOptions,
   CoerceNumber,
   Custom,
@@ -65,8 +71,6 @@ const {
   maxReasonLength: MAX_REASON_LENGTH,
   maxRequestIdLength: MAX_REQUEST_ID_LENGTH,
   maxHostIdLength: MAX_HOST_ID_LENGTH,
-  minTimeoutMs: MIN_TIMEOUT_MS,
-  maxTimeoutMs: MAX_TIMEOUT_MS,
 } = SUDO_REQUEST_LIMITS;
 
 /**
@@ -77,8 +81,6 @@ const {
 export const DEFAULT_REQUESTS_LIMIT = 200;
 export const MAX_REQUESTS_LIMIT = 200;
 
-/** Unicode control category: NUL/C0, DEL and C1 never ride an argv path. */
-const CONTROL_CHAR_RE = /\p{Cc}/u;
 const MAX_SIGNAL_LENGTH = 64;
 
 // --- messages (the 422 bodies and op error texts the tests assert) ------------
@@ -108,32 +110,21 @@ const POLICY_MESSAGE = `policy must be one of: ${SUDO_POLICIES.join(", ")}.`;
 const KILL_MESSAGE = "killInFlight must be a boolean.";
 
 // --- custom predicates ----------------------------------------------------------
-
-/** `command` is a bare binary name; the path lives in `execPath`, the gate matches on the name. */
-function isBareName(value: unknown): boolean {
-  return typeof value === "string" && !value.includes("/");
-}
-
-/** `execPath` adds the control-char ban on top of the absolute-path shape. */
-function isExecPath(value: unknown): boolean {
-  return isAbsolutePath(value) && !CONTROL_CHAR_RE.test(value);
-}
-
-/** `timeoutMs` is clamped into range, never rejected (wire contract). */
-function clampTimeoutMs(value: unknown): unknown {
-  return typeof value === "number" && Number.isInteger(value)
-    ? Math.min(Math.max(value, MIN_TIMEOUT_MS), MAX_TIMEOUT_MS)
-    : value;
-}
+//
+// 0.10.12 (DRY-15): the predicates and limits below are the shared
+// @muzzle/protocol/sudo-dto contracts — the same rules the executor and the
+// MCP client enforce — so the Hub cannot drift from them. The messages stay
+// here (they are the 422 bodies the tests assert). Note the shared
+// isBareCommandName is stricter than the old local isBareName: ".", ".." and
+// NUL-containing command names are now refused here too (fail-closed), matching
+// what the executor already enforced.
 
 const ARGS_SCOPE: ArrayOfOptions = {
   message: ARGS_MESSAGE,
-  maxSize: MAX_ARGS,
+  ...SUDO_ARGS_LIMITS,
   maxSizeMessage: ARGS_MESSAGE,
   itemMessage: ARGS_MESSAGE,
-  itemMaxLength: MAX_ARG_LENGTH,
   itemMaxLengthMessage: ARGS_MESSAGE,
-  itemNoNul: true,
   itemNoNulMessage: ARGS_MESSAGE,
 };
 
@@ -163,13 +154,13 @@ function parseSudoDto<T>(Dto: ValidatorClass<T>, raw: unknown): T {
 
 /** The `sudo.request` op params; `requestId` doubles as the idempotency key. */
 class SudoRequestParamsDto extends Validator {
-  @Custom(isBareName, COMMAND_MESSAGE)
+  @Custom(isBareCommandName, COMMAND_MESSAGE)
   @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MESSAGE)
   @IsNotEmpty(COMMAND_MESSAGE)
   @IsString(COMMAND_MESSAGE)
   command: string;
 
-  @Custom(isExecPath, EXEC_PATH_MESSAGE)
+  @Custom(isSudoExecPath, EXEC_PATH_MESSAGE)
   @MaxLength(MAX_EXEC_PATH_LENGTH, EXEC_PATH_MESSAGE)
   @IsString(EXEC_PATH_MESSAGE)
   execPath: string;
@@ -203,7 +194,7 @@ class SudoRequestParamsDto extends Validator {
   reason: string;
 
   // Clamped after the integer check, so a present-but-huge value is capped.
-  @Transform(clampTimeoutMs)
+  @Transform(clampSudoTimeoutMs)
   @IsInt(TIMEOUT_MESSAGE)
   @IsOptional()
   timeoutMs?: number;

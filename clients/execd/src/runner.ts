@@ -18,6 +18,7 @@ import {
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
+import { isBareCommandName, SUDO_ARGS_LIMITS } from "@muzzle/protocol/sudo-dto";
 import {
   type CompileOptions,
   Custom,
@@ -558,16 +559,6 @@ export interface ExecutorSeams {
   shutdownBoundMs?: number;
 }
 
-function isBareCommandName(value: unknown): boolean {
-  return (
-    typeof value === "string" &&
-    !value.includes("/") &&
-    !value.includes("\0") &&
-    value !== "." &&
-    value !== ".."
-  );
-}
-
 const COMMAND_MESSAGE = "`command` must be a bare command name.";
 const CWD_LENGTH_MESSAGE = `\`cwd\` must be at most ${SUDO_REQUEST_LIMITS.maxCwdLength} characters.`;
 const ARG_ITEM_MESSAGE = `Every arg must be a NUL-free string of at most ${SUDO_REQUEST_LIMITS.maxArgLength} chars.`;
@@ -606,11 +597,11 @@ class PrepareArgsDto extends Validator {
   @IsArrayOf("string", {
     message: ARGS_SHAPE_MESSAGE,
     itemMessage: ARG_ITEM_MESSAGE,
-    maxSize: SUDO_REQUEST_LIMITS.maxArgs,
+    // 0.10.12 (DRY-15): the limits are the shared @muzzle/protocol/sudo-dto
+    // contract; the messages stay here (pinned by the parity tests).
+    ...SUDO_ARGS_LIMITS,
     maxSizeMessage: ARGS_COUNT_MESSAGE,
-    itemMaxLength: SUDO_REQUEST_LIMITS.maxArgLength,
     itemMaxLengthMessage: ARG_ITEM_MESSAGE,
-    itemNoNul: true,
     itemNoNulMessage: ARG_ITEM_MESSAGE,
   })
   @IsOptional()

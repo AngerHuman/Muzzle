@@ -1,32 +1,17 @@
 import { verify as cryptoVerify } from "node:crypto";
 import type { ExecdErrorCode } from "@muzzle/protocol/execd";
-import { EXECD_MAX_GRANT_ENVELOPE_BYTES } from "@muzzle/protocol/execd";
 import type { HostState } from "@muzzle/protocol/host-state";
 import {
-  SUDO_GRANT_ALGS,
   SUDO_GRANT_DOMAIN_PREFIX,
-  SUDO_REQUEST_LIMITS,
   type SudoGrantAlg,
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
-import { SHA256_HEX_RE } from "@muzzle/protocol/update";
-import { BASE64URL_RE } from "@muzzle/protocol/wire-shapes";
 import {
-  Custom,
-  IsArrayOf,
-  IsIn,
-  IsInt,
-  IsString,
-  isAbsolutePath,
-  Matches,
-  Max,
-  MaxLength,
-  Min,
-  MinLength,
-  STRICT_VALIDATE_OPTIONS,
-  Validator,
-} from "@muzzle/validator";
+  decodeGrantPayload,
+  isWellFormedGrantEnvelope,
+  SudoGrantPayloadDto,
+} from "@muzzle/protocol/sudo-dto";
 import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
 
 /**
@@ -49,15 +34,6 @@ import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
  * message/details still distinguish the failure modes (unknown kid vs
  * algorithm drift vs bad signature) without widening the code vocabulary.
  */
-
-/**
- * The jti is interpolated into the systemd scope unit name
- * (`muzzle-exec-<jti>` in `runner.ts`): only the unit-safe alphabet survives
- * — a space, `/`, `.` or `@` would break the unit name or collide with
- * systemd's own naming, so the shape is rejected here, at the trust boundary
- * (F10), rather than discovered by `systemd-run` at spawn time.
- */
-const JTI_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export type VerifyGrantOutcome =
   | { ok: true; payload: SudoGrantPayload }
@@ -86,108 +62,6 @@ function refuse(
 }
 
 /**
- * The decoded grant claim as one DTO (AGENTS.md: grant payloads are validated
- * through `@muzzle/validator`, never handwritten checks). Lengths come from the
- * shared `SUDO_REQUEST_LIMITS`, so the executor and the Hub reject the same
- * shapes. There is no `profile` field to check: v2 dropped it from the contract.
- */
-class SudoGrantPayloadDto extends Validator {
-  @IsIn([1])
-  v: 1;
-
-  @MaxLength(64)
-  @MinLength(1)
-  @IsString()
-  kid: string;
-
-  @IsIn(SUDO_GRANT_ALGS)
-  @IsString()
-  alg: SudoGrantAlg;
-
-  @Matches(JTI_RE)
-  @IsString()
-  jti: string;
-
-  @MaxLength(SUDO_REQUEST_LIMITS.maxRequestIdLength)
-  @MinLength(1)
-  @IsString()
-  requestId: string;
-
-  @MaxLength(128)
-  @MinLength(1)
-  @IsString()
-  exclaveId: string;
-
-  @MaxLength(SUDO_REQUEST_LIMITS.maxHostIdLength)
-  @MinLength(1)
-  @IsString()
-  hostId: string;
-
-  @Min(1)
-  @IsInt()
-  callerUid: number;
-
-  @Custom(isAbsolutePath)
-  @MaxLength(SUDO_REQUEST_LIMITS.maxExecPathLength)
-  @MinLength(1)
-  @IsString()
-  execPath: string;
-
-  @Matches(SHA256_HEX_RE)
-  @IsString()
-  binarySha256: string;
-
-  @IsArrayOf("string", {
-    maxSize: SUDO_REQUEST_LIMITS.maxArgs,
-    itemMaxLength: SUDO_REQUEST_LIMITS.maxArgLength,
-    itemNoNul: true,
-  })
-  argv: string[];
-
-  @Custom(isAbsolutePath)
-  @MaxLength(SUDO_REQUEST_LIMITS.maxCwdLength)
-  @MinLength(1)
-  @IsString()
-  cwd: string;
-
-  @Min(0)
-  @IsInt()
-  runAsUid: number;
-
-  @Min(0)
-  @IsInt()
-  runAsGid: number;
-
-  @Max(SUDO_REQUEST_LIMITS.maxTimeoutMs)
-  @Min(SUDO_REQUEST_LIMITS.minTimeoutMs)
-  @IsInt()
-  timeoutMs: number;
-
-  @Max(SUDO_REQUEST_LIMITS.maxOutputBytes)
-  @Min(1024)
-  @IsInt()
-  maxOutputBytes: number;
-
-  @Min(0)
-  @IsInt()
-  iat: number;
-
-  @Min(0)
-  @IsInt()
-  exp: number;
-
-  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
-}
-
-/**
- * Structural validation of the decoded claim. Lengths come from the shared
- * `SUDO_REQUEST_LIMITS`, so the executor and the Hub reject the same shapes.
- */
-function isGrantPayload(value: unknown): value is SudoGrantPayload {
-  return SudoGrantPayloadDto.validate(value).ok;
-}
-
-/**
  * Verifies one envelope end to end. The caller must still claim the `jti`
  * atomically before spawning, and still re-check the binary: this function
  * proves *who may run what claim*, `runner.ts` proves the file is what the
@@ -195,31 +69,24 @@ function isGrantPayload(value: unknown): value is SudoGrantPayload {
  */
 export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
   const { envelope } = input;
-  const payloadB64 = envelope?.payloadB64;
-  const sigB64 = envelope?.sigB64;
 
   // 1. Envelope hardening: decode only after the alphabet and size are known.
-  if (
-    typeof payloadB64 !== "string" ||
-    typeof sigB64 !== "string" ||
-    !BASE64URL_RE.test(payloadB64) ||
-    !BASE64URL_RE.test(sigB64) ||
-    Buffer.byteLength(payloadB64, "ascii") + Buffer.byteLength(sigB64, "ascii") >
-      EXECD_MAX_GRANT_ENVELOPE_BYTES
-  ) {
+  // The rule is the shared @muzzle/protocol/sudo-dto helper (0.10.12 DRY-01),
+  // the same one the Hub's verifyGrantSignature applies.
+  if (!isWellFormedGrantEnvelope(envelope)) {
     return refuse("grant_invalid_signature", "Malformed grant envelope.");
   }
+  const { payloadB64, sigB64 } = envelope;
 
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-  } catch {
+  const decoded = decodeGrantPayload(payloadB64);
+  if (decoded === null) {
     return refuse("grant_invalid_signature", "Grant payload is not JSON.");
   }
-  if (!isGrantPayload(decoded)) {
+  const parsed = SudoGrantPayloadDto.validate(decoded);
+  if (!parsed.ok) {
     return refuse("grant_invalid_signature", "Grant payload has an invalid shape.");
   }
-  const payload: SudoGrantPayload = decoded;
+  const payload: SudoGrantPayload = parsed.value;
 
   // 2. Signature over the envelope's payloadB64 verbatim — re-serialising the
   // claim could shift bytes and would prove nothing. The failure modes keep
