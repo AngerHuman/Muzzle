@@ -248,7 +248,7 @@ describe("console approvals browser smoke (production bundle, isolated Hub)", ()
       const row = page.locator("tbody tr", { hasText: SECRET_KEY });
       await row.waitFor({ state: "visible", timeout: PAGE_TIMEOUT_MS });
       const text = await row.textContent();
-      expect(text).toContain("Secret plain");
+      expect(text).toContain("Secret read");
       expect(text).toContain(built.name);
       expect(text).toContain("waiting_human");
       // A live m:ss countdown, not a raw ISO timestamp.

@@ -6,8 +6,9 @@ import { type Column, DataTable } from "../components/DataTable";
 import { Panel, PanelHead } from "../components/Panel";
 import type { Notify } from "../components/Toast";
 import { EmptyState, InlineError, PageHeader } from "../components/Ui";
-import { clipPreview } from "../format";
+import { clipPreview, formatDateTime } from "../format";
 import { useAdminLive } from "../shared/admin-live";
+import { approvalKindBadgeClass, approvalKindInfo } from "../shared/approval-kind";
 import {
   isFailedMaterialization,
   operationStatusLabel,
@@ -17,14 +18,6 @@ import { type AdminOperationProjection, isAdminOperationProjection } from "../sh
 
 /** The queue views; Pending is the default tab. */
 type Tab = "pending" | "history";
-
-/** Console labels per operation kind (unknown kinds render their wire name). */
-const KIND_LABELS: Record<string, string> = {
-  "sudo.exec": "Sudo",
-  "secret.plain": "Secret plain",
-  "secret.inject": "Secret inject",
-  "secret.browser": "Secret browser",
-};
 
 /** The live countdown to `expiresAt` as `m:ss`; past due reads "expired". */
 function countdownText(expiresAt: string | null, now: number): string {
@@ -36,6 +29,23 @@ function countdownText(expiresAt: string | null, now: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+/** The expiry cell: live countdown while pending, absolute local time in History. */
+function expiresCell(operation: AdminOperationProjection, now: number) {
+  if (operation.expiresAt === null) return "—";
+  if (operation.status === "waiting_human") {
+    return (
+      <time dateTime={operation.expiresAt} title={formatDateTime(operation.expiresAt)}>
+        {countdownText(operation.expiresAt, now)}
+      </time>
+    );
+  }
+  return (
+    <time dateTime={operation.expiresAt} title={operation.expiresAt}>
+      {formatDateTime(operation.expiresAt)}
+    </time>
+  );
 }
 
 /**
@@ -277,7 +287,9 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
         key: "kind",
         header: "Kind",
         render: (operation) => (
-          <span className="type-badge">{KIND_LABELS[operation.kind] ?? operation.kind}</span>
+          <span className={approvalKindBadgeClass(operation.kind)} title={operation.kind}>
+            {approvalKindInfo(operation.kind).label}
+          </span>
         ),
       },
       {
@@ -293,11 +305,13 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
         ),
       },
       {
-        key: "countdown",
-        header: "Expires in",
-        headerTitle: "Live countdown to the operation's expiry",
-        render: (operation) =>
-          operation.status === "waiting_human" ? countdownText(operation.expiresAt, now) : "—",
+        key: "expires",
+        header: tab === "pending" ? "Expires in" : "Expires at",
+        headerTitle:
+          tab === "pending"
+            ? "Live countdown to the operation's expiry"
+            : "Local time when the request expired or its claim window closes",
+        render: (operation) => expiresCell(operation, now),
       },
       {
         key: "status",
@@ -338,7 +352,7 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
         ),
       },
     ],
-    [names, now],
+    [names, now, tab],
   );
 
   const selected = useMemo(
@@ -391,7 +405,7 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
           onClick={() => setTab("pending")}
         >
           Pending
-          <span>{pending.length}</span>
+          <span title="Loaded rows">{pending.length}</span>
         </button>
         <button
           type="button"
@@ -400,7 +414,7 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
           onClick={() => setTab("history")}
         >
           History
-          <span>{history.length}</span>
+          <span title="Loaded rows">{history.length}</span>
         </button>
       </fieldset>
 
@@ -413,7 +427,7 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
       <Panel>
         <PanelHead
           title={tab === "pending" ? "Pending queue" : "Decision history"}
-          count={all === null ? "—" : String(shown.length)}
+          count={all === null ? "—" : `${shown.length} loaded`}
           toolbar
         />
 

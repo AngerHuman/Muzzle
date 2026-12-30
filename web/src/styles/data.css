@@ -115,6 +115,10 @@
   background: var(--row-hover);
 }
 
+.data-table tbody tr.is-activatable {
+  cursor: pointer;
+}
+
 .data-table tbody tr.is-revoked .exclave-cell__name {
   color: var(--muted);
 }

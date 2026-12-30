@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
   apiErrorMessage,
   apiErrorStatus,
@@ -6,6 +6,8 @@ import {
   getApproval,
   listSudoRequests,
 } from "../api";
+import { formatDateTime } from "../format";
+import { approvalKindBadgeClass, approvalKindInfo } from "../shared/approval-kind";
 import {
   isFailedMaterialization,
   operationStatusLabel,
@@ -51,6 +53,65 @@ function detailText(value: unknown): string {
   if (Array.isArray(value)) return value.map(detailText).join(", ");
   if (value === null || value === undefined) return "—";
   return JSON.stringify(value);
+}
+
+/** One non-empty string detail, or null when the key is absent or malformed. */
+function detailString(snapshot: OperationSnapshot, key: string): string | null {
+  const value = snapshot.details?.[key];
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+/**
+ * The dialog title built from the structured kind + sanitized details, with
+ * the secret key (or sudo command) in monospace `<code>` where available.
+ * Unknown kinds and rows without the expected detail fall back to the stored
+ * summary, so the title is never blank.
+ */
+function approvalTitle(snapshot: OperationSnapshot): ReactNode {
+  switch (snapshot.kind) {
+    case "sudo.exec": {
+      const command = detailString(snapshot, "command");
+      return command === null ? (
+        snapshot.summary
+      ) : (
+        <>
+          Sudo: <code>{command}</code>
+        </>
+      );
+    }
+    case "secret.plain": {
+      const key = detailString(snapshot, "key");
+      return key === null ? (
+        snapshot.summary
+      ) : (
+        <>
+          Plain read of secret <code>{key}</code>
+        </>
+      );
+    }
+    case "secret.inject": {
+      const key = detailString(snapshot, "key");
+      return key === null ? (
+        snapshot.summary
+      ) : (
+        <>
+          Inject of secret <code>{key}</code>
+        </>
+      );
+    }
+    case "secret.browser": {
+      const key = detailString(snapshot, "secretKey");
+      return key === null ? (
+        snapshot.summary
+      ) : (
+        <>
+          Browser fill of secret <code>{key}</code>
+        </>
+      );
+    }
+    default:
+      return snapshot.summary;
+  }
 }
 
 /**
@@ -278,6 +339,7 @@ export function ApprovalDetailDialog({
   const open = operationId !== null;
   const decidable = snapshot !== null && snapshot.status === "waiting_human";
   const rows = snapshot !== null ? detailRows(snapshot, sudoRecord) : [];
+  const kind = snapshot !== null ? approvalKindInfo(snapshot.kind) : null;
 
   /**
    * The note textarea mounts only once the snapshot arrives, so DialogShell's
@@ -294,8 +356,9 @@ export function ApprovalDetailDialog({
     <DialogShell
       open={open}
       eyebrow="Approval request"
-      title={snapshot?.summary ?? "Approval request"}
+      title={snapshot !== null ? approvalTitle(snapshot) : "Approval request"}
       titleId="approval-detail-title"
+      className="dialog--approval"
       onClose={onClose}
       blocked={deciding !== null}
       error={error}
@@ -328,12 +391,19 @@ export function ApprovalDetailDialog({
         </div>
       }
     >
-      {loading && snapshot === null ? <p className="field__hint">Loading operation…</p> : null}
+      {loading && snapshot === null ? <p className="dialog__note">Loading operation…</p> : null}
 
       {snapshot !== null ? (
         <>
           <div className="detail-meta">
-            <MetaItem label="Kind">{snapshot.kind}</MetaItem>
+            <MetaItem label="Kind">
+              <span className="approval-kind">
+                <span className={approvalKindBadgeClass(snapshot.kind)} title={snapshot.kind}>
+                  {kind?.label ?? snapshot.kind}
+                </span>
+                <span className="mono-muted approval-kind__wire">{snapshot.kind}</span>
+              </span>
+            </MetaItem>
             <MetaItem label="Status">
               <span
                 className={`status-pill status-pill--${operationStatusTone(snapshot.status, snapshot.errorCode)}`}
@@ -347,7 +417,11 @@ export function ApprovalDetailDialog({
               <span className="mono-muted">{snapshot.operationId}</span>
             </MetaItem>
             {snapshot.expiresAt !== null ? (
-              <MetaItem label="Expires">{snapshot.expiresAt}</MetaItem>
+              <MetaItem label="Expires">
+                <time dateTime={snapshot.expiresAt} title={snapshot.expiresAt}>
+                  {formatDateTime(snapshot.expiresAt)}
+                </time>
+              </MetaItem>
             ) : null}
             {snapshot.decisionActor !== undefined ? (
               <MetaItem label="Decided by">{snapshot.decisionActor}</MetaItem>
@@ -363,8 +437,10 @@ export function ApprovalDetailDialog({
             ) : null}
           </div>
 
+          {kind?.description ? <p className="dialog__note">{kind.description}</p> : null}
+
           {snapshot.status === "expired" ? (
-            <p className="field__hint">
+            <p className="dialog__note">
               This operation expired before the exclave claimed it — the claim window after approval
               is 60 s, and an unapproved request expires with its wait window. No grant or value was
               minted; ask the agent to send a fresh request.
@@ -372,7 +448,7 @@ export function ApprovalDetailDialog({
           ) : null}
 
           {isFailedMaterialization(snapshot.status, snapshot.errorCode) ? (
-            <p className="field__hint">
+            <p className="dialog__note">
               This operation was consumed, but its materialization failed ({snapshot.errorCode}) —
               the run never happened and no grant or value was minted. Ask the agent to send a fresh
               request.

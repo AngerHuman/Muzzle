@@ -165,9 +165,9 @@ export function buildSecretOperationSummary(req: SecretOperationRequest): string
   const raw =
     req.kind === "secret.plain"
       ? req.field !== undefined
-        ? `Plain read of secret "${req.key}" (field "${req.field}") requires approval.`
-        : `Plain read of secret "${req.key}" requires approval.`
-      : `Inject of secret "${req.key}" into ${Object.keys(req.env ?? {}).length} environment variable(s) for command "${req.command ?? ""}" requires approval.`;
+        ? `Plain read of secret "${req.key}" (field "${req.field}") requires approval`
+        : `Plain read of secret "${req.key}" requires approval`
+      : `Inject of secret "${req.key}" into ${Object.keys(req.env ?? {}).length} environment variable(s) for command "${req.command ?? ""}" requires approval`;
   return raw.slice(0, OPERATION_LIMITS.maxSummaryLength);
 }
 
