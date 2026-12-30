@@ -256,21 +256,32 @@ function signEnvelope(
   return { payloadB64, sigB64: signature.toString("base64url") };
 }
 
-/** A grant claim with every field the payload contract carries, fuzzed. */
+/**
+ * A grant claim with every field the payload contract carries, fuzzed.
+ *
+ * 0.10.12 (DRY-01): the Hub's verifyGrantSignature now validates the full
+ * shared @muzzle/protocol/sudo-dto payload schema (it previously checked only
+ * `v`/kid/alg before casting), so the fuzzed claims must CONFORM to that
+ * contract — the property under test here is signature/tamper evidence, not
+ * shape leniency. Schema-invalid claims are covered deterministically below.
+ */
+const arbUnitSafeName = fc.stringMatching(/^[A-Za-z0-9_-]{1,32}$/);
+const arbAbsolutePath = arbUnitSafeName.map((segment) => `/${segment}`);
+
 function arbPayload(kid: string) {
   return fc.record({
     v: fc.constant(1),
     kid: fc.constant(kid),
     alg: fc.constant("ed25519"),
-    jti: fc.string({ minLength: 1, maxLength: 32 }),
+    jti: arbUnitSafeName,
     requestId: fc.string({ minLength: 1, maxLength: 32 }),
     exclaveId: fc.string({ minLength: 1, maxLength: 16 }),
     hostId: fc.string({ minLength: 8, maxLength: 16 }),
     callerUid: fc.integer({ min: 1, max: 65535 }),
-    execPath: fc.string({ minLength: 1, maxLength: 32 }),
+    execPath: arbAbsolutePath,
     binarySha256: fc.stringMatching(/^[0-9a-f]{64}$/),
     argv: fc.array(fc.string({ maxLength: 8 }), { maxLength: 4 }),
-    cwd: fc.string({ minLength: 1, maxLength: 16 }),
+    cwd: arbAbsolutePath,
     runAsUid: fc.integer({ min: 0, max: 65535 }),
     runAsGid: fc.integer({ min: 0, max: 65535 }),
     timeoutMs: fc.integer({ min: 1000, max: 600000 }),
@@ -489,5 +500,34 @@ describe("property: verifyGrantSignature", () => {
       ),
       { numRuns: 150 },
     );
+  });
+
+  test("validly signed claims that violate the shared payload schema are refused (DRY-01)", () => {
+    // 0.10.12: the Hub validates the full shared payload DTO, not just
+    // v/kid/alg — so a claim the executor would refuse is refused here too,
+    // even when the signature itself is genuine.
+    const key = makeEd25519Key();
+    const base = JSON.parse(JSON.stringify(fc.sample(arbPayload(key.info.kid), 1)[0])) as Record<
+      string,
+      unknown
+    >;
+    const invalidClaims: Array<[string, Record<string, unknown>]> = [
+      ["relative execPath", { ...base, execPath: "usr/bin/git" }],
+      ["execPath with a .. segment", { ...base, execPath: "/usr/../bin/git" }],
+      ["NUL in argv", { ...base, argv: ["a\0b"] }],
+      ["jti outside the unit-safe alphabet", { ...base, jti: "bad jti" }],
+      ["timeoutMs below the floor", { ...base, timeoutMs: 1 }],
+      ["timeoutMs above the ceiling", { ...base, timeoutMs: 600_001 }],
+      ["callerUid below 1", { ...base, callerUid: 0 }],
+      ["unknown claim key", { ...base, profile: "root" }],
+      [
+        "missing claim field",
+        Object.fromEntries(Object.entries(base).filter(([name]) => name !== "cwd")),
+      ],
+    ];
+    for (const [label, claim] of invalidClaims) {
+      const envelope = signEnvelope(claim, key.privateKey);
+      expect(verifyGrantSignature(envelope, [key.info]), label).toBeNull();
+    }
   });
 });

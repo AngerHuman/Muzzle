@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import type { SudoPolicy, SudoRequestListItem, SudoRequestRecord } from "@muzzle/protocol";
 import type { OperationStatus } from "@muzzle/protocol/operations";
+import { argsPreview, parseArgsJson } from "../../core/args";
+import { keysetBeforeClause } from "../../core/pagination";
 import type {
   ExclaveSudoRow,
   NewSudoExecutionRow,
@@ -427,9 +429,15 @@ export function listSudoRequestRows(
   }
   if (query.before !== undefined) {
     // Keyset pagination on (created_at, id): strictly older pairs, the id
-    // breaking ties at one shared timestamp.
-    clauses.push("(o.created_at < ? OR (o.created_at = ? AND o.id < ?))");
-    values.push(query.before.createdAt, query.before.createdAt, query.before.id);
+    // breaking ties at one shared timestamp. 0.10.12 (DRY-02): the clause is
+    // the shared core/pagination contract.
+    const { clause, values: beforeValues } = keysetBeforeClause(
+      "o.created_at",
+      "o.id",
+      query.before,
+    );
+    clauses.push(clause);
+    values.push(...beforeValues);
   }
   values.push(query.limit);
   return db
@@ -482,25 +490,9 @@ export function reconcileRevokedSudoGates(db: Database, now: string): string[] {
 
 // --- the wire projections ------------------------------------------------------------------
 
-/**
- * Decodes the `args_json` blob of one row. A corrupt blob degrades to `[]`
- * (the command/reason audit stays intact) instead of throwing, matching the
- * sudo projection in `features/exclaves`.
- */
-export function parseArgsJson(argsJson: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(argsJson);
-    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      return parsed as string[];
-    }
-  } catch {
-    // A corrupt args blob reads as empty; nothing else about the row is lost.
-  }
-  return [];
-}
-
-/** Cap for the list projection's joined-args preview: the full argv never leaves the detail read. */
-const ARGS_PREVIEW_CHARS = 200;
+// 0.10.12 (DRY-10): the decode, the preview cap and the formatter are the
+// shared core/args contract (re-exported here for the feature's importers).
+export { parseArgsJson } from "../../core/args";
 
 /**
  * The admin-wire LIST projection of one audit row: the full argv is replaced
@@ -514,7 +506,6 @@ const ARGS_PREVIEW_CHARS = 200;
  */
 export function toSudoRequestListItem(row: SudoRequestJoinRow): SudoRequestListItem {
   const args = parseArgsJson(row.args_json);
-  const joined = args.join(" ");
   return {
     id: row.id,
     exclaveId: row.exclave_id,
@@ -526,8 +517,7 @@ export function toSudoRequestListItem(row: SudoRequestJoinRow): SudoRequestListI
     execPath: row.exec_path,
     binarySha256: row.binary_sha256,
     argsCount: args.length,
-    argsPreview:
-      joined.length > ARGS_PREVIEW_CHARS ? `${joined.slice(0, ARGS_PREVIEW_CHARS)}…` : joined,
+    argsPreview: argsPreview(args),
     cwd: row.cwd,
     reason: row.reason,
     status: operationStatusToLegacy(row.operation_status, row.error_code),

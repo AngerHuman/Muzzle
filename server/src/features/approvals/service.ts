@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { AdminOperationProjection, ApprovalsListResponse } from "@muzzle/protocol/admin";
 import type { OperationSnapshot } from "@muzzle/protocol/operations";
+import { pageWithNextCursor } from "../../core/pagination";
 import {
   decideOperation,
   getOperationById,
@@ -10,7 +11,7 @@ import {
 } from "../operations";
 import { projectApprovalRow } from "./projection";
 import { listApprovalRows, listPendingApprovalRows } from "./repository";
-import { type ApprovalsQuery, encodeApprovalsCursor } from "./validation";
+import { type ApprovalsQuery } from "./validation";
 
 /**
  * The approvals domain service (0.10.0 PR 2): the admin reads of the unified
@@ -54,13 +55,14 @@ export function listApprovals(
   query: ApprovalsQuery,
 ): ApprovalsListResponse {
   const rows = listApprovalRows(deps.db, { ...query, limit: query.limit + 1 });
-  const hasMore = rows.length > query.limit;
-  const page = hasMore ? rows.slice(0, query.limit) : rows;
+  // 0.10.12 (DRY-02): the limit+1 split and next-cursor derivation are the
+  // shared core/pagination contract.
+  const { page, nextCursor } = pageWithNextCursor(rows, query.limit, (row) => ({
+    createdAt: row.created_at,
+    id: row.id,
+  }));
   const approvals = page.map(projectApprovalRow);
-  const last = hasMore ? page.at(-1) : undefined;
-  const nextBefore =
-    last === undefined ? null : encodeApprovalsCursor({ createdAt: last.created_at, id: last.id });
-  return { approvals, nextBefore };
+  return { approvals, nextBefore: nextCursor };
 }
 
 /**

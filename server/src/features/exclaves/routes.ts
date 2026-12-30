@@ -7,6 +7,7 @@ import type { ServerConfig } from "../../core/config";
 import { isSqliteConstraintError } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
+import { readBearerToken } from "../../core/http/headers";
 import { attachment, empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { policyEpoch } from "../../core/policy-epoch";
@@ -237,7 +238,7 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
           "retry-after": String(retryAfter),
         });
       }
-      const token = readBearerToken(req);
+      const token = readBearerToken(req.headers.get("authorization"));
       if (token === null) {
         return errorJson("A Bearer enrollment token is required.", 401);
       }
@@ -282,18 +283,6 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
       return empty(204);
     }),
   });
-}
-
-/**
- * The Bearer credential of a request, or null when absent/malformed.
- * Documented AGENTS.md exception: low-level wire framing (Authorization header
- * parsing), not DTO-shaped input — same category as the sudo routes' token read.
- */
-function readBearerToken(req: Request): string | null {
-  const header = req.headers.get("authorization");
-  if (header === null || !header.startsWith("Bearer ")) return null;
-  const token = header.slice("Bearer ".length).trim();
-  return token.length > 0 ? token : null;
 }
 
 /** sha256 of a file, streamed: a compiled Bun binary is tens of MiB. */

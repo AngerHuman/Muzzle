@@ -13,6 +13,12 @@ import {
 } from "@muzzle/protocol";
 import { HOST_ID_RE } from "@muzzle/protocol/host-state";
 import {
+  clampSudoTimeoutMs,
+  isBareCommandName,
+  isSudoExecPath,
+  SUDO_ARGS_LIMITS,
+} from "@muzzle/protocol/sudo-dto";
+import {
   type ArrayOfOptions,
   CoerceNumber,
   Custom,
@@ -40,6 +46,11 @@ import {
   Validator,
   type ValidatorClass,
 } from "@muzzle/validator";
+import {
+  BEFORE_CURSOR_MESSAGE,
+  decodeCursor,
+  encodeCursor as encodePageCursor,
+} from "../../core/pagination";
 import { SudoError, type SudoRequestsCursor } from "./types";
 
 /**
@@ -65,8 +76,6 @@ const {
   maxReasonLength: MAX_REASON_LENGTH,
   maxRequestIdLength: MAX_REQUEST_ID_LENGTH,
   maxHostIdLength: MAX_HOST_ID_LENGTH,
-  minTimeoutMs: MIN_TIMEOUT_MS,
-  maxTimeoutMs: MAX_TIMEOUT_MS,
 } = SUDO_REQUEST_LIMITS;
 
 /**
@@ -77,8 +86,6 @@ const {
 export const DEFAULT_REQUESTS_LIMIT = 200;
 export const MAX_REQUESTS_LIMIT = 200;
 
-/** Unicode control category: NUL/C0, DEL and C1 never ride an argv path. */
-const CONTROL_CHAR_RE = /\p{Cc}/u;
 const MAX_SIGNAL_LENGTH = 64;
 
 // --- messages (the 422 bodies and op error texts the tests assert) ------------
@@ -108,32 +115,21 @@ const POLICY_MESSAGE = `policy must be one of: ${SUDO_POLICIES.join(", ")}.`;
 const KILL_MESSAGE = "killInFlight must be a boolean.";
 
 // --- custom predicates ----------------------------------------------------------
-
-/** `command` is a bare binary name; the path lives in `execPath`, the gate matches on the name. */
-function isBareName(value: unknown): boolean {
-  return typeof value === "string" && !value.includes("/");
-}
-
-/** `execPath` adds the control-char ban on top of the absolute-path shape. */
-function isExecPath(value: unknown): boolean {
-  return isAbsolutePath(value) && !CONTROL_CHAR_RE.test(value);
-}
-
-/** `timeoutMs` is clamped into range, never rejected (wire contract). */
-function clampTimeoutMs(value: unknown): unknown {
-  return typeof value === "number" && Number.isInteger(value)
-    ? Math.min(Math.max(value, MIN_TIMEOUT_MS), MAX_TIMEOUT_MS)
-    : value;
-}
+//
+// 0.10.12 (DRY-15): the predicates and limits below are the shared
+// @muzzle/protocol/sudo-dto contracts — the same rules the executor and the
+// MCP client enforce — so the Hub cannot drift from them. The messages stay
+// here (they are the 422 bodies the tests assert). Note the shared
+// isBareCommandName is stricter than the old local isBareName: ".", ".." and
+// NUL-containing command names are now refused here too (fail-closed), matching
+// what the executor already enforced.
 
 const ARGS_SCOPE: ArrayOfOptions = {
   message: ARGS_MESSAGE,
-  maxSize: MAX_ARGS,
+  ...SUDO_ARGS_LIMITS,
   maxSizeMessage: ARGS_MESSAGE,
   itemMessage: ARGS_MESSAGE,
-  itemMaxLength: MAX_ARG_LENGTH,
   itemMaxLengthMessage: ARGS_MESSAGE,
-  itemNoNul: true,
   itemNoNulMessage: ARGS_MESSAGE,
 };
 
@@ -163,13 +159,13 @@ function parseSudoDto<T>(Dto: ValidatorClass<T>, raw: unknown): T {
 
 /** The `sudo.request` op params; `requestId` doubles as the idempotency key. */
 class SudoRequestParamsDto extends Validator {
-  @Custom(isBareName, COMMAND_MESSAGE)
+  @Custom(isBareCommandName, COMMAND_MESSAGE)
   @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MESSAGE)
   @IsNotEmpty(COMMAND_MESSAGE)
   @IsString(COMMAND_MESSAGE)
   command: string;
 
-  @Custom(isExecPath, EXEC_PATH_MESSAGE)
+  @Custom(isSudoExecPath, EXEC_PATH_MESSAGE)
   @MaxLength(MAX_EXEC_PATH_LENGTH, EXEC_PATH_MESSAGE)
   @IsString(EXEC_PATH_MESSAGE)
   execPath: string;
@@ -203,7 +199,7 @@ class SudoRequestParamsDto extends Validator {
   reason: string;
 
   // Clamped after the integer check, so a present-but-huge value is capped.
-  @Transform(clampTimeoutMs)
+  @Transform(clampSudoTimeoutMs)
   @IsInt(TIMEOUT_MESSAGE)
   @IsOptional()
   timeoutMs?: number;
@@ -359,19 +355,22 @@ export function validateSudoExecdDownloadTokenParams(
   return parseSudoDto(SudoExecdDownloadTokenParamsDto, params);
 }
 
-const BEFORE_CURSOR_MESSAGE =
-  "before must be a base64url cursor of { createdAt, id } from a previous page.";
+// --- cursor (documented exception) -------------------------------------------------
+//
+// 0.10.12 (DRY-02): the codec itself is the shared core/pagination contract
+// (byte-exact base64url + canonical-ISO round-trip, handwritten there with
+// the documented reason); this feature keeps only its error adapter.
 
 /** Encodes one page boundary as an opaque, padding-free base64url cursor. */
 export function encodeCursor(cursor: SudoRequestsCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return encodePageCursor(cursor);
 }
 
 /**
- * Decodes and validates a `before` param. Everything that is not a canonical
- * cursor — noise, non-JSON, a missing or empty `id`, a non-canonical ISO
- * `createdAt` — answers one named `bad_request`, so a broken paging loop
- * surfaces instead of silently restarting from the first page.
+ * Decodes a `before` param or lifts the named `bad_request`. Everything that
+ * is not a canonical cursor — noise, non-JSON, a missing or empty `id`, a
+ * non-canonical ISO `createdAt` — answers one named error, so a broken paging
+ * loop surfaces instead of silently restarting from the first page.
  */
 export function parseBeforeCursor(raw: string): SudoRequestsCursor {
   const cursor = decodeCursor(raw);
@@ -379,38 +378,6 @@ export function parseBeforeCursor(raw: string): SudoRequestsCursor {
     throw new SudoError("bad_request", BEFORE_CURSOR_MESSAGE, { reason: "before" });
   }
   return cursor;
-}
-
-/**
- * The cursor the raw string hides, or `undefined` for anything malformed.
- *
- * Documented exception to the AGENTS.md validator rule: this is a byte-exact
- * base64url + canonical-ISO round-trip parser, not a field-shape check — the
- * `new Date(createdAt).toISOString() === createdAt` re-encode test has no
- * decorator equivalent, so it stays handwritten with a reason.
- */
-function decodeCursor(raw: string): SudoRequestsCursor | undefined {
-  // Byte-exact canonical form first: Node's base64url decoder silently
-  // ignores `=` padding and non-alphabet bytes, so without this re-encode
-  // check a padded or noise-injected cursor would decode to a valid value
-  // and the pagination would silently continue from a non-canonical string.
-  // `encodeCursor` always emits the padding-free canonical form, so a
-  // legitimate cursor round-trips through this check unchanged.
-  if (Buffer.from(raw, "base64url").toString("base64url") !== raw) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null) return undefined;
-  const { createdAt, id } = parsed as Record<string, unknown>;
-  if (typeof createdAt !== "string" || typeof id !== "string" || id === "") return undefined;
-  // Canonical ISO or nothing: `Date.parse` also accepts loose shapes whose
-  // re-encoding would not match, and a cursor must round-trip byte-exact.
-  if (!Number.isFinite(Date.parse(createdAt))) return undefined;
-  if (new Date(createdAt).toISOString() !== createdAt) return undefined;
-  return { createdAt, id };
 }
 
 /** `GET /api/sudo/requests` query params: filters, an opaque `(created_at, id)` cursor, a page cap. */

@@ -3,6 +3,7 @@ import type { ServerConfig } from "../../core/config";
 import { clearCookie, cookieName, readCookie, serializeCookie } from "../../core/cookies";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
+import { readBearerToken } from "../../core/http/headers";
 import type { RouteContext, RouteHandler } from "../../core/http/router";
 import {
   DEFAULT_RATE_LIMIT_CONFIGS,
@@ -30,8 +31,6 @@ export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
 /** The browser's session cookie. Its value is the bearer token itself. */
 export const SESSION_COOKIE = "muzzle_session";
 
-const BEARER_PREFIX = "Bearer ";
-
 function parseBasic(header: string | null): { username: string; password: string } | undefined {
   if (!header) return undefined;
   const match = /^Basic\s+(.+)$/i.exec(header.trim());
@@ -53,10 +52,13 @@ function parseBasic(header: string | null): { username: string; password: string
   };
 }
 
+/**
+ * The bearer credential of the Authorization header. 0.10.12 (DRY-09): the
+ * parse is the shared core/http/headers readBearerToken; this adapter only
+ * maps its null to the undefined this feature's credential list expects.
+ */
 function parseBearer(header: string | null): string | undefined {
-  if (!header?.startsWith(BEARER_PREFIX)) return undefined;
-  const token = header.slice(BEARER_PREFIX.length).trim();
-  return token.length > 0 ? token : undefined;
+  return readBearerToken(header) ?? undefined;
 }
 
 /**

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { AdminOperationProjection } from "@muzzle/protocol/admin";
 import { isRecord } from "@muzzle/protocol/guards";
+import { argsPreview, parseArgsJson } from "../../core/args";
 import type { OperationRow } from "../operations";
 import { type ApprovalListRow, getSudoExecutionArgsJson } from "./repository";
 
@@ -25,9 +26,6 @@ import { type ApprovalListRow, getSudoExecutionArgsJson } from "./repository";
  * one event stays far below `ADMIN_EVENT_MAX_BYTES` (65 536) by construction.
  */
 
-/** Cap for the joined-argv preview (F63): the full argv never leaves the detail read. */
-const ARGS_PREVIEW_CHARS = 200;
-
 /**
  * Serialized-size cap of one projection's `details` (chars, UTF-8 JSON).
  * Metadata blobs the adapters write are far smaller; anything beyond this is
@@ -37,23 +35,6 @@ const DETAILS_MAX_CHARS = 4_096;
 
 /** The `secret.browser` whitelist: the only details keys that may ride the admin wire. */
 const BROWSER_DETAIL_KEYS = ["secretKey", "expectedHost", "field"] as const;
-
-/**
- * Decodes an `args_json` blob. A corrupt blob degrades to `[]` (the rest of
- * the projection stays intact) instead of throwing, matching the sudo
- * projection in `features/sudo`.
- */
-function parseArgsJson(argsJson: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(argsJson);
-    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      return parsed as string[];
-    }
-  } catch {
-    // A corrupt args blob reads as empty; nothing else about the row is lost.
-  }
-  return [];
-}
 
 /** The parsed `details_json` metadata, or undefined when absent/unreadable/not an object. */
 function parseDetailsJson(detailsJson: string): Record<string, unknown> | undefined {
@@ -87,11 +68,9 @@ function projectDetails(
     case "sudo.exec": {
       if (sudoArgsJson === null) return undefined;
       const args = parseArgsJson(sudoArgsJson);
-      const joined = args.join(" ");
       return {
         argsCount: args.length,
-        argsPreview:
-          joined.length > ARGS_PREVIEW_CHARS ? `${joined.slice(0, ARGS_PREVIEW_CHARS)}…` : joined,
+        argsPreview: argsPreview(args),
       };
     }
     case "secret.plain":

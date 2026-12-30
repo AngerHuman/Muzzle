@@ -45,6 +45,7 @@ import {
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
+import { classifyUrlScheme, type UrlSchemeVerdict } from "@muzzle/protocol/network";
 import { createCsr } from "@muzzle/protocol/x509";
 import { IsBoolean, IsString, Matches, Validator } from "@muzzle/validator";
 import { type Config, parseEnrollAllowHttp } from "../config";
@@ -97,11 +98,11 @@ class EnrollResponseDto extends Validator {
 
 /**
  * The scheme gate of the installer's `assertSudoGateHubScheme`
- * (sudo-gate/index.ts), repeated here as a local equivalent: this module must
- * not import the sudo-gate package (the agent channel and the root installer
- * stay separate), and the enrollment fetch is pinned the same way (CA anchor,
- * `redirect: "error"`), so the missing piece is the same scheme rule — https
- * only, with loopback as the explicit local dev opt-in.
+ * (sudo-gate/index.ts): the matching rule is the shared
+ * @muzzle/protocol/network classifier (0.10.12 DRY-04/SSOT-03) — this module
+ * must not import the sudo-gate package (the agent channel and the root
+ * installer stay separate), and the enrollment fetch is pinned the same way
+ * (CA anchor, `redirect: "error"`).
  *
  * 0.10.11 adds one more explicit opt-in: plain http for ANY host is allowed
  * only when `allowHttp` is true (the embedded `MUZZLE_EMBED_ENROLL_ALLOW_HTTP`
@@ -111,7 +112,7 @@ class EnrollResponseDto extends Validator {
  * disconnected after the 0.10.10 self-update. The default stays fail-closed.
  * Returns how the URL passed so the caller can warn on the opt-in path.
  */
-type EnrollHubScheme = "https" | "loopback-http" | "opt-in-http";
+type EnrollHubScheme = UrlSchemeVerdict;
 
 function assertEnrollHubScheme(url: string, allowHttp = false): EnrollHubScheme {
   let parsed: URL;
@@ -120,15 +121,8 @@ function assertEnrollHubScheme(url: string, allowHttp = false): EnrollHubScheme 
   } catch {
     throw new Error(`refusing to enroll against a hub address that is not an absolute URL: ${url}`);
   }
-  if (parsed.protocol === "https:") return "https";
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
-  const loopback =
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "::1" ||
-    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(host);
-  if (parsed.protocol === "http:" && loopback) return "loopback-http";
-  if (parsed.protocol === "http:" && allowHttp) return "opt-in-http";
+  const verdict = classifyUrlScheme(parsed, { allowHttp });
+  if (verdict !== null) return verdict;
   throw new Error(
     `refusing to enroll against ${parsed.origin}: the hub URL must be https ` +
       "(plain http is only allowed for loopback dev setups, or behind the explicit " +

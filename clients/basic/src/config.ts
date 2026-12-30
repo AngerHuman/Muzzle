@@ -1,23 +1,18 @@
 import { TRAFFIC_TAG_CAPABILITY_PREFIX, TRAFFIC_TAG_VALUES } from "@muzzle/protocol/admin";
+import { PortEnvDto, parseStrictBooleanEnv } from "@muzzle/protocol/env";
 import {
   DEFAULT_EXECD_SOCKET_PATH,
   DEFAULT_EXECD_VERSION_ALLOWED,
   EXECD_VERSION_RANGE_RE,
 } from "@muzzle/protocol/execd";
-import { DEFAULT_EXCLAVE_TCP_PORT, MAX_PORT } from "@muzzle/protocol/vocabulary";
+import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 import {
-  CoerceNumber,
   IsBlankAsAbsent,
   IsIn,
-  IsInt,
   IsNotEmpty,
-  IsOptional,
   IsString,
   Matches,
-  Max,
-  Min,
-  Transform,
   Trim,
   ValidateBy,
   type ValidationArguments,
@@ -198,17 +193,14 @@ class BaseUrlDto extends Validator {
 }
 
 /**
- * Exclave TCP port: `Number()` coercion quirks and all, then an integer in
- * 1..65535 (the shared protocol MAX_PORT) — a port above 65535 is not a
- * usable port and must never reach the dialer.
+ * Exclave TCP port: the shared @muzzle/protocol/env PortEnvDto (0.10.12
+ * DRY-06) — `Number()` coercion quirks and all, then an integer in
+ * 1..MAX_PORT; a port above 65535 is not a usable port and must never reach
+ * the dialer. `getConfig` stringifies a numeric ConfigInput before
+ * validating, so explicit number inputs keep working through the same
+ * string-env contract.
  */
-class TcpPortDto extends Validator {
-  @Max(MAX_PORT)
-  @Min(1)
-  @IsInt()
-  @CoerceNumber()
-  value: number;
-}
+const TcpPortDto = PortEnvDto;
 
 /** `undefined`, `null` or `""` mean "not set" — the same rule `@IsBlankAsAbsent` applies. */
 function isPresent(value: unknown): boolean {
@@ -253,44 +245,24 @@ class EnrollTokenDto extends Validator {
 }
 
 /**
- * Strict boolean DTO for the 0.10.11 HTTP-enrollment opt-in: only the explicit
- * keywords parse — blank reads as absent, anything else is junk the caller
- * warns about and fails closed on. A security opt-in must not let a typo read
- * as enabled. Decorator order is TC39 bottom-up (constraint on top, base
- * decorators below), mirroring the server's StrictBooleanEnvDto.
- */
-class EnrollAllowHttpDto extends Validator {
-  @IsIn(["1", "true", "yes", "0", "false", "no"], "expected a boolean (1/0, true/false, yes/no)")
-  @Transform((value: never) =>
-    typeof value === "string" ? (value as string).toLowerCase() : value,
-  )
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
-/**
  * Strict boolean parse of the HTTP-enrollment opt-in (0.10.11): the explicit
  * truthy keywords (`1`/`true`/`yes`, any case, trimmed) enable it; absent,
  * blank, an explicit falsy keyword or junk read as false — junk warns loudly.
  * Fail-closed by construction: a misconfigured flag can never silently enable
- * plaintext enrollment.
+ * plaintext enrollment. The parse is the shared @muzzle/protocol/env strict
+ * boolean contract (0.10.12 SSOT-14/DRY-06) — the same one the Hub's
+ * MUZZLE_ENROLL_ALLOW_HTTP read uses — so Hub and exclave agree on every
+ * input; only the warning text stays here.
  */
 export function parseEnrollAllowHttp(raw: string | undefined): boolean {
-  const result = EnrollAllowHttpDto.validate<{ value?: string }>({ value: raw });
-  if (result.ok) {
-    const value = result.value.value;
-    return value === "1" || value === "true" || value === "yes";
-  }
-  if (raw !== undefined && raw.trim() !== "") {
+  const { value, junk } = parseStrictBooleanEnv(raw);
+  if (junk !== null) {
     console.warn(
-      `[muzzle-exclave] HTTP-enrollment opt-in ${JSON.stringify(raw)} is not a boolean; ` +
+      `[muzzle-exclave] HTTP-enrollment opt-in ${JSON.stringify(junk)} is not a boolean; ` +
         "failing closed (plain-HTTP enrollment stays refused).",
     );
   }
-  return false;
+  return value;
 }
 
 /** Trimmed optional string: blank reads as absent, so the caller applies the default. */
@@ -341,14 +313,20 @@ export function getConfig(input: ConfigInput = {}): Config {
   if (!baseUrlResult.ok) throwFirstIssue(baseUrlResult);
   const baseUrl = baseUrlResult.value.baseUrl;
 
+  // A numeric ConfigInput is stringified so explicit number inputs and env
+  // strings go through the SAME shared port contract (0.10.12 DRY-06).
   const tcpPortResult = TcpPortDto.validate({
     value:
-      input.tcpPort ??
-      process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT ??
-      process.env.EXCLAVE_TCP_PORT ??
-      String(DEFAULT_EXCLAVE_TCP_PORT),
+      input.tcpPort != null
+        ? String(input.tcpPort)
+        : (process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT ??
+          process.env.EXCLAVE_TCP_PORT ??
+          String(DEFAULT_EXCLAVE_TCP_PORT)),
   });
-  const tcpPort = tcpPortResult.ok ? tcpPortResult.value.value : DEFAULT_EXCLAVE_TCP_PORT;
+  const tcpPort =
+    tcpPortResult.ok && tcpPortResult.value.value !== undefined
+      ? tcpPortResult.value.value
+      : DEFAULT_EXCLAVE_TCP_PORT;
 
   const clientCert =
     input.clientCert ?? process.env.MUZZLE_EMBED_CLIENT_CERT ?? process.env.CLIENT_CERT;

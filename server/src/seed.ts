@@ -75,8 +75,8 @@ export async function seedDemo(
 
   const insertSecret = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, plain, inject, browser, allowed_domains, allowed_bins, exclave_scope, created_at, updated_at)
-     VALUES (?, ?, 'text', ?, ?, ?, ?, ?, 'all', ?, ?)`,
+      (id, key, type, plain, inject, browser, require_approval, allowed_domains, allowed_bins, exclave_scope, created_at, updated_at)
+     VALUES (?, ?, 'text', ?, ?, ?, 1, ?, ?, 'all', ?, ?)`,
   );
   const insertSecretValue = db.prepare(
     `INSERT INTO secret_values (secret_id, data, presence_json, uris_json, updated_at)
@@ -103,7 +103,12 @@ export async function seedDemo(
       // 0.10.8 T22: the demo dataset predates per-exclave ACLs and exists to
       // demonstrate access, so its rows are explicitly grandfathered to scope
       // 'all' (the same value the migration stamps on legacy rows) instead of
-      // the deny-all default new secrets receive.
+      // the deny-all default new secrets receive. The fixture's mode flags are
+      // likewise explicit demo choices.
+      // 0.10.12 (SSOT-01): require_approval is written EXPLICITLY (1, the
+      // fail-closed policy default every fresh DDL/DTO default now shares) so
+      // the SQLite column default can never silently change what a seeded
+      // demo secret enforces.
       insertSecret.run(
         secret.id,
         secret.key,

@@ -122,7 +122,7 @@ const urisArray = {
   nonObjectMessage: URIS_OBJECT_MESSAGE,
 } satisfies ArrayOfOptions;
 
-class SecretUriDto {
+export class SecretUriDto extends Validator {
   @MaxBytes(MAX_URI_BYTES, URI_ENTRY_MESSAGE)
   @IsNotEmpty(URI_ENTRY_MESSAGE)
   uri: string;
@@ -132,6 +132,8 @@ class SecretUriDto {
   @IsEnum(URI_MATCHES, URI_MATCH_MESSAGE)
   @Default("default")
   match: UriMatch;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class UrisFieldDto extends Validator {
@@ -146,7 +148,7 @@ class UrisFieldDto extends Validator {
  * `inject` must fail loudly rather than silently dropping a policy restriction.
  * Strictness is inherited from the parent envelope's `unknownKeys: "reject"`.
  */
-class SecretModesDto {
+export class SecretModesDto extends Validator {
   @IsBoolean(MODES_MESSAGE)
   @Default(DEFAULT_SECRET_MODES.plain)
   plain: boolean;
@@ -158,6 +160,8 @@ class SecretModesDto {
   @IsBoolean(MODES_MESSAGE)
   @Default(DEFAULT_SECRET_MODES.browser)
   browser: boolean;
+
+  static override readonly validateOptions: CompileOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 class TextSecretDataDto extends Validator {

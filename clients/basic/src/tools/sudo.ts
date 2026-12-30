@@ -39,6 +39,7 @@ import {
   type SudoRequestResult,
   type SudoRevokeEventPayload,
 } from "@muzzle/protocol/sudo";
+import { SUDO_ARGS_LIMITS } from "@muzzle/protocol/sudo-dto";
 import {
   type CompileOptions,
   IsArrayOf,
@@ -80,8 +81,6 @@ interface SudoExecInput {
 
 const {
   maxCommandLength: MAX_COMMAND_LENGTH,
-  maxArgs: MAX_ARGS,
-  maxArgLength: MAX_ARG_LENGTH,
   maxCwdLength: MAX_CWD_LENGTH,
   maxReasonLength: MAX_REASON_LENGTH,
   minTimeoutMs: MIN_TIMEOUT_MS,
@@ -119,12 +118,12 @@ export class SudoExecInputDto extends Validator implements SudoExecInput {
 
   @IsArrayOf("string", {
     message: "$property must be an array of strings",
-    maxSize: MAX_ARGS,
+    // 0.10.12 (DRY-15): the limits are the shared @muzzle/protocol/sudo-dto
+    // contract (same values as before); the messages stay here.
+    ...SUDO_ARGS_LIMITS,
     maxSizeMessage: "$property must be at most $constraint1 entries",
     itemMessage: "$property must be a string",
-    itemMaxLength: MAX_ARG_LENGTH,
     itemMaxLengthMessage: "$property must be at most $constraint1 characters",
-    itemNoNul: true,
     itemNoNulMessage: "$property must not contain NUL",
   })
   @IsOptional()

@@ -8,8 +8,10 @@ import type {
 import { EXECD_SIGNATURE_HEADER } from "@muzzle/protocol/execd-signing";
 import type { ServerConfig } from "../../core/config";
 import { readJsonObject } from "../../core/http/body";
+import { readBearerToken } from "../../core/http/headers";
 import { attachment, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
+import { pageWithNextCursor } from "../../core/pagination";
 import { type Auth, requireAdmin, withAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
 import { type ExecdDistribution } from "./execd-dist";
@@ -23,12 +25,7 @@ import {
   updateExclaveSudoPolicy,
 } from "./service";
 import { SudoError, type SudoServiceDeps } from "./types";
-import {
-  encodeCursor,
-  parseRequestsQuery,
-  validatePolicyPatch,
-  validateRevokeBody,
-} from "./validation";
+import { parseRequestsQuery, validatePolicyPatch, validateRevokeBody } from "./validation";
 
 /**
  * The sudo gate's REST surface: the operator mutations (policy patch, revoke),
@@ -111,16 +108,17 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
         // Fetch limit+1 to learn whether another page exists (F64): the
         // cursor is only sent when the history actually continues past this
         // page, so an exactly-full last page answers nextBefore: null.
+        // 0.10.12 (DRY-02): the split and cursor derivation are the shared
+        // core/pagination contract.
         const rows = listSudoRequestRows(deps.db, { ...query, limit: query.limit + 1 });
-        const hasMore = rows.length > query.limit;
-        const page = hasMore ? rows.slice(0, query.limit) : rows;
+        const { page, nextCursor } = pageWithNextCursor(rows, query.limit, (row) => ({
+          createdAt: row.created_at,
+          id: row.id,
+        }));
         // List rows carry argsCount + a bounded argsPreview, never the full
         // argv (F63), so a full page stays a small response.
         const requests = page.map(toSudoRequestListItem);
-        const last = hasMore ? page.at(-1) : undefined;
-        const nextBefore =
-          last === undefined ? null : encodeCursor({ createdAt: last.created_at, id: last.id });
-        const body: SudoRequestsResponse = { requests, nextBefore };
+        const body: SudoRequestsResponse = { requests, nextBefore: nextCursor };
         return json(body);
       }),
     ),
@@ -130,7 +128,7 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     GET: async (req, ctx) => {
       // The host presents the token its own mTLS mint produced; the keys are
       // public and the token is re-checked against the live gate state. Admin still works.
-      const bearer = readBearerToken(req);
+      const bearer = readBearerToken(req.headers.get("authorization"));
       if (bearer !== null && deps.execdDist.validateDownloadToken(bearer)) {
         return signingKeysResponse(deps);
       }
@@ -189,7 +187,7 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
           "retry-after": String(retryAfter),
         });
       }
-      const bearer = readBearerToken(req);
+      const bearer = readBearerToken(req.headers.get("authorization"));
       if (bearer === null) {
         return errorJson("A Bearer download token is required.", 401);
       }
@@ -242,14 +240,6 @@ function sudoErrorStatus(error: SudoError): number {
     default:
       return 400;
   }
-}
-
-/** The Bearer credential, or null when absent/wrong-scheme/empty (case-sensitive `Bearer `, matching `features/auth`). */
-function readBearerToken(req: Request): string | null {
-  const authorization = req.headers.get("authorization");
-  if (authorization === null || !authorization.startsWith("Bearer ")) return null;
-  const token = authorization.slice("Bearer ".length).trim();
-  return token === "" ? null : token;
 }
 
 /**

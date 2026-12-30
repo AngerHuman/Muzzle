@@ -10,6 +10,7 @@
     "./wire-shapes": "./src/wire-shapes.ts",
     "./admin": "./src/admin.ts",
     "./sudo": "./src/sudo.ts",
+    "./sudo-dto": "./src/sudo-dto.ts",
     "./secrets": "./src/secrets.ts",
     "./execd": "./src/execd.ts",
     "./execd-signing": "./src/execd-signing.ts",
@@ -23,6 +24,8 @@
     "./os-accounts": "./src/os-accounts.ts",
     "./http-body": "./src/http-body.ts",
     "./insecure-knobs": "./src/insecure-knobs.ts",
+    "./network": "./src/network.ts",
+    "./env": "./src/env.ts",
     "./op-deadlines": "./src/op-deadlines.ts",
     "./update": "./src/update.ts"
   },

@@ -12,6 +12,7 @@
  * (@Max/@Min/@IsInt/@MaxLength) they must precede. In particular
  * @IsBlankAsAbsent runs before @CoerceNumber, or "" would coerce to 0.
  */
+import { PortEnvDto } from "@muzzle/protocol/env";
 import {
   CoerceNumber,
   IsBlankAsAbsent,
@@ -25,23 +26,6 @@ import {
   Trim,
   Validator,
 } from "@muzzle/validator";
-
-/**
- * Port env (NAVIGATOR_PORT, NAVIGATOR_EGRESS_INGRESS_PORT). Run order:
- * @IsString -> @Trim -> @IsBlankAsAbsent -> @CoerceNumber -> @IsInt ->
- * @Min/@Max, so a blank port reads as absent and takes the caller's fallback
- * instead of coercing to 0.
- */
-class PortEnvDto extends Validator {
-  @Max(65535)
-  @Min(1)
-  @IsInt()
-  @CoerceNumber()
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  value?: number;
-}
 
 /** NAVIGATOR_CONTROL_TOKEN: required, non-empty bearer token. */
 class ControlTokenEnvDto extends Validator {
@@ -80,7 +64,12 @@ class ControlHostEnvDto extends Validator {
   value?: string;
 }
 
-/** Port env with a fallback: absent/blank/junk/out-of-range reads as the fallback. */
+/**
+ * Port env with a fallback: absent/blank/junk/out-of-range reads as the
+ * fallback. The DTO is the shared @muzzle/protocol/env PortEnvDto (0.10.12
+ * DRY-06) — one port contract across the Hub, the navigator and the client,
+ * bounded by the shared MAX_PORT instead of a local literal.
+ */
 export function envPort(raw: string | undefined, fallback: number): number {
   const result = PortEnvDto.validate({ value: raw });
   return result.ok && result.value.value !== undefined ? result.value.value : fallback;

@@ -1,26 +1,25 @@
 import { Icon } from "../icons";
 import {
+  KEY_RE,
+  MAX_KEY_LENGTH,
   MAX_NOTE_BYTES,
   MAX_SCOPE_ITEM_LENGTH,
+  MAX_SCOPE_ITEMS,
   SECRET_MODE_OPTIONS,
   type SecretModes,
 } from "../shared/types";
-
-export const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 
 /** Client-side parity for the server's key rule, shared by both secret dialogs. */
 export function validateSecretKey(key: string): { error: string } | { key: string } {
   const cleanKey = key.trim();
   if (!KEY_RE.test(cleanKey)) {
     return {
-      error:
-        "Key must be 1–128 characters and use only letters, numbers, dots, dashes or underscores.",
+      error: `Key must be 1–${MAX_KEY_LENGTH} characters and use only letters, numbers, dots, dashes or underscores.`,
     };
   }
   return { key: cleanKey };
 }
 const SCOPE_SEPARATOR = /[,\n]/;
-const MAX_SCOPE_ITEMS = 32;
 const textEncoder = new TextEncoder();
 
 export function byteLength(value: string): number {

@@ -315,7 +315,12 @@ describe("legacy sudo_requests migration (0.10.0 PR 2)", () => {
     }>;
     const column = info.find((entry) => entry.name === "require_approval");
     expect(column?.notnull).toBe(1);
-    expect(column?.dflt_value).toBe("0");
+    // 0.10.12 (SSOT-01): the column default is the fail-closed policy value.
+    // migrateSecretsTable adds the column with the historical DEFAULT 0, then
+    // migrateSecretsPolicyDefaults rebuilds the table so the default matches
+    // the protocol/DTO policy (absent requireApproval means true). Existing
+    // rows keep their stored values; only the column-less-insert default moves.
+    expect(column?.dflt_value).toBe("1");
     db.close();
   });
 

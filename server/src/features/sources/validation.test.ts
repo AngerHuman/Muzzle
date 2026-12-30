@@ -2,11 +2,18 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_SOURCE_MODES } from "@muzzle/protocol";
+import { Validator } from "@muzzle/validator";
 import { openDatabase } from "../../core/db";
 import type { ProviderRegistry } from "../../core/providers/port";
 import { getSourceRow, insertSourceRow } from "./repository";
 import { updateSource } from "./service";
-import { validateSourceCreate, validateSourcePatch } from "./validation";
+import {
+  DefaultModesDto,
+  RefreshDto,
+  validateSourceCreate,
+  validateSourcePatch,
+} from "./validation";
 
 /**
  * T14: source validation hardening — the plain-http/SSRF gate on `baseUrl`
@@ -163,5 +170,56 @@ describe("a patch preserves defaultModes (T14)", () => {
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("DefaultModesDto and RefreshDto extend Validator (SSOT-16)", () => {
+  test("both classes inherit the Validator statics", () => {
+    expect(DefaultModesDto.prototype instanceof Validator).toBe(true);
+    expect(RefreshDto.prototype instanceof Validator).toBe(true);
+    expect(typeof DefaultModesDto.validate).toBe("function");
+    expect(typeof RefreshDto.validate).toBe("function");
+    expect(typeof DefaultModesDto.validatePartial).toBe("function");
+    expect(typeof RefreshDto.validatePartial).toBe("function");
+  });
+
+  test("DefaultModesDto keeps its defaults and strict key policy", () => {
+    const result = DefaultModesDto.validate({});
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value).toEqual(DEFAULT_SOURCE_MODES);
+    }
+
+    expect(DefaultModesDto.validate({ plain: "yes" }).ok).toBe(false);
+    expect(DefaultModesDto.validate({ plain: true, injects: true }).ok).toBe(false);
+  });
+
+  test("RefreshDto keeps its mode enum and ttl bounds", () => {
+    const ok = RefreshDto.validate({ mode: "op", ttlMs: 60_000 });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.value.mode).toBe("op");
+      expect(ok.value.ttlMs).toBe(60_000);
+    }
+
+    expect(RefreshDto.validate({ mode: "bogus" }).ok).toBe(false);
+    expect(RefreshDto.validate({ mode: "op", ttlMs: 1 }).ok).toBe(false);
+    expect(RefreshDto.validate({ mode: "op", ttlMs: Number.MAX_SAFE_INTEGER }).ok).toBe(false);
+    expect(RefreshDto.validate({ mode: "op", extra: 1 }).ok).toBe(false);
+  });
+
+  test("the create envelope still nests both DTOs with the same behavior as before", () => {
+    const created = validateSourceCreate({ ...VAULT_SOURCE });
+    expect(created.defaultModes).toEqual(DEFAULT_SOURCE_MODES);
+    expect(created.refreshMode).toBe("op");
+
+    // The envelope's strict unknown-key policy still reaches the nested DTOs,
+    // with the feature's own unknown-key message for defaultModes.
+    expect(() =>
+      validateSourceCreate({ ...VAULT_SOURCE, defaultModes: { inject: true, injects: true } }),
+    ).toThrow(/Unknown "defaultModes" key "injects"/u);
+    expect(() =>
+      validateSourceCreate({ ...VAULT_SOURCE, refresh: { mode: "op", ttlMs: 60_000, extra: 1 } }),
+    ).toThrow();
   });
 });

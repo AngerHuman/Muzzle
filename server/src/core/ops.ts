@@ -12,6 +12,7 @@ import { OPERATION_LIMITS } from "@muzzle/protocol/operations";
 import { IsOptional, IsString, MaxLength, Validator } from "@muzzle/validator";
 import { MAX_OP_ID, OP_REQUEST_MAX_BYTES, OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "./config";
+import { recentInTable } from "./ratelimit";
 import { isRecord } from "./validation";
 
 /** The slice of a live connection an ops handler is allowed to touch. */
@@ -549,25 +550,6 @@ export function composeExclaveOps(
         auditPolicies[method] = policy;
       }
     }
-  }
-
-  /**
-   * The null-prototype window read/prune (T15): the entries of `table[key]`
-   * still inside the window, pruning the key when nothing recent remains.
-   * `Object.hasOwn` guards the read so an absent key never sees an inherited
-   * member even if a table were ever built with a prototype.
-   */
-  function recentInTable(
-    table: Record<string, number[]>,
-    key: string,
-    now: number,
-    windowMs: number,
-  ): number[] {
-    const entries = Object.hasOwn(table, key) ? table[key] : undefined;
-    const recent = (entries ?? []).filter((ts) => now - ts < windowMs);
-    if (recent.length === 0) delete table[key];
-    else table[key] = recent;
-    return recent;
   }
 
   /** Records one op; returns the milliseconds until the window frees up, or `null` when admitted. */

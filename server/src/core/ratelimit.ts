@@ -21,6 +21,27 @@ export function recentInWindow(
   return recent;
 }
 
+/**
+ * Window prune for a null-prototype Record table (the ops composer's storage
+ * shape, 0.10.12 DRY-08): the entries of `table[key]` still inside the window,
+ * pruning the key when nothing recent remains. `Object.hasOwn` guards the
+ * read so an absent key never sees an inherited member even if a table were
+ * ever built with a prototype. Same sliding math as `recentInWindow`, adapted
+ * to the Record storage shape.
+ */
+export function recentInTable(
+  table: Record<string, number[]>,
+  key: string,
+  now: number,
+  windowMs: number,
+): number[] {
+  const entries = Object.hasOwn(table, key) ? table[key] : undefined;
+  const recent = (entries ?? []).filter((ts) => now - ts < windowMs);
+  if (recent.length === 0) delete table[key];
+  else table[key] = recent;
+  return recent;
+}
+
 /** Window prune for a plain timestamp array (e.g. a global failure counter). */
 export function pruneWindow(entries: number[], now: number, windowMs: number): number[] {
   return entries.filter((ts) => now - ts < windowMs);

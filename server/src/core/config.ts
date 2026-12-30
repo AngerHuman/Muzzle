@@ -5,6 +5,12 @@ import {
   BROWSER_AUTO_SCREENSHOT_MODES,
   type BrowserAutoScreenshotMode,
 } from "@muzzle/protocol/browser-dto";
+import {
+  isProductionNodeEnv,
+  PortEnvDto,
+  parseFlagEnv,
+  parseStrictBooleanEnv,
+} from "@muzzle/protocol/env";
 import { INSECURE_KNOB_ALLOWANCE_ENV, insecureKnobRefusal } from "@muzzle/protocol/insecure-knobs";
 import { opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
@@ -442,23 +448,6 @@ class NonNegativeIntEnvDto extends Validator {
 }
 
 /**
- * TCP port env value: an integer in 1..65535 (`MAX_PORT`). Out-of-range and
- * junk both read as absent → caller fallback, exactly like the other int
- * knobs; a port above 65535 is not a usable port, so it must never reach the
- * config (the dialer would fail at connect time, far from the misconfiguration).
- */
-class PortEnvDto extends Validator {
-  @Max(MAX_PORT)
-  @Min(1)
-  @IsInt()
-  @CoerceNumber()
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  value?: number;
-}
-
-/**
  * Reads one integer env value through its DTO. A present but INVALID value
  * warns loudly (T15) — naming the variable, the raw text and the fallback —
  * instead of silently falling back: a misconfigured knob must not look like it
@@ -775,64 +764,31 @@ function trustProxyEnv(raw: string | undefined): string[] {
   return entries;
 }
 
-/** A "0"/"1" flag env value (DTO-parsed); blank/absent/junk reads as unset. */
-class FlagEnvDto extends Validator {
-  @IsIn(["0", "1"])
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
 /** DTO-parsed "0"/"1" flag (used for the insecure-knob harness allowance). */
-function flagEnv(raw: string | undefined): boolean {
-  const result = FlagEnvDto.validate({ value: raw });
-  return result.ok && result.value.value === "1";
-}
-
-/**
- * Strict boolean env DTO (0.10.11): only the explicit keywords parse — blank
- * reads as absent, anything else is junk the caller warns about and fails
- * closed on. Unlike the boolEnv truthy-set exception, a security opt-in must
- * not let a typo or a stray value read as enabled. Decorator order is TC39
- * bottom-up, mirroring algEnvDto.
- */
-class StrictBooleanEnvDto extends Validator {
-  @IsIn(["1", "true", "yes", "0", "false", "no"], "expected a boolean (1/0, true/false, yes/no)")
-  @Transform((value: never) =>
-    typeof value === "string" ? (value as string).toLowerCase() : value,
-  )
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  @IsOptional()
-  value?: string;
-}
-
-const STRICT_BOOLEAN_TRUTHY = new Set(["1", "true", "yes"]);
+const flagEnv = parseFlagEnv;
 
 /**
  * Strict boolean env read (0.10.11): the explicit truthy keywords enable,
  * everything else — absent, blank, an explicit falsy keyword, junk — reads as
  * false. Junk warns loudly, naming the variable and the raw value. Fail-closed
  * by construction: a misconfigured security opt-in can never silently enable.
+ * The parse itself is the shared @muzzle/protocol/env contract (0.10.12
+ * SSOT-14/DRY-06), so the Hub and the exclave agree on every input; only the
+ * warning text stays here.
  */
 function strictBooleanEnv(raw: string | undefined, key: string): boolean {
-  const result = StrictBooleanEnvDto.validate<{ value?: string }>({ value: raw });
-  if (result.ok) {
-    const value = result.value.value;
-    return value !== undefined && STRICT_BOOLEAN_TRUTHY.has(value);
-  }
-  if (raw !== undefined && raw.trim() !== "") {
+  const { value, junk } = parseStrictBooleanEnv(raw);
+  if (junk !== null) {
     console.warn(
-      `[config] ${key}: ${JSON.stringify(raw)} is not a boolean; failing closed (false).`,
+      `[config] ${key}: ${JSON.stringify(junk)} is not a boolean; failing closed (false).`,
     );
   }
-  return false;
+  return value;
 }
 
 /** Whether the given env reads as production (`NODE_ENV=production`). */
 export function isProductionEnv(env: Record<string, string | undefined>): boolean {
-  return (env.NODE_ENV ?? "development") === "production";
+  return isProductionNodeEnv(env.NODE_ENV);
 }
 
 // --- 0.10.9 T25: uid-0 startup gate -------------------------------------------

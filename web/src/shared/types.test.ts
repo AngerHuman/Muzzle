@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { SECRET_FIELDS_BY_TYPE, SECRET_TYPES } from "@muzzle/protocol/vocabulary";
+import {
+  KEY_RE as PROTOCOL_KEY_RE,
+  MAX_KEY_LENGTH as PROTOCOL_MAX_KEY_LENGTH,
+  MAX_SCOPE_ITEMS as PROTOCOL_MAX_SCOPE_ITEMS,
+  SECRET_FIELDS_BY_TYPE,
+  SECRET_TYPES,
+} from "@muzzle/protocol/vocabulary";
 import { exclave, posture, sudoState } from "../../test/fixtures";
 import type { ExclaveRecord, ExclaveSudoState, SecretDraft } from "./types";
 import {
@@ -14,7 +20,10 @@ import {
   isSourceKindDescriptor,
   isSourceSummary,
   isSudoRequestsResponse,
+  KEY_RE,
   LEGACY_SUDO,
+  MAX_KEY_LENGTH,
+  MAX_SCOPE_ITEMS,
   requiredFieldsFor,
   SECRET_FIELDS,
   SUDO_REQUEST_STATUSES,
@@ -431,5 +440,21 @@ describe("secret field vocabulary parity, web side (F15)", () => {
         .map((spec) => spec.name);
       expect(requiredFieldsFor(type).sort(), `${type} required`).toEqual([...required].sort());
     }
+  });
+});
+
+describe("secret key and scope limit parity, web side (DRY-17)", () => {
+  test("the web re-exports ARE the protocol owners, not local copies", () => {
+    expect(KEY_RE).toBe(PROTOCOL_KEY_RE);
+    expect(MAX_KEY_LENGTH).toBe(PROTOCOL_MAX_KEY_LENGTH);
+    expect(MAX_SCOPE_ITEMS).toBe(PROTOCOL_MAX_SCOPE_ITEMS);
+  });
+
+  test("the shared key rule accepts and rejects the same shapes as the protocol", () => {
+    expect(KEY_RE.test("media_key")).toBe(true);
+    expect(KEY_RE.test("a".repeat(MAX_KEY_LENGTH))).toBe(true);
+    expect(KEY_RE.test("a".repeat(MAX_KEY_LENGTH + 1))).toBe(false);
+    expect(KEY_RE.test("bad key")).toBe(false);
+    expect(KEY_RE.test("")).toBe(false);
   });
 });
