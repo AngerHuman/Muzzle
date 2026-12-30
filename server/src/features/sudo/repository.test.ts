@@ -212,6 +212,12 @@ describe("sudo_executions writes", () => {
     expect(row?.jti).toBe("jti-1");
     expect(row?.grant_expires_at).toBe("2026-01-01T00:01:00.000Z");
     expect(stampSudoExecutionGrant(db, "op_missing", "jti-2", "2026-01-01T00:01:00.000Z")).toBe(0);
+    // 0.10.7 T18: the stamp is one-shot — a re-stamp matches nothing instead
+    // of re-pointing the row at a second jti (which would orphan the first
+    // grant's audit trail).
+    expect(stampSudoExecutionGrant(db, "op_1", "jti-2", "2026-01-01T00:02:00.000Z")).toBe(0);
+    expect(getSudoExecution(db, "op_1")?.jti).toBe("jti-1");
+    expect(getSudoExecution(db, "op_1")?.grant_expires_at).toBe("2026-01-01T00:01:00.000Z");
   });
 
   test("recordSudoReport stamps the telemetry once, scoped to the caller", () => {

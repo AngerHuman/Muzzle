@@ -263,6 +263,91 @@ export function systemdScopeArgs(
 }
 
 /**
+ * The post-reap liveness state of one transient scope unit, as `systemctl
+ * show` reports it. Scope units record NO ExecMain* properties (those are
+ * `[Service]` properties — a scope tracks its processes through the cgroup
+ * only) and transient units are garbage-collected the moment they go
+ * inactive, so this is liveness evidence, not an exit-status record: see
+ * `runExec` for how the verdict is derived from it.
+ */
+export interface ScopeUnitStatus {
+  /** `LoadState`: "loaded" while the unit exists, "not-found" once collected. */
+  loadState: string | null;
+  /** `ActiveState`: "active"/"inactive"/"failed". */
+  activeState: string | null;
+}
+
+/**
+ * The unit-query seam (0.10.7 T18): production runs `systemctl show`;
+ * a test swaps it to simulate the post-reap unit state without a real
+ * systemd host. `null` means the query itself failed (spawn error, timeout,
+ * non-zero exit, unparseable output) — "unknown", never "wrapper failed".
+ */
+export type ScopeUnitQuery = (unitName: string) => Promise<ScopeUnitStatus | null>;
+
+/** Bounded wait for the best-effort unit query: a hung systemctl must not stall the exec answer. */
+const SCOPE_QUERY_TIMEOUT_MS = 2_000;
+
+/**
+ * The production unit query (0.10.7 T18): `systemctl show <unit>.scope` for
+ * LoadState and ActiveState, best-effort under a short timeout — `null` on
+ * any failure. `systemctl show` answers exit 0 with `LoadState=not-found`
+ * for a collected or never-created unit, so "not found" is a valid answer,
+ * not a query failure.
+ *
+ * AGENTS.md documented exception: systemctl's key=value output is an
+ * OS/external format, not a DTO shape — handwritten parsing is allowed here.
+ */
+async function queryScopeUnitStatus(unitName: string): Promise<ScopeUnitStatus | null> {
+  let proc: Bun.Subprocess<"ignore", "pipe", "ignore">;
+  try {
+    const systemctl = Bun.which("systemctl", { PATH: FIXED_PATH }) ?? "/usr/bin/systemctl";
+    proc = Bun.spawn(
+      [
+        systemctl,
+        "show",
+        `${unitName}.scope`,
+        "--property=LoadState",
+        "--property=ActiveState",
+        "--no-pager",
+      ],
+      { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { PATH: FIXED_PATH } },
+    );
+  } catch {
+    return null;
+  }
+  const timer = setTimeout(() => {
+    try {
+      proc.kill();
+    } catch {
+      // Already exited — the timeout is a no-op then.
+    }
+  }, SCOPE_QUERY_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const code = await proc.exited;
+    if (code !== 0) return null;
+    const text = await new Response(proc.stdout).text();
+    let loadState: string | null = null;
+    let activeState: string | null = null;
+    for (const line of text.split("\n")) {
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq);
+      const value = line.slice(eq + 1).trim();
+      if (key === "LoadState") loadState = value;
+      else if (key === "ActiveState") activeState = value;
+    }
+    if (loadState === null || activeState === null) return null;
+    return { loadState, activeState };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * The spawn seam `spawnProcess` runs through: production is `Bun.spawn`
  * itself; a test swaps it to make `systemd-run` fail to start so the
  * root-run refusal is reachable without a real systemd host. The options
@@ -293,6 +378,12 @@ export interface ExecutorSeams {
   spawn?: ExecdSpawnFn;
   /** Test seam: a deferred hash parks a pipeline inside the sha256 window. */
   hashFile?: (path: string) => Promise<string>;
+  /**
+   * Test seam for the post-reap scope-unit query (0.10.7 T18); defaults to
+   * the production `systemctl show` probe. Lets a test simulate the unit
+   * state that separates a wrapper failure from the payload's exit.
+   */
+  queryScopeUnit?: ScopeUnitQuery;
   shutdownBoundMs?: number;
 }
 
@@ -409,6 +500,7 @@ export class Executor {
   private readonly audit: AuditSink;
   private readonly spawnFn: ExecdSpawnFn;
   private readonly hashFile: (path: string) => Promise<string>;
+  private readonly queryScopeUnit: ScopeUnitQuery;
   private readonly registry: AttemptRegistry;
   private readonly preparingHashes = new Map<string, Promise<string>>();
   private prepareSeq = 0;
@@ -419,6 +511,7 @@ export class Executor {
     this.audit = options.audit;
     this.spawnFn = seams.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
     this.hashFile = seams.hashFile ?? sha256File;
+    this.queryScopeUnit = seams.queryScopeUnit ?? queryScopeUnitStatus;
     const initial = this.snapshot();
     this.registry = new AttemptRegistry({
       config: initial.config,
@@ -768,6 +861,52 @@ export class Executor {
         : attempt.wasCancelRequested
           ? "cancelled"
           : "ok";
+
+      // 0.10.7 T18 — separate a systemd-run WRAPPER failure from the
+      // payload's exit code. `systemd-run --scope` forwards the payload's
+      // exit status when the scope ran (verified on systemd 255), so the
+      // reaped code is truthful then; but when the wrapper itself fails
+      // asynchronously (scope creation rejected, unit failed to start) it
+      // exits non-zero WITHOUT the payload ever running, and flattening
+      // that into an ordinary payload exit with status "ok" is a fail-open
+      // truth bug. Only the plain "ok" path can lie (timeout/cancelled
+      // already audit honestly), and only a non-zero reaped code is
+      // ambiguous (a wrapper failure never exits 0), so the best-effort
+      // unit query runs exactly there.
+      //
+      // What the query can prove (verified empirically on systemd 255):
+      // scope units expose no ExecMain* properties and transient units are
+      // garbage-collected at inactivation, so post-reap `systemctl show`
+      // usually answers LoadState=not-found — for a genuinely-run payload
+      // AND for a wrapper that never created the unit alike. Absence is
+      // therefore NOT evidence of wrapper failure (failing closed on it
+      // would false-positive every fast non-zero payload exit, e.g.
+      // /bin/false, and break the tool contract); it resolves to the
+      // wrapper's forwarded code, which is truthful whenever the scope ran.
+      // The fail-closed verdict fires only on POSITIVE evidence: the unit
+      // still exists (loaded) in failed state — the scope's start job
+      // failed, so the payload never ran.
+      if (unitName !== null && status === "ok" && (exitCode !== 0 || signal !== null)) {
+        const scope = await this.queryScopeUnitBestEffort(unitName);
+        if (scope !== null && scope.loadState === "loaded" && scope.activeState === "failed") {
+          // The payload never ran: fail closed instead of reporting the
+          // wrapper's exit code as a payload result. Root runs answer with
+          // the existing scope_required vocabulary (the scope was mandatory
+          // and it failed); non-root runs answer an honest exec_failed —
+          // the sync-spawn PGID fallback does not apply here (the wrapper
+          // started and failed asynchronously, after the jti was spent).
+          const reason =
+            payload.runAsUid === 0 && snap.config.requireSystemdScopeForRoot !== false
+              ? "scope_required"
+              : "scope_wrapper_failed";
+          throw new RunnerError(
+            "exec_failed",
+            "the systemd-run wrapper failed before the payload ran",
+            { reason, unitName },
+          );
+        }
+      }
+
       this.audit.write({
         ts: new Date().toISOString(),
         event,
@@ -912,6 +1051,19 @@ export class Executor {
   }
 
   // --- spawning ----------------------------------------------------------------------
+
+  /**
+   * The post-reap unit query, best-effort (0.10.7 T18): a query failure
+   * (spawn error, timeout, non-zero exit) reads as `null` — "unknown" — and
+   * never breaks the exec answer or turns into a refusal by itself.
+   */
+  private async queryScopeUnitBestEffort(unitName: string): Promise<ScopeUnitStatus | null> {
+    try {
+      return await this.queryScopeUnit(unitName);
+    } catch {
+      return null;
+    }
+  }
 
   private systemdScopeAvailable(config: ExecdRuntimeConfig): boolean {
     if (!config.useSystemdScope) return false;

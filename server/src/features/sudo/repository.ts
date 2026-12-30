@@ -197,6 +197,18 @@ export function getSudoOperationStatus(
  * the creation transaction for the sync `always` policy, and at
  * `operations.claim` time (post-consume) for the approval-gated path.
  * Returns the number of rows stamped.
+ *
+ * 0.10.7 T18 — the stamp is ONE UPDATE statement (jti + grant_expires_at
+ * together), i.e. already atomic, and now carries a one-shot guard
+ * (`jti IS NULL`): the claim is one-shot, so a second stamp can only be a
+ * bug, and silently re-pointing the row would orphan the first grant's
+ * audit trail — a re-stamp matches nothing instead (the same one-shot
+ * pattern as `recordSudoReport`'s `reported_at IS NULL`). A fully atomic
+ * claim+stamp is deliberately NOT attempted: the consume is owned by the
+ * operations service and the materializer runs post-consume under the
+ * two-phase contract (a materialize failure must never revert `consumed`),
+ * so folding the stamp into the consume transaction would violate that
+ * contract — see createSudoExecMaterializer.
  */
 export function stampSudoExecutionGrant(
   db: Database,
@@ -205,7 +217,9 @@ export function stampSudoExecutionGrant(
   grantExpiresAt: string,
 ): number {
   return db
-    .query(`UPDATE sudo_executions SET jti = ?, grant_expires_at = ? WHERE operation_id = ?`)
+    .query(
+      `UPDATE sudo_executions SET jti = ?, grant_expires_at = ? WHERE operation_id = ? AND jti IS NULL`,
+    )
     .run(jti, grantExpiresAt, operationId).changes;
 }
 
@@ -278,7 +292,13 @@ const ACTIVE_OPERATION_STATUS_LIST = `'pending','waiting_human','ready'`;
  * answers the deterministic terminal error instead of minting a grant on a
  * closed gate. This replaces the legacy `revokePendingForExclave` — grants
  * are never stored anymore, so there is no grant blob left to scrub.
- * Returns the affected operation ids (for the post-commit admin events).
+ * Returns the affected operation ids (for the post-commit admin events and
+ * the waiter wake in the service layer).
+ *
+ * The cascade revokes active rows regardless of `expires_at` — NULL ("no
+ * expiry", the operations-plane meaning) and expired-but-unreaped rows
+ * alike — matching `revokeActiveOperationsForExclave`: a gate close ends
+ * every live sudo operation, whatever its remaining lifetime.
  */
 export function revokeActiveSudoOperations(db: Database, exclaveId: string, now: string): string[] {
   const active = db

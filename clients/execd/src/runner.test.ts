@@ -1185,6 +1185,180 @@ describe("spawnProcess fallback on systemd-run failure", () => {
   });
 });
 
+// --- systemd-run wrapper failure vs payload exit (0.10.7 T18) -------------------------
+
+/**
+ * The tests below need BOTH a root-owned claim binary AND a reachable
+ * systemd branch (`systemdScopeAvailable`: the binary on the fixed PATH plus
+ * the real-systemd directory), so they skip where either is missing.
+ */
+const testWithScopeHost = systemdHostReady && echoTarget !== null ? test : test.skip;
+
+/**
+ * A spawn seam that simulates the ASYNC wrapper failure: `systemd-run`
+ * starts, then exits non-zero without the payload ever running (scope
+ * creation rejected / unit failed to start). Every other argv spawns real.
+ */
+function wrapperExits(code: number): ExecdSpawnFn {
+  return (argv, options) => {
+    if (argv[0]?.endsWith("systemd-run")) {
+      return Bun.spawn(
+        ["/bin/sh", "-c", `exit ${code}`],
+        options as Bun.Spawn.SpawnOptions<"ignore", "pipe", "pipe">,
+      );
+    }
+    return Bun.spawn(argv, options as Bun.Spawn.SpawnOptions<"ignore", "pipe", "pipe">);
+  };
+}
+
+describe("systemd-run wrapper failure vs payload exit (0.10.7 T18)", () => {
+  testWithScopeHost(
+    "a wrapper that fails before the payload ran fails closed for a root run (scope_required), never status ok",
+    async () => {
+      const target = requireTarget(echoTarget, "echo binary");
+      const harness = setup({
+        configOverrides: { useSystemdScope: true, requireSystemdScopeForRoot: true },
+        seams: {
+          // The wrapper exits 1 without running the payload...
+          spawn: wrapperExits(1),
+          // ...and the unit query gives positive evidence: the scope unit
+          // exists but its start job failed, so the payload never ran.
+          queryScopeUnit: async () => ({ loadState: "loaded", activeState: "failed" }),
+        },
+      });
+      const claim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+        runAsUid: 0,
+        runAsGid: 0,
+      });
+
+      const error = await expectRunnerError(harness.execClaim(claim), "exec_failed");
+      expect(error.details).toMatchObject({ reason: "scope_required" });
+      expect(String(error.details?.unitName)).toStartWith("muzzle-exec-");
+
+      // The truth bug is closed: NO audit line reports the wrapper's exit
+      // code as a payload result with status "ok"; the refusal is audited
+      // as an error instead.
+      expect(harness.entries().some((entry) => entry.status === "ok")).toBe(false);
+      const refused = harness.entries().find((entry) => entry.event === "refused");
+      expect(refused?.status).toBe("error");
+      expect(refused?.jti).toBe(claim.jti);
+
+      // Unlike the pre-claim scope refusal, this failure lands AFTER
+      // jti.claim (the wrapper started), so the grant is spent — the same
+      // accepted tradeoff as the spawnProcess catch.
+      await expectRunnerError(harness.execClaim(claim), "grant_replayed");
+    },
+  );
+
+  testWithScopeHost(
+    "a wrapper that fails before the payload ran fails closed for a non-root run too (honest exec_failed)",
+    async () => {
+      const target = requireTarget(echoTarget, "echo binary");
+      const harness = setup({
+        configOverrides: { useSystemdScope: true },
+        seams: {
+          spawn: wrapperExits(1),
+          queryScopeUnit: async () => ({ loadState: "loaded", activeState: "failed" }),
+        },
+      });
+      const claim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+      });
+
+      const error = await expectRunnerError(harness.execClaim(claim), "exec_failed");
+      expect(error.details).toMatchObject({ reason: "scope_wrapper_failed" });
+      expect(harness.entries().some((entry) => entry.status === "ok")).toBe(false);
+    },
+  );
+
+  testWithScopeHost(
+    "the payload's exit code is still reported truthfully when the wrapper succeeded",
+    async () => {
+      const target = requireTarget(echoTarget, "echo binary");
+      const harness = setup({
+        configOverrides: { useSystemdScope: true },
+        seams: {
+          // The wrapper forwards the payload's exit 3 (verified: systemd-run
+          // --scope propagates the payload's exit status).
+          spawn: wrapperExits(3),
+          // The unit shows the scope ran and finished — not a start failure.
+          queryScopeUnit: async () => ({ loadState: "loaded", activeState: "inactive" }),
+        },
+      });
+      const claim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+      });
+
+      const result = await harness.execClaim(claim);
+
+      expect(result.exitCode).toBe(3);
+      const entry = harness.entries().find((item) => item.event === "exec");
+      expect(entry?.status).toBe("ok");
+      expect(entry?.exitCode).toBe(3);
+    },
+  );
+
+  testWithScopeHost(
+    "an inconclusive unit query (collected unit) keeps the wrapper's forwarded exit code",
+    async () => {
+      // Deviation pinned (0.10.7 T18): transient scope units are
+      // garbage-collected at inactivation, so post-reap LoadState=not-found
+      // is the common case for a genuinely-run payload too. Absence is not
+      // evidence of wrapper failure — failing closed on it would
+      // false-positive every fast non-zero payload exit — so the forwarded
+      // code (truthful whenever the scope ran) stays the report.
+      const target = requireTarget(echoTarget, "echo binary");
+      const harness = setup({
+        configOverrides: { useSystemdScope: true },
+        seams: {
+          spawn: wrapperExits(3),
+          queryScopeUnit: async () => ({ loadState: "not-found", activeState: "inactive" }),
+        },
+      });
+      const claim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+      });
+
+      const result = await harness.execClaim(claim);
+
+      expect(result.exitCode).toBe(3);
+      expect(harness.entries().find((item) => item.event === "exec")?.status).toBe("ok");
+    },
+  );
+
+  testWithScopeHost(
+    "a zero wrapper exit never triggers the unit query (a wrapper failure never exits 0)",
+    async () => {
+      const target = requireTarget(echoTarget, "echo binary");
+      let queries = 0;
+      const harness = setup({
+        configOverrides: { useSystemdScope: true },
+        seams: {
+          spawn: wrapperExits(0),
+          queryScopeUnit: async () => {
+            queries += 1;
+            return null;
+          },
+        },
+      });
+      const claim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+      });
+
+      const result = await harness.execClaim(claim);
+
+      expect(result.exitCode).toBe(0);
+      expect(queries).toBe(0);
+    },
+  );
+});
+
 // --- SIGKILL escalation --------------------------------------------------------------------
 
 /**
