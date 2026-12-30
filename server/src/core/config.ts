@@ -19,6 +19,7 @@ import {
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
+  Custom,
   IsBlankAsAbsent,
   IsIn,
   IsInt,
@@ -33,6 +34,7 @@ import {
   type ValidatorClass,
 } from "@muzzle/validator";
 import { OP_RESULT_MAX_BYTES } from "@muzzle/wire";
+import { isValidIpOrCidr } from "./http/edge";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS } from "./tls";
 
 type PasswordSource = "env" | "demo" | "generated";
@@ -41,6 +43,20 @@ const CERT_ALGORITHMS: readonly SelfSignedCertAlgorithm[] = ["ed25519", "ml-dsa-
 
 export interface ServerConfig {
   port: number;
+  /**
+   * Bind host for the HTTP(S) listener. Default `127.0.0.1` (loopback): the
+   * admin console must not be reachable from the network unless the operator
+   * explicitly chooses a bind host (MUZZLE_HTTP_HOST, e.g. `0.0.0.0` inside
+   * a container that publishes the port).
+   */
+  host: string;
+  /**
+   * Trusted reverse proxies as IP/CIDR entries (MUZZLE_TRUST_PROXY). Forwarded
+   * headers (X-Forwarded-For/Proto/Host) are honored only when the socket peer
+   * matches one of these entries; the default empty list trusts nothing.
+   * `true`/`1`/`*` trusts every peer (explicit operator opt-in).
+   */
+  trustProxy: string[];
   username: string;
   password: string;
   passwordSource: PasswordSource;
@@ -634,6 +650,45 @@ function boolEnv(raw: string | undefined): boolean {
   return raw === "1" || lower === "true" || lower === "yes";
 }
 
+/** One MUZZLE_TRUST_PROXY CSV entry: a bare IP or a CIDR prefix. */
+class TrustProxyEntryDto extends Validator {
+  @Custom((value: never) =>
+    isValidIpOrCidr(value as string) ? true : "expected an IP or CIDR prefix (e.g. 10.0.0.0/8)",
+  )
+  @Trim()
+  @IsString()
+  value?: string;
+}
+
+/**
+ * Reads MUZZLE_TRUST_PROXY. Documented domain exception (AGENTS.md): the
+ * keyword set ("off"/"true"/"*") is a truthy-set parser like boolEnv, and the
+ * CSV split is the same class as the CORS origin list — neither is a
+ * field-shape validation. Each entry itself goes through the DTO above; a
+ * malformed entry FAILS STARTUP (fail-closed, loud) instead of silently
+ * trusting nothing or everything.
+ */
+function trustProxyEnv(raw: string | undefined): string[] {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "") return [];
+  if (trimmed === "*" || boolEnv(trimmed)) return ["0.0.0.0/0", "::/0"];
+  if (/^(off|false|0|no)$/i.test(trimmed)) return [];
+  const entries = trimmed
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  for (const entry of entries) {
+    const result = TrustProxyEntryDto.validate({ value: entry });
+    if (!result.ok) {
+      throw new Error(
+        `[config] MUZZLE_TRUST_PROXY: ${JSON.stringify(entry)} is not an IP or CIDR prefix; ` +
+          "refusing to start (fix the entry or set MUZZLE_TRUST_PROXY=off).",
+      );
+    }
+  }
+  return entries;
+}
+
 /** A "0"/"1" flag env value (DTO-parsed); blank/absent/junk reads as unset. */
 class FlagEnvDto extends Validator {
   @IsIn(["0", "1"])
@@ -685,7 +740,12 @@ function resolvePassword(
   const configured = env.MUZZLE_WEB_PASSWORD?.trim() || env.MUZZLE_SERVER_PASSWORD?.trim();
   if (configured) return { password: configured, passwordSource: "env" };
 
-  if ((env.NODE_ENV ?? "development") !== "production") {
+  // The well-known demo password is an EXPLICIT opt-in only
+  // (MUZZLE_ALLOW_DEMO_PASSWORD, non-production): a silent known credential
+  // on a developer laptop or shared network is an open admin console. Without
+  // the opt-in a random password is generated and printed once on an
+  // interactive terminal (see the startup banner in index.ts).
+  if ((env.NODE_ENV ?? "development") !== "production" && boolEnv(env.MUZZLE_ALLOW_DEMO_PASSWORD)) {
     return { password: "muzzle", passwordSource: "demo" };
   }
 
@@ -757,6 +817,8 @@ export function loadConfig(
 
   return {
     port: overrides.port ?? portEnv(env.API_PORT, DEFAULT_API_PORT),
+    host: overrides.host ?? (trimmedEnv(env.MUZZLE_HTTP_HOST) || "127.0.0.1"),
+    trustProxy: overrides.trustProxy ?? trustProxyEnv(env.MUZZLE_TRUST_PROXY),
     username: overrides.username ?? (trimmedEnv(env.MUZZLE_WEB_USERNAME) || "operator"),
     password,
     passwordSource,

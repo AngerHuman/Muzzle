@@ -4,10 +4,17 @@
  * What it does, in the order it does it: poll the Hub over the live mTLS
  * session for this exclave's manifest, refuse anything it cannot prove is newer
  * (or an operator's explicit rollback), pull the artifact in chunks, stage it
- * through `install.ts`, and — once no tool call is running — hand the verified
- * path to the activation step. It never touches stdin/stdout and never blocks a
- * `tools/call`: a download runs between MCP messages, and activation waits for
- * an idle moment.
+ * through `install.ts` onto the STAGED path (pinned by an atomic marker — the
+ * live binary and `.prev` are not touched until activation), and — once no tool
+ * call is running — hand the verified path to the activation step, which
+ * verifies the pin again and swaps the staged file into the live path. It never
+ * touches stdin/stdout and never blocks a `tools/call`: a download runs between
+ * MCP messages, and activation waits for an idle moment.
+ *
+ * A staged update survives a restart: on the first pass (and at `start()`) the
+ * updater recovers a staged file left on disk, verifies its marker and sha256
+ * pin, and adopts it — anything that cannot be verified is removed, never
+ * activated (0.10.5 T2).
  *
  * Failures are a state, not an exception: every failure ends in `failed` with a
  * one-line reason, keeps the running binary, and is retried no sooner than
@@ -32,6 +39,7 @@ import {
 import { ApiRateLimitedError, ApiUnsupportedMethodError, type UpdateTransport } from "../api";
 import {
   nodeUpdateFs,
+  readStagedMarker,
   runSelfCheck,
   type SelfCheckResult,
   sha256OfFile,
@@ -44,6 +52,20 @@ import { decodeBase64 } from "./validate";
 
 /** How long a failed version is left alone before the updater tries it again. */
 const RETRY_FAILED_MS = 30 * 60 * 1000;
+
+/** Wall-clock cap on one artifact download (0.10.5 T2). */
+const DOWNLOAD_DEADLINE_MS = 30 * 60 * 1000;
+
+/** Consecutive rate-limited answers of one chunk before the update fails (0.10.5 T2). */
+const MAX_RATE_LIMIT_RETRIES = 8;
+
+/**
+ * Fetch-ops cap for one download, as a multiple of the ideal chunk count plus
+ * slack (0.10.5 T2). A Hub that never ends the artifact — or dribbles it out
+ * in tiny chunks — fails the update instead of spinning forever.
+ */
+const MAX_FETCH_OPS_FACTOR = 4;
+const MAX_FETCH_OPS_SLACK = 16;
 
 /** Longest error line the posture carries (the Hub caps it again on its side). */
 const MAX_ERROR_LENGTH = 512;
@@ -91,7 +113,10 @@ export interface SelfUpdater {
   checkNow(): Promise<void>;
   /** The staged release, or `null` when nothing is waiting for an idle moment. */
   staged(): StagedUpdate | null;
-  /** Called once activation was attempted, so a failed exec can be reported. */
+  /**
+   * Called once activation was attempted, so a failed exec can be reported.
+   * Loses nothing on disk: the staged file, its marker and `.prev` stay.
+   */
   activationFailed(reason: string): void;
   /** sha256 of the running binary, once computed. */
   binarySha256(): string | undefined;
@@ -124,6 +149,10 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
   let running = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let unsupportedLogged = false;
+  /** Single-flight lock: a poll and a manual check never overlap (0.10.5 T2). */
+  let checking = false;
+  /** True once the on-disk staged update has been recovered (or ruled out). */
+  let recovered = false;
 
   function fail(code: string, message: string, version?: string): void {
     status = "failed";
@@ -132,7 +161,90 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
     log(`update failed — ${error}`);
   }
 
+  /** Runs `fn` under the single-flight lock; a concurrent caller is skipped. */
+  async function locked(fn: () => Promise<void>): Promise<void> {
+    if (checking) return;
+    checking = true;
+    try {
+      await fn();
+    } finally {
+      checking = false;
+    }
+  }
+
+  /**
+   * Recovers a staged update left on disk by a previous run (0.10.5 T2): the
+   * process may have died between staging and activation. Everything is
+   * verified before it is adopted, and anything that cannot be verified fails
+   * closed — it is removed, never activated:
+   *
+   * - no marker (or a broken one): nothing is adopted; a broken marker is
+   *   removed together with the staged file it cannot vouch for;
+   * - marker without a staged file: the swap already completed and the process
+   *   died before removing the marker — the marker is stale, remove it;
+   * - the staged file must still hash to the marker's sha256 (the pin);
+   * - the marker's version must still be an installable update for the binary
+   *   actually running (a manual upgrade or an operator rollback may have
+   *   overtaken it while this process was down).
+   */
+  async function recoverStaged(): Promise<void> {
+    recovered = true;
+    try {
+      const marker = readStagedMarker(fs, deps.paths.stagedMarker);
+      if (marker === null) {
+        if (fs.exists(deps.paths.stagedMarker)) {
+          log("update — removing a broken staged marker and the file it cannot vouch for");
+          fs.remove(deps.paths.stagedMarker);
+          if (fs.exists(deps.paths.staged)) fs.remove(deps.paths.staged);
+        }
+        return;
+      }
+      if (!fs.exists(deps.paths.staged)) {
+        fs.remove(deps.paths.stagedMarker);
+        return;
+      }
+      const hash = await sha256OfFile(fs, deps.paths.staged);
+      if (hash === null || hash !== marker.sha256) {
+        log("update — the staged file failed its sha256 pin; removing it and its marker");
+        fs.remove(deps.paths.stagedMarker);
+        fs.remove(deps.paths.staged);
+        return;
+      }
+      // `sizeBytes` is unused by the verdict and the marker does not carry it;
+      // `allowDowngrade` is deliberately false: a recovered staged update never
+      // inherits downgrade consent (a refused one is re-downloaded on the next
+      // poll, whose manifest carries the Hub's current consent).
+      const verdict = isUpdateAcceptable(
+        { version: marker.version, sha256: marker.sha256, sizeBytes: 1, allowDowngrade: false },
+        deps.version,
+      );
+      if (verdict !== "install") {
+        log(
+          `update — the recovered staged v${marker.version} is no longer an acceptable update ` +
+            `(${verdict}); removing it and its marker`,
+        );
+        fs.remove(deps.paths.stagedMarker);
+        fs.remove(deps.paths.staged);
+        return;
+      }
+      staged = { path: deps.paths.staged, version: marker.version, sha256: marker.sha256 };
+      status = "staged";
+      error = undefined;
+      log(`update — recovered staged v${marker.version} from disk, waiting for an idle moment`);
+    } catch (cause) {
+      // Recovery must never take the updater down: fail closed (adopt nothing).
+      log(
+        `update — staged recovery failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+  }
+
   async function checkNow(): Promise<void> {
+    await locked(checkNowInner);
+  }
+
+  async function checkNowInner(): Promise<void> {
+    if (!recovered) await recoverStaged();
     if (staged !== null) return;
     if (!deps.isReady()) return;
 
@@ -210,34 +322,80 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
         log,
         download: async (write) => {
           let offset = 0;
+          let received = 0;
+          let fetchOps = 0;
+          let rateLimitRetries = 0;
+          // Deadline and fetch cap (0.10.5 T2): a Hub that never ends the
+          // artifact, rate-limits forever, or dribbles it out in tiny chunks
+          // fails the update instead of spinning without bound.
+          const maxFetchOps =
+            Math.ceil(manifest.sizeBytes / MAX_UPDATE_CHUNK_BYTES) * MAX_FETCH_OPS_FACTOR +
+            MAX_FETCH_OPS_SLACK;
+          const deadline = now() + DOWNLOAD_DEADLINE_MS;
           for (;;) {
             // The transport validates the wire shape (offset, digest bounds,
             // eof position); the updater only has to place the bytes.
             let chunk: UpdateChunk;
             for (;;) {
+              fetchOps += 1;
+              if (fetchOps > maxFetchOps) {
+                throw new Error(`update.fetch exceeded the fetch cap (${maxFetchOps} ops)`);
+              }
+              if (now() > deadline) {
+                throw new Error("update download exceeded its deadline");
+              }
               try {
                 chunk = await deps.transport.fetchUpdateChunk(offset, MAX_UPDATE_CHUNK_BYTES);
+                rateLimitRetries = 0;
                 break;
               } catch (cause) {
                 if (!(cause instanceof ApiRateLimitedError)) throw cause;
                 // The method's rate window filled up: wait it out and retry
                 // the same offset. No bytes were written and the offset did
                 // not move, so the exact tiling the stage requires is intact.
+                rateLimitRetries += 1;
+                if (rateLimitRetries > MAX_RATE_LIMIT_RETRIES) {
+                  throw new Error(
+                    `update.fetch was rate limited ${rateLimitRetries} times in a row`,
+                  );
+                }
                 log(`update — fetch rate limited, retrying in ${cause.retryAfterMs} ms`);
                 await sleep(cause.retryAfterMs);
               }
             }
+            // Per-chunk size pin: every chunk must declare the manifest's
+            // total size — a Hub that changed the artifact mid-download fails
+            // closed instead of tiling two artifacts into one file.
+            if (chunk.sizeBytes !== manifest.sizeBytes) {
+              throw new Error(
+                `update.fetch changed the artifact size mid-download ` +
+                  `(${chunk.sizeBytes} != ${manifest.sizeBytes})`,
+              );
+            }
             const bytes = decodeBase64(chunk.dataBase64);
             if (bytes === null) throw new Error("update.fetch returned undecodable data");
             if (bytes.byteLength === 0) throw new Error("update.fetch returned an empty chunk");
+            // Actual bytes accounting: never write past the manifest's size,
+            // and never accept an eof that ends short of it.
+            if (received + bytes.byteLength > manifest.sizeBytes) {
+              throw new Error("update.fetch returned more bytes than the manifest announces");
+            }
             write(offset, bytes);
             offset += bytes.byteLength;
-            if (chunk.eof) break;
+            received += bytes.byteLength;
+            if (chunk.eof) {
+              if (received !== manifest.sizeBytes) {
+                throw new Error(
+                  `update.fetch ended at ${received} bytes, manifest says ${manifest.sizeBytes}`,
+                );
+              }
+              break;
+            }
           }
         },
       });
 
-      staged = { path: result.installedPath, version: result.version, sha256: result.sha256 };
+      staged = { path: result.stagedPath, version: result.version, sha256: result.sha256 };
       status = "staged";
       error = undefined;
       lastFailure = undefined;
@@ -270,6 +428,11 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
       void sha256OfFile(fs, process.execPath).then((hash) => {
         if (hash !== null) binarySha256 = hash;
       });
+      // Recover a staged update left on disk by a previous run right away, so
+      // its activation does not wait for the first poll (0.10.5 T2).
+      void locked(async () => {
+        if (!recovered) await recoverStaged();
+      });
       schedule(deps.initialDelayMs ?? INITIAL_DELAY_MS);
     },
     stop() {
@@ -291,8 +454,14 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
       return staged === null ? null : { ...staged };
     },
     activationFailed(reason: string) {
+      // 0.10.5 T2: a failed activation loses nothing on disk — the staged
+      // file, its pin marker and `.prev` all stay in place (startup recovery
+      // can re-adopt the staged update, and a re-stage never touches `.prev`).
+      // Only the in-memory reference is dropped, with the version's backoff,
+      // so a broken staged update is not retried in a tight loop.
+      const version = staged?.version;
       staged = null;
-      fail("activate_failed", reason);
+      fail("activate_failed", reason, version);
     },
     binarySha256() {
       return binarySha256;

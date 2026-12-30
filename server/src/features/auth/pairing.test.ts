@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { RateLimiterRegistry } from "../../core/ratelimit";
 import {
   formatPairingCode,
   normalizePairingCode,
@@ -46,20 +47,19 @@ describe("PairingCodes", () => {
     expect(new Set(codes).size).toBe(codes.length);
   });
 
-  test("prune drops failure entries whose whole window expired", () => {
-    const pairing = new PairingCodes();
+  test("the registry sweep drops failure entries whose whole window expired", () => {
+    const registry = new RateLimiterRegistry();
+    const pairing = new PairingCodes(registry);
     const now = 1_000_000;
 
     pairing.recordFailure("1.2.3.4", now);
     pairing.recordFailure("5.6.7.8", now + 1_000);
-    expect((pairing as unknown as { failuresByIp: Map<string, number[]> }).failuresByIp.size).toBe(
-      2,
-    );
+    expect(registry.limiter("auth_pairing").keyCount).toBe(2);
 
-    pairing.issue(now + 61_000); // triggers prune
-    expect((pairing as unknown as { failuresByIp: Map<string, number[]> }).failuresByIp.size).toBe(
-      0,
-    );
+    // The periodic registry sweep (armed by the composition root) reaps the
+    // dead keys; the pairing prune no longer owns per-IP failure entries.
+    expect(registry.sweep(now + 61_000)).toBe(2);
+    expect(registry.limiter("auth_pairing").keyCount).toBe(0);
   });
 
   test("revoke drops a code without redeeming it (banner rotation)", () => {

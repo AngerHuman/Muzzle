@@ -7,13 +7,21 @@ import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/conf
 import { newRequestId, withAppContext } from "./core/context";
 import { isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
-import { crossOrigin } from "./core/http/origin";
-import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
+import { type EdgeContext, resolveEdgeContext } from "./core/http/edge";
+import { strictCookieMutationBlocked } from "./core/http/origin";
+import {
+  errorJson,
+  errorResponse,
+  finalizeResponse,
+  preflight,
+  withCors,
+} from "./core/http/response";
 import { Router } from "./core/http/router";
 import { clampOpRequestBytes, composeExclaveOps, type ExclaveEventPort } from "./core/ops";
 import type { ProviderRegistry } from "./core/providers/port";
 import { createProviderRegistry } from "./core/providers/registry";
 import { createSingleFlight } from "./core/providers/singleflight";
+import { RateLimiterRegistry } from "./core/ratelimit";
 import { requireBunVersion } from "./core/runtime";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
 import {
@@ -137,22 +145,36 @@ interface AppDeps {
  * The previous banner code is revoked on each rotation, so only one banner
  * code is live at a time. Returns a stop function that clears the interval
  * (the process must not be kept alive by the timer after shutdown).
+ *
+ * A live pairing code is a credential: it is printed only on an interactive
+ * terminal (0.10.5 RC-1). Non-interactive logs — containers, log
+ * aggregation — get a one-time notice pointing at `bun run pair` instead,
+ * so a log reader cannot collect a reusable login credential.
  */
 function startPairingBanner(pairing: PairingCodes, port: number): () => void {
   let current: string | undefined;
+  const interactive = process.stdout.isTTY === true;
 
   const rotate = () => {
     if (current !== undefined) pairing.revoke(current);
     const issued = pairing.issue();
     current = issued.code;
-    const minutes = Math.max(1, Math.round(issued.expiresIn / 60));
-    console.log(
-      `[muzzle-server] pairing code: ${formatPairingCode(issued.code)} — ` +
-        `open http://localhost:${port}/login and enter it (valid ${minutes} min, single use)`,
-    );
+    if (interactive) {
+      const minutes = Math.max(1, Math.round(issued.expiresIn / 60));
+      console.log(
+        `[muzzle-server] pairing code: ${formatPairingCode(issued.code)} — ` +
+          `open http://localhost:${port}/login and enter it (valid ${minutes} min, single use)`,
+      );
+    }
   };
 
   rotate();
+  if (!interactive) {
+    console.log(
+      "[muzzle-server] pairing codes are not printed to non-interactive logs; " +
+        "run `bun run pair` on the host to mint one (single use)",
+    );
+  }
   pairing.onConsume = (code) => {
     if (code === current) rotate();
   };
@@ -165,13 +187,20 @@ function startPairingBanner(pairing: PairingCodes, port: number): () => void {
 }
 
 /**
- * Runs `fn` in an HTTP request context when an id was minted (API/WS paths);
- * a no-op for static requests. The guard → route → service pipeline (and
- * error responses) then shares one AsyncLocalStorage store per request.
- * Long-lived dependencies stay explicit in the composition root.
+ * Runs `fn` in an HTTP request context (API/WS paths and error answers); the
+ * guard → route → service pipeline (and error responses) then shares one
+ * AsyncLocalStorage store per request, including the resolved edge context
+ * (trusted-proxy client IP, secure hop, public host). The response finalizer
+ * does NOT rely on this store for the request id — it receives the id
+ * explicitly (review follow-up on 0ce5a71f). Long-lived dependencies stay
+ * explicit in the composition root.
  */
-function runWithRequestContext<T>(requestId: string | undefined, fn: () => T): T {
-  return requestId === undefined ? fn() : withAppContext({ kind: "http", requestId }, fn);
+function runWithRequestContext<T>(
+  requestId: string | undefined,
+  edge: EdgeContext | undefined,
+  fn: () => T,
+): T {
+  return requestId === undefined ? fn() : withAppContext({ kind: "http", requestId, edge }, fn);
 }
 
 interface ServerHandle {
@@ -182,23 +211,10 @@ interface ServerHandle {
   stopPairingBanner: () => void;
   stopLogPrune: () => void;
   stopOperationsExpiry: () => void;
+  stopAdminWsSweep: () => void;
+  stopRateLimitSweep: () => void;
   stopSources: () => void;
   browserService: BrowserService | null;
-}
-
-/**
- * CSRF guard for cookie-authenticated browsers: a browser POST sends `Origin`,
- * and a cross-site one does not match the request host, so the session cookie
- * (SameSite=Lax) cannot be ridden by another site. Origins explicitly
- * allowlisted in `MUZZLE_CORS_ORIGIN` are an operator decision and pass — this
- * is what lets the Vite dev server talk to a real Muzzle process. Tools
- * authenticate with Bearer/Basic and send no cookie; same-origin posts match
- * and pass. A missing Origin is a non-browser call — allowed.
- */
-function crossSiteMutation(req: Request, url: URL, allowedOrigins: readonly string[]): boolean {
-  if (req.method === "GET" || req.method === "HEAD") return false;
-  if (!req.headers.get("cookie")) return false;
-  return crossOrigin(req, url, allowedOrigins);
 }
 
 async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {
@@ -207,6 +223,8 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopPairingBanner();
   handle.stopLogPrune();
   handle.stopSources();
+  handle.stopAdminWsSweep();
+  handle.stopRateLimitSweep();
   // Browser sessions first: their teardown closes navigator contexts (and
   // with them the ingress pools) while the rest of the server is still up.
   await handle.browserService?.stop();
@@ -223,32 +241,48 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   }
 }
 
-/** Top-level HTTP composition: CORS, /ws/exclave + /ws/admin, API route table, static fallback. */
+/**
+ * Top-level HTTP composition: CORS, /ws/exclave + /ws/admin, API route table, static fallback.
+ * Every response passes the unified finalizer (security headers + request id),
+ * including raw `new Response` answers from feature routes and static files.
+ */
 class MuzzleApp {
   constructor(private readonly deps: AppDeps) {}
 
   async handle(req: Request, server: Bun.Server<SocketData>): Promise<Response | undefined> {
     const url = new URL(req.url);
+    // One request id per request, minted up front: the finalizer stamps it on
+    // EVERY response (JSON, raw `new Response`, static, preflight, error) —
+    // it is passed explicitly because the finalizer runs outside the
+    // request-scoped AsyncLocalStorage store (review follow-up on 0ce5a71f).
+    const requestId = newRequestId();
 
     if (req.method === "OPTIONS") {
-      return preflight(this.deps.config, req.headers.get("origin"));
+      return finalizeResponse(preflight(this.deps.config, req.headers.get("origin")), requestId);
     }
 
     const isWs = url.pathname.startsWith("/ws");
     const isApi = isApiPath(url.pathname);
-    const requestId = isApi || isWs ? newRequestId() : undefined;
+    // The edge context is resolved once per request from the socket peer:
+    // forwarded headers are honored only when the peer is a trusted proxy.
+    const edge =
+      isApi || isWs
+        ? resolveEdgeContext(req, server.requestIP(req)?.address, this.deps.config.trustProxy)
+        : undefined;
 
     let response: Response | undefined;
     try {
-      if (isWs) response = await this.handleWs(url, req, server, requestId);
-      else if (isApi) response = await this.handleApi(url, req, server, requestId);
+      if (isWs) response = await this.handleWs(url, req, server, requestId, edge);
+      else if (isApi) response = await this.handleApi(url, req, server, requestId, edge);
       else response = handleStaticRequest(req, url, this.deps.config);
     } catch (error) {
-      response = runWithRequestContext(requestId, () => errorResponse(error));
+      response = runWithRequestContext(requestId, edge, () => errorResponse(error));
     }
 
     // A successful WS upgrade returns undefined: the socket is hijacked.
-    return response === undefined ? undefined : withCors(req, response, this.deps.config);
+    return response === undefined
+      ? undefined
+      : finalizeResponse(withCors(req, response, this.deps.config), requestId);
   }
 
   private async handleWs(
@@ -256,20 +290,23 @@ class MuzzleApp {
     req: Request,
     server: Bun.Server<SocketData>,
     requestId: string | undefined,
+    edge: EdgeContext | undefined,
   ): Promise<Response | undefined> {
     // The upgrade itself runs in an HTTP context so early 401/400/429
     // responses carry x-request-id; WS events re-enter the socket's own
     // context inside the hub's WS handler.
     if (url.pathname === "/ws/admin") {
-      return runWithRequestContext(requestId, () => this.deps.adminTransport.upgrade(req, server));
+      return runWithRequestContext(requestId, edge, () =>
+        this.deps.adminTransport.upgrade(req, server),
+      );
     }
     // Exclave channels moved to the dedicated mTLS TCP port (muzzle-tcp-v2).
     if (url.pathname === "/ws/exclave") {
-      return runWithRequestContext(requestId, () =>
+      return runWithRequestContext(requestId, edge, () =>
         errorJson("Exclave channels use the dedicated TCP port, not WebSocket.", 400),
       );
     }
-    return runWithRequestContext(requestId, () => errorJson("Unknown WebSocket path.", 400));
+    return runWithRequestContext(requestId, edge, () => errorJson("Unknown WebSocket path.", 400));
   }
 
   private async handleApi(
@@ -277,15 +314,16 @@ class MuzzleApp {
     req: Request,
     server: Bun.Server<SocketData>,
     requestId: string | undefined,
+    edge: EdgeContext | undefined,
   ): Promise<Response> {
     const startedAt = performance.now();
-    const response = await runWithRequestContext(requestId, () => {
-      if (crossSiteMutation(req, url, this.deps.config.corsOrigins)) {
+    const response = await runWithRequestContext(requestId, edge, () => {
+      if (strictCookieMutationBlocked(req, url, this.deps.config.corsOrigins)) {
         return errorJson("Cross-site request blocked.", 403);
       }
       return this.deps.router.handle(req, {
         url,
-        ip: requestIp(server, req),
+        ip: edge?.clientIp ?? requestIp(server, req, this.deps.config.trustProxy),
       });
     });
     const ms = (performance.now() - startedAt).toFixed(1);
@@ -349,8 +387,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         `Exclave binaries pin this cert at build time; configure MUZZLE_TLS_CERT_PATH for production.`,
     );
   }
-  const auth = new Auth(db, config);
-  const pairing = new PairingCodes();
+  // The shared rate-limit registry (0.10.5 RC-1): independent bounded buckets
+  // per domain (auth_login, admin_api_auth, auth_pairing, exclave_mtls_auth,
+  // execd_download) — no domain shares state with another.
+  const rateLimits = new RateLimiterRegistry();
+  const auth = new Auth(db, config, rateLimits);
+  const pairing = new PairingCodes(rateLimits);
   const providers = createProviderRegistry((id) => loadProviderSlot(db, id, config));
   const revealFlight = createSingleFlight();
 
@@ -582,6 +624,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     auth,
     notifications: hub,
     corsOrigins: config.corsOrigins,
+    trustProxy: config.trustProxy,
   });
   const buildQueue = new BuildQueue(2);
   const router = new Router();
@@ -653,15 +696,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   try {
     server = Bun.serve<SocketData>({
       port: config.port,
+      // Loopback by default (0.10.5 RC-1): the admin console is not reachable
+      // from the network unless the operator explicitly sets MUZZLE_HTTP_HOST.
+      hostname: config.host,
       tls,
       fetch: (req, socketServer) => app.handle(req, socketServer),
       websocket: createHubWsHandler({ admin: adminTransport }),
       error(error) {
         console.error(`[muzzle-server] unhandled server error: ${error.message}`);
-        return Response.json(
-          { error: "Internal server error." },
-          { status: 500, headers: { "cache-control": "no-store" } },
-        );
+        // No request pipeline ran here, so the id is minted for the header.
+        return finalizeResponse(errorJson("Internal server error.", 500), newRequestId());
       },
     });
   } catch (error) {
@@ -702,6 +746,36 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     }
   }, OPERATION_LIMITS.sweeperIntervalMs);
   operationsExpiryTimer.unref?.();
+  // Admin WS session sweep (0.10.5 RC-1): on the heartbeat interval, close
+  // admin channels whose session expired — logout revocation closes them
+  // immediately through the Auth event; this catches silent expiry.
+  const adminWsSweepTimer = setInterval(() => {
+    try {
+      adminTransport.sweepExpiredSessions();
+    } catch (error) {
+      console.warn(
+        `[muzzle-server] admin WS session sweep failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }, config.heartbeatIntervalMs);
+  adminWsSweepTimer.unref?.();
+  // Rate-limit registry sweep (0.10.5 RC-1): dead keys (one-off failures from
+  // rotating addresses) are dropped periodically so the bounded domain maps
+  // never pile up until restart.
+  const rateLimitSweepTimer = setInterval(() => {
+    try {
+      rateLimits.sweep();
+    } catch (error) {
+      console.warn(
+        `[muzzle-server] rate-limit sweep failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }, 60_000);
+  rateLimitSweepTimer.unref?.();
   const logPruneTimer = setInterval(
     () => {
       pruneOpLogs(db);
@@ -848,6 +922,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           db,
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
+          stopAdminWsSweep: () => clearInterval(adminWsSweepTimer),
+          stopRateLimitSweep: () => clearInterval(rateLimitSweepTimer),
           stopOperationsExpiry: () => {
             clearInterval(operationsExpiryTimer);
             // Hub shutdown drops the in-memory waiters (they resolve with a

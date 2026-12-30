@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { basename, join } from "node:path";
 import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import type { ServerConfig } from "../../core/config";
@@ -8,6 +10,7 @@ import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import type { ServerCertificate } from "../../core/tls";
+import { PRODUCT_VERSION } from "../../core/version";
 import { type Auth, withAdmin } from "../auth";
 import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
@@ -237,6 +240,17 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
   });
 }
 
+/** sha256 of a file, streamed: a compiled Bun binary is tens of MiB. */
+function sha256File(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(path);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+    stream.on("error", reject);
+  });
+}
+
 async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Response> {
   const input = validateBuildInput(await readJsonObject(req));
 
@@ -271,6 +285,12 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
   );
 
   try {
+    // The initial build is a self-describing release from the start: the
+    // version this Hub embedded and the artifact's sha256 are recorded with
+    // the row, so manifestFor/update.check can offer the artifact immediately.
+    // A NULL artifact_version would keep a brand-new exclave out of
+    // self-update until its first manual rebuild.
+    const artifactSha256 = await sha256File(artifactPath);
     const row = insertExclave(deps.db, {
       id: credentials.id,
       name: input.name,
@@ -281,6 +301,9 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       target: input.target,
       artifactPath,
       artifactSize: size,
+      artifactVersion: PRODUCT_VERSION,
+      artifactSha256,
+      artifactCertFingerprint: credentials.certFingerprint,
       createdAt,
     });
 

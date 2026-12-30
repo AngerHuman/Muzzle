@@ -95,11 +95,14 @@ describe("configuration", () => {
     expect(loadConfig({ exclaveCertAlg: "ml-dsa-65" }, {}).exclaveCertAlg).toBe("ml-dsa-65");
   });
 
-  test("development without a password uses the demo password", () => {
+  test("development without a password generates a random one (demo is explicit opt-in)", () => {
     const config = loadConfig({}, {});
-    expect(config.password).toBe("muzzle");
-    expect(config.passwordSource).toBe("demo");
+    expect(config.passwordSource).toBe("generated");
+    expect(config.password.length).toBeGreaterThan(20);
+    expect(config.password).not.toBe("muzzle");
     expect(config.port).toBe(8081);
+    expect(config.host).toBe("127.0.0.1");
+    expect(config.trustProxy).toEqual([]);
     expect(config.username).toBe("operator");
     expect(config.dbPath).toBe("./data/muzzle.db");
     expect(config.artifactDir).toBe("./data/artifacts");
@@ -110,6 +113,17 @@ describe("configuration", () => {
     expect(config.opsWindowMs).toBe(10_000);
     expect(config.opsFrameBytes).toBe(262_144);
     expect(config.corsOrigins).toEqual(["http://localhost:3000", "http://localhost:5173"]);
+  });
+
+  test("the well-known demo password requires the explicit MUZZLE_ALLOW_DEMO_PASSWORD opt-in", () => {
+    const demo = loadConfig({}, { MUZZLE_ALLOW_DEMO_PASSWORD: "1" });
+    expect(demo.password).toBe("muzzle");
+    expect(demo.passwordSource).toBe("demo");
+
+    // Production never demos, even with the opt-in set.
+    const prod = loadConfig({}, { NODE_ENV: "production", MUZZLE_ALLOW_DEMO_PASSWORD: "1" });
+    expect(prod.passwordSource).toBe("generated");
+    expect(prod.password).not.toBe("muzzle");
   });
 
   test("env password and alias are respected", () => {

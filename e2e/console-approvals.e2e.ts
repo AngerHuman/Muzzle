@@ -313,9 +313,11 @@ describe("console approvals browser smoke (production bundle, isolated Hub)", ()
 
       // CSRF: a valid session cookie with a cross-site Origin is refused.
       const code = await mintPairingCode();
+      // A real browser sends Origin on the redeem POST; the strict guard
+      // (0.10.5) requires the non-empty same-origin one.
       const redeemed = await fetch(`${server.baseUrl}/api/auth/pair/redeem`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", origin: server.baseUrl },
         body: JSON.stringify({ code }),
       });
       expect(redeemed.status).toBe(200);

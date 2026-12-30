@@ -13,6 +13,12 @@
  *   run per agent). Removing the single daemon takes the gate from *all* of
  *   them, so more than one entry is a refusal unless `--force` says "I know,
  *   all of them".
+ * - **a live daemon.** If `systemctl disable --now` fails AND `is-active`
+ *   still reports the unit up, the uninstall ABORTS before touching a single
+ *   file: removing the unit and the binary under a running root daemon would
+ *   print "removed" while the process is alive (0.10.5 T12b). A disable
+ *   failure with the daemon confirmed down (unit not loaded, inactive) stays
+ *   a warning — there is nothing alive left to protect.
  * - **the agent accounts.** It never deletes a user, a home directory or
  *   anything under `/opt/muzzle/agents`: the gate is a convenience on top of
  *   the agent account, and deleting a login is not this command's business.
@@ -116,9 +122,28 @@ export function runUninstall(options: UninstallOptions, deps: UninstallDeps = {}
 
   const disabled = exec(["systemctl", "disable", "--now", "muzzle-execd"]);
   if (disabled.status !== 0) {
+    // 0.10.5 T12b: fail closed. A disable that failed while the daemon is
+    // STILL LIVE must abort the uninstall — removing the unit and the binary
+    // under a running root daemon would print "removed" while the process is
+    // alive. Ask systemd whether the unit is still up (the same probe
+    // `status` uses). OS/external format, not a DTO shape (AGENTS.md
+    // exception): systemctl's stdout is parsed here, not validated as wire
+    // input.
+    const active = exec(["systemctl", "is-active", "muzzle-execd"]);
+    const state = active.stdout.trim() || "unknown";
+    if (state === "active" || state === "activating" || state === "reloading") {
+      err(
+        `muzzle-execd uninstall: \`systemctl disable --now muzzle-execd\` failed ` +
+          `(${disabled.stderr.trim() || `exit ${disabled.status}`}) and the daemon is still ` +
+          `${state}: ABORTING — nothing was removed. Stop the daemon first ` +
+          "(`systemctl stop muzzle-execd`), then re-run.",
+      );
+      return 1;
+    }
     err(
       `WARNING: \`systemctl disable --now muzzle-execd\` failed ` +
-        `(${disabled.stderr.trim() || `exit ${disabled.status}`}); continuing with the files.`,
+        `(${disabled.stderr.trim() || `exit ${disabled.status}`}); the daemon is not running ` +
+        `(${state}), continuing with the files.`,
     );
   } else {
     out("service           muzzle-execd disabled and stopped");

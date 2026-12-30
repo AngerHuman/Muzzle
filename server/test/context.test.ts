@@ -70,10 +70,13 @@ describe("context: HTTP request scope", () => {
     expect(response.headers.get("x-request-id")).toBeTruthy();
   });
 
-  test("static responses do not carry x-request-id", async () => {
+  test("static responses carry x-request-id too (0.10.5 review follow-up)", async () => {
+    // The finalizer receives the request id explicitly from the composition
+    // root (it runs outside the request ALS store), so raw static responses
+    // carry the header exactly like API answers.
     const response = await fetch(`${ctx.baseUrl}/`);
 
     expect(response.ok).toBe(true);
-    expect(response.headers.get("x-request-id")).toBeNull();
+    expect(response.headers.get("x-request-id")).toBeTruthy();
   });
 });

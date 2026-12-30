@@ -232,9 +232,10 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
       this.refuseByCap("maxPerIp", perIp, this.deps.maxPerIp, "MUZZLE_EXCLAVE_MAX_PER_IP");
       return false;
     }
-    // Per-IP credential budget, same as the HTTP admin path: once an IP has
-    // burned its failures, even a valid certificate is dropped at accept.
-    if (this.deps.auth.rateLimit(ip) !== undefined) {
+    // Per-IP credential budget in the DEDICATED mTLS domain (0.10.5 RC-1):
+    // HTTP admin/login failures from the same IP must never drop a valid
+    // exclave certificate, and mTLS failures never burn the HTTP budgets.
+    if (this.deps.auth.rateLimit(ip, "exclave_mtls_auth") !== undefined) {
       return false;
     }
 

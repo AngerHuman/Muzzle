@@ -688,12 +688,14 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       const ip = peer.remoteAddress ?? "unknown";
 
       if (!resolved) {
-        deps.auth.recordFailure(ip);
+        // mTLS failures budget in the dedicated exclave_mtls_auth domain
+        // (0.10.5 RC-1): they must not burn the HTTP admin/login budgets.
+        deps.auth.recordFailure(ip, "exclave_mtls_auth");
         return { ok: false, code: 4401, reason: "invalid_certificate" };
       }
       const exclave = resolved.row;
       if (exclave.revoked_at) {
-        deps.auth.recordFailure(ip);
+        deps.auth.recordFailure(ip, "exclave_mtls_auth");
         return { ok: false, code: 4403, reason: "revoked" };
       }
 

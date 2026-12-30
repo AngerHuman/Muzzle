@@ -1,10 +1,10 @@
 import { IsNotEmpty, IsString, Validator, type ValidatorClass } from "@muzzle/validator";
 import { readJsonObject } from "../../core/http/body";
-import { crossOrigin } from "../../core/http/origin";
+import { crossOrigin, isJsonContentType, originAbsentOrCross } from "../../core/http/origin";
 import { errorJson, json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
 import { normalizePairingCode, type PairingCodes } from "./pairing";
-import { type Auth, withAdmin } from "./service";
+import { type Auth, credentialsFromRequest, withAdmin } from "./service";
 import type { AdminIdentity, LoginResponse, PairingResponse, SessionResponse } from "./types";
 
 export interface AuthRouteDeps {
@@ -60,11 +60,15 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
   });
 
   // Redeeming a code is public, because the code is the credential. The
-  // browser path (`/api/auth/pair/redeem`) sets the HttpOnly session cookie;
-  // the CLI path (`/api/auth/pair/consume`) returns the bearer token.
+  // browser path (`/api/auth/pair/redeem`) sets the HttpOnly session cookie
+  // and therefore runs the STRICT CSRF guard (a non-empty same-origin Origin
+  // plus a JSON Content-Type — 0.10.5 RC-1): a cross-site page must not
+  // redeem a code into the visitor's browser. The CLI path
+  // (`/api/auth/pair/consume`) returns the bearer token and keeps the lenient
+  // origin check — no ambient cookie rides it.
   router.add("/api/auth/pair/redeem", {
     POST: async (req, ctx) => {
-      const redeemed = await redeemPairingCode(req, ctx.url, ctx.ip, deps);
+      const redeemed = await redeemPairingCode(req, ctx.url, ctx.ip, deps, true);
       if (redeemed instanceof Response) return redeemed;
 
       const { token, identity } = redeemed;
@@ -76,7 +80,7 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
 
   router.add("/api/auth/pair/consume", {
     POST: async (req, ctx) => {
-      const redeemed = await redeemPairingCode(req, ctx.url, ctx.ip, deps);
+      const redeemed = await redeemPairingCode(req, ctx.url, ctx.ip, deps, false);
       if (redeemed instanceof Response) return redeemed;
 
       const { token, identity } = redeemed;
@@ -102,10 +106,14 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
 
   router.add("/api/auth/logout", {
     POST: withAdmin(deps.auth, async (req) => {
-      const token = deps.auth.sessionTokenFromRequest(req);
-      if (token) await deps.auth.deleteSession(token);
+      // Revoke EVERY presented session credential (cookie + bearer), not just
+      // the first one: a request carrying several tokens must not leave a
+      // live session behind (0.10.5 RC-1). Basic auth presents no session.
+      for (const credential of credentialsFromRequest(req)) {
+        if (credential.kind !== "basic") await deps.auth.deleteSession(credential.token);
+      }
       return json({ ok: true }, 200, {
-        "set-cookie": deps.auth.clearSessionCookie(req),
+        "set-cookie": deps.auth.clearSessionCookies(req),
       });
     }),
   });
@@ -113,19 +121,30 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
 
 /**
  * Shared redeem pipeline for both public endpoints: origin check (login CSRF —
- * a cross-site page must not redeem a code into the visitor's browser), guess
- * budget (429, before any body parsing — a banned client must not make the
- * server read megabytes), format check, single-use consume (401), then a
- * fresh admin session.
+ * a cross-site page must not redeem a code into the visitor's browser; the
+ * cookie-setting redeem path runs the STRICT guard, the token-returning
+ * consume path the lenient one), guess budget (429, before any body parsing —
+ * a banned client must not make the server read megabytes), format check,
+ * single-use consume (401), then a fresh admin session.
  */
 async function redeemPairingCode(
   req: Request,
   url: URL,
   ip: string,
   deps: AuthRouteDeps,
+  strict: boolean,
 ): Promise<Response | { token: string; identity: AdminIdentity }> {
-  if (crossOrigin(req, url, deps.corsOrigins)) {
+  const blocked = strict
+    ? originAbsentOrCross(req, url, deps.corsOrigins)
+    : crossOrigin(req, url, deps.corsOrigins);
+  if (blocked) {
     return errorJson("Cross-site request blocked.", 403);
+  }
+  // The strict (cookie-setting) path also requires a JSON Content-Type: a
+  // cross-site HTML form can only send form/text/multipart types, so this
+  // closes the form-post CSRF shape even before the body is read.
+  if (strict && !isJsonContentType(req)) {
+    return errorJson("Expected a JSON request body.", 400);
   }
 
   // Read-only check, moved before body parsing: a rate-limited client gets
@@ -160,9 +179,11 @@ async function redeemPairingCode(
 /**
  * Exchanges the server password for a session token. Kept for the CLI and
  * mobile/TUI clients; the browser signs in with a pairing code instead.
+ * Failures budget in the `auth_login` domain only (0.10.5 RC-1): a password
+ * guesser must not burn the admin API, pairing or mTLS budgets of its IP.
  */
 async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
-  const retryAfter = auth.rateLimit(ip);
+  const retryAfter = auth.rateLimit(ip, "auth_login");
 
   if (retryAfter !== undefined) {
     return errorJson("Too many sign-in attempts. Try again in a minute.", 429, {
@@ -177,11 +198,11 @@ async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   const candidate = parsed.password;
 
   if (candidate.length > MAX_PASSWORD_CHARS || !(await auth.verifyPassword(candidate))) {
-    auth.recordFailure(ip);
+    auth.recordFailure(ip, "auth_login");
     return errorJson("Incorrect password.", 401);
   }
 
-  auth.clearFailures(ip);
+  auth.clearFailures(ip, "auth_login");
   const { token, identity } = await auth.createSession();
   const response: LoginResponse = {
     token,

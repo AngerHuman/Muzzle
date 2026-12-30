@@ -71,8 +71,10 @@ describe("auth", () => {
   });
 
   test("rejects requests with a malformed Authorization header (401)", async () => {
+    // The REAL token with a malformed scheme: the scheme must be exactly
+    // "Bearer", so even the correct token is refused under another one.
     const res = await fetch(`${baseUrl}/health`, {
-      headers: { authorization: "NotBearer ${TOKEN}" },
+      headers: { authorization: `NotBearer ${TOKEN}` },
     });
     expect(res.status).toBe(401);
   });

@@ -95,6 +95,12 @@ export interface NewExclaveRow {
   target: BuildTarget;
   artifactPath: string;
   artifactSize: number;
+  /** Product version embedded in the artifact (the building Hub's version). */
+  artifactVersion: string;
+  /** sha256 of the artifact file (lowercase hex), computed right after the build. */
+  artifactSha256: string;
+  /** Fingerprint of the client certificate the artifact carries. */
+  artifactCertFingerprint: string;
   createdAt: string;
 }
 

@@ -720,9 +720,11 @@ async function main(): Promise<Metrics> {
     const issue = await api("/api/auth/pair", { method: "POST" });
     const { code } = (await issue.json()) as { code: string };
 
+    // A real browser always sends Origin on a POST; the strict redeem guard
+    // (0.10.5) requires the non-empty same-origin one.
     const redeem = await fetch(`${base}/api/auth/pair/redeem`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: base },
       body: JSON.stringify({ code: `${code.slice(0, 3)} ${code.slice(3)}` }),
     });
     assert(redeem.status === 200, `redeem status ${redeem.status}`);
@@ -734,7 +736,7 @@ async function main(): Promise<Metrics> {
 
     const again = await fetch(`${base}/api/auth/pair/redeem`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: base },
       body: JSON.stringify({ code }),
     });
     assert(again.status === 401, `second redeem status ${again.status}`);
@@ -1263,12 +1265,19 @@ async function main(): Promise<Metrics> {
     assert(reconnect.code === 4403, `revoked reconnect close code ${reconnect.code}`);
   });
 
-  await check("startup log prints a six-digit pairing code banner", async () => {
-    const log = await readFile(logPath, "utf8");
-    const match = /pairing code: (\d{3} \d{3})/.exec(log);
-    assert(match, "no pairing code banner in the server log");
-    assert(/\/login/.test(log), "banner does not mention the login page");
-  });
+  await check(
+    "non-TTY startup log carries no live pairing code (0.10.5 banner contract)",
+    async () => {
+      // The bench spawns the server with output piped into a log file
+      // (non-TTY). Since 0.10.5 a live pairing code is printed only on an
+      // interactive terminal, so a piped log must never contain one — and must
+      // instead point the operator at `bun run pair`. Pairing itself keeps
+      // working through the API (checked above: issue + consume + redeem).
+      const log = await readFile(logPath, "utf8");
+      assert(!/pairing code: \d{3} \d{3}/.test(log), "piped log leaked a live pairing code");
+      assert(/bun run pair/.test(log), "non-TTY log does not point at `bun run pair`");
+    },
+  );
 
   await stopServer();
 

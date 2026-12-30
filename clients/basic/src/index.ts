@@ -5,7 +5,7 @@ import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS } from "@muzzle/tunnel";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig, trafficTagCapabilityFromEnv } from "./config";
-import { EgressIdentityWorker } from "./egress/egress-identity";
+import { EgressIdentityWorker, egressIdentityModeFromEnv } from "./egress/egress-identity";
 import { egressOptionsFromEnv } from "./egress/manager";
 import { dialTarget } from "./egress/policy-dialer";
 import { messageOf } from "./egress/utils";
@@ -41,10 +41,12 @@ import {
   clearMarker,
   nodeActivationFs,
   planRecovery,
+  prepareActivation,
   readMarker,
   restorePrevious,
   runActivation,
 } from "./update/activation";
+import { nodeUpdateFs } from "./update/install";
 import { runtimePaths } from "./update/paths";
 import { isSelfCheckInvocation, runSelfCheckInvocation } from "./update/self-check";
 import { createSelfUpdater, type SelfUpdater } from "./update/updater";
@@ -127,15 +129,30 @@ let state: State | undefined;
  *   proven itself yet — count the start;
  * - after {@link MAX_ACTIVATION_ATTEMPTS} fast deaths, the release that was
  *   replaced is put back and exec'd, so a broken build cannot outlive one bad
- *   update.
+ *   update;
+ * - a marker that names a version OTHER than the one running is foreign (a
+ *   swap that never completed, or a leftover from an older release): fail
+ *   closed — clear it without counting a start or rolling back (0.10.5 T2).
  *
  * Every branch fails open: a marker that cannot be read is not a reason to
  * refuse to start.
  */
-function recoverFromActivation(runtime: ReturnType<typeof runtimePaths>): void {
+function recoverFromActivation(
+  runtime: ReturnType<typeof runtimePaths>,
+  runningVersion: string,
+): void {
   const marker = readMarker(nodeActivationFs, runtime.marker);
-  const plan = planRecovery(marker, existsSync(runtime.previous));
+  const plan = planRecovery(marker, existsSync(runtime.previous), runningVersion);
   if (marker === null || plan === "none") return;
+
+  if (plan === "foreign") {
+    log(
+      `update — ignoring a crash-loop marker for v${marker.version} while running ` +
+        `v${runningVersion}; clearing it`,
+    );
+    clearMarker(nodeActivationFs, runtime.marker);
+    return;
+  }
 
   if (plan === "watch") {
     bumpMarker(nodeActivationFs, runtime.marker, marker);
@@ -177,7 +194,7 @@ function getState() {
     // A binary built without an exclave id cannot name its own runtime
     // directory (and cannot be updated at all): the updater simply stays off.
     const runtime = config.exclaveId === "" ? undefined : runtimePaths(config.exclaveId);
-    if (runtime) recoverFromActivation(runtime);
+    if (runtime) recoverFromActivation(runtime, config.version);
 
     // HELLO capabilities (static per binary, like the tool catalog): advertise
     // `browser_direct_media_v1` only when the local egress tunnel is usable —
@@ -236,22 +253,33 @@ function getState() {
       },
     });
     // 0.9.18 egress-identity worker: resolves this exclave's own egress
-    // region (locale/timezone) in the background so browser.open can carry a
-    // per-session identity matching the region the exclave actually dials
-    // from. Started HERE — inside getState(), after the --version /
-    // --self-check / --sudo-gate early exits above, before the stdin read
-    // loop — so the initial probe overlaps the MCP initialize and the tunnel
-    // handshake. Zero-config and in-memory only: the probe dials the fixed
-    // built-in HTTPS geo-JSON endpoints through the policy dialer
-    // (allowedPorts [443], per-attempt dial timeout override); the raw public
-    // IP never leaves the worker. A probe failure never blocks or breaks any
-    // other tool — browser_open falls back with a structured warning.
+    // region (locale/timezone) so browser.open can carry a per-session
+    // identity matching the region the exclave actually dials from.
+    // 0.10.5 T12b: LAZY/OPT-IN — the probe dials third-party geo endpoints,
+    // which necessarily see the exclave's source IP, so it must not run
+    // unless browser.* actually needs an identity or the operator opts in:
+    // - MUZZLE_EGRESS_IDENTITY absent/blank -> lazy: the worker starts
+    //   itself on the first browser.open that waits for an identity;
+    // - set to any value but "off" -> eager opt-in: start() runs HERE,
+    //   inside getState() after the --version / --self-check / --sudo-gate
+    //   early exits, so the initial probe overlaps the MCP initialize and
+    //   the tunnel handshake;
+    // - "off" -> never started; browser.open falls back with the structured
+    //   egressIdentityWarning.
+    // Zero-config and in-memory only: the probe dials the fixed built-in
+    // HTTPS geo-JSON endpoints through the policy dialer (allowedPorts
+    // [443], per-attempt dial timeout override); the raw public IP is never
+    // logged, never returned to callers and never placed in a payload. A
+    // probe failure never blocks or breaks any other tool — browser_open
+    // falls back with a structured warning.
+    const egressIdentityMode = egressIdentityModeFromEnv();
     const egressIdentity = new EgressIdentityWorker({
       dial: (host, port, dialTimeoutMs) =>
         dialTarget({ allowedPorts: [443], dialTimeoutMs }, host, port),
       log,
+      lazy: egressIdentityMode === "lazy",
     });
-    egressIdentity.start();
+    if (egressIdentityMode === "eager") egressIdentity.start();
     const api = new TcpApi(config, session, { egressIdentity });
     // 0.10.0 PR 2: the shared continuation registry — the approval-gated
     // tools (sudo_exec, get_plain_secret, inject_secret) register their
@@ -355,6 +383,13 @@ const pendingCalls = new Set<Promise<void>>();
  * that arrives while the tunnel is closing is cancelled and waited for instead
  * of being replaced by the exec.
  *
+ * Since 0.10.5 T2 the staged update sits at `muzzle-mcp.staged` (pinned by
+ * `staged.json`) until this moment: `prepare` verifies the pin and swaps it
+ * into the live path BEFORE `session.stop()`, so a failed preparation keeps
+ * the tunnel, the egress managers, the pending calls and the disk untouched.
+ * Every failure after `prepare` implies the swap completed, which is what
+ * makes the rollback-on-exit below correct.
+ *
  * `session.stop()` is terminal — the façade never reopens the tunnel — so a
  * failure after it cannot be recovered from inside this image. The process then
  * leaves the host runnable (previous release back on disk, no marker claiming a
@@ -373,6 +408,18 @@ async function tryActivate(): Promise<void> {
   const result = await runActivation({
     staged: () => updater?.staged(),
     pendingCalls: () => pendingCalls.size,
+    // Verify the pin and swap the staged file into the live path BEFORE the
+    // tunnel is closed: a failure here keeps the tunnel up, the egress
+    // managers and the pending calls untouched, and the disk consistent
+    // (0.10.5 T2). Every failure after this point implies the swap completed.
+    prepare: (next) =>
+      prepareActivation({
+        paths: runtime,
+        version: next.version,
+        sha256: next.sha256,
+        fs: nodeActivationFs,
+        updateFs: nodeUpdateFs,
+      }),
     drainReports: () =>
       tools
         .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
@@ -395,18 +442,17 @@ async function tryActivate(): Promise<void> {
         await Promise.race([Promise.allSettled([...pendingCalls]), Bun.sleep(100)]);
       }
     },
-    exec: (next) => {
+    exec: () => {
       const env = activationEnv(process.env, {
         mcpState: encodeMcpState(handler.state()),
         markerPath: runtime.marker,
       });
+      // The swap already moved the staged file to the live path; exec that.
+      // The crash-loop marker was written by `prepare` before the swap.
       activate({
-        binary: next.path,
-        argv: [next.path],
+        binary: runtime.binary,
+        argv: [runtime.binary],
         env,
-        markerPath: runtime.marker,
-        version: next.version,
-        fs: nodeActivationFs,
         execve: bunExecve,
       });
     },

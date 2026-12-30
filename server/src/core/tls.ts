@@ -1,6 +1,5 @@
 import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   fingerprintOfPem as certFingerprint,
@@ -9,6 +8,7 @@ import {
   normalizeFingerprint,
   type SelfSignedCertAlgorithm,
 } from "@muzzle/protocol/x509";
+import { safeWriteFile } from "./db";
 
 /**
  * X.509 helpers for the exclave TCP channel (`muzzle-tcp-v2`). Certificates are
@@ -107,11 +107,14 @@ function readKeyPair(
 /**
  * Resolves the server TLS certificate: from `MUZZLE_TLS_CERT_PATH`/`KEY_PATH`
  * when configured, otherwise a self-signed cert (default ML-DSA-65) persisted
- * next to the database so restarts keep the identity binaries pin. On algorithm
- * drift between the persisted cert and `tlsCertAlg` the cert is kept and a
- * one-shot `console.warn` says how to force regeneration. Only one of the two
- * ENV paths, or only one of the two files on disk, is an error: regenerating on
- * a half pair would silently change the identity binaries pin.
+ * next to the database so restarts keep the identity binaries pin. For a
+ * `:memory:` database (or no dbPath) the pair is generated in RAM only and
+ * nothing is written to disk (0.10.5 security batch: the old fallback wrote
+ * the keypair into the shared, world-readable tmpdir()). On algorithm drift
+ * between the persisted cert and `tlsCertAlg` the cert is kept and a one-shot
+ * `console.warn` says how to force regeneration. Only one of the two ENV
+ * paths, or only one of the two files on disk, is an error: regenerating on a
+ * half pair would silently change the identity binaries pin.
  */
 export function ensureServerCertificate(config: {
   tlsCertPath?: string;
@@ -139,7 +142,20 @@ export function ensureServerCertificate(config: {
     return { certPem, keyPem, fingerprint, source: "configured" };
   }
 
-  const dbDir = config.dbPath && config.dbPath !== ":memory:" ? dirname(config.dbPath) : tmpdir();
+  // A :memory: database has no directory to persist a keypair next to: generate
+  // it in RAM only. Every start gets a fresh ephemeral identity and no key
+  // material ever touches the shared tmpdir.
+  if (!config.dbPath || config.dbPath === ":memory:") {
+    const generated = generateSelfSignedCert({
+      cn: SERVER_CERT_CN,
+      days: config.tlsCertDays ?? DEFAULT_CERT_DAYS,
+      sans: SERVER_CERT_SANS,
+      algorithm: config.tlsCertAlg ?? DEFAULT_CERT_ALG,
+    });
+    return { ...generated, source: "generated" };
+  }
+
+  const dbDir = dirname(config.dbPath);
   const certPath = join(dbDir, "server-cert.pem");
   const keyPath = join(dbDir, "server-key.pem");
   const requestedAlg = config.tlsCertAlg ?? DEFAULT_CERT_ALG;
@@ -180,9 +196,9 @@ export function ensureServerCertificate(config: {
     sans: SERVER_CERT_SANS,
     algorithm: requestedAlg,
   });
-  mkdirSync(dbDir, { recursive: true });
-  writeFileSync(certPath, generated.certPem, { mode: 0o644 });
-  writeFileSync(keyPath, generated.keyPem, { mode: 0o600 });
-  chmodSync(keyPath, 0o600);
+  // Unified safe-write: the directory is created 0700 when missing and the
+  // modes are exact regardless of the process umask.
+  safeWriteFile(certPath, generated.certPem, 0o644);
+  safeWriteFile(keyPath, generated.keyPem, 0o600);
   return { ...generated, source: "generated" };
 }

@@ -6,17 +6,23 @@
  *
  * 1. create the runtime dir `0700` (it holds a binary and a private key's worth
  *    of identity);
- * 2. write the download to `muzzle-mcp.tmp-<pid>` in the SAME directory, so the
- *    final `rename` is atomic (a different file system would copy);
+ * 2. write the download to `muzzle-mcp.staged.tmp-<pid>` in the SAME directory,
+ *    so the final `rename` is atomic (a different file system would copy);
  * 3. hash while writing, and refuse a size or digest mismatch;
  * 4. run the staged binary's own `--self-check` (exit 0, version and digest it
  *    reports must be the manifest's) — this is what proves the artifact is not
  *    just a well-hashed blob but the product version the Hub promised;
- * 5. `chmod 0700`, move the running binary aside to `muzzle-mcp.prev`, then
- *    rename the staged file into place.
+ * 5. `chmod 0700`, then move the verified file to `muzzle-mcp.staged` — the
+ *    STAGED path, never the live `muzzle-mcp` / `.prev` (0.10.5 T2: staging
+ *    must not replace the running binary before activation);
+ * 6. write the pin marker `staged.json` (version + sha256) atomically:
+ *    temp file + fsync + rename, so a crash never leaves a torn marker.
  *
- * Any failure removes the temp file and leaves both the running binary and
- * `.prev` untouched: a broken update must not cost you the working one.
+ * The live binary and `.prev` are swapped only at activation time
+ * (`swapStagedIntoPlace`, driven by `activation.ts`). Any staging failure
+ * removes the temp file and leaves the running binary, `.prev` and any
+ * previously staged update untouched: a broken update must not cost you the
+ * working one.
  */
 
 import { createHash } from "node:crypto";
@@ -36,6 +42,7 @@ import {
 import type { UpdateManifest } from "@muzzle/protocol/update";
 import { SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
 import { sha256File } from "./self-check";
+import { parseStagedMarker, type StagedMarker } from "./validate";
 
 /** The blob the running binary must say about itself (see `--self-check`). */
 export interface SelfCheckReport {
@@ -114,7 +121,10 @@ export class UpdateStageError extends Error {
       | "self_check_sha_mismatch"
       | "download_failed"
       | "dir_insecure"
-      | "install_failed",
+      | "install_failed"
+      | "staged_marker_invalid"
+      | "staged_marker_mismatch"
+      | "staged_sha_mismatch",
     message: string,
   ) {
     super(message);
@@ -126,7 +136,13 @@ export interface StageUpdateOptions {
   fs: UpdateFs;
   manifest: UpdateManifest;
   /** Runtime paths (`update/paths.ts`). */
-  paths: { dir: string; binary: string; previous: string };
+  paths: {
+    dir: string;
+    binary: string;
+    previous: string;
+    staged: string;
+    stagedMarker: string;
+  };
   /** Pulls the artifact, handing each chunk to `write(offset, bytes)`. */
   download: (write: (offset: number, bytes: Uint8Array) => void) => Promise<void>;
   /** Runs `<staged> --self-check` under a deadline. */
@@ -137,21 +153,25 @@ export interface StageUpdateOptions {
 }
 
 export interface StageUpdateResult {
-  /** Where the verified binary now sits (the runtime path). */
-  installedPath: string;
-  /** The release it replaced, or `null` for a first install. */
-  previousPath: string | null;
+  /** Where the verified binary now sits (the staged path, not the live one). */
+  stagedPath: string;
   version: string;
   sha256: string;
 }
 
 /**
- * Downloads, verifies and installs one manifest. Throws {@link UpdateStageError};
+ * Downloads, verifies and stages one manifest. Throws {@link UpdateStageError};
  * the caller turns that into the `failed` posture and keeps running.
+ *
+ * The live `paths.binary` / `paths.previous` are NEVER touched here (0.10.5
+ * T2): the verified file lands on `paths.staged` and is pinned by the atomic
+ * `paths.stagedMarker` marker; the swap into the live path happens only at
+ * activation (`swapStagedIntoPlace`).
  */
 export async function stageUpdate(options: StageUpdateOptions): Promise<StageUpdateResult> {
   const { fs, manifest, paths } = options;
-  const tempPath = `${paths.binary}.tmp-${options.tempSuffix}`;
+  const tempPath = `${paths.staged}.tmp-${options.tempSuffix}`;
+  const markerTempPath = `${paths.stagedMarker}.tmp-${options.tempSuffix}`;
   const log = options.log ?? (() => {});
 
   fs.mkdir(paths.dir);
@@ -171,6 +191,7 @@ export async function stageUpdate(options: StageUpdateOptions): Promise<StageUpd
   // A temp file from a killed previous attempt is not a failed install: it is
   // garbage that must not be mistaken for a partial one.
   if (fs.exists(tempPath)) fs.remove(tempPath);
+  if (fs.exists(markerTempPath)) fs.remove(markerTempPath);
 
   const hash = createHash("sha256");
   let received = 0;
@@ -224,7 +245,16 @@ export async function stageUpdate(options: StageUpdateOptions): Promise<StageUpd
     // Durability is nice-to-have; the rename is the contract.
   }
 
-  const check = await options.selfCheck(tempPath);
+  let check: SelfCheckResult;
+  try {
+    check = await options.selfCheck(tempPath);
+  } catch (error) {
+    fs.remove(tempPath);
+    throw new UpdateStageError(
+      "self_check_failed",
+      `--self-check could not run: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   if (check.kind === "failed") {
     fs.remove(tempPath);
     throw new UpdateStageError("self_check_failed", `--self-check failed: ${check.reason}`);
@@ -244,16 +274,112 @@ export async function stageUpdate(options: StageUpdateOptions): Promise<StageUpd
     );
   }
 
-  // Move the running binary aside first: if this rename fails, nothing has
-  // changed yet and the exception leaves a working process behind.
-  let previousPath: string | null = null;
+  // Invalidate the previous pin BEFORE the new file lands: a crash between
+  // the two renames must never leave a marker vouching for a different file
+  // (the swap verifies the pin and fails closed on any mismatch).
+  if (fs.exists(paths.stagedMarker)) fs.remove(paths.stagedMarker);
+
+  // The verified file moves to the STAGED path only. The live binary and
+  // `.prev` stay exactly as they were until activation swaps them.
+  try {
+    fs.rename(tempPath, paths.staged);
+  } catch (error) {
+    fs.remove(tempPath);
+    throw new UpdateStageError(
+      "install_failed",
+      `could not move the verified file to the staged path: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  // The pin marker, written atomically (temp + fsync + rename): a crash here
+  // leaves either no marker or a complete one, never a torn JSON file.
+  try {
+    const contents = new TextEncoder().encode(
+      `${JSON.stringify({ version: manifest.version, sha256 })}\n`,
+    );
+    fs.writeChunk(markerTempPath, 0, contents);
+    fs.fsync(markerTempPath);
+    fs.rename(markerTempPath, paths.stagedMarker);
+  } catch (error) {
+    // A staged file without its marker can never be activated (recovery and
+    // the swap both require the pin), so remove it rather than leave garbage.
+    fs.remove(markerTempPath);
+    fs.remove(paths.staged);
+    throw new UpdateStageError(
+      "install_failed",
+      `could not write the staged marker: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  log(`staged v${manifest.version} at ${paths.staged}`);
+  return { stagedPath: paths.staged, version: manifest.version, sha256 };
+}
+
+/**
+ * Reads the staged pin marker. A missing, unreadable or malformed marker reads
+ * as `null` — callers fail closed on it (0.10.5 T2).
+ */
+export function readStagedMarker(fs: UpdateFs, path: string): StagedMarker | null {
+  try {
+    if (!fs.exists(path)) return null;
+    return parseStagedMarker(new TextDecoder().decode(fs.readFile(path)));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The activation swap (0.10.5 T2): puts the verified staged file into the live
+ * path, moving the running binary to `.prev`. Everything is verified BEFORE
+ * the first rename, and a failure between the two renames rolls the move
+ * aside back, so a failed swap never costs the working binary:
+ *
+ * 1. the marker must exist, parse, and match the update being activated;
+ * 2. the staged file must still hash to the marker's sha256 (the pin — a file
+ *    swapped or corrupted between staging and activation is refused);
+ * 3. `binary` → `.prev` (an atomic replace of any older `.prev`), then
+ *    `staged` → `binary`; if the second rename fails, `.prev` is moved back;
+ * 4. the marker is removed: the staged update is live now.
+ *
+ * On any verification failure nothing on disk has moved: the live binary,
+ * `.prev`, the staged file and the marker all stay in place.
+ */
+export async function swapStagedIntoPlace(options: {
+  fs: UpdateFs;
+  paths: { binary: string; previous: string; staged: string; stagedMarker: string };
+  expected: { version: string; sha256: string };
+}): Promise<void> {
+  const { fs, paths, expected } = options;
+  const marker = readStagedMarker(fs, paths.stagedMarker);
+  if (marker === null) {
+    throw new UpdateStageError(
+      "staged_marker_invalid",
+      "the staged marker is missing or broken; refusing to swap the staged file in",
+    );
+  }
+  if (marker.version !== expected.version || marker.sha256 !== expected.sha256) {
+    throw new UpdateStageError(
+      "staged_marker_mismatch",
+      `the staged marker (v${marker.version}) does not match the update being activated (v${expected.version})`,
+    );
+  }
+  const hash = await sha256OfFile(fs, paths.staged);
+  if (hash === null || hash !== marker.sha256) {
+    throw new UpdateStageError(
+      "staged_sha_mismatch",
+      "the staged file does not match its sha256 pin; refusing to swap it in",
+    );
+  }
+
+  let movedAside = false;
   if (fs.exists(paths.binary)) {
-    if (fs.exists(paths.previous)) fs.remove(paths.previous);
     try {
+      // rename(2) replaces an older `.prev` atomically; no remove-first window.
       fs.rename(paths.binary, paths.previous);
-      previousPath = paths.previous;
+      movedAside = true;
     } catch (error) {
-      fs.remove(tempPath);
       throw new UpdateStageError(
         "install_failed",
         `could not move the running binary aside: ${
@@ -264,21 +390,29 @@ export async function stageUpdate(options: StageUpdateOptions): Promise<StageUpd
   }
 
   try {
-    fs.rename(tempPath, paths.binary);
+    fs.rename(paths.staged, paths.binary);
   } catch (error) {
     // Put the release we just moved back where it was, so the next start works.
-    if (previousPath !== null && !fs.exists(paths.binary)) fs.rename(previousPath, paths.binary);
-    fs.remove(tempPath);
+    if (movedAside && !fs.exists(paths.binary)) {
+      try {
+        fs.rename(paths.previous, paths.binary);
+      } catch {
+        // Best effort: restorePrevious at the next start heals this too.
+      }
+    }
     throw new UpdateStageError(
       "install_failed",
-      `could not install the staged binary: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      `could not swap the staged binary in: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
-  log(`staged v${manifest.version} at ${paths.binary}`);
-  return { installedPath: paths.binary, previousPath, version: manifest.version, sha256 };
+  // The staged update is live; the pin has done its job. A leftover marker
+  // would be stale (no staged file) and is cleaned at the next recovery.
+  try {
+    fs.remove(paths.stagedMarker);
+  } catch {
+    // Best effort only.
+  }
 }
 
 /**
@@ -329,33 +463,73 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckResult {
 }
 
 /**
+ * Cap on the bytes a `--self-check` may print per stream. Past the cap the
+ * remainder is drained and discarded (never buffered, never left unread — an
+ * undrained pipe blocks the child on a full buffer until the deadline).
+ */
+const SELF_CHECK_OUTPUT_CAP_BYTES = 64 * 1024;
+
+/** Reads one child stream, keeping at most `capBytes` and draining the rest. */
+async function drainCapped(stream: ReadableStream<Uint8Array>, capBytes: number): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let kept = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (kept < capBytes) {
+        const slice = value.subarray(0, capBytes - kept);
+        chunks.push(slice);
+        kept += slice.byteLength;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(kept);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(out);
+}
+
+/**
  * Spawns `<path> --self-check` with the product's own deadline. The child gets a
  * clean environment: a check must never inherit a half-configured session.
+ * Both streams are drained with a bounded buffer, and the timer plus the child
+ * are cleaned up in one `finally` — a timed-out check never leaves the child
+ * running (0.10.5 T2).
  */
 export async function runSelfCheck(
   path: string,
   timeoutMs: number,
   env: Record<string, string | undefined> = process.env,
 ): Promise<SelfCheckResult> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
   const proc = Bun.spawn([path, "--self-check"], {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
     env: cleanSelfCheckEnv(env),
   });
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
-      (async () => ({
-        stdout: await new Response(proc.stdout).text(),
-        exitCode: await proc.exited,
-      }))(),
+      (async () => {
+        const [stdout, , exitCode] = await Promise.all([
+          drainCapped(proc.stdout, SELF_CHECK_OUTPUT_CAP_BYTES),
+          drainCapped(proc.stderr, SELF_CHECK_OUTPUT_CAP_BYTES),
+          proc.exited,
+        ]);
+        return { stdout, exitCode };
+      })(),
       new Promise<"timeout">((resolve) => {
         timer = setTimeout(() => resolve("timeout"), timeoutMs);
       }),
     ]);
     if (result === "timeout") {
-      proc.kill("SIGKILL");
       return { kind: "failed", reason: `timed out after ${timeoutMs}ms` };
     }
     if (result.exitCode !== 0) {
@@ -364,24 +538,29 @@ export async function runSelfCheck(
     return parseSelfCheckOutput(result.stdout);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    // Cleanup in one place: whatever happened above, the child is not left
+    // running and its exit is reaped before this returns.
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+    await proc.exited;
   }
 }
 
+/** The only variables a `--self-check` child inherits (0.10.5 T2). */
+const SELF_CHECK_ENV_ALLOWLIST = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"] as const;
+
 /**
- * The environment a staged binary gets: no `MUZZLE_EMBED_*` and no credentials.
- * A compiled binary carries its identity inside itself; leaving the parent's
- * build/credential variables in place would only let a broken artifact appear
- * to work.
+ * The environment a staged binary gets: an ALLOWLIST, not a blocklist (0.10.5
+ * T2). A `--self-check` needs nothing but a few benign runtime variables;
+ * everything else — every `MUZZLE_*` variable, credentials, URLs, session
+ * state — is dropped by default, so a broken artifact cannot appear to work
+ * because the parent's environment filled in the gaps, and no secret can
+ * leak to the child through an overlooked variable name.
  */
 export function cleanSelfCheckEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) continue;
-    if (key.startsWith("MUZZLE_EMBED_")) continue;
-    if (key === "CLIENT_CERT" || key === "CLIENT_KEY" || key === "SERVER_CERT") continue;
-    if (key === "SERVER_CERTS" || key === "BASE_URL" || key === "EXCLAVE_ID") continue;
-    if (key === "MUZZLE_MCP_STATE") continue;
-    out[key] = value;
+  for (const key of SELF_CHECK_ENV_ALLOWLIST) {
+    const value = env[key];
+    if (value !== undefined) out[key] = value;
   }
   return out;
 }

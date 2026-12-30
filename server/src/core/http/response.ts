@@ -7,19 +7,43 @@ import { HttpError } from "../errors";
 // CORS-safelisted already.
 const EXPOSED_HEADERS = "Content-Disposition, X-Request-Id, Accept-Ranges, Content-Range";
 
-export function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
-  const headers = new Headers(extraHeaders);
+/**
+ * The baseline security headers every response leaving the server carries
+ * (0.10.5 RC-1 response finalizer). Set only when absent — a route may
+ * deliberately carry a stricter value.
+ */
+const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ["x-content-type-options", "nosniff"],
+  ["x-frame-options", "DENY"],
+  ["content-security-policy", "frame-ancestors 'none'"],
+  ["referrer-policy", "no-referrer"],
+];
+
+export type ExtraHeaders = Record<string, string | string[]>;
+
+function applyExtraHeaders(headers: Headers, extraHeaders: ExtraHeaders | undefined): void {
+  for (const [name, value] of Object.entries(extraHeaders ?? {})) {
+    if (Array.isArray(value)) {
+      // Array values append one header each — the logout path clears two
+      // cookie names (the port-suffixed one and the unsuffixed fallback) and
+      // Set-Cookie cannot be comma-combined.
+      for (const entry of value) headers.append(name, entry);
+    } else {
+      headers.set(name, value);
+    }
+  }
+}
+
+export function json(data: unknown, status = 200, extraHeaders?: ExtraHeaders): Response {
+  const headers = new Headers();
+  applyExtraHeaders(headers, extraHeaders);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "no-store");
   setRequestId(headers);
   return new Response(JSON.stringify(data), { status, headers });
 }
 
-export function errorJson(
-  message: string,
-  status: number,
-  extraHeaders?: Record<string, string>,
-): Response {
+export function errorJson(message: string, status: number, extraHeaders?: ExtraHeaders): Response {
   return json({ error: message }, status, extraHeaders);
 }
 
@@ -33,6 +57,41 @@ export function empty(status: number): Response {
 function setRequestId(headers: Headers): void {
   const requestId = currentContext()?.requestId;
   if (requestId) headers.set("x-request-id", requestId);
+}
+
+/**
+ * The unified response finalizer (0.10.5 RC-1): every response leaving the
+ * server — JSON helpers, raw `new Response` answers from feature routes,
+ * static files and error paths — carries the baseline security headers and
+ * the request id. Applied once at the composition root, so a raw Response
+ * can no longer skip them. Existing header values are never overwritten.
+ *
+ * The request id is passed EXPLICITLY by the composition root: the finalizer
+ * runs after the request-scoped AsyncLocalStorage store has been left, so
+ * reading it from the ambient context alone would leave raw/stream/error
+ * responses without the header (review follow-up on 0ce5a71f). The ambient
+ * context is only a fallback for direct callers inside a request scope.
+ */
+export function finalizeResponse(response: Response, requestId?: string): Response {
+  const headers = new Headers(response.headers);
+  let changed = false;
+  for (const [name, value] of SECURITY_HEADERS) {
+    if (!headers.has(name)) {
+      headers.set(name, value);
+      changed = true;
+    }
+  }
+  const id = requestId ?? currentContext()?.requestId;
+  if (id !== undefined && !headers.has("x-request-id")) {
+    headers.set("x-request-id", id);
+    changed = true;
+  }
+  if (!changed) return response;
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 export function preflight(config: ServerConfig, origin: string | null): Response {

@@ -23,6 +23,47 @@ builds, and deployment.
 
 ---
 
+## Upgrading to 0.10.5 (action required for in-place upgrades)
+
+The 0.10.5 security batch changes startup defaults that can refuse or alter
+an existing deployment. Check these before restarting an upgraded Hub:
+
+1. **Database directory permissions (fail-closed startup).** `openDatabase`
+   now refuses to open a database whose **directory** is group/world-accessible
+   (e.g. an existing `./data` created with the default `0755` umask). Startup
+   fails with a remediation message and nothing is modified — the Hub never
+   auto-chmods an operator-owned directory. Fix before restart:
+   `chmod 700 <db-dir> && chmod 600 <db> <db>-wal <db>-shm` (for the default
+   `./data/muzzle.db`: `chmod 700 data && chmod 600 data/muzzle.db*`). New
+   directories are created `0700` and database files are tightened to `0600`
+   automatically; `:memory:` databases skip all of this. The schema version is
+   stamped `3`: older binaries refuse a 0.10.5 database (downgrade not
+   supported), and an unrecognized legacy `ops_log` layout is preserved as
+   `ops_log_backup` instead of being dropped.
+2. **Loopback bind by default.** The HTTP listener now binds `127.0.0.1`
+   unless `MUZZLE_HTTP_HOST` is set. A Hub that must be reachable from the
+   network (containers, reverse proxies) needs the explicit bind host, e.g.
+   `MUZZLE_HTTP_HOST=0.0.0.0` (docker-compose.yml already sets it).
+3. **Trusted proxy is opt-in.** Forwarded headers (`X-Forwarded-For/Proto/
+   Host`) are honored only when the socket peer matches `MUZZLE_TRUST_PROXY`
+   (comma-separated IPs/CIDRs; `true`/`1`/`*` trusts every peer; a malformed
+   entry fails startup). Behind a TLS-terminating proxy, set it to the
+   proxy's address so client IPs, the `Secure` cookie flag and same-origin
+   CSRF checks keep working; without it, forwarded headers are ignored.
+4. **Demo password is explicit opt-in.** The well-known `muzzle` demo
+   password now requires `MUZZLE_ALLOW_DEMO_PASSWORD=1` (non-production);
+   otherwise a random password is generated. Generated passwords and the
+   rotating pairing code are printed only on an interactive terminal —
+   non-interactive logs (containers, aggregation) never collect them; use
+   `bun run pair` on the host to mint a pairing code.
+5. **Stricter cookie-mutation CSRF.** Browser cookie mutations now require a
+   non-empty same-origin `Origin` and (when a body is present) a
+   `Content-Type: application/json`; `POST /api/auth/pair/redeem` likewise.
+   Same-origin browser fetches are unaffected; cross-site forms and
+   origin-less cookie POSTs are refused `403`.
+
+---
+
 ## 1. Startup and lifecycle
 
 `startMuzzleServer()` in `src/app.ts` is the sole composition root:
@@ -117,9 +158,12 @@ An empty string is treated as unset.
 | Variable                                                       | Default                                                 | Purpose                                                                                                                                                                                                                                                                                                                                                                                            |
 | -------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `API_PORT`                                                     | `8081`                                                  | HTTP port; `0` from env is rejected (falls back to `8081`)                                                                                                                                                                                                                                                                                                                                         |
+| `MUZZLE_HTTP_HOST`                                             | `127.0.0.1`                                             | HTTP bind host; loopback by default so the admin console is not network-reachable unless explicitly bound (set `0.0.0.0` inside a container that publishes the port)                                                                                                                                                                                                                               |
+| `MUZZLE_TRUST_PROXY`                                           | off                                                     | trusted reverse proxies as comma-separated IPs/CIDRs (e.g. `10.0.0.0/8`); forwarded headers (`X-Forwarded-For/Proto/Host`) are honored only from these peers. `true`/`1`/`*` trusts every peer; a malformed entry fails startup                                                                                                                                                                    |
 | `MUZZLE_WEB_USERNAME`                                          | `operator`                                              | admin username                                                                                                                                                                                                                                                                                                                                                                                     |
 | `MUZZLE_WEB_PASSWORD`                                          | see below                                               | admin password                                                                                                                                                                                                                                                                                                                                                                                     |
 | `MUZZLE_SERVER_PASSWORD`                                       | —                                                       | legacy alias for `MUZZLE_WEB_PASSWORD`                                                                                                                                                                                                                                                                                                                                                             |
+| `MUZZLE_ALLOW_DEMO_PASSWORD`                                   | off                                                     | `1`/`true`/`yes` — non-production only: use the well-known `muzzle` demo password instead of generating a random one (explicit opt-in; never printed in the banner)                                                                                                                                                                                                                                |
 | `MUZZLE_DB_PATH`                                               | `./data/muzzle.db`                                      | SQLite database path                                                                                                                                                                                                                                                                                                                                                                               |
 | `MUZZLE_ARTIFACT_DIR`                                          | `./data/artifacts`                                      | output directory for compiled artifacts                                                                                                                                                                                                                                                                                                                                                            |
 | `MUZZLE_STATIC_DIR`                                            | `web/dist`                                              | SPA static directory; API still runs if absent                                                                                                                                                                                                                                                                                                                                                     |
@@ -187,8 +231,12 @@ and subresources to other hosts are followed; every egress CONNECT still passes
 the dialer's port + SSRF checks.
 
 Password resolution order: `MUZZLE_WEB_PASSWORD` (or `MUZZLE_SERVER_PASSWORD`) →
-`muzzle` in demo mode (`NODE_ENV` not `production`) → random password printed in
-the startup banner with its source.
+`muzzle` in demo mode (non-production AND the explicit `MUZZLE_ALLOW_DEMO_PASSWORD`
+opt-in) → random password generated at startup. A generated password is printed
+once in the startup banner and only on an interactive terminal — non-interactive
+logs (containers, log aggregation) never collect a reusable credential, and the
+rotating pairing code is likewise printed only on a terminal (use `bun run pair`
+otherwise).
 
 **Build-time (not in `ServerConfig`):** `MUZZLE_EMBED_SERVER_CERTS` is a JSON
 array of PEMs for additional server pins. It is read directly in
