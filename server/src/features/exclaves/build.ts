@@ -339,7 +339,10 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     stderr: "pipe",
   });
 
-  const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  const [stderr, exitCode] = await Promise.all([
+    Bun.readableStreamToText(proc.stderr),
+    proc.exited,
+  ]);
 
   if (exitCode !== 0) {
     removeIfPresent(outfile);

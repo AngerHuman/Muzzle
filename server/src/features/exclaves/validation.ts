@@ -4,11 +4,13 @@ import {
   EXCLAVE_NAME_RE,
   MAX_PORT,
 } from "@muzzle/protocol";
+import { SHA256_HEX_LENGTH, SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
 import {
   CoerceNumber,
   IsEnum,
   IsInt,
   IsNotEmpty,
+  IsOptional,
   IsString,
   Matches,
   Max,
@@ -55,6 +57,20 @@ export function validateBuildInput(body: Record<string, unknown>): ValidatedBuil
     baseUrl: normalizeBaseUrl(dto.baseUrl, dto.port),
     target: dto.target,
   };
+}
+
+const PINS_HASH_MESSAGE = `pinsHash must be a sha256 hex digest (${SHA256_HEX_LENGTH} chars)`;
+
+/**
+ * The rotation-status query (0.10.10 T9b): query-string validation goes
+ * through @muzzle/validator like every other structured input (AGENTS.md) —
+ * no handwritten regex checks in the route.
+ */
+export class RotationStatusQueryDto extends Validator {
+  @Matches(SHA256_HEX_RE, PINS_HASH_MESSAGE)
+  @IsString(PINS_HASH_MESSAGE)
+  @IsOptional()
+  pinsHash?: string;
 }
 
 export function normalizeBaseUrl(raw: string, port: number): string {

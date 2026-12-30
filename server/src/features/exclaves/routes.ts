@@ -7,7 +7,7 @@ import type { ServerConfig } from "../../core/config";
 import { isSqliteConstraintError } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
-import { empty, errorJson, json } from "../../core/http/response";
+import { attachment, empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { policyEpoch } from "../../core/policy-epoch";
 import type { ServerCertificate } from "../../core/tls";
@@ -30,7 +30,6 @@ import {
   toExclaveRecord,
 } from "./service";
 import type { BuildExclaveResponse, ExclaveRecord, PresenceSource } from "./types";
-import { SHA256_HEX_LENGTH, SHA256_HEX_RE } from "./types";
 import {
   type ExclaveUpdateDeps,
   releaseInfo,
@@ -38,7 +37,7 @@ import {
   updateAllExclaves,
   updateExclave,
 } from "./update";
-import { validateBuildInput } from "./validation";
+import { RotationStatusQueryDto, validateBuildInput } from "./validation";
 
 /** The parts of the WS hub the exclaves feature is allowed to use. */
 export interface ExclaveRuntime extends PresenceSource {
@@ -110,10 +109,13 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
       // binaries. With it, safeToRotate requires every exclave to be both fresh
       // AND attested to run a binary carrying that pin set — liveness alone
       // cannot prove the fleet was upgraded (docs/cert-rotation.md).
-      const expectPinsHash = ctx.url.searchParams.get("pinsHash");
-      if (expectPinsHash !== null && !SHA256_HEX_RE.test(expectPinsHash)) {
-        return errorJson(`pinsHash must be a sha256 hex digest (${SHA256_HEX_LENGTH} chars)`, 400);
+      const query = RotationStatusQueryDto.validate({
+        pinsHash: ctx.url.searchParams.get("pinsHash") ?? undefined,
+      });
+      if (!query.ok) {
+        return errorJson(query.issues[0]?.message ?? "Invalid pinsHash.", 400);
       }
+      const expectPinsHash = query.value.pinsHash ?? null;
       const now = Date.now();
       const windowMs = deps.config.rotationWindowMs;
       const exclaves = listExclaveRows(deps.db)
@@ -390,15 +392,7 @@ async function downloadExclave(id: string, deps: ExclaveRouteDeps): Promise<Resp
   if (!(await file.exists())) return errorJson("Artifact not found.", 404);
 
   incrementDownloads(deps.db, id);
-  const fileName = basename(row.artifact_path);
-  return new Response(file, {
-    headers: {
-      "content-type": "application/octet-stream",
-      "content-length": String(file.size),
-      "content-disposition": `attachment; filename="${fileName}"`,
-      "cache-control": "no-store",
-    },
-  });
+  return attachment(file, basename(row.artifact_path));
 }
 
 async function revokeExclave(id: string, deps: ExclaveRouteDeps): Promise<ExclaveRecord> {
