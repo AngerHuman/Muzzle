@@ -101,6 +101,20 @@
  * cannot be shown safely); everything else — toolbars, static content — is
  * captured normally. Residual (documented, same class as the clear tier's):
  * the verify checks the state at scan time, not the captured past.
+ *
+ * 0.10.9 T19b (ticket 29) — native-intrinsics vault: Juggler exposes no
+ * isolated world, so these ops run in the page MAIN world and page JS can
+ * redefine the accessors they rely on after load (isContentEditable,
+ * textContent, style.display, getComputedStyle, Document.querySelector,
+ * String.prototype methods, Object.defineProperty, …). installNativeIntrinsics
+ * (native-intrinsics.ts, context.addInitScript at document-start) captures
+ * the native references into a frozen, non-configurable vault, and both ops
+ * below perform every assertion-critical read/call/write through the
+ * captured natives whenever the vault entry is present, falling back to the
+ * direct access — the previous baseline — when it is absent. Full
+ * out-of-realm evaluation is NOT achievable over Juggler; the residual
+ * threat model is documented in native-intrinsics.ts and
+ * docs/design/navigator.md.
  */
 
 export type EditableContentOp =
@@ -254,8 +268,76 @@ interface PrepDomDocument extends EditableDomDocument {
 
 export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult {
   const g = globalThis as unknown as Record<string, unknown>;
+
+  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
+  // function contract; keep in sync with native-intrinsics.ts, drift-guarded
+  // by native-intrinsics.test.ts). Vault entries are captured at
+  // document-start, before any page script; reads and calls go through the
+  // captured natives via the captured Reflect.apply (a direct call that
+  // Function.prototype.call tampering cannot intercept). Absent entries — or
+  // captured natives that throw because the receiver is not a genuine
+  // instance of the captured interface (SVG/namespaced nodes, shadow roots
+  // for Element-captured methods) — fall back to the direct access, the
+  // 0.10.4 T19a baseline. See native-intrinsics.ts for the threat model.
+  const vault = (() => {
+    const v = g.__muzzle_native_intrinsics__;
+    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
+  })();
+  const vaultApply = vault?.reflectApply as
+    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
+    | undefined;
+  const vget = (key: string, obj: unknown, prop: string): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, obj, []);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline read.
+      }
+    }
+    return (obj as Record<string, unknown> | null | undefined)?.[prop];
+  };
+  const vcall = (
+    key: string,
+    thisArg: unknown,
+    args: unknown[],
+    fallback: () => unknown,
+  ): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, thisArg, args);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline call.
+      }
+    }
+    return fallback();
+  };
+  const vset = (key: string, obj: unknown, value: unknown, fallback: () => void): void => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        vaultApply(fn, obj, [value]);
+        return;
+      } catch {
+        // Not a genuine instance of the captured interface — baseline write.
+      }
+    }
+    fallback();
+  };
+  // String helpers over the captured String.prototype methods — page JS can
+  // replace those prototypes after load; the vault path cannot be blinded.
+  const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
+  const lower = (s: string): string =>
+    vcall("strToLowerCase", s, [], () => s.toLowerCase()) as string;
+  const includesStr = (haystack: string, needle: string): boolean =>
+    vcall("strIncludes", haystack, [needle], () => haystack.includes(needle)) as boolean;
+  const sliceStr = (s: string, start: number, end: number): string =>
+    vcall("strSlice", s, [start, end], () => s.slice(start, end)) as string;
+  const trimStr = (s: string): string => vcall("strTrim", s, [], () => s.trim()) as string;
+
   const doc = g.document as PrepDomDocument | undefined;
-  if (doc === undefined || doc.childNodes === undefined) {
+  if (doc === undefined || vget("childNodesGet", doc, "childNodes") === undefined) {
     // Detached frame / no document — fail closed like the phase-1 op; the
     // caller's per-frame classification decides skip vs refuse.
     throw new Error("snapshot prep op: no document");
@@ -264,7 +346,8 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   const asArray = (list: ArrayLike<unknown> | undefined): unknown[] => {
     const out: unknown[] = [];
     if (list !== undefined) {
-      for (let i = 0; i < list.length; i++) out.push(list[i]);
+      // Indexed assignment only (no Array.prototype.push — mutable prototype).
+      for (let i = 0; i < list.length; i++) out[out.length] = list[i];
     }
     return out;
   };
@@ -273,38 +356,49 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   // Mirror of detectChallengeInPage (challenge.ts) — see the parity test in
   // editable-content.test.ts that keeps the two copies in sync. Only the
   // matched kind crosses into the navigator process, never page text.
+  // 0.10.9 T19b: every read below goes through the vault prelude, so page JS
+  // that tampered with String.prototype, the Document methods or the title /
+  // body / innerText getters after load cannot blind the detection.
   let challengeKind: string | null = null;
   {
-    const title = (doc.title ?? "").toLowerCase();
+    const title = lower(strOf(vget("titleGet", doc, "title")));
     let fullText = "";
     try {
       // innerText (rendered, visible text) is deliberate: challenge markers
-      // must match what the user sees, not hidden DOM text.
-      // biome-ignore lint/performance/useDomNodeTextContent: visible rendered text is the detection signal, not raw DOM text
-      fullText = doc.body?.innerText ?? "";
+      // must match what the user sees, not hidden DOM text. (The read goes
+      // through the vault prelude, so no useDomNodeTextContent suppression
+      // is needed on this line.)
+      const body = vget("bodyGet", doc, "body") as { innerText?: string } | null | undefined;
+      fullText = body != null ? strOf(vget("innerTextGet", body, "innerText")) : "";
     } catch {
       fullText = "";
     }
-    const text = fullText.slice(0, 4096).toLowerCase();
+    const text = lower(sliceStr(fullText, 0, 4096));
 
-    if (title.includes("just a moment") || title.includes("attention required")) {
+    if (includesStr(title, "just a moment") || includesStr(title, "attention required")) {
       challengeKind = "cloudflare";
     } else {
       const WALL_TEXT_MAX_CHARS = 2000;
       let interactive = false;
-      if (typeof doc.querySelector === "function") {
-        try {
-          interactive =
-            doc.querySelector(
-              "input, button, select, textarea, form, [role=checkbox], [role=button]",
-            ) != null;
-        } catch {
-          interactive = false;
-        }
+      try {
+        const found = vcall(
+          "docQuerySelector",
+          doc,
+          ["input, button, select, textarea, form, [role=checkbox], [role=button]"],
+          () =>
+            typeof doc.querySelector === "function"
+              ? doc.querySelector(
+                  "input, button, select, textarea, form, [role=checkbox], [role=button]",
+                )
+              : null,
+        );
+        interactive = found != null;
+      } catch {
+        interactive = false;
       }
       const wallShaped = fullText.length <= WALL_TEXT_MAX_CHARS && interactive;
 
-      if (wallShaped && typeof doc.querySelectorAll === "function") {
+      if (wallShaped) {
         const vendorNeedles: Array<[string, string]> = [
           ["cloudflare", "challenges.cloudflare.com"],
           ["cloudflare", "turnstile/v0"],
@@ -316,17 +410,28 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
         ];
         let nodes: ArrayLike<unknown>;
         try {
-          nodes = doc.querySelectorAll("script[src], link[href]");
+          nodes = vcall("docQuerySelectorAll", doc, ["script[src], link[href]"], () =>
+            typeof doc.querySelectorAll === "function"
+              ? doc.querySelectorAll("script[src], link[href]")
+              : [],
+          ) as ArrayLike<unknown>;
         } catch {
           nodes = [];
         }
+        // Indexed loops only — for..of and array destructuring use the Array
+        // iterator protocol, which page JS can override after load.
         for (let i = 0; i < nodes.length && challengeKind === null; i++) {
           const node = nodes[i] as { src?: unknown; href?: unknown };
-          const url =
-            `${typeof node.src === "string" ? node.src : ""} ${typeof node.href === "string" ? node.href : ""}`.toLowerCase();
-          for (const [kind, needle] of vendorNeedles) {
-            if (url.includes(needle)) {
-              challengeKind = kind;
+          // Captured IDL getters; a captured getter throws for the wrong
+          // interface (a link has no script src), which vget maps to the
+          // direct-read baseline for that node.
+          const url = lower(
+            `${strOf(vget("scriptSrcGet", node, "src"))} ${strOf(vget("linkHrefGet", node, "href"))}`,
+          );
+          for (let n = 0; n < vendorNeedles.length; n++) {
+            const pair = vendorNeedles[n] as [string, string];
+            if (includesStr(url, pair[1])) {
+              challengeKind = pair[0];
               break;
             }
           }
@@ -354,9 +459,10 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
           ["generic", "are you a robot"],
           ["generic", "complete the security check"],
         ];
-        for (const [kind, needle] of markers) {
-          if (title.includes(needle) || text.includes(needle)) {
-            challengeKind = kind;
+        for (let m = 0; m < markers.length; m++) {
+          const pair = markers[m] as [string, string];
+          if (includesStr(title, pair[1]) || includesStr(text, pair[1])) {
+            challengeKind = pair[0];
             break;
           }
         }
@@ -369,16 +475,19 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   // snapshotRootSelector logic (ticket T19).
   let rootSelector: "body" | ":root" | undefined;
   if (request.isMainFrame === true) {
-    const rootEl = doc.documentElement ?? null;
-    const tag = (((rootEl as EditableDomEl | null)?.tagName ?? "") as string).toLowerCase();
-    rootSelector = tag === "html" && doc.body != null ? "body" : ":root";
+    const rootEl = vget("documentElementGet", doc, "documentElement") as
+      | EditableDomEl
+      | null
+      | undefined;
+    const tag = lower(strOf(rootEl != null ? vget("tagNameGet", rootEl, "tagName") : ""));
+    rootSelector = tag === "html" && vget("bodyGet", doc, "body") != null ? "body" : ":root";
   }
 
   // --- 3. designMode documents: every element reports isContentEditable, so
   // the walk would choose the document root as an editable host. Refuse
   // BEFORE mutating anything (fail-closed; the caller maps the throw to
   // snapshot_unredactable).
-  if (doc.designMode === "on") {
+  if (vget("designModeGet", doc, "designMode") === "on") {
     throw new Error("snapshot prep op: designMode document");
   }
 
@@ -386,37 +495,47 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   // the editableElementsFound count: every isContentEditable element counts,
   // even one whose textContent is currently empty — the caller needs the
   // count to prove the post-capture scan fast-path is safe.
-  const rootEl = doc.documentElement ?? null;
-  const isHeadEl = (el: EditableDomEl): boolean => (el.tagName ?? "").toLowerCase() === "head";
+  const rootEl = vget("documentElementGet", doc, "documentElement") as
+    | EditableDomNode
+    | null
+    | undefined;
+  const tagOf = (el: EditableDomEl): string => lower(strOf(vget("tagNameGet", el, "tagName")));
+  const isHeadEl = (el: EditableDomEl): boolean => tagOf(el) === "head";
   const chosen: EditableDomEl[] = [];
   let editableElementsFound = 0;
   {
     const stack: EditableDomNode[] = [doc];
     while (stack.length > 0) {
-      const node = stack.pop() as EditableDomNode;
-      const children = asArray(node.childNodes);
+      // Length truncation instead of Array.prototype.pop (mutable prototype).
+      const node = stack[stack.length - 1] as EditableDomNode;
+      stack.length -= 1;
+      const children = asArray(
+        vget("childNodesGet", node, "childNodes") as ArrayLike<unknown> | undefined,
+      );
       for (let i = 0; i < children.length; i++) {
         const child = children[i] as EditableDomEl;
-        if (child.nodeType !== 1) continue;
-        if (rootEl !== null && child === rootEl) {
+        if ((vget("nodeTypeGet", child, "nodeType") as number | undefined) !== 1) continue;
+        if (rootEl != null && child === rootEl) {
           // Document root: descend without an editability test (never a
           // target — emptying it would detach <head>/<body>).
-          if (child.shadowRoot != null) stack.push(child.shadowRoot);
-          stack.push(child);
+          const rootShadow = vget("shadowRootGet", child, "shadowRoot");
+          if (rootShadow != null) stack[stack.length] = rootShadow as EditableDomNode;
+          stack[stack.length] = child;
           continue;
         }
         if (isHeadEl(child)) continue; // head content is never captured
-        if (child.isContentEditable === true) {
+        if (vget("isContentEditableGet", child, "isContentEditable") === true) {
           editableElementsFound += 1;
-          if (((child.textContent ?? "") as string).trim() !== "") {
+          if (trimStr(strOf(vget("textContentGet", child, "textContent"))) !== "") {
             // Outermost non-empty editable region: chosen exactly once, never
             // descended into (nested editables go away with it).
-            chosen.push(child);
+            chosen[chosen.length] = child;
             continue;
           }
         }
-        if (child.shadowRoot != null) stack.push(child.shadowRoot);
-        stack.push(child);
+        const shadowRoot = vget("shadowRootGet", child, "shadowRoot");
+        if (shadowRoot != null) stack[stack.length] = shadowRoot as EditableDomNode;
+        stack[stack.length] = child;
       }
     }
   }
@@ -445,12 +564,21 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   // primitive fields, and is read by name (`result.stash`).
   const stash: EditableStash = { entries: [] };
   const withStash = <R extends object>(result: R): R => {
-    Object.defineProperty(result, "stash", {
-      value: stash,
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
+    // 0.10.9 T19b: the captured Object.defineProperty when the vault is
+    // present — a page-neutered defineProperty cannot silently drop the
+    // stash binding (which would leave regions cleared with no restore).
+    vcall(
+      "defineProperty",
+      undefined,
+      [result, "stash", { value: stash, enumerable: false, configurable: true, writable: true }],
+      () =>
+        Object.defineProperty(result, "stash", {
+          value: stash,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        }),
+    );
     return result;
   };
 
@@ -460,12 +588,17 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
     // subtrees are excluded from the aria capture in every mode).
     for (let i = 0; i < chosen.length; i++) {
       const el = chosen[i] as EditableDomEl;
-      const style = el.style;
+      const style = vget("styleGet", el, "style") as { display?: string } | null | undefined;
       if (style == null) {
         throw new Error("snapshot prep op: style unavailable");
       }
-      stash.entries.push({ target: el, display: style.display ?? "" });
-      style.display = "none";
+      stash.entries[stash.entries.length] = {
+        target: el,
+        display: strOf(vget("styleDisplayGet", style, "display")),
+      };
+      vset("styleDisplaySet", style, "none", () => {
+        style.display = "none";
+      });
     }
     return withStash({ ...base, hidden: chosen.length, stashed: true });
   }
@@ -473,20 +606,39 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
   // clear tier: empty the chosen regions, stashing the ORIGINAL child nodes.
   for (let i = 0; i < chosen.length; i++) {
     const el = chosen[i] as EditableDomEl;
-    if (typeof el.replaceChildren !== "function") {
+    // The guard accepts the captured native when the vault carries it — a
+    // page that deleted the element's own replaceChildren cannot blind the
+    // clear (and cannot fake it either: the captured native is the real one).
+    if (
+      typeof el.replaceChildren !== "function" &&
+      typeof vault?.elReplaceChildren !== "function"
+    ) {
       throw new Error("snapshot prep op: replaceChildren unavailable");
     }
-    stash.entries.push({ target: el, nodes: asArray(el.childNodes) });
-    el.replaceChildren();
+    stash.entries[stash.entries.length] = {
+      target: el,
+      nodes: asArray(vget("childNodesGet", el, "childNodes") as ArrayLike<unknown> | undefined),
+    };
+    vcall("elReplaceChildren", el, [], () => el.replaceChildren?.());
     // A shadow root's content is NOT removed by emptying the host's light
-    // DOM — empty it too.
-    const shadow = el.shadowRoot;
+    // DOM — empty it too. (The captured Element.prototype.replaceChildren
+    // throws on a ShadowRoot — not an Element instance — so vcall falls back
+    // to the direct call for shadow roots by design.)
+    const shadow = vget("shadowRootGet", el, "shadowRoot") as EditableDomNode | null | undefined;
     if (shadow != null) {
-      if (typeof shadow.replaceChildren !== "function") {
+      if (
+        typeof shadow.replaceChildren !== "function" &&
+        typeof vault?.elReplaceChildren !== "function"
+      ) {
         throw new Error("snapshot prep op: replaceChildren unavailable");
       }
-      stash.entries.push({ target: shadow, nodes: asArray(shadow.childNodes) });
-      shadow.replaceChildren();
+      stash.entries[stash.entries.length] = {
+        target: shadow,
+        nodes: asArray(
+          vget("childNodesGet", shadow, "childNodes") as ArrayLike<unknown> | undefined,
+        ),
+      };
+      vcall("elReplaceChildren", shadow, [], () => shadow.replaceChildren?.());
     }
   }
   return withStash({ ...base, cleared: chosen.length, stashed: true });
@@ -502,23 +654,83 @@ export function snapshotPrepOp(request: SnapshotPrepRequest): SnapshotPrepResult
  * (Type-only references are erased at runtime and are safe.) Keep every
  * helper inline below.
  *
+ * 0.10.9 T19b: all assertion-critical reads go through the native-intrinsics
+ * vault prelude below (captured document-start natives; direct-read
+ * fallback when absent) — see native-intrinsics.ts for the threat model.
+ *
  * Unit tests call this function directly in Bun against a fake
  * globalThis.document (see editable-content.test.ts).
  */
 export function editableContentOp(request: EditableContentRequest): EditableContentResult {
   const g = globalThis as unknown as Record<string, unknown>;
+
+  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
+  // function contract; keep in sync with native-intrinsics.ts and the
+  // snapshotPrepOp copy, drift-guarded by native-intrinsics.test.ts).
+  const vault = (() => {
+    const v = g.__muzzle_native_intrinsics__;
+    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
+  })();
+  const vaultApply = vault?.reflectApply as
+    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
+    | undefined;
+  const vget = (key: string, obj: unknown, prop: string): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, obj, []);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline read.
+      }
+    }
+    return (obj as Record<string, unknown> | null | undefined)?.[prop];
+  };
+  const vcall = (
+    key: string,
+    thisArg: unknown,
+    args: unknown[],
+    fallback: () => unknown,
+  ): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, thisArg, args);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline call.
+      }
+    }
+    return fallback();
+  };
+  const vset = (key: string, obj: unknown, value: unknown, fallback: () => void): void => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        vaultApply(fn, obj, [value]);
+        return;
+      } catch {
+        // Not a genuine instance of the captured interface — baseline write.
+      }
+    }
+    fallback();
+  };
+  const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
+  const lower = (s: string): string =>
+    vcall("strToLowerCase", s, [], () => s.toLowerCase()) as string;
+  const trimStr = (s: string): string => vcall("strTrim", s, [], () => s.trim()) as string;
+
   const doc = g.document as EditableDomDocument | undefined;
   const op = request.op;
 
   const asArray = (list: ArrayLike<unknown> | undefined): unknown[] => {
     const out: unknown[] = [];
     if (list !== undefined) {
-      for (let i = 0; i < list.length; i++) out.push(list[i]);
+      // Indexed assignment only (no Array.prototype.push — mutable prototype).
+      for (let i = 0; i < list.length; i++) out[out.length] = list[i];
     }
     return out;
   };
 
-  if (doc === undefined || doc.childNodes === undefined) {
+  if (doc === undefined || vget("childNodesGet", doc, "childNodes") === undefined) {
     // Detached frame / no document. clear, scan, hide and verifyHidden fail
     // closed (the caller maps the throw to snapshot_unredactable); the
     // restores are no-ops — the frame is gone, its stash died with it.
@@ -544,9 +756,15 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
         // Guard: only put the previous inline display back while our
         // display:none is still in effect — a page change made during the
         // capture window is never clobbered.
-        const style = target.style;
-        if (target.isConnected === true && style != null && style.display === "none") {
-          style.display = entry.display ?? "";
+        const style = vget("styleGet", target, "style") as { display?: string } | null | undefined;
+        if (
+          vget("isConnectedGet", target, "isConnected") === true &&
+          style != null &&
+          vget("styleDisplayGet", style, "display") === "none"
+        ) {
+          vset("styleDisplaySet", style, entry.display ?? "", () => {
+            style.display = entry.display ?? "";
+          });
           restored += 1;
         } else {
           skipped += 1;
@@ -557,10 +775,20 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
       // Content added during the capture window is never clobbered; a region
       // whose element left the document keeps its stash detached (the nodes
       // are simply dropped with the frame).
-      const connected = target.isConnected === true;
-      const empty = asArray(target.childNodes).length === 0;
-      if (connected && empty && typeof target.append === "function") {
-        target.append(...(entry.nodes ?? []));
+      const connected = vget("isConnectedGet", target, "isConnected") === true;
+      const empty =
+        asArray(vget("childNodesGet", target, "childNodes") as ArrayLike<unknown> | undefined)
+          .length === 0;
+      // The append guard accepts the captured native when the vault carries
+      // it — a page that deleted the element's own append cannot blind the
+      // restore. (The captured Element.prototype.append throws on a
+      // ShadowRoot — not an Element instance — so vcall falls back to the
+      // direct call for shadow-root targets by design.)
+      const canAppend =
+        typeof target.append === "function" || typeof vault?.elAppend === "function";
+      if (connected && empty && canAppend) {
+        const nodes = entry.nodes ?? [];
+        vcall("elAppend", target, nodes, () => target.append?.(...nodes));
         restored += 1;
       } else {
         skipped += 1;
@@ -575,7 +803,7 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   // capture. Refuse BEFORE mutating anything — the caller maps the throw to
   // snapshot_unredactable (fail-closed, no DOM mutation). Restore above is
   // deliberately exempt: it must always be able to put nodes back.
-  if (doc.designMode === "on") {
+  if (vget("designModeGet", doc, "designMode") === "on") {
     throw new Error("editable content op: designMode document");
   }
 
@@ -584,8 +812,12 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   // root element would detach <body> before the capture. The root element
   // is descended into WITHOUT an editability test so body-level editables
   // are still found; <head> is not descended into at all.
-  const rootEl = doc.documentElement ?? null;
-  const isHeadEl = (el: EditableDomEl): boolean => (el.tagName ?? "").toLowerCase() === "head";
+  const rootEl = vget("documentElementGet", doc, "documentElement") as
+    | EditableDomNode
+    | null
+    | undefined;
+  const tagOf = (el: EditableDomEl): string => lower(strOf(vget("tagNameGet", el, "tagName")));
+  const isHeadEl = (el: EditableDomEl): boolean => tagOf(el) === "head";
 
   // Outermost non-empty editable regions — the choosing walk shared by
   // clear, hide, scan and verifyHidden. The walk never descends into a
@@ -596,28 +828,34 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
     const chosen: EditableDomEl[] = [];
     const stack: EditableDomNode[] = [doc];
     while (stack.length > 0) {
-      const node = stack.pop() as EditableDomNode;
-      const children = asArray(node.childNodes);
+      // Length truncation instead of Array.prototype.pop (mutable prototype).
+      const node = stack[stack.length - 1] as EditableDomNode;
+      stack.length -= 1;
+      const children = asArray(
+        vget("childNodesGet", node, "childNodes") as ArrayLike<unknown> | undefined,
+      );
       for (let i = 0; i < children.length; i++) {
         const child = children[i] as EditableDomEl;
-        if (child.nodeType !== 1) continue;
-        if (rootEl !== null && child === rootEl) {
+        if ((vget("nodeTypeGet", child, "nodeType") as number | undefined) !== 1) continue;
+        if (rootEl != null && child === rootEl) {
           // Document root: descend without an editability test (never a
           // target — emptying it would detach <head>/<body>).
-          if (child.shadowRoot != null) stack.push(child.shadowRoot);
-          stack.push(child);
+          const rootShadow = vget("shadowRootGet", child, "shadowRoot");
+          if (rootShadow != null) stack[stack.length] = rootShadow as EditableDomNode;
+          stack[stack.length] = child;
           continue;
         }
         if (isHeadEl(child)) continue; // head content is never captured
         if (
-          child.isContentEditable === true &&
-          ((child.textContent ?? "") as string).trim() !== ""
+          vget("isContentEditableGet", child, "isContentEditable") === true &&
+          trimStr(strOf(vget("textContentGet", child, "textContent"))) !== ""
         ) {
-          chosen.push(child);
+          chosen[chosen.length] = child;
           continue;
         }
-        if (child.shadowRoot != null) stack.push(child.shadowRoot);
-        stack.push(child);
+        const shadowRoot = vget("shadowRootGet", child, "shadowRoot");
+        if (shadowRoot != null) stack[stack.length] = shadowRoot as EditableDomNode;
+        stack[stack.length] = child;
       }
     }
     return chosen;
@@ -635,34 +873,49 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
     // editable region cannot appear in the capture only while it — or an
     // ancestor, through shadow hosts — computes to display:none. Any region
     // that is visible right now refuses the snapshot.
-    const getComputedStyleFn = g.getComputedStyle as
-      | ((el: unknown) => { display?: unknown } | null)
-      | undefined;
+    // 0.10.9 T19b: getComputedStyle, the computed display, parentElement,
+    // getRootNode and the shadow host all read through the vault — a page
+    // that replaced getComputedStyle with a always-"none" lie cannot make a
+    // visible region pass the check.
     const hiddenByDisplayNone = (el: EditableDomEl): boolean => {
-      if (typeof getComputedStyleFn !== "function") return false;
       let node: EditableDomEl | null = el;
       while (node !== null) {
         let display = "";
         try {
-          const style = getComputedStyleFn.call(g, node);
-          display = String(style?.display ?? "");
+          const style = vcall("getComputedStyle", g, [node], () => {
+            const fn = g.getComputedStyle;
+            return typeof fn === "function" ? fn.call(g, node) : null;
+          }) as { display?: unknown } | null;
+          const d = style != null ? vget("styleDisplayGet", style, "display") : "";
+          display = typeof d === "string" ? d : "";
         } catch {
           return false; // unreadable style — fail closed (treat as visible)
         }
         if (display === "none") return true;
-        const parent: EditableDomEl | null = node.parentElement ?? null;
-        if (parent !== null) {
+        const parent = vget("parentElementGet", node, "parentElement") as
+          | EditableDomEl
+          | null
+          | undefined;
+        if (parent != null) {
           node = parent;
           continue;
         }
-        const root: { host?: EditableDomEl | null } | null =
-          typeof node.getRootNode === "function" ? node.getRootNode() : null;
-        node = root?.host ?? null;
+        const root = vcall("getRootNode", node, [], () => {
+          // Inside the while (node !== null) loop; the closure cannot see
+          // the narrowing, hence the cast.
+          const current = node as EditableDomEl;
+          return typeof current.getRootNode === "function" ? current.getRootNode() : null;
+        }) as { host?: EditableDomEl | null } | null;
+        const host =
+          root != null ? (vget("hostGet", root, "host") as EditableDomEl | null | undefined) : null;
+        node = host ?? null;
       }
       return false;
     };
-    for (const region of collectRegions()) {
-      if (!hiddenByDisplayNone(region)) return { found: true };
+    // Indexed loop — for..of uses the Array iterator protocol (mutable).
+    const regions = collectRegions();
+    for (let r = 0; r < regions.length; r++) {
+      if (!hiddenByDisplayNone(regions[r] as EditableDomEl)) return { found: true };
     }
     return { found: false };
   }
@@ -685,12 +938,21 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   // `result.stash`; kept out of result-shape equality and serialization).
   const stash: EditableStash = { entries: [] };
   const withStash = <R extends object>(result: R): R => {
-    Object.defineProperty(result, "stash", {
-      value: stash,
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
+    // 0.10.9 T19b: the captured Object.defineProperty when the vault is
+    // present — a page-neutered defineProperty cannot silently drop the
+    // stash binding (which would leave regions cleared with no restore).
+    vcall(
+      "defineProperty",
+      undefined,
+      [result, "stash", { value: stash, enumerable: false, configurable: true, writable: true }],
+      () =>
+        Object.defineProperty(result, "stash", {
+          value: stash,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        }),
+    );
     return result;
   };
 
@@ -702,12 +964,17 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
     // inline display back.
     for (let i = 0; i < chosen.length; i++) {
       const el = chosen[i] as EditableDomEl;
-      const style = el.style;
+      const style = vget("styleGet", el, "style") as { display?: string } | null | undefined;
       if (style == null) {
         throw new Error("editable content op: style unavailable");
       }
-      stash.entries.push({ target: el, display: style.display ?? "" });
-      style.display = "none";
+      stash.entries[stash.entries.length] = {
+        target: el,
+        display: strOf(vget("styleDisplayGet", style, "display")),
+      };
+      vset("styleDisplaySet", style, "none", () => {
+        style.display = "none";
+      });
     }
     return withStash({ hidden: chosen.length });
   }
@@ -716,20 +983,36 @@ export function editableContentOp(request: EditableContentRequest): EditableCont
   // child nodes.
   for (let i = 0; i < chosen.length; i++) {
     const el = chosen[i] as EditableDomEl;
-    if (typeof el.replaceChildren !== "function") {
+    if (
+      typeof el.replaceChildren !== "function" &&
+      typeof vault?.elReplaceChildren !== "function"
+    ) {
       throw new Error("editable content op: replaceChildren unavailable");
     }
-    stash.entries.push({ target: el, nodes: asArray(el.childNodes) });
-    el.replaceChildren();
+    stash.entries[stash.entries.length] = {
+      target: el,
+      nodes: asArray(vget("childNodesGet", el, "childNodes") as ArrayLike<unknown> | undefined),
+    };
+    vcall("elReplaceChildren", el, [], () => el.replaceChildren?.());
     // A shadow root's content is NOT removed by emptying the host's light
-    // DOM — empty it too.
-    const shadow = el.shadowRoot;
+    // DOM — empty it too. (The captured Element.prototype.replaceChildren
+    // throws on a ShadowRoot — not an Element instance — so vcall falls back
+    // to the direct call for shadow roots by design.)
+    const shadow = vget("shadowRootGet", el, "shadowRoot") as EditableDomNode | null | undefined;
     if (shadow != null) {
-      if (typeof shadow.replaceChildren !== "function") {
+      if (
+        typeof shadow.replaceChildren !== "function" &&
+        typeof vault?.elReplaceChildren !== "function"
+      ) {
         throw new Error("editable content op: replaceChildren unavailable");
       }
-      stash.entries.push({ target: shadow, nodes: asArray(shadow.childNodes) });
-      shadow.replaceChildren();
+      stash.entries[stash.entries.length] = {
+        target: shadow,
+        nodes: asArray(
+          vget("childNodesGet", shadow, "childNodes") as ArrayLike<unknown> | undefined,
+        ),
+      };
+      vcall("elReplaceChildren", shadow, [], () => shadow.replaceChildren?.());
     }
   }
 

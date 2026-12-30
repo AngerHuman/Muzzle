@@ -885,7 +885,12 @@ element type immediately before filling: password values go only into
 `<input type="password">`, username values never into password inputs
 (0.10.4 T19a: the check cross-reads the IDL `type` property AND the content
 attribute and refuses elements carrying own `type`/`tagName` accessor
-overrides, so a page-defined getter can no longer spoof a password target).
+overrides, so a page-defined getter can no longer spoof a password target;
+0.10.9 T19b: the probe reads through the native-intrinsics vault when
+present — the captured native type/tagName getters, `getAttribute` and
+`Object.getOwnPropertyDescriptor` — so a page that overrode the prototype
+getters AND `getAttribute` after load can no longer mislabel an input
+either; vault-absent frames fall back to the T19a baseline).
 Browser fill never grants or consumes the plain/inject
 policy modes to resolve external values. External binding/source/provider
 states fail closed onto the shared op error vocabulary (`not_found`,
@@ -1130,7 +1135,36 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   frame's page JS can hook an evaluate argument and steal passwords. The
   extractor and the closed-shadow registry avoid mutable prototypes
   (indexed loops, direct comparisons, no getComputedStyle), so page-side
-  prototype overrides cannot blind the scan. Cross-origin frames are
+  prototype overrides cannot blind the scan. 0.10.9 (T19b, ticket 29) added
+  the native-intrinsics vault for the remaining main-world exposure:
+  Playwright's Juggler protocol exposes NO isolated/utility world (unlike
+  CDP `Page.createIsolatedWorld`), so every `frame.evaluate` runs in the page
+  MAIN world and page JS can redefine the DOM accessors the walks read after
+  load (`HTMLInputElement.prototype.value`, `Node.prototype.textContent`,
+  `HTMLElement.prototype.isContentEditable`, the `CSSStyleDeclaration`
+  `display` accessor, `getComputedStyle`, `Document.prototype.querySelector`,
+  `String.prototype` methods, …). `installNativeIntrinsics`
+  (navigator/src/native-intrinsics.ts) therefore runs via
+  `context.addInitScript` at document-start — before any page script in
+  every frame — and captures the native function/accessor references into a
+  frozen, non-writable, non-configurable vault on globalThis; the reveal
+  scan, editable-content ops, challenge detection and the fill-target probe
+  then perform every assertion-critical read through the captured natives
+  (invoked via the captured `Reflect.apply` as a direct call, which
+  `Function.prototype.call` tampering cannot intercept), falling back to the
+  direct-read baseline when the vault or an entry is absent. Full
+  out-of-realm evaluation is NOT achievable over Juggler and no isolation is
+  claimed: the ops still execute in the page main world, page JS can still
+  deny service (every such failure fails closed), owns its own DOM, and deep
+  arms-race residuals (prototype index setters, non-genuine-interface nodes
+  such as SVG falling back to direct reads for interface-specific getters,
+  frames whose document committed before the init scripts were installed)
+  are accepted and documented in native-intrinsics.ts. Unit tests
+  (native-intrinsics.test.ts, reveal-scan.test.ts, editable-content.test.ts)
+  prove post-load tampering with JSON.stringify / Object.keys /
+  Array.prototype.map / value setters / getComputedStyle no longer blinds
+  the assertions, with control runs showing the same tampering blinds the
+  vault-less baseline. Cross-origin frames are
   SKIPPED (scan scope), and about:blank/about:srcdoc frames are scanned
   only when a no-argument SOP probe proves they INHERIT the parent origin
   — a sandboxed one has an opaque origin and is excluded. A truncated or

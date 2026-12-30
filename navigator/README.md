@@ -459,6 +459,21 @@ with `profile_storage_disabled` — non-profile sessions are unaffected.
   scan fails closed on a frame that detached or changed mid-capture, and a
   restore failure only logs. See `navigator/src/editable-content.ts` for
   the full threat model and its documented boundaries.
+- **In-page assertions read through a document-start native-intrinsics vault**
+  (0.10.9 T19b): Playwright drives Camoufox/Firefox over Juggler, which
+  exposes no isolated world — every `frame.evaluate` runs in the page MAIN
+  world, so page JS can redefine the DOM accessors and globals the
+  assertion ops read after load. `installNativeIntrinsics`
+  (navigator/src/native-intrinsics.ts) runs via `context.addInitScript`
+  before any page script in every frame and captures the native
+  function/accessor references into a frozen, non-configurable vault; the
+  reveal scan, editable-content ops, challenge detection and the fill-target
+  probe read through the captured natives (via the captured
+  `Reflect.apply`), falling back to the direct-read baseline when the vault
+  is absent. Full out-of-realm evaluation is NOT achievable over Juggler and
+  no isolation is claimed — page JS shares the realm, can still deny service
+  (fail-closed) and owns its own DOM; the accepted residuals are documented
+  in native-intrinsics.ts and docs/design/navigator.md.
 - **One browser launch per session**: the proxy is a launch-level option, not a
   per-context one, so a session's egress path and identity are fixed for its
   lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to

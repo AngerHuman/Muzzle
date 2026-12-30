@@ -3599,87 +3599,167 @@ function trackInjectedPassword(session: Session, page: Page, value: string): voi
  * gate requires the property and the attribute to AGREE (a password target
  * must genuinely carry type="password" — the attribute that makes the
  * browser mask the rendering) and refuses own-accessor spoofs, failing
- * closed on disagreement. Residual (documented): a page that consistently
- * overrides BOTH the prototype type getter and getAttribute can still
- * mislabel an input — the reveal scan (control-value candidates) is the
- * backstop that catches the visible result.
+ * closed on disagreement. 0.10.9 T19b: the probe reads through the
+ * native-intrinsics vault (native-intrinsics.ts) when present — the
+ * captured native type/tagName getters, getAttribute and
+ * Object.getOwnPropertyDescriptor are invoked via the captured
+ * Reflect.apply, so a page that overrode the prototype getters AND
+ * getAttribute after load (the previously documented residual) can no
+ * longer mislabel an input; own-property spoofs are bypassed entirely
+ * because the captured prototype accessors are called directly. Residual
+ * (documented): frames without the vault (pre-installation documents) fall
+ * back to the direct-read baseline, where the consistent-override residual
+ * remains — the reveal scan (control-value candidates) is the backstop that
+ * catches the visible result either way.
  */
+
+/** The result shape of fillTargetProbeOp (crosses the evaluate boundary). */
+export interface FillTargetProbeResult {
+  tag: string;
+  typeProp: string;
+  typeAttr: string | null;
+  ownTypeAccessor: boolean;
+  ownTagAccessor: boolean;
+  sameOriginWithTop: boolean;
+}
+
+/**
+ * The in-page half of the fill-target gate, executed via handle.evaluate on
+ * the resolved element (Playwright passes the element as the argument).
+ *
+ * SELF-CONTAINED BY CONTRACT: Playwright serializes this function's source
+ * and runs it inside the page, so it may reference ONLY its parameter and
+ * globalThis — no module-scope runtime values, no imports, no closures.
+ *
+ * 0.10.9 T19b: every assertion-critical read goes through the
+ * native-intrinsics vault prelude below (captured document-start natives
+ * invoked via the captured Reflect.apply — a direct call that
+ * Function.prototype.call tampering cannot intercept). When the vault or an
+ * entry is absent, each read falls back to the direct access (the 0.10.4
+ * T19a baseline). The same-origin probe deliberately stays a direct read:
+ * `top` is [Unforgeable] on Window, so page JS cannot fake it.
+ *
+ * Exported for the vm serialization/tamper tests (native-intrinsics.test.ts).
+ */
+export function fillTargetProbeOp(el: unknown): FillTargetProbeResult {
+  const g = globalThis as unknown as Record<string, unknown>;
+
+  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
+  // function contract; drift-guarded by native-intrinsics.test.ts).
+  const vault = (() => {
+    const v = g.__muzzle_native_intrinsics__;
+    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
+  })();
+  const vaultApply = vault?.reflectApply as
+    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
+    | undefined;
+  const vget = (key: string, obj: unknown, prop: string): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, obj, []);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline read.
+      }
+    }
+    return (obj as Record<string, unknown> | null | undefined)?.[prop];
+  };
+  const vcall = (
+    key: string,
+    thisArg: unknown,
+    args: unknown[],
+    fallback: () => unknown,
+  ): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, thisArg, args);
+      } catch {
+        // Not a genuine instance of the captured interface — baseline call.
+      }
+    }
+    return fallback();
+  };
+
+  const node = el as {
+    tagName?: string;
+    type?: string;
+    getAttribute?: (name: string) => string | null;
+  };
+  let sameOriginWithTop = false;
+  try {
+    const top = g.top as { location?: { href?: string } } | null | undefined;
+    // Cross-origin access to top.location.href throws a SecurityError;
+    // same-origin (including inherited-origin about:blank/srcdoc)
+    // frames read it fine. An absent top fails closed below.
+    void top?.location?.href;
+    sameOriginWithTop = top != null;
+  } catch {
+    sameOriginWithTop = false;
+  }
+  // The IDL type property via the captured HTMLInputElement getter when the
+  // vault carries it (a page-overridden prototype getter or own accessor is
+  // never consulted); direct read otherwise. A captured getter throws for a
+  // non-input receiver (textarea etc.) — vget maps that to the direct read,
+  // and the node-side tag gate refuses non-inputs anyway.
+  const typePropRaw = vget("inputTypeGet", el, "type");
+  const tagRaw = vget("tagNameGet", el, "tagName");
+  let typeAttr: string | null = null;
+  try {
+    typeAttr = vcall("elGetAttribute", el, ["type"], () =>
+      typeof node.getAttribute === "function" ? node.getAttribute("type") : null,
+    ) as string | null;
+  } catch {
+    typeAttr = null;
+  }
+  // Own-accessor spoof check (0.10.4 T19a): a getter/setter defined
+  // directly on the element shadows the genuine prototype property. 0.10.9
+  // T19b: the descriptor read goes through the captured
+  // Object.getOwnPropertyDescriptor when the vault carries it — a page that
+  // neutered the global cannot blind the check. A missing/neutered
+  // descriptor function fails closed (accessor assumed).
+  let ownTypeAccessor = true;
+  let ownTagAccessor = true;
+  try {
+    const readDesc = (prop: string): { get?: unknown; set?: unknown } | undefined =>
+      vcall("getOwnPropertyDescriptor", undefined, [el, prop], () => {
+        const getDesc = (g.Object as { getOwnPropertyDescriptor?: unknown } | undefined)
+          ?.getOwnPropertyDescriptor;
+        if (typeof getDesc !== "function") {
+          throw new Error("Object.getOwnPropertyDescriptor unavailable");
+        }
+        return (
+          getDesc as (o: object, k: string) => { get?: unknown; set?: unknown } | undefined
+        ).call(g.Object, el as object, prop);
+      }) as { get?: unknown; set?: unknown } | undefined;
+    const typeDesc = readDesc("type");
+    const tagDesc = readDesc("tagName");
+    ownTypeAccessor =
+      typeDesc !== undefined && (typeDesc.get !== undefined || typeDesc.set !== undefined);
+    ownTagAccessor =
+      tagDesc !== undefined && (tagDesc.get !== undefined || tagDesc.set !== undefined);
+  } catch {
+    ownTypeAccessor = true;
+    ownTagAccessor = true;
+  }
+  return {
+    tag: typeof tagRaw === "string" ? tagRaw : "",
+    typeProp: typeof typePropRaw === "string" ? typePropRaw : "",
+    typeAttr,
+    ownTypeAccessor,
+    ownTagAccessor,
+    sameOriginWithTop,
+  };
+}
+
 async function assertFillTarget(handle: ElementHandle, field: SecretField): Promise<void> {
   // Read the element's tag/type and run the same-origin probe via a single
-  // evaluate. The navigator runs in Bun (no DOM lib types), so the callback
-  // uses plain property access — Playwright serializes it to the browser
-  // where DOM types exist. The evaluate runs in the element's own frame.
-  // Raw values cross unmodified — all normalization happens node-side.
-  let info: {
-    tag: string;
-    typeProp: string;
-    typeAttr: string | null;
-    ownTypeAccessor: boolean;
-    ownTagAccessor: boolean;
-    sameOriginWithTop: boolean;
-  } | null = null;
+  // evaluate of the self-contained fillTargetProbeOp (serialized by
+  // Playwright into the element's own frame). Raw values cross unmodified —
+  // all normalization happens node-side.
+  let info: FillTargetProbeResult | null = null;
   try {
-    info = await handle.evaluate((el) => {
-      const node = el as unknown as {
-        tagName?: string;
-        type?: string;
-        getAttribute?: (name: string) => string | null;
-      };
-      const g = globalThis as unknown as {
-        top?: { location?: { href?: string } } | null;
-        Object?: {
-          getOwnPropertyDescriptor?: (
-            o: object,
-            k: string,
-          ) => { get?: unknown; set?: unknown } | undefined;
-        };
-      };
-      let sameOriginWithTop = false;
-      try {
-        const top = g.top;
-        // Cross-origin access to top.location.href throws a SecurityError;
-        // same-origin (including inherited-origin about:blank/srcdoc)
-        // frames read it fine. An absent top fails closed below.
-        void top?.location?.href;
-        sameOriginWithTop = top != null;
-      } catch {
-        sameOriginWithTop = false;
-      }
-      let typeAttr: string | null = null;
-      try {
-        typeAttr = typeof node.getAttribute === "function" ? node.getAttribute("type") : null;
-      } catch {
-        typeAttr = null;
-      }
-      // Own-accessor spoof check (0.10.4 T19a): a getter/setter defined
-      // directly on the element shadows the genuine prototype property.
-      // Object itself can be neutered by page JS — a missing
-      // Object.getOwnPropertyDescriptor fails closed (accessor assumed).
-      let ownTypeAccessor = true;
-      let ownTagAccessor = true;
-      const getDesc = g.Object?.getOwnPropertyDescriptor;
-      if (typeof getDesc === "function") {
-        try {
-          const typeDesc = getDesc.call(g.Object, el, "type");
-          const tagDesc = getDesc.call(g.Object, el, "tagName");
-          ownTypeAccessor =
-            typeDesc !== undefined && (typeDesc.get !== undefined || typeDesc.set !== undefined);
-          ownTagAccessor =
-            tagDesc !== undefined && (tagDesc.get !== undefined || tagDesc.set !== undefined);
-        } catch {
-          ownTypeAccessor = true;
-          ownTagAccessor = true;
-        }
-      }
-      return {
-        tag: node.tagName ?? "",
-        typeProp: node.type ?? "",
-        typeAttr,
-        ownTypeAccessor,
-        ownTagAccessor,
-        sameOriginWithTop,
-      };
-    });
+    info = await handle.evaluate(fillTargetProbeOp);
   } catch {
     throw new NavigatorError(`cannot verify target element for ${field}`);
   }

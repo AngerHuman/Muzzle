@@ -28,6 +28,19 @@
  * and getComputedStyle entirely (indexed loops, direct comparisons), so a
  * page that pollutes prototypes cannot silently blind the extraction.
  *
+ * 0.10.9 T19b (ticket 29) — native-intrinsics vault: Juggler exposes no
+ * isolated world, so page.evaluate runs in the page MAIN world and page JS
+ * can redefine the DOM accessors this walk reads (value, textContent,
+ * tagName, style.display, childNodes, …) after load. installNativeIntrinsics
+ * (native-intrinsics.ts, context.addInitScript at document-start) therefore
+ * captures the native accessor/function references into a frozen,
+ * non-configurable vault, and revealScanOp performs every assertion-critical
+ * read through the captured natives (invoked via the captured Reflect.apply
+ * as a direct call) whenever the vault entry is present, falling back to the
+ * direct read — the T19a baseline — when it is absent. Full out-of-realm
+ * evaluation is NOT achievable over Juggler; the residual threat model is
+ * documented in native-intrinsics.ts and docs/design/navigator.md.
+ *
  * What the candidates cover:
  *   A) any input/textarea VALUE (password inputs only when
  *      includePasswordInputs is set — used by the SPA route-change
@@ -269,6 +282,16 @@ export function installClosedShadowRegistry(): void {
  * page that overrides those prototypes cannot silently blind the extraction
  * (and never observes a secret: none is passed).
  *
+ * Main-world tamper hardening (0.10.9 T19b): every assertion-critical READ
+ * goes through the native-intrinsics vault when present (vget/vcall below) —
+ * the captured native accessors are invoked via the captured Reflect.apply,
+ * so a page that redefined the DOM getters after load is never consulted.
+ * When the vault or an entry is absent the read falls back to the direct
+ * property access (the T19a baseline); a captured native that throws (only
+ * possible for receivers that are not genuine instances of the captured
+ * interface — SVG/namespaced nodes) also falls back for that node. See
+ * native-intrinsics.ts for the full threat model and its honest boundaries.
+ *
  * Unit tests call this function directly in Bun against a fake
  * globalThis.document, AND evaluate its serialized source in a fresh
  * node:vm context (no module scope) so serialization breakage is caught
@@ -276,8 +299,37 @@ export function installClosedShadowRegistry(): void {
  */
 export function revealScanOp(request: RevealScanRequest): RevealScanResult {
   const g = globalThis as unknown as Record<string, unknown>;
+
+  // --- 0.10.9 T19b: native-intrinsics vault prelude (inline — serialized-
+  // function contract; keep in sync with native-intrinsics.ts, drift-guarded
+  // by native-intrinsics.test.ts). When the vault entry is present the read
+  // calls the captured native via the captured Reflect.apply (a direct call
+  // Function.prototype.call tampering cannot intercept); when absent — or
+  // when the captured native throws because the receiver is not a genuine
+  // instance of the captured interface — the read falls back to the direct
+  // property access (the 0.10.4 T19a baseline).
+  const vault = (() => {
+    const v = g.__muzzle_native_intrinsics__;
+    return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
+  })();
+  const vaultApply = vault?.reflectApply as
+    | ((fn: unknown, thisArg: unknown, args: unknown[]) => unknown)
+    | undefined;
+  const vget = (key: string, obj: unknown, prop: string): unknown => {
+    const fn = vault?.[key];
+    if (typeof fn === "function" && typeof vaultApply === "function") {
+      try {
+        return vaultApply(fn, obj, []);
+      } catch {
+        // Not a genuine instance of the captured interface (SVG/namespaced
+        // node) — direct-read baseline for this node kind.
+      }
+    }
+    return (obj as Record<string, unknown> | null | undefined)?.[prop];
+  };
+
   const doc = g.document as RevealDomNode | undefined;
-  if (doc === undefined || doc.childNodes === undefined) {
+  if (doc === undefined || vget("childNodesGet", doc, "childNodes") === undefined) {
     // Detached frame / no document — the caller maps the throw to
     // screenshot_blocked_sensitive (fail-closed).
     throw new Error("reveal scan: no document");
@@ -323,8 +375,10 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
    * Scanning those subtrees is fail-closed (Antigravity review fix).
    */
   const isDisplayNone = (el: RevealDomEl): boolean => {
-    const style = el.style;
-    return style != null && style.display === "none";
+    const style = vget("styleGet", el, "style") as { display?: string } | null | undefined;
+    return (
+      style != null && (vget("styleDisplayGet", style, "display") as string | undefined) === "none"
+    );
   };
 
   // Elements whose subtree NEVER renders: their textContent is not visible
@@ -386,11 +440,13 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
       const item = stack[stack.length - 1] as WalkItem;
       if (!item.entered) {
         item.entered = true;
-        const children = asArray(item.node.childNodes);
+        const children = asArray(
+          vget("childNodesGet", item.node, "childNodes") as ArrayLike<unknown> | undefined,
+        );
         // Push in reverse so children process in document order.
         for (let i = children.length - 1; i >= 0; i--) {
           const child = children[i] as RevealDomEl;
-          const nodeType = child.nodeType;
+          const nodeType = vget("nodeTypeGet", child, "nodeType") as number | undefined;
           if (nodeType === 3) {
             // Text node: contributes its text unless the subtree is
             // display:none. Marked entered so it folds on the next pop.
@@ -398,13 +454,14 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
               node: child,
               displayNone: item.displayNone,
               entered: true,
-              text: child.textContent ?? "",
+              text:
+                (vget("textContentGet", child, "textContent") as string | null | undefined) ?? "",
               parent: item,
             };
             continue;
           }
           if (nodeType !== 1) continue; // comments etc. contribute nothing
-          const tag = child.tagName ?? "";
+          const tag = (vget("tagNameGet", child, "tagName") as string | undefined) ?? "";
           if (isNonRenderedTag(tag)) continue; // never rendered
           const childDisplayNone = item.displayNone || isDisplayNone(child);
           // (A) form-control value — extracted regardless of visibility (a
@@ -412,10 +469,15 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
           // risk). Password inputs only when the caller asked (their value
           // is masked in renders and is not itself a reveal).
           if (isInputTag(tag) || isTextareaTag(tag)) {
-            const type = isInputTag(tag) ? (child.type ?? "") : "";
+            const type = isInputTag(tag)
+              ? ((vget("inputTypeGet", child, "type") as string | undefined) ?? "")
+              : "";
             const isPasswordInput = isInputTag(tag) && (type === "password" || type === "PASSWORD");
             if (!isPasswordInput || includePasswordInputs) {
-              addCandidate(child.value ?? "");
+              const value = isInputTag(tag)
+                ? vget("inputValueGet", child, "value")
+                : vget("textareaValueGet", child, "value");
+              addCandidate((typeof value === "string" ? value : "") as string);
             }
           }
           // (C) attribute values — 0.10.4 T19a: every attribute value is a
@@ -423,14 +485,21 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
           // the attribute value) is caught fail-closed even without
           // getComputedStyle. This is a fail-closed superset of the old
           // computed-content-gated check.
-          const attrs = asArray(child.attributes);
+          const attrs = asArray(
+            vget("attributesGet", child, "attributes") as ArrayLike<unknown> | undefined,
+          );
           for (let a = 0; a < attrs.length; a++) {
             const attr = attrs[a] as { value?: unknown };
-            if (typeof attr.value === "string") addCandidate(attr.value);
+            const attrValue = vget("attrValueGet", attr, "value");
+            if (typeof attrValue === "string") addCandidate(attrValue);
           }
           // Shadow roots are scanned as separate trees.
-          if (child.shadowRoot != null) {
-            trees[trees.length] = { root: child.shadowRoot, displayNone: childDisplayNone };
+          const shadowRoot = vget("shadowRootGet", child, "shadowRoot") as
+            | RevealDomNode
+            | null
+            | undefined;
+          if (shadowRoot != null) {
+            trees[trees.length] = { root: shadowRoot, displayNone: childDisplayNone };
           }
           stack[stack.length] = {
             node: child,
@@ -444,7 +513,8 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
       }
       // Exit: emit this node's accumulated rendered text as a candidate,
       // then fold it into the parent (unless the subtree is display:none).
-      stack.pop();
+      // Length truncation instead of Array.prototype.pop (mutable prototype).
+      stack.length -= 1;
       if (!item.displayNone) {
         addCandidate(item.text);
         if (item.parent !== null) item.parent.text += item.text;

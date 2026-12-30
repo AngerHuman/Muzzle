@@ -63,6 +63,7 @@ import {
   snapshotPrepOp,
 } from "./editable-content";
 import { type EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
+import { installNativeIntrinsics } from "./native-intrinsics";
 import { type PreparedProfile, type ProfileStore, ProfileStoreError } from "./profile-store";
 import { installClosedShadowRegistry, textContainsInjectedPassword } from "./reveal-scan";
 import {
@@ -1548,12 +1549,37 @@ export class SessionService {
           // Ownership of the staging dir moves into the session record HERE:
           // any later failure must not wipe the live session's user_data_dir.
           preparedProfile = null;
-          // Closed-shadow-root registry for the reveal scan (ticket T1): runs
-          // before any page script in every frame of the context. Best-effort —
-          // a failure leaves closed roots as a documented boundary rather than
-          // bricking every session open; the typeof guard exists for the
-          // fake-launcher test seam (a real BrowserContext always has it).
+          // Document-start init scripts (0.10.9 T19b + ticket T1): installed
+          // during session open, before the session's first navigation, so
+          // every document the session commits runs them BEFORE any page
+          // script in every frame (Playwright's addInitScript guarantee).
+          // - installNativeIntrinsics captures the native intrinsic
+          //   references (DOM accessors, String/Object/Reflect functions,
+          //   getComputedStyle, …) into a frozen, non-configurable vault that
+          //   the in-page assertion ops (reveal scan, editable content,
+          //   challenge detection, fill-target probe) read through — page JS
+          //   that tampers with globals/prototypes AFTER load cannot blind
+          //   them. Juggler exposes no isolated world, so this is
+          //   intrinsic-capture hardening, not realm isolation; the honest
+          //   residual threat model lives in native-intrinsics.ts.
+          // - installClosedShadowRegistry records closed shadow roots for
+          //   the reveal scan.
+          // Both are best-effort — a failure leaves the vault/registry absent
+          // and the ops fall back to their direct-read baseline (documented)
+          // rather than bricking every session open. Boundary: a
+          // persistent-profile initial page whose document committed BEFORE
+          // this installation has no vault until its next navigation. The
+          // typeof guard exists for the fake-launcher test seam (a real
+          // BrowserContext always has it).
           if (typeof context.addInitScript === "function") {
+            try {
+              await context.addInitScript(installNativeIntrinsics);
+            } catch {
+              logLine({
+                event: "session.native_intrinsics_failed",
+                sessionId: input.sessionId,
+              });
+            }
             try {
               await context.addInitScript(installClosedShadowRegistry);
             } catch {

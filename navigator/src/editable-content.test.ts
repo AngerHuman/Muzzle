@@ -17,6 +17,7 @@
  * mapping, restore-in-finally) is tested in sessions-open.test.ts.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import vm from "node:vm";
 import { detectChallengeInPage } from "./challenge";
 import {
   type EditableContentRequest,
@@ -25,6 +26,7 @@ import {
   editableContentOp,
   snapshotPrepOp,
 } from "./editable-content";
+import { installNativeIntrinsics } from "./native-intrinsics";
 
 // ---------------------------------------------------------------------------
 // Minimal fake DOM — exactly the surface the in-page op touches.
@@ -1252,6 +1254,238 @@ describe("snapshotPrepOp challenge parity with detectChallengeInPage", () => {
       expect(() => snapshotPrepOp({ op: "prep", tier: "clear", isMainFrame: false })).toThrow(
         "no document",
       );
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.10.9 T19b — main-world tampering cannot blind the editable-content ops.
+//
+// Same pattern as the reveal-scan T19b tests: the serialized ops run in a vm
+// realm whose prototypes carry the accessors the vault captures; page JS then
+// redefines them AFTER load. With the vault installed at "document-start"
+// the ops still see the TRUE state; the control runs without the vault show
+// the same tampering blinding them (the vault is load-bearing).
+// ---------------------------------------------------------------------------
+
+describe("0.10.9 T19b: post-load main-world tampering cannot blind the editable ops", () => {
+  /** Browser-like realm: prototypes carry the captured accessors/methods. */
+  const REALM_JS = `
+(() => {
+  const accessor = (get, set) => ({ get, set, configurable: true });
+  const proto = (parent, defs) => {
+    const p = parent ? Object.create(parent) : {};
+    for (const k of Object.keys(defs)) Object.defineProperty(p, k, defs[k]);
+    return p;
+  };
+  const nodeProto = proto(null, {
+    nodeType: accessor(function () { return this.__nodeType; }),
+    childNodes: accessor(function () { return this.__children; }),
+    textContent: accessor(function () { return this.__text; }),
+    isConnected: accessor(function () { return this.__connected === undefined ? true : this.__connected; }),
+    parentElement: accessor(function () { return this.__parent === undefined ? null : this.__parent; }),
+  });
+  nodeProto.getRootNode = function () {
+    return this.__root === undefined ? null : this.__root;
+  };
+  const elementProto = proto(nodeProto, {
+    tagName: accessor(function () { return this.__tag; }),
+    shadowRoot: accessor(function () { return this.__shadow === undefined ? null : this.__shadow; }),
+  });
+  elementProto.append = function () {
+    for (let i = 0; i < arguments.length; i++) {
+      this.__children[this.__children.length] = arguments[i];
+    }
+  };
+  elementProto.replaceChildren = function () { this.__children = []; };
+  elementProto.getAttribute = function () { return null; };
+  const htmlElementProto = proto(elementProto, {
+    style: accessor(function () { return this.__style === undefined ? null : this.__style; }),
+    isContentEditable: accessor(function () { return this.__editable === undefined ? false : this.__editable; }),
+    innerText: accessor(function () { return this.__innerText; }),
+  });
+  const cssProto = proto(null, {
+    display: accessor(
+      function () { return this.__display; },
+      function (v) { this.__display = v; },
+    ),
+  });
+  const shadowProto = proto(nodeProto, {
+    host: accessor(function () { return this.__host === undefined ? null : this.__host; }),
+  });
+  const docProto = proto(nodeProto, {
+    designMode: accessor(function () { return this.__designMode === undefined ? "off" : this.__designMode; }),
+    documentElement: accessor(function () { return this.__docEl === undefined ? null : this.__docEl; }),
+    body: accessor(function () { return this.__body === undefined ? null : this.__body; }),
+    title: accessor(function () { return this.__title === undefined ? "" : this.__title; }),
+  });
+  docProto.querySelector = function () {
+    return this.__qsResult === undefined ? null : this.__qsResult;
+  };
+  docProto.querySelectorAll = function () {
+    return this.__qsaResult === undefined ? [] : this.__qsaResult;
+  };
+  const mk = (p, props) => Object.assign(Object.create(p), props);
+  globalThis.Node = { prototype: nodeProto };
+  globalThis.Element = { prototype: elementProto };
+  globalThis.HTMLElement = { prototype: htmlElementProto };
+  globalThis.CSSStyleDeclaration = { prototype: cssProto };
+  globalThis.ShadowRoot = { prototype: shadowProto };
+  globalThis.Document = { prototype: docProto };
+  globalThis.getComputedStyle = function (el) {
+    const d = el && el.__style ? el.__style.__display : "";
+    return mk(cssProto, { __display: d });
+  };
+  globalThis.__t = {
+    nodeProto, elementProto, htmlElementProto, cssProto, shadowProto, docProto, mk,
+  };
+})()
+`;
+
+  /** A document with one non-empty contenteditable region. */
+  const BUILD_EDITABLE_DOC_JS = `
+(() => {
+  const style = __t.mk(__t.cssProto, { __display: "" });
+  const text = __t.mk(__t.nodeProto, { __nodeType: 3, __text: "typed secret", __children: [] });
+  const div = __t.mk(__t.htmlElementProto, {
+    __nodeType: 1, __tag: "DIV", __editable: true, __text: "typed secret",
+    __children: [text], __style: style, __connected: true, __parent: null,
+  });
+  globalThis.document = __t.mk(__t.docProto, {
+    __nodeType: 9, __children: [div], __designMode: "off", __docEl: null,
+  });
+  globalThis.__t.div = div;
+  globalThis.__t.style = style;
+})()
+`;
+
+  const buildCtx = (docJs: string, installVault: boolean, tamperJs: string): vm.Context => {
+    const ctx = vm.createContext({});
+    vm.runInContext(REALM_JS, ctx);
+    vm.runInContext(docJs, ctx);
+    if (installVault) {
+      // "document-start": the init script runs before the page tampering.
+      vm.runInContext(`(${installNativeIntrinsics.toString()})()`, ctx);
+    }
+    vm.runInContext(tamperJs, ctx);
+    return ctx;
+  };
+
+  const runOp = (ctx: vm.Context, fn: (...args: never[]) => unknown, req: unknown): unknown =>
+    vm.runInContext(`(${fn.toString()})(${JSON.stringify(req)})`, ctx);
+
+  describe("scan/clear vs tampered isContentEditable / textContent / trim / replaceChildren", () => {
+    const TAMPER_JS = `
+(() => {
+  Object.defineProperty(__t.htmlElementProto, "isContentEditable", {
+    get: function () { return false; }, configurable: true,
+  });
+  Object.defineProperty(__t.nodeProto, "textContent", {
+    get: function () { return ""; }, configurable: true,
+  });
+  String.prototype.trim = function () { return ""; };
+  __t.elementProto.replaceChildren = function () {};
+})()
+`;
+
+    test("with the vault, scan still finds the region and clear still empties it", () => {
+      const ctx = buildCtx(BUILD_EDITABLE_DOC_JS, true, TAMPER_JS);
+      const scan = runOp(ctx, editableContentOp as never, { op: "scan" }) as { found: boolean };
+      expect(scan.found).toBe(true);
+      const clear = runOp(ctx, editableContentOp as never, { op: "clear" }) as {
+        cleared: number;
+      };
+      expect(clear.cleared).toBe(1);
+      // The captured replaceChildren actually emptied the region despite the
+      // tampered no-op prototype method.
+      expect(vm.runInContext(`__t.div.__children.length`, ctx)).toBe(0);
+    });
+
+    test("control — WITHOUT the vault the same tampering hides the region", () => {
+      const ctx = buildCtx(BUILD_EDITABLE_DOC_JS, false, TAMPER_JS);
+      const scan = runOp(ctx, editableContentOp as never, { op: "scan" }) as { found: boolean };
+      expect(scan.found).toBe(false);
+      const clear = runOp(ctx, editableContentOp as never, { op: "clear" }) as {
+        cleared: number;
+      };
+      expect(clear.cleared).toBe(0);
+      expect(vm.runInContext(`__t.div.__children.length`, ctx)).toBe(1);
+    });
+  });
+
+  describe("verifyHidden vs a lying getComputedStyle", () => {
+    // Page JS makes getComputedStyle always report display:none — without
+    // the vault a VISIBLE region would pass the post-capture check (leak
+    // direction); with the vault the captured native tells the truth.
+    const TAMPER_JS = `
+(() => {
+  globalThis.getComputedStyle = function () {
+    return __t.mk(__t.cssProto, { __display: "none" });
+  };
+})()
+`;
+
+    test("with the vault, a visible region still refuses the snapshot", () => {
+      const ctx = buildCtx(BUILD_EDITABLE_DOC_JS, true, TAMPER_JS);
+      const result = runOp(ctx, editableContentOp as never, { op: "verifyHidden" }) as {
+        found: boolean;
+      };
+      expect(result.found).toBe(true);
+    });
+
+    test("control — WITHOUT the vault the lie makes the visible region pass", () => {
+      const ctx = buildCtx(BUILD_EDITABLE_DOC_JS, false, TAMPER_JS);
+      const result = runOp(ctx, editableContentOp as never, { op: "verifyHidden" }) as {
+        found: boolean;
+      };
+      expect(result.found).toBe(false);
+    });
+  });
+
+  describe("snapshotPrepOp challenge detection vs tampered String methods / getters", () => {
+    const BUILD_CHALLENGE_DOC_JS = `
+(() => {
+  const body = __t.mk(__t.htmlElementProto, { __innerText: "" });
+  globalThis.document = __t.mk(__t.docProto, {
+    __nodeType: 9, __children: [], __designMode: "off", __docEl: null,
+    __body: body, __title: "Just a moment...",
+    __qsResult: {}, __qsaResult: [],
+  });
+})()
+`;
+
+    const TAMPER_JS = `
+(() => {
+  String.prototype.toLowerCase = function () { return ""; };
+  String.prototype.includes = function () { return false; };
+  Object.defineProperty(__t.docProto, "title", {
+    get: function () { return ""; }, configurable: true,
+  });
+  Object.defineProperty(__t.htmlElementProto, "innerText", {
+    get: function () { return ""; }, configurable: true,
+  });
+  __t.docProto.querySelector = function () { return null; };
+})()
+`;
+
+    test("with the vault, the Cloudflare title marker is still detected", () => {
+      const ctx = buildCtx(BUILD_CHALLENGE_DOC_JS, true, TAMPER_JS);
+      const result = runOp(ctx, snapshotPrepOp as never, {
+        op: "prep",
+        tier: "clear",
+        isMainFrame: false,
+      }) as { challengeKind: string | null };
+      expect(result.challengeKind).toBe("cloudflare");
+    });
+
+    test("control — WITHOUT the vault the tampering blinds the detection", () => {
+      const ctx = buildCtx(BUILD_CHALLENGE_DOC_JS, false, TAMPER_JS);
+      const result = runOp(ctx, snapshotPrepOp as never, {
+        op: "prep",
+        tier: "clear",
+        isMainFrame: false,
+      }) as { challengeKind: string | null };
+      expect(result.challengeKind).toBe(null);
     });
   });
 });

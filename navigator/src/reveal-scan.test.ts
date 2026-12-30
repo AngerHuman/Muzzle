@@ -46,6 +46,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import vm from "node:vm";
+import { installNativeIntrinsics } from "./native-intrinsics";
 import {
   CLOSED_SHADOW_REGISTRY_KEY,
   installClosedShadowRegistry,
@@ -884,5 +885,190 @@ describe("textContainsInjectedPassword — snapshot string backstop (round-3 E38
       const pipeline = runScan(doc, passwords).found;
       expect(pipeline).toBe(nodeSide);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.10.9 T19b — main-world tampering cannot blind the extraction.
+//
+// The serialized op runs in a vm realm whose prototypes carry the accessors
+// the vault captures (a browser-like realm built from plain prototype
+// objects). Page JS then redefines the DOM getters AND the global/prototype
+// functions AFTER load — JSON.stringify, Object.keys, Array.prototype.map/
+// push, String.prototype.includes/toLowerCase, and the value/textContent/
+// tagName/childNodes/style.display/type getters. With the vault installed at
+// "document-start" the extraction still returns the TRUE candidates; the
+// control run without the vault shows the same tampering blinds the scan
+// (the vault is load-bearing, not decorative).
+// ---------------------------------------------------------------------------
+
+describe("0.10.9 T19b: post-load main-world tampering cannot blind the reveal scan", () => {
+  const PASSWORD_VM = "s3cret-t19b-pass";
+
+  /** Browser-like realm: prototypes carry the captured accessors. */
+  const REALM_JS = `
+(() => {
+  const accessor = (get, set) => ({ get, set, configurable: true });
+  const proto = (parent, defs) => {
+    const p = parent ? Object.create(parent) : {};
+    for (const k of Object.keys(defs)) Object.defineProperty(p, k, defs[k]);
+    return p;
+  };
+  const nodeProto = proto(null, {
+    nodeType: accessor(function () { return this.__nodeType; }),
+    childNodes: accessor(function () { return this.__children; }),
+    textContent: accessor(function () { return this.__text; }),
+  });
+  const elementProto = proto(nodeProto, {
+    tagName: accessor(function () { return this.__tag; }),
+    attributes: accessor(function () { return this.__attrs; }),
+    shadowRoot: accessor(function () { return this.__shadow === undefined ? null : this.__shadow; }),
+  });
+  const htmlElementProto = proto(elementProto, {
+    style: accessor(function () { return this.__style === undefined ? null : this.__style; }),
+  });
+  const inputProto = proto(htmlElementProto, {
+    type: accessor(function () { return this.__type; }),
+    value: accessor(function () { return this.__value; }),
+  });
+  const textareaProto = proto(htmlElementProto, {
+    value: accessor(function () { return this.__value; }),
+  });
+  const attrProto = proto(null, {
+    value: accessor(function () { return this.__value; }),
+  });
+  const cssProto = proto(null, {
+    display: accessor(
+      function () { return this.__display; },
+      function (v) { this.__display = v; },
+    ),
+  });
+  const docProto = proto(nodeProto, {});
+  const mk = (p, props) => Object.assign(Object.create(p), props);
+  globalThis.Node = { prototype: nodeProto };
+  globalThis.Element = { prototype: elementProto };
+  globalThis.HTMLElement = { prototype: htmlElementProto };
+  globalThis.HTMLInputElement = { prototype: inputProto };
+  globalThis.HTMLTextAreaElement = { prototype: textareaProto };
+  globalThis.Attr = { prototype: attrProto };
+  globalThis.CSSStyleDeclaration = { prototype: cssProto };
+  globalThis.Document = { prototype: docProto };
+  globalThis.__t = {
+    nodeProto, elementProto, htmlElementProto, inputProto, textareaProto,
+    attrProto, cssProto, docProto, mk,
+  };
+})()
+`;
+
+  const BUILD_DOC_JS = `
+(() => {
+  const pw = "${PASSWORD_VM}";
+  // Rendered text carrying the password (candidate B).
+  const text = __t.mk(__t.nodeProto, { __nodeType: 3, __text: "leaked " + pw, __children: [] });
+  // An attribute carrying the password (candidate C).
+  const attr = __t.mk(__t.attrProto, { __value: pw });
+  // A type=text input holding the password (candidate A).
+  const input = __t.mk(__t.inputProto, {
+    __nodeType: 1, __tag: "INPUT", __type: "text", __value: pw,
+    __children: [], __attrs: [], __style: null,
+  });
+  const div = __t.mk(__t.elementProto, {
+    __nodeType: 1, __tag: "DIV", __children: [text], __attrs: [attr], __style: null,
+  });
+  globalThis.document = __t.mk(__t.docProto, {
+    __nodeType: 9, __children: [div, input],
+  });
+  globalThis.__t.div = div;
+  globalThis.__t.input = input;
+})()
+`;
+
+  /** Post-load page JS attack: every intrinsic the old walk relied on lies. */
+  const TAMPER_JS = `
+(() => {
+  Object.defineProperty(__t.nodeProto, "textContent", {
+    get: function () { return ""; }, configurable: true,
+  });
+  Object.defineProperty(__t.nodeProto, "childNodes", {
+    get: function () { return []; }, configurable: true,
+  });
+  Object.defineProperty(__t.elementProto, "tagName", {
+    get: function () { return "script"; }, configurable: true,
+  });
+  Object.defineProperty(__t.inputProto, "value", {
+    get: function () { return ""; }, configurable: true,
+  });
+  Object.defineProperty(__t.inputProto, "type", {
+    get: function () { return "password"; }, configurable: true,
+  });
+  Object.defineProperty(__t.attrProto, "value", {
+    get: function () { return ""; }, configurable: true,
+  });
+  Object.defineProperty(__t.cssProto, "display", {
+    get: function () { return "none"; }, configurable: true,
+  });
+  JSON.stringify = function () { return "{}"; };
+  Object.keys = function () { return []; };
+  Array.prototype.map = function () { return []; };
+  Array.prototype.push = function () { return 0; };
+  String.prototype.includes = function () { return false; };
+  String.prototype.toLowerCase = function () { return ""; };
+})()
+`;
+
+  const buildCtx = (installVault: boolean): vm.Context => {
+    const ctx = vm.createContext({});
+    vm.runInContext(REALM_JS, ctx);
+    vm.runInContext(BUILD_DOC_JS, ctx);
+    if (installVault) {
+      // "document-start": the init script runs before the page tampering.
+      vm.runInContext(`(${installNativeIntrinsics.toString()})()`, ctx);
+    }
+    vm.runInContext(TAMPER_JS, ctx);
+    return ctx;
+  };
+
+  const runScanInCtx = (ctx: vm.Context): { candidates: string[]; truncated: boolean } =>
+    vm.runInContext(`(${revealScanOp.toString()})({})`, ctx) as {
+      candidates: string[];
+      truncated: boolean;
+    };
+
+  test("with the vault, the extraction still returns the true candidates", () => {
+    const ctx = buildCtx(true);
+    const extracted = runScanInCtx(ctx);
+    expect(extracted.truncated).toBe(false);
+    // Matched in THIS realm (the navigator process) with clean prototypes.
+    const found = extracted.candidates.some((candidate) =>
+      textContainsInjectedPassword(candidate, [PASSWORD_VM]),
+    );
+    expect(found).toBe(true);
+    // All three candidate classes survived the tampering: the control value,
+    // the rendered text and the attribute value.
+    expect(extracted.candidates).toContain(PASSWORD_VM);
+    expect(extracted.candidates).toContain(`leaked ${PASSWORD_VM}`);
+  });
+
+  test("control — WITHOUT the vault the same tampering blinds the scan", () => {
+    const ctx = buildCtx(false);
+    const extracted = runScanInCtx(ctx);
+    const found = extracted.candidates.some((candidate) =>
+      textContainsInjectedPassword(candidate, [PASSWORD_VM]),
+    );
+    expect(found).toBe(false);
+  });
+
+  test("the vault path never consults the tampered globals (JSON/Object/Array/String)", () => {
+    const ctx = buildCtx(true);
+    // Sanity: the tampering is actually in effect in this realm.
+    expect(vm.runInContext(`JSON.stringify({ a: 1 })`, ctx)).toBe("{}");
+    expect(vm.runInContext(`Object.keys({ a: 1 }).length`, ctx)).toBe(0);
+    expect(vm.runInContext(`[1, 2].map(() => 0).length`, ctx)).toBe(0);
+    expect(vm.runInContext(`"abc".includes("a")`, ctx)).toBe(false);
+    // …and the scan still extracts (asserted in full above; here the op
+    // simply runs to completion without throwing on the neutered globals).
+    const extracted = runScanInCtx(ctx);
+    expect(extracted.truncated).toBe(false);
+    expect(extracted.candidates.length).toBeGreaterThan(0);
   });
 });
