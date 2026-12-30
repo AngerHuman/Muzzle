@@ -132,6 +132,22 @@ describe("ensureHostState", () => {
     ).toThrow(/host\.json is invalid/);
   });
 
+  test("a file with an unknown key is refused, not silently rewritten (SSOT-02)", () => {
+    // The pre-0.10.13 gap: the installer accepted extra keys (and dropped them
+    // on the next read-modify-write) while the executor refused the same file
+    // at startup. The shared validator is now a closed schema for both sides.
+    const path = tempState();
+    ensureHostState({ path, uid: 1001, exclaveId: "ex_a", newHostId: sequenceHostIds() });
+    const state = readState(path) as Record<string, unknown>;
+    writeFileSync(path, JSON.stringify({ ...state, futurePolicyKey: true }));
+
+    expect(() =>
+      ensureHostState({ path, uid: 1002, exclaveId: "ex_b", newHostId: sequenceHostIds() }),
+    ).toThrow(/unknown key "futurePolicyKey"/);
+    // The file is untouched: no silent drop of the unknown key on rewrite.
+    expect(readState(path)).toEqual({ ...state, futurePolicyKey: true });
+  });
+
   test("a live lock blocks the run and reports who holds it", () => {
     const path = tempState();
     ensureHostState({ path, uid: 1001, exclaveId: "ex_a", newHostId: sequenceHostIds() });

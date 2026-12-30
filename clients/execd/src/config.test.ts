@@ -3,7 +3,14 @@ import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ExecdStartupError, loadGrantKeys, loadHostState } from "./config";
+import {
+  DEFAULT_EXECD_JTI_DB_PATH,
+  DEFAULT_EXECD_SOCKET_GROUP,
+  DEFAULT_EXECD_SOCKET_PATH,
+} from "@muzzle/protocol/execd";
+import { DEFAULT_EXECD_STATE_DIR, DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
+import { EXECD_DEFAULTS, ExecdStartupError, loadGrantKeys, loadHostState } from "./config";
+import { EXECD_PATHS } from "./paths";
 
 /**
  * The two loaders under a non-root user: every valid load passes
@@ -169,10 +176,29 @@ describe("loadHostState", () => {
     expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(/allowedUids/);
   });
 
-  test("rejects an unknown top-level key (fail closed, T15)", () => {
+  test("rejects an unknown top-level key (fail closed, SSOT-02 shared schema)", () => {
     const dir = makeDir();
     const file = writeJson(dir, "host.json", validHostState({ extraField: true }));
-    expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(/unknown key "extraField"/);
+    // The refusal comes from the shared @muzzle/protocol/host-state validator
+    // (the executor-local allowlist is gone), so installer and executor refuse
+    // the same file with the same reason.
+    expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(
+      /unknown key "extraField" \(expected only v, hostId, allowedUids, allowedExclaves\)/,
+    );
+  });
+});
+
+describe("compiled-in defaults and paths parity (SSOT-12)", () => {
+  test("EXECD_DEFAULTS derives the socket group and replay path from the protocol constants", () => {
+    expect(EXECD_DEFAULTS.socketGroup).toBe(DEFAULT_EXECD_SOCKET_GROUP);
+    expect(EXECD_DEFAULTS.jtiDbPath).toBe(DEFAULT_EXECD_JTI_DB_PATH);
+    expect(EXECD_DEFAULTS.socketPath).toBe(DEFAULT_EXECD_SOCKET_PATH);
+  });
+
+  test("EXECD_PATHS derives the state dir and host-state file from the protocol constants", () => {
+    expect(EXECD_PATHS.stateDir).toBe(DEFAULT_EXECD_STATE_DIR);
+    expect(EXECD_PATHS.hostState).toBe(DEFAULT_HOST_STATE_PATH);
+    expect(EXECD_PATHS.socket).toBe(DEFAULT_EXECD_SOCKET_PATH);
   });
 });
 

@@ -4,6 +4,7 @@ import { connect, createServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  EXECD_OPS,
   type ExecdExecResult,
   type ExecdPrepareResult,
   type ExecdRequest,
@@ -213,6 +214,32 @@ function request(
 }
 
 describe("execd UDS server", () => {
+  test("every shared EXECD_OPS member is dispatched (SSOT-07 exhaustive dispatch)", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+
+    // One minimal valid request per shared operation. None may answer the
+    // dispatch fallback ("Unknown operation") — a new EXECD_OPS member that
+    // is not dispatched fails here (and fails to compile in server.ts).
+    const requests: Array<{ op: (typeof EXECD_OPS)[number]; params: Record<string, unknown> }> = [
+      { op: "probe", params: {} },
+      { op: "prepare", params: { command: "echo" } },
+      { op: "exec", params: { grant: { payloadB64: "", sigB64: "" } } },
+      { op: "cancel", params: { jti: "jti-1" } },
+    ];
+    expect(requests.map((r) => r.op)).toEqual([...EXECD_OPS]);
+    for (const [index, { op, params }] of requests.entries()) {
+      const { frame } = await request(socket, { id: 500 + index, op, params });
+      expect(frame.ok).toBe(true);
+      expect(frame.code).toBeUndefined();
+    }
+    // Each handler actually ran.
+    expect(executor.state.prepareCalls).toHaveLength(1);
+    expect(executor.state.execCalls).toHaveLength(1);
+    expect(executor.state.cancelCalls).toHaveLength(1);
+  });
+
   test("exec grant gate keeps the exact pre-refactor refusal frames", async () => {
     if (!linux) return;
     const { socketPath, executor } = await start();

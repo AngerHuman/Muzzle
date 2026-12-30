@@ -2,9 +2,9 @@
  * Every path the ops commands (`status`, `keys set`, `uninstall`) look at, in
  * one object — the root-executor half of the installer's `SudoGatePaths`.
  *
- * Six of them are imported from the contract modules rather than re-typed:
+ * Seven of them are imported from the contract modules rather than re-typed:
  * the unit path, binary path, config directory and grant-keys file
- * (`@muzzle/protocol/daemon-unit`), the host state file
+ * (`@muzzle/protocol/daemon-unit`), the state directory and host state file
  * (`@muzzle/protocol/host-state`) and the socket (`@muzzle/protocol/execd`) —
  * the same constants the installer in `clients/basic/src/sudo-gate/paths.ts`
  * imports, so the two packages cannot drift. The remaining literals are
@@ -21,7 +21,7 @@ import {
   EXECD_UNIT_PATH,
 } from "@muzzle/protocol/daemon-unit";
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
-import { DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
+import { DEFAULT_EXECD_STATE_DIR, DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
 
 export interface ExecdPaths {
   /** `/usr/local/sbin/muzzle-execd` — what `uninstall` removes. */
@@ -58,7 +58,7 @@ export const EXECD_PATHS: ExecdPaths = {
   unit: EXECD_UNIT_PATH,
   configDir: EXECD_CONFIG_DIR,
   grantKeys: EXECD_GRANT_KEYS_PATH,
-  stateDir: "/var/lib/muzzle-execd",
+  stateDir: DEFAULT_EXECD_STATE_DIR,
   hostState: DEFAULT_HOST_STATE_PATH,
   socket: DEFAULT_EXECD_SOCKET_PATH,
   passwd: "/etc/passwd",

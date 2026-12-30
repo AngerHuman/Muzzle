@@ -9,8 +9,11 @@
  * Both sides import this module so the writer and the reader cannot drift:
  * `clients/basic/src/sudo-gate` writes it (flock-guarded read-modify-write,
  * union on re-run) and `muzzle-execd` validates it at startup and on SIGHUP.
- * Pure data and one runtime guard — no Node or server imports — so the Hub,
- * the console and the tests can read the same shape.
+ * The validator is a CLOSED schema (SSOT-02): unknown top-level keys are
+ * refused by both sides, so `mergeHostState` only ever merges a state that
+ * carries exactly the known keys. Pure data and one runtime guard — no Node
+ * or server imports — so the Hub, the console and the tests can read the
+ * same shape.
  */
 
 import { isRecord } from "./guards";
@@ -18,8 +21,28 @@ import { isRecord } from "./guards";
 /** The only schema version `host.json` may declare. */
 export const HOST_STATE_VERSION = 1;
 
+/**
+ * The `StateDirectory` name of the executor unit (systemd puts it under
+ * `/var/lib`). ONE owner (SSOT-12): the unit generator, the executor's
+ * compiled-in defaults and both path tables derive the state directory, the
+ * host-state file and the replay-ledger path from it.
+ */
+export const EXECD_STATE_DIR_NAME = "muzzle-execd";
+
+/** The executor's state directory (`StateDirectory` under `/var/lib`). */
+export const DEFAULT_EXECD_STATE_DIR = `/var/lib/${EXECD_STATE_DIR_NAME}`;
+
 /** Where systemd's `StateDirectory=muzzle-execd` puts the file. */
-export const DEFAULT_HOST_STATE_PATH = "/var/lib/muzzle-execd/host.json";
+export const DEFAULT_HOST_STATE_PATH = `${DEFAULT_EXECD_STATE_DIR}/host.json`;
+
+/**
+ * The only top-level keys `host.json` may carry (SSOT-02). The validator
+ * below rejects anything else, so the installer that writes the file and the
+ * executor that reads it enforce the same closed schema — an unknown policy
+ * key can never be silently accepted by one side and refused (or dropped on
+ * rewrite) by the other.
+ */
+export const HOST_STATE_KEYS = ["v", "hostId", "allowedUids", "allowedExclaves"] as const;
 
 /**
  * `hostId` shape: 8..128 chars of the alphabet an operator can retype from a
@@ -46,6 +69,7 @@ export interface HostState {
 /** Where a candidate `host.json` broke the contract, for journald/CLI output. */
 export type HostStateProblem =
   | "not_an_object"
+  | "unknown_key"
   | "v"
   | "hostId"
   | "allowedUids"
@@ -78,12 +102,26 @@ function fail(problem: HostStateProblem, message: string): HostStateValidation {
  * or a refusal to write (the installer): an operator must be able to fix the
  * file from the message alone.
  *
+ * Unknown top-level keys are REFUSED (SSOT-02, fail-closed): a typo'd or
+ * future field must not look like it took effect while the daemon runs with
+ * a different contract than the operator wrote — and the installer must not
+ * silently drop it on the next read-modify-write. The check runs first, so an
+ * unknown key is reported before any field violation.
+ *
  * Deliberately strict on `allowedUids` entries (whole numbers `>= 1`, unique):
  * uid 0 is the executor itself and can never be an admitted caller, so a `0`
  * in the list is a mistake rather than a privilege grant.
  */
 export function validateHostState(value: unknown): HostStateValidation {
   if (!isRecord(value)) return fail("not_an_object", "host.json must contain a JSON object.");
+  for (const key of Object.keys(value)) {
+    if (!(HOST_STATE_KEYS as readonly string[]).includes(key)) {
+      return fail(
+        "unknown_key",
+        `host.json: unknown key "${key}" (expected only ${HOST_STATE_KEYS.join(", ")}).`,
+      );
+    }
+  }
   if (value.v !== HOST_STATE_VERSION) {
     return fail("v", `host.json: v must be ${HOST_STATE_VERSION}.`);
   }

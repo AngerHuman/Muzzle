@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { EXECD_UNIT_PATH, execdSystemdUnit, grantKeysJson } from "./daemon-unit";
+import { DEFAULT_EXECD_SOCKET_GROUP } from "./execd";
+import { DEFAULT_HOST_STATE_PATH, EXECD_STATE_DIR_NAME } from "./host-state";
 
 describe("execdSystemdUnit", () => {
   test("is a root service in the socket group with matching runtime dir modes", () => {
@@ -43,6 +45,17 @@ describe("execdSystemdUnit", () => {
     expect(unit).toContain("Group=agents");
     expect(unit).toContain("RuntimeDirectory=muzzle-run");
     expect(unit).toContain("StateDirectory=muzzle-state");
+  });
+
+  test("derives its paths and group from the shared contract constants (SSOT-12)", () => {
+    const unit = execdSystemdUnit();
+    expect(unit).toContain(`Group=${DEFAULT_EXECD_SOCKET_GROUP}`);
+    expect(unit).toContain(`StateDirectory=${EXECD_STATE_DIR_NAME}`);
+    expect(unit).toContain(`--host ${DEFAULT_HOST_STATE_PATH}`);
+    // The derived defaults are the documented values.
+    expect(DEFAULT_EXECD_SOCKET_GROUP).toBe("muzzle-sudo");
+    expect(EXECD_STATE_DIR_NAME).toBe("muzzle-execd");
+    expect(DEFAULT_HOST_STATE_PATH).toBe("/var/lib/muzzle-execd/host.json");
   });
 
   test("exposes the canonical unit path", () => {

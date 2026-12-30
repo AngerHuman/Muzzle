@@ -21,7 +21,7 @@ import {
   EXECD_GRANT_KEYS_PATH,
   EXECD_UNIT_PATH,
 } from "@muzzle/protocol/daemon-unit";
-import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
+import { DEFAULT_EXECD_SOCKET_GROUP, DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
 
 /** The install locations the plan pins; overridden only by tests. */
@@ -65,8 +65,12 @@ export const SUDO_GATE_PATHS: SudoGatePaths = {
   socket: DEFAULT_EXECD_SOCKET_PATH,
 };
 
-/** The group that owns the socket; the agent user must be added to it. */
-export const EXECD_SOCKET_GROUP = "muzzle-sudo";
+/**
+ * The group that owns the socket; the agent user must be added to it. An
+ * alias of the shared protocol constant (SSOT-12) — the same value the
+ * generated unit and the executor's compiled-in default carry.
+ */
+export const EXECD_SOCKET_GROUP = DEFAULT_EXECD_SOCKET_GROUP;
 
 /**
  * `/usr/bin/sudo`, `/bin/sudo`: the first way to become the agent uid for the

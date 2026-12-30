@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   compareSemVer,
+  DEFAULT_EXECD_JTI_DB_PATH,
+  DEFAULT_EXECD_SOCKET_GROUP,
   DEFAULT_EXECD_SOCKET_PATH,
   DEFAULT_EXECD_VERSION_ALLOWED,
   EXECD_ERROR_CODES,
@@ -20,6 +22,7 @@ import {
   parseExecdVersionRange,
   parseSemVer,
 } from "./execd";
+import { DEFAULT_EXECD_STATE_DIR } from "./host-state";
 
 /** Runs the parser on one frame and returns the thrown error, asserting its type. */
 function catchParse(line: string): ExecdProtocolError {
@@ -350,5 +353,14 @@ describe("result guards", () => {
         details: 5,
       }),
     ).toBe(false);
+  });
+});
+
+describe("shared execd install constants (SSOT-12)", () => {
+  test("the socket group and replay-ledger path have one owner", () => {
+    expect(DEFAULT_EXECD_SOCKET_GROUP).toBe("muzzle-sudo");
+    expect(DEFAULT_EXECD_JTI_DB_PATH).toBe("/var/lib/muzzle-execd/jti.db");
+    // Derived from the shared state directory, not a re-typed literal.
+    expect(DEFAULT_EXECD_JTI_DB_PATH).toBe(`${DEFAULT_EXECD_STATE_DIR}/jti.db`);
   });
 });
