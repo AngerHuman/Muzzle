@@ -226,9 +226,17 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
   // sends a CSR here, authenticated with the enrollment token embedded in the
   // artifact. Deliberately NOT withAdmin: the token is the credential, it
   // rides only the Authorization header (never a URL), and attempts budget in
-  // the dedicated exclave_enroll domain inside the service.
+  // the dedicated exclave_enroll domain — gated here before the credential
+  // check (review follow-up, matching the execd download route pattern) and
+  // re-checked read-only inside the service before the token is verified.
   router.add("/api/exclaves/:id/enroll", {
     POST: async (req, ctx) => {
+      const retryAfter = deps.auth.rateLimit(ctx.ip, "exclave_enroll");
+      if (retryAfter !== undefined) {
+        return errorJson("Too many enrollment attempts. Try again in a minute.", 429, {
+          "retry-after": String(retryAfter),
+        });
+      }
       const token = readBearerToken(req);
       if (token === null) {
         return errorJson("A Bearer enrollment token is required.", 401);

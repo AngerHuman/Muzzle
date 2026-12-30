@@ -86,6 +86,8 @@ interface FakeHubOptions {
   wrongKey?: boolean;
   /** Sign with the rogue key instead of the Hub's. */
   rogueIssuer?: boolean;
+  /** Sign with this key instead (e.g. the Hub's NEXT certificate mid-rotation). */
+  issuerKeyPem?: string;
   /** Answer a non-200 status. */
   status?: number;
   /** Answer a body that is not JSON. */
@@ -127,7 +129,8 @@ function fakeHub(options: FakeHubOptions = {}): {
       days: 1,
       subjectPublicKeyPem: subject.publicKeyPem,
       issuerCn: "hub",
-      issuerKeyPem: options.rogueIssuer === true ? ROGUE.keyPem : HUB.keyPem,
+      issuerKeyPem:
+        options.issuerKeyPem ?? (options.rogueIssuer === true ? ROGUE.keyPem : HUB.keyPem),
     });
     const responseBody = {
       certificate: issued.certPem,
@@ -358,6 +361,33 @@ describe("resolveClientIdentity — fail-closed verification of the issued certi
 
   test("a certificate not signed by the pinned Hub key is refused", async () => {
     await expectRejectedAndNothingStored({ rogueIssuer: true }, /did not verify/);
+  });
+
+  test("a certificate signed by any pinned server cert verifies (mid-rotation, review follow-up)", async () => {
+    // Rotation in flight: the Hub already issues with its NEXT TLS key while
+    // the binary pins [current, next] — the primary pin alone would refuse
+    // this enrollment, any-pin verification accepts it.
+    const runtimeDir = tempRuntimeDir();
+    const hubNext = createSelfSignedCert({ cn: "hub-next", algorithm: "ed25519", days: 2 });
+    const hub = fakeHub({ issuerKeyPem: hubNext.keyPem });
+    const config = makeConfig({
+      serverCert: HUB.certPem,
+      serverCerts: [HUB.certPem, hubNext.certPem],
+    });
+    const identity = await resolveClientIdentity(config, {
+      fetchFn: hub.fetchFn,
+      env: { MUZZLE_RUNTIME_DIR: runtimeDir },
+    });
+    expect(identity.source).toBe("enrolled");
+    // And the mirror negative: pinning ONLY the old cert refuses the next-key issuance.
+    const staleDir = tempRuntimeDir();
+    const staleHub = fakeHub({ issuerKeyPem: hubNext.keyPem });
+    await expect(
+      resolveClientIdentity(makeConfig(), {
+        fetchFn: staleHub.fetchFn,
+        env: { MUZZLE_RUNTIME_DIR: staleDir },
+      }),
+    ).rejects.toThrow(/did not verify/);
   });
 
   test("a malformed JSON answer is refused", async () => {

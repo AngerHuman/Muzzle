@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createPublicKey, X509Certificate } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, sign, X509Certificate } from "node:crypto";
 import { createCsr, fingerprintOfPem } from "@muzzle/protocol/x509";
 import type { ExclaveRecord } from "../src/features/exclaves";
 import { buildExclaveWithArtifact } from "./build-exclave";
@@ -84,6 +84,66 @@ function creds(
     serverCert: server.serverCert,
     tcpPort: server.tcpPort,
   };
+}
+
+// --- Minimal DER helpers for hand-crafting a non-allowlisted-algorithm CSR ---
+// (review follow-up regression: an RSA CSR whose proof of possession verifies
+// must still be refused by the subject-key algorithm allowlist).
+
+function derLength(length: number): Buffer {
+  if (length < 0x80) return Buffer.from([length]);
+  const bytes: number[] = [];
+  let value = length;
+  while (value > 0) {
+    bytes.unshift(value & 0xff);
+    value >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function tlv(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+const derSeq = (...parts: Buffer[]): Buffer => tlv(0x30, Buffer.concat(parts));
+const derSet = (...parts: Buffer[]): Buffer => tlv(0x31, Buffer.concat(parts));
+
+function derOid(dotted: string): Buffer {
+  const parts = dotted.split(".").map(Number);
+  const bytes: number[] = [40 * (parts[0] ?? 0) + (parts[1] ?? 0)];
+  for (const part of parts.slice(2)) {
+    const stack: number[] = [part & 0x7f];
+    let value = part >> 7;
+    while (value > 0) {
+      stack.unshift((value & 0x7f) | 0x80);
+      value >>= 7;
+    }
+    bytes.push(...stack);
+  }
+  return tlv(0x06, Buffer.from(bytes));
+}
+
+/** A correctly-signed PKCS#10 CSR carrying an RSA subject key (not allow-listed). */
+function rsaCsrPem(cn: string): string {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+  const subject = derSeq(derSet(derSeq(derOid("2.5.4.3"), tlv(0x0c, Buffer.from(cn, "utf8")))));
+  const cri = derSeq(
+    tlv(0x02, Buffer.from([0])), // version 0
+    subject,
+    spkiDer, // subjectPublicKeyInfo, already a SEQUENCE TLV
+    tlv(0xa0, Buffer.alloc(0)), // attributes [0], empty
+  );
+  const signatureAlgorithm = derSeq(derOid("1.2.840.113549.1.1.11")); // sha256WithRSAEncryption
+  const signature = sign(null, cri, privateKey);
+  const request = derSeq(
+    cri,
+    signatureAlgorithm,
+    tlv(0x03, Buffer.concat([Buffer.from([0]), signature])),
+  );
+  const base64 = request.toString("base64");
+  const lines = base64.match(/.{1,64}/gu) ?? [];
+  return `-----BEGIN CERTIFICATE REQUEST-----\n${lines.join("\n")}\n-----END CERTIFICATE REQUEST-----\n`;
 }
 
 async function connectAndClose(
@@ -177,6 +237,26 @@ describe("CSR enrollment", () => {
     // A well-formed CSR whose CN names a different exclave.
     const wrongCn = await enroll(ctx, id, token, { cn: "ex_foreign" });
     expect(wrongCn.status).toBe(422);
+  });
+
+  test("refuses a CSR whose subject key algorithm is not allow-listed (review follow-up)", async () => {
+    const { id, manifest } = await buildRaw(ctx);
+    const token = manifest.runtime.enrollToken;
+    if (!token) throw new Error("manifest carries no enrollment token");
+
+    // A correctly-signed RSA CSR: its proof of possession verifies (parseCsr
+    // accepts it), but RSA is not a supported subject-key algorithm and must
+    // never reach issuance.
+    const res = await enroll(ctx, id, token, { csrPem: rsaCsrPem(id) });
+    expect(res.status).toBe(422);
+    expect(JSON.stringify(res.body)).toContain("key algorithm");
+
+    // Nothing was staged: no identity exists for the row.
+    const row = ctx.instance.db
+      .query("SELECT cert_fingerprint, next_cert_fingerprint FROM exclaves WHERE id = ?")
+      .get(id) as { cert_fingerprint: string | null; next_cert_fingerprint: string | null };
+    expect(row.cert_fingerprint).toBeNull();
+    expect(row.next_cert_fingerprint).toBeNull();
   });
 
   test("a revoked exclave cannot enroll (410) and its issued identity is refused at admission (4403)", async () => {
@@ -356,6 +436,16 @@ describe("CSR enrollment", () => {
       }
       const refused = await enroll(limited, id, `ex_live_${"0".repeat(48)}`);
       expect(refused.status).toBe(429);
+
+      // Review follow-up: the route gates the rate limit BEFORE the
+      // missing-Bearer 401, so even an anonymous attempt is refused 429 once
+      // the budget is spent.
+      const anonymous = await fetch(`${limited.baseUrl}/api/exclaves/${id}/enroll`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ csr: createCsr({ cn: id, algorithm: "ml-dsa-65" }).csrPem }),
+      });
+      expect(anonymous.status).toBe(429);
     } finally {
       await limited.cleanup();
     }

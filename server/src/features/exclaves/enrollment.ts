@@ -122,6 +122,17 @@ export async function enrollExclaveCertificate(
     const message = error instanceof Error ? error.message : String(error);
     throw new HttpError(422, `Invalid CSR: ${message}`);
   }
+  // Subject-key algorithm allowlist (review follow-up): fail closed on any
+  // SPKI algorithm the transport does not support, even when its
+  // proof-of-possession signature verifies (e.g. RSA round-trips through
+  // node:crypto with a null digest). Only the two product algorithms may
+  // reach issuance.
+  if (csr.keyType !== "ed25519" && csr.keyType !== "ml-dsa-65") {
+    throw new HttpError(
+      422,
+      "The CSR key algorithm is not supported (ed25519 or ml-dsa-65 required).",
+    );
+  }
   if (csr.cn !== row.id) {
     throw new HttpError(422, "The CSR common name does not match this exclave.");
   }

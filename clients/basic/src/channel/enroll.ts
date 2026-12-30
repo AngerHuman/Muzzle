@@ -143,11 +143,14 @@ function certTime(value: string): number {
 /**
  * Validates a certificate against the identity it claims: it must parse, its
  * subject CN must be the exclave id, and the certified key must be the given
- * private key. `verifyIssuer` additionally requires the issuance signature to
- * verify against the pinned server certificate (the just-issued cert; a
- * stored cert was already verified when it was issued). `requireValidFrom`
- * additionally requires `validFrom <= now` (the just-issued cert; a stored
- * cert only needs to not be expired — it was inside its window when stored).
+ * private key. `verifyIssuers` additionally requires the issuance signature to
+ * verify against AT LEAST ONE of the listed pinned server certificates (the
+ * just-issued cert; a stored cert was already verified when it was issued) —
+ * trying every pin, not only the primary, so enrollment keeps working
+ * mid-Hub-TLS-rotation when the Hub already serves the next certificate while
+ * the binary pins [current, next]. `requireValidFrom` additionally requires
+ * `validFrom <= now` (the just-issued cert; a stored cert only needs to not be
+ * expired — it was inside its window when stored).
  * Returns true only when every check passes; any parse/verify failure is
  * false — the caller decides whether that means "re-enroll" (agent) or "no
  * identity" (installer).
@@ -157,15 +160,22 @@ function validateIdentityCert(
   clientKey: string,
   exclaveId: string,
   now: Date,
-  options: { verifyIssuer: string | null; requireValidFrom: boolean },
+  options: { verifyIssuers: readonly string[]; requireValidFrom: boolean },
 ): boolean {
   try {
     const cert = new X509Certificate(clientCert);
     if (clientCertCn(clientCert) !== exclaveId) return false;
     const certSpki = Buffer.from(cert.publicKey.export({ type: "spki", format: "der" }));
     if (!certSpki.equals(spkiDerOf(clientKey))) return false;
-    if (options.verifyIssuer !== null && !cert.verify(createPublicKey(options.verifyIssuer))) {
-      return false;
+    if (options.verifyIssuers.length > 0) {
+      const issuedByPinnedHub = options.verifyIssuers.some((issuerPem) => {
+        try {
+          return cert.verify(createPublicKey(issuerPem));
+        } catch {
+          return false;
+        }
+      });
+      if (!issuedByPinnedHub) return false;
     }
     const validFrom = certTime(cert.validFrom);
     const validTo = certTime(cert.validTo);
@@ -196,7 +206,7 @@ function loadStoredIdentity(
     const clientKey = readFileSync(keyPath, "utf8");
     if (
       !validateIdentityCert(clientCert, clientKey, exclaveId, now, {
-        verifyIssuer: null,
+        verifyIssuers: [],
         requireValidFrom: false,
       })
     ) {
@@ -333,12 +343,15 @@ export async function resolveClientIdentity(
   const enrollment = parsed.value;
 
   // 5. Verify the issued certificate BEFORE trusting it: it must parse, name
-  //    this exclave, certify the very key generated above, carry the Hub
-  //    TLS key's issuance signature (the pinned server cert is the trust
-  //    anchor) and be inside its validity window. Any failure stores nothing.
+  //    this exclave, certify the very key generated above, carry an issuance
+  //    signature from ANY pinned Hub certificate (the primary pin or a
+  //    rotation pin — mid-rotation the Hub may already serve the next
+  //    certificate) and be inside its validity window. Any failure stores
+  //    nothing.
+  const issuerPins = [...new Set([config.serverCert, ...config.serverCerts])];
   if (
     !validateIdentityCert(enrollment.certificate, csr.keyPem, config.exclaveId, now(), {
-      verifyIssuer: config.serverCert,
+      verifyIssuers: issuerPins,
       requireValidFrom: true,
     })
   ) {
