@@ -23,6 +23,47 @@ builds, and deployment.
 
 ---
 
+## Upgrading to 0.10.5 (action required for in-place upgrades)
+
+The 0.10.5 security batch changes startup defaults that can refuse or alter
+an existing deployment. Check these before restarting an upgraded Hub:
+
+1. **Database directory permissions (fail-closed startup).** `openDatabase`
+   now refuses to open a database whose **directory** is group/world-accessible
+   (e.g. an existing `./data` created with the default `0755` umask). Startup
+   fails with a remediation message and nothing is modified — the Hub never
+   auto-chmods an operator-owned directory. Fix before restart:
+   `chmod 700 <db-dir> && chmod 600 <db> <db>-wal <db>-shm` (for the default
+   `./data/muzzle.db`: `chmod 700 data && chmod 600 data/muzzle.db*`). New
+   directories are created `0700` and database files are tightened to `0600`
+   automatically; `:memory:` databases skip all of this. The schema version is
+   stamped `3`: older binaries refuse a 0.10.5 database (downgrade not
+   supported), and an unrecognized legacy `ops_log` layout is preserved as
+   `ops_log_backup` instead of being dropped.
+2. **Loopback bind by default.** The HTTP listener now binds `127.0.0.1`
+   unless `MUZZLE_HTTP_HOST` is set. A Hub that must be reachable from the
+   network (containers, reverse proxies) needs the explicit bind host, e.g.
+   `MUZZLE_HTTP_HOST=0.0.0.0` (docker-compose.yml already sets it).
+3. **Trusted proxy is opt-in.** Forwarded headers (`X-Forwarded-For/Proto/
+   Host`) are honored only when the socket peer matches `MUZZLE_TRUST_PROXY`
+   (comma-separated IPs/CIDRs; `true`/`1`/`*` trusts every peer; a malformed
+   entry fails startup). Behind a TLS-terminating proxy, set it to the
+   proxy's address so client IPs, the `Secure` cookie flag and same-origin
+   CSRF checks keep working; without it, forwarded headers are ignored.
+4. **Demo password is explicit opt-in.** The well-known `muzzle` demo
+   password now requires `MUZZLE_ALLOW_DEMO_PASSWORD=1` (non-production);
+   otherwise a random password is generated. Generated passwords and the
+   rotating pairing code are printed only on an interactive terminal —
+   non-interactive logs (containers, aggregation) never collect them; use
+   `bun run pair` on the host to mint a pairing code.
+5. **Stricter cookie-mutation CSRF.** Browser cookie mutations now require a
+   non-empty same-origin `Origin` and (when a body is present) a
+   `Content-Type: application/json`; `POST /api/auth/pair/redeem` likewise.
+   Same-origin browser fetches are unaffected; cross-site forms and
+   origin-less cookie POSTs are refused `403`.
+
+---
+
 ## 1. Startup and lifecycle
 
 `startMuzzleServer()` in `src/app.ts` is the sole composition root:

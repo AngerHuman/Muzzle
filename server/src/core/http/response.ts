@@ -65,8 +65,14 @@ function setRequestId(headers: Headers): void {
  * static files and error paths — carries the baseline security headers and
  * the request id. Applied once at the composition root, so a raw Response
  * can no longer skip them. Existing header values are never overwritten.
+ *
+ * The request id is passed EXPLICITLY by the composition root: the finalizer
+ * runs after the request-scoped AsyncLocalStorage store has been left, so
+ * reading it from the ambient context alone would leave raw/stream/error
+ * responses without the header (review follow-up on 0ce5a71f). The ambient
+ * context is only a fallback for direct callers inside a request scope.
  */
-export function finalizeResponse(response: Response): Response {
+export function finalizeResponse(response: Response, requestId?: string): Response {
   const headers = new Headers(response.headers);
   let changed = false;
   for (const [name, value] of SECURITY_HEADERS) {
@@ -75,9 +81,9 @@ export function finalizeResponse(response: Response): Response {
       changed = true;
     }
   }
-  const requestId = currentContext()?.requestId;
-  if (requestId !== undefined && !headers.has("x-request-id")) {
-    headers.set("x-request-id", requestId);
+  const id = requestId ?? currentContext()?.requestId;
+  if (id !== undefined && !headers.has("x-request-id")) {
+    headers.set("x-request-id", id);
     changed = true;
   }
   if (!changed) return response;

@@ -187,11 +187,13 @@ function startPairingBanner(pairing: PairingCodes, port: number): () => void {
 }
 
 /**
- * Runs `fn` in an HTTP request context when an id was minted (API/WS paths);
- * a no-op for static requests. The guard → route → service pipeline (and
- * error responses) then shares one AsyncLocalStorage store per request,
- * including the resolved edge context (trusted-proxy client IP, secure hop,
- * public host). Long-lived dependencies stay explicit in the composition root.
+ * Runs `fn` in an HTTP request context (API/WS paths and error answers); the
+ * guard → route → service pipeline (and error responses) then shares one
+ * AsyncLocalStorage store per request, including the resolved edge context
+ * (trusted-proxy client IP, secure hop, public host). The response finalizer
+ * does NOT rely on this store for the request id — it receives the id
+ * explicitly (review follow-up on 0ce5a71f). Long-lived dependencies stay
+ * explicit in the composition root.
  */
 function runWithRequestContext<T>(
   requestId: string | undefined,
@@ -249,14 +251,18 @@ class MuzzleApp {
 
   async handle(req: Request, server: Bun.Server<SocketData>): Promise<Response | undefined> {
     const url = new URL(req.url);
+    // One request id per request, minted up front: the finalizer stamps it on
+    // EVERY response (JSON, raw `new Response`, static, preflight, error) —
+    // it is passed explicitly because the finalizer runs outside the
+    // request-scoped AsyncLocalStorage store (review follow-up on 0ce5a71f).
+    const requestId = newRequestId();
 
     if (req.method === "OPTIONS") {
-      return finalizeResponse(preflight(this.deps.config, req.headers.get("origin")));
+      return finalizeResponse(preflight(this.deps.config, req.headers.get("origin")), requestId);
     }
 
     const isWs = url.pathname.startsWith("/ws");
     const isApi = isApiPath(url.pathname);
-    const requestId = isApi || isWs ? newRequestId() : undefined;
     // The edge context is resolved once per request from the socket peer:
     // forwarded headers are honored only when the peer is a trusted proxy.
     const edge =
@@ -276,7 +282,7 @@ class MuzzleApp {
     // A successful WS upgrade returns undefined: the socket is hijacked.
     return response === undefined
       ? undefined
-      : finalizeResponse(withCors(req, response, this.deps.config));
+      : finalizeResponse(withCors(req, response, this.deps.config), requestId);
   }
 
   private async handleWs(
@@ -698,7 +704,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
       websocket: createHubWsHandler({ admin: adminTransport }),
       error(error) {
         console.error(`[muzzle-server] unhandled server error: ${error.message}`);
-        return finalizeResponse(errorJson("Internal server error.", 500));
+        // No request pipeline ran here, so the id is minted for the header.
+        return finalizeResponse(errorJson("Internal server error.", 500), newRequestId());
       },
     });
   } catch (error) {

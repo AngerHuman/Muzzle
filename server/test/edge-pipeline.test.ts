@@ -192,13 +192,37 @@ describe("edge pipeline over HTTP", () => {
     expect(response.headers.get("x-request-id")).toBeTruthy();
   });
 
-  test("raw static responses carry the same finalizer headers", async () => {
+  test("raw static responses carry the same finalizer headers and the request id", async () => {
     const response = await fetch(`${ctx.baseUrl}/`);
     expect(response.status).toBe(200);
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("x-frame-options")).toBe("DENY");
     expect(response.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    // Review follow-up on 0ce5a71f: the finalizer runs outside the request
+    // ALS store, so the id must be passed explicitly — raw paths included.
+    expect(response.headers.get("x-request-id")).toBeTruthy();
+  });
+
+  test("a raw new Response from an API route (artifact download) carries x-request-id", async () => {
+    const built = await ctx.buildMockExclave();
+    const response = await fetch(`${ctx.baseUrl}/api/exclaves/${built.exclave.id}/download`, {
+      headers: { authorization: `Bearer ${ctx.token}` },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/octet-stream");
+    expect(response.headers.get("x-request-id")).toBeTruthy();
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  test("preflight OPTIONS answers carry the finalizer headers and request id", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      method: "OPTIONS",
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(response.status).toBe(204);
+    expect(response.headers.get("x-request-id")).toBeTruthy();
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   });
 
   test("a cookie mutation without any Origin is blocked (strict CSRF)", async () => {
