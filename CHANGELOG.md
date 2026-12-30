@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.10.10](https://github.com/AngerHuman/Muzzle/compare/v0.10.9...v0.10.10) (2026-12-30)
+
+
+### Bug Fixes
+
+* **identity:** 0.10.10 CSR enrollment and final invariant gates ([b44f6f3](https://github.com/AngerHuman/Muzzle/commit/b44f6f3e060cf9053b34636c57c5f23465ec8e71))
+* **identity:** address enrollment review follow-ups ([506311a](https://github.com/AngerHuman/Muzzle/commit/506311a6aaf0d23e4b8718faa580906a409fc962))
+* **identity:** replace embedded exclave keys with CSR enrollment lifecycle ([25fcbdb](https://github.com/AngerHuman/Muzzle/commit/25fcbdbfecd47fdf91104f1e64f43ecb0508940a))
+
 ## [0.10.9](https://github.com/AngerHuman/Muzzle/compare/v0.10.8...v0.10.9) (2026-12-30)
 
 
