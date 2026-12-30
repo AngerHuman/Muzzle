@@ -25,6 +25,8 @@ const PATHS = {
   dir: "/rt",
   binary: "/rt/muzzle-mcp",
   previous: "/rt/muzzle-mcp.prev",
+  staged: "/rt/muzzle-mcp.staged",
+  stagedMarker: "/rt/staged.json",
   marker: "/rt/activate.json",
 };
 
@@ -235,11 +237,13 @@ describe("self updater rate limiting", () => {
     expect(sleeps).toEqual([1234]);
     expect(fetchedOffsets).toEqual([0, 0, MAX_UPDATE_CHUNK_BYTES]);
     expect(logs.some((line) => line.includes("rate limited"))).toBe(true);
-    // The staged result is byte-exact despite the failed first fetch.
+    // The staged result is byte-exact despite the failed first fetch, and it
+    // sits on the STAGED path — the live binary is untouched (0.10.5 T2).
     expect(instance.posture()).toEqual({ stagedVersion: NEW_VERSION, updateStatus: "staged" });
-    expect(fs.files.get("/rt/muzzle-mcp")).toEqual(bytes);
+    expect(fs.files.get("/rt/muzzle-mcp.staged")).toEqual(bytes);
+    expect(new TextDecoder().decode(fs.files.get("/rt/muzzle-mcp"))).toBe("old-binary");
     expect(instance.staged()).toEqual({
-      path: "/rt/muzzle-mcp",
+      path: "/rt/muzzle-mcp.staged",
       version: NEW_VERSION,
       sha256: sha256(bytes),
     });
@@ -321,38 +325,47 @@ describe("self updater rate limiting", () => {
 
     await instance.checkNow();
     expect(instance.posture()).toEqual({ stagedVersion: NEW_VERSION, updateStatus: "staged" });
-    expect(fs.files.get("/rt/muzzle-mcp")).toEqual(bytes);
+    expect(fs.files.get("/rt/muzzle-mcp.staged")).toEqual(bytes);
   });
 });
 
 describe("self updater", () => {
-  test("stages a newer release, keeping the running binary as .prev", async () => {
+  test("stages a newer release onto the staged path without touching the live binary", async () => {
     const { updater: instance, fs, bytes } = updater();
 
     await instance.checkNow();
 
     expect(instance.posture()).toEqual({ stagedVersion: NEW_VERSION, updateStatus: "staged" });
-    expect(fs.files.get("/rt/muzzle-mcp")).toEqual(bytes);
-    expect(new TextDecoder().decode(fs.files.get("/rt/muzzle-mcp.prev"))).toBe("old-binary");
-    // The temp file is gone: the runtime dir holds the binary, its previous
-    // release and nothing else.
-    expect(fs.exists("/rt/muzzle-mcp.tmp-0")).toBe(false);
-    expect(fs.modes.get("/rt/muzzle-mcp.tmp-0")).toBeUndefined();
+    // 0.10.5 T2: staging never replaces the live binary or .prev.
+    expect(new TextDecoder().decode(fs.files.get("/rt/muzzle-mcp"))).toBe("old-binary");
+    expect(fs.exists("/rt/muzzle-mcp.prev")).toBe(false);
+    expect(fs.files.get("/rt/muzzle-mcp.staged")).toEqual(bytes);
+    expect(JSON.parse(new TextDecoder().decode(fs.files.get("/rt/staged.json")))).toEqual({
+      version: NEW_VERSION,
+      sha256: sha256(bytes),
+    });
+    // The temp files are gone: the runtime dir holds the live binary, the
+    // staged file and its marker.
+    expect(fs.exists("/rt/muzzle-mcp.staged.tmp-0")).toBe(false);
+    expect(fs.exists("/rt/staged.json.tmp-0")).toBe(false);
+    expect(fs.modes.get("/rt/muzzle-mcp.staged.tmp-0")).toBeUndefined();
     expect(instance.staged()).toEqual({
-      path: "/rt/muzzle-mcp",
+      path: "/rt/muzzle-mcp.staged",
       version: NEW_VERSION,
       sha256: sha256(bytes),
     });
   });
 
-  test("a first install has no .prev", async () => {
+  test("a first install stages without creating a live binary or .prev", async () => {
     const { updater: instance, fs } = updater({ initial: {} });
     await instance.checkNow();
     expect(fs.exists("/rt/muzzle-mcp.prev")).toBe(false);
-    expect(fs.exists("/rt/muzzle-mcp")).toBe(true);
+    expect(fs.exists("/rt/muzzle-mcp")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged")).toBe(true);
+    expect(fs.exists("/rt/staged.json")).toBe(true);
   });
 
-  test("a digest mismatch leaves the running binary and .prev untouched", async () => {
+  test("a digest mismatch leaves the running binary, .prev and the staged path untouched", async () => {
     const bytes = artifact();
     const {
       updater: instance,
@@ -369,11 +382,16 @@ describe("self updater", () => {
     expect(instance.posture().updateError).toContain("sha_mismatch");
     expect(new TextDecoder().decode(fs.files.get("/rt/muzzle-mcp"))).toBe("old-binary");
     expect(fs.exists("/rt/muzzle-mcp.prev")).toBe(false);
-    expect(fs.exists("/rt/muzzle-mcp.tmp-0")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged")).toBe(false);
+    expect(fs.exists("/rt/staged.json")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged.tmp-0")).toBe(false);
     expect(instance.staged()).toBeNull();
   });
 
-  test("a size mismatch is refused before the digest is even compared", async () => {
+  test("a manifest that lies about the size is refused at the first chunk, before the digest", async () => {
+    // 0.10.5 T2: every chunk must declare the manifest's total size, so a
+    // manifest that disagrees with the Hub's own chunks fails immediately —
+    // before a byte is verified or staged.
     const bytes = artifact();
     const { updater: instance, fs } = updater({
       manifest: manifestFor(bytes, { sizeBytes: bytes.byteLength + 1 }),
@@ -381,11 +399,14 @@ describe("self updater", () => {
 
     await instance.checkNow();
 
-    expect(instance.posture().updateError).toContain("size_mismatch");
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("changed the artifact size");
     expect(new TextDecoder().decode(fs.files.get("/rt/muzzle-mcp"))).toBe("old-binary");
+    expect(fs.exists("/rt/muzzle-mcp.staged")).toBe(false);
+    expect(instance.staged()).toBeNull();
   });
 
-  test("a staged binary that fails its own --self-check is never installed", async () => {
+  test("a staged binary that fails its own --self-check is never staged", async () => {
     const { updater: instance, fs } = updater({
       selfCheck: async () => ({ kind: "failed", reason: "exited with code 1" }),
     });
@@ -394,7 +415,9 @@ describe("self updater", () => {
 
     expect(instance.posture().updateError).toContain("self_check_failed");
     expect(new TextDecoder().decode(fs.files.get("/rt/muzzle-mcp"))).toBe("old-binary");
-    expect(fs.exists("/rt/muzzle-mcp.tmp-0")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged.tmp-0")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged")).toBe(false);
+    expect(fs.exists("/rt/staged.json")).toBe(false);
   });
 
   test("a self-check that reports another version is refused", async () => {
@@ -620,6 +643,8 @@ describe("self updater", () => {
       dir: "/home/agent/.local/share/muzzle/ex_1",
       binary: "/home/agent/.local/share/muzzle/ex_1/muzzle-mcp",
       previous: "/home/agent/.local/share/muzzle/ex_1/muzzle-mcp.prev",
+      staged: "/home/agent/.local/share/muzzle/ex_1/muzzle-mcp.staged",
+      stagedMarker: "/home/agent/.local/share/muzzle/ex_1/staged.json",
       marker: "/home/agent/.local/share/muzzle/ex_1/activate.json",
     });
     expect(runtimePaths("ex_1", { XDG_DATA_HOME: "/data" }).dir).toBe("/data/muzzle/ex_1");
@@ -633,5 +658,345 @@ describe("self updater", () => {
     const error = new UpdateStageError("sha_mismatch", "boom");
     expect(error.code).toBe("sha_mismatch");
     expect(error.message).toBe("boom");
+  });
+});
+
+/**
+ * 0.10.5 T2: crash-safe staging, activation and recovery. A staged update
+ * lives on disk (staged file + atomic pin marker) across restarts; recovery
+ * verifies everything before adopting it and fails closed on anything that
+ * cannot be verified.
+ */
+describe("staged update recovery", () => {
+  const STAGED_CONTENTS = "the staged release";
+  const STAGED_SHA = sha256(new TextEncoder().encode(STAGED_CONTENTS));
+
+  function markerJson(version: string, sha: string): string {
+    return `${JSON.stringify({ version, sha256: sha })}\n`;
+  }
+
+  /** An updater whose Hub offers nothing, so only recovery can stage something. */
+  function recoveringUpdater(initial: Record<string, string>, version = VERSION) {
+    return updater({ initial, manifest: null, version });
+  }
+
+  test("adopts a staged file whose marker and pin verify, without polling the Hub", async () => {
+    const { updater: instance, transport } = recoveringUpdater({
+      "/rt/muzzle-mcp": "old-binary",
+      "/rt/muzzle-mcp.staged": STAGED_CONTENTS,
+      "/rt/staged.json": markerJson(NEW_VERSION, STAGED_SHA),
+    });
+
+    await instance.checkNow();
+
+    expect(instance.posture()).toEqual({ stagedVersion: NEW_VERSION, updateStatus: "staged" });
+    expect(instance.staged()).toEqual({
+      path: "/rt/muzzle-mcp.staged",
+      version: NEW_VERSION,
+      sha256: STAGED_SHA,
+    });
+    // Adopted from disk: no check, no download.
+    expect(transport.checks).toBe(0);
+    expect(transport.fetches).toBe(0);
+  });
+
+  test("a broken marker fails closed: it and the staged file are removed, nothing adopted", async () => {
+    const {
+      updater: instance,
+      fs,
+      transport,
+    } = recoveringUpdater({
+      "/rt/muzzle-mcp": "old-binary",
+      "/rt/muzzle-mcp.staged": STAGED_CONTENTS,
+      "/rt/staged.json": "not json",
+    });
+
+    await instance.checkNow();
+
+    expect(instance.posture()).toEqual({});
+    expect(instance.staged()).toBeNull();
+    expect(fs.exists("/rt/staged.json")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged")).toBe(false);
+    expect(transport.fetches).toBe(0);
+  });
+
+  test("a staged file that fails its sha256 pin is removed with its marker", async () => {
+    const { updater: instance, fs } = recoveringUpdater({
+      "/rt/muzzle-mcp": "old-binary",
+      "/rt/muzzle-mcp.staged": STAGED_CONTENTS,
+      "/rt/staged.json": markerJson(NEW_VERSION, "f".repeat(64)),
+    });
+
+    await instance.checkNow();
+
+    expect(instance.posture()).toEqual({});
+    expect(fs.exists("/rt/staged.json")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged")).toBe(false);
+  });
+
+  test("a stale marker without a staged file (crash after the swap) is removed", async () => {
+    const { updater: instance, fs } = recoveringUpdater({
+      "/rt/muzzle-mcp": "old-binary",
+      "/rt/staged.json": markerJson(NEW_VERSION, STAGED_SHA),
+    });
+
+    await instance.checkNow();
+
+    expect(instance.posture()).toEqual({});
+    expect(fs.exists("/rt/staged.json")).toBe(false);
+  });
+
+  test("a recovered version that is no longer an acceptable update is removed", async () => {
+    // The running binary (0.5.0) is newer than the staged release (0.3.0):
+    // activating it would be a downgrade without operator consent.
+    const { updater: instance, fs } = recoveringUpdater(
+      {
+        "/rt/muzzle-mcp": "old-binary",
+        "/rt/muzzle-mcp.staged": STAGED_CONTENTS,
+        "/rt/staged.json": markerJson("0.3.0", STAGED_SHA),
+      },
+      "0.5.0",
+    );
+
+    await instance.checkNow();
+
+    expect(instance.posture()).toEqual({});
+    expect(fs.exists("/rt/staged.json")).toBe(false);
+    expect(fs.exists("/rt/muzzle-mcp.staged")).toBe(false);
+  });
+});
+
+describe("download hardening (0.10.5 T2)", () => {
+  test("a chunk that declares a different total size fails the update", async () => {
+    const bytes = artifact();
+    const manifest = manifestFor(bytes);
+    const transport: UpdateTransport = {
+      checkUpdate: async () => manifest,
+      fetchUpdateChunk: async (offset, length) => {
+        const end = Math.min(offset + length, bytes.byteLength);
+        return {
+          offset,
+          dataBase64: Buffer.from(bytes.slice(offset, end)).toString("base64"),
+          eof: end >= bytes.byteLength,
+          // The lie: a different total size than the manifest's.
+          sizeBytes: bytes.byteLength + 1,
+        };
+      },
+    };
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs: memoryFs({ "/rt/muzzle-mcp": "old-binary" }),
+    });
+
+    await instance.checkNow();
+
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("changed the artifact size");
+    expect(instance.staged()).toBeNull();
+  });
+
+  test("a Hub that never ends the artifact hits the fetch cap", async () => {
+    const bytes = artifact(64);
+    const manifest = manifestFor(bytes);
+    let fetches = 0;
+    const transport: UpdateTransport = {
+      checkUpdate: async () => manifest,
+      fetchUpdateChunk: async (offset) => {
+        fetches += 1;
+        // One byte per answer, never eof: the download would spin forever
+        // without the cap.
+        return {
+          offset,
+          dataBase64: Buffer.from(bytes.slice(offset, offset + 1)).toString("base64"),
+          eof: false,
+          sizeBytes: manifest.sizeBytes,
+        };
+      },
+    };
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs: memoryFs({ "/rt/muzzle-mcp": "old-binary" }),
+    });
+
+    await instance.checkNow();
+
+    // ceil(64 / 48 KiB) * 4 + 16 = 20 ops, then the cap throws.
+    expect(fetches).toBe(20);
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("fetch cap");
+  });
+
+  test("endless rate limiting hits the retry cap instead of spinning", async () => {
+    const bytes = artifact();
+    const manifest = manifestFor(bytes);
+    let fetches = 0;
+    const sleeps: number[] = [];
+    const transport: UpdateTransport = {
+      checkUpdate: async () => manifest,
+      fetchUpdateChunk: async () => {
+        fetches += 1;
+        throw new ApiRateLimitedError("muzzle: rate_limited: slow down.", 1234);
+      },
+    };
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs: memoryFs({ "/rt/muzzle-mcp": "old-binary" }),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    await instance.checkNow();
+
+    // 8 waits, then the 9th rate-limited answer fails the update.
+    expect(sleeps).toEqual(new Array(8).fill(1234));
+    expect(fetches).toBe(9);
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("rate limited");
+  });
+
+  test("an eof that ends short of the manifest size fails the bytes accounting", async () => {
+    const bytes = artifact();
+    const manifest = manifestFor(bytes, { sizeBytes: bytes.byteLength + 10 });
+    const transport: UpdateTransport = {
+      checkUpdate: async () => manifest,
+      fetchUpdateChunk: async (offset, length) => {
+        const end = Math.min(offset + length, bytes.byteLength);
+        return {
+          offset,
+          dataBase64: Buffer.from(bytes.slice(offset, end)).toString("base64"),
+          eof: end >= bytes.byteLength,
+          sizeBytes: manifest.sizeBytes,
+        };
+      },
+    };
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs: memoryFs({ "/rt/muzzle-mcp": "old-binary" }),
+    });
+
+    await instance.checkNow();
+
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("ended at");
+    expect(instance.staged()).toBeNull();
+  });
+
+  test("more bytes than the manifest announces fail immediately", async () => {
+    const bytes = artifact();
+    const manifest = manifestFor(bytes, { sizeBytes: bytes.byteLength - 10 });
+    const transport: UpdateTransport = {
+      checkUpdate: async () => manifest,
+      fetchUpdateChunk: async (offset, length) => {
+        const end = Math.min(offset + length, bytes.byteLength);
+        return {
+          offset,
+          dataBase64: Buffer.from(bytes.slice(offset, end)).toString("base64"),
+          eof: false,
+          sizeBytes: manifest.sizeBytes,
+        };
+      },
+    };
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs: memoryFs({ "/rt/muzzle-mcp": "old-binary" }),
+    });
+
+    await instance.checkNow();
+
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("more bytes than the manifest");
+    expect(instance.staged()).toBeNull();
+  });
+});
+
+describe("updater locking and activation failure (0.10.5 T2)", () => {
+  test("concurrent checkNow calls are single-flight", async () => {
+    let releaseCheck: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseCheck = resolve;
+    });
+    let checks = 0;
+    const transport: UpdateTransport = {
+      checkUpdate: async () => {
+        checks += 1;
+        await gate;
+        return null;
+      },
+      fetchUpdateChunk: async () => {
+        throw new Error("unused");
+      },
+    };
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs: memoryFs({ "/rt/muzzle-mcp": "old-binary" }),
+    });
+
+    const first = instance.checkNow();
+    const second = instance.checkNow();
+    releaseCheck();
+    await Promise.all([first, second]);
+
+    expect(checks).toBe(1);
+  });
+
+  test("activationFailed keeps the staged file, marker and live binary on disk, and backs off", async () => {
+    const bytes = artifact();
+    const manifest = manifestFor(bytes);
+    const transport = transportFor(manifest, bytes);
+    const fs = memoryFs({ "/rt/muzzle-mcp": "old-binary" });
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs,
+      retryFailedMs: 60_000,
+      now: () => 1_000_000,
+      selfCheck: async () => ({
+        kind: "ok",
+        report: { ok: true, version: NEW_VERSION, sha256: sha256(bytes) },
+      }),
+    });
+
+    await instance.checkNow();
+    expect(instance.staged()).not.toBeNull();
+    const stagedBefore = fs.files.get("/rt/muzzle-mcp.staged");
+
+    instance.activationFailed("ENOEXEC: bad image");
+
+    // Nothing on disk was lost: the staged file, its marker and the live
+    // binary are exactly as they were.
+    expect(fs.files.get("/rt/muzzle-mcp.staged")).toEqual(stagedBefore);
+    expect(fs.exists("/rt/staged.json")).toBe(true);
+    expect(new TextDecoder().decode(fs.files.get("/rt/muzzle-mcp"))).toBe("old-binary");
+    expect(fs.exists("/rt/muzzle-mcp.prev")).toBe(false);
+    expect(instance.staged()).toBeNull();
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("activate_failed");
+
+    // The version's backoff applies: an immediate re-check does not
+    // re-download (no tight retry loop on a broken staged update).
+    const fetchesAfter = transport.fetches;
+    await instance.checkNow();
+    expect(transport.fetches).toBe(fetchesAfter);
   });
 });

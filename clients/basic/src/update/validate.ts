@@ -15,6 +15,7 @@ import {
 } from "@muzzle/protocol/update";
 import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import {
+  type CompileOptions,
   IsBoolean,
   IsInt,
   IsNullable,
@@ -47,7 +48,14 @@ class ManifestDto extends Validator {
   allowDowngrade: boolean;
 }
 
-/** `update.check` answer: a manifest, or an explicit `null` (nothing offered). */
+/** `update.check` answer: a manifest, or an explicit `null` (nothing offered).
+ *
+ * The `manifest` key itself is REQUIRED: an answer that omits it is malformed,
+ * not "nothing offered" — a Hub that cannot name its own answer fails closed
+ * (0.10.5 T2). Validating the raw answer (not a re-built `{ manifest }`
+ * object) is what makes an absent key fail: `undefined` reaches
+ * `@ValidateNested` and is refused.
+ */
 class CheckAnswerDto extends Validator {
   @ValidateNested({ message: "must be an object or null" })
   @Type(() => ManifestDto)
@@ -75,7 +83,7 @@ class ChunkDto extends Validator {
 
 /** The manifest in `answer`, or `null` when the Hub offers nothing. */
 export function parseUpdateManifest(answer: Record<string, unknown>): UpdateManifest | null {
-  const envelope = CheckAnswerDto.validate({ manifest: answer.manifest ?? null });
+  const envelope = CheckAnswerDto.validate(answer);
   if (!envelope.ok) {
     throw new Error(
       `muzzle: update.check returned a malformed manifest (${envelope.issues[0]?.message ?? "invalid"})`,
@@ -145,3 +153,45 @@ export function decodeBase64(value: string): Uint8Array | null {
 
 /** Optional pass-through used by tests and by the posture builder. */
 export type { UpdateChunk, UpdateManifest };
+
+/** The on-disk pin for a staged update (`staged.json`): version + sha256. */
+export interface StagedMarker {
+  version: string;
+  sha256: string;
+}
+
+/** The staged marker's shape; a broken marker fails closed (reads as `null`). */
+class StagedMarkerDto extends Validator {
+  // Strict: a marker with unknown keys is tampered with, not merely noisy.
+  static override readonly validateOptions: CompileOptions = {
+    abortEarly: true,
+    unknownKeys: "reject",
+  };
+
+  @Matches(PRODUCT_VERSION_RE, { message: "is not a product SemVer" })
+  @MaxLength(MAX_PRODUCT_VERSION_LENGTH)
+  @IsString()
+  version: string;
+
+  @Matches(SHA256_HEX_RE, { message: "is not a sha256 hex digest" })
+  @IsString()
+  sha256: string;
+}
+
+/**
+ * Parses a staged marker file. Anything that is not exactly `{ version,
+ * sha256 }` with a product SemVer and a sha256 hex digest reads as `null`:
+ * recovery and the activation swap treat a broken marker as "no trustworthy
+ * staged update" and refuse to act on it (fail closed, 0.10.5 T2).
+ */
+export function parseStagedMarker(contents: string): StagedMarker | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(contents);
+  } catch {
+    return null;
+  }
+  const parsed = StagedMarkerDto.validate(raw);
+  if (!parsed.ok) return null;
+  return { version: parsed.value.version, sha256: parsed.value.sha256 };
+}

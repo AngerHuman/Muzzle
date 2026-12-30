@@ -14,6 +14,10 @@
  *
  * - `muzzle-mcp` — the running binary, mode 0700;
  * - `muzzle-mcp.prev` — the release it replaced, kept for one-step rollback;
+ * - `muzzle-mcp.staged` — a verified download waiting for activation; staging
+ *   never touches the live binary or `.prev` (0.10.5 T2);
+ * - `staged.json` — the atomic marker (version + sha256) that pins the staged
+ *   file; written temp+fsync+rename, verified before every swap;
  * - `activate.json` — the crash-loop guard written right before an exec, erased
  *   once the new binary completes a handshake.
  */
@@ -35,6 +39,10 @@ export interface RuntimePaths {
   binary: string;
   /** The release this binary replaced: `<dir>/muzzle-mcp.prev`. */
   previous: string;
+  /** A verified download waiting for activation: `<dir>/muzzle-mcp.staged`. */
+  staged: string;
+  /** The marker pinning the staged file (version + sha256): `<dir>/staged.json`. */
+  stagedMarker: string;
   /** Crash-loop guard written before an exec: `<dir>/activate.json`. */
   marker: string;
 }
@@ -61,6 +69,8 @@ export function runtimePaths(
     dir,
     binary: join(dir, "muzzle-mcp"),
     previous: join(dir, "muzzle-mcp.prev"),
+    staged: join(dir, "muzzle-mcp.staged"),
+    stagedMarker: join(dir, "staged.json"),
     marker: join(dir, "activate.json"),
   };
 }

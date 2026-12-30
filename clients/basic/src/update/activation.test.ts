@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   ACTIVATION_DRAIN_MS,
   ACTIVATION_SETTLE_MS,
@@ -12,11 +13,13 @@ import {
   HEALTHY_START_MS,
   MAX_ACTIVATION_ATTEMPTS,
   planRecovery,
+  prepareActivation,
   readMarker,
   restorePrevious,
   runActivation,
   writeMarker,
 } from "./activation";
+import type { UpdateFs } from "./install";
 
 /**
  * Activation (`docs/design/self-update.md`): `process.execve` replaces the image
@@ -109,17 +112,28 @@ describe("activation marker", () => {
 
 describe("recovery plan", () => {
   test("no marker is an ordinary start", () => {
-    expect(planRecovery(null, true)).toBe("none");
+    expect(planRecovery(null, true, "0.3.0")).toBe("none");
   });
 
   test("an unproven start is watched, and a missing .prev cannot roll back", () => {
-    expect(planRecovery(marker({ attempts: 1 }), true)).toBe("watch");
-    expect(planRecovery(marker({ attempts: 99 }), false)).toBe("watch");
+    expect(planRecovery(marker({ attempts: 1 }), true, "0.3.0")).toBe("watch");
+    expect(planRecovery(marker({ attempts: 99 }), false, "0.3.0")).toBe("watch");
   });
 
   test("three fast deaths in a row roll back to the previous release", () => {
-    expect(planRecovery(marker({ attempts: MAX_ACTIVATION_ATTEMPTS - 1 }), true)).toBe("watch");
-    expect(planRecovery(marker({ attempts: MAX_ACTIVATION_ATTEMPTS }), true)).toBe("rollback");
+    expect(planRecovery(marker({ attempts: MAX_ACTIVATION_ATTEMPTS - 1 }), true, "0.3.0")).toBe(
+      "watch",
+    );
+    expect(planRecovery(marker({ attempts: MAX_ACTIVATION_ATTEMPTS }), true, "0.3.0")).toBe(
+      "rollback",
+    );
+  });
+
+  test("a marker that names another version is foreign and fails closed", () => {
+    // A swap that never completed (or a leftover from an older release) must
+    // never drive the counter or a rollback (0.10.5 T2).
+    expect(planRecovery(marker({ version: "0.9.9", attempts: 99 }), true, "0.3.0")).toBe("foreign");
+    expect(planRecovery(marker({ version: "0.9.9", attempts: 0 }), false, "0.3.0")).toBe("foreign");
   });
 
   test("a start that outlived the healthy window resets the counter", () => {
@@ -161,6 +175,16 @@ describe("restorePrevious", () => {
     expect(fs.exists(PATHS.previous)).toBe(false);
   });
 
+  test("works even when the binary is absent (crash between the swap renames)", () => {
+    // 0.10.5 T2: a crash between `binary -> .prev` and `staged -> binary`
+    // leaves no live binary; the restore must not refuse that state.
+    const fs = memoryFs({ [PATHS.previous]: "working-v2" });
+
+    expect(restorePrevious(PATHS, fs)).toBe(true);
+    expect(fs.files.get(PATHS.binary)).toBe("working-v2");
+    expect(fs.exists(PATHS.previous)).toBe(false);
+  });
+
   test("does nothing when there is nothing to restore", () => {
     const fs = memoryFs({ [PATHS.binary]: "only" });
     expect(restorePrevious(PATHS, fs)).toBe(false);
@@ -169,17 +193,15 @@ describe("restorePrevious", () => {
 });
 
 describe("activate", () => {
-  test("writes the marker, then execs the staged path with the given argv and env", () => {
-    const fs = memoryFs();
+  test("execs the now-live binary with the given argv and env", () => {
+    // The crash-loop marker is written by prepareActivation BEFORE the swap,
+    // so activate() itself only replaces the image.
     const calls: Array<{ path: string; argv: string[]; env: Record<string, string> }> = [];
 
     activate({
       binary: PATHS.binary,
       argv: [PATHS.binary],
       env: { PATH: "/usr/bin", MUZZLE_MCP_STATE: '{"era":"legacy","initialized":true}' },
-      markerPath: MARKER,
-      version: "0.3.0",
-      fs,
       execve: (path, argv, env) => {
         // The real `process.execve` never returns; the fake records and returns
         // so the assertions below can run.
@@ -194,11 +216,207 @@ describe("activate", () => {
         env: { PATH: "/usr/bin", MUZZLE_MCP_STATE: '{"era":"legacy","initialized":true}' },
       },
     ]);
-    expect(readMarker(fs, MARKER)).toEqual({
+  });
+});
+
+/**
+ * The prepare step (0.10.5 T2): the crash-loop marker first, then the verified
+ * swap of the staged file into the live path. Driven through two in-memory
+ * file systems so the exact order and every failure window can be asserted.
+ */
+interface MemoryUpdateFs extends UpdateFs {
+  files: Map<string, Uint8Array>;
+  calls: string[];
+}
+
+function memoryUpdateFs(initial: Record<string, string> = {}): MemoryUpdateFs {
+  const files = new Map<string, Uint8Array>();
+  for (const [path, contents] of Object.entries(initial)) {
+    files.set(path, new TextEncoder().encode(contents));
+  }
+  const calls: string[] = [];
+  return {
+    files,
+    calls,
+    exists: (path) => files.has(path),
+    size: (path) => files.get(path)?.byteLength ?? null,
+    mkdir: (path) => calls.push(`mkdir ${path}`),
+    readFile: (path) => {
+      const contents = files.get(path);
+      if (!contents) throw new Error(`ENOENT: ${path}`);
+      return contents;
+    },
+    writeChunk: (path, offset, data) => {
+      calls.push(`write ${path} @${offset}`);
+      const current = files.get(path) ?? new Uint8Array(offset + data.byteLength);
+      const next = new Uint8Array(Math.max(current.byteLength, offset + data.byteLength));
+      next.set(current);
+      next.set(data, offset);
+      files.set(path, next);
+    },
+    fsync: (path) => calls.push(`fsync ${path}`),
+    chmod: (path, mode) => calls.push(`chmod ${path} ${mode.toString(8)}`),
+    rename: (from, to) => {
+      calls.push(`rename ${from} -> ${to}`);
+      const contents = files.get(from);
+      if (contents === undefined) throw new Error(`ENOENT: ${from}`);
+      files.delete(from);
+      files.set(to, contents);
+    },
+    remove: (path) => {
+      calls.push(`remove ${path}`);
+      files.delete(path);
+    },
+  };
+}
+
+const STAGED_PATHS = {
+  binary: "/rt/muzzle-mcp",
+  previous: "/rt/muzzle-mcp.prev",
+  staged: "/rt/muzzle-mcp.staged",
+  stagedMarker: "/rt/staged.json",
+  marker: "/rt/activate.json",
+};
+
+describe("prepareActivation", () => {
+  const STAGED_BYTES = new TextEncoder().encode("the new release");
+  const STAGED_SHA = createHash("sha256").update(STAGED_BYTES).digest("hex");
+
+  function stagedMarkerContents(version = "0.3.0", sha256 = STAGED_SHA): string {
+    return `${JSON.stringify({ version, sha256 })}\n`;
+  }
+
+  test("writes the crash-loop marker, then swaps the staged file into the live path", async () => {
+    const activationFs = memoryFs();
+    const updateFs = memoryUpdateFs({
+      [STAGED_PATHS.binary]: "old release",
+      [STAGED_PATHS.staged]: "the new release",
+      [STAGED_PATHS.stagedMarker]: stagedMarkerContents(),
+    });
+
+    await prepareActivation({
+      paths: STAGED_PATHS,
+      version: "0.3.0",
+      sha256: STAGED_SHA,
+      fs: activationFs,
+      updateFs,
+      now: () => 1_000_000,
+    });
+
+    // The marker names the version about to run, before any rename happened.
+    expect(readMarker(activationFs, STAGED_PATHS.marker)).toEqual({
       version: "0.3.0",
       attempts: 0,
-      startedAt: expect.any(String),
+      startedAt: new Date(1_000_000).toISOString(),
     });
+    expect(updateFs.calls).toEqual([
+      `rename ${STAGED_PATHS.binary} -> ${STAGED_PATHS.previous}`,
+      `rename ${STAGED_PATHS.staged} -> ${STAGED_PATHS.binary}`,
+      `remove ${STAGED_PATHS.stagedMarker}`,
+    ]);
+    expect(new TextDecoder().decode(updateFs.files.get(STAGED_PATHS.binary))).toBe(
+      "the new release",
+    );
+    expect(new TextDecoder().decode(updateFs.files.get(STAGED_PATHS.previous))).toBe("old release");
+    expect(updateFs.exists(STAGED_PATHS.staged)).toBe(false);
+  });
+
+  test("a broken staged marker fails closed: nothing on disk moves", async () => {
+    const activationFs = memoryFs();
+    const updateFs = memoryUpdateFs({
+      [STAGED_PATHS.binary]: "old release",
+      [STAGED_PATHS.staged]: "the new release",
+      [STAGED_PATHS.stagedMarker]: "not json",
+    });
+
+    const failure = prepareActivation({
+      paths: STAGED_PATHS,
+      version: "0.3.0",
+      sha256: STAGED_SHA,
+      fs: activationFs,
+      updateFs,
+    });
+
+    await expect(failure).rejects.toMatchObject({ code: "staged_marker_invalid" });
+    expect(new TextDecoder().decode(updateFs.files.get(STAGED_PATHS.binary))).toBe("old release");
+    expect(updateFs.exists(STAGED_PATHS.previous)).toBe(false);
+    expect(updateFs.exists(STAGED_PATHS.staged)).toBe(true);
+    // No rename was attempted.
+    expect(updateFs.calls.some((call) => call.startsWith("rename"))).toBe(false);
+  });
+
+  test("a staged file that fails its sha256 pin fails closed: nothing moves", async () => {
+    const activationFs = memoryFs();
+    const updateFs = memoryUpdateFs({
+      [STAGED_PATHS.binary]: "old release",
+      // The file was swapped after staging: the marker still pins the old hash.
+      [STAGED_PATHS.staged]: "tampered release",
+      [STAGED_PATHS.stagedMarker]: stagedMarkerContents(),
+    });
+
+    const failure = prepareActivation({
+      paths: STAGED_PATHS,
+      version: "0.3.0",
+      sha256: STAGED_SHA,
+      fs: activationFs,
+      updateFs,
+    });
+
+    await expect(failure).rejects.toMatchObject({ code: "staged_sha_mismatch" });
+    expect(new TextDecoder().decode(updateFs.files.get(STAGED_PATHS.binary))).toBe("old release");
+    expect(updateFs.exists(STAGED_PATHS.previous)).toBe(false);
+    expect(updateFs.calls.some((call) => call.startsWith("rename"))).toBe(false);
+  });
+
+  test("a marker that names another update fails closed: nothing moves", async () => {
+    const activationFs = memoryFs();
+    const updateFs = memoryUpdateFs({
+      [STAGED_PATHS.binary]: "old release",
+      [STAGED_PATHS.staged]: "the new release",
+      [STAGED_PATHS.stagedMarker]: stagedMarkerContents("0.4.0"),
+    });
+
+    const failure = prepareActivation({
+      paths: STAGED_PATHS,
+      version: "0.3.0",
+      sha256: STAGED_SHA,
+      fs: activationFs,
+      updateFs,
+    });
+
+    await expect(failure).rejects.toMatchObject({ code: "staged_marker_mismatch" });
+    expect(new TextDecoder().decode(updateFs.files.get(STAGED_PATHS.binary))).toBe("old release");
+    expect(updateFs.calls.some((call) => call.startsWith("rename"))).toBe(false);
+  });
+
+  test("a failed second rename rolls the move-aside back", async () => {
+    const activationFs = memoryFs();
+    const updateFs = memoryUpdateFs({
+      [STAGED_PATHS.binary]: "old release",
+      [STAGED_PATHS.staged]: "the new release",
+      [STAGED_PATHS.stagedMarker]: stagedMarkerContents(),
+    });
+    const originalRename = updateFs.rename;
+    updateFs.rename = (from, to) => {
+      if (from === STAGED_PATHS.staged) throw new Error("EPERM: staged");
+      originalRename(from, to);
+    };
+
+    const failure = prepareActivation({
+      paths: STAGED_PATHS,
+      version: "0.3.0",
+      sha256: STAGED_SHA,
+      fs: activationFs,
+      updateFs,
+    });
+
+    await expect(failure).rejects.toMatchObject({ code: "install_failed" });
+    // The running binary is back in place; the staged file and its marker
+    // survive for a retry.
+    expect(new TextDecoder().decode(updateFs.files.get(STAGED_PATHS.binary))).toBe("old release");
+    expect(updateFs.exists(STAGED_PATHS.previous)).toBe(false);
+    expect(updateFs.exists(STAGED_PATHS.staged)).toBe(true);
+    expect(updateFs.exists(STAGED_PATHS.stagedMarker)).toBe(true);
   });
 });
 
@@ -232,7 +450,7 @@ function activationHarness(overrides: Partial<ActivationDeps> = {}) {
   const calls: string[] = [];
   const state = { pending: 0 };
   const deps: ActivationDeps = {
-    staged: () => ({ path: "/rt/muzzle-mcp", version: "0.3.0" }),
+    staged: () => ({ path: "/rt/muzzle-mcp.staged", version: "0.3.0", sha256: "a".repeat(64) }),
     pendingCalls: () => state.pending,
     drainReports: () => {
       calls.push("drain");
@@ -398,5 +616,48 @@ describe("runActivation", () => {
 
     expect(await runActivation(harness.deps)).toEqual({ kind: "activated" });
     expect(harness.calls).toEqual(["drain", `sleep ${ACTIVATION_DRAIN_MS}`, "stop", "exec 0.3.0"]);
+  });
+
+  test("prepare runs after the last idle check and before the point of no return", async () => {
+    const harness = activationHarness({
+      prepare: () => {
+        harness.calls.push("prepare");
+      },
+    });
+
+    expect(await runActivation(harness.deps)).toEqual({ kind: "activated" });
+    expect(harness.calls).toEqual(["drain", "prepare", "stop", "exec 0.3.0"]);
+  });
+
+  test("a throwing prepare fails BEFORE the stop: nothing is torn down (0.10.5 T2)", async () => {
+    // The prepare step is where the pin verification and the swap live. Its
+    // failure must keep the tunnel up — no session stop, no abort, no exec —
+    // so no live egress manager or pending call is wiped for an activation
+    // that did not happen.
+    const harness = activationHarness({
+      prepare: () => {
+        harness.calls.push("prepare");
+        throw new Error("staged_sha_mismatch: the staged file failed its pin");
+      },
+    });
+
+    const result = await runActivation(harness.deps);
+
+    expect(result).toMatchObject({ kind: "failed", stopped: false });
+    expect(harness.calls).toEqual(["drain", "prepare"]);
+    expect(harness.calls).not.toContain("stop");
+    expect(harness.calls.some((call) => call.startsWith("exec"))).toBe(false);
+  });
+
+  test("prepare is not called when the attempt is postponed", async () => {
+    const harness = activationHarness({
+      prepare: () => {
+        harness.calls.push("prepare");
+      },
+    });
+    harness.setPending(1);
+
+    expect(await runActivation(harness.deps)).toEqual({ kind: "idle" });
+    expect(harness.calls).toEqual([]);
   });
 });
