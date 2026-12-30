@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { ExecdLatestResponse } from "@muzzle/protocol/admin";
 import { parseSemVer } from "@muzzle/protocol/execd";
@@ -8,6 +16,11 @@ import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
 import type { ServerConfig } from "../../core/config";
 import { randomHex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
+import {
+  insecureHttpAllowedByDefault,
+  outboundFetch,
+  verifyCachedSha256,
+} from "../../core/http/outbound";
 
 /**
  * Execd distribution: the Hub does NOT build `muzzle-execd` anymore. It resolves
@@ -95,17 +108,31 @@ export type ReleaseFetchFn = (
   headers: Record<string, string>,
 ) => Promise<ReleaseFetchResponse>;
 
+/**
+ * Hard cap on one distribution fetch (T14). The execd binary is ~90 MiB, so
+ * the cap sits well above it; the release list and sha256sums.txt are tiny.
+ * The shared outbound helper enforces the cap while streaming.
+ */
+const EXECD_FETCH_MAX_BYTES = 256 * 1024 * 1024;
+
+/**
+ * T14: the production fetch goes through the shared outbound helper —
+ * validated scheme/host (https, or the loopback/dev opt-in), MANUAL redirects
+ * with per-hop validation (GitHub asset URLs redirect to the CDN), the
+ * streamed byte cap, and the timeout.
+ */
 const defaultFetch: ReleaseFetchFn = async (url, headers) => {
-  const response = await fetch(url, {
-    method: "GET",
-    redirect: "follow",
-    signal: AbortSignal.timeout(60_000),
+  const response = await outboundFetch(url, {
     headers,
+    timeoutMs: 60_000,
+    maxBytes: EXECD_FETCH_MAX_BYTES,
+    allowInsecureHttp: insecureHttpAllowedByDefault(),
   });
+  const body = response.body;
   return {
     status: response.status,
-    json: async () => (await response.json()) as unknown,
-    bytes: async () => new Uint8Array(await response.arrayBuffer()),
+    json: async () => JSON.parse(new TextDecoder().decode(body)) as unknown,
+    bytes: async () => body,
   };
 };
 
@@ -324,12 +351,29 @@ export class ExecdDistribution {
   ): ExecdArtifact | null {
     const path = join(this.artifactDir(), this.artifactName(version, target, sha256));
     if (!existsSync(path)) return null;
+    // T14 cache re-hash: the content address is a promise, so the bytes are
+    // re-verified against it on every read. A tampered (or corrupted) cache
+    // entry is dropped and re-downloaded instead of being served to a host.
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(path);
+    } catch {
+      return null;
+    }
+    if (!verifyCachedSha256(bytes, sha256)) {
+      try {
+        unlinkSync(path);
+      } catch {
+        // Best-effort drop; a re-download overwrites via the temp+rename path.
+      }
+      return null;
+    }
     return {
       target,
       version,
       sha256,
       path,
-      sizeBytes: statSync(path).size,
+      sizeBytes: bytes.length,
     };
   }
 

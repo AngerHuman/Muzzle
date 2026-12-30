@@ -317,8 +317,39 @@ const defaultExec: ExecFn = (argv) => {
   };
 };
 
+/**
+ * T14: the scheme gate of the Hub's shared outbound-HTTP policy, as a local
+ * equivalent. This package CANNOT import the server helper (workspace
+ * boundary: clients/basic depends only on @muzzle/protocol|wire|tunnel|
+ * validator — server is an app, not a dependency), and its fetch is already
+ * pinned (CA anchor, redirect:"error", sha256 cross-check), so the missing
+ * piece is the scheme rule: https only, with loopback as the explicit local
+ * dev opt-in. Exported for tests.
+ */
+export function assertSudoGateHubScheme(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`refusing to fetch a hub address that is not an absolute URL: ${url}`);
+  }
+  if (parsed.protocol === "https:") return;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  const loopback =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(host);
+  if (parsed.protocol === "http:" && loopback) return;
+  throw new Error(
+    `refusing to fetch ${parsed.origin}: the hub URL must be https ` +
+      "(plain http is only allowed for loopback dev setups)",
+  );
+}
+
 /** The production HTTP client: pinned to the Hub's certificate, no redirects. */
 const defaultFetch: FetchFn = async (url, options) => {
+  assertSudoGateHubScheme(url);
   const response = await fetch(url, {
     method: "GET",
     redirect: "error",

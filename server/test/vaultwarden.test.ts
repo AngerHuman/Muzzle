@@ -42,7 +42,7 @@ describe("VaultwardenDriver (direct HTTP + E2EE)", () => {
     const kdfIterations = 10_000;
 
     // Build a real Bitwarden ProtectedSymmetricKey + encrypted login cipher
-    const masterKey = deriveMasterKey(password, email, { kdf: 0, kdfIterations });
+    const masterKey = await deriveMasterKey(password, email, { kdf: 0, kdfIterations });
     const stretched = stretchMasterKey(masterKey);
     const userKeyBytes = randomBytes(64);
     const userKey: SymmetricKey = {
