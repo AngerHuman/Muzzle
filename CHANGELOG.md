@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.11.0](https://github.com/AngerHuman/Muzzle/compare/v0.10.5...v0.11.0) (2026-12-30)
+
+
+### Features
+
+* **client:** thread cancellation end-to-end with capability-gated OP_CANCEL ([6f6413d](https://github.com/AngerHuman/Muzzle/commit/6f6413daa49bc48673ddf5c60ecab2c828768cdf))
+
+
+### Bug Fixes
+
+* **hub:** 0.10.6 wire, admission and cancellation hardening ([6f7b40e](https://github.com/AngerHuman/Muzzle/commit/6f7b40e049a6f7244709577f462d4c1eab0fb87c))
+* **hub:** centralize frame-budget replies and bound admin websocket delivery ([b3a4820](https://github.com/AngerHuman/Muzzle/commit/b3a48201c062259d4e47ff88664a9a93117bebcc))
+* **hub:** enforce per-invocation opId ownership and deadlines ([f1e1afc](https://github.com/AngerHuman/Muzzle/commit/f1e1afc8b995b204b51b17a00ed523d8f605362c))
+* **hub:** make session admission atomic and report op crashes ([42fa7d8](https://github.com/AngerHuman/Muzzle/commit/42fa7d80f5962ffe90e30b9cd843fdedd4f3ccda))
+* **hub:** splice cancelled queued ops and index tunnels only on accept ([a26ea7b](https://github.com/AngerHuman/Muzzle/commit/a26ea7bc8bf98cac2936c6d69d87b5953ac82ce2))
+
 ## [0.10.5](https://github.com/AngerHuman/Muzzle/compare/v0.10.4...v0.10.5) (2026-12-30)
 
 
