@@ -23,6 +23,50 @@ builds, and deployment.
 
 ---
 
+## Upgrading to 0.10.8 (action required for secret access and execd installs)
+
+The 0.10.8 security batch changes secret-access defaults and execd release
+trust. Check these before restarting an upgraded Hub:
+
+1. **New secrets are deny-by-default; existing secrets are grandfathered
+   (T22).** A secret created after the upgrade starts with all modes off
+   (`plain`/`inject`/`browser`), `require_approval` ON, empty
+   `allowed_bins`/`allowed_domains` meaning deny-all, and **no exclave
+   grants** (`exclave_scope='none'`) — no exclave can read, inject or
+   browser-fill it until an admin opens access. Pre-existing rows are
+   migrated to `exclave_scope='all'` (every exclave keeps its previous
+   access, modes and approval flags untouched) and the Hub prints a one-time
+   console warning naming the grandfathered count. Review those rows and
+   re-scope them with `PATCH /api/secrets/:id/exclave-acl`
+   (`{ "scope": "all" | "granted" | "none", "exclaveIds": [...] }`; ids are
+   only meaningful under `granted`). External-source imports and flat seed
+   files also land deny-by-default now. Admin/Console management behavior is
+   unchanged — the ACL gates the exclave-facing paths (`secrets.get`,
+   `secrets.inject`, `browser.fill_secret`).
+2. **Execd releases are signature-enforced (T24a).** Release assets carry
+   detached Ed25519 signatures (`<asset>.sig`) verified against the public
+   key pinned in `packages/protocol/src/execd-signing.ts`. The Hub refuses
+   unsigned releases and the installer refuses unsigned downloads; the
+   temporary migration opt-ins are `MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES`
+   (Hub env) and `--allow-unsigned-execd` (installer flag) — both default
+   OFF and both meant to be removed once every release is signed. CI
+   prerequisite: the `EXECD_RELEASE_SIGNING_KEY` Actions secret must exist
+   before tagging an `execd-v*` release — the workflow fails closed
+   (publishes nothing) when it is absent, and it now also derives the public
+   key from the secret and refuses to publish unless it matches the pinned
+   `EXECD_RELEASE_PUBLIC_KEY_PEM`. Key rotation = new secret + updated pinned
+   constant in the same change (docs/design/self-update.md §11).
+3. **Smaller fail-closed tightenings (T15/T5).** SPKI pins
+   (`MUZZLE_NAVIGATOR_URL` and grant `spkiSha256`) must now be canonical
+   32-byte base64 SHA-256 pins (44 chars) — a non-canonical pin fails startup
+   loudly instead of mismatching every dial. The execd installer compares
+   SHA-256 bytes (not just `--version`) and restarts the daemon on a
+   same-version byte change, validates grant-keys candidates (kid/alg/PEM)
+   before writing `/etc/muzzle/grant-keys.json`, and runs root commands with
+   `/usr/sbin:/usr/bin` ahead of `/usr/local/sbin` in `PATH`.
+
+---
+
 ## Upgrading to 0.10.6 (no action required)
 
 The 0.10.6 security batch is backward compatible with 0.10.x peers; nothing

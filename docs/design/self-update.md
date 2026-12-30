@@ -538,15 +538,22 @@ for grant signatures and exclave certificates, and Bun/Node verify it natively
    (`EXECD_RELEASE_PUBLIC_KEY_PEM`) — for the keypair generated for 0.10.8 it
    is already pinned; a rotation means replacing that constant in the same
    change that rolls out the new secret, so old and new releases are never
-   verified against the wrong key.
+   verified against the wrong key. The release workflow enforces this
+   pairing: it derives the public key from `EXECD_RELEASE_SIGNING_KEY` and
+   refuses to publish unless it matches the pinned constant (fail closed on
+   mismatch).
 4. Delete the local private-key file after storing the secret.
 
 ### Fail-closed release publishing
 
 The workflow's signing step runs BEFORE the publish step and exits 1 when the
-secret is absent, the base64 does not decode, or the key is not a valid
-Ed25519 private key — an unsigned release is never published silently. The
-`.sig` assets are uploaded with the release (create and `--clobber` upload
+secret is absent, the base64 does not decode, the key is not a valid
+Ed25519 private key, **or the public key derived from the secret does not
+match the pinned `EXECD_RELEASE_PUBLIC_KEY_PEM`** in
+`packages/protocol/src/execd-signing.ts` — an unsigned or wrongly-keyed
+release is never published silently. The temp key file is created `0600`
+(`umask 077`) and removed on every exit path (`trap EXIT`). The `.sig`
+assets are uploaded with the release (create and `--clobber` upload
 alike).
 
 ### How the Hub verifies (server/src/features/sudo/execd-dist.ts)

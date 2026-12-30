@@ -96,9 +96,12 @@ jobs:
 
       # Ed25519 release signing (0.10.8 T24a). The PRIVATE key comes ONLY from
       # the repository secret EXECD_RELEASE_SIGNING_KEY (base64 of the PKCS8
-      # PEM). FAIL-CLOSED: an absent secret, undecodable base64, or a key that
-      # is not a valid Ed25519 private key aborts the workflow HERE, before
-      # the publish step — an unsigned release is never published silently.
+      # PEM). FAIL-CLOSED: an absent secret, undecodable base64, a key that
+      # is not a valid Ed25519 private key, or a secret whose derived public
+      # key does not match the pinned EXECD_RELEASE_PUBLIC_KEY_PEM aborts the
+      # workflow HERE, before the publish step — an unsigned or wrongly-keyed
+      # release is never published silently. The temp key file is created
+      # 0600 (umask 077) and removed on every exit path (trap EXIT).
       # Each artifact gets a detached base64 signature asset `<asset>.sig`
       # (sha256sums.txt.sig, muzzle-execd-<ver>-linux-<arch>.sig); the Hub and
       # the installer verify them against the public key pinned in
@@ -108,17 +111,21 @@ jobs:
           EXECD_RELEASE_SIGNING_KEY: ${{ secrets.EXECD_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          # The temp key file is created 0600 (umask 077) and removed on every
+          # exit path, including failures (trap EXIT).
+          umask 077
           if [ -z "${EXECD_RELEASE_SIGNING_KEY:-}" ]; then
             echo "::error::secret EXECD_RELEASE_SIGNING_KEY is absent; refusing to publish an unsigned execd release (fail closed)"
             exit 1
           fi
           key_file="${RUNNER_TEMP}/execd-release-signing-key.pem"
+          trap 'rm -f "${key_file}"' EXIT
           # Undecodable base64 fails here (set -e) — fail closed.
           printf '%s' "${EXECD_RELEASE_SIGNING_KEY}" | base64 -d > "${key_file}"
           export EXECD_SIGN_KEY_FILE="${key_file}"
           bun -e '
             import { readFileSync, readdirSync, writeFileSync } from "node:fs";
-            import { createPrivateKey, sign } from "node:crypto";
+            import { createPrivateKey, createPublicKey, sign } from "node:crypto";
             import { join } from "node:path";
             const keyPem = readFileSync(process.env.EXECD_SIGN_KEY_FILE, "utf8");
             let key;
@@ -132,6 +139,22 @@ jobs:
               console.error("::error::EXECD_RELEASE_SIGNING_KEY must be an Ed25519 private key; refusing to publish (fail closed)");
               process.exit(1);
             }
+            // The secret must match the pinned trust anchor: derive the public
+            // half from the private key and compare it with
+            // EXECD_RELEASE_PUBLIC_KEY_PEM in packages/protocol/src/execd-signing.ts.
+            // A mismatch means the secret was rotated without updating the pin
+            // (or vice versa) — refuse to publish rather than ship signatures
+            // no verifier would accept (fail closed). Rotation updates the
+            // secret and the pinned constant in the same change.
+            const derivedPem = createPublicKey(key).export({ format: "pem", type: "spki" });
+            const signingSrc = readFileSync("packages/protocol/src/execd-signing.ts", "utf8");
+            const pinnedMatch = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/.exec(signingSrc);
+            const normalizePem = (pem) => pem.split("\n").map((line) => line.trim()).filter((line) => line !== "").join("\n");
+            if (pinnedMatch === null || normalizePem(derivedPem) !== normalizePem(pinnedMatch[0])) {
+              console.error("::error::EXECD_RELEASE_SIGNING_KEY does not match the pinned EXECD_RELEASE_PUBLIC_KEY_PEM in packages/protocol/src/execd-signing.ts; refusing to publish (fail closed). Rotate both together — see docs/design/self-update.md §11.");
+              process.exit(1);
+            }
+            console.log("signing key matches the pinned EXECD_RELEASE_PUBLIC_KEY_PEM");
             const dist = "dist";
             // Sign sha256sums.txt and every binary; Ed25519 is PureEdDSA
             // (algorithm null): the raw file bytes are signed directly.
@@ -143,7 +166,6 @@ jobs:
               console.log(`signed ${name} -> ${name}.sig`);
             }
           '
-          rm -f "${key_file}"
 
       - name: Publish the release assets
         env:
