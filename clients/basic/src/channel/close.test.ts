@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { WIRE_CLOSE_CODES } from "@muzzle/wire";
 import {
+  CLOSE_POLICY,
   classifyClose,
   DUPLICATE_LIMIT,
   isUntrustedServerError,
@@ -33,10 +35,25 @@ describe("classifyClose", () => {
     expect(classifyClose(4409, undefined, false)).toEqual({ action: "duplicate" });
   });
 
-  test("everything else is transient", () => {
-    for (const code of [1000, 1001, 1002, 1006, 1009, 1011, 4408, 4410]) {
+  test("every wire code has an explicit policy entry (SSOT-10)", () => {
+    // The table is exhaustive over the wire vocabulary — no code is
+    // classified only through the fallback.
+    for (const code of WIRE_CLOSE_CODES) {
+      expect(Object.hasOwn(CLOSE_POLICY, code)).toBe(true);
+    }
+  });
+
+  test("the non-terminal, non-duplicate wire codes are transient (4410 included, explicitly)", () => {
+    for (const code of WIRE_CLOSE_CODES) {
+      if (CLOSE_POLICY[code].action !== "transient") continue;
       expect(classifyClose(code, undefined, false)).toEqual({ action: "transient" });
     }
+    // 4410 superseded: transient by design (see close.ts) — the reconnect is
+    // paced by the 4409 duplicate path while another holder is fresh.
+    expect(CLOSE_POLICY[4410].action).toBe("transient");
+    expect(classifyClose(4410, undefined, false)).toEqual({ action: "transient" });
+    // 1006 (transport-local, not a wire code) stays transient without text.
+    expect(classifyClose(1006, undefined, false)).toEqual({ action: "transient" });
   });
 
   test("a silent 1006 whose error text looks like a certificate failure is 4402", () => {
