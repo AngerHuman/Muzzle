@@ -5,7 +5,7 @@ import { DEFAULT_DEAD_WINDOW_MS, DEFAULT_HEARTBEAT_MS } from "@muzzle/tunnel";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig, trafficTagCapabilityFromEnv } from "./config";
-import { EgressIdentityWorker } from "./egress/egress-identity";
+import { EgressIdentityWorker, egressIdentityModeFromEnv } from "./egress/egress-identity";
 import { egressOptionsFromEnv } from "./egress/manager";
 import { dialTarget } from "./egress/policy-dialer";
 import { messageOf } from "./egress/utils";
@@ -253,22 +253,33 @@ function getState() {
       },
     });
     // 0.9.18 egress-identity worker: resolves this exclave's own egress
-    // region (locale/timezone) in the background so browser.open can carry a
-    // per-session identity matching the region the exclave actually dials
-    // from. Started HERE — inside getState(), after the --version /
-    // --self-check / --sudo-gate early exits above, before the stdin read
-    // loop — so the initial probe overlaps the MCP initialize and the tunnel
-    // handshake. Zero-config and in-memory only: the probe dials the fixed
-    // built-in HTTPS geo-JSON endpoints through the policy dialer
-    // (allowedPorts [443], per-attempt dial timeout override); the raw public
-    // IP never leaves the worker. A probe failure never blocks or breaks any
-    // other tool — browser_open falls back with a structured warning.
+    // region (locale/timezone) so browser.open can carry a per-session
+    // identity matching the region the exclave actually dials from.
+    // 0.10.5 T12b: LAZY/OPT-IN — the probe dials third-party geo endpoints,
+    // which necessarily see the exclave's source IP, so it must not run
+    // unless browser.* actually needs an identity or the operator opts in:
+    // - MUZZLE_EGRESS_IDENTITY absent/blank -> lazy: the worker starts
+    //   itself on the first browser.open that waits for an identity;
+    // - set to any value but "off" -> eager opt-in: start() runs HERE,
+    //   inside getState() after the --version / --self-check / --sudo-gate
+    //   early exits, so the initial probe overlaps the MCP initialize and
+    //   the tunnel handshake;
+    // - "off" -> never started; browser.open falls back with the structured
+    //   egressIdentityWarning.
+    // Zero-config and in-memory only: the probe dials the fixed built-in
+    // HTTPS geo-JSON endpoints through the policy dialer (allowedPorts
+    // [443], per-attempt dial timeout override); the raw public IP is never
+    // logged, never returned to callers and never placed in a payload. A
+    // probe failure never blocks or breaks any other tool — browser_open
+    // falls back with a structured warning.
+    const egressIdentityMode = egressIdentityModeFromEnv();
     const egressIdentity = new EgressIdentityWorker({
       dial: (host, port, dialTimeoutMs) =>
         dialTarget({ allowedPorts: [443], dialTimeoutMs }, host, port),
       log,
+      lazy: egressIdentityMode === "lazy",
     });
-    egressIdentity.start();
+    if (egressIdentityMode === "eager") egressIdentity.start();
     const api = new TcpApi(config, session, { egressIdentity });
     // 0.10.0 PR 2: the shared continuation registry — the approval-gated
     // tools (sudo_exec, get_plain_secret, inject_secret) register their

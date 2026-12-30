@@ -23,8 +23,14 @@
  *   EgressGeoJsonDto — untrusted third-party input, never typeof checks.
  *
  * Privacy: the raw public IP is NEVER logged, never returned to callers and
- * never leaves this process — only the derived locale/timezone do. Log
- * messages carry state transitions and error classes only.
+ * never placed in any payload — only the derived locale/timezone leave the
+ * process (attached to browser.open op params). The probe itself necessarily
+ * discloses the exclave's source IP to the geo endpoint it dials (that is
+ * how an IP-geolocation lookup works), which is exactly why the worker is
+ * lazy/opt-in (0.10.5 T12b): it dials third-party endpoints only when
+ * browser.* actually needs an identity or the operator explicitly opts in
+ * via MUZZLE_EGRESS_IDENTITY. Log messages carry state transitions and
+ * error classes only.
  *
  * State machine: "resolving" (initial probe in flight, no value yet) /
  * "ready" (a last-known value exists) / "failed" (no value has EVER been
@@ -45,13 +51,17 @@
  *   exponential backoff (first retry after 1 min, doubling per
  *   consecutive failure; base + jitter together capped at 30 min).
  *
- * Lifecycle: start() kicks the initial probe (called from getState(), after
- * the early CLI exits, overlapping the MCP initialize/handshake); stop()
- * clears the timer, destroys any in-flight probe socket WITH an explicit
- * error (so the in-flight dial/TLS/HTTP stage promises settle immediately
- * instead of hanging until their stage timers fire) and forbids new probes
- * (stdin EOF, self-update execve). In-memory only: no disk cache, no
- * external config — a process restart is a cold start by design.
+ * Lifecycle: start() kicks the initial probe; stop() clears the timer,
+ * destroys any in-flight probe socket WITH an explicit error (so the
+ * in-flight dial/TLS/HTTP stage promises settle immediately instead of
+ * hanging until their stage timers fire) and forbids new probes (stdin EOF,
+ * self-update execve). 0.10.5 T12b: the worker is LAZY/OPT-IN — the process
+ * wiring (index.ts) starts it only when MUZZLE_EGRESS_IDENTITY opts in
+ * (any value but "off"), and a worker constructed with `lazy: true` starts
+ * itself on the FIRST waitForIdentity call, i.e. the first browser.* use
+ * that needs an identity; "off" never starts it at all. In-memory only: no
+ * disk cache, no external config — a process restart is a cold start by
+ * design.
  */
 
 import { randomUUID } from "node:crypto";
@@ -59,6 +69,7 @@ import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
 import { EgressGeoJsonDto } from "@muzzle/protocol/browser-dto";
+import { IsBlankAsAbsent, IsString, Transform, Trim, Validator } from "@muzzle/validator";
 
 /**
  * A probe failure with a fixed machine-readable KIND. The kind — never the
@@ -164,6 +175,48 @@ export const COUNTRY_TO_LOCALE: Readonly<Record<string, string>> = {
   ZA: "en-ZA",
 };
 
+/**
+ * 0.10.5 T12b: how the process wiring may start the egress-identity worker.
+ * - "lazy" (default, env absent/blank): no probe at startup — the worker
+ *   starts itself on the FIRST browser.* use that waits for an identity.
+ * - "eager" (env set to any value but "off"): explicit operator opt-in —
+ *   start() runs at startup, as 0.9.18 always did.
+ * - "off": never start, never probe — browser.open falls back to the
+ *   Camoucat defaults with the structured egressIdentityWarning.
+ */
+export type EgressIdentityMode = "lazy" | "eager" | "off";
+
+/** The opt-in/opt-out knob for the egress-identity worker. */
+export const EGRESS_IDENTITY_ENV = "MUZZLE_EGRESS_IDENTITY";
+
+class EgressIdentityEnvDto extends Validator {
+  // TC39 decorators apply bottom-up: @IsString (bottom) runs first, then
+  // @Trim, then @IsBlankAsAbsent, then the lowercase @Transform, so the
+  // mode mapping below compares a normalized value ("OFF" opts out like
+  // "off").
+  @Transform((value: unknown) => (typeof value === "string" ? value.toLowerCase() : value))
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: string;
+}
+
+/**
+ * The worker start mode from the process env (AGENTS.md: env parsing goes
+ * through a @muzzle/validator DTO, never handwritten checks). An absent or
+ * blank knob is the lazy default; "off" (any case) is the hard opt-out;
+ * every other explicit value is the operator opting in to an eager start.
+ */
+export function egressIdentityModeFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): EgressIdentityMode {
+  const parsed = EgressIdentityEnvDto.validate({ value: env[EGRESS_IDENTITY_ENV] });
+  const raw = parsed.ok ? parsed.value.value : undefined;
+  if (raw === undefined) return "lazy";
+  if (raw === "off") return "off";
+  return "eager";
+}
+
 /** The resolved egress identity attached to browser.open op params. */
 export interface EgressIdentityValue {
   locale?: string;
@@ -186,8 +239,10 @@ export interface EgressIdentityProvider {
    * immediately with the ready value, awaits the ONE in-flight probe
    * (single-flight — concurrent callers share it) bounded by the per-caller
    * timeout, or resolves null when no probe is in flight (failed/backoff).
-   * Never starts a new probe. `signal` aborts the WAIT only (rejects) — the
-   * shared probe itself is never cancelled by a caller.
+   * Starts a probe only for a lazy worker (0.10.5 T12b) on its FIRST wait —
+   * the browser.* usage trigger; otherwise never starts a new probe.
+   * `signal` aborts the WAIT only (rejects) — the shared probe itself is
+   * never cancelled by a caller.
    */
   waitForIdentity(timeoutMs: number, signal?: AbortSignal): Promise<EgressIdentityValue | null>;
 }
@@ -226,6 +281,13 @@ export interface EgressIdentityWorkerOptions {
   dialTimeoutMs?: number;
   /** Hard response body cap in bytes (default 64 KiB). */
   bodyCapBytes?: number;
+  /**
+   * 0.10.5 T12b lazy opt-in: when true, the worker NEVER probes on its own
+   * at startup — the first waitForIdentity() call (the browser.* open path)
+   * starts the initial probe, and afterwards the refresh/backoff schedule
+   * owns probing. Default false (start() must be called explicitly).
+   */
+  lazy?: boolean;
 }
 
 /** Total probe budget: strictly below the 5 s browser_open wait bound. */
@@ -279,9 +341,12 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
   private readonly probeBudgetMs: number;
   private readonly dialTimeoutMs: number;
   private readonly bodyCapBytes: number;
+  private readonly lazy: boolean;
 
   private state: WorkerState = "resolving";
   private lastKnown: ResolvedIdentity | null = null;
+  /** Whether start() has ever run (the lazy first-use trigger fires once). */
+  private started = false;
   /** The ONE in-flight probe promise (single-flight for all waiters). */
   private inFlight: Promise<void> | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -304,11 +369,14 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
     this.probeBudgetMs = opts.probeBudgetMs ?? PROBE_BUDGET_MS;
     this.dialTimeoutMs = opts.dialTimeoutMs ?? PROBE_DIAL_TIMEOUT_MS;
     this.bodyCapBytes = opts.bodyCapBytes ?? PROBE_BODY_CAP_BYTES;
+    this.lazy = opts.lazy ?? false;
   }
 
   /** Kick the initial probe and arm the refresh schedule. Idempotent. */
   start(): void {
-    if (this.stopped || this.inFlight !== null) return;
+    if (this.stopped) return;
+    this.started = true;
+    if (this.inFlight !== null) return;
     this.log("egress-identity: starting initial probe");
     this.launchProbe();
   }
@@ -365,9 +433,13 @@ export class EgressIdentityWorker implements EgressIdentityProvider {
         timezone: known.timezone,
       });
     }
+    // 0.10.5 T12b lazy opt-in: the FIRST browser.* use that waits for an
+    // identity starts the probe (once — afterwards the refresh/backoff
+    // schedule owns probing, so a failed probe is never retried by opens).
+    if (this.lazy && !this.started && !this.stopped) this.start();
     const inFlight = this.inFlight;
-    // No ready value and no probe running (failed/backoff, or not started):
-    // answer the fallback immediately — the open path never starts a probe.
+    // No ready value and no probe running (failed/backoff, or a non-lazy
+    // worker that was never started): answer the fallback immediately.
     if (inFlight === null || this.stopped) return Promise.resolve(null);
     return new Promise<EgressIdentityValue | null>((resolve, reject) => {
       let settled = false;
