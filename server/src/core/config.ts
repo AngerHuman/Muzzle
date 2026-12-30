@@ -71,6 +71,15 @@ export interface ServerConfig {
   execdGithubRepo: string;
   /** GitHub REST API base (override for GitHub Enterprise / tests). */
   execdGithubApiBase: string;
+  /**
+   * TEMPORARY migration opt-in (0.10.8 T24a): accept UNSIGNED execd releases
+   * (no `.sig` assets) when resolving and serving them. Default false — the
+   * Hub fails closed on a missing/invalid release signature. Env
+   * MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES. Set it only while migrating a
+   * fleet to signed releases, together with the installer's
+   * --allow-unsigned-execd; both are meant to be removed again.
+   */
+  execdAllowUnsignedReleases: boolean;
   buildMock: boolean;
   staticDir: string;
   corsOrigins: string[];
@@ -866,6 +875,10 @@ export function loadConfig(
         env.MUZZLE_EXECD_GITHUB_API_BASE,
         DEFAULT_EXECD_GITHUB_API_BASE,
       ),
+    // Truthy-set parser (boolEnv) — the documented domain exception above
+    // covers it; default OFF, so unsigned releases fail closed.
+    execdAllowUnsignedReleases:
+      overrides.execdAllowUnsignedReleases ?? boolEnv(env.MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES),
     buildMock: overrides.buildMock ?? boolEnv(env.MUZZLE_BUILD_MOCK),
     staticDir: overrides.staticDir ?? (trimmedEnv(env.MUZZLE_STATIC_DIR) || "web/dist"),
     corsOrigins:

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import {
   WaiterHub,
 } from "../operations";
 import { ExecdDistribution, type ExecdDistributionDeps, type ReleaseFetchFn } from "./execd-dist";
+import type { ExecdSignatureVerifyFn } from "./execd-signing";
 import { registerSudoRoutes } from "./routes";
 import { ensureSudoSigningKeys } from "./signing";
 import type { SudoServiceDeps } from "./types";
@@ -101,13 +102,27 @@ async function makeHarness(): Promise<Harness> {
 
   const router = new Router();
   // A fake public GitHub: one `execd-v2.1.0` release (plus a newer app `v*`
-  // release that must NOT be picked) serving a fixed binary + sha256sums.txt.
+  // release that must NOT be picked) serving a fixed binary + sha256sums.txt
+  // + their detached Ed25519 signatures (T24a), made with an in-test keypair.
   const buildDir = mkdtempSync(join(tmpdir(), "muzzle-execd-routes-test-"));
   const binaryBytes = new TextEncoder().encode("fake-execd-binary");
   const binarySha = createHash("sha256").update(binaryBytes).digest("hex");
   const sums = new TextEncoder().encode(
     `${binarySha}  muzzle-execd-2.1.0-linux-x64\n${binarySha}  muzzle-execd-2.1.0-linux-arm64\n`,
   );
+  // Test-only release keypair, generated in-test, never a secret (T24a).
+  const releaseKey = generateKeyPairSync("ed25519");
+  const signB64 = (bytes: Uint8Array): string =>
+    sign(null, bytes, releaseKey.privateKey).toString("base64");
+  const binarySignature = signB64(binaryBytes);
+  const sumsSignature = signB64(sums);
+  const testVerify: ExecdSignatureVerifyFn = (bytes, signatureB64) => {
+    try {
+      return verify(null, bytes, releaseKey.publicKey, Buffer.from(signatureB64, "base64"));
+    } catch {
+      return false;
+    }
+  };
   const asset = (name: string, url: string) => ({ name, browser_download_url: url });
   const releaseFetch: ReleaseFetchFn = async (url) => {
     if (url.includes("/releases?")) {
@@ -121,10 +136,27 @@ async function makeHarness(): Promise<Harness> {
               asset("muzzle-execd-2.1.0-linux-x64", "https://example.test/bin-x64"),
               asset("muzzle-execd-2.1.0-linux-arm64", "https://example.test/bin-arm64"),
               asset("sha256sums.txt", "https://example.test/sums"),
+              asset("sha256sums.txt.sig", "https://example.test/sums.sig"),
+              asset("muzzle-execd-2.1.0-linux-x64.sig", "https://example.test/bin-x64.sig"),
+              asset("muzzle-execd-2.1.0-linux-arm64.sig", "https://example.test/bin-arm64.sig"),
             ],
           },
         ],
         bytes: async () => new Uint8Array(),
+      };
+    }
+    if (url.endsWith("/sums.sig")) {
+      return {
+        status: 200,
+        json: async () => ({}),
+        bytes: async () => new TextEncoder().encode(`${sumsSignature}\n`),
+      };
+    }
+    if (url.endsWith(".sig")) {
+      return {
+        status: 200,
+        json: async () => ({}),
+        bytes: async () => new TextEncoder().encode(`${binarySignature}\n`),
       };
     }
     if (url.endsWith("/sums")) {
@@ -138,10 +170,13 @@ async function makeHarness(): Promise<Harness> {
   const execdConfig = {
     ...config,
     artifactDir: join(buildDir, "artifacts"),
+    execdAllowUnsignedReleases: false,
   };
   const distDeps: ExecdDistributionDeps = {
     config: execdConfig,
     fetchFn: releaseFetch,
+    // T24a: verify with the in-test keypair's verifier.
+    verifySignature: testVerify,
     // Bound-token defense in depth is pinned in execd-dist.test.ts and the
     // wire-level suite; here every minted exclave stays allowed.
     isExclaveAllowed: () => true,
@@ -602,6 +637,8 @@ describe("execd distribution routes", () => {
       exclaveId: "ex_1",
     });
     const { token, sha256 } = mint;
+    // T24a: the verified release signature rides the mint result.
+    expect(mint.signatureB64).toBeDefined();
 
     // A query-string token is ignored, not honored: no header means 401 even
     // when the query carries a valid token.
@@ -618,6 +655,9 @@ describe("execd distribution routes", () => {
     expect(download.status).toBe(200);
     expect(download.headers.get("content-type")).toBe("application/octet-stream");
     expect(download.headers.get("x-execd-sha256")).toBe(sha256);
+    // T24a: the signature header carries exactly what the mint promised, so
+    // the installer can verify the bytes itself against the pinned key.
+    expect(download.headers.get("x-execd-signature")).toBe(mint.signatureB64 ?? null);
     expect(await download.text()).toBe("fake-execd-binary");
 
     // Single-use: the same token is dead now.

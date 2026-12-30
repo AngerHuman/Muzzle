@@ -11,6 +11,11 @@ import {
 import { join } from "node:path";
 import type { ExecdLatestResponse } from "@muzzle/protocol/admin";
 import { parseSemVer } from "@muzzle/protocol/execd";
+import {
+  EXECD_SIGNATURE_B64_RE,
+  EXECD_SUMS_ASSET_NAME,
+  execdSignatureAssetName,
+} from "@muzzle/protocol/execd-signing";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
 import type { ServerConfig } from "../../core/config";
@@ -21,6 +26,7 @@ import {
   outboundFetch,
   verifyCachedSha256,
 } from "../../core/http/outbound";
+import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "./execd-signing";
 
 /**
  * Execd distribution: the Hub does NOT build `muzzle-execd` anymore. It resolves
@@ -39,7 +45,22 @@ import {
  *
  *   GET  /api/execd/latest                        (admin session)  -> { version, tag }
  *   GET  /api/execd/download                      (Bearer token only)
- *     -> application/octet-stream, header x-execd-sha256
+ *     -> application/octet-stream, headers x-execd-sha256 + x-execd-signature
+ *
+ * Release signing (0.10.8 T24a): every release asset is signed by the
+ * workflow with an Ed25519 key whose private half lives only in the GitHub
+ * Actions secret EXECD_RELEASE_SIGNING_KEY; the detached base64 signatures
+ * ride as `<asset>.sig` release assets. Before trusting anything this class
+ * downloads `sha256sums.txt.sig` and verifies it over the sums bytes, then
+ * verifies `<binary>.sig` over the binary bytes — both against the pinned
+ * public key (@muzzle/protocol/execd-signing) — BEFORE caching or serving.
+ * A missing, malformed or wrong-key signature fails closed with an HttpError;
+ * unsigned releases are accepted only through the explicit temporary opt-in
+ * `config.execdAllowUnsignedReleases` (MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES,
+ * default OFF). The verified binary signature is stored next to the cached
+ * artifact (a `.sig` sidecar), carried in the mint result (`signatureB64`)
+ * and served as the `x-execd-signature` header so the installer can verify
+ * the bytes itself against the same pinned key.
  *
  * The installer mints its own token over the exclave mTLS channel
  * (`sudo.execdDownloadToken`) — there is no admin mint route — so the token
@@ -80,6 +101,12 @@ export interface ExecdArtifact {
   sha256: string;
   path: string;
   sizeBytes: number;
+  /**
+   * The base64 Ed25519 signature over the binary bytes, verified against the
+   * pinned release public key at ingest (T24a). `null` only for an unsigned
+   * release accepted through the explicit temporary opt-in.
+   */
+  signatureB64: string | null;
 }
 
 /** The latest public `execd-v*` release, as `GET /api/execd/latest` serves it. */
@@ -89,6 +116,8 @@ interface PendingDownload {
   token: string;
   target: BuildTarget;
   sha256: string;
+  /** The verified release signature over the binary bytes (null only under the unsigned opt-in). */
+  signatureB64: string | null;
   path: string;
   expiresAtMs: number;
   /** The bound exclave; the token stops validating when it is revoked or its gate closes. */
@@ -144,6 +173,12 @@ export interface ExecdDistributionDeps {
   fetchFn?: ReleaseFetchFn;
   /** Release-list cache TTL override (tests shrink it). */
   releaseListTtlMs?: number;
+  /**
+   * Ed25519 release-signature verification seam (T24a). Production verifies
+   * against the pinned public key from @muzzle/protocol/execd-signing;
+   * tests inject a verifier built on their own generated test keypair.
+   */
+  verifySignature?: ExecdSignatureVerifyFn;
   /** Defense in depth, asked at validate/consume time: may the minted-for exclave still download? */
   isExclaveAllowed: (exclaveId: string) => boolean;
 }
@@ -198,6 +233,18 @@ export class ExecdDistribution {
 
   private get releaseListTtlMs(): number {
     return this.deps.releaseListTtlMs ?? EXECD_RELEASE_LIST_TTL_MS;
+  }
+
+  private get verifySignature(): ExecdSignatureVerifyFn {
+    return this.deps.verifySignature ?? verifyExecdReleaseSignature;
+  }
+
+  /**
+   * The explicit temporary opt-in for unsigned releases (T24a). Default OFF:
+   * a missing/invalid release signature fails closed.
+   */
+  private get allowUnsignedReleases(): boolean {
+    return this.deps.config.execdAllowUnsignedReleases === true;
   }
 
   private apiHeaders(): Record<string, string> {
@@ -299,8 +346,10 @@ export class ExecdDistribution {
   }
 
   /**
-   * Finds the two assets this target needs (the binary and `sha256sums.txt`)
-   * in the release's asset list.
+   * Finds the assets this target needs (the binary, `sha256sums.txt` and
+   * their detached `.sig` signatures) in the release's asset list. The
+   * signature URLs are `null` when the release carries no such asset — the
+   * fail-closed decision happens in `runFetch`, which knows the opt-in.
    */
   private findAssets(
     release: ReleaseJson,
@@ -309,19 +358,27 @@ export class ExecdDistribution {
   ): {
     binaryUrl: string;
     sumsUrl: string;
+    binarySignatureUrl: string | null;
+    sumsSignatureUrl: string | null;
   } {
     if (!Array.isArray(release.assets)) {
       throw new HttpError(502, `release ${release.tag_name ?? "?"} carries no asset list.`);
     }
     const binaryName = this.assetName(version, target);
+    const binarySigName = execdSignatureAssetName(binaryName);
+    const sumsSigName = execdSignatureAssetName(EXECD_SUMS_ASSET_NAME);
     let binaryUrl: string | null = null;
     let sumsUrl: string | null = null;
+    let binarySignatureUrl: string | null = null;
+    let sumsSignatureUrl: string | null = null;
     for (const raw of release.assets) {
       const asset = raw as ReleaseAssetJson;
       if (typeof asset.name !== "string" || typeof asset.browser_download_url !== "string")
         continue;
       if (asset.name === binaryName) binaryUrl = asset.browser_download_url;
-      if (asset.name === "sha256sums.txt") sumsUrl = asset.browser_download_url;
+      if (asset.name === EXECD_SUMS_ASSET_NAME) sumsUrl = asset.browser_download_url;
+      if (asset.name === binarySigName) binarySignatureUrl = asset.browser_download_url;
+      if (asset.name === sumsSigName) sumsSignatureUrl = asset.browser_download_url;
     }
     if (binaryUrl === null || sumsUrl === null) {
       throw new HttpError(
@@ -329,7 +386,43 @@ export class ExecdDistribution {
         `release ${release.tag_name ?? version} has no ${binaryName} + sha256sums.txt assets.`,
       );
     }
-    return { binaryUrl, sumsUrl };
+    return { binaryUrl, sumsUrl, binarySignatureUrl, sumsSignatureUrl };
+  }
+
+  /**
+   * Downloads one detached-signature asset through the same outbound seam as
+   * every other release fetch (T14 policy: https-only, validated redirects,
+   * streamed byte cap). Fail-closed (T24a): an absent asset, a non-200 answer
+   * or a malformed base64 signature is a 502 unless the explicit temporary
+   * opt-in (`config.execdAllowUnsignedReleases`) is on, in which case an
+   * absent asset reads as `null` (unsigned).
+   */
+  private async fetchSignatureAsset(
+    url: string | null,
+    assetName: string,
+    tag: string,
+  ): Promise<string | null> {
+    const sigName = execdSignatureAssetName(assetName);
+    if (url === null) {
+      if (this.allowUnsignedReleases) return null;
+      throw new HttpError(
+        502,
+        `release ${tag} carries no ${sigName} asset; refusing an unsigned execd release ` +
+          "(MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES is the documented temporary migration opt-in).",
+      );
+    }
+    const response = await this.fetchFn(url, this.apiHeaders());
+    if (response.status !== 200) {
+      throw new HttpError(502, `${sigName} of ${tag} answered HTTP ${response.status}.`);
+    }
+    const text = new TextDecoder().decode(await response.bytes()).trim();
+    if (!EXECD_SIGNATURE_B64_RE.test(text)) {
+      throw new HttpError(
+        502,
+        `${sigName} of ${tag} is not a base64 Ed25519 signature; refusing the release.`,
+      );
+    }
+    return text;
   }
 
   /** The sha256 the release's `sha256sums.txt` pins for `assetName`. */
@@ -368,12 +461,24 @@ export class ExecdDistribution {
       }
       return null;
     }
+    // T24a: the verified signature sidecar is part of the artifact's promise.
+    // A signed-mode cache entry without a readable sidecar is NOT served —
+    // it is re-downloaded (and re-verified) instead.
+    let signatureB64: string | null = null;
+    try {
+      const sidecar = readFileSync(`${path}.sig`, "utf8").trim();
+      if (EXECD_SIGNATURE_B64_RE.test(sidecar)) signatureB64 = sidecar;
+    } catch {
+      // No sidecar (a pre-T24a cache entry, or an unsigned-opt-in artifact).
+    }
+    if (signatureB64 === null && !this.allowUnsignedReleases) return null;
     return {
       target,
       version,
       sha256,
       path,
       sizeBytes: bytes.length,
+      signatureB64,
     };
   }
 
@@ -399,22 +504,36 @@ export class ExecdDistribution {
       );
     }
     const { release: releaseJson, version } = await this.latestReleaseJson();
-    const { binaryUrl, sumsUrl } = this.findAssets(releaseJson, version, target);
+    const tag = typeof releaseJson.tag_name === "string" ? releaseJson.tag_name : version;
+    const { binaryUrl, sumsUrl, binarySignatureUrl, sumsSignatureUrl } = this.findAssets(
+      releaseJson,
+      version,
+      target,
+    );
     const binaryName = this.assetName(version, target);
 
     // 1. sha256sums.txt first: the expected digest comes from the release, not
-    //    from the (untrusted until verified) binary download.
+    //    from the (untrusted until verified) binary download. T24a: the sums
+    //    are the trust root for the content address, so their detached
+    //    signature is verified BEFORE the sums are read at all.
     const sumsResponse = await this.fetchFn(sumsUrl, this.apiHeaders());
     if (sumsResponse.status !== 200) {
+      throw new HttpError(502, `sha256sums.txt of ${tag} answered HTTP ${sumsResponse.status}.`);
+    }
+    const sumsBytes = await sumsResponse.bytes();
+    const sumsSignature = await this.fetchSignatureAsset(
+      sumsSignatureUrl,
+      EXECD_SUMS_ASSET_NAME,
+      tag,
+    );
+    if (sumsSignature !== null && !this.verifySignature(sumsBytes, sumsSignature)) {
       throw new HttpError(
         502,
-        `sha256sums.txt of ${releaseJson.tag_name ?? version} answered HTTP ${sumsResponse.status}.`,
+        `sha256sums.txt of ${tag} failed its Ed25519 release-signature check against the ` +
+          "pinned public key; refusing the release.",
       );
     }
-    const expected = this.expectedSha256(
-      new TextDecoder().decode(await sumsResponse.bytes()),
-      binaryName,
-    );
+    const expected = this.expectedSha256(new TextDecoder().decode(sumsBytes), binaryName);
 
     // 2. Cache hit: the content address already has a file.
     const cached = this.cachedArtifact(version, target, expected);
@@ -437,12 +556,32 @@ export class ExecdDistribution {
           `${binaryName} failed its sha256 check against sha256sums.txt (expected ${expected}, got ${actual}).`,
         );
       }
+      // T24a: the binary's own detached signature is verified against the
+      // pinned public key BEFORE a single byte is cached or served.
+      const binarySignature = await this.fetchSignatureAsset(binarySignatureUrl, binaryName, tag);
+      if (binarySignature !== null && !this.verifySignature(bytes, binarySignature)) {
+        throw new HttpError(
+          502,
+          `${binaryName} of ${tag} failed its Ed25519 release-signature check against the ` +
+            "pinned public key; refusing the release.",
+        );
+      }
       writeFileSync(tmpPath, bytes);
+      if (binarySignature !== null) writeFileSync(`${tmpPath}.sig`, `${binarySignature}\n`);
       const finalPath = join(dir, this.artifactName(version, target, actual));
       if (existsSync(finalPath)) {
         unlinkSync(tmpPath);
+        if (binarySignature !== null) {
+          unlinkSync(`${tmpPath}.sig`);
+          // A pre-T24a cache entry at the same content address gains its
+          // sidecar instead of being re-served unsigned.
+          if (!existsSync(`${finalPath}.sig`)) {
+            writeFileSync(`${finalPath}.sig`, `${binarySignature}\n`);
+          }
+        }
       } else {
         renameSync(tmpPath, finalPath);
+        if (binarySignature !== null) renameSync(`${tmpPath}.sig`, `${finalPath}.sig`);
       }
       return {
         target,
@@ -450,10 +589,12 @@ export class ExecdDistribution {
         sha256: actual,
         path: finalPath,
         sizeBytes: statSync(finalPath).size,
+        signatureB64: binarySignature,
       };
     } catch (error) {
       try {
         if (existsSync(tmpPath)) unlinkSync(tmpPath);
+        if (existsSync(`${tmpPath}.sig`)) unlinkSync(`${tmpPath}.sig`);
       } catch {
         // Best-effort temp cleanup.
       }
@@ -490,6 +631,7 @@ export class ExecdDistribution {
       token,
       target: artifact.target,
       sha256: artifact.sha256,
+      signatureB64: artifact.signatureB64,
       path: artifact.path,
       expiresAtMs,
       exclaveId: opts.exclaveId,
@@ -499,6 +641,9 @@ export class ExecdDistribution {
       target: artifact.target,
       version: artifact.version,
       sha256: artifact.sha256,
+      // T24a: the verified release signature rides the mint so the installer
+      // can cross-check the download header against it (absent when unsigned).
+      ...(artifact.signatureB64 === null ? {} : { signatureB64: artifact.signatureB64 }),
       url: EXECD_DOWNLOAD_PATH,
       expiresAt: new Date(expiresAtMs).toISOString(),
     };

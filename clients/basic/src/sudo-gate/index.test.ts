@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +15,7 @@ import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
 import { compareSemVer, parseSemVer } from "@muzzle/protocol/execd";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import type { Config } from "../config";
+import type { ExecdSignatureVerifyFn } from "./execd-signing";
 import {
   assertSudoGateHubScheme,
   type ExecFn,
@@ -26,6 +27,7 @@ import {
   runSudoGate,
   SUDO_GATE_ROOT_PATH,
   SUDO_GATE_USAGE,
+  type SudoGateDeps,
 } from "./index";
 import type { SudoGatePaths } from "./paths";
 
@@ -120,6 +122,29 @@ const FAKE_EXECD_BYTES = new TextEncoder().encode("#!/bin/sh\necho execd\n");
 const FAKE_EXECD_SHA256 = sha256(FAKE_EXECD_BYTES);
 
 /**
+ * Test-only release keypairs (T24a), generated in-test and never secrets.
+ * The fake Hub signs with the FIRST key and the injected verify seam
+ * verifies with it; the second key exercises the wrong-key refusal.
+ */
+const TEST_RELEASE_KEY = generateKeyPairSync("ed25519");
+const WRONG_RELEASE_KEY = generateKeyPairSync("ed25519");
+
+function signB64(bytes: Uint8Array, key = TEST_RELEASE_KEY): string {
+  return sign(null, bytes, key.privateKey).toString("base64");
+}
+
+const testVerifySignature: ExecdSignatureVerifyFn = (bytes, signatureB64) => {
+  try {
+    return verify(null, bytes, TEST_RELEASE_KEY.publicKey, Buffer.from(signatureB64, "base64"));
+  } catch {
+    return false;
+  }
+};
+
+/** The signature every fake download carries unless a test overrides it. */
+const FAKE_EXECD_SIGNATURE = signB64(FAKE_EXECD_BYTES);
+
+/**
  * A REAL grant-signing public key for the fixtures — the installer validates
  * a candidate key set with the same shared validator the daemon runs at
  * startup (kid = sha256(spkiDer).slice(0, 16), alg must match the PEM), so a
@@ -174,6 +199,12 @@ function fakeFetch(
   options: {
     execdVersion?: string;
     headerSha256?: string | null;
+    /** T24a: the x-execd-signature header value; null omits the header. */
+    headerSignature?: string | null;
+    /** T24a: the served bytes (default FAKE_EXECD_BYTES). */
+    bytes?: Uint8Array;
+    /** T24a: the bytes the served signature covers (default: the served bytes). */
+    signOver?: Uint8Array;
     status?: number;
     grantKeysJson?: string;
     keysStatus?: number;
@@ -181,6 +212,11 @@ function fakeFetch(
 ): { fetch: FetchFn; urls: string[]; authorizations: Array<string | undefined> } {
   const urls: string[] = [];
   const authorizations: Array<string | undefined> = [];
+  const bytes = options.bytes ?? FAKE_EXECD_BYTES;
+  const signature =
+    options.headerSignature === undefined
+      ? signB64(options.signOver ?? bytes)
+      : options.headerSignature;
   const fetchFn: FetchFn = async (url, init) => {
     urls.push(url);
     authorizations.push(init?.authorization);
@@ -188,13 +224,15 @@ function fakeFetch(
       const status = options.status ?? 200;
       return {
         status,
-        header: (name) =>
-          name.toLowerCase() === "x-execd-sha256"
-            ? options.headerSha256 === undefined
-              ? FAKE_EXECD_SHA256
-              : options.headerSha256
-            : null,
-        bytes: async () => FAKE_EXECD_BYTES,
+        header: (name) => {
+          const lower = name.toLowerCase();
+          if (lower === "x-execd-sha256") {
+            return options.headerSha256 === undefined ? sha256(bytes) : options.headerSha256;
+          }
+          if (lower === "x-execd-signature") return signature;
+          return null;
+        },
+        bytes: async () => bytes,
       };
     }
     const keysBody = new TextEncoder().encode(
@@ -221,7 +259,14 @@ const MINTED_TOKEN = `exd_${"a".repeat(64)}`;
  * sha256 defaults to the digest of the bytes `fakeFetch` serves, so the
  * mint-vs-header cross-check passes unless a test overrides it.
  */
-function fakeMint(options: { token?: string; sha256?: string } = {}): {
+function fakeMint(
+  options: {
+    token?: string;
+    sha256?: string;
+    /** T24a: the promised release signature; null omits it (unsigned mint). */
+    signatureB64?: string | null;
+  } = {},
+): {
   mintDownloadToken: (config: Config) => Promise<SudoExecdDownloadTokenResult>;
   calls: () => number;
 } {
@@ -229,17 +274,31 @@ function fakeMint(options: { token?: string; sha256?: string } = {}): {
   return {
     mintDownloadToken: async () => {
       count += 1;
+      const signatureB64 =
+        options.signatureB64 === undefined ? FAKE_EXECD_SIGNATURE : options.signatureB64;
       return {
         token: options.token ?? MINTED_TOKEN,
         target: "bun-linux-x64",
         version: "2.0.0",
         sha256: options.sha256 ?? FAKE_EXECD_SHA256,
+        ...(signatureB64 === null ? {} : { signatureB64 }),
         url: "/api/execd/download",
         expiresAt: "2026-01-01T00:10:00.000Z",
       };
     },
     calls: () => count,
   };
+}
+
+/**
+ * T24a: every `runSudoGate` call in this file goes through this wrapper,
+ * which injects the in-test keypair's signature verifier (the production
+ * default pins the real release public key, which cannot sign these fakes).
+ * A test that needs a different verifier passes `verifyExecdSignature` in
+ * deps — the explicit dep wins over the wrapper's default.
+ */
+function runGate(argv: readonly string[], deps: SudoGateDeps = {}): Promise<number> {
+  return runSudoGate(argv, { verifyExecdSignature: testVerifySignature, ...deps });
 }
 
 /** The stat seam that makes a temp tree look like a root-owned install path. */
@@ -363,6 +422,7 @@ describe("parseSudoGateArgs", () => {
       execdFile: "/tmp/execd",
       execdSha256: "a".repeat(64),
       allowUnverifiedExecdFile: false,
+      allowUnsignedExecd: false,
       grantKeysFile: "/tmp/keys.json",
       forceDowngrade: true,
       help: false,
@@ -436,7 +496,7 @@ describe("parseSudoGateArgs", () => {
       return true;
     }) as typeof process.stderr.write;
     try {
-      const code = await runSudoGate(["--sudo-gate", token]);
+      const code = await runGate(["--sudo-gate", token]);
       expect(code).toBe(2);
     } finally {
       process.stderr.write = original;
@@ -453,6 +513,7 @@ describe("parseSudoGateArgs", () => {
       "--execd-file",
       "--execd-sha256",
       "--allow-unverified-execd-file",
+      "--allow-unsigned-execd",
       "--grant-keys-file",
       "--force-downgrade",
     ]) {
@@ -487,7 +548,7 @@ describe("runSudoGate", () => {
   test("refuses to run as a non-root user", async () => {
     const { paths } = hostFixture();
     const lines: string[] = [];
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 1000,
       config: CONFIG,
@@ -501,7 +562,7 @@ describe("runSudoGate", () => {
     const { paths, root } = hostFixture();
     rmSync(join(root, "run", "systemd"), { recursive: true, force: true });
     const lines: string[] = [];
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -514,7 +575,7 @@ describe("runSudoGate", () => {
   test("refuses a binary built without an exclave id", async () => {
     const { paths } = hostFixture();
     const lines: string[] = [];
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: { ...CONFIG, exclaveId: "" },
@@ -534,7 +595,7 @@ describe("runSudoGate", () => {
     writeFileSync(source, "binary-v2");
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", "/x"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", "/x"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -558,7 +619,7 @@ describe("runSudoGate", () => {
     writeFileSync(source, "binary-v2");
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -590,7 +651,7 @@ describe("runSudoGate", () => {
     const runtimeDir = `/home/agent/.local/share/muzzle/${CONFIG.exclaveId}`;
     const lines: string[] = [];
 
-    await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -624,7 +685,7 @@ describe("runSudoGate", () => {
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -712,7 +773,7 @@ describe("runSudoGate", () => {
       return exec(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
@@ -740,7 +801,7 @@ describe("runSudoGate", () => {
     // with the header, so it is the bytes-vs-header check that fires.
     const { fetch: fetchFn } = fakeFetch({ headerSha256: "0".repeat(64) });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -769,7 +830,7 @@ describe("runSudoGate", () => {
     // matches the served bytes.
     const { fetch: fetchFn } = fakeFetch();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -799,7 +860,7 @@ describe("runSudoGate", () => {
     writeFileSync(paths.grantKeys, existing);
     const { fetch: fetchFn, urls } = fakeFetch();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -832,9 +893,9 @@ describe("runSudoGate", () => {
       log: () => {},
     };
 
-    expect(
-      await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], { ...base, config: CONFIG }),
-    ).toBe(0);
+    expect(await runGate(["--sudo-gate", "--allow-uid", "1001"], { ...base, config: CONFIG })).toBe(
+      0,
+    );
     const afterFirst = JSON.parse(readFileSync(paths.hostState, "utf8"));
 
     // A second exclave on the same host: new id, new uid, same hostId. The
@@ -845,7 +906,7 @@ describe("runSudoGate", () => {
     mkdirSync(dirname(secondTarget), { recursive: true });
     writeFileSync(secondTarget, "binary-v2");
     expect(
-      await runSudoGate(["--sudo-gate", "--agent-user", "agent"], {
+      await runGate(["--sudo-gate", "--agent-user", "agent"], {
         ...base,
         config: second,
         binaryPath: secondTarget,
@@ -877,7 +938,7 @@ describe("runSudoGate", () => {
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
@@ -919,7 +980,7 @@ describe("runSudoGate", () => {
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
@@ -957,7 +1018,7 @@ describe("runSudoGate", () => {
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
     const mint = fakeMint();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -995,7 +1056,7 @@ describe("runSudoGate", () => {
       return exec(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: { ...CONFIG, execdVersionAllowed: "^2.0.0" },
@@ -1027,7 +1088,7 @@ describe("runSudoGate", () => {
       return base(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1055,7 +1116,7 @@ describe("runSudoGate", () => {
     writeFileSync(paths.unit, "[Unit]\nDescription=old v1 unit\n");
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1080,7 +1141,7 @@ describe("runSudoGate", () => {
     writeFileSync(paths.sudoers, "agent ALL=(ALL) NOPASSWD: ALL\n");
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1110,7 +1171,7 @@ describe("re-running without a download", () => {
     const { fetch: fetchFn, urls } = fakeFetch();
     const mint = fakeMint();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1142,7 +1203,7 @@ describe("re-running without a download", () => {
     const lines: string[] = [];
     const { fetch: fetchFn, urls } = fakeFetch();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1173,7 +1234,7 @@ describe("re-running without a download", () => {
     const { fetch: fetchFn, urls, authorizations } = fakeFetch();
     const mint = fakeMint();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
@@ -1204,7 +1265,7 @@ describe("re-running without a download", () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
@@ -1238,7 +1299,7 @@ describe("re-running without a download", () => {
     };
     const mint = fakeMint();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1268,7 +1329,7 @@ describe("re-running without a download", () => {
       probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
     });
 
-    const code = await runSudoGate(
+    const code = await runGate(
       [
         "--sudo-gate",
         "--allow-uid",
@@ -1309,7 +1370,7 @@ describe("re-running without a download", () => {
     writeFileSync(source, "execd-from-file\n");
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", source], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", source], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1345,7 +1406,7 @@ describe("re-running without a download", () => {
       mode: path.endsWith(".download") ? 0o664 : 0o755,
     });
 
-    const code = await runSudoGate(
+    const code = await runGate(
       [
         "--sudo-gate",
         "--allow-uid",
@@ -1384,7 +1445,7 @@ describe("re-running without a download", () => {
     const goodSha = sha256(bytes);
     const lines: string[] = [];
 
-    const ok = await runSudoGate(
+    const ok = await runGate(
       ["--sudo-gate", "--allow-uid", "1001", "--execd-file", source, "--execd-sha256", goodSha],
       {
         paths,
@@ -1408,7 +1469,7 @@ describe("re-running without a download", () => {
     const source2 = join(paths2.configDir, "muzzle-execd.download");
     writeFileSync(source2, "tampered\n");
     const lines2: string[] = [];
-    const bad = await runSudoGate(
+    const bad = await runGate(
       [
         "--sudo-gate",
         "--allow-uid",
@@ -1445,7 +1506,7 @@ describe("re-running without a download", () => {
     const { fetch: fetchFn, urls, authorizations } = fakeFetch();
     const mint = fakeMint();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1477,7 +1538,7 @@ describe("re-running without a download", () => {
     const lines: string[] = [];
     const leaking = new Error(`dial failed while holding ${MINTED_TOKEN}`);
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1512,7 +1573,7 @@ describe("the posture probe", () => {
       probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
     });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1554,7 +1615,7 @@ describe("the posture probe", () => {
       probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
     });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1592,7 +1653,7 @@ describe("the posture probe", () => {
       },
     });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1619,7 +1680,7 @@ describe("the posture probe", () => {
       probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
     });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1643,7 +1704,7 @@ describe("the posture probe", () => {
       probe: { status: 0, stdout: "this is not a ProbeOutcome\n", stderr: "" },
     });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1700,7 +1761,7 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
     const source = join(paths.configDir, "grant-keys.source.json");
     writeFileSync(source, keysContent);
     const lines: string[] = [];
-    const code = await runSudoGate(
+    const code = await runGate(
       ["--sudo-gate", "--allow-uid", "1001", "--grant-keys-file", source],
       {
         paths,
@@ -1829,7 +1890,7 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
     writeFileSync(paths.execdBinary, "installed-execd\n");
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -1852,5 +1913,152 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
     );
     expect(existsSync(paths.grantKeys)).toBe(false);
     expect(existsSync(paths.hostState)).toBe(false);
+  });
+});
+
+describe("execd release signature verification (T24a, fail-closed)", () => {
+  /** A fresh host whose grant-keys.json already exists, isolating the binary step. */
+  function signatureFixture() {
+    const { paths, target } = installedFixture();
+    rmSync(paths.execdBinary);
+    const lines: string[] = [];
+    const base = {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      exists: () => true,
+      log: (line: string) => lines.push(line),
+    };
+    return { paths, lines, base };
+  }
+
+  test("a valid signature is accepted and installed", async () => {
+    const { paths, lines, base } = signatureFixture();
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...base,
+      fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
+    });
+    expect(code).toBe(0);
+    expect(existsSync(paths.execdBinary)).toBe(true);
+    expect(lines.join("\n")).not.toContain("WITHOUT an Ed25519 release signature");
+  });
+
+  test("a tampered binary (signature over the original bytes) is refused", async () => {
+    // The header sha256 and the mint agree on the TAMPERED bytes (so the
+    // sha256 checks pass); only the signature — made over the ORIGINAL
+    // bytes — can catch the swap.
+    const tampered = new TextEncoder().encode("#!/bin/sh\necho tampered\n");
+    const { paths, lines, base } = signatureFixture();
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...base,
+      fetch: fakeFetch({ bytes: tampered, signOver: FAKE_EXECD_BYTES }).fetch,
+      mintDownloadToken: fakeMint({ sha256: sha256(tampered) }).mintDownloadToken,
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("failed its Ed25519 release-signature check");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("a missing signature header is refused when the opt-in is off", async () => {
+    const { paths, lines, base } = signatureFixture();
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...base,
+      fetch: fakeFetch({ headerSignature: null }).fetch,
+      mintDownloadToken: fakeMint({ signatureB64: null }).mintDownloadToken,
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("no x-execd-signature header");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("a mint that promised a signature but a download without one is refused", async () => {
+    const { paths, lines, base } = signatureFixture();
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...base,
+      fetch: fakeFetch({ headerSignature: null }).fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("promised an Ed25519 release signature");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("a malformed signature header is refused", async () => {
+    const { paths, lines, base } = signatureFixture();
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...base,
+      fetch: fakeFetch({ headerSignature: "not-a-signature" }).fetch,
+      mintDownloadToken: fakeMint({ signatureB64: null }).mintDownloadToken,
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("not a base64 Ed25519 signature");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("a wrong-key signature is refused", async () => {
+    const { paths, lines, base } = signatureFixture();
+    const wrongKeySignature = signB64(FAKE_EXECD_BYTES, WRONG_RELEASE_KEY);
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...base,
+      fetch: fakeFetch({ headerSignature: wrongKeySignature }).fetch,
+      mintDownloadToken: fakeMint({ signatureB64: wrongKeySignature }).mintDownloadToken,
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("failed its Ed25519 release-signature check");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("a header signature that disagrees with the mint is refused", async () => {
+    const { paths, lines, base } = signatureFixture();
+    const otherSignature = signB64(new TextEncoder().encode("other bytes"));
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...base,
+      fetch: fakeFetch({ headerSignature: otherSignature }).fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("does not match the signature the mTLS mint promised");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("an unsigned download is accepted ONLY with --allow-unsigned-execd", async () => {
+    const { paths, lines, base } = signatureFixture();
+    const code = await runGate(["--sudo-gate", "--allow-uid", "1001", "--allow-unsigned-execd"], {
+      ...base,
+      fetch: fakeFetch({ headerSignature: null }).fetch,
+      mintDownloadToken: fakeMint({ signatureB64: null }).mintDownloadToken,
+    });
+    expect(code).toBe(0);
+    expect(existsSync(paths.execdBinary)).toBe(true);
+    expect(lines.join("\n")).toContain(
+      "WITHOUT an Ed25519 release signature (explicit --allow-unsigned-execd)",
+    );
+  });
+
+  test("--allow-unsigned-execd parses, is refused with --execd-file, and is documented", () => {
+    const options = parseSudoGateArgs([
+      "--sudo-gate",
+      "--allow-uid",
+      "1001",
+      "--allow-unsigned-execd",
+    ]);
+    expect(options.allowUnsignedExecd).toBe(true);
+    expect(() =>
+      parseSudoGateArgs([
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        "/tmp/execd",
+        "--allow-unsigned-execd",
+      ]),
+    ).toThrow(/only makes sense for the Hub download path/);
+    expect(SUDO_GATE_USAGE).toContain("--allow-unsigned-execd");
   });
 });

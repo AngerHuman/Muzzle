@@ -47,6 +47,28 @@ describe("configuration", () => {
     ).toBe("a/b");
   });
 
+  test("execd release signing: the unsigned opt-in defaults OFF and is explicit (T24a)", () => {
+    // Fail closed by default: unsigned releases are refused.
+    expect(loadConfig({}, {}).execdAllowUnsignedReleases).toBe(false);
+    expect(
+      loadConfig({}, { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "0" }).execdAllowUnsignedReleases,
+    ).toBe(false);
+    // The explicit temporary migration opt-in (truthy-set parser).
+    expect(
+      loadConfig({}, { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "1" }).execdAllowUnsignedReleases,
+    ).toBe(true);
+    expect(
+      loadConfig({}, { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "true" }).execdAllowUnsignedReleases,
+    ).toBe(true);
+    // Overrides still win over env.
+    expect(
+      loadConfig(
+        { execdAllowUnsignedReleases: false },
+        { MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES: "1" },
+      ).execdAllowUnsignedReleases,
+    ).toBe(false);
+  });
+
   test("cert algorithms default to ML-DSA-65 and ed25519 stays a valid explicit value", () => {
     const defaults = loadConfig({}, {});
     expect(defaults.tlsCertAlg).toBe("ml-dsa-65");

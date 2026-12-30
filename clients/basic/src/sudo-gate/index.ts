@@ -19,7 +19,9 @@
  *   4. install `muzzle-execd` — downloaded with a single-use token the
  *      installer mints itself over the embedded mTLS credentials (one
  *      ephemeral Hub op, then `GET /api/execd/download` with the token in the
- *      Authorization header, sha256 from `x-execd-sha256`), or copied from
+ *      Authorization header, sha256 from `x-execd-sha256` and the Ed25519
+ *      release signature from `x-execd-signature`, verified against the
+ *      pinned release public key BEFORE anything is written), or copied from
  *      `--execd-file` (pinned with `--execd-sha256`); a downgrade needs
  *      `--force-downgrade`. An installed binary with a valid SemVer inside
  *      `execdVersionAllowed` is reused — a host.json/unit update needs no
@@ -69,11 +71,13 @@ import {
   isExecdProbeResult,
   parseSemVer,
 } from "@muzzle/protocol/execd";
+import { EXECD_SIGNATURE_B64_RE, EXECD_SIGNATURE_HEADER } from "@muzzle/protocol/execd-signing";
 import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { validateGrantKeysRecord } from "@muzzle/protocol/x509";
 import { type Config, getConfig } from "../config";
 import { writeAtomicRootOwned } from "./atomic-write";
+import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "./execd-signing";
 import { ensureHostState } from "./host-state";
 import { mintExecdDownloadTokenOverMtls } from "./mtls-mint";
 import {
@@ -105,6 +109,9 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --execd-sha256 <hex>    with --execd-file: require this sha256 of the file
   --allow-unverified-execd-file
                            explicit opt-in: install --execd-file WITHOUT a digest
+  --allow-unsigned-execd   TEMPORARY migration opt-in (0.10.8 T24a): accept a
+                           Hub download WITHOUT an Ed25519 release signature
+                           (default: refuse). Remove once every release is signed.
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
                            (trusted source only, validated before install)
   --force-downgrade       allow installing an older muzzle-execd than the installed one
@@ -115,8 +122,12 @@ never written by this installer; it installs execd/host.json/grant-keys/unit onl
 Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
 Without --execd-file the installer downloads muzzle-execd itself: it mints a single-use
 download token over the binary's embedded mTLS credentials (no Console token, nothing in
-argv or URLs) and fetches the binary with that token in the Authorization header. An
-installed muzzle-execd whose reported version is a valid SemVer within this exclave's
+argv or URLs) and fetches the binary with that token in the Authorization header. The
+downloaded bytes must carry the Hub's Ed25519 release signature (x-execd-signature header,
+cross-checked against the mint result) and verify against the release public key pinned
+into this binary (@muzzle/protocol/execd-signing) BEFORE anything is written; a missing or
+invalid signature refuses the install unless --allow-unsigned-execd is passed explicitly.
+An installed muzzle-execd whose reported version is a valid SemVer within this exclave's
 execdVersionAllowed range is reused, so a host.json/unit update needs no network.
 muzzle-execd has its own version (clients/execd/version.txt);
 there is no protocol-version comparison here.
@@ -158,6 +169,12 @@ export interface SudoGateDeps {
   fetch?: FetchFn;
   /** One-shot mTLS token mint seam (tests inject a fake); at most once per run. */
   mintDownloadToken?: (config: Config) => Promise<SudoExecdDownloadTokenResult>;
+  /**
+   * Ed25519 release-signature verification seam (T24a). Production verifies
+   * against the pinned release public key (@muzzle/protocol/execd-signing);
+   * tests inject a verifier built on their own generated test keypair.
+   */
+  verifyExecdSignature?: ExecdSignatureVerifyFn;
   readFile?: (path: string) => string;
   /** `host_<uuidv7>` generator for a fresh `host.json`. */
   uuid?: () => string;
@@ -180,6 +197,8 @@ export interface SudoGateOptions {
   execdFile: string | null;
   execdSha256: string | null;
   allowUnverifiedExecdFile: boolean;
+  /** TEMPORARY migration opt-in (T24a): accept a download without a release signature. */
+  allowUnsignedExecd: boolean;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
   help: boolean;
@@ -202,6 +221,7 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
     execdFile: null,
     execdSha256: null,
     allowUnverifiedExecdFile: false,
+    allowUnsignedExecd: false,
     grantKeysFile: null,
     forceDowngrade: false,
     help: false,
@@ -275,6 +295,9 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
       case "--allow-unverified-execd-file":
         options.allowUnverifiedExecdFile = true;
         break;
+      case "--allow-unsigned-execd":
+        options.allowUnsignedExecd = true;
+        break;
       case "--grant-keys-file": {
         const [value, at] = takeValue(flag, inline, i);
         options.grantKeysFile = value;
@@ -292,6 +315,11 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
   }
   if (options.allowUnverifiedExecdFile && options.execdFile === null) {
     throw new Error("--allow-unverified-execd-file only makes sense with --execd-file");
+  }
+  if (options.allowUnsignedExecd && options.execdFile !== null) {
+    throw new Error(
+      "--allow-unsigned-execd only makes sense for the Hub download path, not with --execd-file",
+    );
   }
   return options;
 }
@@ -405,7 +433,12 @@ interface ExecdArtifact {
  * `--execd-file` bytes, or a download with the installer-minted token.
  * `x-execd-sha256` is mandatory (truncated-binary guard) and cross-checked
  * against the sha256 the mTLS mint promised; the URL is token-free — the
- * token rides only the Authorization header.
+ * token rides only the Authorization header. T24a: the download must also
+ * carry the Ed25519 release signature (`x-execd-signature`, cross-checked
+ * against the mint result's `signatureB64`), verified over the downloaded
+ * bytes against the pinned release public key BEFORE anything is written;
+ * a missing/invalid signature refuses the install unless the explicit
+ * temporary `--allow-unsigned-execd` opt-in is on.
  */
 async function resolveExecdArtifact(options: {
   paths: SudoGatePaths;
@@ -414,6 +447,8 @@ async function resolveExecdArtifact(options: {
   execdSha256: string | null;
   /** Explicit opt-in to install `--execd-file` without a digest. */
   allowUnverifiedExecdFile: boolean;
+  /** Explicit temporary opt-in to accept a download without a release signature. */
+  allowUnsignedExecd: boolean;
   /** Ownership inputs for the `--execd-file` trusted-source check. */
   check: CheckPathOptions;
   /** `statSync` seam for the trusted-source check. */
@@ -421,6 +456,8 @@ async function resolveExecdArtifact(options: {
   /** The cached mTLS mint (once per run): token + the promised sha256. */
   getMint: () => Promise<SudoExecdDownloadTokenResult>;
   fetch: FetchFn;
+  /** Ed25519 release-signature verifier (pinned key in production, test seam in tests). */
+  verifySignature: ExecdSignatureVerifyFn;
   config: Config;
   log: (line: string) => void;
 }): Promise<ExecdArtifact> {
@@ -488,6 +525,48 @@ async function resolveExecdArtifact(options: {
     throw new Error(
       `muzzle-execd download failed its sha256 check (expected ${pinned}, got ${actual})`,
     );
+  }
+  // T24a: the installer verifies the release signature itself — it does not
+  // just trust the Hub. Fail-closed: missing, malformed, mismatched or
+  // wrong-key signatures all refuse the install before anything is written.
+  const signatureHeader = response.header(EXECD_SIGNATURE_HEADER)?.trim() ?? "";
+  const mintedSignature = mint.signatureB64 ?? null;
+  if (signatureHeader === "") {
+    if (mintedSignature !== null) {
+      throw new Error(
+        "the mTLS mint promised an Ed25519 release signature but the download carried no " +
+          `${EXECD_SIGNATURE_HEADER} header; refusing to install`,
+      );
+    }
+    if (!options.allowUnsignedExecd) {
+      throw new Error(
+        `the download carried no ${EXECD_SIGNATURE_HEADER} header; refusing to install an ` +
+          "unsigned muzzle-execd (--allow-unsigned-execd is the documented temporary " +
+          "migration opt-in)",
+      );
+    }
+    options.log(
+      "warning — installing a download WITHOUT an Ed25519 release signature " +
+        "(explicit --allow-unsigned-execd)",
+    );
+  } else {
+    if (!EXECD_SIGNATURE_B64_RE.test(signatureHeader)) {
+      throw new Error(
+        `the ${EXECD_SIGNATURE_HEADER} header is not a base64 Ed25519 signature; refusing to install`,
+      );
+    }
+    if (mintedSignature !== null && mintedSignature !== signatureHeader) {
+      throw new Error(
+        `the download's ${EXECD_SIGNATURE_HEADER} does not match the signature the mTLS mint ` +
+          "promised; refusing to install",
+      );
+    }
+    if (!options.verifySignature(bytes, signatureHeader)) {
+      throw new Error(
+        "muzzle-execd download failed its Ed25519 release-signature check against the pinned " +
+          "public key; refusing to install",
+      );
+    }
   }
   return { bytes, source: "download" };
 }
@@ -1051,6 +1130,9 @@ export async function runSudoGate(
   const log = (line: string) => rawLog(redactToken(line));
   const exec = deps.exec ?? defaultExec;
   const fetchFn = deps.fetch ?? defaultFetch;
+  // T24a: the release-signature verifier; production pins the release public
+  // key, tests inject their own keypair's verifier.
+  const verifySignature = deps.verifyExecdSignature ?? verifyExecdReleaseSignature;
   const exists = deps.exists ?? ((path: string) => existsSync(path));
   const getuid =
     deps.getuid ?? (() => (typeof process.getuid === "function" ? process.getuid() : null));
@@ -1160,6 +1242,7 @@ export async function runSudoGate(
           execdFile: options.execdFile,
           execdSha256: options.execdSha256,
           allowUnverifiedExecdFile: options.allowUnverifiedExecdFile,
+          allowUnsignedExecd: options.allowUnsignedExecd,
           check: {
             passwdPath: paths.passwd,
             groupPath: paths.group,
@@ -1168,6 +1251,7 @@ export async function runSudoGate(
           ...(deps.stat === undefined ? {} : { stat: deps.stat }),
           getMint,
           fetch: fetchFn,
+          verifySignature,
           config: cfg,
           log,
         }),

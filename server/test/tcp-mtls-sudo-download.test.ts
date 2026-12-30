@@ -17,6 +17,16 @@ import {
  * distribution, then the token-free `/api/execd/download` fetched with the
  * minted Bearer token. The GitHub release API is stubbed by a local HTTP
  * server (`execdGithubApiBase` override), so no external network is involved.
+ *
+ * T24a: the stubbed release carries NO `.sig` assets, so this suite runs the
+ * Hub with the explicit temporary unsigned opt-in
+ * (`execdAllowUnsignedReleases`, mirroring MUZZLE_EXECD_ALLOW_UNSIGNED_RELEASES)
+ * and pins the honest labelling (no `signatureB64` in the mint, no
+ * `x-execd-signature` header). The signed path itself — valid/tampered/
+ * missing/wrong-key signatures — is pinned in
+ * server/src/features/sudo/execd-dist.test.ts and routes.test.ts, which
+ * inject their own test keypair through the verify seam (the production
+ * pinned key cannot sign a stub release).
  */
 
 const FAKE_VERSION = "2.0.0";
@@ -60,6 +70,9 @@ beforeAll(async () => {
   ctx = await makeTestServer({
     execdGithubApiBase: `http://127.0.0.1:${stub.port}`,
     execdGithubRepo: "acme/muzzle",
+    // T24a: the stub release is unsigned; accept it only through the explicit
+    // temporary opt-in (default OFF would fail closed here).
+    execdAllowUnsignedReleases: true,
   });
 });
 
@@ -145,6 +158,7 @@ describe("ephemeral sudo.execdDownloadToken over exclave mTLS", () => {
       target: string;
       version: string;
       sha256: string;
+      signatureB64?: string;
       url: string;
       expiresAt: string;
     };
@@ -152,6 +166,8 @@ describe("ephemeral sudo.execdDownloadToken over exclave mTLS", () => {
     expect(mint.target).toBe("bun-linux-x64");
     expect(mint.version).toBe(FAKE_VERSION);
     expect(mint.sha256).toBe(FAKE_SHA256);
+    // T24a: the unsigned opt-in labels the mint honestly — no signature.
+    expect(mint.signatureB64).toBeUndefined();
     // The URL never carries the token.
     expect(mint.url).toBe("/api/execd/download");
     expect(mint.url).not.toContain(mint.token);
@@ -185,6 +201,8 @@ describe("ephemeral sudo.execdDownloadToken over exclave mTLS", () => {
     });
     expect(download.status).toBe(200);
     expect(download.headers.get("x-execd-sha256")).toBe(FAKE_SHA256);
+    // T24a: no signature header for an unsigned (opt-in) release.
+    expect(download.headers.get("x-execd-signature")).toBeNull();
     expect(new Uint8Array(await download.arrayBuffer())).toEqual(FAKE_BINARY);
 
     // Single-use: the replay is dead.
