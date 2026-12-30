@@ -24,11 +24,18 @@ jobs:
         # Image hygiene only. This health check is NOT evidence for F84
         # (production console Sudo gate coverage) — the console Sudo gate
         # browser smoke below drives the real console against this container.
+        # The DB lives in a fresh private dir, NOT directly in /tmp: 0.10.5
+        # refuses a group/world-accessible database directory at startup
+        # (fail-closed, see server/README.md "Upgrading to 0.10.5"), and the
+        # server creates the missing dir 0700 itself. MUZZLE_HTTP_HOST=0.0.0.0
+        # because 0.10.5 binds loopback by default and the published port
+        # must stay reachable from the runner.
         run: |
           set -euo pipefail
           docker run -d --name muzzle-smoke \
             -e MUZZLE_WEB_PASSWORD=smoke-test \
-            -e MUZZLE_DB_PATH=/tmp/smoke.db \
+            -e MUZZLE_DB_PATH=/tmp/muzzle-smoke/smoke.db \
+            -e MUZZLE_HTTP_HOST=0.0.0.0 \
             -e API_PORT=18081 \
             -e MUZZLE_EXCLAVE_TCP_PORT=18443 \
             -p 18081:18081 \
