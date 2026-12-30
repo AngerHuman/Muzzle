@@ -22,7 +22,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { join } from "node:path";
-import { type BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
+import { type BrowserProfileStatus, type BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import {
   DOWNLOAD_ARTIFACT_MIME_TYPE,
   type DownloadArtifactDescriptor,
@@ -1162,7 +1162,7 @@ export class SessionService {
         // record once the session registers.
         let preparedProfile: PreparedProfile | null = null;
         /** The prepare() status, captured before ownership moves to the session. */
-        let profileStatus: "created" | "restored" | null = null;
+        let profileStatus: BrowserProfileStatus | null = null;
         /**
          * 0.9.18 egress identity: the EFFECTIVE locale/timezone, resolved
          * after prepare() (a restored profile's frozen values win over the

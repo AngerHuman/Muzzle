@@ -18,11 +18,17 @@
 
 import {
   BROWSER_ACT_ACTIONS,
+  BROWSER_CHALLENGE_KINDS,
+  BROWSER_FILL_STATUSES,
+  BROWSER_PROFILE_STATUSES,
   BROWSER_SNAPSHOT_MODE_MESSAGE,
   BROWSER_SNAPSHOT_MODES,
   type BrowserActAction,
   type BrowserAutoScreenshotMode,
+  type BrowserChallengeKind,
   BrowserDragEndpointDto,
+  type BrowserFillStatus,
+  type BrowserProfileStatus,
   type BrowserSnapshotMode,
 } from "@muzzle/protocol/browser-dto";
 import { DownloadArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
@@ -163,7 +169,7 @@ export interface NavigatorNavigateResult extends NavigatorInlineScreenshotFields
  */
 export interface NavigatorChallengeState {
   detected: boolean;
-  kind: "cloudflare" | "anubis" | "generic" | null;
+  kind: BrowserChallengeKind | null;
 }
 
 export interface NavigatorActResult extends NavigatorInlineScreenshotFields {
@@ -233,7 +239,7 @@ export interface NavigatorActItem {
   steps?: number;
 }
 
-export type NavigatorFillStatus = "filled" | "no_form" | "challenge";
+export type NavigatorFillStatus = BrowserFillStatus;
 
 export interface NavigatorFillSecretResult {
   filled: string[];
@@ -357,7 +363,7 @@ export function isNavigatorChallengeState(value: unknown): value is NavigatorCha
   if (!isRecord(value)) return false;
   if (typeof value.detected !== "boolean") return false;
   const kind = value.kind;
-  return kind === null || kind === "cloudflare" || kind === "anubis" || kind === "generic";
+  return kind === null || (BROWSER_CHALLENGE_KINDS as readonly unknown[]).includes(kind);
 }
 
 /**
@@ -387,9 +393,9 @@ export class NavigatorOpenAnswerDto extends Validator {
   @IsString()
   sessionId: string;
 
-  @IsIn(["created", "restored"])
+  @IsIn(BROWSER_PROFILE_STATUSES)
   @IsOptional()
-  profileStatus?: "created" | "restored";
+  profileStatus?: BrowserProfileStatus;
 }
 
 /**
@@ -609,7 +615,7 @@ export class NavigatorFillSecretAnswerDto extends Validator {
   @IsArrayOf("string")
   filled: string[];
 
-  @IsIn(["filled", "no_form", "challenge"])
+  @IsIn(BROWSER_FILL_STATUSES)
   status: NavigatorFillStatus;
 }
 

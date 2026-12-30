@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
   BROWSER_LOCALE_MESSAGE,
   BROWSER_TIMEZONE_MESSAGE,
+  type BrowserProfileStatus,
   isValidIanaTimezone,
   LOCALE_BCP47_RE,
   MAX_LOCALE_LENGTH,
@@ -196,7 +197,7 @@ export interface PreparedProfile {
    * persisted in meta.json, so every restore presents the same identity.
    */
   fingerprint: Record<string, unknown>;
-  status: "created" | "restored";
+  status: BrowserProfileStatus;
   /**
    * 0.9.18 egress identity: the profile's FROZEN locale/timezone from
    * meta.json. Present on "restored" when the profile was created/committed

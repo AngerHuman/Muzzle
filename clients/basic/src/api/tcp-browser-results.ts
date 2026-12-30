@@ -1,7 +1,9 @@
 import {
   BROWSER_ACT_ACTIONS,
+  BROWSER_CHALLENGE_KINDS,
   BROWSER_PROFILE_NAME_RE,
   BROWSER_PROFILE_STATUSES,
+  type BrowserChallengeKind,
   type BrowserProfileStatus,
 } from "@muzzle/protocol/browser-dto";
 import {
@@ -212,9 +214,9 @@ class BrowserChallengeStateDto extends Validator {
   @IsBoolean()
   detected: boolean;
 
-  @IsIn(["cloudflare", "anubis", "generic"])
+  @IsIn(BROWSER_CHALLENGE_KINDS)
   @IsNullable()
-  kind: "cloudflare" | "anubis" | "generic" | null;
+  kind: BrowserChallengeKind | null;
 }
 
 /**

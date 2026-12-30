@@ -17,6 +17,8 @@ import {
   BROWSER_ACT_ACTIONS_MESSAGE,
   BROWSER_AUTO_SCREENSHOT_MESSAGE,
   BROWSER_AUTO_SCREENSHOT_MODES,
+  BROWSER_CHALLENGE_KINDS,
+  BROWSER_FILL_STATUSES,
   BROWSER_INCLUDE_SCREENSHOT_MESSAGE,
   BROWSER_INCLUDE_SNAPSHOT_MESSAGE,
   BROWSER_NAVIGATE_URL_MESSAGE,
@@ -276,6 +278,14 @@ describe("browser profile contract (Phase 1 persistent sessions)", () => {
 
   test("the profileStatus vocabulary is exactly created/restored", () => {
     expect([...BROWSER_PROFILE_STATUSES]).toEqual(["created", "restored"]);
+  });
+
+  test("the fill-status vocabulary is exactly filled/no_form/challenge (SSOT-09)", () => {
+    expect([...BROWSER_FILL_STATUSES]).toEqual(["filled", "no_form", "challenge"]);
+  });
+
+  test("the challenge-kind vocabulary is exactly cloudflare/anubis/generic (SSOT-09)", () => {
+    expect([...BROWSER_CHALLENGE_KINDS]).toEqual(["cloudflare", "anubis", "generic"]);
   });
 });
 

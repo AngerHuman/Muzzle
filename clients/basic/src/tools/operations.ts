@@ -1,3 +1,4 @@
+import { BROWSER_CHALLENGE_KINDS, BROWSER_FILL_STATUSES } from "@muzzle/protocol/browser-dto";
 import { isRecord } from "@muzzle/protocol/guards";
 import {
   OPERATION_LIMITS,
@@ -433,12 +434,6 @@ function malformedClaim(): Error {
   return new Error("muzzle: operations.claim returned a malformed result");
 }
 
-/** The fill-status vocabulary of a browser fill answer (mirrors the wire DTOs). */
-const BROWSER_FILL_STATUSES: readonly string[] = ["filled", "no_form", "challenge"];
-
-/** The known anti-bot interstitial kinds of a browser challenge state. */
-const BROWSER_CHALLENGE_KINDS: readonly string[] = ["cloudflare", "anubis", "generic"];
-
 /** Reads the `sudo.exec` claim payload (the freshly minted one-shot grant). */
 export function readSudoExecClaim(claim: OperationClaimResult): SudoExecClaimResult {
   if (claim.kind !== "sudo.exec") throw malformedClaim();
@@ -515,7 +510,7 @@ export function readSecretBrowserClaim(claim: OperationClaimResult): SecretBrows
     !Array.isArray(filled) ||
     !filled.every((field) => typeof field === "string") ||
     typeof status !== "string" ||
-    !BROWSER_FILL_STATUSES.includes(status as BrowserFillStatus)
+    !(BROWSER_FILL_STATUSES as readonly string[]).includes(status)
   ) {
     throw malformedClaim();
   }
@@ -529,7 +524,8 @@ export function readSecretBrowserClaim(claim: OperationClaimResult): SecretBrows
       typeof candidate.detected !== "boolean" ||
       !(
         candidate.kind === null ||
-        (typeof candidate.kind === "string" && BROWSER_CHALLENGE_KINDS.includes(candidate.kind))
+        (typeof candidate.kind === "string" &&
+          (BROWSER_CHALLENGE_KINDS as readonly string[]).includes(candidate.kind))
       )
     ) {
       throw malformedClaim();
