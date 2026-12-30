@@ -957,7 +957,7 @@ describe("TcpApi browser egress", () => {
     hubBootId: "123e4567-e89b-42d3-a456-426614174000",
     ingressHost: "navigator.example",
     ingressPort: 9444,
-    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
     allowedPorts: [443],
   };
 
@@ -1433,8 +1433,8 @@ describe("TcpApi browser egress", () => {
       const { pending, manager } = await openWithGrant({
         ...GRANT,
         ingressSpkiPins: [
-          "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=",
-          "sha256/NDVUZW5kLXBpbi1mb3Itcm90YXRpb24tdGVzdA==",
+          "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=",
+          "sha256/c2Vjb25kLXBpbi1mb3Itcm90YXRpb24tdGVzdC0zMkI=",
         ],
       });
       await expect(pending).resolves.toEqual({ sessionId: GRANT.sessionId });
@@ -1459,7 +1459,7 @@ describe("TcpApi browser egress", () => {
     test("rejects a non-array pins field (fail closed)", async () => {
       const { pending, manager } = await openWithGrant({
         ...GRANT,
-        ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=",
+        ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=",
       });
       await expect(pending).rejects.toThrow("malformed result");
       expect(manager.started).toBe(false);
@@ -1736,7 +1736,7 @@ describe("TcpApi browser.screenshot descriptor path", () => {
     hubBootId: "123e4567-e89b-42d3-a456-426614174000",
     ingressHost: "navigator.example",
     ingressPort: 9444,
-    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
     allowedPorts: [443],
   };
 
@@ -2853,7 +2853,7 @@ describe("TcpApi browser downloads (navigator file download support)", () => {
     hubBootId: "123e4567-e89b-42d3-a456-426614174000",
     ingressHost: "navigator.example",
     ingressPort: 9444,
-    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
     allowedPorts: [443],
   };
 
@@ -3604,7 +3604,7 @@ const F05_GRANT = {
   hubBootId: "123e4567-e89b-42d3-a456-426614174000",
   ingressHost: "navigator.example",
   ingressPort: 9444,
-  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
   allowedPorts: [443],
 };
 
@@ -3621,7 +3621,7 @@ describe("TcpApi browser_open egress identity (0.9.18)", () => {
     hubBootId: "123e4567-e89b-42d3-a456-426614174000",
     ingressHost: "navigator.example",
     ingressPort: 9444,
-    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
     allowedPorts: [443],
   });
 

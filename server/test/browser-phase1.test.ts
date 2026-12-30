@@ -36,7 +36,7 @@ import {
 const NAVIGATOR_TOKEN = "test-navigator-token-phase1";
 const INGRESS_HOST = "navigator.test";
 const INGRESS_PORT = 9444;
-const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw=="];
+const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cyE="];
 
 interface BrowserStack {
   ctx: TestContext;

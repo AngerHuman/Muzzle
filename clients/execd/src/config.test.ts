@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,6 +72,17 @@ function makeEd25519Key(): TestKey {
 
 function keyEntry(key: TestKey, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return { kid: key.kid, alg: "ed25519", pubPem: key.pubPem, ...overrides };
+}
+
+/**
+ * The canonical RFC 7469 pin of a key's SPKI digest — `sha256/` + the base64
+ * of exactly 32 bytes (43 chars + one '=' pad), re-derived from the PEM the
+ * same way the loader derives it.
+ */
+function spkiPinOf(key: TestKey): string {
+  const publicKey = createPublicKey({ key: key.pubPem, format: "pem" });
+  const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+  return `sha256/${createHash("sha256").update(spkiDer).digest("base64")}`;
 }
 
 describe("loadHostState", () => {
@@ -157,6 +168,12 @@ describe("loadHostState", () => {
     const file = writeJson(dir, "host.json", validHostState({ allowedUids: [0] }));
     expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(/allowedUids/);
   });
+
+  test("rejects an unknown top-level key (fail closed, T15)", () => {
+    const dir = makeDir();
+    const file = writeJson(dir, "host.json", validHostState({ extraField: true }));
+    expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(/unknown key "extraField"/);
+  });
 });
 
 describe("loadGrantKeys", () => {
@@ -226,6 +243,65 @@ describe("loadGrantKeys", () => {
       keys: [keyEntry(key), keyEntry(key)],
     });
     expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(/duplicate grant key kid/);
+  });
+
+  test("accepts an optional canonical spkiSha256 pin that matches the PEM (T15)", () => {
+    const dir = makeDir();
+    const key = makeEd25519Key();
+    const pin = spkiPinOf(key);
+    expect(pin).toMatch(/^sha256\/[A-Za-z0-9+/]{43}=$/);
+    const file = writeJson(dir, "grant-keys.json", {
+      v: 1,
+      keys: [keyEntry(key, { spkiSha256: pin })],
+    });
+    const set = loadGrantKeys(file, NO_PERMISSIONS);
+    expect(set.keys).toHaveLength(1);
+    // The derived hex digest is unchanged by the optional pin.
+    expect(set.keys[0]?.spkiSha256).toBe(key.spkiSha256);
+  });
+
+  test("rejects a non-canonical spkiSha256 pin (T15)", () => {
+    const dir = makeDir();
+    const key = makeEd25519Key();
+    const badPins: unknown[] = ["sha256/AAAA", "not-a-pin", 42];
+    for (const [index, bad] of badPins.entries()) {
+      const file = writeJson(dir, `grant-keys-bad-${index}.json`, {
+        v: 1,
+        keys: [keyEntry(key, { spkiSha256: bad })],
+      });
+      expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(
+        /keys\[0\]\.spkiSha256 must be a canonical/,
+      );
+    }
+  });
+
+  test("rejects a canonical spkiSha256 pin that does not match the PEM (T15)", () => {
+    const dir = makeDir();
+    const key = makeEd25519Key();
+    const other = makeEd25519Key();
+    const file = writeJson(dir, "grant-keys.json", {
+      v: 1,
+      keys: [keyEntry(key, { spkiSha256: spkiPinOf(other) })],
+    });
+    expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(
+      /spkiSha256 .* does not match the PEM/,
+    );
+  });
+
+  test("rejects unknown keys at the top level and inside an entry (fail closed, T15)", () => {
+    const dir = makeDir();
+    const key = makeEd25519Key();
+    const topLevel = writeJson(dir, "grant-keys-top.json", { v: 1, keys: [], futureField: 1 });
+    expect(() => loadGrantKeys(topLevel, NO_PERMISSIONS)).toThrow(
+      /the top level carries an unknown key "futureField"/,
+    );
+    const inEntry = writeJson(dir, "grant-keys-entry.json", {
+      v: 1,
+      keys: [keyEntry(key, { typos: "kid" })],
+    });
+    expect(() => loadGrantKeys(inEntry, NO_PERMISSIONS)).toThrow(
+      /keys\[0\] carries an unknown key "typos"/,
+    );
   });
 
   test("rejects malformed entries, naming the broken field", () => {

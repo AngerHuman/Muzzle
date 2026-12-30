@@ -4,6 +4,7 @@ import { GRANT_KEYS_VERSION } from "@muzzle/protocol/daemon-unit";
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { type HostState, validateHostState } from "@muzzle/protocol/host-state";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
+import { SPKI_PIN_RE } from "@muzzle/protocol/wire-shapes";
 
 /**
  * The two root-owned inputs of `muzzle-execd` and the compiled-in ceilings it
@@ -22,6 +23,13 @@ import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle
  * Both files are validated by hand — no schema library — because every
  * violation is a startup failure the operator must read in journald: each
  * error names the file and the field that broke the contract.
+ *
+ * Documented exception to the AGENTS.md validator rule (T15): these startup
+ * loaders parse root-owned operator configuration files where every violation
+ * is a startup failure that must name the file and the field in journald, so
+ * the field checks stay handwritten next to the loader that reports them —
+ * the error texts and their file/field locators cannot drift apart. The
+ * unknown-key policy below is enforced the same way: fail closed, loudly.
  *
  * The file rule (`readRootOwnedConfigFile`) is the one from the policy era: the
  * file is opened `O_NOFOLLOW` and checked through the read descriptor —
@@ -206,6 +214,41 @@ function requireString(
   return value;
 }
 
+// --- the fail-closed unknown-key policy (T15) -------------------------------------------
+
+/** The only keys `host.json` may carry. */
+const HOST_STATE_KEYS: ReadonlySet<string> = new Set([
+  "v",
+  "hostId",
+  "allowedUids",
+  "allowedExclaves",
+]);
+/** The only keys `grant-keys.json` may carry at the top level. */
+const GRANT_KEYS_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set(["v", "keys"]);
+/** The only keys one `grant-keys.json` entry may carry. */
+const GRANT_KEY_ENTRY_KEYS: ReadonlySet<string> = new Set(["kid", "alg", "pubPem", "spkiSha256"]);
+
+/**
+ * Fail-closed unknown-key policy (T15): a config file carrying a key this
+ * version does not know is REFUSED at startup, never silently ignored — a
+ * typo'd or future field must not look like it took effect while the daemon
+ * runs with a different contract than the operator wrote.
+ */
+function refuseUnknownKeys(
+  record: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  path: string,
+  where: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new ExecdStartupError(
+        `[muzzle-execd] ${path}: ${where} carries an unknown key "${key}".`,
+      );
+    }
+  }
+}
+
 // --- host.json -----------------------------------------------------------------------
 
 /**
@@ -218,6 +261,7 @@ function requireString(
  */
 export function loadHostState(path: string, options?: ConfigLoadOptions): HostState {
   const record = readConfigObject(path, options);
+  refuseUnknownKeys(record, HOST_STATE_KEYS, path, "the top level");
   const result = validateHostState(record);
   if (!result.ok) {
     throw new ExecdStartupError(`[muzzle-execd] ${result.message}`);
@@ -252,10 +296,17 @@ export interface GrantKeySet {
  * corruption. Each entry is checked three ways: the `kid` shape and the
  * `alg` membership up front, then — after importing the PEM — that the key's
  * actual algorithm and `sha256(spkiDer)` agree with the declared `alg`/`kid`,
- * so a copy-pasted PEM cannot silently pin the wrong identity.
+ * so a copy-pasted PEM cannot silently pin the wrong identity. An entry may
+ * also carry an optional `spkiSha256` pin (T15): when present it must be the
+ * CANONICAL RFC 7469 pin of this key's SPKI digest (`sha256/` + the base64 of
+ * exactly 32 bytes — 43 chars + one `=` pad, the shared `SPKI_PIN_RE` shape)
+ * and must agree with the PEM, so a copy-pasted pin cannot silently pin the
+ * wrong identity either. Unknown keys — at the top level or inside an
+ * entry — fail startup closed (T15).
  */
 export function loadGrantKeys(path: string, options?: ConfigLoadOptions): GrantKeySet {
   const record = readConfigObject(path, options);
+  refuseUnknownKeys(record, GRANT_KEYS_TOP_LEVEL_KEYS, path, "the top level");
   requireVersionOne(record, path);
 
   const rawKeys = record.keys;
@@ -271,6 +322,7 @@ export function loadGrantKeys(path: string, options?: ConfigLoadOptions): GrantK
     }
     const key = entry as Record<string, unknown>;
     const where = `keys[${index}]`;
+    refuseUnknownKeys(key, GRANT_KEY_ENTRY_KEYS, path, where);
 
     const kid = requireString(key.kid, `${path}: ${where}.kid`, "16 lowercase hex chars", (value) =>
       KID_RE.test(value),
@@ -311,14 +363,34 @@ export function loadGrantKeys(path: string, options?: ConfigLoadOptions): GrantK
       );
     }
 
-    const spkiSha256 = createHash("sha256")
-      .update(Buffer.from(publicKey.export({ type: "spki", format: "der" })))
-      .digest("hex");
+    const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+    const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
     if (spkiSha256.slice(0, 16) !== kid) {
       throw new ExecdStartupError(
         `[muzzle-execd] ${path}: ${where}.kid "${kid}" does not match the PEM ` +
           `("${spkiSha256.slice(0, 16)}").`,
       );
+    }
+    // The optional operator-supplied pin (T15): when present it must be the
+    // canonical RFC 7469 pin of THIS key's SPKI digest — shape-checked against
+    // the shared SPKI_PIN_RE, then cross-checked against the PEM — so a
+    // copy-pasted pin cannot silently pin the wrong identity (the same rule
+    // the kid check applies).
+    const declaredPin = key.spkiSha256;
+    if (declaredPin !== undefined) {
+      if (typeof declaredPin !== "string" || !SPKI_PIN_RE.test(declaredPin)) {
+        throw new ExecdStartupError(
+          `[muzzle-execd] ${path}: ${where}.spkiSha256 must be a canonical ` +
+            "sha256/<base64> pin of exactly 32 bytes (43 base64 chars + one '=' pad).",
+        );
+      }
+      const derivedPin = `sha256/${createHash("sha256").update(spkiDer).digest("base64")}`;
+      if (declaredPin !== derivedPin) {
+        throw new ExecdStartupError(
+          `[muzzle-execd] ${path}: ${where}.spkiSha256 "${declaredPin}" does not match the PEM ` +
+            `("${derivedPin}").`,
+        );
+      }
     }
     if (seenKids.has(kid)) {
       throw new ExecdStartupError(`[muzzle-execd] ${path}: duplicate grant key kid "${kid}".`);

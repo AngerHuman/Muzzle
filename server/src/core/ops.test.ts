@@ -571,3 +571,91 @@ describe("sendOpsOk/sendOpsError honest delivery contract (T20)", () => {
     });
   });
 });
+
+describe("composeExclaveOps session-end cleanup and table safety (T15)", () => {
+  test("onSessionEnd drops the exclave's shared and isolated windows (no per-connection leak)", async () => {
+    const config = testConfig({ opsLimit: 1, opsWindowMs: 10_000 });
+    const handler = fakeHandler(["a.one", "a.iso"], {
+      methodRateLimits: { "a.iso": { limit: 1 } },
+    });
+    const composed = composeExclaveOps([handler], config);
+
+    // Spend both of ex_1's windows to their limits.
+    expect(
+      (await composed.handle(makePeer("ex_1"), { opId: 1, method: "a.one", params: {} })).status,
+    ).toBe("ok");
+    expect(
+      (await composed.handle(makePeer("ex_1"), { opId: 2, method: "a.iso", params: {} })).status,
+    ).toBe("ok");
+    expect(
+      (await composed.handle(makePeer("ex_1"), { opId: 3, method: "a.one", params: {} })).errorCode,
+    ).toBe("rate_limited");
+    expect(
+      (await composed.handle(makePeer("ex_1"), { opId: 4, method: "a.iso", params: {} })).errorCode,
+    ).toBe("rate_limited");
+
+    // A different exclave spends its own shared window, which the cleanup of
+    // ex_1 must NOT touch.
+    expect(
+      (await composed.handle(makePeer("ex_2"), { opId: 5, method: "a.one", params: {} })).status,
+    ).toBe("ok");
+
+    // Session end clears ex_1's entries from BOTH tables: the reconnecting
+    // exclave gets a fresh budget instead of leaking stale entries forever.
+    composed.onSessionEnd?.("ex_1");
+    expect(
+      (await composed.handle(makePeer("ex_1"), { opId: 6, method: "a.one", params: {} })).status,
+    ).toBe("ok");
+    expect(
+      (await composed.handle(makePeer("ex_1"), { opId: 7, method: "a.iso", params: {} })).status,
+    ).toBe("ok");
+
+    // ex_2's window is untouched by ex_1's cleanup.
+    expect(
+      (await composed.handle(makePeer("ex_2"), { opId: 8, method: "a.one", params: {} })).errorCode,
+    ).toBe("rate_limited");
+  });
+
+  test("peer-supplied exclave ids cannot pollute or read the window tables' prototype", async () => {
+    const config = testConfig({ opsLimit: 1, opsWindowMs: 10_000 });
+    const composed = composeExclaveOps([fakeHandler(["a.one"])], config);
+
+    // Hostile keys behave as ordinary own keys: each gets its own window...
+    for (const [opId, exclaveId] of [
+      [1, "__proto__"],
+      [2, "constructor"],
+      [3, "toString"],
+    ] as const) {
+      expect(
+        (await composed.handle(makePeer(exclaveId), { opId, method: "a.one", params: {} })).status,
+      ).toBe("ok");
+    }
+    // ...and the limit applies per hostile id (own-property storage, not the
+    // prototype chain — a plain {} table would read Object.prototype here).
+    expect(
+      (await composed.handle(makePeer("__proto__"), { opId: 4, method: "a.one", params: {} }))
+        .errorCode,
+    ).toBe("rate_limited");
+    expect(
+      (await composed.handle(makePeer("constructor"), { opId: 5, method: "a.one", params: {} }))
+        .errorCode,
+    ).toBe("rate_limited");
+    expect(
+      (await composed.handle(makePeer("hasOwnProperty"), { opId: 6, method: "a.one", params: {} }))
+        .status,
+    ).toBe("ok");
+
+    // Nothing leaked onto Object.prototype or onto fresh objects: the hostile
+    // ids were stored as own keys of the null-prototype tables only.
+    const fresh = {} as Record<string, unknown>;
+    expect(Object.keys(fresh)).toEqual([]);
+    expect(Object.getPrototypeOf(fresh)).toBe(Object.prototype);
+
+    // Cleanup works for hostile ids too.
+    composed.onSessionEnd?.("__proto__");
+    expect(
+      (await composed.handle(makePeer("__proto__"), { opId: 7, method: "a.one", params: {} }))
+        .status,
+    ).toBe("ok");
+  });
+});

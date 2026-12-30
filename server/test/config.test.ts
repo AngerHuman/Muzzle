@@ -426,6 +426,28 @@ describe("configuration", () => {
     expect(wrongType.port).toBe(8081);
   });
 
+  test("a present but invalid integer env warns loudly, naming the variable (T15)", () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      // Junk and out-of-range values still fall back — but now they WARN.
+      const junk = loadConfig({}, { API_PORT: "nope", MUZZLE_OPS_LIMIT: "0" });
+      expect(junk.port).toBe(8081);
+      expect(junk.opsLimit).toBe(20);
+      // Blank and absent values read as absent and stay silent.
+      const blank = loadConfig({}, { API_PORT: "   ", MUZZLE_OPS_LIMIT: "" });
+      expect(blank.port).toBe(8081);
+      expect(blank.opsLimit).toBe(20);
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnings).toEqual([
+      '[config] API_PORT: "nope" is not a valid integer; falling back to 8081.',
+      '[config] MUZZLE_OPS_LIMIT: "0" is not a valid integer; falling back to 20.',
+    ]);
+  });
+
   test("non-negative port env allows 0 (ephemeral) but not negatives, blanks or floats", () => {
     expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "0" }).exclaveTcpPort).toBe(0);
     expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: " 9443 " }).exclaveTcpPort).toBe(9443);

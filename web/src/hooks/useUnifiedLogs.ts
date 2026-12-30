@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiErrorMessage, listLogs, listSudoRequests } from "../api";
 import { useAdminLive } from "../shared/admin-live";
-import { PAUSE_BUFFER_CAP, ROW_FRESH_MS, SUDO_MERGE_DEBOUNCE_MS } from "../shared/limits";
+import { ROW_FRESH_MS, SUDO_MERGE_DEBOUNCE_MS } from "../shared/limits";
+import {
+  bufferNudgeId,
+  bufferOpEntry,
+  createPauseBuffer,
+  type PauseBuffer,
+  pauseBufferCount,
+} from "../shared/pause-buffer";
 import {
   isAdminOperationProjection,
   isOpLogEntry,
@@ -282,16 +289,12 @@ export function useUnifiedLogs(initialFilter: UnifiedFilterState): UnifiedLogs {
   const firstPageInFlight = useRef(false);
   const pendingNudges = useRef(0);
   const sudoMergeTimer = useRef<number | null>(null);
-  // The pause buffer, deduplicated by identity and capped: unique ops by id,
-  // unique nudges by request id, overflow counted but not stored.
+  // The pause buffer, deduplicated by identity and capped (T15): unique ops
+  // by id AND unique nudges by operation id each hold at most PAUSE_BUFFER_CAP
+  // entries; overflow is counted but not stored. The cap lives in
+  // ../shared/pause-buffer so it is unit-testable without rendering the hook.
   const pausedRef = useRef(false);
-  const bufferRef = useRef<{ ops: Map<number, OpLogEntry>; nudges: Set<string>; overflow: number }>(
-    {
-      ops: new Map(),
-      nudges: new Set(),
-      overflow: 0,
-    },
-  );
+  const bufferRef = useRef<PauseBuffer>(createPauseBuffer());
   const pagingRef = useRef(false);
   const freshTimers = useRef(new Map<string, number>());
   // The derived view's row count, mirrored for the loadMore cap guard (the
@@ -496,7 +499,7 @@ export function useUnifiedLogs(initialFilter: UnifiedFilterState): UnifiedLogs {
   // --- filter changes (synchronous) --------------------------------------------
 
   const clearBuffer = useCallback(() => {
-    bufferRef.current = { ops: new Map(), nudges: new Set(), overflow: 0 };
+    bufferRef.current = createPauseBuffer();
     setBufferedCount(0);
   }, []);
 
@@ -551,7 +554,7 @@ export function useUnifiedLogs(initialFilter: UnifiedFilterState): UnifiedLogs {
 
   const flushBuffer = useCallback(() => {
     const buffered = bufferRef.current;
-    bufferRef.current = { ops: new Map(), nudges: new Set(), overflow: 0 };
+    bufferRef.current = createPauseBuffer();
     setBufferedCount(0);
     const ops = [...buffered.ops.values()];
     if (ops.length > 0) {
@@ -577,20 +580,14 @@ export function useUnifiedLogs(initialFilter: UnifiedFilterState): UnifiedLogs {
 
   const bufferLiveEntry = useCallback((entry: OpLogEntry) => {
     const buffer = bufferRef.current;
-    if (buffer.ops.has(entry.id)) return; // duplicate frame: no double count
-    if (buffer.ops.size >= PAUSE_BUFFER_CAP) {
-      buffer.overflow += 1;
-    } else {
-      buffer.ops.set(entry.id, entry);
-    }
-    setBufferedCount(buffer.ops.size + buffer.nudges.size + buffer.overflow);
+    bufferOpEntry(buffer, entry); // duplicate frame: no double count
+    setBufferedCount(pauseBufferCount(buffer));
   }, []);
 
   const bufferNudge = useCallback((id: string) => {
     const buffer = bufferRef.current;
-    if (buffer.nudges.has(id)) return;
-    buffer.nudges.add(id);
-    setBufferedCount(buffer.ops.size + buffer.nudges.size + buffer.overflow);
+    bufferNudgeId(buffer, id); // capped like the ops (T15)
+    setBufferedCount(pauseBufferCount(buffer));
   }, []);
 
   // The socket only carries the tail: ask it to keep this scope, and stop

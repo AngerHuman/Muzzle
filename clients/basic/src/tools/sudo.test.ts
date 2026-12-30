@@ -13,6 +13,7 @@ import type {
   SudoRequestResult,
   SudoRevokeEventPayload,
 } from "@muzzle/protocol/sudo";
+import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import {
   Api,
   ApiOpError,
@@ -399,6 +400,78 @@ describe("SudoExecTool", () => {
     // The sync fast-path never touches the operations plane.
     expect(api.waitCalls).toHaveLength(0);
     expect(api.claimCalls).toHaveLength(0);
+  });
+
+  test("the answer carries the 1 MiB SHARED stdout+stderr budget (T15)", async () => {
+    const budget = SUDO_REQUEST_LIMITS.maxOutputBytes; // 1 MiB, the grant's cap
+    const bigStdout = "o".repeat(budget); // exactly the budget on stdout alone
+    const bigStderr = "e".repeat(budget);
+    const { tool } = harness({
+      exec: {
+        stdout: bigStdout,
+        stderr: bigStderr,
+        stdoutBytes: budget,
+        stderrBytes: budget,
+      },
+    });
+
+    const answer = (await tool.execute(VALID_INPUT)) as {
+      stdout: string;
+      stderr: string;
+      stdoutTruncated: boolean;
+      stderrTruncated: boolean;
+    };
+    // stdout keeps the whole budget; stderr gets nothing but is honestly
+    // flagged — the two streams compete for ONE pool, not 1 MiB each.
+    expect(Buffer.byteLength(answer.stdout, "utf8")).toBe(budget);
+    expect(answer.stdoutTruncated).toBe(false);
+    expect(answer.stderr).toBe("");
+    expect(answer.stderrTruncated).toBe(true);
+    expect(
+      Buffer.byteLength(answer.stdout, "utf8") + Buffer.byteLength(answer.stderr, "utf8"),
+    ).toBe(budget);
+  });
+
+  test("the shared budget splits between the streams and flags the cut (T15)", async () => {
+    const budget = SUDO_REQUEST_LIMITS.maxOutputBytes;
+    const half = budget / 2;
+    const { tool } = harness({
+      exec: {
+        stdout: "o".repeat(half + 100),
+        stderr: "e".repeat(half + 100),
+        stdoutBytes: half + 100,
+        stderrBytes: half + 100,
+      },
+    });
+
+    const answer = (await tool.execute(VALID_INPUT)) as {
+      stdout: string;
+      stderr: string;
+      stdoutTruncated: boolean;
+      stderrTruncated: boolean;
+    };
+    // stdout is under the budget alone, so it survives whole; stderr is cut to
+    // the remaining half.
+    expect(answer.stdout).toBe("o".repeat(half + 100));
+    expect(answer.stdoutTruncated).toBe(false);
+    expect(Buffer.byteLength(answer.stderr, "utf8")).toBe(budget - (half + 100));
+    expect(answer.stderrTruncated).toBe(true);
+  });
+
+  test("an answer within the shared budget passes through untouched", async () => {
+    const { tool } = harness({
+      exec: { stdout: "small out", stderr: "small err", stdoutBytes: 9, stderrBytes: 9 },
+    });
+    const answer = (await tool.execute(VALID_INPUT)) as {
+      stdout: string;
+      stderr: string;
+      stdoutTruncated: boolean;
+      stderrTruncated: boolean;
+    };
+    expect(answer.stdout).toBe("small out");
+    expect(answer.stderr).toBe("small err");
+    expect(answer.stdoutTruncated).toBe(false);
+    expect(answer.stderrTruncated).toBe(false);
   });
 
   test("sudo_enabled=false refuses locally without touching the executor", async () => {

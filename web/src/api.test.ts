@@ -4,13 +4,16 @@ import {
   ApiError,
   buildExclave,
   fetchHealth,
+  listSourceKinds,
+  listSources,
   listSudoRequests,
+  MalformedReply,
   probeSession,
   revokeExclaveSudo,
   UNAUTHORIZED_EVENT,
   updateExclaveSudo,
 } from "./api";
-import type { SudoRequestRecord } from "./shared/types";
+import type { SourceSummary, SudoRequestRecord } from "./shared/types";
 
 const realFetch = globalThis.fetch;
 
@@ -176,5 +179,29 @@ describe("sudo endpoints", () => {
     expect(result.requests).toEqual([row]);
     expect(result.nextBefore).toBeNull();
     expect(calls[0]?.url).toBe("/api/sudo/requests?limit=200");
+  });
+});
+
+describe("sources endpoints", () => {
+  test("listSources returns the envelope's array", async () => {
+    const rows = [{ id: "s_1", name: "vault" }] as unknown as SourceSummary[];
+    mockFetch(() => Response.json({ sources: rows }));
+    await expect(listSources()).resolves.toEqual(rows);
+  });
+
+  test("listSources throws MalformedReply on a garbage envelope instead of returning []", async () => {
+    for (const body of [{}, { sources: "nope" }, { sources: null }, null, 42]) {
+      mockFetch(() => Response.json(body));
+      await expect(listSources()).rejects.toBeInstanceOf(MalformedReply);
+    }
+  });
+
+  test("listSourceKinds throws MalformedReply on a garbage envelope, accepts an empty array", async () => {
+    mockFetch(() => Response.json({ kinds: 42 }));
+    await expect(listSourceKinds()).rejects.toBeInstanceOf(MalformedReply);
+    mockFetch(() => Response.json({}));
+    await expect(listSourceKinds()).rejects.toBeInstanceOf(MalformedReply);
+    mockFetch(() => Response.json({ kinds: [] }));
+    await expect(listSourceKinds()).resolves.toEqual([]);
   });
 });

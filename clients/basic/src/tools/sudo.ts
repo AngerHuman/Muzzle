@@ -151,6 +151,56 @@ function messageOnly(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * The shared stdout+stderr output budget of one sudo_exec answer (T15): the
+ * same `SUDO_REQUEST_LIMITS.maxOutputBytes` (1 MiB) the Hub mints into every
+ * grant and `muzzle-execd` enforces as ONE pool across both streams (its
+ * readCapped budget). The client copies that shared-budget behavior, so the
+ * agent never receives more than 1 MiB combined even from an executor that
+ * would cap each stream separately.
+ */
+const SHARED_OUTPUT_BUDGET_BYTES = SUDO_REQUEST_LIMITS.maxOutputBytes;
+
+/** Utf8-safe prefix of `text` within `maxBytes` (same rule as tools/inject.ts). */
+function truncateUtf8(text: string, maxBytes: number): string {
+  const buffer = Buffer.from(text, "utf8");
+  if (buffer.length <= maxBytes) return text;
+  return buffer.subarray(0, maxBytes).toString("utf8");
+}
+
+interface CappedAnswer {
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+}
+
+/**
+ * Applies the shared budget to an executor result: stdout keeps its prefix
+ * first, stderr gets whatever budget remains, and the truncated flags honestly
+ * report the client-side cut on top of the executor's own flags.
+ */
+function capSharedOutput(result: ExecdExecResult): CappedAnswer {
+  const stdoutBytes = Buffer.byteLength(result.stdout, "utf8");
+  const stderrBytes = Buffer.byteLength(result.stderr, "utf8");
+  if (stdoutBytes + stderrBytes <= SHARED_OUTPUT_BUDGET_BYTES) {
+    return {
+      stdout: result.stdout,
+      stderr: result.stderr,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    };
+  }
+  const stdoutKeep = Math.min(stdoutBytes, SHARED_OUTPUT_BUDGET_BYTES);
+  const stderrKeep = Math.max(0, SHARED_OUTPUT_BUDGET_BYTES - stdoutKeep);
+  return {
+    stdout: truncateUtf8(result.stdout, stdoutKeep),
+    stderr: truncateUtf8(result.stderr, stderrKeep),
+    stdoutTruncated: stdoutKeep < stdoutBytes,
+    stderrTruncated: stderrKeep < stderrBytes,
+  };
+}
+
 function badRequest(message: string): Error {
   return new Error(`muzzle: bad_request: ${message}`);
 }
@@ -193,7 +243,7 @@ export class SudoExecTool extends Tool {
     "The Hub decides: the request is audited and may be denied or held for human approval. " +
     "No shell — args go to the process directly, so pipes/;/$VAR do not expand. " +
     "Explain why in `reason` (it is audited). " +
-    "Output is capped at 1 MiB per stream. " +
+    "Output is capped at 1 MiB shared across stdout and stderr. " +
     "When approval is required the tool waits briefly for a decision; if none arrives it " +
     "returns a structured waiting_human result with the operationId — poll wait_for_operation " +
     "with it to claim the grant and run the command once approved.";
@@ -579,14 +629,17 @@ export class SudoExecTool extends Tool {
       outputSha256: result.outputSha256,
     });
 
+    // The agent-facing answer carries the SHARED 1 MiB budget (T15): stdout
+    // and stderr compete for one pool, exactly like the executor's own budget.
+    const capped = capSharedOutput(result);
     return {
       exitCode: result.exitCode,
       signal: result.signal,
       durationMs: result.durationMs,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      stdoutTruncated: result.stdoutTruncated,
-      stderrTruncated: result.stderrTruncated,
+      stdout: capped.stdout,
+      stderr: capped.stderr,
+      stdoutTruncated: result.stdoutTruncated || capped.stdoutTruncated,
+      stderrTruncated: result.stderrTruncated || capped.stderrTruncated,
     };
   }
 

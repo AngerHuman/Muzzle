@@ -696,6 +696,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   // teardown paths (close, supersede, evict, shutdown) — exactly once each.
   hub.setSessionEndHandler((exclaveId, sessionId, reason) => {
     recorder.notifySessionEnd(exclaveId, sessionId, reason);
+    // T15: the ops handler drops the ended peer's rate windows, so a
+    // disconnected exclave leaves no per-connection table entries behind.
+    ops.onSessionEnd?.(exclaveId);
   });
 
   // The welcome must not advertise more than the wire carries: the `Op`

@@ -141,7 +141,7 @@ describe("OpenSessionDto", () => {
     for (const extra of [
       { ingressHost: "navigator.example" },
       { ingressPort: 9444 },
-      { ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="] },
+      { ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="] },
       { allowedPorts: [443] },
     ]) {
       const r = OpenSessionDto.validate({ ...validBody, ...extra });

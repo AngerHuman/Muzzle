@@ -25,7 +25,7 @@ const VALID_GRANT = {
   hubBootId: "123e4567-e89b-42d3-a456-426614174000",
   ingressHost: "127.0.0.1",
   ingressPort: 19444,
-  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+  ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG="],
   allowedPorts: [443],
 };
 
@@ -65,7 +65,7 @@ describe("e2e grant-file parser (shared production grant DTO, F04/F27)", () => {
       { ...VALID_GRANT, ingressPort: "19444" },
       { ...VALID_GRANT, ingressSpkiPins: [] },
       { ...VALID_GRANT, ingressSpkiPins: ["not-a-pin"] },
-      { ...VALID_GRANT, ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=" },
+      { ...VALID_GRANT, ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=" },
       { ...VALID_GRANT, allowedPorts: [] },
       { ...VALID_GRANT, allowedPorts: [80] },
       { ...VALID_GRANT, allowedPorts: [443, 80] },

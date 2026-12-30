@@ -22,7 +22,11 @@
  *   WHATWG URL parsing would silently strip those, hiding malformed input
  *   instead of rejecting it.
  * - SPKI_PIN_RE is the RFC 7469 `sha256/<base64>` pin shape the Hub enforces
- *   at startup and the exclave client enforces on grant receipt.
+ *   at startup and the exclave client enforces on grant receipt — CANONICAL
+ *   only: the base64 of exactly 32 bytes (a sha256 digest), i.e. 43 base64
+ *   chars plus one `=` pad (44 total). A short or over-padded pin would
+ *   otherwise match a digest that cannot exist, so non-canonical pins are
+ *   rejected rather than compared.
  * - BASE64URL_RE is the strict base64url alphabet: `Buffer.from(..., "base64url")`
  *   silently drops anything else, so the shape is checked before decoding.
  */
@@ -47,8 +51,13 @@ export const NAVIGATE_URL_RE =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
   /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s\x00-\x1f\x7f]*)?$/;
 
-/** RFC 7469 SPKI pin: `sha256/<base64>`. */
-export const SPKI_PIN_RE = /^sha256\/[A-Za-z0-9+/]+={0,2}$/;
+/**
+ * RFC 7469 SPKI pin: `sha256/<base64>` of EXACTLY 32 bytes (a sha256 digest) —
+ * 43 base64 chars plus one `=` pad, 44 total. Canonical only: `sha256/AAAA`,
+ * an unpadded 43-char body or a doubly-padded body all describe a digest length
+ * that cannot exist, so they are rejected instead of silently compared.
+ */
+export const SPKI_PIN_RE = /^sha256\/[A-Za-z0-9+/]{43}=$/;
 
 /** Strict base64url alphabet (no padding): what `Buffer.from(..., "base64url")` accepts losslessly. */
 export const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;

@@ -42,7 +42,7 @@ const NAVIGATOR_TOKEN = "test-navigator-token";
 const SECRET_PASSWORD = "s3cret-poc-password";
 const INGRESS_HOST = "navigator.test";
 const INGRESS_PORT = 9444;
-const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw=="];
+const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cyE="];
 
 /** The fake navigator's default snapshot body (browser-helpers.ts) and its UTF-8 byte length. */
 const FAKE_SNAPSHOT_TEXT = '- heading "Fake"\n- textbox "user" [ref=e1]';
