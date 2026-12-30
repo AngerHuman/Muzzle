@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.10.7](https://github.com/AngerHuman/Muzzle/compare/v0.10.6...v0.10.7) (2026-12-30)
+
+
+### Bug Fixes
+
+* **execd:** separate systemd-run wrapper failures and fix sudo waiter truth ([f3ef1ac](https://github.com/AngerHuman/Muzzle/commit/f3ef1ac2495798de7bae6525e02e895dc7578a83))
+* **server:** 0.10.7 policy epoch, outbound/Vaultwarden, ops truth and sudo waiter ([a062421](https://github.com/AngerHuman/Muzzle/commit/a06242164801da71b2f95764f5311a69d409ff22))
+* **server:** add policy epoch, post-await revalidation and revocation coordinator ([0514c2c](https://github.com/AngerHuman/Muzzle/commit/0514c2cdd89828dd669e3b6736b22a934cb81008))
+* **server:** harden outbound HTTP, Vaultwarden KDF and source validation ([ee1612c](https://github.com/AngerHuman/Muzzle/commit/ee1612c796b897f08c08d3f0b44f5efe072a5c2c))
+* **server:** surface operations materialization failures truthfully ([2345600](https://github.com/AngerHuman/Muzzle/commit/234560012d104c7799f54925337970d061e45551))
+
 ## [0.10.6](https://github.com/AngerHuman/Muzzle/compare/v0.10.5...v0.10.6) (2026-12-30)
 
 
