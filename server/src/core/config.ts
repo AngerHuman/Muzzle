@@ -305,6 +305,18 @@ export interface ServerConfig {
    * never echoed into logs or error messages.
    */
   secretKeyRing: SecretKeyRing | null;
+  /**
+   * 0.10.9 T25: explicit opt-out for running the Hub as root (uid 0). Default
+   * false. The container image drops to the non-root `bun` user in its
+   * entrypoint, and a production Hub that still runs as uid 0 REFUSES to
+   * start (root reads through every 0600/0700 mode the data layer enforces,
+   * so the file-permission posture is meaningless under root). The knob
+   * exists only for a disposable dev container that cannot drop privileges;
+   * it is never valid in a production deployment.
+   *
+   * Env: MUZZLE_ALLOW_ROOT ("1"), DTO-parsed like the other "0"/"1" flags.
+   */
+  allowRoot: boolean;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -748,6 +760,75 @@ function flagEnv(raw: string | undefined): boolean {
   return result.ok && result.value.value === "1";
 }
 
+/** Whether the given env reads as production (`NODE_ENV=production`). */
+export function isProductionEnv(env: Record<string, string | undefined>): boolean {
+  return (env.NODE_ENV ?? "development") === "production";
+}
+
+// --- 0.10.9 T25: uid-0 startup gate -------------------------------------------
+//
+// The Hub's whole data-permission posture (0700 directories, 0600 files — see
+// core/db.ts) is owner-only, so it protects nothing while the process runs as
+// root: uid 0 reads through every mode bit. The container image therefore
+// drops to the non-root `bun` user in its entrypoint (server/docker-
+// entrypoint.sh), and the gate below refuses a production Hub that still
+// runs as uid 0 — before any listener binds. Dev/test modes never refuse (a
+// root-run test container keeps working); they get the loud warning instead.
+// The policy matrix mirrors @muzzle/protocol/insecure-knobs:
+//
+// | runtime mode                           | uid 0, no opt-out | uid 0 + MUZZLE_ALLOW_ROOT=1 |
+// |----------------------------------------|-------------------|-----------------------------|
+// | local dev (NODE_ENV unset/development) | warned             | warned                      |
+// | unit tests (NODE_ENV=test)             | warned             | warned                      |
+// | production (NODE_ENV=production)       | REFUSED at startup  | warned (explicit opt-out)  |
+
+export interface RootRuntimeGateInput {
+  /**
+   * Effective uid of the Hub process; null on platforms without
+   * `process.getuid` (Windows) — the gate cannot fire there.
+   */
+  uid: number | null;
+  /** Whether the runtime is production (NODE_ENV=production). */
+  production: boolean;
+  /** Whether the explicit MUZZLE_ALLOW_ROOT opt-out is set. */
+  allowRoot: boolean;
+}
+
+/**
+ * The startup-blocking refusal when the Hub runs as root in production
+ * without the explicit opt-out, else null. Fail-closed: only the explicit
+ * MUZZLE_ALLOW_ROOT=1 opt-out lifts the production refusal, and it is meant
+ * for a disposable dev container only — never a production deployment.
+ */
+export function rootRuntimeRefusal(input: RootRuntimeGateInput): string | null {
+  if (input.uid !== 0 || !input.production || input.allowRoot) return null;
+  return (
+    "[muzzle-server] refusing to start as root (uid 0) with NODE_ENV=production: " +
+    "root reads through every 0600/0700 permission the data layer enforces, so the " +
+    "database, artifacts and key material are exposed to any local user. Run the Hub " +
+    "as a non-root user (the Docker image drops to the `bun` user in its entrypoint; " +
+    "see docs/ops/docker-deployment.md). For a disposable dev container only, set " +
+    "MUZZLE_ALLOW_ROOT=1 to opt out."
+  );
+}
+
+/**
+ * The loud warning for a uid-0 run outside the refusal case (dev/test modes,
+ * or production with the explicit MUZZLE_ALLOW_ROOT opt-out), else null.
+ */
+export function rootRuntimeWarning(input: RootRuntimeGateInput): string | null {
+  if (input.uid !== 0) return null;
+  // The refusal message already covers the production-without-opt-out case.
+  if (input.production && !input.allowRoot) return null;
+  return (
+    "[muzzle-server] WARNING: the Hub is running as root (uid 0). Root reads through " +
+    "every 0600/0700 permission the data layer enforces, so the database, artifacts " +
+    "and key material are exposed to any local user. Run as a non-root user (the " +
+    "Docker image drops to the `bun` user in its entrypoint; see " +
+    "docs/ops/docker-deployment.md)."
+  );
+}
+
 /**
  * Reads the current env name, falling back to the pre-exclave one for a
  * deprecation window. The fallback warns instead of failing so an upgraded
@@ -790,7 +871,7 @@ function resolvePassword(
   // on a developer laptop or shared network is an open admin console. Without
   // the opt-in a random password is generated and printed once on an
   // interactive terminal (see the startup banner in index.ts).
-  if ((env.NODE_ENV ?? "development") !== "production" && boolEnv(env.MUZZLE_ALLOW_DEMO_PASSWORD)) {
+  if (!isProductionEnv(env) && boolEnv(env.MUZZLE_ALLOW_DEMO_PASSWORD)) {
     return { password: "muzzle", passwordSource: "demo" };
   }
 
@@ -918,7 +999,7 @@ export function loadConfig(
     overrides.exclaveCertAlg ??
     certAlgEnv("MUZZLE_EXCLAVE_CERT_ALG", env.MUZZLE_EXCLAVE_CERT_ALG, DEFAULT_CERT_ALG);
   const { password, passwordSource } = resolvePassword(env, overrides);
-  const isProd = (env.NODE_ENV ?? "development") === "production";
+  const isProd = isProductionEnv(env);
   // Resolved insecure-knob values, hoisted so the production gate below can
   // see them — the gate runs on the RESOLVED value (override or env).
   const browserAllowInsecureNavigator =
@@ -1199,5 +1280,8 @@ export function loadConfig(
     // 0.10.9 T23: an explicit override wins verbatim, like every other knob.
     secretKeyRing:
       overrides.secretKeyRing !== undefined ? overrides.secretKeyRing : masterKeyRingEnv(env),
+    // 0.10.9 T25: the uid-0 opt-out. "0"/"1" flag DTO (flagEnv); absent, blank
+    // or junk reads as unset — the gate fails closed, never open.
+    allowRoot: overrides.allowRoot ?? flagEnv(env.MUZZLE_ALLOW_ROOT),
   };
 }

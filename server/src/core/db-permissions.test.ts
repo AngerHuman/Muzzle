@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase, safeWriteFile } from "./db";
+import { assertPrivateArtifactDir, openDatabase, safeWriteFile } from "./db";
 
 /**
  * 0.10.5 security batch (T11): DB/artifact permission hardening. The database
@@ -96,6 +96,32 @@ describe("openDatabase permission hardening", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("assertPrivateArtifactDir (0.10.9 T25)", () => {
+  test("accepts a private (0700) artifact directory", () => {
+    const dir = tempDir();
+    // mkdtemp creates 0700 — the mode ensurePrivateDir uses for the artifact
+    // directory on first build.
+    expect(() => assertPrivateArtifactDir(dir)).not.toThrow();
+  });
+
+  test("skips a directory that does not exist yet (first build creates it 0700)", () => {
+    const dir = join(tempDir(), "not-created-yet");
+    expect(() => assertPrivateArtifactDir(dir)).not.toThrow();
+  });
+
+  test("refuses a group/world-accessible artifact directory and leaves it untouched", () => {
+    // Built artifacts embed the exclave's client private key, so the
+    // directory must be as private as the database directory.
+    const dir = tempDir();
+    chmodSync(dir, 0o755);
+
+    expect(() => assertPrivateArtifactDir(dir)).toThrow(/group\/world-accessible/);
+    expect(() => assertPrivateArtifactDir(dir)).toThrow(/chmod 700/);
+    // Fail-closed: the refusal must not silently chmod behind the operator.
+    expect(modeOf(dir)).toBe(0o755);
   });
 });
 

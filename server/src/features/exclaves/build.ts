@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, statSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 import type { ServerConfig } from "../../core/config";
 import { ensurePrivateDir, safeWriteFile } from "../../core/db";
@@ -187,8 +187,21 @@ export function removeIfPresent(path: string): void {
  * absent: the subprocess gets an explicit allowlist instead of
  * `...process.env`, so a compromised or malicious build script cannot read Hub
  * credentials straight from its environment.
+ *
+ * `BUN_INSTALL_CACHE_DIR` (0.10.9 T25) is a cache PATH, not a credential: it
+ * is forwarded so the image's ENV can redirect the cross-target compile cache
+ * (`bun build --compile --target=...` downloads the target bun runtime into
+ * it) onto the writable data volume instead of the read-only rootfs.
  */
-const BUILD_ENV_ALLOWLIST = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"] as const;
+const BUILD_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "BUN_INSTALL_CACHE_DIR",
+] as const;
 
 /**
  * Builds the environment for the build subprocess: the allowlist picked from
@@ -284,7 +297,18 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
   // values (on a throwaway copy) so failure diagnostics can redact them.
   const secretValues = scrubBuildEnv({ ...process.env }, input.secretEnvNames ?? []);
 
-  const proc = Bun.spawn(["sh", input.config.buildScript], {
+  // 0.10.9 T25: the build runs with the ARTIFACT directory as its working
+  // directory, not the Hub's own cwd. `bun build --compile --target=<cross>`
+  // stages the downloaded target runtime as a temp file in the PROCESS cwd
+  // before moving it into BUN_INSTALL_CACHE_DIR — with the Hub's cwd on a
+  // read-only rootfs (the hardened container) every cross-target build failed
+  // with EROFS. The artifact directory is guaranteed writable (the OUTFILE
+  // is written there) and lives on the same filesystem as the image's
+  // BUN_INSTALL_CACHE_DIR, so the staged download is a rename, not a copy.
+  // The script path is absolutized against the Hub's cwd first, so a relative
+  // MUZZLE_BUILD_SCRIPT keeps resolving exactly like before.
+  const proc = Bun.spawn(["sh", resolve(input.config.buildScript)], {
+    cwd: input.config.artifactDir,
     env,
     stdout: "ignore",
     stderr: "pipe",

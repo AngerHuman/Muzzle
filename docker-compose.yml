@@ -47,12 +47,58 @@ services:
       # limited per exclave and expire after an idle TTL —
       #   MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE: "10"   (default 10)
       #   MUZZLE_BROWSER_PROFILE_TTL_DAYS: "30"           (default 30)
+    # 0.10.9 T25 container hardening (same model as the navigator below;
+    # scripts/check-compose.ts asserts these values in CI against the shared
+    # constants in @muzzle/protocol/vocabulary):
+    # - The image entrypoint starts as root ONLY to chown /app/data on
+    #   existing root-owned bind mounts, then setpriv-drops to the `bun`
+    #   user (uid 1000) with --clear-groups --no-new-privs; the server runs
+    #   with an empty capability set. cap_add below grants the root phase
+    #   exactly the three capabilities it needs on top of cap_drop: ALL.
+    cap_add:
+      - CHOWN # entrypoint root phase: fix up /app/data ownership (migration)
+      - SETUID # entrypoint root phase: setpriv drop to the bun user
+      - SETGID # entrypoint root phase: setpriv drop to the bun group
+    cap_drop:
+      - ALL # everything else is dropped for the container root phase
+    security_opt:
+      - no-new-privileges:true # no setuid/file-capability privilege gain, anywhere
+    read_only: true # rootfs read-only; writable paths are the bind mount + tmpfs below
+    # Resource limits, parameterized like the navigator's. The Hub is a Bun
+    # server, far lighter than the browser; the defaults are sized from the
+    # heaviest Hub workload — concurrent exclave artifact builds (BuildQueue
+    # limit 2; one cross-target `bun build --compile` peaks around 350 MB
+    # RSS) plus the server baseline — with headroom (see HUB_MEM_LIMIT_BYTES
+    # / HUB_PIDS_LIMIT in @muzzle/protocol/vocabulary):
+    # - mem_limit (default 2g): bounds the Hub's memory; a runaway build
+    #   cannot exhaust the host. Override with MUZZLE_HUB_MEM_LIMIT.
+    # - memswap_limit (same value as mem_limit): caps container swap at the
+    #   memory limit, so a heavy spike OOM-kills the Hub cleanly instead of
+    #   thrashing the host disk through swap.
+    # - pids_limit (default 256): bounds process count (server + build +
+    #   provider subprocesses; fork-bomb guard). Override with
+    #   MUZZLE_HUB_PIDS_LIMIT.
+    mem_limit: "${MUZZLE_HUB_MEM_LIMIT:-2g}"
+    memswap_limit: "${MUZZLE_HUB_MEM_LIMIT:-2g}"
+    pids_limit: "${MUZZLE_HUB_PIDS_LIMIT:-256}"
     volumes:
       - ./data:/app/data
       # - ./secrets.json:/app/secrets.json:ro
       # P1-20: CA cert for verifying the navigator's HTTPS control channel.
       # Mount the same directory as the navigator's TLS certs.
       # - ${MUZZLE_NAVIGATOR_TLS_DIR:?set MUZZLE_NAVIGATOR_TLS_DIR}:/run/navigator-tls:ro
+    # Writable runtime paths via tmpfs (container-local, lost on restart;
+    # required because the rootfs is read-only):
+    # - /tmp: temp files of the server, the exclave build subprocess and
+    #   provider CLIs — world-writable (1777), owned by the runtime uid.
+    # - /home/bun: the runtime user's HOME (the image sets HOME=/home/bun) —
+    #   provider CLIs (e.g. the Vaultwarden CLI) write their config/state
+    #   here. The persistent cross-target bun compile cache does NOT live
+    #   here: the image points BUN_INSTALL_CACHE_DIR at /app/data/.bun-cache
+    #   (inside the ./data bind mount) so it survives restarts.
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=1777,size=256m
+      - /home/bun:uid=1000,gid=1000,mode=0700,size=64m
     networks:
       default:
       # Hub side of the internal navigator network (see navigator below).

@@ -13,7 +13,10 @@
  *      navigator mem_limit = 8g (cap 3 x 2 GB + 2 GB headroom),
  *      memswap_limit = mem_limit, shm_size = 1gb, pids_limit = 512;
  *      Hub ports 8081/8443, ingress 9444;
- *      hardening: read_only, cap_drop ALL, no-new-privileges:true.
+ *      hardening: read_only, cap_drop ALL, no-new-privileges:true — asserted
+ *      for BOTH services; the Hub additionally asserts its cap_add root-phase
+ *      set (CHOWN/SETUID/SETGID), its mem/pids limits (HUB_MEM_LIMIT_BYTES /
+ *      HUB_PIDS_LIMIT) and its tmpfs mounts (0.10.9 T25).
  *   2. Root compose with a raised session cap (cap 4 => mem_limit 10g):
  *      verifies the MUZZLE_NAVIGATOR_MEM_LIMIT override path, that the
  *      computed value matches navigatorMemoryBytes(4), and that
@@ -44,6 +47,8 @@ import {
   E2E_EXCLAVE_TCP_PORT,
   E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT,
   formatDockerMemory,
+  HUB_MEM_LIMIT_BYTES,
+  HUB_PIDS_LIMIT,
   navigatorMemoryBytes,
 } from "@muzzle/protocol/vocabulary";
 
@@ -68,6 +73,7 @@ interface ComposeService {
   cap_add?: string[];
   cap_drop?: string[];
   security_opt?: string[];
+  tmpfs?: string[];
 }
 
 interface ComposeConfig {
@@ -261,6 +267,36 @@ function checkDefault(): void {
     nav.security_opt?.includes("no-new-privileges:true"),
     true,
   );
+
+  // 0.10.9 T25: the Hub service carries the same hardening model. Its
+  // entrypoint root phase needs exactly CHOWN/SETUID/SETGID on top of
+  // cap_drop: ALL (data-dir ownership migration + the setpriv drop); the
+  // server itself runs as the bun user with an empty capability set.
+  check("hub read_only", hub.read_only, true);
+  check("hub cap_drop includes ALL", hub.cap_drop?.includes("ALL"), true);
+  check(
+    "hub security_opt includes no-new-privileges:true",
+    hub.security_opt?.includes("no-new-privileges:true"),
+    true,
+  );
+  check("hub cap_add is exactly the entrypoint root-phase set", [...(hub.cap_add ?? [])].sort(), [
+    "CHOWN",
+    "SETGID",
+    "SETUID",
+  ]);
+  check("hub mem_limit (bytes)", parseDockerMemory(hub.mem_limit), HUB_MEM_LIMIT_BYTES);
+  check(
+    "hub memswap_limit equals mem_limit",
+    parseDockerMemory(hub.memswap_limit),
+    parseDockerMemory(hub.mem_limit),
+  );
+  check("hub pids_limit", hub.pids_limit, HUB_PIDS_LIMIT);
+  // The read-only rootfs is compensated by exactly these writable tmpfs
+  // mounts (the ./data bind mount stays writable outside the rootfs).
+  check("hub tmpfs mounts", hub.tmpfs, [
+    "/tmp:uid=1000,gid=1000,mode=1777,size=256m",
+    "/home/bun:uid=1000,gid=1000,mode=0700,size=64m",
+  ]);
 }
 
 // --- scenario 2: raised session cap --------------------------------------------------------------------------------
@@ -346,6 +382,13 @@ function checkE2eOverlay(): void {
   );
   check("navigator shm_size (bytes, e2e)", parseDockerMemory(nav.shm_size), BROWSER_SHM_SIZE_BYTES);
   check("navigator pids_limit (e2e)", nav.pids_limit, BROWSER_PIDS_LIMIT);
+
+  // 0.10.9 T25: the Hub hardening and limits are unchanged by the overlay too
+  // (the overlay only replaces the ./data bind mount and adds env/mounts).
+  check("hub read_only (e2e)", hub.read_only, true);
+  check("hub cap_drop includes ALL (e2e)", hub.cap_drop?.includes("ALL"), true);
+  check("hub mem_limit (bytes, e2e)", parseDockerMemory(hub.mem_limit), HUB_MEM_LIMIT_BYTES);
+  check("hub pids_limit (e2e)", hub.pids_limit, HUB_PIDS_LIMIT);
 
   // The overlay adds the exclave + target services.
   check("exclave service present", "exclave" in config.services, true);

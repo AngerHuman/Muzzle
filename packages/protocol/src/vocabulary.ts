@@ -540,6 +540,31 @@ export function navigatorMemoryBytes(maxSessions: number): number {
   return maxSessions * BROWSER_SESSION_MEMORY_BYTES + BROWSER_RUNTIME_HEADROOM_BYTES;
 }
 
+// --- Hub container limits (0.10.9 T25) -----------------------------------------
+//
+// The Hub is a Bun server, far lighter than the browser: no per-session
+// formula is needed. The defaults below are sized from the measured worst
+// case of the heaviest Hub workload — concurrent exclave artifact builds
+// (BuildQueue limit 2; one cross-target `bun build --compile` peaks at
+// ~350 MB RSS) plus the server baseline — with headroom on top.
+
+/**
+ * Hub container `mem_limit` (and `memswap_limit`): bounds the Hub's memory so
+ * a runaway build or a memory leak cannot exhaust the host. Default 2 GiB:
+ * two concurrent cross-target compiles (~350 MB each) + server baseline +
+ * headroom. Override with MUZZLE_HUB_MEM_LIMIT; if you raise the build
+ * concurrency or expect many large concurrent builds, raise it too — the
+ * kernel OOM-kills the Hub when the limit is hit.
+ */
+export const HUB_MEM_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
+/**
+ * Hub container PID cap: bounds process count (the server plus build and
+ * provider subprocesses; fork-bomb guard). Default 256 — the Hub never
+ * approaches it (a build is one `sh` + one `bun` process). Override with
+ * MUZZLE_HUB_PIDS_LIMIT.
+ */
+export const HUB_PIDS_LIMIT = 256;
+
 /**
  * Formats a byte count as a Docker memory string (e.g. `6g`, `512m`).
  * Uses the largest exact unit (g, then m, then k) so the compose file stays

@@ -1497,6 +1497,29 @@ function assertPrivateDbLocation(path: string): void {
   );
 }
 
+/**
+ * Startup check (0.10.9 T25): the artifact directory carries the same exposure
+ * class as the database directory — every built exclave binary embeds that
+ * exclave's client PRIVATE key (and the mock manifest writes it verbatim), and
+ * the execd download cache lives under it — so a group/world-accessible
+ * artifact directory lets any local user copy out client keys. Same
+ * fail-closed policy as `assertPrivateDbLocation`: refuse with the remediation
+ * named, never silently chmod a directory the Hub does not own. A directory
+ * that does not exist yet is skipped — the first build creates it 0700 via
+ * `ensurePrivateDir`.
+ */
+export function assertPrivateArtifactDir(dir: string): void {
+  if (!existsSync(dir)) return;
+  const mode = statSync(dir).mode & 0o777;
+  if ((mode & 0o077) === 0) return;
+  throw new Error(
+    `[muzzle-server] refusing to start: the artifact directory ${dir} is ` +
+      `group/world-accessible (mode 0${mode.toString(8)}). Built artifacts embed the ` +
+      `exclave's client private key, so the directory must be 0700. ` +
+      `Run: chmod 700 ${dir} — then restart.`,
+  );
+}
+
 /** Forces the DB file and its WAL sidecars to 0600 (they hold database pages). */
 function tightenDbFileModes(path: string): void {
   chmodSync(path, PRIVATE_FILE_MODE);
