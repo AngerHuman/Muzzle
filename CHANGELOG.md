@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## [0.10.5](https://github.com/AngerHuman/Muzzle/compare/v0.10.4...v0.10.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* **ci:** align contract bench and console e2e with 0.10.5 banner and strict-CSRF contracts ([86021bc](https://github.com/AngerHuman/Muzzle/commit/86021bc4add817cbd79b94f8d978e26907a945f2))
+* **ci:** repair control-api lint error and docker smoke env for 0.10.5 startup defaults ([4965948](https://github.com/AngerHuman/Muzzle/commit/4965948eb2f92b18e9b09b5791794db718a4eddf))
+* **client:** make self-update staging and recovery crash-safe ([207e9c7](https://github.com/AngerHuman/Muzzle/commit/207e9c78dc362e2a56f96a9bfba08e65a88ad2ed))
+* **db:** make migrations non-destructive and persist build metadata ([945dc9a](https://github.com/AngerHuman/Muzzle/commit/945dc9ac02fccd04de497ffcf2182eeb6cee2bf6))
+* **hub:** close admin websocket channels on session revocation ([0246db5](https://github.com/AngerHuman/Muzzle/commit/0246db57fb14134a15e82a27e1474687644aa2c8))
+* **navigator:** harden static paths, uninstall and egress identity opt-in ([0838c6e](https://github.com/AngerHuman/Muzzle/commit/0838c6ece3f1e6aea4ccf140fac0dba77375456b))
+* **security:** 0.10.5 edge, auth, migrations, updater hardening ([7ad4e7c](https://github.com/AngerHuman/Muzzle/commit/7ad4e7c345c0c674c6fc68d461b7a37cf52c5f1d))
+* **security:** harden DB/artifact permissions and build environment ([32e661b](https://github.com/AngerHuman/Muzzle/commit/32e661be78fc8bc9ddf8c004921d4eaa21ad0e31))
+* **server:** add unified HTTP edge pipeline and strict cookie auth guards ([0ce5a71](https://github.com/AngerHuman/Muzzle/commit/0ce5a71f0b1863bfc17393a9b98ef6d5bcde21cf))
+* **server:** separate and bound rate limit domains ([2d1aee8](https://github.com/AngerHuman/Muzzle/commit/2d1aee8efc3568d57515b8ae79e02a52b05047ee))
+* **server:** stamp x-request-id on raw responses and document 0.10.5 upgrade notes ([cb15a29](https://github.com/AngerHuman/Muzzle/commit/cb15a29aac09cc6098030b306748ce6316a4e5bf))
+
 ## [0.10.4](https://github.com/AngerHuman/Muzzle/compare/v0.10.3...v0.10.4) (2026-12-30)
 
 
