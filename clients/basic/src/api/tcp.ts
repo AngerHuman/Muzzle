@@ -208,7 +208,11 @@ export class TcpApi extends Api implements UpdateTransport {
     });
   }
 
-  async get(key: string, field?: string): Promise<string | WaitingHumanResult> {
+  async get(
+    key: string,
+    field?: string,
+    signal?: AbortSignal,
+  ): Promise<string | WaitingHumanResult> {
     if (field !== undefined) assertValidField(field);
     // An old server ignores the unknown `field` param and answers as if the
     // secret were a text secret; only new servers honour it on typed secrets.
@@ -219,6 +223,7 @@ export class TcpApi extends Api implements UpdateTransport {
     // approval row.
     const result = await this.transport.request("secrets.get", params, {
       idempotencyKey: freshIdempotencyKey("get"),
+      signal,
     });
     // Approval-gated secret (require_approval = 1): the value is revealed
     // only at operations.claim; the waiting_human branch rides back verbatim.
@@ -227,11 +232,11 @@ export class TcpApi extends Api implements UpdateTransport {
     return readValue(result, "secrets.get");
   }
 
-  async list(paging?: SecretListPaging): Promise<SecretSummaryList> {
+  async list(paging?: SecretListPaging, signal?: AbortSignal): Promise<SecretSummaryList> {
     const params: Record<string, unknown> = {};
     if (paging?.limit !== undefined) params.limit = paging.limit;
     if (paging?.offset !== undefined) params.offset = paging.offset;
-    const result = await this.transport.request("secrets.list", params);
+    const result = await this.transport.request("secrets.list", params, { signal });
     const secrets = result.secrets;
     if (!Array.isArray(secrets)) {
       throw new Error("muzzle: secrets.list returned a malformed result");
@@ -249,12 +254,14 @@ export class TcpApi extends Api implements UpdateTransport {
     env: Record<string, string>,
     command: string,
     args?: string[],
+    signal?: AbortSignal,
   ): Promise<InjectResult | WaitingHumanResult> {
     const params: Record<string, unknown> = { key, env, command };
     if (args !== undefined) params.args = args;
     // 0.10.0 PR 2: fresh per-call idempotencyKey, same contract as secrets.get.
     const result = await this.transport.request("secrets.inject", params, {
       idempotencyKey: freshIdempotencyKey("inject"),
+      signal,
     });
     const waiting = parseWaitingHumanResult(result, "secrets.inject");
     if (waiting !== null) return waiting;
@@ -307,10 +314,12 @@ export class TcpApi extends Api implements UpdateTransport {
     if (identity?.locale !== undefined) opParams.egressLocale = identity.locale;
     if (identity?.timezone !== undefined) opParams.egressTimezone = identity.timezone;
     // F05: the per-method matrix deadline (180 s for browser.open) applies.
-    const result = await this.transport.request("browser.open", opParams);
+    // T21: the caller signal covers the FULL open wait — the op round-trip
+    // here (OP_CANCEL on capable Hubs) and the egress ready wait below.
+    const result = await this.transport.request("browser.open", opParams, { signal });
     // The egress half — grant validation, fail-closed tunnel startup and the
     // grant-secrecy boundary — lives in the coordinator.
-    const openResult = await this.egress.open(result, this.config.exclaveId);
+    const openResult = await this.egress.open(result, this.config.exclaveId, signal);
     // 0.9.18: the fallback notice rides the MCP-facing result only when no
     // identity was attached AND the session did not restore a profile with
     // its own frozen identity.
@@ -337,19 +346,24 @@ export class TcpApi extends Api implements UpdateTransport {
       snapshotMode?: BrowserSnapshotMode;
       includeScreenshot?: boolean;
     } = {},
+    signal?: AbortSignal,
   ): Promise<BrowserNavigateResult> {
-    const result = await this.transport.request("browser.navigate", {
-      sessionId,
-      url,
-      ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
-      ...(options.includeSnapshot !== undefined
-        ? { includeSnapshot: options.includeSnapshot }
-        : {}),
-      ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
-      ...(options.includeScreenshot !== undefined
-        ? { includeScreenshot: options.includeScreenshot }
-        : {}),
-    });
+    const result = await this.transport.request(
+      "browser.navigate",
+      {
+        sessionId,
+        url,
+        ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+        ...(options.includeSnapshot !== undefined
+          ? { includeSnapshot: options.includeSnapshot }
+          : {}),
+        ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+        ...(options.includeScreenshot !== undefined
+          ? { includeScreenshot: options.includeScreenshot }
+          : {}),
+      },
+      { signal },
+    );
     const parsed = readBrowserNavigateResult(result);
     // Navigator file download support: cache the metadata-only descriptor so
     // a later browser.download_save can fetch the bytes without a re-list.
@@ -370,18 +384,23 @@ export class TcpApi extends Api implements UpdateTransport {
   async browserReload(
     sessionId: string,
     options: BrowserReloadParams = {},
+    signal?: AbortSignal,
   ): Promise<BrowserNavigateResult> {
-    const result = await this.transport.request("browser.reload", {
-      sessionId,
-      ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
-      ...(options.includeSnapshot !== undefined
-        ? { includeSnapshot: options.includeSnapshot }
-        : {}),
-      ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
-      ...(options.includeScreenshot !== undefined
-        ? { includeScreenshot: options.includeScreenshot }
-        : {}),
-    });
+    const result = await this.transport.request(
+      "browser.reload",
+      {
+        sessionId,
+        ...(options.waitUntil !== undefined ? { waitUntil: options.waitUntil } : {}),
+        ...(options.includeSnapshot !== undefined
+          ? { includeSnapshot: options.includeSnapshot }
+          : {}),
+        ...(options.snapshotMode !== undefined ? { snapshotMode: options.snapshotMode } : {}),
+        ...(options.includeScreenshot !== undefined
+          ? { includeScreenshot: options.includeScreenshot }
+          : {}),
+      },
+      { signal },
+    );
     const parsed = readBrowserReloadResult(result);
     // Navigator file download support: same descriptor caching as navigate.
     if (parsed.download !== undefined) {
@@ -393,17 +412,26 @@ export class TcpApi extends Api implements UpdateTransport {
   async browserSnapshot(
     sessionId: string,
     options: BrowserSnapshotOptions = {},
+    signal?: AbortSignal,
   ): Promise<BrowserSnapshotResult> {
-    const result = await this.transport.request("browser.snapshot", {
-      sessionId,
-      // 0.9.2: optional compaction fields; absent keeps the "full" capture.
-      ...(options.mode !== undefined ? { mode: options.mode } : {}),
-      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
-    });
+    const result = await this.transport.request(
+      "browser.snapshot",
+      {
+        sessionId,
+        // 0.9.2: optional compaction fields; absent keeps the "full" capture.
+        ...(options.mode !== undefined ? { mode: options.mode } : {}),
+        ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      },
+      { signal },
+    );
     return readBrowserSnapshotResult(result);
   }
 
-  async browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult> {
+  async browserAct(
+    sessionId: string,
+    params: BrowserActParams,
+    signal?: AbortSignal,
+  ): Promise<BrowserActResult> {
     const opParams: Record<string, unknown> = { sessionId };
     if (params.action !== undefined) opParams.action = params.action;
     if (params.ref !== undefined) opParams.ref = params.ref;
@@ -423,7 +451,7 @@ export class TcpApi extends Api implements UpdateTransport {
     // 0.9.3: opt-in inline screenshot rides the same op.
     if (params.includeScreenshot !== undefined)
       opParams.includeScreenshot = params.includeScreenshot;
-    const result = await this.transport.request("browser.act", opParams);
+    const result = await this.transport.request("browser.act", opParams, { signal });
     const parsed = readBrowserActResult(result);
     // Navigator file download support: same descriptor caching as navigate.
     if (parsed.download !== undefined) {
@@ -437,6 +465,7 @@ export class TcpApi extends Api implements UpdateTransport {
     secretKey: string,
     ref?: string,
     field?: string,
+    signal?: AbortSignal,
   ): Promise<BrowserFillSecretResult> {
     const params: Record<string, unknown> = { sessionId, secretKey };
     if (ref !== undefined) params.ref = ref;
@@ -447,14 +476,18 @@ export class TcpApi extends Api implements UpdateTransport {
     // operation instead of creating a second approval row.
     const result = await this.transport.request("browser.fill_secret", params, {
       idempotencyKey: freshIdempotencyKey("fill"),
+      signal,
     });
     return readBrowserFillSecretResult(result);
   }
 
-  async browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult> {
+  async browserScreenshot(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserScreenshotResult> {
     // Screenshots can approach the ops frame budget; the matrix's
     // browser.screenshot deadline (70 s) covers a large capture.
-    const result = await this.transport.request("browser.screenshot", { sessionId });
+    const result = await this.transport.request("browser.screenshot", { sessionId }, { signal });
     const parsed = readBrowserScreenshotResult(result);
     // Descriptor answer (Hub saw our browser_direct_media_v1 HELLO
     // capability): the raw bytes are fetched over the direct :9444 media path
@@ -462,7 +495,7 @@ export class TcpApi extends Api implements UpdateTransport {
     // base64'd locally for the native MCP image block. No base64 ever rode
     // the ops frame.
     if (parsed.artifact !== undefined) {
-      const bytes = await this.egress.fetchScreenshotArtifact(sessionId, parsed.artifact);
+      const bytes = await this.egress.fetchScreenshotArtifact(sessionId, parsed.artifact, signal);
       return { imageBase64: bytes.toString("base64"), mimeType: parsed.artifact.mimeType };
     }
     return { imageBase64: parsed.imageBase64, mimeType: parsed.mimeType };
@@ -475,8 +508,11 @@ export class TcpApi extends Api implements UpdateTransport {
    * cached locally so a later browser.download_save can fetch the bytes over
    * the direct :9444 media path without a re-list.
    */
-  async browserDownloads(sessionId: string): Promise<DownloadArtifactDescriptor[]> {
-    return this.egress.downloads(sessionId);
+  async browserDownloads(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<DownloadArtifactDescriptor[]> {
+    return this.egress.downloads(sessionId, signal);
   }
 
   /**
@@ -486,25 +522,28 @@ export class TcpApi extends Api implements UpdateTransport {
    * verified, per-MIME 20 MiB cap enforced inside fetchArtifact) and write
    * them atomically to the validated absolute destination path.
    */
-  async browserDownloadSave(params: BrowserDownloadSaveParams): Promise<BrowserDownloadSaveResult> {
-    return this.egress.downloadSave(params);
+  async browserDownloadSave(
+    params: BrowserDownloadSaveParams,
+    signal?: AbortSignal,
+  ): Promise<BrowserDownloadSaveResult> {
+    return this.egress.downloadSave(params, signal);
   }
 
-  async browserClose(sessionId: string): Promise<BrowserCloseResult> {
+  async browserClose(sessionId: string, signal?: AbortSignal): Promise<BrowserCloseResult> {
     // The stop-on-sent coordination — the local tunnel stops only once the
     // close op actually left this client — lives in the coordinator.
-    return this.egress.close(sessionId);
+    return this.egress.close(sessionId, signal);
   }
 
-  async browserProfilesList(): Promise<BrowserProfilesListResult> {
+  async browserProfilesList(signal?: AbortSignal): Promise<BrowserProfilesListResult> {
     // A pure Hub-side registry read (no navigator round-trip); the matrix's
     // standard browser-op deadline applies.
-    const result = await this.transport.request("browser.profiles.list", {});
+    const result = await this.transport.request("browser.profiles.list", {}, { signal });
     return readBrowserProfilesListResult(result);
   }
 
-  async browserProfileDelete(profile: string): Promise<{ ok: boolean }> {
-    const result = await this.transport.request("browser.profile.delete", { profile });
+  async browserProfileDelete(profile: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+    const result = await this.transport.request("browser.profile.delete", { profile }, { signal });
     return readBrowserProfileDeleteResult(result);
   }
 
@@ -529,7 +568,11 @@ export class TcpApi extends Api implements UpdateTransport {
     };
   }
 
-  async sudoRequest(params: SudoRequestParams, idempotencyKey: string): Promise<SudoRequestResult> {
+  async sudoRequest(
+    params: SudoRequestParams,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ): Promise<SudoRequestResult> {
     // Fast local refuse: the gate is closed — the live READY flag or a
     // pushed `sudo.state` both count (the override is the gate truth until
     // the next transition). The server validates the strict limits; this is
@@ -557,7 +600,14 @@ export class TcpApi extends Api implements UpdateTransport {
           "binaries and the local MCP",
       );
     }
-    const result = await this.transport.request("sudo.request", { ...params }, { idempotencyKey });
+    const result = await this.transport.request(
+      "sudo.request",
+      { ...params },
+      {
+        idempotencyKey,
+        signal,
+      },
+    );
     return parseSudoRequestResult(result);
   }
 
@@ -573,30 +623,37 @@ export class TcpApi extends Api implements UpdateTransport {
 
   // --- unified operations (0.10.0 PR 1) -------------------------------------
 
-  async operationGet(operationId: string): Promise<OperationsGetResult> {
-    const result = await this.transport.request("operations.get", { operationId });
+  async operationGet(operationId: string, signal?: AbortSignal): Promise<OperationsGetResult> {
+    const result = await this.transport.request("operations.get", { operationId }, { signal });
     return parseOperationSnapshot(result, "operations.get");
   }
 
-  async operationWait(operationId: string, waitMs?: number): Promise<OperationsWaitResult> {
+  async operationWait(
+    operationId: string,
+    waitMs?: number,
+    signal?: AbortSignal,
+  ): Promise<OperationsWaitResult> {
     const params: Record<string, unknown> = { operationId };
     if (waitMs !== undefined) params.waitMs = waitMs;
     // F05: the matrix's operations.wait deadline (30 s client / 25 s Hub)
     // applies; the Hub answers the structured snapshot before its cap fires.
-    const result = await this.transport.request("operations.wait", params);
+    const result = await this.transport.request("operations.wait", params, { signal });
     return parseOperationSnapshot(result, "operations.wait");
   }
 
-  async operationClaim(operationId: string): Promise<OperationClaimResult> {
+  async operationClaim(operationId: string, signal?: AbortSignal): Promise<OperationClaimResult> {
     // NOT retryable: the consume is one-shot (the matrix's 40 s/35 s claim
     // deadline applies). A repeat answers operation_already_consumed and
     // never re-mints or re-reveals the artifact.
-    const result = await this.transport.request("operations.claim", { operationId });
+    const result = await this.transport.request("operations.claim", { operationId }, { signal });
     return parseOperationClaimResult(result);
   }
 
-  async operationCancel(operationId: string): Promise<OperationsCancelResult> {
-    const result = await this.transport.request("operations.cancel", { operationId });
+  async operationCancel(
+    operationId: string,
+    signal?: AbortSignal,
+  ): Promise<OperationsCancelResult> {
+    const result = await this.transport.request("operations.cancel", { operationId }, { signal });
     return parseOperationSnapshot(result, "operations.cancel");
   }
 

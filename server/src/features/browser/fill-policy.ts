@@ -205,9 +205,9 @@ export function preflightBrowserFill(
  * local extraction, or the external reveal through the ProviderRegistry +
  * single-flight. `signal` (0.10.0 PR 3, the secret.browser claim path) is
  * honored at every I/O boundary — the Hub claim deadline aborts the resolve
- * before the provider is touched or before its answer is used. The in-flight
- * provider call itself carries no abort (the provider port has no signal);
- * the abort is honored the moment it returns.
+ * before the provider is touched, mid-flight (T21: the signal rides into the
+ * external reveal core, cancelling the upstream fetch once the last waiter
+ * of a shared call detaches), or before its answer is used.
  *
  * `requestedField` narrows resolution to a single field. When set,
  * only that field is required and validated — a caller asking for "password"
@@ -321,10 +321,17 @@ async function resolveExternalFill(
   // (features/external revealExternalBinding), exactly like the vault read
   // model: single-flight deduped, registry concurrency gated, cache-revision
   // guarded, and validate-before-return over every requested target.
-  const revealed = await revealExternalBinding(registry, providers.flight, binding, targets);
-  // The provider port carries no abort signal, so an in-flight reveal cannot
-  // be cancelled mid-call — but a deadline that fired during it stops here,
-  // before any revealed value is used.
+  // T21: the signal rides into the core, so an aborted fill cancels the
+  // in-flight provider fetch (once the last waiter of a shared call detaches).
+  const revealed = await revealExternalBinding(
+    registry,
+    providers.flight,
+    binding,
+    targets,
+    signal,
+  );
+  // A deadline that fired during the reveal still stops here, before any
+  // revealed value is used.
   if (aborted(signal)) {
     return fail("fill_aborted", "Browser fill was aborted before the secret was resolved.");
   }

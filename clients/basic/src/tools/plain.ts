@@ -99,7 +99,7 @@ export class GetPlainSecretTool extends Tool {
     const { key, field } = validated.value;
     // The Api layer re-validates the field (assertValidField) as defense in
     // depth; the Hub owns the final word on which fields a secret has.
-    const result = await this.api.get(key, field);
+    const result = await this.api.get(key, field, signal);
     if (!isWaitingHumanResult(result)) {
       // Sync fast-path unchanged: the bare value.
       return result;
@@ -121,7 +121,7 @@ export class GetPlainSecretTool extends Tool {
     }
     if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
     if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
-    const claimed = await claimOperationOnce(this.api, result.operationId);
+    const claimed = await claimOperationOnce(this.api, result.operationId, signal);
     if (claimed.outcome === "error") return claimed.result;
     return readSecretPlainClaim(claimed.claim).value;
   }

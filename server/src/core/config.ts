@@ -33,7 +33,7 @@ import {
   Validator,
   type ValidatorClass,
 } from "@muzzle/validator";
-import { OP_RESULT_MAX_BYTES } from "@muzzle/wire";
+import { ERROR_MESSAGE_MAX_BYTES, OP_RESULT_MAX_BYTES } from "@muzzle/wire";
 import { isValidIpOrCidr } from "./http/edge";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS } from "./tls";
 
@@ -88,7 +88,9 @@ export interface ServerConfig {
    * (exclave -> Hub) to `OP_REQUEST_MAX_BYTES` (128 KiB), results (Hub ->
    * exclave) to `OP_RESULT_MAX_BYTES` (256 KiB). Defaults to the result cap so
    * a stock Hub hands the navigator the full 256 KiB result budget; lowering
-   * the knob lowers both directions.
+   * the knob lowers both directions. The knob is floored at the
+   * `ErrorMessage` wire cap (16 KiB, T20): a structured error answer must
+   * always fit the advertised budget.
    */
   opsFrameBytes: number;
   /** In-flight ops advertised to and accepted from one connection. */
@@ -855,7 +857,12 @@ export function loadConfig(
     opsLimit: overrides.opsLimit ?? positiveInt(env.MUZZLE_OPS_LIMIT, 20),
     opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
     opsFrameBytes:
-      overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, OP_RESULT_MAX_BYTES),
+      // T20 lower bound: never below the ErrorMessage wire cap, so a
+      // structured error answer always fits the operator's frame budget.
+      Math.max(
+        overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, OP_RESULT_MAX_BYTES),
+        ERROR_MESSAGE_MAX_BYTES,
+      ),
     opsMaxConcurrent:
       overrides.opsMaxConcurrent ??
       positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, DEFAULT_OPS_MAX_CONCURRENT),

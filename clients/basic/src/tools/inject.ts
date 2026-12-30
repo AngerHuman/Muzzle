@@ -74,6 +74,11 @@ export class InjectInputDto extends Validator implements InjectInput {
 /** Per-stream cap on child output returned to the agent. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const TRUNCATION_MARKER = `\n…[output truncated at ${MAX_OUTPUT_BYTES} bytes]`;
+/**
+ * T21: the grace between SIGTERM and SIGKILL when an aborted spawn refuses
+ * to die. The timer is unref'd — it must never keep the process alive.
+ */
+const ABORT_KILL_GRACE_MS = 2_000;
 
 // --- the pending-continuation map (0.10.0 PR 2) -----------------------------------
 
@@ -189,6 +194,14 @@ export class InjectSecretTool extends Tool {
   readonly continuation: OperationContinuation = {
     kind: "secret.inject",
     beforeClaim: async (ctx) => {
+      // T21: an aborted call fails closed BEFORE the claim — the one-shot
+      // operation is not burned and no op frame is sent.
+      if (ctx.signal?.aborted === true) {
+        throw new OperationContinuationError(
+          "inject_aborted",
+          "muzzle: inject_secret aborted before the claim",
+        );
+      }
       if (!pendingInjectContinuations.has(ctx.operationId)) {
         throw new OperationContinuationError("continuation_lost", CONTINUATION_LOST_MESSAGE);
       }
@@ -202,7 +215,7 @@ export class InjectSecretTool extends Tool {
         throw new OperationContinuationError("continuation_lost", CONTINUATION_LOST_MESSAGE);
       }
       forgetInjectContinuation(ctx.operationId);
-      return await this.spawnWithValues(context, claim.values, claim.sensitiveFields);
+      return await this.spawnWithValues(context, claim.values, claim.sensitiveFields, ctx.signal);
     },
   };
 
@@ -213,7 +226,7 @@ export class InjectSecretTool extends Tool {
     // Presence only: the Hub owns the env-name policy, the field names and the
     // map limit, and nothing is spawned until it answers.
 
-    const result = await this.api.getForInject(key, env, command, args);
+    const result = await this.api.getForInject(key, env, command, args, signal);
     if (isWaitingHumanResult(result)) {
       // Approval-gated secret (0.10.0 PR 2): remember the NON-SECRET
       // continuation context keyed by operationId, then a short abortable
@@ -246,13 +259,14 @@ export class InjectSecretTool extends Tool {
           : operationTerminalResult(waited.snapshot);
       }
       // Ready inside the window: claim and spawn seamlessly.
-      return await this.claimAndSpawn(result.operationId);
+      return await this.claimAndSpawn(result.operationId, signal);
     }
     // Sync fast-path unchanged.
     return await this.spawnWithValues(
       { command, args, ...(cwd !== undefined ? { cwd } : {}), env },
       result.values,
       result.sensitiveFields,
+      signal,
     );
   }
 
@@ -262,7 +276,12 @@ export class InjectSecretTool extends Tool {
    * with `continuation_lost` WITHOUT calling operations.claim (the one-shot
    * operation is not burned).
    */
-  private async claimAndSpawn(operationId: string): Promise<unknown> {
+  private async claimAndSpawn(operationId: string, signal?: AbortSignal): Promise<unknown> {
+    // T21: an aborted call fails closed BEFORE the claim — no op frame is
+    // sent and the one-shot operation is not burned.
+    if (signal?.aborted === true) {
+      throw new Error("muzzle: inject_secret aborted before the claim");
+    }
     const context = pendingInjectContinuations.get(operationId);
     if (context === undefined) {
       return {
@@ -272,7 +291,7 @@ export class InjectSecretTool extends Tool {
         message: CONTINUATION_LOST_MESSAGE,
       };
     }
-    const claimed = await claimOperationOnce(this.api, operationId);
+    const claimed = await claimOperationOnce(this.api, operationId, signal);
     if (claimed.outcome === "error") {
       // The claim failed (review S4): after a ready snapshot the state
       // machine only moves ready -> consumed/terminal, so this operation will
@@ -285,19 +304,29 @@ export class InjectSecretTool extends Tool {
     }
     const claim = readSecretInjectClaim(claimed.claim);
     forgetInjectContinuation(operationId);
-    return await this.spawnWithValues(context, claim.values, claim.sensitiveFields);
+    return await this.spawnWithValues(context, claim.values, claim.sensitiveFields, signal);
   }
 
   /**
    * Spawns the command with the revealed values injected into its environment
    * and redacts the sensitive ones from the output. `context` carries only
    * non-secret spawn params (command/args/cwd and the env field mapping).
+   *
+   * T21 cancellation: a pre-aborted signal never spawns (no child process at
+   * all); an abort during the run SIGTERMs the child's whole process group,
+   * escalates to SIGKILL after a short unref'd grace period, and the call
+   * settles only after the child has exited.
    */
   private async spawnWithValues(
     context: InjectContinuationContext,
     values: Record<string, string>,
     sensitiveFields: string[],
+    signal?: AbortSignal,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    // T21: fail closed before any spawn side effect.
+    if (signal?.aborted === true) {
+      throw new Error("muzzle: inject_secret aborted before spawn");
+    }
     const { command, args, cwd, env } = context;
     const childEnv: Record<string, string> = {};
     if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
@@ -319,29 +348,71 @@ export class InjectSecretTool extends Tool {
       .filter(([field]) => sensitive.has(field))
       .map(([, value]) => value);
 
+    // T21: the child runs in its OWN process group (detached → setsid), so an
+    // abort can signal the WHOLE group — a command that spawned grandchildren
+    // cannot leak them past the cancellation.
     const proc = Bun.spawn([command, ...args], {
       cwd,
       env: childEnv,
       stdout: "pipe",
       stderr: "pipe",
+      detached: true,
     });
 
-    // Read a little past the cap so a secret straddling the 1 MiB boundary is
-    // still fully present when redaction runs (redact-then-truncate).
-    const readLimit =
-      MAX_OUTPUT_BYTES +
-      secretValues.reduce((sum, value) => sum + Buffer.byteLength(value, "utf8"), 0);
-    const [stdout, stderr, exitCode] = await Promise.all([
-      readCapped(proc.stdout, readLimit),
-      readCapped(proc.stderr, readLimit),
-      proc.exited,
-    ]);
-
-    return {
-      exitCode,
-      stdout: this.finalizeOutput(stdout, secretValues),
-      stderr: this.finalizeOutput(stderr, secretValues),
+    // T21: on abort, SIGTERM the whole process group first, then SIGKILL
+    // after the grace period. The negative pid targets the child's process
+    // group; the direct-child kill is the fallback when the group is already
+    // gone (or the platform has no group kill).
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const signalGroup = (sig: "SIGTERM" | "SIGKILL"): void => {
+      try {
+        process.kill(-proc.pid, sig);
+      } catch {
+        try {
+          proc.kill(sig);
+        } catch {
+          // The child already exited; nothing left to signal.
+        }
+      }
     };
+    const onAbort = (): void => {
+      signalGroup("SIGTERM");
+      killTimer = setTimeout(() => signalGroup("SIGKILL"), ABORT_KILL_GRACE_MS);
+      killTimer.unref?.();
+    };
+    if (signal !== undefined) {
+      signal.addEventListener("abort", onAbort, { once: true });
+      // Close the window between the pre-check and the listener.
+      if (signal.aborted) onAbort();
+    }
+
+    try {
+      // Read a little past the cap so a secret straddling the 1 MiB boundary
+      // is still fully present when redaction runs (redact-then-truncate).
+      const readLimit =
+        MAX_OUTPUT_BYTES +
+        secretValues.reduce((sum, value) => sum + Buffer.byteLength(value, "utf8"), 0);
+      const [stdout, stderr, exitCode] = await Promise.all([
+        readCapped(proc.stdout, readLimit),
+        readCapped(proc.stderr, readLimit),
+        proc.exited,
+      ]);
+      // T21: an aborted run settles ONLY after the child exited (the reads
+      // above drain the pipes to EOF) and answers the abort, never the output.
+      // Truthy read, never `=== true`: the pre-spawn check above already
+      // narrowed the readonly `aborted` flag for the rest of the call.
+      if (signal?.aborted) {
+        throw new Error("muzzle: inject_secret aborted");
+      }
+      return {
+        exitCode,
+        stdout: this.finalizeOutput(stdout, secretValues),
+        stderr: this.finalizeOutput(stderr, secretValues),
+      };
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+    }
   }
 
   private finalizeOutput(output: CappedOutput, secrets: readonly string[]): string {

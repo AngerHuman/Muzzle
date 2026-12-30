@@ -232,12 +232,14 @@ export class EgressManager {
 
   /**
    * Fail-closed open gate: resolves true once the first connection reaches
-   * READY (101), false on timeout or stop. browserOpen waits on this before
-   * returning {sessionId} to the agent.
+   * READY (101), false on timeout, abort or stop. browserOpen waits on this
+   * before returning {sessionId} to the agent. `signal` (T21) lets the
+   * caller's cancellation cut the wait short.
    */
-  waitReady(timeoutMs: number): Promise<boolean> {
+  waitReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     if (this.stopped) return Promise.resolve(false);
     if (this.everReady) return Promise.resolve(true);
+    if (signal?.aborted === true) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       let settled = false;
       const finish = (ready: boolean): void => {
@@ -245,11 +247,16 @@ export class EgressManager {
         settled = true;
         this.readyWaiters.delete(finish);
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         resolve(ready);
       };
+      const onAbort = (): void => finish(false);
       const timer = setTimeout(() => finish(false), timeoutMs);
       timer.unref?.();
       this.readyWaiters.add(finish);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      // Close the window between the early check and the listener.
+      if (signal?.aborted === true) finish(false);
     });
   }
 
@@ -263,10 +270,13 @@ export class EgressManager {
    * FetchArtifactErrors that never leak the token or the bytes. A fatal
    * session verdict on the wire (auth / revoked / grant_expired /
    * boot_id_mismatch) stops the pool, exactly like a phase-1 rejection.
+   * `opts.signal` (T21) aborts the dial and the in-flight fetch (a
+   * structured "aborted" FetchArtifactError — never a fatal verdict, so the
+   * pool stays up).
    */
   async fetchArtifact(
     artifact: MediaArtifactDescriptor,
-    opts: { maxBytes?: number; timeoutMs?: number } = {},
+    opts: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<Buffer> {
     if (this.stopped) {
       throw new FetchArtifactError("stopped", 0, "egress manager is stopped");
@@ -294,7 +304,7 @@ export class EgressManager {
   async fetchArtifactRange(
     artifact: MediaArtifactDescriptor,
     range: ArtifactRangeSpec,
-    opts: { maxBytes?: number; timeoutMs?: number } = {},
+    opts: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<FetchArtifactRangeResult> {
     if (this.stopped) {
       throw new FetchArtifactError("stopped", 0, "egress manager is stopped");

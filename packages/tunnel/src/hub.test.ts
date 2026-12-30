@@ -360,6 +360,10 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
       return impl(id, tunnel, op);
     };
   }
+  if (overrides.ops?.onOpCancel !== undefined) {
+    const impl = overrides.ops.onOpCancel;
+    ops.onOpCancel = (id, cancel) => impl(id, cancel);
+  }
 
   const notify: HubNotifyPort = {
     onAdmitted: (id, tunnel, ready, peer) => {
@@ -450,6 +454,51 @@ describe("createHubServer", () => {
 
     await teardown(hub);
     expect(hub.listenerCloseCalls).toBe(1);
+  });
+
+  test("1c. a stalled resolvePeer is bounded and closes the socket (T3)", async () => {
+    const hub = createTestHub({
+      auth: {
+        // Never settles: the bound must fire and reject the socket.
+        resolvePeer: () => new Promise(() => {}),
+      },
+      server: { resolvePeerTimeoutMs: 50 },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.counters.onHello).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.admissionFailedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("1d. a resolvePeer that settles after its bound cannot admit (T3)", async () => {
+    let finish!: (value: { ok: true; exclaveId: string }) => void;
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: () =>
+          new Promise<{ ok: true; exclaveId: string }>((resolve) => {
+            finish = resolve;
+          }),
+      },
+      server: { resolvePeerTimeoutMs: 50 },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    // The late resolution must not create a tunnel or revive the dead socket.
+    finish({ ok: true, exclaveId: "exclave-1" });
+    await sleep(20);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.counters.onHello).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+
+    await teardown(hub);
   });
 
   test("1b. resolvePeer reject sends a BYE with its code", async () => {
@@ -852,6 +901,145 @@ describe("createHubServer", () => {
     await waitFor("the second op starts", () => started === 2);
 
     gates[1]?.();
+    await teardown(hub);
+  });
+
+  test("13b. a duplicate in-flight opId is rejected at receive (T17)", async () => {
+    const gates: Array<() => void> = [];
+    const hub = createTestHub({
+      ops: {
+        onOp: () =>
+          new Promise<void>((resolve) => {
+            gates.push(resolve);
+          }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(7));
+    await waitFor("the first op is dispatched", () => hub.counters.onOp === 1);
+
+    // The same opId while the first is in flight: one structured error, no
+    // second dispatch — two handlers answering one opId would miscorrelate.
+    client.send(makeOp(7));
+    await waitFor("the duplicate error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 7),
+    );
+    expect(hub.counters.onOp).toBe(1);
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 7)).toMatchObject({
+      code: "bad_request",
+      retryable: false,
+    });
+
+    // Once the first op settles, the opId is free again.
+    gates[0]?.();
+    await sleep(20);
+    client.send(makeOp(7));
+    await waitFor("the reused opId dispatches after settle", () => hub.counters.onOp === 2);
+    gates[1]?.();
+
+    await teardown(hub);
+  });
+
+  test("13c. OP_CANCEL dispatches to the ops port; an unwired port ignores it (T21)", async () => {
+    const cancels: number[] = [];
+    const hub = createTestHub({
+      ops: {
+        onOpCancel: (_id, cancel) => {
+          cancels.push(cancel.opId);
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 42 });
+    await waitFor("the cancel is dispatched", () => cancels.length === 1);
+    expect(cancels).toEqual([42]);
+    // The tunnel stays up: a cancel is not a phase violation once ready.
+    expect(client.state).toBe("open");
+
+    await teardown(hub);
+  });
+
+  test("13d. OP_CANCEL with an unwired ops port is ignored, and pre-READY it is a phase violation (T21)", async () => {
+    // Unwired port: the frame is ignored, the tunnel stays up.
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+    client.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 7 });
+    await sleep(20);
+    expect(client.state).toBe("open");
+    await teardown(hub);
+
+    // Pre-READY: a cancel references an op that cannot exist yet.
+    const hub2 = createTestHub();
+    await hub2.server.listen();
+    const conn2 = hub2.accept();
+    const client2 = await clientOf(conn2);
+    client2.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 7 });
+    const info = await client2.closed;
+    expect(info.code).toBe(1002);
+    await teardown(hub2);
+  });
+
+  test("13e. OP_CANCEL splices a still-queued op so it never reaches the handler (T21 follow-up)", async () => {
+    const gates: Array<() => void> = [];
+    let started = 0;
+    const cancels: number[] = [];
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({ ok: true, welcome: makeWelcome({ maxInflight: 1 }) }),
+      },
+      ops: {
+        onOp: () => {
+          started++;
+          return new Promise<void>((resolve) => {
+            gates.push(resolve);
+          });
+        },
+        onOpCancel: (_id, cancel) => {
+          cancels.push(cancel.opId);
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    // Op 1 takes the only inflight slot; op 2 waits in the queue.
+    client.send(makeOp(1));
+    await waitFor("the first op starts", () => started === 1);
+    client.send(makeOp(2));
+    await sleep(20);
+    expect(started).toBe(1);
+
+    // Cancel the QUEUED op: the kernel splices it out (the port has no
+    // invocation to claim yet) and answers it exactly once.
+    client.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 2 });
+    await waitFor("the cancelled answer arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 2),
+    );
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 2)).toMatchObject({
+      code: "cancelled",
+      retryable: false,
+    });
+    expect(cancels).toEqual([2]);
+
+    // The slot opens: op 2 was spliced, so nothing new dispatches.
+    gates[0]?.();
+    await sleep(20);
+    expect(started).toBe(1);
+
+    // The spliced opId is free again immediately.
+    client.send(makeOp(2));
+    await waitFor("the reused opId dispatches", () => started === 2);
+    gates[1]?.();
+
     await teardown(hub);
   });
 
@@ -1485,22 +1673,25 @@ describe("createHubServer", () => {
     await teardown(hub);
   });
 
-  test("36. sendEvent returns null and closes 1011 on an oversize payload", async () => {
+  test("36. sendEvent returns null on an oversize payload and keeps the tunnel alive", async () => {
     const hub = createTestHub();
     await hub.server.listen();
     const conn = hub.accept();
     await handshakeToReady(conn);
 
-    // The `Event` body is capped at 8 KiB: the encode failure is a hub bug
-    // path — the kernel closes the tunnel with 1011 and no eventId goes out.
+    // The `Event` body is capped at 8 KiB: the pre-encode fails here in
+    // sendEvent, so the caller gets null and the kernel never sees an
+    // unencodable frame — a healthy tunnel is NOT hard-closed (1011) over
+    // one oversized event (T20 frame budget).
     const tunnel = hub.server.getTunnel("exclave-1");
     expect(tunnel).toBeDefined();
     expect(
       hub.server.sendEvent("exclave-1", { kind: "nudge", payload: "x".repeat(9 * 1024) }),
     ).toBeNull();
 
-    const info = await tunnel?.closed;
-    expect(info?.code).toBe(1011);
+    // The tunnel stays open and keeps serving: a compact event still goes out.
+    expect(tunnel?.state).toBe("open");
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBe(1);
 
     await teardown(hub);
   });

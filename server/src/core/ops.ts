@@ -268,6 +268,14 @@ function outcomeExtra(extra: OpOutcomeExtra | undefined): { sourceId?: string; a
   };
 }
 
+/**
+ * The audit code recorded when an op's answer frame never left the transport
+ * (T20 honest send contract): the row must not read as a delivered ok/err
+ * when the peer never got the frame. Hub-level code, like `op_timeout` — it
+ * stays out of the vault's `OPS_ERROR_CODES` table.
+ */
+export const OP_SEND_FAILED_ERROR_CODE = "send_failed";
+
 /** Sends an `ok` frame; returns the outcome the hub logs. */
 export function sendOpsOk(
   conn: OpsPeer,
@@ -275,7 +283,11 @@ export function sendOpsOk(
   result: unknown,
   extra?: OpOutcomeExtra,
 ): OpOutcome {
-  conn.send({ type: "ok", opId, result });
+  const delivered = conn.send({ type: "ok", opId, result });
+  // T20: an ok that never left must not be audited as one.
+  if (!delivered) {
+    return { status: "err", errorCode: OP_SEND_FAILED_ERROR_CODE, ...outcomeExtra(extra) };
+  }
   return { status: "ok", errorCode: null, ...outcomeExtra(extra) };
 }
 
@@ -293,7 +305,12 @@ export function sendOpsError(
 ): OpOutcome {
   const frame: Record<string, unknown> = { type: "err", opId, code, message };
   if (details) frame.details = details;
-  conn.send(frame);
+  const delivered = conn.send(frame);
+  // T20: same honest contract as sendOpsOk — an error frame that never left
+  // is recorded as the delivery failure, not as the answer the peer got.
+  if (!delivered) {
+    return { status: "err", errorCode: OP_SEND_FAILED_ERROR_CODE, ...outcomeExtra(extra) };
+  }
   return { status: "err", errorCode: code, ...outcomeExtra(extra) };
 }
 

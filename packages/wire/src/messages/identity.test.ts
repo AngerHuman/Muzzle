@@ -16,6 +16,7 @@ import {
   MESSAGE_ENTRIES,
   MESSAGE_TYPE,
   Op,
+  OpCancel,
   OpResult,
   Ping,
   Pong,
@@ -50,11 +51,12 @@ const TABLE: readonly [new () => BaseWireMessage, MESSAGE_TYPE, number][] = [
   [Renew, MESSAGE_TYPE.RENEW, 0x52],
   [CertNext, MESSAGE_TYPE.CERT_NEXT, 0x53],
   [Bye, MESSAGE_TYPE.BYE, 0x7f],
+  [OpCancel, MESSAGE_TYPE.OP_CANCEL, 0x81],
 ];
 
 describe("message identity", () => {
   test("every message class carries exactly its assigned type byte", () => {
-    expect(TABLE.length).toBe(18);
+    expect(TABLE.length).toBe(19);
     for (const [DtoClass, member, byte] of TABLE) {
       // The instance discriminant is the contract: the codec dispatches on it
       // and the decorator records it, so an instance must carry the byte.
@@ -66,11 +68,11 @@ describe("message identity", () => {
     }
   });
 
-  test("all 18 type bytes are unique", () => {
+  test("all 19 type bytes are unique", () => {
     const bytes = TABLE.map(([, , byte]) => byte);
-    expect(new Set(bytes).size).toBe(18);
+    expect(new Set(bytes).size).toBe(19);
     // No two classes share an enum member either.
-    expect(new Set(TABLE.map(([, member]) => member)).size).toBe(18);
+    expect(new Set(TABLE.map(([, member]) => member)).size).toBe(19);
   });
 
   test("the registry maps each class's byte to an entry of that type", () => {
@@ -80,8 +82,8 @@ describe("message identity", () => {
     }
   });
 
-  test("the registry contains exactly the 18 table classes", () => {
-    expect(MESSAGE_ENTRIES.length).toBe(18);
+  test("the registry contains exactly the 19 table classes", () => {
+    expect(MESSAGE_ENTRIES.length).toBe(19);
     for (const entry of MESSAGE_ENTRIES) {
       const row = TABLE.find(([, , byte]) => byte === entry.type);
       expect(row).toBeDefined();

@@ -77,6 +77,13 @@ export interface FetchArtifactOptions {
   timeoutMs?: number;
   /** Test seam: override the ingress dial (default: pinned TLS connect). */
   dialIngress?: (grant: EgressGrant) => Promise<tls.TLSSocket>;
+  /**
+   * T21: caller cancellation. An already-aborted signal fails before any
+   * dial; an abort while the dial or the request is in flight destroys the
+   * socket and rejects with a structured "aborted" FetchArtifactError (never
+   * a fatal session verdict, so the pool stays up).
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -192,6 +199,44 @@ function resolveRangeSpec(
 }
 
 /**
+ * T21: races the ingress dial against the caller's AbortSignal. An abort
+ * before the dial resolves rejects with an "aborted" FetchArtifactError and
+ * destroys the late socket when it eventually arrives, so a cancelled fetch
+ * never leaks a connection. (The pre-aborted case never reaches this — the
+ * caller fails before dialing.)
+ */
+async function dialAbortable(
+  dialing: Promise<tls.TLSSocket>,
+  signal: AbortSignal | undefined,
+): Promise<tls.TLSSocket> {
+  if (signal === undefined) return dialing;
+  return new Promise<tls.TLSSocket>((resolve, reject) => {
+    const onAbort = (): void => {
+      // The dial still completes in the background: destroy its socket so
+      // the aborted fetch leaves no connection behind.
+      void dialing.then(
+        (sock) => sock.destroy(),
+        () => {},
+      );
+      reject(new FetchArtifactError("aborted", 0, "artifact fetch aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    dialing.then(
+      (sock) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(sock);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+    // Close the window between the caller's pre-check and the listener.
+    if (signal.aborted) onAbort();
+  });
+}
+
+/**
  * Core artifact download over one fresh pinned-TLS media connection:
  * header-only `GET /media/artifacts/:id` (+ optional single Range header),
  * with the same grant headers as the READY pool. Without a range spec the
@@ -229,17 +274,50 @@ async function fetchArtifactRequest(
   if (Date.now() >= grant.grantExpiresAt) {
     throw new FetchArtifactError("grant_expired", 410);
   }
+  // T21: an already-aborted signal fails BEFORE any dial — no connection is
+  // ever opened for a cancelled fetch.
+  if (opts.signal?.aborted === true) {
+    throw new FetchArtifactError("aborted", 0, "artifact fetch aborted");
+  }
   const dial = opts.dialIngress ?? ((g: EgressGrant) => defaultDialIngress(g, DIAL_TIMEOUT_MS));
   // The media GET is Connection: close — the dialed socket is single-use.
-  const sock = await dial(grant);
+  const sock = await dialAbortable(dial(grant), opts.signal);
   try {
     return await new Promise<FetchArtifactRangeResult>((resolve, reject) => {
       let settled = false;
+      // T21: the caller-signal abort listener (registered below, once `req`
+      // exists); every settle path removes it.
+      const signal = opts.signal;
+      const onAbort = (): void => {
+        req.destroy(new Error("artifact fetch aborted"));
+      };
+      const cleanup = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+      };
       const fail = (err: FetchArtifactError): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        cleanup();
         reject(err);
+      };
+      const succeed = (value: FetchArtifactRangeResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        resolve(value);
+      };
+      /** Maps a socket-level failure to the structured error the caller sees. */
+      const transportFailure = (status: number, err?: unknown): FetchArtifactError => {
+        if (signal?.aborted === true) {
+          return new FetchArtifactError("aborted", 0, "artifact fetch aborted");
+        }
+        return new FetchArtifactError(
+          "transport",
+          status,
+          err instanceof Error ? `artifact fetch transport failed: ${err.message}` : undefined,
+        );
       };
       const rangeHeader = rangeSpec === undefined ? undefined : formatMediaRangeHeader(rangeSpec);
       // Bun note (same as phase 1): createConnection is honored only with NO
@@ -333,11 +411,9 @@ async function fetchArtifactRequest(
           });
           res.on("end", () => {
             if (settled) return;
-            settled = true;
-            clearTimeout(timer);
             const body = Buffer.concat(chunks);
             if (body.length !== sliceLen) {
-              reject(new FetchArtifactError("bad_length", status));
+              fail(new FetchArtifactError("bad_length", status));
               return;
             }
             // A partial range cannot verify the whole-artifact sha256 — the
@@ -345,11 +421,11 @@ async function fetchArtifactRequest(
             if (expected.start === 0 && expected.end === descriptor.byteLength - 1) {
               const sha256 = createHash("sha256").update(body).digest("hex");
               if (sha256 !== descriptor.sha256) {
-                reject(new FetchArtifactError("sha_mismatch", status));
+                fail(new FetchArtifactError("sha_mismatch", status));
                 return;
               }
             }
-            resolve({
+            succeed({
               data: body,
               start: expected.start,
               end: expected.end,
@@ -357,7 +433,7 @@ async function fetchArtifactRequest(
             });
           });
           res.on("error", () => {
-            fail(new FetchArtifactError("transport", status));
+            fail(transportFailure(status));
           });
           return;
         }
@@ -399,20 +475,18 @@ async function fetchArtifactRequest(
         });
         res.on("end", () => {
           if (settled) return;
-          settled = true;
-          clearTimeout(timer);
           const body = Buffer.concat(chunks);
           if (body.length !== descriptor.byteLength) {
-            reject(new FetchArtifactError("bad_length", status));
+            fail(new FetchArtifactError("bad_length", status));
             return;
           }
           const sha256 = createHash("sha256").update(body).digest("hex");
           if (sha256 !== descriptor.sha256) {
-            reject(new FetchArtifactError("sha_mismatch", status));
+            fail(new FetchArtifactError("sha_mismatch", status));
             return;
           }
           if (expected !== null) {
-            resolve({
+            succeed({
               data: body.subarray(expected.start, expected.end + 1),
               start: expected.start,
               end: expected.end,
@@ -420,7 +494,7 @@ async function fetchArtifactRequest(
             });
             return;
           }
-          resolve({
+          succeed({
             data: body,
             start: 0,
             end: descriptor.byteLength - 1,
@@ -428,18 +502,19 @@ async function fetchArtifactRequest(
           });
         });
         res.on("error", () => {
-          fail(new FetchArtifactError("transport", status));
+          fail(transportFailure(status));
         });
       });
       req.on("error", (err) => {
-        fail(
-          new FetchArtifactError(
-            "transport",
-            0,
-            err instanceof Error ? `artifact fetch transport failed: ${err.message}` : undefined,
-          ),
-        );
+        fail(transportFailure(0, err));
       });
+      // T21: caller cancellation — an abort destroys the in-flight request;
+      // the error handlers above map it to the structured "aborted" failure.
+      if (signal !== undefined) {
+        signal.addEventListener("abort", onAbort, { once: true });
+        // Close the window between the dial and the listener.
+        if (signal.aborted) onAbort();
+      }
       req.end();
     });
   } finally {

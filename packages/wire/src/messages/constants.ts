@@ -32,6 +32,16 @@ export enum MESSAGE_TYPE {
   ROTATE = 0x54,
 
   BYE = 0x7f,
+
+  /**
+   * OP_CANCEL (T21, 0.10.6): cancels one in-flight op. Deliberately in the
+   * OPTIONAL extension range (>= 0x80): a peer that does not know the type
+   * SKIPS the frame instead of hitting the unknown-critical tunnel kill —
+   * but it still spends the unknown-frame budget, so senders must gate on
+   * the advertised `op_cancel.v1` capability and never send it to a peer
+   * that did not advertise it (mixed-fleet 0.10.x safety).
+   */
+  OP_CANCEL = 0x81,
 }
 
 // Ids that are taken but have no v2 message and are NOT in the registry:

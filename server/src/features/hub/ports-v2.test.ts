@@ -407,7 +407,13 @@ describe("onHello", () => {
       sendWindowBytes: 0,
       eventWindow: 0,
     });
-    expect(welcome.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
+    // T21: the OP_CANCEL capability token rides along the method list.
+    expect(welcome.capabilities).toEqual([
+      "secrets.list",
+      "secrets.get",
+      "secrets.inject",
+      "op_cancel.v1",
+    ]);
     expect(Number.isNaN(Date.parse(welcome.serverTime))).toBe(false);
     expect(typeof welcome.sessionId).toBe("string");
     expect(typeof welcome.serverNonce).toBe("string");
@@ -465,7 +471,12 @@ describe("onAttest", () => {
 
     const ready = decision.ready;
     expect(ready.type).toBe(MESSAGE_TYPE.READY);
-    expect(ready.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
+    expect(ready.capabilities).toEqual([
+      "secrets.list",
+      "secrets.get",
+      "secrets.inject",
+      "op_cancel.v1",
+    ]);
     expect(ready.sudoEnabled).toBe(false);
     expect(ready.trustEpoch).toBe(0);
     expect(Date.parse(ready.expiresAt)).toBeGreaterThan(Date.now());
@@ -900,6 +911,145 @@ describe("opsPort.onOp", () => {
 });
 
 // ---------------------------------------------------------------------------
+// T20 frame budget: pre-encode budget, structured too_large, honest audit
+// ---------------------------------------------------------------------------
+
+describe("T20 frame budget replies", () => {
+  const limits = {
+    maxOpFrameBytes: 131_072,
+    maxConcurrentOps: 4,
+    opsPerWindow: 20,
+    windowMs: 10_000,
+    sessionStaleMs: 60_000,
+  };
+
+  /** Admits a tunnel through the notify port so the slot/session exist. */
+  function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
+    seedExclave(rig.db, exclaveId, FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
+    return tunnel;
+  }
+
+  /** A handler whose ok result is `blobBytes` of payload. */
+  function bigResultHandler(blobBytes: number): ExclaveOpsHandler {
+    return {
+      describe: () => ({ capabilities: ["secrets.list"], limits }),
+      handle: async (conn, payload) => {
+        // Deliberately ignores the send boolean — the ports layer must still
+        // audit the answer the peer actually got.
+        conn.send({
+          type: "ok",
+          opId: payload.opId,
+          result: { blob: "x".repeat(blobBytes) },
+        });
+        return { status: "ok", errorCode: null };
+      },
+    };
+  }
+
+  test("an ok over the operator frame budget is answered too_large; the tunnel stays open", async () => {
+    const rig = makeRig({ opsFrameBytes: 64 * 1024 }, { ops: bigResultHandler(100 * 1024) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(31, "secrets.list", {}));
+
+    // One structured too_large ERROR — never a RESULT, never a tunnel kill.
+    expect(tunnel.results()).toHaveLength(0);
+    const errors = tunnel.sent.filter((message) => message.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 31, code: "too_large", retryable: false });
+    expect(tunnel.state).toBe("open");
+
+    // The audit row records the answer the peer got, not a delivered ok.
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ op_id: 31, status: "err", error_code: "too_large" });
+  });
+
+  test("an ok over the OpResult wire cap is answered too_large, not a 1011 kill", async () => {
+    // Default budget (256 KiB): a 300 KiB result cannot even encode.
+    const rig = makeRig({}, { ops: bigResultHandler(300 * 1024) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(32, "secrets.list", {}));
+
+    expect(tunnel.results()).toHaveLength(0);
+    const errors = tunnel.sent.filter((message) => message.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 32, code: "too_large" });
+    expect(tunnel.state).toBe("open");
+
+    const rows = opLogRows(rig.db);
+    expect(rows[0]).toMatchObject({ op_id: 32, status: "err", error_code: "too_large" });
+  });
+
+  test("an error frame with an oversized message is clipped to its wire cap", async () => {
+    const loud: ExclaveOpsHandler = {
+      describe: () => ({ capabilities: ["secrets.list"], limits }),
+      handle: async (conn, payload) => {
+        conn.send({
+          type: "err",
+          opId: payload.opId,
+          code: "server_error",
+          message: "y".repeat(100 * 1024),
+        });
+        return { status: "err", errorCode: "server_error" };
+      },
+    };
+    const rig = makeRig({}, { ops: loud });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(33, "secrets.list", {}));
+
+    const errors = tunnel.sent.filter((message) => message.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    const error = errors[0] as unknown as { code: string; opId: number; message: string };
+    expect(error.code).toBe("server_error");
+    expect(error.opId).toBe(33);
+    // Clipped inside the 16 KiB ErrorMessage wire cap; the code survives.
+    expect(Buffer.byteLength(JSON.stringify(error), "utf8")).toBeLessThan(16 * 1024);
+    expect(tunnel.state).toBe("open");
+
+    // The clipped frame WAS delivered, so the audit keeps the op's own code.
+    const rows = opLogRows(rig.db);
+    expect(rows[0]).toMatchObject({ op_id: 33, status: "err", error_code: "server_error" });
+  });
+
+  test("an answer that never leaves is audited send_failed, never ok", async () => {
+    class FailTunnel extends FakeTunnel {
+      override send(): boolean {
+        return false;
+      }
+    }
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FailTunnel();
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(34, "secrets.list", {}));
+
+    // The vault handler answered ok; the frame never left the tunnel.
+    const rows = opLogRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ op_id: 34, status: "err", error_code: "send_failed" });
+  });
+
+  test("a welcome that cannot encode is refused, not a kernel 1011", async () => {
+    const huge: ExclaveOpsHandler = {
+      describe: () => ({ capabilities: ["cap".repeat(4000)], limits }),
+      handle: async () => ({ status: "ok", errorCode: null }),
+    };
+    const rig = makeRig({}, { ops: huge });
+
+    const decision = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
+    expect(decision.ok).toBe(false);
+    if (decision.ok) return;
+    expect(decision.code).toBe(1011);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // opsPort traffic tag (0.9.13: HELLO `traffic_tag:<value>` -> ops_log.traffic_tag)
 // ---------------------------------------------------------------------------
 
@@ -1167,12 +1317,8 @@ describe("opsPort deadline enforcement (F05)", () => {
     expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "op_timeout" });
   });
 
-  test("a reused opId after a timeout is not dropped by the prior op's stale mute", async () => {
-    // Review nit: noteOpStart clears any stale timedOutOps entry. The
-    // first call with opId 30 hangs FOREVER (never settles, never sends),
-    // so its mute entry is never consumed by a late frame; the second
-    // call REUSES opId 30 and answers immediately — its RESULT must not
-    // be dropped by the leftover mute.
+  test("a duplicate in-flight opId is rejected without dispatching (T17)", async () => {
+    let releaseFirst!: () => void;
     let calls = 0;
     const handler: ExclaveOpsHandler = {
       describe: () => ({
@@ -1188,38 +1334,117 @@ describe("opsPort deadline enforcement (F05)", () => {
       handle: (conn, payload) => {
         calls += 1;
         if (calls === 1) {
-          // The prior late handler that never settles.
-          return new Promise<OpOutcome>(() => {});
+          return new Promise<OpOutcome>((resolve) => {
+            releaseFirst = () => {
+              conn.send({ type: "ok", opId: payload.opId, result: { first: true } });
+              resolve({ status: "ok", errorCode: null });
+            };
+          });
         }
-        conn.send({ type: "ok", opId: payload.opId, result: {} });
+        conn.send({ type: "ok", opId: payload.opId, result: { second: true } });
         return Promise.resolve({ status: "ok", errorCode: null });
       },
     };
     const rig = makeRig({}, { ops: handler });
     const tunnel = admittedTunnel(rig, "ex_1");
 
+    const first = rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(40, "secrets.list", {}));
+    // Let the first dispatch reach the handler (microtask-deferred).
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(calls).toBe(1);
+
+    // The same opId while the first invocation is in flight: rejected with
+    // one structured error, and the handler is NOT dispatched again.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(40, "secrets.list", {}));
+    expect(calls).toBe(1);
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 40, code: "bad_request" });
+
+    // The first invocation still owns the opId: its answer goes out.
+    releaseFirst();
+    await first;
+    const results = tunnel.results();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ opId: 40 });
+    expect(calls).toBe(1);
+  });
+
+  test("a reused opId after a timeout is rejected while the old handler lingers; the late frame is dropped (T17)", async () => {
+    // T17 reverses the old review-nit behavior: the mute is NOT cleared on
+    // reuse. The first call with opId 41 hangs until released, so its
+    // invocation lingers (muted) past the op_timeout answer; a reuse while
+    // it lingers is rejected as a duplicate, and the old handler's late
+    // frame is dropped through its own responder.
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const handler: ExclaveOpsHandler = {
+      describe: () => ({
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: (conn, payload) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<OpOutcome>((resolve) => {
+            releaseFirst = () => {
+              conn.send({ type: "ok", opId: payload.opId, result: { late: true } });
+              resolve({ status: "ok", errorCode: null });
+            };
+          });
+        }
+        conn.send({ type: "ok", opId: payload.opId, result: { second: true } });
+        return Promise.resolve({ status: "ok", errorCode: null });
+      },
+    };
+    const rig = makeRig({}, { ops: handler });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // First op: the deadline fires, one op_timeout error; the handler runs on.
     await rig.ports.opsPort.onOp("ex_1", tunnel, {
-      ...makeOp(30, "secrets.list", {}),
+      ...makeOp(41, "secrets.list", {}),
       deadlineMs: 50,
     });
-    // First op: exactly one op_timeout error, no result.
     expect(tunnel.sent).toHaveLength(1);
     expect(tunnel.sent[0]).toMatchObject({
       type: MESSAGE_TYPE.ERROR,
-      opId: 30,
+      opId: 41,
       code: "op_timeout",
     });
 
-    // Reuse the same opId: the new op answers immediately and its RESULT
-    // must leave the tunnel (not be swallowed by the stale mute).
+    // Reuse the opId while the old handler still lingers: rejected as a
+    // duplicate in-flight opId; the handler is not dispatched again.
     await rig.ports.opsPort.onOp("ex_1", tunnel, {
-      ...makeOp(30, "secrets.list", {}),
+      ...makeOp(41, "secrets.list", {}),
       deadlineMs: 5_000,
     });
+    expect(calls).toBe(1);
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(2);
+    expect(errors[1]).toMatchObject({ opId: 41, code: "bad_request" });
+
+    // The old handler finally settles: its LATE ok is dropped (muted),
+    // never miscorrelated as an answer to the rejected reuse.
+    releaseFirst();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(tunnel.results()).toHaveLength(0);
     expect(tunnel.sent).toHaveLength(2);
+
+    // Once the old handler settled, the opId is free again.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(41, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+    expect(calls).toBe(2);
     const results = tunnel.results();
     expect(results).toHaveLength(1);
-    expect(results[0]?.opId).toBe(30);
+    expect(results[0]).toMatchObject({ opId: 41 });
   });
 
   test("the caller deadline is clamped to the method's Hub cap", async () => {
@@ -1308,16 +1533,47 @@ describe("opsPort deadline enforcement (F05)", () => {
     };
   }
 
-  test("onOp: a handler that throws SYNCHRONOUSLY maps to the crash outcome (pre-F05 contract)", async () => {
+  test("onOp: a handler that throws SYNCHRONOUSLY answers server_error (T3 crash frame)", async () => {
     const rig = makeRig({}, { ops: syncThrower() });
     const tunnel = admittedTunnel(rig, "ex_1");
     await rig.ports.opsPort.onOp("ex_1", tunnel, {
       ...makeOp(28, "secrets.list", {}),
       deadlineMs: 5_000,
     });
-    // The crash records a server_error outcome and sends no frame.
-    expect(tunnel.sent).toHaveLength(0);
+    // T3: the crash records a server_error outcome AND answers the peer
+    // with one structured server_error frame — never a silent hang.
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 28, code: "server_error" });
     expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "server_error" });
+  });
+
+  test("onOp: a handler that answered before crashing gets no second frame (T3)", async () => {
+    const answeredThenThrew: ExclaveOpsHandler = {
+      describe: () => ({
+        capabilities: ["secrets.list"],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: async (conn, payload) => {
+        conn.send({ type: "ok", opId: payload.opId, result: { handled: true } });
+        throw new Error("boom after answering");
+      },
+    };
+    const rig = makeRig({}, { ops: answeredThenThrew });
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(30, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+    // Exactly one answer per op: the ok went out, the crash adds nothing.
+    expect(tunnel.results()).toHaveLength(1);
+    expect(tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR)).toHaveLength(0);
   });
 
   test("ephemeral: a synchronous handler throw still answers a server_error frame", async () => {
@@ -2000,5 +2256,259 @@ describe("op audit recorder", () => {
     expect(rows[1]).toMatchObject({ op_id: null, error_code: "server_shutdown" });
     // Both rows were broadcast while the bus was still open.
     expect(channel.ofType("logs.entry")).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T3 admission atomicity: accept reports failure, commitStaged only on
+// success, revoked_at re-checked mid-handshake, zombie READY tunnel closed
+// ---------------------------------------------------------------------------
+
+describe("T3 admission atomicity", () => {
+  /** HELLO + ATTEST against one tunnel; returns the minted session id. */
+  async function handshake(rig: Rig, tunnel: FakeTunnel, exclaveId = "ex_1"): Promise<string> {
+    const hello = await rig.ports.authPort.onHello(exclaveId, makeHello(), tunnel);
+    if (!hello.ok) throw new Error("welcome expected");
+    const attest = await rig.ports.authPort.onAttest(
+      exclaveId,
+      {
+        ...makeAttest([FP_A]),
+        posture: { os: "test" },
+      },
+      tunnel,
+    );
+    if (!attest.ok) throw new Error("ready expected");
+    return hello.welcome.sessionId;
+  }
+
+  function sessionCount(db: Database): number {
+    const row = db.query("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
+    return row.n;
+  }
+
+  test("a failed admission commits no staged state and closes the tunnel", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    const sessionId = await handshake(rig, tunnel);
+    // Sanity: the attest STAGED a posture but committed nothing yet.
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBeNull();
+
+    // Force the session-row insert to fail: a row with the minted id exists.
+    rig.db
+      .query(
+        `INSERT INTO sessions (id, exclave_id, connected_at, last_heartbeat_at)
+         VALUES (?, 'ex_1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(sessionId);
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+
+    // The domain refused (the row insert threw): the staged posture was
+    // discarded, not committed, and the zombie READY tunnel was closed.
+    expect(tunnel.state).toBe("closed");
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBeNull();
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBeNull();
+    // No session row beyond the pre-existing blocker, and no live slot.
+    expect(sessionCount(rig.db)).toBe(1);
+    expect(rig.hub.getPresence("ex_1").connected).toBe(false);
+  });
+
+  test("a revocation between HELLO and ATTEST refuses the attest (T3)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    const hello = await rig.ports.authPort.onHello("ex_1", makeHello(), tunnel);
+    if (!hello.ok) throw new Error("welcome expected");
+
+    rig.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = 'ex_1'")
+      .run(new Date().toISOString());
+
+    const attest = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]), tunnel);
+    expect(attest.ok).toBe(false);
+    if (attest.ok) return;
+    expect(attest.code).toBe(4403);
+    expect(attest.reason).toBe("revoked");
+  });
+
+  test("onAdmitted re-checks revoked_at and closes without committing (T3)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    await handshake(rig, tunnel);
+    // The revocation lands after the attest staged its mutations.
+    rig.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = 'ex_1'")
+      .run(new Date().toISOString());
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+
+    expect(tunnel.state).toBe("closed");
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBeNull();
+    expect(sessionCount(rig.db)).toBe(0);
+    expect(rig.hub.getPresence("ex_1").connected).toBe(false);
+  });
+
+  test("a refused admission never indexes the tunnel for exclave-id lookups (review follow-up)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    await handshake(rig, tunnel);
+    // The revocation lands after the attest staged its mutations.
+    rig.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = 'ex_1'")
+      .run(new Date().toISOString());
+
+    // Spy on the domain heartbeat: an exclave-id-only frame (EVENT_ACK)
+    // reaches the connection only through the tunnelsByExclave index.
+    const heartbeats: unknown[] = [];
+    const originalHeartbeat = rig.hub.heartbeat.bind(rig.hub);
+    rig.hub.heartbeat = (peer, at) => {
+      heartbeats.push(peer);
+      originalHeartbeat(peer, at);
+    };
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+    expect(tunnel.state).toBe("closed");
+
+    // A late exclave-id-only frame must not reach the refused connection:
+    // the index is populated only on accept, never for a rejected tunnel.
+    rig.ports.opsPort.onEventAck?.("ex_1", { type: MESSAGE_TYPE.EVENT_ACK, eventId: 1 });
+    expect(heartbeats).toEqual([]);
+  });
+
+  test("a conflict displace supersedes the old session row instead of hard-evicting (T3)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    // First connection admitted and holding a fresh slot.
+    const first = new FakeTunnel();
+    await handshake(rig, first);
+    rig.ports.notifyPort.onAdmitted?.("ex_1", first, makeReady(), makePeer());
+    expect(rig.hub.getPresence("ex_1").connected).toBe(true);
+    const firstSessionId = getExclaveRow(rig.db, "ex_1") !== undefined ? sessionCount(rig.db) : 0;
+    expect(firstSessionId).toBe(1);
+
+    // Second connection for the same exclave while the first is fresh: the
+    // domain reads a conflict; the adapter displaces with supersede
+    // semantics and admits the newcomer.
+    const second = new FakeTunnel();
+    await handshake(rig, second);
+    rig.ports.notifyPort.onAdmitted?.("ex_1", second, makeReady(), makePeer());
+
+    // The newcomer was admitted; the old tunnel was closed as superseded.
+    expect(rig.hub.getPresence("ex_1").connected).toBe(true);
+    expect(first.state).toBe("closed");
+    // The old session row was CLOSED (superseded), not left open as the
+    // hard-delete evict path would leave it.
+    const open = rig.db
+      .query("SELECT COUNT(*) AS n FROM sessions WHERE disconnected_at IS NULL")
+      .get() as { n: number };
+    expect(open.n).toBe(1);
+    const reasons = rig.db
+      .query("SELECT close_reason FROM sessions WHERE disconnected_at IS NOT NULL")
+      .all() as Array<{ close_reason: string }>;
+    expect(reasons.map((r) => r.close_reason)).toContain("superseded");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T21 OP_CANCEL: the peer cancels one in-flight op
+// ---------------------------------------------------------------------------
+
+describe("T21 OP_CANCEL", () => {
+  const limits = {
+    maxOpFrameBytes: 131_072,
+    maxConcurrentOps: 4,
+    opsPerWindow: 20,
+    windowMs: 10_000,
+    sessionStaleMs: 60_000,
+  };
+
+  function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
+    seedExclave(rig.db, exclaveId, FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
+    return tunnel;
+  }
+
+  test("cancelling an in-flight op answers cancelled, aborts the handler, drops the late frame", async () => {
+    let releaseHandler!: () => void;
+    let handlerAborted = false;
+    const handler: ExclaveOpsHandler = {
+      describe: () => ({ capabilities: ["secrets.list"], limits }),
+      handle: (conn, payload) => {
+        const signal = payload.signal as AbortSignal;
+        signal.addEventListener("abort", () => {
+          handlerAborted = true;
+        });
+        return new Promise<OpOutcome>((resolve) => {
+          releaseHandler = () => {
+            conn.send({ type: "ok", opId: payload.opId, result: { late: true } });
+            resolve({ status: "ok", errorCode: null });
+          };
+        });
+      },
+    };
+    const rig = makeRig({}, { ops: handler });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    const pending = rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(50, "secrets.list", {}),
+      deadlineMs: 60_000,
+    });
+    // Let the dispatch reach the handler.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    // The peer cancels opId 50.
+    rig.ports.opsPort.onOpCancel?.("ex_1", { type: MESSAGE_TYPE.OP_CANCEL, opId: 50 });
+
+    // One structured cancelled answer; the handler's signal aborted.
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 50, code: "cancelled" });
+    expect(handlerAborted).toBe(true);
+
+    // The dispatch settled with the cancelled outcome; the audit row says so.
+    await pending;
+    expect(opLogRows(rig.db)[0]).toMatchObject({
+      op_id: 50,
+      status: "err",
+      error_code: "cancelled",
+    });
+
+    // The handler's late frame is dropped (muted) — never a second answer.
+    releaseHandler();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(tunnel.results()).toHaveLength(0);
+    expect(tunnel.sent).toHaveLength(1);
+  });
+
+  test("cancelling an unknown or already-settled opId is ignored", async () => {
+    const rig = makeRig();
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // Unknown opId: no frame, no audit row.
+    rig.ports.opsPort.onOpCancel?.("ex_1", { type: MESSAGE_TYPE.OP_CANCEL, opId: 999 });
+    expect(tunnel.sent).toHaveLength(0);
+    expect(opLogRows(rig.db)).toHaveLength(0);
+
+    // Already settled: the cancel creates no second answer.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(51, "secrets.list", {}));
+    const sentBefore = tunnel.sent.length;
+    rig.ports.opsPort.onOpCancel?.("ex_1", { type: MESSAGE_TYPE.OP_CANCEL, opId: 51 });
+    expect(tunnel.sent.length).toBe(sentBefore);
+  });
+
+  test("the welcome and ready advertise the op_cancel.v1 capability (T21)", async () => {
+    const rig = makeRig();
+    const hello = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
+    if (!hello.ok) throw new Error("welcome expected");
+    expect(hello.welcome.capabilities).toContain("op_cancel.v1");
+
+    seedExclave(rig.db, "ex_1", FP_A);
+    const attest = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]), new FakeTunnel());
+    if (!attest.ok) throw new Error("ready expected");
+    expect(attest.ready.capabilities).toContain("op_cancel.v1");
   });
 });

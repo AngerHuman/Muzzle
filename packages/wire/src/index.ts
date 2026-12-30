@@ -8,6 +8,7 @@
 
 export * from "./close";
 export * from "./codec";
+export * from "./error-frame";
 export * from "./errors";
 export * from "./frame";
 export * from "./header";

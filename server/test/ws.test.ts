@@ -438,6 +438,9 @@ describe("exclave ops", () => {
       "operations.claim",
       "operations.cancel",
       "operations.v1",
+      // T21: the OP_CANCEL capability token rides along (a capability, not
+      // a method) so gated clients may cancel in-flight ops.
+      "op_cancel.v1",
     ]);
 
     connection.close();
@@ -454,6 +457,7 @@ describe("exclave ops", () => {
     // `operations.v1` capability token rides along — it is a capability, not
     // a method, so it never appears in OPS_METHOD_NAMES.
     expect([...welcome.capabilities].sort()).toEqual([
+      "op_cancel.v1",
       "operations.cancel",
       "operations.claim",
       "operations.get",

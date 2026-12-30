@@ -71,7 +71,8 @@ export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry
   return {
     async withProvider<T>(
       sourceId: string,
-      fn: (provider: SecretProvider) => Promise<T>,
+      fn: (provider: SecretProvider, signal?: AbortSignal) => Promise<T>,
+      signal?: AbortSignal,
     ): Promise<T> {
       const entry = getOrLoad(sourceId);
       if (entry.inflight >= entry.slot.maxConcurrent) {
@@ -83,7 +84,9 @@ export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry
       }
       entry.inflight += 1;
       try {
-        return await fn(entry.slot.provider);
+        // T21: the caller's op-cancellation signal rides through to the
+        // provider fetch; the accounting above is signal-agnostic.
+        return await fn(entry.slot.provider, signal);
       } finally {
         entry.inflight -= 1;
         // 0.10.4 T12: an invalidate/dispose that arrived mid-flight retired

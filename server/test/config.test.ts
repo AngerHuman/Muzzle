@@ -271,7 +271,9 @@ describe("configuration", () => {
     );
     expect(configured.opsLimit).toBe(5);
     expect(configured.opsWindowMs).toBe(2500);
-    expect(configured.opsFrameBytes).toBe(4096);
+    // T20: the knob is floored at the ErrorMessage wire cap (16 KiB) — a
+    // structured error answer must always fit the advertised budget.
+    expect(configured.opsFrameBytes).toBe(16_384);
 
     const invalid = loadConfig(
       {},

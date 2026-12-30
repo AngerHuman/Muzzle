@@ -426,7 +426,7 @@ export class SudoExecTool extends Tool {
     let grantTimeoutMs: number;
     let result: SudoRequestResult;
     try {
-      result = await this.api.sudoRequest(params, idempotencyKey);
+      result = await this.api.sudoRequest(params, idempotencyKey, signal);
     } catch (error) {
       if (error instanceof ApiOpError && error.code === "operation_already_consumed") {
         // Same-key replay after the operation was consumed: the one-shot
@@ -470,7 +470,7 @@ export class SudoExecTool extends Tool {
       }
       if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
       if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
-      const claimed = await claimOperationOnce(this.api, result.operationId);
+      const claimed = await claimOperationOnce(this.api, result.operationId, signal);
       if (claimed.outcome === "error") return claimed.result;
       const claim = readSudoExecClaim(claimed.claim);
       operationRequestId = claim.requestId;

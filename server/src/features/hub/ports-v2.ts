@@ -24,7 +24,11 @@
 import type { Database } from "bun:sqlite";
 import { TRAFFIC_TAG_CAPABILITY_PREFIX, TRAFFIC_TAG_VALUES } from "@muzzle/protocol/admin";
 import { opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
-import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
+import {
+  MAX_PRODUCT_VERSION_LENGTH,
+  OP_CANCEL_CAPABILITY,
+  PRODUCT_VERSION_RE,
+} from "@muzzle/protocol/vocabulary";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
 import type { EventAck, Hello, Tunnel } from "@muzzle/tunnel";
 import type {
@@ -45,7 +49,9 @@ import {
   Validator,
 } from "@muzzle/validator";
 import {
-  ErrorMessage,
+  encodeCappedErrorFrame,
+  encodeWireMessage,
+  HEADER_BYTES,
   OP_REQUEST_MAX_BYTES,
   OP_RESULT_MAX_BYTES,
   OpResult,
@@ -62,12 +68,19 @@ import type {
   OpAuditPolicy,
   OpAuditRow,
   OpOutcome,
+  OpsPeer,
 } from "../../core/ops";
-import { clampOpRequestBytes, ordinaryAuditRow } from "../../core/ops";
+import {
+  clampOpRequestBytes,
+  clampOpResultBytes,
+  OP_SEND_FAILED_ERROR_CODE,
+  ordinaryAuditRow,
+} from "../../core/ops";
 import { isRecord } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
+  getExclaveRow,
   promoteNextCertFingerprint,
   recordConflict,
   resolveExclaveByCertFingerprint,
@@ -198,9 +211,62 @@ const READY_TTL_MS = 60 * 60 * 1000;
  */
 const OP_TIMEOUT_ERROR_CODE = "op_timeout";
 
+/**
+ * T20: the structured code answered when an op's result overflows the frame
+ * budget (`clampOpResultBytes(config.opsFrameBytes)`). A Hub-level code like
+ * `op_timeout` — deliberately NOT in the retryable set: the result may have
+ * been partially produced server-side, and a blind retry of a non-idempotent
+ * op would orphan the first attempt. The peer renders the unknown code
+ * verbatim; the audit row records it via `takeSubstitution`.
+ */
+const OP_TOO_LARGE_ERROR_CODE = "too_large";
+
+/**
+ * T21: the structured code answered when a peer's OP_CANCEL cancels an
+ * in-flight op. Hub-level like `op_timeout`; the cancelling client has
+ * already rejected locally and drops the late answer through its timed-out
+ * ring, so the frame mainly keeps the exactly-one-answer invariant and
+ * gives the audit row its code.
+ */
+const OP_CANCELLED_ERROR_CODE = "cancelled";
+
 /** The op_timeout error text (metadata only: a duration, never params). */
 function opTimeoutMessage(deadlineMs: number): string {
   return `Operation timed out after ${deadlineMs}ms.`;
+}
+
+/**
+ * The domain-side connection over a tunnel. The hub domain only ever sees
+ * the `ExclaveConnection` port surface; this object translates the JSON
+ * frames the ops handler emits into wire messages, and maps domain close
+ * reasons back onto wire close codes.
+ */
+/**
+ * T17: one in-flight op invocation. Every dispatch gets its own invocation
+ * object and the handler answers through a responder bound to THIS
+ * invocation, so a reused opId can never miscorrelate an earlier
+ * invocation's late frame with the new op's answer.
+ */
+interface OpInvocation {
+  readonly opId: number;
+  readonly method: string;
+  /** Monotonic start (`performance.now()`); fills the RESULT `durationMs`. */
+  readonly startedAt: number;
+  /**
+   * The Hub deadline already answered this invocation (`op_timeout`); the
+   * still-running handler's late frame is dropped, never a double answer.
+   */
+  muted: boolean;
+  /** This invocation already sent its one answer (handler, crash or deadline). */
+  answered: boolean;
+  /** T20: the structured code substituted for the requested frame, if any. */
+  substitutedCode: string | undefined;
+  /**
+   * T21: set by `runOpUnderDeadline` while the handler runs — aborts the
+   * work and resolves the deadline race as `cancelled`. Cleared when the
+   * dispatch settles; undefined afterwards, so a late OP_CANCEL is ignored.
+   */
+  cancel: (() => void) | undefined;
 }
 
 /**
@@ -219,16 +285,18 @@ class TunnelExclaveConnection implements ExclaveConnection {
    */
   helloCapabilities: readonly string[] = [];
   closeReason: CloseReason | undefined;
-  /** opId -> start time; fills the `durationMs` of the RESULT frame. */
-  private readonly opStartedAt = new Map<number, number>();
   /**
-   * opIds whose Hub deadline fired and already got their one `op_timeout`
-   * answer (see {@link muteLateOp}). A late ok/err frame from the
-   * still-running handler is dropped here (never a double response) and the
-   * entry is consumed on arrival.
+   * T17: the live op invocations, keyed by opId — at most ONE invocation per
+   * opId (a duplicate in-flight opId is rejected at {@link beginOp}). An
+   * invocation stays registered until its handler actually settles, so a
+   * reused opId is rejected while the old handler still runs and the old
+   * handler's late frame is dropped through its own responder. Bounded
+   * lingering: a handler that never settles must not grow the registry
+   * without limit — the oldest invocation is evicted past the cap (its
+   * responder still drops late frames through its own reference).
    */
-  private readonly timedOutOps = new Map<number, true>();
-  private static readonly TIMED_OUT_OPS_CAP = 128;
+  private readonly invocations = new Map<number, OpInvocation>();
+  private static readonly INVOCATIONS_CAP = 128;
   private domainLastActivity = Date.now();
   /** The tunnel's `lastActivityAt` as of the last presence write; see {@link ping}. */
   private lastSyncedAt: number;
@@ -237,6 +305,13 @@ class TunnelExclaveConnection implements ExclaveConnection {
     private readonly tunnel: Tunnel,
     readonly identity: ExclaveIdentity,
     private readonly hub: Hub,
+    /**
+     * T20: the outbound RESULT budget — `clampOpResultBytes(config.opsFrameBytes)`.
+     * Every ok frame is pre-encoded and measured against it before the
+     * kernel sees it; an overflow is answered with one structured
+     * `too_large` error, never a 1011 tunnel kill.
+     */
+    private readonly resultBudgetBytes: number,
   ) {
     // Start from the admission frame, not zero: the first heartbeat tick must
     // not rejuvenate a tunnel that has sent nothing since it was admitted.
@@ -257,102 +332,220 @@ class TunnelExclaveConnection implements ExclaveConnection {
     this.domainLastActivity = value;
   }
 
-  /** Called before dispatching one op; the RESULT frame times itself from it. */
-  noteOpStart(opId: number): void {
-    // Review nit: clear any stale mute entry first — a REUSED opId whose
-    // prior late handler never settled must not have its new response
-    // dropped by the leftover mute.
-    this.timedOutOps.delete(opId);
-    this.opStartedAt.set(opId, performance.now());
+  /**
+   * T17: begins one invocation. Returns undefined when the opId is already
+   * in flight — the caller rejects the duplicate WITHOUT dispatching a
+   * second handler; the first invocation keeps sole ownership of the opId
+   * until it settles.
+   */
+  beginOp(opId: number, method: string): OpInvocation | undefined {
+    if (this.invocations.has(opId)) return undefined;
+    const invocation: OpInvocation = {
+      opId,
+      method,
+      startedAt: performance.now(),
+      muted: false,
+      answered: false,
+      substitutedCode: undefined,
+      cancel: undefined,
+    };
+    this.invocations.set(opId, invocation);
+    if (this.invocations.size > TunnelExclaveConnection.INVOCATIONS_CAP) {
+      const oldest = this.invocations.keys().next().value;
+      if (oldest !== undefined) this.invocations.delete(oldest);
+    }
+    return invocation;
   }
 
   /**
-   * Drops the op's timing entry when it settled WITHOUT a result/error
-   * response — the handler crashed before `send()` ran (`opsPort.onOp`'s
-   * catch). The result/error branches of {@link send} consume the entry
-   * themselves.
+   * T17: releases an invocation once its handler settled. No-op when the
+   * registry no longer maps the opId to this invocation (cap eviction).
    */
-  noteOpAbort(opId: number): void {
-    this.opStartedAt.delete(opId);
-  }
-
-  /**
-   * F05: claims an op whose Hub deadline just fired. Returns true exactly
-   * when the op was still unanswered (its timing entry present) — the
-   * single-threaded check-and-claim makes the deadline callback and a
-   * concurrent handler response mutually exclusive, so exactly one answer
-   * per op ever leaves. The caller then sends the op_timeout frame and calls
-   * {@link muteLateOp} so the handler's late frame is dropped in
-   * {@link send}. Returns false when the op already settled (answered or
-   * aborted) — the deadline callback then sends nothing.
-   */
-  claimOpForTimeout(opId: number): boolean {
-    if (!this.opStartedAt.has(opId)) return false;
-    this.opStartedAt.delete(opId);
-    return true;
-  }
-
-  /**
-   * F05: mutes an op that already got its op_timeout answer, so the still-
-   * running handler's late ok/err frame is dropped in {@link send} (never a
-   * double response). Bounded FIFO: a handler that never settles must not
-   * grow the set without limit (cap 128, far above any legitimate in-flight
-   * count); the entry is consumed when the late frame arrives.
-   */
-  muteLateOp(opId: number): void {
-    this.timedOutOps.set(opId, true);
-    if (this.timedOutOps.size > TunnelExclaveConnection.TIMED_OUT_OPS_CAP) {
-      const oldest = this.timedOutOps.keys().next().value;
-      if (oldest !== undefined) this.timedOutOps.delete(oldest);
+  endOp(invocation: OpInvocation): void {
+    if (this.invocations.get(invocation.opId) === invocation) {
+      this.invocations.delete(invocation.opId);
     }
   }
 
+  /**
+   * T17: claims the live invocation for an opId that is still unanswered.
+   * Returns the invocation exactly when it exists and has not answered —
+   * the single-threaded check-and-claim makes the deadline callback, a
+   * crash answer and a handler response mutually exclusive, so exactly one
+   * answer per op ever leaves. Returns undefined when the op already
+   * settled (answered or released) — the caller then sends nothing.
+   */
+  claimInvocation(opId: number): OpInvocation | undefined {
+    const invocation = this.invocations.get(opId);
+    if (invocation === undefined || invocation.answered) return undefined;
+    return invocation;
+  }
+
+  /**
+   * T17: the `OpsPeer` facade a handler answers through — bound to ONE
+   * invocation. The responder owns the correlation: frames are answered
+   * for this invocation's opId, and a late frame of a deadline-answered
+   * invocation is dropped here instead of being miscorrelated with a
+   * reused opId's new invocation.
+   */
+  responderFor(invocation: OpInvocation): OpsPeer {
+    const connection = this;
+    return {
+      identity: this.identity,
+      sessionId: this.sessionId,
+      helloCapabilities: this.helloCapabilities,
+      send(payload: unknown): boolean {
+        return connection.sendForInvocation(invocation, payload);
+      },
+    };
+  }
+
+  /**
+   * T17: answers a duplicate in-flight opId with one structured error —
+   * the duplicate is never dispatched, so no invocation exists to answer
+   * through.
+   */
+  sendDuplicateOpError(opId: number): boolean {
+    const capped = encodeCappedErrorFrame({
+      opId,
+      code: "bad_request",
+      message: "Duplicate in-flight opId.",
+      retryable: false,
+    });
+    if (capped === null) return false;
+    return this.tunnel.send(capped.message, capped.encoded);
+  }
+
+  /**
+   * Interface-compat send routed by opId: frames for an opId with no live
+   * invocation cannot be correlated and are not sent (false). Handlers
+   * answer through {@link responderFor}; the deadline and crash paths use
+   * {@link sendForInvocation} directly.
+   */
   send(payload: unknown): boolean {
-    if (typeof payload !== "object" || payload === null) return true;
+    if (typeof payload !== "object" || payload === null) return false;
+    const frame = payload as Record<string, unknown>;
+    const opId = typeof frame.opId === "number" ? frame.opId : null;
+    if (opId === null) return false;
+    const invocation = this.invocations.get(opId);
+    if (invocation === undefined) return false;
+    return this.sendForInvocation(invocation, frame);
+  }
+
+  /**
+   * Answers one frame for one invocation. Exactly one answer per
+   * invocation ever leaves: a muted (deadline-answered) invocation drops
+   * the handler's late frame reading as delivered (the op WAS answered by
+   * the timeout frame), and an already-answered invocation refuses a
+   * second frame outright.
+   */
+  sendForInvocation(invocation: OpInvocation, payload: unknown): boolean {
+    if (typeof payload !== "object" || payload === null) return false;
     const frame = payload as Record<string, unknown>;
 
     if (frame.type === "ok") {
-      const opId = typeof frame.opId === "number" ? frame.opId : undefined;
-      // An ok without a usable op id cannot be addressed on the tunnel;
-      // unreachable in practice (the ops handler validates opId first).
-      if (opId === undefined) return true;
-      // F05: a late frame for an op that already got its op_timeout answer
-      // is dropped — exactly one response per op, never a double send.
-      if (this.timedOutOps.delete(opId)) return true;
-      const startedAt = this.opStartedAt.get(opId);
-      this.opStartedAt.delete(opId);
-      return this.tunnel.send(
+      // F05/T17: a late frame for an invocation that already got its
+      // op_timeout answer is dropped — exactly one response per op, never
+      // a double send. The op WAS answered (by the timeout frame), so this
+      // reads as delivered.
+      if (invocation.muted) return true;
+      if (invocation.answered) return false;
+      invocation.answered = true;
+      const delivered = this.sendCappedResult(
         OpResult.build({
-          opId,
+          opId: invocation.opId,
           result: frame.result,
-          durationMs:
-            startedAt === undefined ? 0 : Math.max(0, Math.round(performance.now() - startedAt)),
+          durationMs: Math.max(0, Math.round(performance.now() - invocation.startedAt)),
         }),
+        invocation,
       );
+      // T20: any undelivered answer is remembered for the audit path — a
+      // handler that ignores the boolean is still never audited as ok.
+      if (!delivered) this.rememberFailedAnswer(invocation);
+      return delivered;
     }
 
     if (frame.type === "err") {
+      if (invocation.muted) return true;
+      if (invocation.answered) return false;
+      invocation.answered = true;
       const code = typeof frame.code === "string" ? frame.code : "server_error";
-      const opId = typeof frame.opId === "number" ? frame.opId : null;
-      // F05: same late-frame drop as the ok branch (see muteLateOp).
-      if (opId !== null && this.timedOutOps.delete(opId)) return true;
-      // The err branch consumes the timing entry exactly like the ok one;
-      // without this a failed op would leak its start time forever.
-      if (opId !== null) this.opStartedAt.delete(opId);
-      return this.tunnel.send(
-        ErrorMessage.build({
-          opId,
-          code,
-          message: typeof frame.message === "string" ? frame.message : code,
-          retryable: RETRYABLE_OP_ERRORS.has(code),
-          ...(frame.details === undefined ? {} : { details: frame.details }),
-        }),
-      );
+      // T20: the error frame is built inside its 16 KiB wire cap — an
+      // oversized message/details is clipped to the largest shape that
+      // still encodes, so the peer learns the machine code instead of the
+      // kernel hard-closing the tunnel (1011) on the encode.
+      const capped = encodeCappedErrorFrame({
+        opId: invocation.opId,
+        code,
+        message: typeof frame.message === "string" ? frame.message : code,
+        retryable: RETRYABLE_OP_ERRORS.has(code),
+        ...(frame.details === undefined ? {} : { details: frame.details }),
+      });
+      // No shape fits (a hostile code string): send nothing rather than let
+      // the kernel kill the tunnel on an unencodable frame.
+      if (capped === null) {
+        this.rememberFailedAnswer(invocation);
+        return false;
+      }
+      const delivered = this.tunnel.send(capped.message, capped.encoded);
+      if (!delivered) this.rememberFailedAnswer(invocation);
+      return delivered;
     }
 
     // Domain handshake frames (`welcome`/`pong`) have no wire counterpart:
-    // the tunnel handshake already answered them, so deny-by-default.
-    return true;
+    // the tunnel handshake already answered them, so deny-by-default — and
+    // nothing was delivered, so this reads false.
+    return false;
+  }
+
+  /**
+   * T20: remembers that this invocation's answer frame did NOT leave (a
+   * failed write, or no encodable shape at all) — unless a more specific
+   * substitution (e.g. `too_large`) was already recorded. The audit path
+   * reads `substitutedCode`, so even a handler that ignores the send
+   * boolean is never audited as a delivered ok.
+   */
+  private rememberFailedAnswer(invocation: OpInvocation): void {
+    if (invocation.substitutedCode === undefined) {
+      invocation.substitutedCode = OP_SEND_FAILED_ERROR_CODE;
+    }
+  }
+
+  /**
+   * T20 frame budget: pre-encodes the RESULT and measures it against the
+   * operator's ops frame budget BEFORE the kernel sees it. An overflow (or
+   * an unencodable result) is answered with one structured `too_large`
+   * error — never a 1011 tunnel kill — and reads as NOT delivered (false),
+   * so the audit row cannot record an ok that never left.
+   */
+  private sendCappedResult(message: OpResult, invocation: OpInvocation): boolean {
+    let encoded: Uint8Array;
+    try {
+      encoded = encodeWireMessage(message);
+    } catch {
+      return this.substituteTooLarge(invocation);
+    }
+    if (encoded.length - HEADER_BYTES > this.resultBudgetBytes) {
+      return this.substituteTooLarge(invocation);
+    }
+    return this.tunnel.send(message, encoded);
+  }
+
+  /**
+   * T20: answers an overflowing result with the one structured `too_large`
+   * error and returns false — the requested ok frame was not delivered.
+   * The error frame itself always fits its 16 KiB cap (fixed short text).
+   */
+  private substituteTooLarge(invocation: OpInvocation): false {
+    invocation.substitutedCode = OP_TOO_LARGE_ERROR_CODE;
+    const capped = encodeCappedErrorFrame({
+      opId: invocation.opId,
+      code: OP_TOO_LARGE_ERROR_CODE,
+      message: `Operation result exceeds the ${this.resultBudgetBytes}-byte frame budget.`,
+      retryable: false,
+    });
+    if (capped !== null) this.tunnel.send(capped.message, capped.encoded);
+    return false;
   }
 
   close(reason: CloseReason): void {
@@ -496,6 +689,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   // The shared audit recorder: one insert + broadcast path for every op row,
   // delegating to feature-owned hooks the composed descriptor declares.
   const recorder = new OpAuditRecorder(db, hub, ops.describe());
+  // T20: the single outbound RESULT budget every connection enforces —
+  // the operator's knob clamped to the OpResult wire cap.
+  const resultBudgetBytes = clampOpResultBytes(config.opsFrameBytes);
   // Feature-owned hooks learn about session ends through the hub's common
   // teardown paths (close, supersede, evict, shutdown) — exactly once each.
   hub.setSessionEndHandler((exclaveId, sessionId, reason) => {
@@ -656,6 +852,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       tunnel,
       { exclaveId, remoteAddr, userAgent: null, ctx },
       hub,
+      resultBudgetBytes,
     );
     connection.sessionId = sessionId;
     connection.helloCapabilities = helloCapabilitiesByTunnel.get(tunnel) ?? [];
@@ -714,9 +911,12 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // 0.9.13: the whitelisted traffic tag rides the same HELLO; unknown
       // values parse to null and are never emitted into ops_log.
       trafficTagByTunnel.set(tunnel, parseTrafficTag(hello.capabilities));
-      return {
-        ok: true as const,
-        welcome: Welcome.build({
+      // T20: the welcome is pre-encoded here so an over-budget frame is
+      // refused in a controlled way instead of hard-closing the tunnel
+      // inside the kernel's failEncode (1011) on the write.
+      let welcome: Welcome;
+      try {
+        welcome = Welcome.build({
           sessionId,
           serverNonce: crypto.randomUUID(),
           heartbeatMs: config.heartbeatIntervalMs,
@@ -731,13 +931,34 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             sendWindowBytes: 0,
             eventWindow: 0,
           },
-          capabilities: [...descriptor.capabilities],
+          // T21: advertise OP_CANCEL support so capability-gated clients
+          // may send it; old clients ignore the unknown token.
+          capabilities: [...descriptor.capabilities, OP_CANCEL_CAPABILITY],
           serverTime: new Date().toISOString(),
-        }),
+        });
+        encodeWireMessage(welcome);
+      } catch {
+        return {
+          ok: false as const,
+          code: 1011,
+          errorCode: "server_error",
+          reason: "welcome frame exceeded its wire budget",
+        };
+      }
+      return {
+        ok: true as const,
+        welcome,
       };
     },
 
     async onAttest(exclaveId: ExclaveId, attest, tunnel: Tunnel) {
+      // T3: revoked_at is re-checked mid-handshake — a revocation that
+      // landed after resolvePeer must refuse the attest instead of staging
+      // state for a revoked exclave.
+      const row = getExclaveRow(db, exclaveId);
+      if (row === undefined || row.revoked_at !== null) {
+        return { ok: false as const, code: 4403, reason: "revoked" };
+      }
       // F01: every DB mutation below is STAGED in per-tunnel memory and
       // committed only in `onAdmitted` after `hub.admit()` accepts — the
       // kernel's READY write succeeded and the domain admitted the session.
@@ -792,16 +1013,29 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         staged.binaryVersion = attestedVersion.value.binaryVersion;
       }
 
-      return {
-        ok: true as const,
-        ready: Ready.build({
-          capabilities: [...ops.describe().capabilities],
+      // T20: same pre-encode guard as the welcome — an over-budget READY is
+      // refused in a controlled way, never a kernel 1011 on the write.
+      let ready: Ready;
+      try {
+        ready = Ready.build({
+          capabilities: [...ops.describe().capabilities, OP_CANCEL_CAPABILITY],
           // Absent resolver (not wired): `Boolean(undefined)` keeps every
           // exclave at `sudoEnabled: false`; app.ts wires the sudo-domain one.
           sudoEnabled: Boolean(deps.resolveSudoEnabled?.(exclaveId, attest.posture)),
           expiresAt: new Date(Date.now() + READY_TTL_MS).toISOString(),
           trustEpoch: 0,
-        }),
+        });
+        encodeWireMessage(ready);
+      } catch {
+        return {
+          ok: false as const,
+          code: 1011,
+          reason: "ready frame exceeded its wire budget",
+        };
+      }
+      return {
+        ok: true as const,
+        ready,
       };
     },
     // onEnroll/onRenew intentionally absent: client certificates stay baked
@@ -824,6 +1058,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       tunnel,
       { exclaveId, remoteAddr: null, userAgent: null, ctx },
       hub,
+      resultBudgetBytes,
     );
     connection.sessionId = "";
     return connection;
@@ -837,26 +1072,36 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
    *   (`opHubDeadlineMs`): a caller cannot hold the Hub longer than the
    *   matrix allows, and a caller deadline below the cap is honoured as-is.
    * - An `AbortController` + timer arm the effective deadline. When the
-   *   timer fires it CLAIMS the op atomically (only a still-unanswered op is
-   *   claimable), aborts the in-flight work through the signal, sends the
-   *   one structured `op_timeout` error and mutes the opId so the handler's
-   *   late frame is dropped — exactly one response per op, never a double
-   *   send. The audit outcome is `status:"err", errorCode:"op_timeout"`.
+   *   timer fires it CLAIMS the invocation atomically (only a
+   *   still-unanswered op is claimable), aborts the in-flight work through
+   *   the signal, sends the one structured `op_timeout` error and mutes the
+   *   invocation so the handler's late frame is dropped — exactly one
+   *   response per op, never a double send. The audit outcome is
+   *   `status:"err", errorCode:"op_timeout"`.
    * - The signal rides the hub-internal payload (never the wire) so
    *   metadata-aware handlers can cancel in-flight work; the browser ops
-   *   thread it through BrowserService to the NavigatorClient.
+   *   thread it through BrowserService to the NavigatorClient. T17: it is
+   *   combined with the slot's generation signal, so a released slot
+   *   cancels its in-flight work.
    * - The timer is always cleared in `finally`; a handler that settles
    *   early never sees the deadline fire.
+   * - T17: the handler answers through the invocation-bound responder, and
+   *   the invocation is released only when the handler actually settles
+   *   (bounded lingering past a deadline win).
    *
    * `onHandlerCrash` maps a handler that threw before answering to the
-   * path's own crash outcome (the ephemeral path also answers a
-   * server_error frame — its peer is blocked on the one answer).
+   * path's own crash outcome; both paths answer the crash with one
+   * structured server_error frame when no answer already went out (T3) —
+   * a crashed op is never a silent hang.
    */
   async function runOpUnderDeadline(
     connection: TunnelExclaveConnection,
+    invocation: OpInvocation,
+    responder: OpsPeer,
     op: { opId: number; method: string; deadlineMs?: unknown },
     payload: Record<string, unknown>,
     onHandlerCrash: () => OpOutcome,
+    slotSignal?: AbortSignal,
   ): Promise<OpOutcome> {
     const hubCapMs = opHubDeadlineMs(op.method);
     const callerMs =
@@ -868,54 +1113,91 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     payload.deadlineMs = effectiveDeadlineMs;
 
     const controller = new AbortController();
-    payload.signal = controller.signal;
+    // T17: the op is also cancelled when the SLOT is released (evict,
+    // supersede, close) — in-flight work must learn the session is gone
+    // instead of writing into a slot that no longer exists. The slot
+    // signal is the SlotRegistry generation signal (`Hub.slotSignal`).
+    payload.signal =
+      slotSignal === undefined
+        ? controller.signal
+        : AbortSignal.any([controller.signal, slotSignal]);
     let resolveDeadline!: () => void;
     const deadlineFired = new Promise<"timeout">((resolve) => {
       resolveDeadline = () => resolve("timeout");
     });
+    // T21: a peer OP_CANCEL resolves the race as `cancelled` and aborts the
+    // in-flight work through the same controller the deadline uses.
+    let resolveCancel!: () => void;
+    const cancelFired = new Promise<"cancelled">((resolve) => {
+      resolveCancel = () => resolve("cancelled");
+    });
+    invocation.cancel = () => {
+      controller.abort();
+      resolveCancel();
+    };
     const timer = setTimeout(() => {
-      // Claim first: an op that already settled (answered or aborted) is
+      // Claim first: an op that already settled (answered or released) is
       // not claimable and gets no second answer.
-      if (!connection.claimOpForTimeout(op.opId)) return;
+      const claimed = connection.claimInvocation(invocation.opId);
+      if (claimed === undefined) return;
       // The one structured answer. Sent BEFORE the mute so this frame
-      // itself is not dropped by the late-frame guard in `send`, and
-      // BEFORE the abort so no synchronous abort listener can race a
-      // second response out ahead of the mute (review nit).
-      connection.send({
+      // itself is not dropped by the late-frame guard, and BEFORE the
+      // abort so no synchronous abort listener can race a second response
+      // out ahead of the mute (review nit).
+      connection.sendForInvocation(claimed, {
         type: "err",
-        opId: op.opId,
+        opId: claimed.opId,
         code: OP_TIMEOUT_ERROR_CODE,
         message: opTimeoutMessage(effectiveDeadlineMs),
       });
-      connection.muteLateOp(op.opId);
+      claimed.muted = true;
       controller.abort();
       resolveDeadline();
     }, effectiveDeadlineMs);
     // Never keep the process alive just to time an op.
     timer.unref?.();
 
+    // Deferred through a microtask so a handler that throws SYNCHRONOUSLY
+    // (a non-async test double) becomes a rejection the crash branch maps —
+    // exactly like the pre-F05 try/catch did. The handler answers through
+    // the invocation-bound responder (T17).
+    const handlerSettled = Promise.resolve()
+      .then(() => ops.handle(responder, payload))
+      .then(
+        (outcome) => ({ kind: "settled" as const, outcome }),
+        () => ({ kind: "crashed" as const }),
+      );
+
     try {
-      const settled = await Promise.race([
-        // Deferred through a microtask so a handler that throws
-        // SYNCHRONOUSLY (a non-async test double) becomes a rejection the
-        // crash branch maps — exactly like the pre-F05 try/catch did.
-        Promise.resolve()
-          .then(() => ops.handle(connection, payload))
-          .then(
-            (outcome) => ({ kind: "settled" as const, outcome }),
-            () => ({ kind: "crashed" as const }),
-          ),
-        deadlineFired,
-      ]);
+      const settled = await Promise.race([handlerSettled, deadlineFired, cancelFired]);
+      if (settled === "cancelled") {
+        // T21: same lingering shape as a deadline win — the invocation stays
+        // registered (muted) until the handler actually settles.
+        void handlerSettled.finally(() => connection.endOp(invocation));
+        return { status: "err", errorCode: OP_CANCELLED_ERROR_CODE };
+      }
       if (settled === "timeout") {
+        // T17 bounded lingering: the invocation stays registered (muted)
+        // until the handler ACTUALLY settles — the race winning must not
+        // free the opId while the old handler still runs, so a reused
+        // opId is still rejected and the late frame is dropped through
+        // its own responder. The registry cap bounds a handler that never
+        // settles.
+        void handlerSettled.finally(() => connection.endOp(invocation));
         return { status: "err", errorCode: OP_TIMEOUT_ERROR_CODE };
       }
       if (settled.kind === "crashed") {
-        return onHandlerCrash();
+        // The invocation is still registered here: the crash answer claims
+        // it before it is released.
+        const outcome = onHandlerCrash();
+        connection.endOp(invocation);
+        return outcome;
       }
+      connection.endOp(invocation);
       return settled.outcome;
     } finally {
       clearTimeout(timer);
+      invocation.cancel = undefined;
     }
   }
 
@@ -929,9 +1211,31 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         tunnel,
         connections.get(tunnel)?.identity.remoteAddr ?? null,
       );
-      connection.noteOpStart(op.opId);
       const startedAt = performance.now();
       const ts = new Date().toISOString();
+      // T17: one invocation per dispatch; a duplicate in-flight opId is
+      // rejected WITHOUT dispatching a second handler — the first
+      // invocation keeps sole ownership of the opId until it settles.
+      const invocation = connection.beginOp(op.opId, op.method);
+      if (invocation === undefined) {
+        connection.sendDuplicateOpError(op.opId);
+        recorder.recordOp(
+          {
+            exclaveId,
+            sessionId: connection.sessionId,
+            method: op.method,
+            opId: op.opId,
+            params: op.params,
+            outcome: { status: "err", errorCode: "bad_request" },
+            startedAt,
+            trafficTag: trafficTagByTunnel.get(tunnel) ?? null,
+          },
+          ts,
+        );
+        return;
+      }
+      // The handler answers through the invocation-bound responder (T17).
+      const responder = connection.responderFor(invocation);
       // The wire form the ops handler expects, plus the op metadata
       // (`deadlineMs`, `idempotencyKey`). F05: `deadlineMs` is the EFFECTIVE
       // (Hub-clamped) deadline and `signal` is the hub-internal cancellation
@@ -950,12 +1254,40 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         // holds no slot.
         hub.heartbeat(connection);
 
-        const outcome = await runOpUnderDeadline(connection, op, payload, () => {
-          // The handler crashed before any response went out: consume the
-          // timing entry the result/error responses would have consumed.
-          connection.noteOpAbort(op.opId);
-          return { status: "err", errorCode: "server_error" };
-        });
+        const outcome = await runOpUnderDeadline(
+          connection,
+          invocation,
+          responder,
+          op,
+          payload,
+          () => {
+            // T3: a handler that crashed before answering still owes the
+            // peer one structured server_error answer — but only when no
+            // answer already went out (the invocation is claimed only when
+            // it is still unanswered).
+            const claimed = connection.claimInvocation(op.opId);
+            if (claimed !== undefined) {
+              connection.sendForInvocation(claimed, {
+                type: "err",
+                opId: claimed.opId,
+                code: "server_error",
+                message: "Internal server error.",
+              });
+            }
+            return { status: "err", errorCode: "server_error" };
+          },
+          // T17: the slot's generation signal cancels in-flight work the
+          // moment the slot is released (evict/supersede/close).
+          hub.slotSignal(exclaveId),
+        );
+        // T20: an ok that overflowed the frame budget was answered with a
+        // structured error instead — the audit row records the answer the
+        // peer actually got, never a delivered ok.
+        const substituted = invocation.substitutedCode;
+        const recorded: OpOutcome =
+          substituted === undefined
+            ? outcome
+            : { ...outcome, status: "err", errorCode: substituted };
         recorder.recordOp(
           {
             exclaveId,
@@ -963,7 +1295,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             method: op.method,
             opId: op.opId,
             params: op.params,
-            outcome,
+            outcome: recorded,
             startedAt,
             // 0.9.13: the tunnel's whitelisted HELLO traffic tag rides every
             // row of this op (null when absent/unknown). Ephemeral pre-HELLO
@@ -973,6 +1305,29 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           ts,
         );
       });
+    },
+
+    /**
+     * T21: one OP_CANCEL from the peer. Claims the still-unanswered
+     * invocation, answers it once with `cancelled`, mutes it (the handler's
+     * late frame is dropped) and fires the cancel hook (abort + race
+     * release). Unknown or already-settled opIds are ignored — a cancel
+     * never creates an answer out of nothing.
+     */
+    onOpCancel(exclaveId: ExclaveId, cancel: { opId: number }): void {
+      const tunnel = tunnelsByExclave.get(exclaveId);
+      const connection = tunnel === undefined ? undefined : connections.get(tunnel);
+      if (connection === undefined) return;
+      const invocation = connection.claimInvocation(cancel.opId);
+      if (invocation === undefined) return;
+      connection.sendForInvocation(invocation, {
+        type: "err",
+        opId: invocation.opId,
+        code: OP_CANCELLED_ERROR_CODE,
+        message: "Operation cancelled.",
+      });
+      invocation.muted = true;
+      invocation.cancel?.();
     },
 
     onEventAck(exclaveId: ExclaveId, ack: EventAck): void {
@@ -994,9 +1349,28 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
      */
     async onEphemeralOp(exclaveId: ExclaveId, tunnel: Tunnel, op) {
       const connection = ephemeralConnection(exclaveId, tunnel);
-      connection.noteOpStart(op.opId);
       const startedAt = performance.now();
       const ts = new Date().toISOString();
+      // T17: same per-invocation dispatch as onOp (an ephemeral connection
+      // serves one op, but the invocation discipline is identical).
+      const invocation = connection.beginOp(op.opId, op.method);
+      if (invocation === undefined) {
+        connection.sendDuplicateOpError(op.opId);
+        recorder.recordOp(
+          {
+            exclaveId,
+            sessionId: null,
+            method: op.method,
+            opId: op.opId,
+            params: op.params,
+            outcome: { status: "err", errorCode: "bad_request" },
+            startedAt,
+          },
+          ts,
+        );
+        return;
+      }
+      const responder = connection.responderFor(invocation);
       const payload: Record<string, unknown> = {
         type: "op",
         opId: op.opId,
@@ -1006,18 +1380,34 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       };
 
       await appContext.run(connection.identity.ctx, async () => {
-        const outcome = await runOpUnderDeadline(connection, op, payload, () => {
-          connection.noteOpAbort(op.opId);
-          // The peer is blocked on this one answer: answer the crash with a
-          // server_error frame instead of letting it time out silently.
-          connection.send({
-            type: "err",
-            opId: op.opId,
-            code: "server_error",
-            message: "Internal server error.",
-          });
-          return { status: "err", errorCode: "server_error" };
-        });
+        const outcome = await runOpUnderDeadline(
+          connection,
+          invocation,
+          responder,
+          op,
+          payload,
+          () => {
+            // The peer is blocked on this one answer: answer the crash with
+            // a server_error frame instead of letting it time out silently
+            // (T3) — claimed only when the invocation is still unanswered.
+            const claimed = connection.claimInvocation(op.opId);
+            if (claimed !== undefined) {
+              connection.sendForInvocation(claimed, {
+                type: "err",
+                opId: claimed.opId,
+                code: "server_error",
+                message: "Internal server error.",
+              });
+            }
+            return { status: "err", errorCode: "server_error" };
+          },
+        );
+        // T20: same substitution refinement as onOp (see there).
+        const substituted = invocation.substitutedCode;
+        const recorded: OpOutcome =
+          substituted === undefined
+            ? outcome
+            : { ...outcome, status: "err", errorCode: substituted };
         recorder.recordOp(
           {
             exclaveId,
@@ -1025,7 +1415,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             method: op.method,
             opId: op.opId,
             params: op.params,
-            outcome,
+            outcome: recorded,
             startedAt,
           },
           ts,
@@ -1045,30 +1435,48 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // from a resolvePeer side table: a concurrent peer resolution for the
       // same exclave cannot overwrite it before the admit lands.
       const connection = connectionFor(exclaveId, tunnel, peer.remoteAddress ?? null);
-      // The admitted tunnel owns the slot from here on: index it for the
-      // exclave-id-only lookups (`opsPort.onEventAck`).
-      tunnelsByExclave.set(exclaveId, tunnel);
       appContext.run(connection.identity.ctx, () => {
+        // T3: revoked_at is re-checked at the commit point — a revocation
+        // that landed mid-handshake (after resolvePeer/onAttest) must not
+        // install a slot or commit staged state.
+        const row = getExclaveRow(db, exclaveId);
+        if (row === undefined || row.revoked_at !== null) {
+          discardStaged(tunnel);
+          connection.close("revoked");
+          return;
+        }
         let decision = hub.admit(connection);
         if (decision.type === "conflict") {
           // slotPolicy called the live slot stale, but the domain still reads
           // it as fresh (a boundary race). The hub server already promised
-          // READY on this tunnel, so displace the old session and admit.
-          hub.evictExclave(exclaveId);
+          // READY on this tunnel, so displace the old session with full
+          // supersede semantics (T3: NOT the hard-delete evict, which skips
+          // the session-row close and would leave a zombie row behind) and
+          // admit.
+          hub.supersedeExclave(exclaveId);
           decision = hub.admit(connection);
         }
-        if (decision.type === "conflict") {
-          // F01: the domain refused admission even after eviction. The
+        if (decision.type !== "accept") {
+          // T3: the domain refused admission even after the displace. The
           // kernel already sent READY, but the domain never accepted the
-          // session — discard the staged handshake mutations instead of
-          // committing them.
+          // session — discard the staged handshake mutations and close the
+          // zombie READY tunnel; commitStaged runs ONLY on accept.
           console.warn(
-            `[muzzle-server] session conflict after eviction:` +
-              ` exclave ${exclaveId} could not be admitted`,
+            `[muzzle-server] session admission refused after READY:` +
+              ` exclave ${exclaveId} could not be admitted (${decision.type})`,
           );
           discardStaged(tunnel);
+          connection.close("error");
           return;
         }
+        // Review follow-up: index the tunnel for the exclave-id-only
+        // lookups (`opsPort.onEventAck`, `opsPort.onOpCancel`) only NOW —
+        // after the domain accepted. A refused admission (revoked_at
+        // re-check, domain refusal) must never be reachable through the
+        // index, even briefly; the kernel notifies `onAdmitted`
+        // synchronously, so no exclave-id-only frame can arrive before
+        // this point anyway.
+        tunnelsByExclave.set(exclaveId, tunnel);
         // F01: the domain accepted the session — this is the transaction's
         // commit point. Apply every staged DB mutation atomically, including
         // the cert promotion guarded by the admitted peer's own fingerprint.

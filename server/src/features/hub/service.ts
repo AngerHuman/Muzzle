@@ -100,6 +100,15 @@ export class Hub implements PresenceSource, AdminNotifications {
     this.lifecycle.evictExclave(exclaveId);
   }
 
+  /**
+   * Conflict displace (T3): full supersede semantics for the live slot —
+   * used by the ports adapter when the kernel already promised READY to a
+   * newcomer that the domain initially read as a conflict.
+   */
+  supersedeExclave(exclaveId: string): void {
+    this.lifecycle.supersedeExclave(exclaveId);
+  }
+
   /** Build completed: announce the new row to every admin channel. */
   exclaveCreated(record: ExclaveRecord): void {
     this.adminBus.broadcast({ type: "exclave.created", exclave: record });
@@ -148,6 +157,16 @@ export class Hub implements PresenceSource, AdminNotifications {
 
   admit(conn: ExclaveConnection): AdmitDecision {
     return this.lifecycle.admit(conn);
+  }
+
+  /**
+   * T17: the live slot's generation signal — aborted the moment the slot is
+   * released (evict, supersede, close, shutdown). In-flight op work combines
+   * it with its own deadline signal so a released slot cancels its work.
+   * Undefined when the exclave holds no slot.
+   */
+  slotSignal(exclaveId: string): AbortSignal | undefined {
+    return this.slots.signal(exclaveId);
   }
 
   /** Any sign of life keeps the slot (and its session row) fresh. */

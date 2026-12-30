@@ -122,25 +122,13 @@ export class AdminBus {
       return;
     }
 
-    let state = this.adminChannels.get(channel);
+    const state = this.adminChannels.get(channel);
     if (!state) {
-      // The transport forwards only frames from subscribed channels; a lost
-      // state means an earlier failed send evicted this one. Re-arm: the
-      // fresh snapshot carries this request's reqId, so it *is* the answer to
-      // a `resync`. Any other recognized request is applied on the re-armed
-      // state below — silence would strand the caller.
-      const reqId = parsed.ok
-        ? parsed.request.kind === "logs.unwatch"
-          ? undefined
-          : parsed.request.reqId
-        : parsed.reqId;
-      this.subscribe(channel, reqId);
-      state = this.adminChannels.get(channel);
-      if (!state) return;
-      if (parsed.ok && parsed.request.kind === "resync") {
-        state.lastResyncAt = Date.now();
-        return;
-      }
+      // T20: a lost state means an earlier failed send evicted this channel
+      // and the bus closed its socket honestly. The request is answered by
+      // silence — the channel is NEVER resurrected here with a snapshot
+      // nobody consumed; a re-subscribe would undo the honest close.
+      return;
     }
 
     if (!parsed.ok) {
@@ -184,6 +172,16 @@ export class AdminBus {
 
   /** Live tail: one stored record to every channel whose filter matches. */
   broadcastLogEntry(entry: OpLogRecord): void {
+    // Size guard (T20): the same rule as broadcast — an oversized log frame
+    // is dropped with a log instead of being sent into a send window that
+    // cannot take it whole (which would evict a healthy channel).
+    const bytes = Buffer.byteLength(JSON.stringify({ type: "logs.entry", entry }), "utf8");
+    if (bytes > ADMIN_EVENT_MAX_BYTES) {
+      console.warn(
+        `[admin] dropping oversized logs.entry event (${bytes} bytes > ${ADMIN_EVENT_MAX_BYTES})`,
+      );
+      return;
+    }
     for (const [channel, state] of Array.from(this.adminChannels)) {
       const filter = state.logs;
       if (!filter || !matchesLogFilter(filter, entry)) continue;
@@ -213,19 +211,45 @@ export class AdminBus {
   }
 
   private sendSnapshot(channel: AdminChannel, reqId?: AdminReqId): void {
-    const ok = channel.send({
+    // T20: the snapshot is assembled INSIDE the admin frame budget. Sessions
+    // (newest first, so the tail is the oldest) and the pending-approval
+    // queue are trimmed until the frame fits — an oversized snapshot must
+    // not be sent into a send window that cannot take it whole, which would
+    // evict a healthy channel. The console re-reads the full lists over REST.
+    const stats = getStats(this.db, this.presence.connectedExclaveCount());
+    const exclaves = listExclaves(this.db, this.presence);
+    let sessions = listSessions(this.db, { limit: 100 });
+    // The pending-approval queue rides along when the composition root
+    // wired the approvals source (0.10.0 PR 2); unwired hubs (PR 1 tests,
+    // headless uses) keep the exact legacy snapshot shape.
+    let approvals = this.approvals === undefined ? undefined : this.pendingApprovalsForSnapshot();
+    const assemble = () => ({
       type: "snapshot",
-      stats: getStats(this.db, this.presence.connectedExclaveCount()),
-      exclaves: listExclaves(this.db, this.presence),
-      sessions: listSessions(this.db, { limit: 100 }),
-      // The pending-approval queue rides along when the composition root
-      // wired the approvals source (0.10.0 PR 2); unwired hubs (PR 1 tests,
-      // headless uses) keep the exact legacy snapshot shape.
-      ...(this.approvals === undefined
-        ? {}
-        : { pendingApprovals: this.pendingApprovalsForSnapshot() }),
+      stats,
+      exclaves,
+      sessions,
+      ...(approvals === undefined ? {} : { pendingApprovals: approvals }),
       ...(reqId === undefined ? {} : { reqId }),
     });
+    let payload = assemble();
+    let bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+    while (bytes > ADMIN_EVENT_MAX_BYTES) {
+      if (sessions.length > 0) {
+        sessions = sessions.slice(0, -1);
+      } else if (approvals !== undefined && approvals.length > 0) {
+        approvals = approvals.slice(0, -1);
+      } else {
+        // Even the bare stats/exclaves frame cannot fit: drop the snapshot
+        // with a log rather than evict a healthy channel.
+        console.warn(
+          `[admin] dropping oversized snapshot (${bytes} bytes > ${ADMIN_EVENT_MAX_BYTES})`,
+        );
+        return;
+      }
+      payload = assemble();
+      bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+    }
+    const ok = channel.send(payload);
     if (!ok) this.evictChannel(channel);
   }
 

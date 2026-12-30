@@ -85,7 +85,12 @@ export type ProviderListResult = { items: ProviderSecretMeta[] } | ProviderFailu
 export interface SecretProvider {
   probe(): Promise<ProviderProbe>;
   list(): Promise<ProviderListResult>;
-  reveal(ref: ExternalRef): Promise<ProviderReveal>;
+  /**
+   * `signal` (T21) is the Hub-internal op-cancellation signal of the calling
+   * op, when one is attached: an aborted reveal must stop the upstream fetch.
+   * Hub-internal only — never on the wire, never logged.
+   */
+  reveal(ref: ExternalRef, signal?: AbortSignal): Promise<ProviderReveal>;
   dispose?(): void | Promise<void>;
 }
 
@@ -111,7 +116,16 @@ export interface ProviderSlot {
 export type ProviderLoader = (sourceId: string) => ProviderSlot | undefined;
 
 export interface ProviderRegistry {
-  withProvider<T>(sourceId: string, fn: (provider: SecretProvider) => Promise<T>): Promise<T>;
+  /**
+   * `signal` (T21) is passed through to `fn` as its second argument so the
+   * caller's op-cancellation signal reaches the provider fetch; the
+   * concurrency accounting is unchanged.
+   */
+  withProvider<T>(
+    sourceId: string,
+    fn: (provider: SecretProvider, signal?: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T>;
   invalidate(sourceId: string): void;
   dispose(): void;
 }

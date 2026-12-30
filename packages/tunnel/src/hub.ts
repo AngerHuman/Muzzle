@@ -18,12 +18,13 @@
 import {
   Bye,
   Drain,
-  ErrorMessage,
   Event,
+  encodeCappedErrorFrame,
   encodeWireMessage,
   isWireCloseCode,
   MAX_OP_ID,
   MESSAGE_TYPE,
+  type OpCancel,
 } from "@muzzle/wire";
 import { closePhaseViolation, runQuietly as notifyQuietly } from "./phase";
 import { createTunnel } from "./tunnel";
@@ -46,6 +47,7 @@ import type {
   TunnelCloseInfo,
   TunnelTimingOptions,
   Welcome,
+  WireMessage,
   WriterOptions,
 } from "./types";
 import { DEFAULT_HANDSHAKE_TIMEOUT_MS, deriveDeadWindowMs } from "./types";
@@ -67,7 +69,9 @@ export interface AcceptedSocket {
 
 /** Transport listener port (Bun.listen adapter lands in Step 5). */
 export interface HubListener {
-  listen(onAccepted: (accepted: AcceptedSocket) => void): Promise<{ close(): Promise<void> }>;
+  listen(
+    onAccepted: (accepted: AcceptedSocket) => void | Promise<void>,
+  ): Promise<{ close(): Promise<void> }>;
 }
 
 /**
@@ -145,6 +149,13 @@ export interface HubOpsPort {
    * then a clean close.
    */
   onEphemeralOp?(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
+  /**
+   * T21: one OP_CANCEL for an in-flight op. The port cancels the invocation
+   * (one structured answer, mute, abort); unknown or already-settled opIds
+   * are ignored. Optional: hosts without cancellation support leave it
+   * unwired, and capability-gated peers never send the frame to them.
+   */
+  onOpCancel?(exclaveId: ExclaveId, cancel: OpCancel): void;
 }
 
 /**
@@ -188,6 +199,12 @@ export interface HubNotifyPort {
 export interface HubServerOptions extends TunnelTimingOptions {
   /** Host-owned handshake deadline: the kernel has no protocol-phase knowledge. */
   handshakeTimeoutMs?: number;
+  /**
+   * Bound on `auth.resolvePeer` (T3): a stalled identity resolution must
+   * not hold an accepted socket open forever. Default: the handshake
+   * timeout. The socket is rejected (BYE + FIN) when the bound fires.
+   */
+  resolvePeerTimeoutMs?: number;
   listener: HubListener;
   auth: HubAuthPort;
   ops: HubOpsPort;
@@ -275,11 +292,52 @@ type HelloDecision = Awaited<ReturnType<HubAuthPort["onHello"]>>;
 type AttestDecision = Awaited<ReturnType<HubAuthPort["onAttest"]>>;
 type RenewDecision = Awaited<ReturnType<NonNullable<HubAuthPort["onRenew"]>>>;
 
+/**
+ * Pre-encodes one outbound frame and writes those exact bytes. Returns false
+ * when the frame cannot be encoded (over its wire cap) or the write failed —
+ * and never lets an unencodable message reach the kernel, whose `failEncode`
+ * would hard-close an otherwise healthy tunnel (1011) over one oversized
+ * answer. What a false means is the caller's decision.
+ */
+function sendFrame(tunnel: Tunnel, message: WireMessage): boolean {
+  let encoded: Uint8Array;
+  try {
+    encoded = encodeWireMessage(message);
+  } catch {
+    return false;
+  }
+  return tunnel.send(message, encoded);
+}
+
+/**
+ * Sends an error frame inside its 16 KiB wire cap: an oversized `message` or
+ * `details` is clipped to the largest shape that still encodes, so the peer
+ * learns the machine code instead of the tunnel dying on the encode.
+ */
+function sendErrorFrame(
+  tunnel: Tunnel,
+  fields: {
+    opId: number | null;
+    code: string;
+    message: string;
+    retryable: boolean;
+    details?: unknown;
+  },
+): boolean {
+  const frame = encodeCappedErrorFrame(fields);
+  if (frame === null) return false;
+  return tunnel.send(frame.message, frame.encoded);
+}
+
 export function createHubServer(options: HubServerOptions): HubServer {
   const { listener, auth, ops, notify } = options;
   const slotPolicy = options.slotPolicy ?? "evict-old";
   const rejectRetryAfterMs = options.rejectRetryAfterMs ?? DEFAULT_REJECT_RETRY_AFTER_MS;
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+  // T3: one bound per pre-admission phase — resolvePeer gets its own
+  // deadline (it runs before any tunnel exists, so the handshake timer
+  // cannot cover it), and the handshake timer takes over from there.
+  const resolvePeerTimeoutMs = options.resolvePeerTimeoutMs ?? handshakeTimeoutMs;
   const ephemeralOps = options.ephemeralOps ?? [];
 
   let binding: { close(): Promise<void> } | null = null;
@@ -370,11 +428,30 @@ export function createHubServer(options: HubServerOptions): HubServer {
     let resolved:
       | { ok: true; exclaveId: ExclaveId | null }
       | { ok: false; code: TunnelCloseCode; reason: string };
+    // T3: resolvePeer is bounded — a port that never settles must not hold
+    // the accepted socket open forever. The late resolution of a timed-out
+    // call is harmless: its promise handlers are already detached.
+    let resolveTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      resolved = await auth.resolvePeer(peer);
-    } catch {
-      rejectSocket(socket, 1011, "identity resolution failed");
+      resolved = await new Promise<typeof resolved>((resolve, reject) => {
+        resolveTimer = setTimeout(
+          () => reject(new Error("identity resolution timeout")),
+          resolvePeerTimeoutMs,
+        );
+        resolveTimer.unref?.();
+        auth.resolvePeer(peer).then(resolve, reject);
+      });
+    } catch (error) {
+      rejectSocket(
+        socket,
+        1011,
+        error instanceof Error && error.message === "identity resolution timeout"
+          ? "identity resolution timeout"
+          : "identity resolution failed",
+      );
       return;
+    } finally {
+      if (resolveTimer !== undefined) clearTimeout(resolveTimer);
     }
     if (!resolved.ok) {
       rejectSocket(socket, resolved.code, resolved.reason);
@@ -408,7 +485,15 @@ export function createHubServer(options: HubServerOptions): HubServer {
       return;
     }
     connections.add(handle.tunnel);
-    void serve(handle.tunnel, peer, exclaveId);
+    // T3: a serve() defect must not surface as an unhandled rejection —
+    // close the tunnel hard; cleanup fires the notify ports exactly once.
+    void serve(handle.tunnel, peer, exclaveId).catch(() => {
+      try {
+        handle.tunnel.close(1011, "serve failure", { hard: true });
+      } catch {
+        // The tunnel is already gone.
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -436,6 +521,22 @@ export function createHubServer(options: HubServerOptions): HubServer {
      * read loop, so acks and renewals behind them are not blocked.
      */
     const opQueue: Op[] = [];
+    /**
+     * T17: opIds accepted (queued or in flight) but not yet settled. A
+     * duplicate in-flight opId is rejected at receive — two handlers
+     * answering the same opId would miscorrelate on the peer. The domain
+     * ports keep the authoritative per-invocation registry; this set is
+     * the kernel's first-line filter.
+     */
+    const acceptedOpIds = new Set<number>();
+    /**
+     * Review follow-up (T21): opIds cancelled after acceptance but before
+     * the handler ran — shifted off the queue with the `onOp` microtask
+     * still pending. The dispatcher checks this set so a cancelled op never
+     * reaches a handler; entries clear when the op settles. (Ops still
+     * sitting in `opQueue` are spliced out directly at the cancel.)
+     */
+    const cancelledOpIds = new Set<number>();
     let dispatching = false;
     /** Set once the peer answers DRAIN; the close then waits for every accepted op. */
     let drainAcked = false;
@@ -481,7 +582,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         // Evict-old: the READY write is the commit point. Only displace the
         // live tunnel once the newcomer's READY is on the wire — a dead
         // socket must not kill a healthy session.
-        if (!tunnel.send(ready)) {
+        if (!sendFrame(tunnel, ready)) {
           tunnel.close(1011, "ready write failed", { hard: true });
           return false;
         }
@@ -489,7 +590,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         old.close(4410, "superseded");
         notifyQuietly(() => notify?.onEvicted?.(id, old, tunnel));
       } else {
-        if (!tunnel.send(ready)) {
+        if (!sendFrame(tunnel, ready)) {
           tunnel.close(1011, "ready write failed", { hard: true });
           return false;
         }
@@ -516,12 +617,29 @@ export function createHubServer(options: HubServerOptions): HubServer {
           if (op === undefined) break;
           inflight++;
           void Promise.resolve()
-            .then(() => ops.onOp(id, tunnel, op))
+            .then(() => {
+              // Review follow-up (T21): a cancel that landed after the shift
+              // but before this microtask ran must still keep the op away
+              // from the handler — the port has no invocation to claim yet,
+              // so the kernel answers the cancel itself.
+              if (cancelledOpIds.has(op.opId)) {
+                sendErrorFrame(tunnel, {
+                  opId: op.opId,
+                  code: "cancelled",
+                  message: "Operation cancelled.",
+                  retryable: false,
+                });
+                return;
+              }
+              return ops.onOp(id, tunnel, op);
+            })
             .catch(() => {
               tunnel.close(1011, "port failure", { hard: true });
             })
             .finally(() => {
               inflight--;
+              acceptedOpIds.delete(op.opId);
+              cancelledOpIds.delete(op.opId);
               closeIfDrained();
               kickDispatcher(id);
             });
@@ -598,17 +716,20 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         if (result.ok) {
-          tunnel.send(result.result);
+          if (!sendFrame(tunnel, result.result)) {
+            tunnel.close(1011, "enroll result write failed", { hard: true });
+            break;
+          }
           tunnel.close(1000, "enrolled");
         } else {
-          tunnel.send(
-            ErrorMessage.build({
-              opId: null,
-              code: result.errorCode,
-              message: result.reason,
-              retryable: false,
-            }),
-          );
+          // Best-effort error frame (clipped to its wire cap); the BYE
+          // carries the refusal code either way.
+          sendErrorFrame(tunnel, {
+            opId: null,
+            code: result.errorCode,
+            message: result.reason,
+            retryable: false,
+          });
           tunnel.close(4401, result.reason);
         }
         break;
@@ -646,7 +767,10 @@ export function createHubServer(options: HubServerOptions): HubServer {
           if (result.ok) {
             welcomeSent = true;
             maxInflight = result.welcome.limits.maxInflight;
-            if (!tunnel.send(result.welcome)) break readLoop;
+            if (!sendFrame(tunnel, result.welcome)) {
+              tunnel.close(1011, "welcome write failed", { hard: true });
+              break readLoop;
+            }
             // The negotiated heartbeat reaches the kernel only once the
             // WELCOME is on the wire: a failed write must leave the fallback
             // timers alone. The auth port is host code and its welcome is not
@@ -663,14 +787,12 @@ export function createHubServer(options: HubServerOptions): HubServer {
               break readLoop;
             }
           } else {
-            tunnel.send(
-              ErrorMessage.build({
-                opId: null,
-                code: result.errorCode,
-                message: result.reason,
-                retryable: result.retryable ?? result.retryAfterMs !== undefined,
-              }),
-            );
+            sendErrorFrame(tunnel, {
+              opId: null,
+              code: result.errorCode,
+              message: result.reason,
+              retryable: result.retryable ?? result.retryAfterMs !== undefined,
+            });
             tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
             break readLoop;
           }
@@ -698,14 +820,12 @@ export function createHubServer(options: HubServerOptions): HubServer {
           } else {
             // Same shape as an onHello refusal: the exclave learns a machine
             // code before the BYE, even though onAttest has no errorCode.
-            tunnel.send(
-              ErrorMessage.build({
-                opId: null,
-                code: "attest_rejected",
-                message: result.reason,
-                retryable: result.retryable ?? result.retryAfterMs !== undefined,
-              }),
-            );
+            sendErrorFrame(tunnel, {
+              opId: null,
+              code: "attest_rejected",
+              message: result.reason,
+              retryable: result.retryable ?? result.retryAfterMs !== undefined,
+            });
             tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
             break readLoop;
           }
@@ -725,17 +845,22 @@ export function createHubServer(options: HubServerOptions): HubServer {
               // The handshake deadline no longer applies (the op may outlive
               // it); the kernel's dead window stays the backstop.
               clearTimeout(handshakeTimer);
-              void Promise.resolve()
-                .then(() => onEphemeralOp(exclaveId, tunnel, msg))
-                .catch(() => {
-                  tunnel.close(1011, "port failure", { hard: true });
-                })
-                .finally(() => {
-                  // One op, one answer, then a clean close (a dead tunnel needs no second close).
-                  if (tunnel.state === "open") {
-                    tunnel.close(1000, "ephemeral op complete");
-                  }
-                });
+              // T3: the read loop waits for the ephemeral op's ANSWER before
+              // it breaks — breaking first let the loop (and the connection's
+              // phase bookkeeping) run ahead of the one answer the peer is
+              // blocked on. One op per connection: frames behind it are
+              // never read, exactly as before.
+              try {
+                await onEphemeralOp(exclaveId, tunnel, msg);
+              } catch {
+                tunnel.close(1011, "port failure", { hard: true });
+                break readLoop;
+              }
+              // One op, one answer, then a clean close (a dead tunnel needs
+              // no second close).
+              if (tunnel.state === "open") {
+                tunnel.close(1000, "ephemeral op complete");
+              }
               break readLoop;
             }
             // Ready/draining only: any other op before admission is a phase
@@ -744,14 +869,12 @@ export function createHubServer(options: HubServerOptions): HubServer {
             break readLoop;
           }
           if (phaseState.phase === "draining") {
-            tunnel.send(
-              ErrorMessage.build({
-                opId: msg.opId,
-                code: "draining",
-                message: "tunnel is draining",
-                retryable: true,
-              }),
-            );
+            sendErrorFrame(tunnel, {
+              opId: msg.opId,
+              code: "draining",
+              message: "tunnel is draining",
+              retryable: true,
+            });
             continue readLoop;
           }
           // Bounded queue: a peer faster than a slow port must not grow the
@@ -761,22 +884,73 @@ export function createHubServer(options: HubServerOptions): HubServer {
           // "reject everything".
           const queuedOpLimit = options.maxQueuedOps ?? Math.max(16, maxInflight * 4);
           if (inflight >= maxInflight && opQueue.length >= queuedOpLimit) {
-            tunnel.send(
-              ErrorMessage.build({
-                opId: msg.opId,
-                code: "overloaded",
-                message: "op queue is full",
-                retryable: true,
-              }),
-            );
+            sendErrorFrame(tunnel, {
+              opId: msg.opId,
+              code: "overloaded",
+              message: "op queue is full",
+              retryable: true,
+            });
             continue readLoop;
           }
           // Queue and return to reading immediately: acks and renewals behind
           // this op must not wait for a slot. The dispatcher respects the
           // inflight window and the accepted-in-ready rule: an op that arrived
           // before the drain still runs even if the phase flipped meanwhile.
+          // T17: a duplicate in-flight opId is rejected here, before it
+          // takes a queue slot — the peer gets one structured error
+          // instead of two answers racing on the same opId.
+          if (acceptedOpIds.has(msg.opId)) {
+            sendErrorFrame(tunnel, {
+              opId: msg.opId,
+              code: "bad_request",
+              message: "duplicate in-flight opId",
+              retryable: false,
+            });
+            continue readLoop;
+          }
+          acceptedOpIds.add(msg.opId);
           opQueue.push(msg);
           kickDispatcher(exclaveId);
+          break;
+        }
+        case MESSAGE_TYPE.OP_CANCEL: {
+          // T21: ready/draining only — a cancel references an accepted op,
+          // which exists only after admission. An unwired port ignores the
+          // frame (capability-gated peers never send it to a host that
+          // cannot serve it).
+          if (phaseState.phase === "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          const onOpCancel = ops.onOpCancel;
+          if (onOpCancel === undefined) break;
+          // Review follow-up (T21): a cancel for an op still sitting in the
+          // queue never reached the port, so its invocation registry cannot
+          // see the cancel — splice the op out here so it never reaches a
+          // handler when a slot opens, and answer it exactly once.
+          const queuedIndex = opQueue.findIndex((op) => op.opId === msg.opId);
+          if (queuedIndex !== -1) {
+            opQueue.splice(queuedIndex, 1);
+            acceptedOpIds.delete(msg.opId);
+            sendErrorFrame(tunnel, {
+              opId: msg.opId,
+              code: "cancelled",
+              message: "Operation cancelled.",
+              retryable: false,
+            });
+            closeIfDrained();
+          } else if (acceptedOpIds.has(msg.opId)) {
+            // In flight, or shifted with the onOp microtask still pending:
+            // remember the cancel so the dispatcher skips the handler; the
+            // port answers in-flight invocations itself.
+            cancelledOpIds.add(msg.opId);
+          }
+          try {
+            onOpCancel(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
           break;
         }
         case MESSAGE_TYPE.EVENT_ACK: {
@@ -826,26 +1000,22 @@ export function createHubServer(options: HubServerOptions): HubServer {
             break readLoop;
           }
           if (phaseState.phase === "draining") {
-            tunnel.send(
-              ErrorMessage.build({
-                opId: null,
-                code: "draining",
-                message: "tunnel is draining",
-                retryable: true,
-              }),
-            );
+            sendErrorFrame(tunnel, {
+              opId: null,
+              code: "draining",
+              message: "tunnel is draining",
+              retryable: true,
+            });
             continue readLoop;
           }
           const onRenew = auth.onRenew;
           if (onRenew === undefined) {
-            tunnel.send(
-              ErrorMessage.build({
-                opId: null,
-                code: "renew_unsupported",
-                message: "renew not supported",
-                retryable: false,
-              }),
-            );
+            sendErrorFrame(tunnel, {
+              opId: null,
+              code: "renew_unsupported",
+              message: "renew not supported",
+              retryable: false,
+            });
             continue readLoop;
           }
           let result: RenewDecision;
@@ -856,16 +1026,17 @@ export function createHubServer(options: HubServerOptions): HubServer {
             break readLoop;
           }
           if (result.ok) {
-            tunnel.send(result.certNext);
+            if (!sendFrame(tunnel, result.certNext)) {
+              tunnel.close(1011, "cert_next write failed", { hard: true });
+              break readLoop;
+            }
           } else {
-            tunnel.send(
-              ErrorMessage.build({
-                opId: null,
-                code: result.errorCode,
-                message: result.reason,
-                retryable: false,
-              }),
-            );
+            sendErrorFrame(tunnel, {
+              opId: null,
+              code: result.errorCode,
+              message: result.reason,
+              retryable: false,
+            });
           }
           break;
         }
@@ -888,7 +1059,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
     const phaseState = phases.get(tunnel);
     // Drain is a one-way trip: only a ready tunnel can start it.
     if (phaseState === undefined || phaseState.phase !== "ready") return false;
-    if (!tunnel.send(Drain.build(drainMessage))) return false;
+    if (!sendFrame(tunnel, Drain.build(drainMessage))) return false;
     phaseState.phase = "draining";
     // A peer that keeps the socket alive but never acks must not hold the slot
     // forever; the deadline is the same one the exclave was given.
@@ -920,9 +1091,11 @@ export function createHubServer(options: HubServerOptions): HubServer {
     // advances only with a delivered event: a failed write allocates nothing.
     const prev = eventSeqByTunnel.get(tunnel) ?? 0;
     const eventId = prev >= MAX_OP_ID ? 1 : prev + 1;
-    // Callers must keep payloads compact: an oversized body fails the encode
-    // and the kernel closes the tunnel (the 8 KiB `Event` cap).
-    if (!tunnel.send(Event.build({ eventId, kind: event.kind, payload: event.payload }))) {
+    // Callers must keep payloads compact: an oversized body fails the
+    // pre-encode here and the caller gets null — the kernel never sees an
+    // unencodable frame, so a healthy tunnel is not hard-closed (1011) over
+    // one oversized event (the 8 KiB `Event` cap).
+    if (!sendFrame(tunnel, Event.build({ eventId, kind: event.kind, payload: event.payload }))) {
       return null;
     }
     eventSeqByTunnel.set(tunnel, eventId);

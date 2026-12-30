@@ -154,6 +154,10 @@ const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
     notAfter: arbString,
     overlapUntil: arbString,
   }),
+  OP_CANCEL: fc.record({
+    type: fc.constant(MESSAGE_TYPE.OP_CANCEL),
+    opId: fc.integer({ min: 1, max: 0x7fffffff }),
+  }),
   BYE: fc.record({
     type: fc.constant(MESSAGE_TYPE.BYE),
     code: fc.constantFrom(...WIRE_CLOSE_CODES),

@@ -257,7 +257,27 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
             adapter.attach(hooks);
           },
         };
-        onAccepted(accepted);
+        // T3: the host's accept handler may be async — a rejected promise
+        // must not surface as an unhandled rejection nor leave a
+        // half-published socket open.
+        try {
+          const result = onAccepted(accepted);
+          if (result instanceof Promise) {
+            result.catch(() => {
+              try {
+                adapter.terminate();
+              } catch {
+                // Already gone.
+              }
+            });
+          }
+        } catch {
+          try {
+            adapter.terminate();
+          } catch {
+            // Already gone.
+          }
+        }
       }
 
       server = Bun.listen({
@@ -495,6 +515,11 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
           },
         });
 
+        // T21: when the abort wins the race below, `connecting` can still
+        // settle later (the terminated socket fails the connect). Observe the
+        // outcome explicitly so a late rejection is never unhandled,
+        // independent of the race wiring.
+        void connecting.catch(() => {});
         await Promise.race([connecting, abortPromise]);
         if (useTls && !handshakeSettled) {
           // Bun resolves the connect promise after the handshake on current

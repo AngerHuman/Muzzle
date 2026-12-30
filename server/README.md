@@ -23,6 +23,25 @@ builds, and deployment.
 
 ---
 
+## Upgrading to 0.10.6 (no action required)
+
+The 0.10.6 security batch is backward compatible with 0.10.x peers; nothing
+in an existing deployment needs to change before restarting an upgraded Hub:
+
+1. **`MUZZLE_OPS_FRAME_BYTES` has a 16 KiB floor.** Values below 16384 are
+   clamped up to 16384 (the `ErrorMessage` wire cap) at config load, so a
+   misconfigured knob can no longer shrink the frame budget below what a
+   structured error answer needs. Oversized op results are answered with a
+   structured `too_large` error instead of killing the tunnel.
+2. **`op_cancel.v1` capability activates automatically.** Welcome/Ready
+   advertise it and 0.10.6 clients send the optional-range `OP_CANCEL` frame
+   (0x81) to abort in-flight ops; 0.10.x peers never see the frame (unknown
+   optional-range frames are skipped within the unknown-frame budget, not a
+   tunnel kill), and clients only send it to Hubs that advertise the
+   capability. Mixed-version fleets need no configuration.
+
+---
+
 ## Upgrading to 0.10.5 (action required for in-place upgrades)
 
 The 0.10.5 security batch changes startup defaults that can refuse or alter
@@ -184,7 +203,7 @@ An empty string is treated as unset.
 | `MUZZLE_SESSION_HEARTBEAT_MS` / `_TIMEOUT_MS`                  | `30000` / `90000`                                       | ping interval and silence timeout (`4408`); kernel `deadWindowMs`                                                                                                                                                                                                                                                                                                                                  |
 | `MUZZLE_SESSION_STALE_MS`                                      | `heartbeat × 2`, at least `+1`                          | "alive but stale" window for 4409/4410 and `retryAfterMs` on 4409                                                                                                                                                                                                                                                                                                                                  |
 | `MUZZLE_OPS_LIMIT` / `_WINDOW_MS`                              | `20` / `10000`                                          | ops per window per exclave                                                                                                                                                                                                                                                                                                                                                                         |
-| `MUZZLE_OPS_FRAME_BYTES`                                       | `131072`                                                | clamped to 128 KiB wire cap in `welcome.limits.maxBody`                                                                                                                                                                                                                                                                                                                                            |
+| `MUZZLE_OPS_FRAME_BYTES`                                       | `131072`                                                | clamped to 128 KiB wire cap in `welcome.limits.maxBody`; floored at 16 KiB (the `ErrorMessage` cap) since 0.10.6                                                                                                                                                                                                                                                                                   |
 | `MUZZLE_OPS_MAX_CONCURRENT`                                    | `4`                                                     | `welcome.limits.maxInflight`                                                                                                                                                                                                                                                                                                                                                                       |
 | `MUZZLE_SUDO_SIGNING_{KEY,PUB}_PATH`                           | `<dbDir>/sudo-grant-key.pem` / `sudo-grant-pub.pem`     | Ed25519 grant key pair (`0600`/`0644`); half pair aborts startup                                                                                                                                                                                                                                                                                                                                   |
 | `MUZZLE_SUDO_SIGNING_{KEY,PUB}_NEXT_PATH`                      | —                                                       | staged rotation pair; set both or neither                                                                                                                                                                                                                                                                                                                                                          |

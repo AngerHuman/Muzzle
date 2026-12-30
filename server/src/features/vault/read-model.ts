@@ -76,6 +76,9 @@ export type VaultFieldsRevealResult = VaultFieldsValue | VaultFailure;
  * the error with no values at all, so a child is never spawned with a partial
  * injection. An entry of `fields` that is `undefined` means "the type's default
  * field", the form `secrets.get` without an explicit `field` uses.
+ *
+ * `signal` (T21) is the calling op's Hub-internal cancellation signal, threaded
+ * into the external reveal so an aborted op stops the upstream fetch.
  */
 export async function revealFieldsFromVault(
   db: Database,
@@ -85,6 +88,7 @@ export async function revealFieldsFromVault(
   command: string | undefined,
   fields: readonly (string | undefined)[],
   flight?: SingleFlight,
+  signal?: AbortSignal,
 ): Promise<VaultFieldsRevealResult> {
   const row = getSecretRowByKey(db, key);
   if (!row) return { error: "not_found" };
@@ -146,7 +150,7 @@ export async function revealFieldsFromVault(
   // shared neutral core (features/external revealExternalBinding): single-flight
   // deduped, registry concurrency gated, cache-revision guarded, and
   // validate-before-return over every requested target.
-  const revealed = await revealExternalBinding(registry, flight, binding, targets);
+  const revealed = await revealExternalBinding(registry, flight, binding, targets, signal);
   if (!revealed.ok) {
     const failure = revealed.failure;
     switch (failure.kind) {
@@ -185,8 +189,18 @@ export async function revealFromVault(
   command?: string,
   field?: string,
   flight?: SingleFlight,
+  signal?: AbortSignal,
 ): Promise<VaultRevealResult> {
-  const result = await revealFieldsFromVault(db, registry, key, mode, command, [field], flight);
+  const result = await revealFieldsFromVault(
+    db,
+    registry,
+    key,
+    mode,
+    command,
+    [field],
+    flight,
+    signal,
+  );
   if ("error" in result) return result;
 
   const value = Object.values(result.values)[0];

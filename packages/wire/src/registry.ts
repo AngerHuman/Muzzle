@@ -4,7 +4,7 @@ import { CertNext, Enroll, EnrollResult, Renew } from "./messages/enrollment";
 import type { BaseWireMessage, MessageEntry } from "./messages/entry";
 import { Event, EventAck } from "./messages/events";
 import { Attest, Hello, Ready, Welcome } from "./messages/handshake";
-import { ErrorMessage, Op, OpResult } from "./messages/ops";
+import { ErrorMessage, Op, OpCancel, OpResult } from "./messages/ops";
 
 /**
  * Static registry of every assigned v2 type, in numeric order. Reserved ids
@@ -24,6 +24,7 @@ const MESSAGE_CLASSES: readonly (new () => BaseWireMessage)[] = [
   Ready,
   Op,
   OpResult,
+  OpCancel,
   ErrorMessage,
   Event,
   EventAck,
