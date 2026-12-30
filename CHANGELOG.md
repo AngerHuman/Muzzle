@@ -1,16 +1,13 @@
 # CHANGELOG
 
-## [0.11.0](https://github.com/AngerHuman/Muzzle/compare/v0.10.5...v0.11.0) (2026-12-30)
-
-
-### Features
-
-* **client:** thread cancellation end-to-end with capability-gated OP_CANCEL ([6f6413d](https://github.com/AngerHuman/Muzzle/commit/6f6413daa49bc48673ddf5c60ecab2c828768cdf))
+## [0.10.6](https://github.com/AngerHuman/Muzzle/compare/v0.10.5...v0.10.6) (2026-12-30)
 
 
 ### Bug Fixes
 
+* **client:** thread cancellation end-to-end with capability-gated OP_CANCEL ([6f6413d](https://github.com/AngerHuman/Muzzle/commit/6f6413daa49bc48673ddf5c60ecab2c828768cdf))
 * **hub:** 0.10.6 wire, admission and cancellation hardening ([6f7b40e](https://github.com/AngerHuman/Muzzle/commit/6f7b40e049a6f7244709577f462d4c1eab0fb87c))
+
 * **hub:** centralize frame-budget replies and bound admin websocket delivery ([b3a4820](https://github.com/AngerHuman/Muzzle/commit/b3a48201c062259d4e47ff88664a9a93117bebcc))
 * **hub:** enforce per-invocation opId ownership and deadlines ([f1e1afc](https://github.com/AngerHuman/Muzzle/commit/f1e1afc8b995b204b51b17a00ed523d8f605362c))
 * **hub:** make session admission atomic and report op crashes ([42fa7d8](https://github.com/AngerHuman/Muzzle/commit/42fa7d80f5962ffe90e30b9cd843fdedd4f3ccda))
@@ -76,7 +73,7 @@
 ## [0.10.0](https://github.com/AngerHuman/Muzzle/compare/v0.9.22...v0.10.0) (2026-12-29)
 
 
-### Features
+### Bug Fixes
 
 * **approvals:** unify sudo_requests into operations and add capability approvals ([6f19dc0](https://github.com/AngerHuman/Muzzle/commit/6f19dc01d44a986bfbc33b8773c85d2164af4b7d))
 * **approvals:** unify sudo_requests into operations and add capability approvals ([6bbd115](https://github.com/AngerHuman/Muzzle/commit/6bbd115426acf1770604402686b00a7dcbf17daf))
@@ -284,7 +281,7 @@
 ## [0.9.4](https://github.com/AngerHuman/Muzzle/compare/v0.9.3...v0.9.4) (2026-12-25)
 
 
-### Features
+### Bug Fixes
 
 * add browser file download support ([219fa67](https://github.com/AngerHuman/Muzzle/commit/219fa6769685d80ed8bdef818deef61bb228a1c4))
 * add browser file download support ([7834e43](https://github.com/AngerHuman/Muzzle/commit/7834e43e39e42a3e2045f6fab6f5b529b27a7235))
@@ -297,7 +294,7 @@
 ## [0.9.3](https://github.com/AngerHuman/Muzzle/compare/v0.9.2...v0.9.3) (2026-12-25)
 
 
-### Features
+### Bug Fixes
 
 * **client:** exclave forwarding and MCP mixed [text, image] content for inline screenshots (0.9.3) ([c29376e](https://github.com/AngerHuman/Muzzle/commit/c29376e0907c31fd8e470c8748601dc5f28ab471))
 * **navigator:** inline screenshot pipeline for navigate/act (0.9.3) ([7f7dfd5](https://github.com/AngerHuman/Muzzle/commit/7f7dfd5899dcaf8e37e17f91fa4ae52572b972f7))
@@ -314,7 +311,7 @@
 ## [0.9.2](https://github.com/AngerHuman/Muzzle/compare/v0.9.1...v0.9.2) (2026-12-25)
 
 
-### Features
+### Bug Fixes
 
 * **hub,client:** plumb snapshot mode/maxDepth/snapshotMode through Hub ops and exclave MCP tools ([7a1d108](https://github.com/AngerHuman/Muzzle/commit/7a1d108844f342459c5fffff90b17d0315fd229f))
 * **navigator:** add pure redacted-snapshot compaction engine (full/compact/interactive) ([17cf21a](https://github.com/AngerHuman/Muzzle/commit/17cf21ae1ee6ed57a1e1490017ca051a0255d886))
@@ -339,7 +336,7 @@
 ## [0.9.0](https://github.com/AngerHuman/Muzzle/compare/v0.8.5...v0.9.0) (2026-12-24)
 
 
-### Features
+### Bug Fixes
 
 * speed up browser iterations and add batched browser actions ([2abc35b](https://github.com/AngerHuman/Muzzle/commit/2abc35bfaf64290d3c87d1fb5006680ef9301142))
 * speed up browser iterations and add batched browser actions ([d2c67d7](https://github.com/AngerHuman/Muzzle/commit/d2c67d7cd63b70c68c75f726001d49cc27c26d2d))
@@ -387,7 +384,7 @@
 ## [0.8.0](https://github.com/AngerHuman/Muzzle/compare/v0.7.17...v0.8.0) (2026-12-24)
 
 
-### Features
+### Bug Fixes
 
 * add persistent browser sessions Phase 1 engine ([08da315](https://github.com/AngerHuman/Muzzle/commit/08da315c3ae3467296844007269a2ea8828ab35c))
 * persistent browser sessions Phase 1 (0.8.0) ([5ebf19f](https://github.com/AngerHuman/Muzzle/commit/5ebf19f4b3c293fd948d24590c6133bad92583e5))
@@ -476,7 +473,7 @@
 ## [0.7.7](https://github.com/AngerHuman/Muzzle/compare/v0.7.6...v0.7.7) (2026-12-23)
 
 
-### Features
+### Bug Fixes
 
 * direct :9444 binary artifact channel for screenshots (streaming Phase 0) ([deff9c1](https://github.com/AngerHuman/Muzzle/commit/deff9c1f57fa2ce4a3589140e634b12e6c664b05))
 * direct :9444 binary artifact channel for screenshots (streaming Phase 0) ([ce25c47](https://github.com/AngerHuman/Muzzle/commit/ce25c47f12c77ea3472e4cbdaf7da760090ba001))
@@ -542,7 +539,7 @@
 ## [0.7.0](https://github.com/AngerHuman/Muzzle/compare/v0.6.0...v0.7.0) (2026-12-22)
 
 
-### Features
+### Bug Fixes
 
 * add Hub-side Navigator browser runtime and MCP browser tools ([09db866](https://github.com/AngerHuman/Muzzle/commit/09db8668aeea07caee4c7531c2aaca65a86bc98b))
 * add MCP tools for browser operations ([84950c6](https://github.com/AngerHuman/Muzzle/commit/84950c64f6231f6a6a53fca20ee37ba6f43a0feb))
@@ -562,7 +559,7 @@
 ## [0.6.0](https://github.com/AngerHuman/Muzzle/compare/v0.5.1...v0.6.0) (2026-12-21)
 
 
-### Features
+### Bug Fixes
 
 * coalesce update.fetch audit into start/finish rows ([fc0879f](https://github.com/AngerHuman/Muzzle/commit/fc0879fe53c55ebe33127ccaf8596a6c86dad78c))
 * coalesce update.fetch audit into start/finish rows ([32ee7fe](https://github.com/AngerHuman/Muzzle/commit/32ee7fe7bd8559900519ee7203d32060f4ceedd9))
@@ -577,7 +574,7 @@
 ## [0.5.0](https://github.com/AngerHuman/Muzzle/compare/v0.4.1...v0.5.0) (2026-12-20)
 
 
-### Features
+### Bug Fixes
 
 * **web:** polish Hub UI and add a light theme ([b396d43](https://github.com/AngerHuman/Muzzle/commit/b396d439f8f9f0c53df8d4394021e23d0cdade8e))
 * **web:** polish Hub UI and add a light theme ([b6933ce](https://github.com/AngerHuman/Muzzle/commit/b6933ce9eb59655c978c32118cbac23f11a9b0d0))
@@ -585,7 +582,7 @@
 ## [0.4.1](https://github.com/AngerHuman/Muzzle/compare/v0.4.0...v0.4.1) (2026-12-19)
 
 
-### Features
+### Bug Fixes
 
 * **logs:** unify Ops and Sudo into one activity feed ([3bc33b0](https://github.com/AngerHuman/Muzzle/commit/3bc33b05d6b8618ce2d140ebcf89df6d411a06ed))
 * **logs:** unify Ops and Sudo into one activity feed ([6398372](https://github.com/AngerHuman/Muzzle/commit/639837202beffa6db19cb925b749dbd8fb8ba136))
@@ -593,7 +590,7 @@
 ## [0.4.0](https://github.com/AngerHuman/Muzzle/compare/v0.3.2...v0.4.0) (2026-12-19)
 
 
-### Features
+### Bug Fixes
 
 * **sudo:** download execd over mTLS without a user token ([c34fd76](https://github.com/AngerHuman/Muzzle/commit/c34fd76bf5fb4cdf96636d91d2e146c53160e8bb))
 * **sudo:** download execd over mTLS without a user token ([d7a0d69](https://github.com/AngerHuman/Muzzle/commit/d7a0d6982618065846f05aae1377f8a6b1571ded))
@@ -627,7 +624,7 @@
 ## [0.3.0](https://github.com/AngerHuman/Muzzle/compare/v0.2.0...v0.3.0) (2026-12-17)
 
 
-### Features
+### Bug Fixes
 
 * **execd:** give muzzle-execd its own SemVer and public releases ([3d983d8](https://github.com/AngerHuman/Muzzle/commit/3d983d8ce1bc69011dbe474f7248102aa547266b))
 * **execd:** own SemVer and public GitHub Releases ([b012214](https://github.com/AngerHuman/Muzzle/commit/b012214a6c347155b8eb90c9d9924275cd3b83a4))
@@ -644,7 +641,7 @@
 * **secrets:** drop the legacy value column; data is the single source
 * **ops:** secrets.list discloses field presence markers, not sizes
 
-### Features
+### Bug Fixes
 
 * @muzzle/validator, the protocol vocabulary, and the server/web adoption ([70ca95b](https://github.com/AngerHuman/Muzzle/commit/70ca95bbc1ea884ca40767a900cef21e8f128fc5))
 * **agents-qol:** secret note field + curl recipe in get/inject descriptions ([d41b8f5](https://github.com/AngerHuman/Muzzle/commit/d41b8f5473f4bb2c5203d089c6e90ed290699ce4))
