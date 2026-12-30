@@ -900,6 +900,45 @@ describe("createHubServer", () => {
     await teardown(hub);
   });
 
+  test("13b. a duplicate in-flight opId is rejected at receive (T17)", async () => {
+    const gates: Array<() => void> = [];
+    const hub = createTestHub({
+      ops: {
+        onOp: () =>
+          new Promise<void>((resolve) => {
+            gates.push(resolve);
+          }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(7));
+    await waitFor("the first op is dispatched", () => hub.counters.onOp === 1);
+
+    // The same opId while the first is in flight: one structured error, no
+    // second dispatch — two handlers answering one opId would miscorrelate.
+    client.send(makeOp(7));
+    await waitFor("the duplicate error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 7),
+    );
+    expect(hub.counters.onOp).toBe(1);
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 7)).toMatchObject({
+      code: "bad_request",
+      retryable: false,
+    });
+
+    // Once the first op settles, the opId is free again.
+    gates[0]?.();
+    await sleep(20);
+    client.send(makeOp(7));
+    await waitFor("the reused opId dispatches after settle", () => hub.counters.onOp === 2);
+    gates[1]?.();
+
+    await teardown(hub);
+  });
+
   test("14. close racing resolvePeer leaves no tunnel behind", async () => {
     let release!: (value: { ok: true; exclaveId: string }) => void;
     const hub = createTestHub({

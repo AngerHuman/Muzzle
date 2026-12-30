@@ -513,6 +513,14 @@ export function createHubServer(options: HubServerOptions): HubServer {
      * read loop, so acks and renewals behind them are not blocked.
      */
     const opQueue: Op[] = [];
+    /**
+     * T17: opIds accepted (queued or in flight) but not yet settled. A
+     * duplicate in-flight opId is rejected at receive — two handlers
+     * answering the same opId would miscorrelate on the peer. The domain
+     * ports keep the authoritative per-invocation registry; this set is
+     * the kernel's first-line filter.
+     */
+    const acceptedOpIds = new Set<number>();
     let dispatching = false;
     /** Set once the peer answers DRAIN; the close then waits for every accepted op. */
     let drainAcked = false;
@@ -599,6 +607,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
             })
             .finally(() => {
               inflight--;
+              acceptedOpIds.delete(op.opId);
               closeIfDrained();
               kickDispatcher(id);
             });
@@ -855,6 +864,19 @@ export function createHubServer(options: HubServerOptions): HubServer {
           // this op must not wait for a slot. The dispatcher respects the
           // inflight window and the accepted-in-ready rule: an op that arrived
           // before the drain still runs even if the phase flipped meanwhile.
+          // T17: a duplicate in-flight opId is rejected here, before it
+          // takes a queue slot — the peer gets one structured error
+          // instead of two answers racing on the same opId.
+          if (acceptedOpIds.has(msg.opId)) {
+            sendErrorFrame(tunnel, {
+              opId: msg.opId,
+              code: "bad_request",
+              message: "duplicate in-flight opId",
+              retryable: false,
+            });
+            continue readLoop;
+          }
+          acceptedOpIds.add(msg.opId);
           opQueue.push(msg);
           kickDispatcher(exclaveId);
           break;

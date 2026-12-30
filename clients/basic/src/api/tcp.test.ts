@@ -21,7 +21,7 @@ import type {
 } from "@muzzle/protocol/sudo";
 import type { ExclaveOutboundMessage } from "@muzzle/tunnel/exclave";
 import type { Op } from "@muzzle/wire";
-import { ErrorMessage, encodeWireMessage, OpResult } from "@muzzle/wire";
+import { ErrorMessage, encodeWireMessage, MAX_OP_ID, OpResult } from "@muzzle/wire";
 import type { Config } from "../config";
 import type { EgressIdentityProvider, EgressIdentityValue } from "../egress/egress-identity";
 import type {
@@ -34,6 +34,7 @@ import type {
 } from "../exclave/session";
 import { ApiOpError, ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
 import { EGRESS_IDENTITY_OPEN_WAIT_MS, isRetryableOp, TcpApi } from "./tcp";
+import type { TcpOpsTransport } from "./tcp-ops-transport";
 
 /**
  * `TcpApi` against a fake `ExclaveSession`: the sudo ops, the event plane
@@ -3405,6 +3406,34 @@ describe("TcpApi F05 deadlines, late answers and retry contract", () => {
     });
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain(`late error for timed-out op ${op.opId}`);
+  });
+
+  test("the opId wrap skips a pending opId instead of colliding (T17)", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+    const transport = (api as unknown as { transport: TcpOpsTransport }).transport;
+
+    // Park opId 1 in flight, then force the allocator to the wrap point.
+    const firstPending = api.get("k");
+    expect(session.lastOp().opId).toBe(1);
+    (transport as unknown as { nextOpId: number }).nextOpId = MAX_OP_ID;
+
+    // MAX_OP_ID itself is free and is allocated as-is...
+    const secondPending = api.get("k");
+    expect(session.lastOp().opId).toBe(MAX_OP_ID);
+
+    // ...but the NEXT allocation wraps to 1 — still pending — so it must
+    // skip to 2 rather than miscorrelate the answers on one opId.
+    const thirdPending = api.get("k");
+    expect(session.lastOp().opId).toBe(2);
+
+    // Every answer correlates to its own op.
+    session.emitAnswer(OpResult.build({ opId: 2, durationMs: 1, result: { value: "c" } }));
+    await expect(thirdPending).resolves.toBe("c");
+    session.emitAnswer(OpResult.build({ opId: MAX_OP_ID, durationMs: 1, result: { value: "b" } }));
+    await expect(secondPending).resolves.toBe("b");
+    session.emitAnswer(OpResult.build({ opId: 1, durationMs: 1, result: { value: "a" } }));
+    await expect(firstPending).resolves.toBe("a");
   });
 
   test("a late answer for a never-seen opId stays silent (stale/foreign, as before)", async () => {

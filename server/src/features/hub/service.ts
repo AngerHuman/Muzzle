@@ -159,6 +159,16 @@ export class Hub implements PresenceSource, AdminNotifications {
     return this.lifecycle.admit(conn);
   }
 
+  /**
+   * T17: the live slot's generation signal — aborted the moment the slot is
+   * released (evict, supersede, close, shutdown). In-flight op work combines
+   * it with its own deadline signal so a released slot cancels its work.
+   * Undefined when the exclave holds no slot.
+   */
+  slotSignal(exclaveId: string): AbortSignal | undefined {
+    return this.slots.signal(exclaveId);
+  }
+
   /** Any sign of life keeps the slot (and its session row) fresh. */
   heartbeat(peer: ExclaveConnection | AdminChannel, at = Date.now()): void {
     if (!isExclaveConnection(peer)) {

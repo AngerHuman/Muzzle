@@ -1306,12 +1306,8 @@ describe("opsPort deadline enforcement (F05)", () => {
     expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "op_timeout" });
   });
 
-  test("a reused opId after a timeout is not dropped by the prior op's stale mute", async () => {
-    // Review nit: noteOpStart clears any stale timedOutOps entry. The
-    // first call with opId 30 hangs FOREVER (never settles, never sends),
-    // so its mute entry is never consumed by a late frame; the second
-    // call REUSES opId 30 and answers immediately — its RESULT must not
-    // be dropped by the leftover mute.
+  test("a duplicate in-flight opId is rejected without dispatching (T17)", async () => {
+    let releaseFirst!: () => void;
     let calls = 0;
     const handler: ExclaveOpsHandler = {
       describe: () => ({
@@ -1327,38 +1323,117 @@ describe("opsPort deadline enforcement (F05)", () => {
       handle: (conn, payload) => {
         calls += 1;
         if (calls === 1) {
-          // The prior late handler that never settles.
-          return new Promise<OpOutcome>(() => {});
+          return new Promise<OpOutcome>((resolve) => {
+            releaseFirst = () => {
+              conn.send({ type: "ok", opId: payload.opId, result: { first: true } });
+              resolve({ status: "ok", errorCode: null });
+            };
+          });
         }
-        conn.send({ type: "ok", opId: payload.opId, result: {} });
+        conn.send({ type: "ok", opId: payload.opId, result: { second: true } });
         return Promise.resolve({ status: "ok", errorCode: null });
       },
     };
     const rig = makeRig({}, { ops: handler });
     const tunnel = admittedTunnel(rig, "ex_1");
 
+    const first = rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(40, "secrets.list", {}));
+    // Let the first dispatch reach the handler (microtask-deferred).
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(calls).toBe(1);
+
+    // The same opId while the first invocation is in flight: rejected with
+    // one structured error, and the handler is NOT dispatched again.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(40, "secrets.list", {}));
+    expect(calls).toBe(1);
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 40, code: "bad_request" });
+
+    // The first invocation still owns the opId: its answer goes out.
+    releaseFirst();
+    await first;
+    const results = tunnel.results();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ opId: 40 });
+    expect(calls).toBe(1);
+  });
+
+  test("a reused opId after a timeout is rejected while the old handler lingers; the late frame is dropped (T17)", async () => {
+    // T17 reverses the old review-nit behavior: the mute is NOT cleared on
+    // reuse. The first call with opId 41 hangs until released, so its
+    // invocation lingers (muted) past the op_timeout answer; a reuse while
+    // it lingers is rejected as a duplicate, and the old handler's late
+    // frame is dropped through its own responder.
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const handler: ExclaveOpsHandler = {
+      describe: () => ({
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: (conn, payload) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<OpOutcome>((resolve) => {
+            releaseFirst = () => {
+              conn.send({ type: "ok", opId: payload.opId, result: { late: true } });
+              resolve({ status: "ok", errorCode: null });
+            };
+          });
+        }
+        conn.send({ type: "ok", opId: payload.opId, result: { second: true } });
+        return Promise.resolve({ status: "ok", errorCode: null });
+      },
+    };
+    const rig = makeRig({}, { ops: handler });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // First op: the deadline fires, one op_timeout error; the handler runs on.
     await rig.ports.opsPort.onOp("ex_1", tunnel, {
-      ...makeOp(30, "secrets.list", {}),
+      ...makeOp(41, "secrets.list", {}),
       deadlineMs: 50,
     });
-    // First op: exactly one op_timeout error, no result.
     expect(tunnel.sent).toHaveLength(1);
     expect(tunnel.sent[0]).toMatchObject({
       type: MESSAGE_TYPE.ERROR,
-      opId: 30,
+      opId: 41,
       code: "op_timeout",
     });
 
-    // Reuse the same opId: the new op answers immediately and its RESULT
-    // must leave the tunnel (not be swallowed by the stale mute).
+    // Reuse the opId while the old handler still lingers: rejected as a
+    // duplicate in-flight opId; the handler is not dispatched again.
     await rig.ports.opsPort.onOp("ex_1", tunnel, {
-      ...makeOp(30, "secrets.list", {}),
+      ...makeOp(41, "secrets.list", {}),
       deadlineMs: 5_000,
     });
+    expect(calls).toBe(1);
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(2);
+    expect(errors[1]).toMatchObject({ opId: 41, code: "bad_request" });
+
+    // The old handler finally settles: its LATE ok is dropped (muted),
+    // never miscorrelated as an answer to the rejected reuse.
+    releaseFirst();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(tunnel.results()).toHaveLength(0);
     expect(tunnel.sent).toHaveLength(2);
+
+    // Once the old handler settled, the opId is free again.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(41, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+    expect(calls).toBe(2);
     const results = tunnel.results();
     expect(results).toHaveLength(1);
-    expect(results[0]?.opId).toBe(30);
+    expect(results[0]).toMatchObject({ opId: 41 });
   });
 
   test("the caller deadline is clamped to the method's Hub cap", async () => {

@@ -202,7 +202,15 @@ export class TcpOpsTransport {
       );
     }
 
-    const opId = this.nextOpId;
+    // T17: the id allocation must never collide with a PENDING op — a reused
+    // in-flight opId would miscorrelate the answers (the wrap at MAX_OP_ID
+    // is the obvious case, but any reuse is checked). The skip loop is
+    // bounded by the pending count: with fewer pending ops than the id
+    // space, a free id is always reachable within pending.size + 1 steps.
+    let opId = this.nextOpId;
+    for (let skipped = 0; this.pending.has(opId) && skipped < this.pending.size; skipped++) {
+      opId = opId >= MAX_OP_ID ? 1 : opId + 1;
+    }
     this.nextOpId = opId >= MAX_OP_ID ? 1 : opId + 1;
 
     // F05: the wire deadline is Hub-safe — never above the Hub's enforced
