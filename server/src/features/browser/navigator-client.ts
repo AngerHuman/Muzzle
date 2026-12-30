@@ -24,7 +24,7 @@
  * existing import paths keep working unchanged.
  */
 
-import type { BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
+import type { BrowserProfileStatus, BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
   type DownloadArtifactDescriptor,
@@ -279,7 +279,7 @@ export class NavigatorClient {
     input: NavigatorSessionOpen,
     timeoutMs?: number,
     opts: { signal?: AbortSignal } = {},
-  ): Promise<{ ok: boolean; sessionId: string; profileStatus?: "created" | "restored" }> {
+  ): Promise<{ ok: boolean; sessionId: string; profileStatus?: BrowserProfileStatus }> {
     const answer = await this.callDto(
       NavigatorOpenAnswerDto,
       "POST",

@@ -136,6 +136,94 @@ export const BROWSER_ERROR_MESSAGES = {
 } as const;
 
 /**
+ * The browser wire error-code vocabulary — DERIVED from the single owned
+ * message catalog above (SSOT-08): every catalog key is a representable
+ * code, so a code the catalog can emit can never fall outside the type,
+ * and ops.ts no longer maintains a handwritten mirror union.
+ */
+export type BrowserErrorCode = keyof typeof BROWSER_ERROR_MESSAGES;
+
+/**
+ * The navigator-to-Hub error-code mapping (SSOT-08): ONE table owning which
+ * navigator `NavigatorError` codes keep their structured meaning through the
+ * Hub instead of flattening to `navigator_error`. Both the service layer
+ * (`asBrowserServiceError`) and the ops layer (the screenshot artifact
+ * codes) read this table, so a navigator code can never be mapped on one
+ * surface and flattened on the other — the pre-0.10.13 gap where
+ * `screenshot_too_large` / `artifact_too_large` /
+ * `screenshot_blocked_sensitive` / `screenshot_unmaskable` were handled
+ * inline in ops.ts while the service mapping flattened them.
+ *
+ * The mapping is code-only: the message text always comes from the single
+ * owned catalog above (Hub-controlled, never the navigator's raw string —
+ * a fixed whitelist). The Record annotation compile-checks every Hub code
+ * against the catalog; the contract test re-checks it at runtime and drives
+ * `asBrowserServiceError` over every entry.
+ */
+export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<string, BrowserErrorCode>> = {
+  // Session and policy codes with their own Hub meaning.
+  unknown_session: "session_not_found",
+  not_allowed: "not_allowed",
+  record_video_unavailable: "record_video_unavailable",
+  // Round-4 finding 7: open/lifecycle TIMEOUT codes map to one stable,
+  // actionable Hub error instead of flattening to the generic navigator_error.
+  timeout: "navigator_timeout",
+  launch_timeout: "navigator_timeout",
+  context_create_timeout: "navigator_timeout",
+  page_create_timeout: "navigator_timeout",
+  context_close_timeout: "navigator_timeout",
+  proxy_stop_timeout: "navigator_timeout",
+  browser_close_timeout: "navigator_timeout",
+  close_lock_timeout: "navigator_timeout",
+  // Agent-actionable structured codes pass through with Hub-controlled text.
+  snapshot_too_large: "snapshot_too_large",
+  snapshot_timeout: "snapshot_timeout",
+  snapshot_unredactable: "snapshot_unredactable",
+  snapshot_blocked_sensitive: "snapshot_blocked_sensitive",
+  snapshot_not_settled: "snapshot_not_settled",
+  snapshot_capture_failed: "snapshot_capture_failed",
+  screenshot_timeout: "screenshot_timeout",
+  click_at_out_of_viewport: "click_at_out_of_viewport",
+  act_timeout: "act_timeout",
+  act_fill_disabled: "act_fill_disabled",
+  act_fill_not_fillable: "act_fill_not_fillable",
+  act_dialog_auto_dismissed: "act_dialog_auto_dismissed",
+  act_native_shortcut: "act_native_shortcut",
+  act_native_control: "act_native_control",
+  act_target_unresolvable: "act_target_unresolvable",
+  // 0.9.19 drag / browser.reload: NOT idempotent, so their timeout codes
+  // keep their own structured meaning instead of flattening to
+  // navigator_timeout.
+  drag_out_of_viewport: "drag_out_of_viewport",
+  drag_timeout: "drag_timeout",
+  drag_failed: "drag_failed",
+  reload_timeout: "reload_timeout",
+  reload_failed: "reload_failed",
+  fill_cross_origin_target: "fill_cross_origin_target",
+  fill_target_unresolvable: "fill_target_unresolvable",
+  // Phase 1 persistent profiles.
+  profile_unrestorable: "profile_unrestorable",
+  profile_storage_disabled: "profile_storage_disabled",
+  profile_io: "profile_io",
+  // Round-5 finding 3: control-channel unreachable and non-profile
+  // launch/setup failures get stable codes.
+  unreachable: "navigator_unavailable",
+  launch_failed: "navigator_launch_failed",
+  setup_failed: "navigator_setup_failed",
+  // Screenshot artifact codes (the ops layer answers these directly; see
+  // ops.ts browser.screenshot).
+  screenshot_too_large: "screenshot_too_large",
+  artifact_too_large: "artifact_too_large",
+  screenshot_blocked_sensitive: "screenshot_blocked_sensitive",
+  screenshot_unmaskable: "screenshot_unmaskable",
+  // Navigator file download support.
+  download_too_large: "download_too_large",
+  download_timeout: "download_timeout",
+  download_failed: "download_failed",
+  artifact_quota_exceeded: "artifact_quota_exceeded",
+};
+
+/**
  * 0.9.17: the same-caller `profile_in_use` recovery text. When the profile
  * lock is held by a REGISTERED session owned by the SAME (exclaveId,
  * hubSessionId) caller, the error names that session id (message +
@@ -185,66 +273,18 @@ export type BrowserSessionCapKind = "global" | "per_exclave" | "recording";
  * throw BrowserServiceError without forming an import cycle; service.ts
  * re-exports both, keeping the feature's public import path
  * (features/browser/service) unchanged. Extracted from service.ts (ticket
- * 8e4e5); the codes, constructor and semantics are unchanged.
+ * 8e4e5).
+ *
+ * The service-layer codes are the SAME derived vocabulary as
+ * `BrowserErrorCode` (SSOT-08). The service layer throws a subset by
+ * convention, but the type admits the full catalog so a navigator-mapped
+ * code can never be unrepresentable: the pre-0.10.13 union omitted catalog
+ * codes the navigator emits (`screenshot_too_large`, `artifact_too_large`,
+ * `screenshot_blocked_sensitive`, `screenshot_unmaskable`,
+ * `download_unsupported`), which could then only flatten to
+ * `navigator_error`.
  */
-export type BrowserServiceErrorCode =
-  | "browser_disabled"
-  | "session_not_found"
-  | "session_terminated"
-  | "record_video_disabled"
-  | "record_video_unavailable"
-  | "not_allowed"
-  | "not_found"
-  | "secret_unsupported"
-  | "secret_pending"
-  | "human_required"
-  | "approval_required_upgrade_client"
-  | "policy_not_supported"
-  | "operation_already_consumed"
-  | "operation_already_terminal"
-  | "fill_aborted"
-  | "navigator_error"
-  | "navigator_unavailable"
-  | "navigator_launch_failed"
-  | "navigator_setup_failed"
-  | "snapshot_too_large"
-  | "snapshot_timeout"
-  | "snapshot_unredactable"
-  | "snapshot_blocked_sensitive"
-  | "snapshot_not_settled"
-  | "snapshot_capture_failed"
-  | "screenshot_timeout"
-  | "click_at_out_of_viewport"
-  | "act_timeout"
-  | "act_fill_disabled"
-  | "act_fill_not_fillable"
-  | "act_dialog_auto_dismissed"
-  | "act_native_shortcut"
-  | "act_native_control"
-  | "act_target_unresolvable"
-  | "drag_out_of_viewport"
-  | "drag_timeout"
-  | "drag_failed"
-  | "reload_timeout"
-  | "reload_failed"
-  | "fill_cross_origin_target"
-  | "fill_target_unresolvable"
-  | "upstream_unavailable"
-  | "upstream_auth"
-  | "upstream_timeout"
-  | "upstream_rate_limited"
-  | "rate_limited"
-  | "profile_in_use"
-  | "profile_unrestorable"
-  | "profile_quota_exceeded"
-  | "profile_storage_disabled"
-  | "profile_io"
-  | "navigator_timeout"
-  | "download_too_large"
-  | "download_timeout"
-  | "download_failed"
-  | "artifact_quota_exceeded"
-  | "server_error";
+export type BrowserServiceErrorCode = BrowserErrorCode;
 
 export class BrowserServiceError extends Error {
   constructor(

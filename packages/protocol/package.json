@@ -21,13 +21,15 @@
     "./browser-dto": "./src/browser-dto.ts",
     "./host-state": "./src/host-state.ts",
     "./operations": "./src/operations.ts",
+    "./operations-dto": "./src/operations-dto.ts",
     "./os-accounts": "./src/os-accounts.ts",
     "./http-body": "./src/http-body.ts",
     "./insecure-knobs": "./src/insecure-knobs.ts",
     "./network": "./src/network.ts",
     "./env": "./src/env.ts",
     "./op-deadlines": "./src/op-deadlines.ts",
-    "./update": "./src/update.ts"
+    "./update": "./src/update.ts",
+    "./version-dto": "./src/version-dto.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"

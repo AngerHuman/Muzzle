@@ -13,24 +13,12 @@
  * caught by the binary itself, not only by the parent.
  */
 
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { sha256File } from "@muzzle/node-kit/fs";
 import { BUILD_VERSION } from "../version";
 
 /** True for the early `--self-check` invocation (handled before config). */
 export function isSelfCheckInvocation(argv: readonly string[]): boolean {
   return argv.includes("--self-check");
-}
-
-/** sha256 of a file, streamed: the binary is tens of MiB. */
-export function sha256File(path: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(path);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex")));
-    stream.on("error", reject);
-  });
 }
 
 /** The payload `--self-check` prints for `path` (its own executable). */

@@ -67,6 +67,23 @@ export interface SocketHooks {
 export type TunnelCloseCode = WireCloseCode | 1006;
 
 /**
+ * The close codes that end a session instead of retrying — certificate and
+ * identity failures: 4401 (invalid certificate), 4402 (untrusted server),
+ * 4403 (revoked). ONE owner for the terminal set (SSOT-10): the tunnel's
+ * default reconnect policy and the exclave client's close table both read
+ * it, so a code can never be terminal on one surface and retried on the
+ * other. `satisfies` keeps every member inside the wire vocabulary.
+ */
+export const TERMINAL_CLOSE_CODES = [4401, 4402, 4403] as const satisfies readonly WireCloseCode[];
+
+const TERMINAL_CLOSE_CODE_SET: ReadonlySet<number> = new Set<number>(TERMINAL_CLOSE_CODES);
+
+/** True when the close code is terminal for reconnect purposes. */
+export function isTerminalCloseCode(code: number): boolean {
+  return TERMINAL_CLOSE_CODE_SET.has(code);
+}
+
+/**
  * Transport-only lifecycle of a single connection. The kernel knows nothing
  * about the protocol phase: `"open"` means the socket is usable, not that the
  * handshake finished. Phase (`handshaking`/`ready`/`draining`) and the

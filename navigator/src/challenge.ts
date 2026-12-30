@@ -65,9 +65,15 @@
  * sync.
  */
 
+import type { BrowserChallengeKind } from "@muzzle/protocol/browser-dto";
 import type { Page } from "playwright-core";
 
-export type ChallengeKind = "cloudflare" | "anubis" | "generic";
+/**
+ * The known interstitial kinds — an alias of the shared protocol vocabulary
+ * (SSOT-09), never a redeclared union: a kind added to
+ * `@muzzle/protocol/browser-dto` BROWSER_CHALLENGE_KINDS is accepted here.
+ */
+export type ChallengeKind = BrowserChallengeKind;
 
 export interface ChallengeState {
   detected: boolean;

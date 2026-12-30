@@ -4,8 +4,10 @@
 #
 # Every stage copies ALL workspace package.json manifests so Bun can resolve
 # the workspace graph, then installs with --filter so the image links only the
-# workspaces it actually needs. Camoucat/Playwright (@muzzle/navigator),
-# e2e and scripts never enter this image.
+# workspaces it actually needs. Camoucat/Playwright (@muzzle/navigator) and
+# e2e never enter this image; the scripts workspace enters the RUNTIME stage
+# only, for the `bun run pair` operator entrypoint (0.10.13 T45) — its
+# dependencies are workspace-only, so no external package comes with it.
 
 # ---- web console build ----------------------------------------------------
 # Bundle the SPA with `bun build`: the dev server (Vite) is a devDependency
@@ -20,6 +22,7 @@ COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY scripts/package.json ./scripts/
+COPY packages/node-kit/package.json packages/node-kit/tsconfig.json ./packages/node-kit/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY packages/wire/package.json packages/wire/tsconfig.json ./packages/wire/
@@ -74,6 +77,7 @@ COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY scripts/package.json ./scripts/
+COPY packages/node-kit/package.json packages/node-kit/tsconfig.json ./packages/node-kit/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY packages/wire/package.json packages/wire/tsconfig.json ./packages/wire/
@@ -83,14 +87,23 @@ COPY web/package.json ./web/
 
 # Filtered install: only what the Hub runtime needs — the server, the exclave
 # client tree (clients/basic, which the console compiles into artifacts at
-# runtime) and execd (whose tree the console builds for download tokens).
-# @muzzle/navigator (camoucat/playwright), e2e, scripts and web are NOT
-# installed.
+# runtime), execd (whose tree the console builds for download tokens) and the
+# scripts workspace (0.10.13 T45: `docker exec -it muzzle bun run pair` runs
+# scripts/pair.ts from /app, which resolves @muzzle/protocol through the
+# scripts workspace's own node_modules links; those deps are workspace-only,
+# so no external package enters the image).
+# @muzzle/navigator (camoucat/playwright), e2e and web are NOT installed.
 RUN bun install --frozen-lockfile --production \
-    --filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd
+    --filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd \
+    --filter @muzzle/scripts
 
 COPY server/src ./server/src
 COPY server/fixtures ./server/fixtures
+# Operator entrypoint exec'd into the running container (0.10.13 T45):
+# `docker exec -it muzzle bun run pair` mints a web console pairing code
+# against the API_PORT the Hub binds (MUZZLE_URL still wins when set).
+# pair.ts reaches ../server/src/features/auth/pairing, copied above.
+COPY scripts/pair.ts ./scripts/pair.ts
 COPY clients/basic ./clients/basic
 # The console mints execd download tokens by building this tree at runtime.
 COPY clients/execd ./clients/execd
@@ -102,6 +115,9 @@ COPY packages/validator ./packages/validator
 # exclave build.
 COPY packages/wire ./packages/wire
 COPY packages/tunnel ./packages/tunnel
+# The shared node fs/crypto primitives: imported at runtime by the server and
+# by the exclave/execd trees the console compiles into artifacts in this image.
+COPY packages/node-kit ./packages/node-kit
 COPY --from=web /app/web/dist ./web/dist
 
 # 0.10.9 T25: the server now runs as the non-root `bun` user (the entrypoint

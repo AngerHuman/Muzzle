@@ -16,6 +16,7 @@ COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY scripts/package.json ./scripts/
+COPY packages/node-kit/package.json ./packages/node-kit/
 COPY packages/protocol/package.json ./packages/protocol/
 COPY packages/validator/package.json ./packages/validator/
 COPY packages/wire/package.json ./packages/wire/

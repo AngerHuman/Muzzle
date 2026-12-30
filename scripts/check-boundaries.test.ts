@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 /**
  * The dependency-graph rules of the Move A contract consolidation,
@@ -291,5 +291,222 @@ describe("boundaries: no sync file creation without an explicit mode", () => {
       }
     }
     expect([...new Set(offenders)].sort()).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Docker packaging parity (0.10.13 T40/T45 follow-ups). Every image stage that runs
+// `bun install --frozen-lockfile` must carry ALL workspace manifests (Bun
+// resolves the whole workspace graph from bun.lock — a missing manifest fails
+// the install), every workspace a copied source tree imports at runtime
+// must have its sources copied into the SAME stage (workspace exports point at
+// ./src, so a missing source tree surfaces as a runtime "Cannot find module"),
+// and the runtime stage must carry the operator entrypoints exec'd into the
+// container (REQUIRED_FINAL_STAGE_COPIES) together with the sources their
+// relative imports reach. Adding a workspace package or entrypoint without
+// these COPY lines breaks the Docker builds; this gate fails by
+// Dockerfile / stage / package instead.
+// ---------------------------------------------------------------------------
+
+const DOCKERFILES = [
+  "server/Dockerfile",
+  "navigator/Dockerfile",
+  "e2e/browser/Dockerfile",
+] as const;
+
+/**
+ * Host sources the FINAL (runtime) stage of an image must copy, beyond what
+ * the import scan proves: operator entrypoints exec'd into the running
+ * container. 0.10.13 T45: `docker exec -it muzzle bun run pair` needs
+ * scripts/pair.ts in the server image (the root package.json `pair` script
+ * runs `bun scripts/pair.ts` from /app).
+ */
+const REQUIRED_FINAL_STAGE_COPIES: Record<string, string[]> = {
+  "server/Dockerfile": ["scripts/pair.ts"],
+};
+
+/**
+ * Workspace filters the FINAL stage's `bun install` must include so the
+ * operator entrypoints above actually RESOLVE their workspace imports inside
+ * the image: bun links workspace dependencies per-workspace, so a script at
+ * /app/scripts resolves @muzzle/* only through the scripts workspace's own
+ * node_modules links. 0.10.13 T45: pair.ts imports
+ * @muzzle/protocol/vocabulary — without `--filter @muzzle/scripts` the
+ * container fails with "Cannot find module" at exec time.
+ */
+const REQUIRED_FINAL_STAGE_INSTALL_FILTERS: Record<string, string[]> = {
+  "server/Dockerfile": ["@muzzle/scripts"],
+};
+
+/** Workspace package name -> repo-relative directory (from the root manifest). */
+function workspaceDirs(): Map<string, string> {
+  const root = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+    workspaces?: string[];
+  };
+  const dirs = new Map<string, string>();
+  for (const dir of root.workspaces ?? []) {
+    const manifest = JSON.parse(readFileSync(join(REPO_ROOT, dir, "package.json"), "utf8")) as {
+      name?: string;
+    };
+    if (manifest.name !== undefined) dirs.set(manifest.name, dir);
+  }
+  return dirs;
+}
+
+interface DockerStage {
+  name: string;
+  copySources: string[];
+  installs: boolean;
+  installLines: string[];
+}
+
+/** The build stages of one Dockerfile with their host-side COPY sources. */
+function dockerStages(dockerfile: string): DockerStage[] {
+  // Join line continuations so multi-line RUN/COPY instructions parse as one.
+  const text = readFileSync(join(REPO_ROOT, dockerfile), "utf8").replace(/\\\r?\n/g, " ");
+  const stages: DockerStage[] = [];
+  let current: DockerStage | undefined;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    const from = /^FROM\s+(\S+)(?:\s+[Aa][Ss]\s+(\S+))?/.exec(line);
+    if (from !== null) {
+      current = {
+        name: from[2] ?? from[1] ?? "?",
+        copySources: [],
+        installs: false,
+        installLines: [],
+      };
+      stages.push(current);
+      continue;
+    }
+    if (current === undefined) continue;
+    if (/^RUN\s+.*\bbun install\b/.test(line)) {
+      current.installs = true;
+      current.installLines.push(line);
+    }
+    const copy = /^COPY\s+(.+)$/.exec(line);
+    if (copy === null) continue;
+    const tokens = (copy[1] ?? "").split(/\s+/);
+    if ((tokens[0] ?? "").startsWith("--from=")) continue; // stage-internal, not host
+    // The last token is the destination; the rest are host sources.
+    current.copySources.push(...tokens.slice(0, -1));
+  }
+  return stages;
+}
+
+/** Runtime TypeScript files under one copied host path (node_modules excluded). */
+function copiedSourceFiles(source: string): string[] {
+  const abs = join(REPO_ROOT, source);
+  if (!existsSync(abs)) return [];
+  if (statSync(abs).isFile()) {
+    return /\.(ts|tsx)$/.test(abs) ? [abs] : [];
+  }
+  return [...new Bun.Glob("**/*.{ts,tsx}").scanSync(abs)]
+    .filter((file) => !file.split("/").includes("node_modules"))
+    .map((file) => join(abs, file));
+}
+
+describe("boundaries: Docker images carry the whole workspace graph", () => {
+  test("every install stage copies every workspace manifest", () => {
+    const workspaces = workspaceDirs();
+    for (const dockerfile of DOCKERFILES) {
+      for (const stage of dockerStages(dockerfile)) {
+        if (!stage.installs) continue;
+        for (const [name, dir] of workspaces) {
+          const copied = stage.copySources.some(
+            (src) => src === dir || src === `${dir}/package.json`,
+          );
+          expect(
+            copied,
+            `${dockerfile} stage "${stage.name}" runs bun install without the ${name} manifest (${dir}/package.json)`,
+          ).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("every workspace a copied tree imports has its sources in the same stage", () => {
+    const workspaces = workspaceDirs();
+    for (const dockerfile of DOCKERFILES) {
+      for (const stage of dockerStages(dockerfile)) {
+        const imported = new Set<string>();
+        for (const source of stage.copySources) {
+          for (const file of copiedSourceFiles(source)) {
+            // Tests never execute inside the images; only runtime imports can
+            // break them, so test/e2e files are out of scope here.
+            if (/\.(test|e2e)\.(ts|tsx)$/.test(file)) continue;
+            for (const spec of importSpecifiers(stripComments(readFileSync(file, "utf8")))) {
+              if (!spec.startsWith("@muzzle/")) continue;
+              imported.add(spec.split("/").slice(0, 2).join("/"));
+            }
+          }
+        }
+        for (const name of imported) {
+          const dir = workspaces.get(name);
+          if (dir === undefined) continue;
+          const copied = stage.copySources.some(
+            (src) => src === dir || src.startsWith(`${dir}/src`),
+          );
+          expect(
+            copied,
+            `${dockerfile} stage "${stage.name}" copies sources importing ${name} but not ${dir}/src`,
+          ).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("the runtime stage copies the operator entrypoints and their relative imports", () => {
+    for (const [dockerfile, required] of Object.entries(REQUIRED_FINAL_STAGE_COPIES)) {
+      const stages = dockerStages(dockerfile);
+      const final = stages[stages.length - 1];
+      expect(final, `${dockerfile} has no build stages`).toBeDefined();
+      if (final === undefined) continue;
+      for (const source of required) {
+        expect(
+          final.copySources.includes(source),
+          `${dockerfile} runtime stage misses the operator entrypoint ${source}`,
+        ).toBe(true);
+        // A required script's RELATIVE imports must resolve into sources the
+        // same stage copies (pair.ts reaches ../server/src/features/auth/pairing).
+        if (!/\.(ts|tsx)$/.test(source)) continue;
+        const text = stripComments(readFileSync(join(REPO_ROOT, source), "utf8"));
+        for (const spec of importSpecifiers(text)) {
+          if (!spec.startsWith(".")) continue;
+          const resolved = join(REPO_ROOT, dirname(source), spec);
+          const candidates = [
+            resolved,
+            `${resolved}.ts`,
+            `${resolved}.tsx`,
+            join(resolved, "index.ts"),
+          ];
+          const covered = final.copySources.some((src) => {
+            const abs = join(REPO_ROOT, src);
+            return candidates.some((c) => c === abs || c.startsWith(`${abs}/`));
+          });
+          expect(
+            covered,
+            `${dockerfile} runtime stage copies ${source} but not its relative import ${spec}`,
+          ).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("the runtime stage install links the workspaces its entrypoints import", () => {
+    for (const [dockerfile, filters] of Object.entries(REQUIRED_FINAL_STAGE_INSTALL_FILTERS)) {
+      const stages = dockerStages(dockerfile);
+      const final = stages[stages.length - 1];
+      expect(final, `${dockerfile} has no build stages`).toBeDefined();
+      if (final === undefined) continue;
+      const install = final.installLines.join(" ");
+      expect(install.length > 0, `${dockerfile} runtime stage runs no bun install`).toBe(true);
+      for (const filter of filters) {
+        expect(
+          install.includes(`--filter ${filter}`),
+          `${dockerfile} runtime install misses --filter ${filter}; its operator entrypoints would fail with "Cannot find module" at exec time`,
+        ).toBe(true);
+      }
+    }
   });
 });

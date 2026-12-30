@@ -2,9 +2,11 @@ import { Database, SQLiteError } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  ACTIVE_OPERATION_STATUSES,
   computeOperationRequestHash,
   OPERATION_EXPIRED_ERROR_CODE,
   OPERATION_LIMITS,
+  OPERATION_STATUSES,
   type OperationStatus,
 } from "@muzzle/protocol/operations";
 import { parseArgsJson } from "./args";
@@ -125,6 +127,18 @@ function secretsDdl(table: string): string {
   updated_at TEXT NOT NULL
 );`;
 }
+
+/**
+ * The operations status vocabularies as SQL lists, DERIVED from the protocol
+ * constants (SSOT-05) so the fresh DDL cannot drift from the runtime
+ * cascades: a status added to `@muzzle/protocol/operations` lands in the
+ * CHECK constraint and the active-status index automatically. The
+ * schema/protocol parity test re-checks the rendered DDL at runtime.
+ */
+const OPERATION_STATUS_SQL_LIST = OPERATION_STATUSES.map((status) => `'${status}'`).join(",");
+const ACTIVE_OPERATION_STATUS_SQL_LIST = ACTIVE_OPERATION_STATUSES.map(
+  (status) => `'${status}'`,
+).join(",");
 
 const SCHEMA = `
 -- Policy layer: Muzzle's own authority (key, type, modes, scopes, note).
@@ -305,7 +319,7 @@ CREATE TABLE IF NOT EXISTS operations (
   requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (requires_approval IN (0,1)),
   idempotency_key TEXT,
   request_hash TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending','waiting_human','ready','consumed','denied','expired','cancelled','revoked','failed')),
+  status TEXT NOT NULL CHECK (status IN (${OPERATION_STATUS_SQL_LIST})),
   summary TEXT NOT NULL,
   details_json TEXT NOT NULL DEFAULT '{}',
   policy_meta_json TEXT,
@@ -328,7 +342,7 @@ CREATE INDEX IF NOT EXISTS idx_operations_exclave ON operations(exclave_id, crea
 CREATE INDEX IF NOT EXISTS idx_operations_created ON operations(created_at DESC, id DESC);
 -- The expiry sweeper and lazy expiry lead with the status filter.
 CREATE INDEX IF NOT EXISTS idx_operations_expiry
-  ON operations(expires_at) WHERE status IN ('pending','waiting_human','ready');
+  ON operations(expires_at) WHERE status IN (${ACTIVE_OPERATION_STATUS_SQL_LIST});
 -- The PERMANENT idempotency guard (not partial active-only): a delayed retry
 -- after consumed/denied must never create a second operation. The key is
 -- freed only by the 30-day terminal retention prune.

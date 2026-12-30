@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_UPDATE_CHUNK_BYTES, type UpdateChunk } from "@muzzle/protocol/update";
-import { MAX_INT31, MAX_OP_ID as PROTOCOL_MAX_OP_ID } from "@muzzle/protocol/vocabulary";
+import {
+  MAX_INT31,
+  MAX_OP_ID as PROTOCOL_MAX_OP_ID,
+  MAX_TIMER_DELAY_MS as PROTOCOL_MAX_TIMER_DELAY_MS,
+} from "@muzzle/protocol/vocabulary";
 import {
   encodeWireMessage,
   MAX_OP_ID,
+  MAX_TIMER_DELAY_MS,
   MAX_U32,
   OP_REQUEST_MAX_BYTES,
   OP_RESULT_MAX_BYTES,
@@ -27,6 +32,15 @@ describe("wire/protocol constant contract", () => {
     expect(PROTOCOL_MAX_OP_ID).toBe(MAX_INT31);
     expect(MAX_OP_ID).toBe(PROTOCOL_MAX_OP_ID);
     expect(MAX_OP_ID).toBe(0x7fffffff);
+  });
+
+  test("MAX_TIMER_DELAY_MS is the same 2^31-1 setTimeout cap in both owners (DRY-18)", () => {
+    // Every re-arm/backoff loop (tunnel exclave, navigator sessions and
+    // session pool, exclave egress manager) bounds its delay by this
+    // constant instead of mirroring the literal.
+    expect(PROTOCOL_MAX_TIMER_DELAY_MS).toBe(MAX_INT31);
+    expect(MAX_TIMER_DELAY_MS).toBe(PROTOCOL_MAX_TIMER_DELAY_MS);
+    expect(MAX_TIMER_DELAY_MS).toBe(0x7fffffff);
   });
 
   test("the Op request cap is 128 KiB and the OpResult result cap is 256 KiB", () => {

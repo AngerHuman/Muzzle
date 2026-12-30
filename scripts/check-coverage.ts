@@ -6,7 +6,8 @@
  * asserts something stronger and more stable than a number: every product file
  * under `server/src/**`, `clients/basic/src/**`, `clients/execd/src/**`,
  * `navigator/src/**`, `packages/protocol/src/**`, `packages/validator/src/**`,
- * `packages/wire/src/**`, `packages/tunnel/src/**` and `web/src/**` has an
+ * `packages/wire/src/**`, `packages/tunnel/src/**`, `packages/node-kit/src/**`
+ * and `web/src/**` has an
  * `SF` record — and, since 0.10.10, at least one hit line (`LH > 0`): a file
  * that is imported but never executed is dead weight the manifest alone would
  * not catch. On top of the per-file floor, the PRODUCT-wide lines-hit
@@ -54,6 +55,7 @@ const PRODUCT_ROOTS = [
   "packages/validator/src",
   "packages/wire/src",
   "packages/tunnel/src",
+  "packages/node-kit/src",
   "web/src",
 ] as const;
 /**

@@ -1,7 +1,10 @@
 import type {
+  BrowserActAction,
   BrowserAutoScreenshotMode,
+  BrowserChallengeKind,
   BrowserProfileStatus,
   BrowserSnapshotMode,
+  BrowserFillStatus as SharedBrowserFillStatus,
 } from "@muzzle/protocol/browser-dto";
 import type {
   DownloadArtifactDescriptor,
@@ -73,8 +76,11 @@ export interface SecretListPaging {
 
 // --- browser (navigator) ops ---------------------------------------------------
 
-/** The action-only whitelist the Hub accepts on `browser.act`. */
-export type BrowserAction = "click" | "fill" | "type" | "press" | "click_at" | "drag";
+/**
+ * The action-only whitelist the Hub accepts on `browser.act` — an alias of
+ * the shared protocol vocabulary (SSOT-09), never a redeclared union.
+ */
+export type BrowserAction = BrowserActAction;
 
 /**
  * One drag endpoint (`from`/`to`, 0.9.19): exactly one of `ref` (aria
@@ -147,7 +153,7 @@ export interface BrowserActParams {
  */
 export interface BrowserChallengeState {
   detected: boolean;
-  kind: "cloudflare" | "anubis" | "generic" | null;
+  kind: BrowserChallengeKind | null;
 }
 
 /**
@@ -322,7 +328,11 @@ export interface BrowserActResult extends BrowserInlineScreenshotFields {
   download?: DownloadArtifactDescriptor;
 }
 
-export type BrowserFillStatus = "filled" | "no_form" | "challenge";
+/**
+ * The fill-status vocabulary of a browser fill answer — an alias of the
+ * shared protocol vocabulary (SSOT-09).
+ */
+export type BrowserFillStatus = SharedBrowserFillStatus;
 
 /**
  * The `browser.fill_secret` answer (0.10.0 PR 3). The sync fast-path keeps

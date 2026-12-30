@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { BROWSER_CHALLENGE_KINDS, BROWSER_FILL_STATUSES } from "@muzzle/protocol/browser-dto";
 import type { OperationSnapshot } from "@muzzle/protocol/operations";
 import { type Api, ApiOpError } from "../api";
 import { BrowserFillSecretTool } from "./browser";
@@ -516,6 +517,40 @@ describe("browser_fill_secret approval flow (0.10.0 PR 3)", () => {
         value: "x",
       } as never),
     ).toThrow("malformed");
+  });
+
+  test("readSecretBrowserClaim accepts every shared vocabulary value (SSOT-09)", () => {
+    // The claim reader validates against the shared protocol lists, so every
+    // value the Hub wire DTOs accept is accepted here — no local mirror can
+    // drift and reject a legitimate answer.
+    for (const status of BROWSER_FILL_STATUSES) {
+      const claim = readSecretBrowserClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.browser",
+        filled: ["password"],
+        status,
+      } as never);
+      expect(claim.status).toBe(status);
+    }
+    for (const kind of BROWSER_CHALLENGE_KINDS) {
+      const claim = readSecretBrowserClaim({
+        operationId: OPERATION_ID,
+        kind: "secret.browser",
+        filled: [],
+        status: "challenge",
+        challenge: { detected: true, kind },
+      } as never);
+      expect(claim.challenge).toEqual({ detected: true, kind });
+    }
+    // null kind (UNVERIFIABLE) stays valid.
+    const unverifiable = readSecretBrowserClaim({
+      operationId: OPERATION_ID,
+      kind: "secret.browser",
+      filled: [],
+      status: "challenge",
+      challenge: { detected: true, kind: null },
+    } as never);
+    expect(unverifiable.challenge).toEqual({ detected: true, kind: null });
   });
 
   test("readSecretBrowserClaim rejects an unknown status or a malformed challenge (fail closed)", () => {

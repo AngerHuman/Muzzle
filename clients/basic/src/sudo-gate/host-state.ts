@@ -40,13 +40,13 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { writeAtomicRootOwned } from "@muzzle/node-kit/fs";
 import {
   HOST_STATE_VERSION,
   type HostState,
   mergeHostState,
   validateHostState,
 } from "@muzzle/protocol/host-state";
-import { writeAtomicRootOwned } from "./atomic-write";
 
 /** How long a lock file owned by a live process may block a second run. */
 const LOCK_WAIT_MS = 10_000;
@@ -227,7 +227,7 @@ export function ensureHostState(options: EnsureHostStateOptions): HostStateOutco
       current.allowedUids.length !== next.allowedUids.length ||
       current.allowedExclaves.length !== next.allowedExclaves.length;
     if (changed) {
-      // The shared ./atomic-write helper; mkdir stays false because the state
+      // The shared @muzzle/node-kit/fs helper; mkdir stays false because the state
       // directory is created above with mode 0700 — a missing directory here
       // must not be papered over with a 0755 one.
       writeAtomicRootOwned(options.path, `${JSON.stringify(next, null, 2)}\n`, { mkdir: false });

@@ -33,6 +33,7 @@ import {
   type UpdateChunk,
   type UpdateManifest,
 } from "@muzzle/protocol/update";
+import { OPS_METHOD_NAMES, type OpsMethodName } from "@muzzle/protocol/vocabulary";
 import { IsInt, Max, Min, Validator } from "@muzzle/validator";
 import type { ServerConfig } from "../../core/config";
 import {
@@ -81,8 +82,17 @@ function sendOpOk(conn: OpsPeer, opId: number, result: unknown, audit?: unknown)
   return respond.ok(conn, opId, result, audit === undefined ? undefined : { audit });
 }
 
-/** The wire capability list: exactly the methods this handler dispatches. */
-export const UPDATE_OPS_METHODS = ["update.check", "update.fetch"] as const;
+/**
+ * The wire capability list: exactly the methods this handler dispatches —
+ * DERIVED from the shared `OPS_METHOD_NAMES` catalog (SSOT-04), never listed
+ * by hand, so the advertised capabilities cannot drift from the catalog the
+ * console's ops-log method filter reads. The equality contract test pins the
+ * derivation at runtime.
+ */
+export type UpdateOpsMethod = Extract<OpsMethodName, `update.${string}`>;
+export const UPDATE_OPS_METHODS: readonly UpdateOpsMethod[] = OPS_METHOD_NAMES.filter(
+  (name): name is UpdateOpsMethod => name.startsWith("update."),
+);
 
 /**
  * `update.fetch` ops per sliding window, on its own per-exclave window
@@ -481,8 +491,13 @@ export function createExclaveUpdateOpsHandler(
   const audit = createUpdateAudit(auditOptions);
 
   // The tunnel identity is the only authorization input: an exclave can ask
-  // for its own release and nothing else.
-  const methods = {
+  // for its own release and nothing else. The Record keying makes the
+  // dispatch table exhaustive over the derived catalog: a new `update.*`
+  // method fails to compile here until it is dispatched (SSOT-04).
+  const methods: Record<
+    UpdateOpsMethod,
+    (conn: OpsPeer, opId: number, params: Record<string, unknown>) => Promise<OpOutcome>
+  > = {
     "update.check": async (
       conn: OpsPeer,
       opId: number,

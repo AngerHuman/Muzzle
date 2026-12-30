@@ -163,6 +163,26 @@ export const BROWSER_PROFILE_STATUSES = ["created", "restored"] as const;
 export type BrowserProfileStatus = (typeof BROWSER_PROFILE_STATUSES)[number];
 
 /**
+ * The fill-status vocabulary of a browser fill answer (SSOT-09): "filled" —
+ * at least one field was filled; "no_form" — no matching input exists on the
+ * page; "challenge" — an interstitial/challenge page is showing (or could
+ * not be ruled out), so a fill would be blind. One list because the Hub wire
+ * DTOs, the navigator result types and the exclave client's claim reader all
+ * used to redeclare it.
+ */
+export const BROWSER_FILL_STATUSES = ["filled", "no_form", "challenge"] as const;
+export type BrowserFillStatus = (typeof BROWSER_FILL_STATUSES)[number];
+
+/**
+ * The known anti-bot interstitial kinds of a browser challenge state
+ * (SSOT-09). `detected: true, kind: null` means UNVERIFIABLE (the scan could
+ * not run) — fail-closed, never a false "clean"; null is a state, not a
+ * kind, so it is not a member of this list.
+ */
+export const BROWSER_CHALLENGE_KINDS = ["cloudflare", "anubis", "generic"] as const;
+export type BrowserChallengeKind = (typeof BROWSER_CHALLENGE_KINDS)[number];
+
+/**
  * The optional `profile` field of `browser.open`, shared as a base class:
  * the Hub's open params DTO and the exclave client's tool input DTO both
  * extend this class (adding only their own fields), so the name constraint

@@ -1,5 +1,4 @@
 import {
-  OPERATION_ID_RE,
   OPERATION_KINDS,
   OPERATION_LIMITS,
   type OperationKind,
@@ -8,16 +7,12 @@ import {
   type OperationsGetParams,
   type OperationsWaitParams,
 } from "@muzzle/protocol/operations";
+import { OperationIdBaseDto, OperationWaitBaseDto } from "@muzzle/protocol/operations-dto";
 import {
   IsIn,
-  IsInt,
   IsNotEmpty,
-  IsOptional,
   IsString,
-  Matches,
-  Max,
   MaxLength,
-  Min,
   STRICT_VALIDATE_OPTIONS,
   type ValidationIssue,
   Validator,
@@ -32,38 +27,28 @@ import { OperationsError } from "./types";
  * the field path is the machine `reason`, so the wire cannot drift into
  * different verdicts for the same frame.
  *
+ * The operation-id and wait-slice rules are NOT redeclared here: the DTOs
+ * subclass the shared `@muzzle/protocol/operations-dto` bases (DRY-14), which
+ * own the regex, the bounds and the refusal texts. This module adds only the
+ * strict unknown-key options and the adapter-seam fields (kind, summary,
+ * idempotencyKey).
+ *
  * Decorator order is bottom-up: `@IsOptional()` sits BELOW the checks it
  * guards. STRICT options reject unknown keys — a typo like `operation_id`
  * must fail loudly rather than silently reading as an absent id.
  */
 
-const OPERATION_ID_MESSAGE = "operationId must match op_<48 lowercase hex chars>.";
-const WAIT_MS_MESSAGE = `waitMs must be a whole number of milliseconds between ${OPERATION_LIMITS.minWaitMs} and ${OPERATION_LIMITS.maxWaitMs}.`;
 const KIND_MESSAGE = `kind must be one of: ${OPERATION_KINDS.join(", ")}.`;
 const SUMMARY_MESSAGE = `summary must be a non-empty string of at most ${OPERATION_LIMITS.maxSummaryLength} chars.`;
 const IDEMPOTENCY_KEY_MESSAGE = `idempotencyKey must be a non-empty string of at most ${OPERATION_LIMITS.maxIdempotencyKeyLength} chars.`;
 
 /** The `operations.get` / `operations.claim` / `operations.cancel` params. */
-class OperationIdParamsDto extends Validator {
-  @Matches(OPERATION_ID_RE, OPERATION_ID_MESSAGE)
-  @IsString(OPERATION_ID_MESSAGE)
-  operationId: string;
-
+class OperationIdParamsDto extends OperationIdBaseDto {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
 /** The `operations.wait` params: the id plus an optional bounded wait slice. */
-class OperationsWaitParamsDto extends Validator {
-  @Matches(OPERATION_ID_RE, OPERATION_ID_MESSAGE)
-  @IsString(OPERATION_ID_MESSAGE)
-  operationId: string;
-
-  @Max(OPERATION_LIMITS.maxWaitMs, WAIT_MS_MESSAGE)
-  @Min(OPERATION_LIMITS.minWaitMs, WAIT_MS_MESSAGE)
-  @IsInt(WAIT_MS_MESSAGE)
-  @IsOptional()
-  waitMs?: number;
-
+class OperationsWaitParamsDto extends OperationWaitBaseDto {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 

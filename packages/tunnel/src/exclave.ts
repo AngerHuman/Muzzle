@@ -11,7 +11,7 @@
  * It knows nothing about Bun: dialling goes through `ExclaveDialer`.
  */
 
-import { DrainAck, EventAck, MESSAGE_TYPE } from "@muzzle/wire";
+import { DrainAck, EventAck, MAX_TIMER_DELAY_MS, MESSAGE_TYPE } from "@muzzle/wire";
 import { closePhaseViolation, runQuietly as quietly } from "./phase";
 import { createTunnel } from "./tunnel";
 import type {
@@ -38,7 +38,7 @@ import type {
   Welcome,
   WriterOptions,
 } from "./types";
-import { DEFAULT_HANDSHAKE_TIMEOUT_MS, deriveDeadWindowMs } from "./types";
+import { DEFAULT_HANDSHAKE_TIMEOUT_MS, deriveDeadWindowMs, isTerminalCloseCode } from "./types";
 
 /** One dialed transport connection plus the host-side way to attach kernel hooks. */
 export interface ConnectedSocket {
@@ -163,15 +163,17 @@ export interface ExclaveSession {
   send(message: ExclaveOutboundMessage, encoded?: Uint8Array): boolean;
 }
 
-/** Upper bound for any renewal delay: the 32-bit setTimeout cap, not a policy choice. */
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
 /** Renewal delay used when `expiresAt` cannot be parsed. */
 const INVALID_EXPIRY_FALLBACK_MS = 60_000;
 
-/** Exported for hosts: exponential backoff, terminal on the cert/auth codes. */
+/**
+ * Exported for hosts: exponential backoff, terminal on the shared cert/auth
+ * codes (SSOT-10 TERMINAL_CLOSE_CODES — the same set the exclave client's
+ * close table marks terminal).
+ */
 export const DEFAULT_RECONNECT_POLICY: ReconnectPolicy = {
   nextDelayMs(attempt, lastClose) {
-    if (lastClose.code === 4401 || lastClose.code === 4402 || lastClose.code === 4403) {
+    if (isTerminalCloseCode(lastClose.code)) {
       return null;
     }
     return Math.min(250 * 2 ** attempt, 30_000);

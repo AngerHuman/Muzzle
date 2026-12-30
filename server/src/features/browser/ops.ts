@@ -33,7 +33,6 @@ import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,
-  COMPOSE_ERROR_MESSAGES,
   createOpsResponder,
   dispatchOpFrame,
   OpsIdempotencyKeyError,
@@ -50,7 +49,11 @@ import {
   OperationsError,
   type OperationsServiceDeps,
 } from "../operations";
-import { BROWSER_ERROR_MESSAGES } from "./error-catalog";
+import {
+  BROWSER_ERROR_MESSAGES,
+  type BrowserErrorCode,
+  NAVIGATOR_ERROR_CODE_MAP,
+} from "./error-catalog";
 import { preflightBrowserFill, resolveBrowserFill } from "./fill-policy";
 import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
 import { ArtifactObservation, BrowserAuditPolicy, BrowserResultObservation } from "./ops-audit";
@@ -84,72 +87,12 @@ export const BROWSER_METHODS: readonly BrowserMethod[] = OPS_METHOD_NAMES.filter
   (name): name is BrowserMethod => name.startsWith("browser."),
 );
 
-type BrowserErrorCode =
-  | keyof typeof COMPOSE_ERROR_MESSAGES
-  | "browser_disabled"
-  | "session_not_found"
-  | "session_terminated"
-  | "record_video_disabled"
-  | "record_video_unavailable"
-  | "not_allowed"
-  | "not_found"
-  | "secret_unsupported"
-  | "secret_pending"
-  | "human_required"
-  | "approval_required_upgrade_client"
-  | "policy_not_supported"
-  | "operation_already_consumed"
-  | "operation_already_terminal"
-  | "fill_aborted"
-  | "navigator_error"
-  | "navigator_unavailable"
-  | "navigator_launch_failed"
-  | "navigator_setup_failed"
-  | "snapshot_too_large"
-  | "snapshot_timeout"
-  | "screenshot_timeout"
-  | "click_at_out_of_viewport"
-  | "screenshot_too_large"
-  | "artifact_too_large"
-  | "screenshot_blocked_sensitive"
-  | "screenshot_unmaskable"
-  | "snapshot_unredactable"
-  | "snapshot_blocked_sensitive"
-  | "snapshot_not_settled"
-  | "snapshot_capture_failed"
-  | "act_timeout"
-  | "act_fill_disabled"
-  | "act_fill_not_fillable"
-  | "act_dialog_auto_dismissed"
-  | "act_native_shortcut"
-  | "act_native_control"
-  | "act_target_unresolvable"
-  | "drag_out_of_viewport"
-  | "drag_timeout"
-  | "drag_failed"
-  | "reload_timeout"
-  | "reload_failed"
-  | "fill_cross_origin_target"
-  | "fill_target_unresolvable"
-  | "upstream_unavailable"
-  | "upstream_auth"
-  | "upstream_timeout"
-  | "upstream_rate_limited"
-  | "profile_in_use"
-  | "profile_unrestorable"
-  | "profile_quota_exceeded"
-  | "profile_storage_disabled"
-  | "profile_io"
-  | "navigator_timeout"
-  | "download_too_large"
-  | "download_timeout"
-  | "download_failed"
-  | "artifact_quota_exceeded"
-  | "download_unsupported";
-
 // Agent-facing error texts: the single owned catalog (error-catalog.ts) both
 // browser surfaces read from, so the wording cannot drift between copies.
-// The Record annotation keeps the catalog complete against BrowserErrorCode.
+// BrowserErrorCode is derived from the catalog keys (SSOT-08), so this
+// Record annotation now pins the two in BOTH directions: a catalog code
+// missing from the type and a type member missing from the catalog both
+// fail to compile.
 // None of these texts may contain substrings that MCP client heuristics treat
 // as dead-transport markers (e.g. "session not found", "connection closed") —
 // a tool error must never be misread as a transport failure and trigger a
@@ -1223,28 +1166,36 @@ function buildMethods(
           mimeType: result.mimeType,
         });
       } catch (error) {
-        if (error instanceof NavigatorError && error.code === "screenshot_too_large") {
-          return sendErr(ctx.conn, ctx.opId, "screenshot_too_large");
-        }
-        if (error instanceof NavigatorError && error.code === "artifact_too_large") {
-          return sendErr(ctx.conn, ctx.opId, "artifact_too_large");
-        }
-        if (error instanceof NavigatorError && error.code === "screenshot_blocked_sensitive") {
-          // The navigator refused the capture: a filled password is visible
-          // in plain text (Show-password toggle, page JS copying the value
-          // into rendered text) or the reveal scan could not run. Emit the
-          // audit event (session id only — never page content or secrets)
-          // and pass the structured code through so the agent sees the
-          // refusal, not a generic failure.
-          service.recordScreenshotBlocked(gate.session);
-          return sendErr(ctx.conn, ctx.opId, "screenshot_blocked_sensitive");
-        }
-        if (error instanceof NavigatorError && error.code === "screenshot_unmaskable") {
-          // The navigator could not verify the page's frames for password
-          // masking (e.g. a wedged challenge iframe with committed content)
-          // and refused the capture — pass the structured code through so
-          // the agent sees the refusal, not a generic failure.
-          return sendErr(ctx.conn, ctx.opId, "screenshot_unmaskable");
+        // The screenshot artifact codes answer directly (the generic failOp
+        // path would attach details.reason and, for
+        // screenshot_blocked_sensitive, skip the audit event). The codes
+        // come from the shared navigator mapping table (SSOT-08
+        // NAVIGATOR_ERROR_CODE_MAP), so the ops layer and the service layer
+        // can never disagree about which navigator codes keep their
+        // structured meaning.
+        if (error instanceof NavigatorError) {
+          const mapped = NAVIGATOR_ERROR_CODE_MAP[error.code];
+          if (mapped === "screenshot_blocked_sensitive") {
+            // The navigator refused the capture: a filled password is visible
+            // in plain text (Show-password toggle, page JS copying the value
+            // into rendered text) or the reveal scan could not run. Emit the
+            // audit event (session id only — never page content or secrets)
+            // and pass the structured code through so the agent sees the
+            // refusal, not a generic failure.
+            service.recordScreenshotBlocked(gate.session);
+          }
+          if (
+            mapped === "screenshot_too_large" ||
+            mapped === "artifact_too_large" ||
+            mapped === "screenshot_blocked_sensitive" ||
+            mapped === "screenshot_unmaskable"
+          ) {
+            // screenshot_unmaskable: the navigator could not verify the
+            // page's frames for password masking (e.g. a wedged challenge
+            // iframe with committed content) and refused the capture — the
+            // agent sees the refusal, not a generic failure.
+            return sendErr(ctx.conn, ctx.opId, mapped);
+          }
         }
         return failOp(ctx, gate.session, error);
       }

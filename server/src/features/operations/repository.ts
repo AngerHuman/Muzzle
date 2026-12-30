@@ -4,6 +4,7 @@ import {
   computeOperationRequestHash,
   OPERATION_EXPIRED_ERROR_CODE,
   OPERATION_LIMITS,
+  OPERATION_STAMPED_ERROR_CODES,
   TERMINAL_OPERATION_STATUSES,
 } from "@muzzle/protocol/operations";
 import type { NewOperationRow, OperationRow } from "./types";
@@ -362,7 +363,12 @@ export function revokeActiveOperationsForExclave(
     `UPDATE operations
      SET status = 'revoked', updated_at = ?, error_code = ?, error_message = ?
      WHERE exclave_id = ? AND status IN (${ACTIVE_STATUS_LIST})`,
-  ).run(nowIso, "exclave_revoked", "The exclave was revoked.", exclaveId);
+  ).run(
+    nowIso,
+    OPERATION_STAMPED_ERROR_CODES.exclaveRevoked,
+    "The exclave was revoked.",
+    exclaveId,
+  );
   return active.map((row) => row.id);
 }
 

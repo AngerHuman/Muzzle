@@ -54,5 +54,15 @@ export const MAX_U32 = 0xffffffff;
 /** Largest op/event id: the 2^31-1 window the exclave shares with the hosts. */
 export const MAX_OP_ID = 0x7fffffff;
 
+/**
+ * Largest delay a setTimeout-style timer may schedule: Node/Bun clamp larger
+ * values to 1 ms with a TimeoutOverflowWarning, so re-arm loops bound their
+ * delay by this. `@muzzle/protocol/vocabulary` owns the same value as
+ * MAX_TIMER_DELAY_MS (= MAX_INT31); this package must stay dependency-free,
+ * so the contract test (server/test/wire-constants-contract.test.ts) pins the
+ * two owners to the same number instead.
+ */
+export const MAX_TIMER_DELAY_MS = 0x7fffffff;
+
 /** Optional extension range: unknown types here are skipped, not fatal. */
 export const OPTIONAL_TYPE_MIN = 0x80;

@@ -1,5 +1,4 @@
-import { PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
-import { IsBlankAsAbsent, IsString, Matches, Trim, Validator } from "@muzzle/validator";
+import { ProductVersionDto } from "@muzzle/protocol/version-dto";
 
 /**
  * The product version this exclave binary carries.
@@ -17,24 +16,18 @@ import { IsBlankAsAbsent, IsString, Matches, Trim, Validator } from "@muzzle/val
 export const UNKNOWN_VERSION = "unknown";
 
 /**
- * One candidate version, validated exactly like the Hub validates its own: a
- * trimmed product SemVer, and a blank value reads as "not set" so a stray empty
+ * Trimmed product SemVer for one candidate, or `""` when it is absent or not
+ * one. Validated by the SHARED `ProductVersionDto`
+ * (`@muzzle/protocol/version-dto`, 0.10.13 DRY-05) — the same rule the Hub
+ * applies to its own `version.txt`, length cap included: a blank value trims
+ * to "" and fails the pattern, which reads here as "not set" so a stray empty
  * `MUZZLE_EMBED_VERSION` falls through to the next source instead of blanking
  * the version. An invalid value is dropped the same way — a hand-edited build
  * variable must not keep the binary from starting.
  */
-class EnvVersionDto extends Validator {
-  @Matches(PRODUCT_VERSION_RE)
-  @IsBlankAsAbsent()
-  @Trim()
-  @IsString()
-  value?: string;
-}
-
-/** Trimmed product SemVer for one candidate, or `""` when it is absent or not one. */
 export function normalizeVersion(value: string | undefined): string {
-  const result = EnvVersionDto.validate({ value });
-  return result.ok ? (result.value.value ?? "") : "";
+  const result = ProductVersionDto.validate({ version: value });
+  return result.ok ? result.value.version : "";
 }
 
 /**

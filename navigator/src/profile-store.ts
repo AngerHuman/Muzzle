@@ -5,11 +5,13 @@ import * as path from "node:path";
 import {
   BROWSER_LOCALE_MESSAGE,
   BROWSER_TIMEZONE_MESSAGE,
+  type BrowserProfileStatus,
   isValidIanaTimezone,
   LOCALE_BCP47_RE,
   MAX_LOCALE_LENGTH,
   MAX_TIMEZONE_LENGTH,
 } from "@muzzle/protocol/browser-dto";
+import { DEFAULT_PROFILE_STORE_QUOTAS } from "@muzzle/protocol/vocabulary";
 import { ID_SEGMENT_RE, ID_SEGMENT_SOURCE } from "@muzzle/protocol/wire-shapes";
 import {
   Custom,
@@ -127,14 +129,6 @@ export interface ProfileStoreQuotas {
   stagingTtlMs: number;
 }
 
-export const DEFAULT_PROFILE_STORE_QUOTAS: ProfileStoreQuotas = {
-  profileBytes: 512 * 1024 * 1024,
-  profileInodes: 65536,
-  storeBytes: 8 * 1024 * 1024 * 1024,
-  storeInodes: 1048576,
-  stagingTtlMs: 3600 * 1000,
-};
-
 /**
  * Constructor-opt shape for the quotas (AGENTS.md: structured configuration
  * goes through a @muzzle/validator DTO, never handwritten typeof/Number
@@ -196,7 +190,7 @@ export interface PreparedProfile {
    * persisted in meta.json, so every restore presents the same identity.
    */
   fingerprint: Record<string, unknown>;
-  status: "created" | "restored";
+  status: BrowserProfileStatus;
   /**
    * 0.9.18 egress identity: the profile's FROZEN locale/timezone from
    * meta.json. Present on "restored" when the profile was created/committed

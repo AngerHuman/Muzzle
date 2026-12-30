@@ -7,7 +7,15 @@
  * web console "Host setup" block: a unit that drifts between the binary and
  * the docs is how a pilot host ends up running with a directory no agent
  * group can traverse.
+ *
+ * The unit's paths and group default are DERIVED from the shared contract
+ * modules (SSOT-12) — `@muzzle/protocol/host-state` (state dir, host-state
+ * file) and `@muzzle/protocol/execd` (socket group) — so the generated unit
+ * and the executor's compiled-in defaults cannot disagree.
  */
+
+import { DEFAULT_EXECD_SOCKET_GROUP } from "./execd";
+import { DEFAULT_HOST_STATE_PATH, EXECD_STATE_DIR_NAME } from "./host-state";
 
 /** Where the unit belongs on a systemd host. */
 export const EXECD_UNIT_PATH = "/etc/systemd/system/muzzle-execd.service";
@@ -29,11 +37,11 @@ export interface ExecdUnitOptions {
   binaryPath?: string;
   /** Root-owned config directory. */
   configDir?: string;
-  /** Primary group of the service; also owns the runtime directory and socket. */
+  /** Primary group of the service; also owns the runtime directory and socket. Defaults to DEFAULT_EXECD_SOCKET_GROUP. */
   socketGroup?: string;
   /** Runtime directory name under `/run` (created by systemd). */
   runtimeDir?: string;
-  /** State directory name under `/var/lib` (created by systemd). */
+  /** State directory name under `/var/lib` (created by systemd). Defaults to EXECD_STATE_DIR_NAME. */
   stateDir?: string;
 }
 
@@ -57,9 +65,9 @@ export interface ExecdUnitOptions {
 export function execdSystemdUnit(options: ExecdUnitOptions = {}): string {
   const binaryPath = options.binaryPath ?? EXECD_BINARY_PATH;
   const configDir = options.configDir ?? EXECD_CONFIG_DIR;
-  const socketGroup = options.socketGroup ?? "muzzle-sudo";
+  const socketGroup = options.socketGroup ?? DEFAULT_EXECD_SOCKET_GROUP;
   const runtimeDir = options.runtimeDir ?? "muzzle";
-  const stateDir = options.stateDir ?? "muzzle-execd";
+  const stateDir = options.stateDir ?? EXECD_STATE_DIR_NAME;
 
   return [
     "[Unit]",
@@ -77,7 +85,7 @@ export function execdSystemdUnit(options: ExecdUnitOptions = {}): string {
     "ConfigurationDirectory=muzzle",
     "ConfigurationDirectoryMode=0755",
     `ExecStart=${binaryPath} \\`,
-    `  --host /var/lib/muzzle-execd/host.json \\`,
+    `  --host ${DEFAULT_HOST_STATE_PATH} \\`,
     `  --keys ${configDir}/grant-keys.json`,
     "ExecReload=/bin/kill -HUP $MAINPID",
     "Restart=on-failure",

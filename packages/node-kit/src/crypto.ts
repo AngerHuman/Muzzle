@@ -1,22 +1,22 @@
+/**
+ * Node-capable crypto primitives shared by the Hub and the installer
+ * (0.10.13 DRY-13): the fail-closed Ed25519 execd release-signature
+ * verification that used to be copied between
+ * `server/src/features/sudo/execd-signing.ts` and
+ * `clients/basic/src/sudo-gate/execd-signing.ts`.
+ *
+ * The trust anchor, the algorithm name and the signature shape stay in the
+ * runtime-pure `@muzzle/protocol/execd-signing`; only the `node:crypto`
+ * mechanics live here ( `@muzzle/protocol` subpaths must stay browser-safe,
+ * see scripts/check-boundaries.test.ts).
+ */
+
 import { createPublicKey, verify } from "node:crypto";
 import {
   EXECD_RELEASE_PUBLIC_KEY_PEM,
   EXECD_RELEASE_SIGN_ALG,
   EXECD_SIGNATURE_B64_RE,
 } from "@muzzle/protocol/execd-signing";
-
-/**
- * Hub-side Ed25519 release-signature verification (0.10.8 T24a).
- *
- * Deliberate small copy of clients/basic/src/sudo-gate/execd-signing.ts: the
- * verify code needs `node:crypto`, which cannot live in @muzzle/protocol
- * (runtime-pure subpaths, scripts/check-boundaries.test.ts), and the server
- * cannot be imported from clients/basic (workspace boundary) — so each
- * verification side carries this ~30-line verifier. The pinned public key,
- * the algorithm name and the signature shape are SHARED from
- * @muzzle/protocol/execd-signing, so the two copies can only drift in the
- * mechanics, not in the trust anchor. Keep the two files in sync.
- */
 
 /** One signature check; injected in tests so they use their own keypair. */
 export type ExecdSignatureVerifyFn = (bytes: Uint8Array, signatureB64: string) => boolean;

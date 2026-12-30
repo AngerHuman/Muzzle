@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { OperationSnapshot } from "@muzzle/protocol/operations";
+import { OPERATION_ID_MESSAGE, operationWaitMessage } from "@muzzle/protocol/operations-dto";
 import { type Api, ApiOpError } from "../api";
 import {
   CancelOperationInputDto,
@@ -136,6 +137,26 @@ describe("operations tool DTOs", () => {
     expect(CancelOperationInputDto.validate({ operationId: OPERATION_ID, extra: 1 }).ok).toBe(
       false,
     );
+  });
+
+  test("the DTO refusal texts are the shared canonical ones (DRY-14)", () => {
+    const badId = WaitForOperationInputDto.validate({ operationId: "op_abc" });
+    expect(badId.ok).toBe(false);
+    if (!badId.ok) expect(badId.issues[0]?.message).toBe(OPERATION_ID_MESSAGE);
+
+    const badTimeout = WaitForOperationInputDto.validate({
+      operationId: OPERATION_ID,
+      timeoutMs: 500,
+    });
+    expect(badTimeout.ok).toBe(false);
+    if (!badTimeout.ok) {
+      expect(badTimeout.issues[0]?.message).toBe(operationWaitMessage("timeoutMs"));
+    }
+
+    // The MCP root message is retained on the subclass.
+    const notObject = CancelOperationInputDto.validate("nope");
+    expect(notObject.ok).toBe(false);
+    if (!notObject.ok) expect(notObject.issues[0]?.message).toBe("arguments must be an object");
   });
 });
 

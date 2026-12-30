@@ -8,6 +8,7 @@ import {
   isString,
   isStringArray,
 } from "./guards";
+import { DEFAULT_EXECD_STATE_DIR } from "./host-state";
 import { compareNumericStrings } from "./vocabulary";
 
 /**
@@ -169,6 +170,20 @@ export function execdVersionSatisfies(version: string, range: string): boolean {
  * client default, the daemon unit and the docs cannot drift apart.
  */
 export const DEFAULT_EXECD_SOCKET_PATH = "/run/muzzle/exec.sock";
+
+/**
+ * The group that owns the UDS and the runtime directory; the agent user must
+ * be added to it. ONE owner (SSOT-12): the unit generator, the executor's
+ * compiled-in defaults and the installer's path table all read it.
+ */
+export const DEFAULT_EXECD_SOCKET_GROUP = "muzzle-sudo";
+
+/**
+ * The replay-ledger (`used_jti` store) path inside the executor's state
+ * directory. Derived from the shared state dir so the unit, the executor
+ * default and the ops path table cannot drift (SSOT-12).
+ */
+export const DEFAULT_EXECD_JTI_DB_PATH = `${DEFAULT_EXECD_STATE_DIR}/jti.db`;
 
 /** One inbound request line (client -> execd). Oversize closes the socket. */
 export const MAX_UDS_REQUEST_BYTES = 64 * 1024;

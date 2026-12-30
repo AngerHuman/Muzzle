@@ -1,25 +1,25 @@
 /**
- * The atomic root-owned file write shared by the sudo-gate installer modules
- * (`host-state.ts` and `index.ts` used to each carry a copy).
+ * Node-capable filesystem primitives shared by the Hub and both clients
+ * (0.10.13 DRY-11 / DRY-12).
  *
- * Why it lives HERE and not in `@muzzle/protocol`: the repo boundary contract
- * (scripts/check-boundaries.test.ts) keeps every protocol subpath runtime-pure
- * (no `node:` imports) so the web console can import any of them, and the two
- * client packages must not link each other — so `clients/execd` keeps its own
- * copy in `keys-set.ts` (documented there). Within this package there is one
- * implementation.
+ * This package exists because `@muzzle/protocol` must stay runtime-pure (no
+ * `node:` imports — scripts/check-boundaries.test.ts keeps every protocol
+ * subpath browser-safe for the web console) and the two client packages must
+ * not link each other. The primitives here need `node:fs`/`node:crypto`, so
+ * they live in this node-only workspace package instead of being copied per
+ * consumer.
  *
- * The write is the durability pattern both copies converged on: same-directory
- * temp file → write → fsync → chmod → best-effort chown 0:0 → rename →
- * best-effort directory fsync (the rename is only metadata until the directory
- * is synced). A crash mid-write leaves either the old file or the complete new
- * one, never a partial one.
+ * Error wrapping stays at the callers: these primitives throw/reject with the
+ * underlying filesystem error, and each caller maps it to its own error type
+ * (the executor's RunnerError, the Hub's route failure, …).
  */
 
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   chownSync,
   closeSync,
+  createReadStream,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -27,6 +27,19 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
+
+/**
+ * sha256 of a file, streamed: a compiled Bun binary is tens of MiB, so the
+ * whole file is never held in memory. Rejects with the underlying stream
+ * error (a missing file, a read failure) — the caller wraps it.
+ */
+export async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
+}
 
 export interface AtomicRootOwnedWriteOptions {
   /** File mode applied at open and re-applied after the write; default `0o644`. */
@@ -42,6 +55,11 @@ export interface AtomicRootOwnedWriteOptions {
 /**
  * Writes `bytes` to `path` atomically as root-owned `mode`, fsyncing the file
  * and (best-effort) its directory. `bytes` may be a string or a Uint8Array.
+ *
+ * The durability pattern: same-directory temp file → write → fsync → chmod →
+ * best-effort chown 0:0 → rename → best-effort directory fsync (the rename is
+ * only metadata until the directory is synced). A crash mid-write leaves
+ * either the old file or the complete new one, never a partial one.
  */
 export function writeAtomicRootOwned(
   path: string,

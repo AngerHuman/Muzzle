@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { SudoPolicy, SudoRequestListItem, SudoRequestRecord } from "@muzzle/protocol";
 import type { OperationStatus } from "@muzzle/protocol/operations";
+import {
+  ACTIVE_OPERATION_STATUSES,
+  OPERATION_STAMPED_ERROR_CODES,
+} from "@muzzle/protocol/operations";
 import { argsPreview, parseArgsJson } from "../../core/args";
 import { keysetBeforeClause } from "../../core/pagination";
 import type {
@@ -284,8 +288,10 @@ export function recordSudoReport(
 
 // --- the operations-side cascade (gate close) ------------------------------------------
 
-/** The active operations statuses a gate close revokes (mirrors the protocol list). */
-const ACTIVE_OPERATION_STATUS_LIST = `'pending','waiting_human','ready'`;
+/** The active operations statuses a gate close revokes — derived from the protocol list (SSOT-05). */
+const ACTIVE_OPERATION_STATUS_LIST = ACTIVE_OPERATION_STATUSES.map((status) => `'${status}'`).join(
+  ",",
+);
 
 /**
  * Revokes every still-active `sudo.exec` operation of one exclave when the
@@ -312,7 +318,7 @@ export function revokeActiveSudoOperations(db: Database, exclaveId: string, now:
   if (active.length === 0) return [];
   db.query(
     `UPDATE operations
-     SET status = 'revoked', error_code = 'sudo_gate_closed',
+     SET status = 'revoked', error_code = '${OPERATION_STAMPED_ERROR_CODES.sudoGateClosed}',
          error_message = 'The sudo gate was closed before the operation completed.', updated_at = ?
      WHERE exclave_id = ? AND kind = 'sudo.exec' AND status IN (${ACTIVE_OPERATION_STATUS_LIST})`,
   ).run(now, exclaveId);

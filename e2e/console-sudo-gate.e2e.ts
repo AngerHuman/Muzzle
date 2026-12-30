@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { E2E_API_PORT } from "@muzzle/protocol/vocabulary";
 import { type Browser, type BrowserContext, chromium, type Page } from "playwright-core";
 
 /**
@@ -18,7 +19,8 @@ import { type Browser, type BrowserContext, chromium, type Page } from "playwrig
  * out of the default unit suite). Requires a running server that serves the
  * production console bundle:
  *
- * - MUZZLE_CONSOLE_URL    base URL of the console (default http://127.0.0.1:18081)
+ * - MUZZLE_CONSOLE_URL    base URL of the console (default: the shared
+ *                         E2E_API_PORT on 127.0.0.1)
  * - MUZZLE_WEB_PASSWORD   gateway password used to mint a pairing code through
  *                         POST /api/auth/pair, exactly like `bun run pair`
  *                         (default "smoke-test", the docker-smoke value)
@@ -36,7 +38,7 @@ import { type Browser, type BrowserContext, chromium, type Page } from "playwrig
  * fails the suite.
  */
 
-const CONSOLE_URL = (process.env.MUZZLE_CONSOLE_URL ?? "http://127.0.0.1:18081").replace(
+const CONSOLE_URL = (process.env.MUZZLE_CONSOLE_URL ?? `http://127.0.0.1:${E2E_API_PORT}`).replace(
   /\/+$/,
   "",
 );

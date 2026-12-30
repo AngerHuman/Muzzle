@@ -152,6 +152,24 @@ The same applies to every other file the Hub reads at runtime
 `VAULT_SEED_FILE_PATH`, the navigator CA cert): after the non-root switch
 they must be readable by uid 1000.
 
+## Pairing against a running container (0.10.13 T45)
+
+The runtime image carries `scripts/pair.ts`, so a one-time web console
+pairing code can be minted without exposing the password to the host shell:
+
+```sh
+docker exec -it muzzle bun run pair
+```
+
+The command reads the gateway password from the container's own environment
+(`MUZZLE_WEB_PASSWORD`, set by compose) and targets the API port the Hub
+actually binds: an explicit `MUZZLE_URL` wins, then `API_PORT` (the
+production deployment publishes the API there), then the shared default
+8081 for host runs with neither set. On the host, `bun run pair` behaves
+the same way — set `MUZZLE_URL` (or `API_PORT`) when the Hub is not on the
+default port. The printed code is valid 5 minutes, single use; the password
+itself is never printed.
+
 ## Smoke test (manual, validated during the 0.10.9 T25 implementation)
 
 ```sh

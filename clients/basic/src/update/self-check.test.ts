@@ -3,13 +3,9 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sha256File } from "@muzzle/node-kit/fs";
 import { BUILD_VERSION } from "../version";
-import {
-  isSelfCheckInvocation,
-  runSelfCheckInvocation,
-  selfCheckPayload,
-  sha256File,
-} from "./self-check";
+import { isSelfCheckInvocation, runSelfCheckInvocation, selfCheckPayload } from "./self-check";
 
 /**
  * `--self-check` (`docs/design/self-update.md`): the one question the updater

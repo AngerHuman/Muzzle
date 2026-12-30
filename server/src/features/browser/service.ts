@@ -23,7 +23,7 @@
 
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import type { BrowserAutoScreenshotMode } from "@muzzle/protocol/browser-dto";
+import type { BrowserAutoScreenshotMode, BrowserProfileStatus } from "@muzzle/protocol/browser-dto";
 import {
   EGRESS_ALLOWED_PORTS,
   type EgressGrant,
@@ -39,6 +39,7 @@ import {
   BrowserServiceError,
   type BrowserServiceErrorCode,
   type BrowserSessionCapKind,
+  NAVIGATOR_ERROR_CODE_MAP,
 } from "./error-catalog";
 import { type NavigatorChallengeState, NavigatorClient, NavigatorError } from "./navigator-client";
 import { BrowserProfileCoordinator } from "./profile-coordinator";
@@ -457,7 +458,7 @@ export class BrowserService {
   ): Promise<{
     session: BrowserSession;
     grant: EgressGrant;
-    profileStatus?: "created" | "restored";
+    profileStatus?: BrowserProfileStatus;
   }> {
     const ready = this.ready();
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
@@ -575,7 +576,7 @@ export class BrowserService {
     // unknown_session.
     let navigatorOpenAttempted = false;
     /** Phase 1: the navigator's own created/restored answer for the profile. */
-    let profileStatus: "created" | "restored" | undefined;
+    let profileStatus: BrowserProfileStatus | undefined;
 
     try {
       // Phase 1 persistent profile: resolve the name to a registry row and
@@ -1317,127 +1318,23 @@ function sessionCapDetails(
 }
 
 /**
- * Agent-actionable navigator codes that keep their structured meaning through
- * the Hub instead of flattening to navigator_error. The mapping is code-only:
- * the message text comes from the single owned catalog (error-catalog.ts
- * BROWSER_ERROR_MESSAGES), so this surface and the ops surface cannot drift.
- * The text is Hub-controlled (never the navigator's raw string — a fixed
- * whitelist); server/test/browser-error-messages.test.ts scans every text
- * against the dead-transport marker list.
+ * Maps a navigator-client failure onto the feature error vocabulary. The
+ * navigator-to-Hub code mapping is the ONE shared table
+ * (error-catalog.ts NAVIGATOR_ERROR_CODE_MAP, SSOT-08) — the service layer
+ * and the ops layer read the same table, so a structured navigator code
+ * can never keep its meaning on one surface and flatten to
+ * `navigator_error` on the other. The text always comes from the single
+ * owned catalog (Hub-controlled, never the navigator's raw string — a
+ * fixed whitelist); unmapped codes fail closed to the generic
+ * `navigator_error`.
  */
-const STRUCTURED_NAVIGATOR_ERROR_CODES: Record<string, BrowserServiceErrorCode> = {
-  snapshot_too_large: "snapshot_too_large",
-  snapshot_timeout: "snapshot_timeout",
-  snapshot_unredactable: "snapshot_unredactable",
-  snapshot_blocked_sensitive: "snapshot_blocked_sensitive",
-  snapshot_not_settled: "snapshot_not_settled",
-  snapshot_capture_failed: "snapshot_capture_failed",
-  screenshot_timeout: "screenshot_timeout",
-  click_at_out_of_viewport: "click_at_out_of_viewport",
-  act_timeout: "act_timeout",
-  act_fill_disabled: "act_fill_disabled",
-  act_fill_not_fillable: "act_fill_not_fillable",
-  act_dialog_auto_dismissed: "act_dialog_auto_dismissed",
-  act_native_shortcut: "act_native_shortcut",
-  act_native_control: "act_native_control",
-  act_target_unresolvable: "act_target_unresolvable",
-  // 0.9.19 drag / browser.reload: the navigator's structured drag and reload
-  // failure codes pass through with Hub-controlled text (a fixed whitelist —
-  // arbitrary navigator strings are never echoed). drag/reload are NOT
-  // idempotent, so their timeout codes keep their own structured meaning
-  // instead of flattening to navigator_timeout.
-  drag_out_of_viewport: "drag_out_of_viewport",
-  drag_timeout: "drag_timeout",
-  drag_failed: "drag_failed",
-  reload_timeout: "reload_timeout",
-  reload_failed: "reload_failed",
-  fill_cross_origin_target: "fill_cross_origin_target",
-  fill_target_unresolvable: "fill_target_unresolvable",
-  // Phase 1 persistent profiles: the navigator's structured profile codes
-  // pass through with Hub-controlled text (a fixed whitelist — arbitrary
-  // navigator strings are never echoed).
-  profile_unrestorable: "profile_unrestorable",
-  profile_storage_disabled: "profile_storage_disabled",
-  // Round-4 finding 7: profile storage IO failures (fingerprint generation,
-  // copy, staging unreadable, commit failure) get an actionable Hub-controlled
-  // text instead of flattening to the generic navigator_error.
-  profile_io: "profile_io",
-  // Round-5 finding 3: the navigator control channel is unreachable (connection
-  // refused / DNS failure / socket error) — a stable, actionable code instead
-  // of the generic navigator_error. The session-op failOp path still marks the
-  // session terminated on unreachable; this mapping covers opens and other
-  // non-session-scoped calls.
-  unreachable: "navigator_unavailable",
-  // Round-5 finding 3: non-profile launch/setup failures get stable codes
-  // instead of flattening to the generic navigator_error.
-  launch_failed: "navigator_launch_failed",
-  setup_failed: "navigator_setup_failed",
-  // Navigator file download support: structured download failure codes pass
-  // through with Hub-controlled text (a fixed whitelist) instead of
-  // flattening to the generic navigator_error.
-  download_too_large: "download_too_large",
-  download_timeout: "download_timeout",
-  download_failed: "download_failed",
-  artifact_quota_exceeded: "artifact_quota_exceeded",
-};
-
-/**
- * Round-4 finding 7: navigator open/lifecycle TIMEOUT codes (the Hub
- * client's own fetch timeout plus the navigator's bounded open/close
- * deadlines) map to one stable, actionable Hub error instead of flattening
- * to the generic navigator_error. The message text comes from the single
- * owned catalog (error-catalog.ts BROWSER_ERROR_MESSAGES.navigator_timeout;
- * scanned by server/test/browser-error-messages.test.ts). Op-scoped timeouts that
- * already have their own structured codes (snapshot_timeout,
- * screenshot_timeout, act_timeout, navigate_timeout) are NOT remapped here.
- */
-const NAVIGATOR_TIMEOUT_CODES: ReadonlySet<string> = new Set([
-  "timeout",
-  "launch_timeout",
-  "context_create_timeout",
-  "page_create_timeout",
-  "context_close_timeout",
-  "proxy_stop_timeout",
-  "browser_close_timeout",
-  "close_lock_timeout",
-]);
-
-/** Maps a navigator-client failure onto the feature error vocabulary. */
 export function asBrowserServiceError(error: unknown): BrowserServiceError {
   if (error instanceof BrowserServiceError) return error;
   if (error instanceof NavigatorError) {
-    if (error.code === "unknown_session") {
-      // The text comes from the single owned catalog (error-catalog.ts): it
-      // must not contain dead-transport marker substrings.
-      return new BrowserServiceError("session_not_found", BROWSER_ERROR_MESSAGES.session_not_found);
+    const mapped = NAVIGATOR_ERROR_CODE_MAP[error.code];
+    if (mapped !== undefined) {
+      return new BrowserServiceError(mapped, BROWSER_ERROR_MESSAGES[mapped]);
     }
-    // Structured code mapping — the navigator answers not_allowed for an
-    // egress-policy-blocked navigation (Firefox NS_ERROR_PROXY_FORBIDDEN), so
-    // the agent gets the policy error instead of a generic navigator_error.
-    if (error.code === "not_allowed") {
-      return new BrowserServiceError("not_allowed", BROWSER_ERROR_MESSAGES.not_allowed);
-    }
-    // The navigator pre-checks its pinned ffmpeg binary before opening a
-    // recording context — a missing binary must fail the open, not crash.
-    if (error.code === "record_video_unavailable") {
-      return new BrowserServiceError(
-        "record_video_unavailable",
-        BROWSER_ERROR_MESSAGES.record_video_unavailable,
-      );
-    }
-    // Round-4 finding 7: open/lifecycle timeout codes map to one stable,
-    // actionable error instead of the generic navigator_error.
-    if (NAVIGATOR_TIMEOUT_CODES.has(error.code)) {
-      return new BrowserServiceError("navigator_timeout", BROWSER_ERROR_MESSAGES.navigator_timeout);
-    }
-    // Agent-actionable structured codes pass through with Hub-controlled
-    // text from the single owned catalog (a fixed whitelist — arbitrary
-    // navigator strings are never echoed).
-    const structured = STRUCTURED_NAVIGATOR_ERROR_CODES[error.code];
-    if (structured !== undefined) {
-      return new BrowserServiceError(structured, BROWSER_ERROR_MESSAGES[structured]);
-    }
-    return new BrowserServiceError("navigator_error", BROWSER_ERROR_MESSAGES.navigator_error);
   }
   return new BrowserServiceError("navigator_error", BROWSER_ERROR_MESSAGES.navigator_error);
 }

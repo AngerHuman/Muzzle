@@ -3,6 +3,7 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import {
   EXECD_IDLE_TIMEOUT_MS,
   type ExecdExecResult,
+  type ExecdOp,
   type ExecdPrepareResult,
   type ExecdProbeResult,
   ExecdProtocolError,
@@ -467,7 +468,15 @@ class Connection {
     this.send(encodeExecdError(id, "internal_error", "Internal executor error."), id);
   }
 
-  private dispatch(op: string, params: Record<string, unknown>): Promise<unknown> | unknown {
+  /**
+   * Typed exhaustive dispatch (SSOT-07): the parameter is the shared
+   * `ExecdOp`, so a new `EXECD_OPS` member fails to compile here until it is
+   * dispatched — it can never fall through to the `bad_request` default
+   * while the shared parser accepts it. The `never` check makes the
+   * exhaustiveness explicit; the throw is unreachable at runtime (the shared
+   * parser refuses any op outside `EXECD_OPS` before dispatch).
+   */
+  private dispatch(op: ExecdOp, params: Record<string, unknown>): Promise<unknown> | unknown {
     switch (op) {
       case "probe":
         return this.probe();
@@ -477,8 +486,10 @@ class Connection {
         return this.exec(params);
       case "cancel":
         return this.cancel(params);
-      default:
-        throw new ExecdProtocolError("bad_request", "Unknown operation.");
+      default: {
+        const exhaustive: never = op;
+        throw new ExecdProtocolError("bad_request", `Unknown operation: ${String(exhaustive)}.`);
+      }
     }
   }
 

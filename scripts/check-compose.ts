@@ -43,6 +43,7 @@ import {
   DEFAULT_BROWSER_MAX_SESSIONS,
   DEFAULT_EXCLAVE_TCP_PORT,
   DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
+  DEFAULT_PROFILE_STORE_QUOTAS,
   E2E_API_PORT,
   E2E_EXCLAVE_TCP_PORT,
   E2E_NAVIGATOR_INGRESS_PUBLISHED_PORT,
@@ -69,6 +70,7 @@ interface ComposeService {
   shm_size?: string;
   pids_limit?: number;
   ports?: ComposePort[];
+  environment?: Record<string, string>;
   read_only?: boolean;
   cap_add?: string[];
   cap_drop?: string[];
@@ -256,6 +258,36 @@ function checkDefault(): void {
     "navigator published ingress port",
     publishedPort(nav, DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT),
     String(DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT),
+  );
+
+  // 0.10.13 SSOT-11: the compose quota/TTL env defaults must equal the shared
+  // DEFAULT_PROFILE_STORE_QUOTAS table (the staging TTL crosses a units
+  // boundary: compose carries SECONDS, the store constant is milliseconds).
+  const navEnv = nav.environment ?? {};
+  check(
+    "navigator profile quota bytes default",
+    navEnv.NAVIGATOR_PROFILE_QUOTA_BYTES,
+    String(DEFAULT_PROFILE_STORE_QUOTAS.profileBytes),
+  );
+  check(
+    "navigator profile quota inodes default",
+    navEnv.NAVIGATOR_PROFILE_QUOTA_INODES,
+    String(DEFAULT_PROFILE_STORE_QUOTAS.profileInodes),
+  );
+  check(
+    "navigator store quota bytes default",
+    navEnv.NAVIGATOR_PROFILES_QUOTA_BYTES,
+    String(DEFAULT_PROFILE_STORE_QUOTAS.storeBytes),
+  );
+  check(
+    "navigator store quota inodes default",
+    navEnv.NAVIGATOR_PROFILES_QUOTA_INODES,
+    String(DEFAULT_PROFILE_STORE_QUOTAS.storeInodes),
+  );
+  check(
+    "navigator staging TTL seconds default",
+    navEnv.NAVIGATOR_PROFILE_STAGING_TTL_SECONDS,
+    String(DEFAULT_PROFILE_STORE_QUOTAS.stagingTtlMs / 1000),
   );
 
   // Security invariants must survive parameterization (F28 review: assert the

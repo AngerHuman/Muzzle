@@ -1,5 +1,9 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
-import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
+import {
+  DEFAULT_EXECD_JTI_DB_PATH,
+  DEFAULT_EXECD_SOCKET_GROUP,
+  DEFAULT_EXECD_SOCKET_PATH,
+} from "@muzzle/protocol/execd";
 import { type HostState, validateHostState } from "@muzzle/protocol/host-state";
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import { type ValidatedGrantKey, validateGrantKeysRecord } from "@muzzle/protocol/x509";
@@ -29,7 +33,9 @@ import { type ValidatedGrantKey, validateGrantKeysRecord } from "@muzzle/protoco
  * grant-keys field checks themselves live in the shared
  * `@muzzle/protocol/x509` validator (same exception there); this module adds
  * only the file rule and the `[muzzle-execd] <path>:` locator prefix. The
- * unknown-key policy below is enforced the same way: fail closed, loudly.
+ * unknown-key policy is enforced by the shared validators themselves (fail
+ * closed, loudly) — `host.json` through `@muzzle/protocol/host-state`
+ * (SSOT-02: one closed schema for writer and reader).
  *
  * The file rule (`readRootOwnedConfigFile`) is the one from the policy era: the
  * file is opened `O_NOFOLLOW` and checked through the read descriptor —
@@ -98,8 +104,11 @@ export interface ExecdRuntimeConfig {
 /** The one source of the compiled-in ceilings (`maxConcurrentPerUid <= maxConcurrentExecs`). */
 export const EXECD_DEFAULTS: ExecdRuntimeConfig = {
   socketPath: DEFAULT_EXECD_SOCKET_PATH,
-  socketGroup: "muzzle-sudo",
-  jtiDbPath: "/var/lib/muzzle-execd/jti.db",
+  // The socket group and replay-ledger path are the shared protocol constants
+  // (SSOT-12) — the same values the generated systemd unit and the
+  // installer's path table carry, so the three cannot drift.
+  socketGroup: DEFAULT_EXECD_SOCKET_GROUP,
+  jtiDbPath: DEFAULT_EXECD_JTI_DB_PATH,
   // The grant ceilings are the shared SUDO_REQUEST_LIMITS contract
   // (@muzzle/protocol/sudo) — the Hub validates against the same numbers, so
   // an executor ceiling can never drift past what a grant can carry.
@@ -183,37 +192,6 @@ function readConfigObject(path: string, options?: ConfigLoadOptions): Record<str
   return parsed as Record<string, unknown>;
 }
 
-// --- the fail-closed unknown-key policy (T15) -------------------------------------------
-
-/** The only keys `host.json` may carry. */
-const HOST_STATE_KEYS: ReadonlySet<string> = new Set([
-  "v",
-  "hostId",
-  "allowedUids",
-  "allowedExclaves",
-]);
-
-/**
- * Fail-closed unknown-key policy (T15): a config file carrying a key this
- * version does not know is REFUSED at startup, never silently ignored — a
- * typo'd or future field must not look like it took effect while the daemon
- * runs with a different contract than the operator wrote.
- */
-function refuseUnknownKeys(
-  record: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-  path: string,
-  where: string,
-): void {
-  for (const key of Object.keys(record)) {
-    if (!allowed.has(key)) {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path}: ${where} carries an unknown key "${key}".`,
-      );
-    }
-  }
-}
-
 // --- host.json -----------------------------------------------------------------------
 
 /**
@@ -226,7 +204,9 @@ function refuseUnknownKeys(
  */
 export function loadHostState(path: string, options?: ConfigLoadOptions): HostState {
   const record = readConfigObject(path, options);
-  refuseUnknownKeys(record, HOST_STATE_KEYS, path, "the top level");
+  // The shared validator is a closed schema (SSOT-02): unknown top-level keys
+  // are refused here exactly as the installer refuses them — the executor-local
+  // allowlist is gone, one schema owner instead of two.
   const result = validateHostState(record);
   if (!result.ok) {
     throw new ExecdStartupError(`[muzzle-execd] ${result.message}`);

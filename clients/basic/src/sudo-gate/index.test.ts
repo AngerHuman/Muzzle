@@ -11,11 +11,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { ExecdSignatureVerifyFn } from "@muzzle/node-kit/crypto";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
 import { compareSemVer, parseSemVer } from "@muzzle/protocol/execd";
 import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import type { Config } from "../config";
-import type { ExecdSignatureVerifyFn } from "./execd-signing";
 import {
   assertSudoGateHubScheme,
   type ExecFn,

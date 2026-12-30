@@ -1,3 +1,4 @@
+import type { OperationKind } from "@muzzle/protocol/operations";
 import type { SudoPolicy } from "@muzzle/protocol/sudo";
 
 /**
@@ -12,8 +13,12 @@ import type { SudoPolicy } from "@muzzle/protocol/sudo";
  * NO scoring logic.
  */
 
-/** The capability kinds the evaluator scores. */
-export type CapabilityKind = "sudo.exec" | "secret.plain" | "secret.inject" | "secret.browser";
+/**
+ * The capability kinds the evaluator scores — an alias of the protocol
+ * `OperationKind` (SSOT-17), never a redeclared union: a kind added to
+ * `@muzzle/protocol/operations` is accepted here automatically.
+ */
+export type CapabilityKind = OperationKind;
 
 /**
  * The facts one evaluation needs, already read by the calling adapter (the

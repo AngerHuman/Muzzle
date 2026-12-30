@@ -1,0 +1,150 @@
+import { describe, expect, test } from "bun:test";
+import {
+  BROWSER_CHALLENGE_KINDS,
+  BROWSER_FILL_STATUSES,
+  BROWSER_PROFILE_STATUSES,
+} from "@muzzle/protocol/browser-dto";
+import {
+  BROWSER_ERROR_MESSAGES,
+  BrowserServiceError,
+  NAVIGATOR_ERROR_CODE_MAP,
+} from "../src/features/browser/error-catalog";
+import { NavigatorError } from "../src/features/browser/navigator-client";
+import {
+  isNavigatorChallengeState,
+  NavigatorFillSecretAnswerDto,
+  NavigatorOpenAnswerDto,
+} from "../src/features/browser/navigator-dto";
+import { CODE_MESSAGES } from "../src/features/browser/ops";
+import { asBrowserServiceError } from "../src/features/browser/service";
+
+/**
+ * Browser vocabulary contract tests (0.10.13 ticket 37: SSOT-08, SSOT-09).
+ *
+ * SSOT-08: the message catalog (BROWSER_ERROR_MESSAGES) is the one error-code
+ * table — the ops codes (CODE_MESSAGES) and the service codes derive from
+ * its keys, and the navigator-to-Hub mapping (NAVIGATOR_ERROR_CODE_MAP) is
+ * the single table both layers read. The tests pin the derivations at
+ * runtime and drive asBrowserServiceError over every mapping entry, so a
+ * documented code can never silently flatten to navigator_error.
+ *
+ * SSOT-09: the fill-status, challenge-kind and profile-status vocabularies
+ * are the shared protocol lists; the server DTOs and guards accept exactly
+ * those values.
+ */
+
+describe("browser error-code vocabulary (SSOT-08)", () => {
+  test("the ops code table is exactly the message catalog (both directions)", () => {
+    expect(Object.keys(CODE_MESSAGES).sort()).toEqual(Object.keys(BROWSER_ERROR_MESSAGES).sort());
+  });
+
+  test("every navigator-mapped Hub code belongs to the catalog", () => {
+    for (const [navigatorCode, hubCode] of Object.entries(NAVIGATOR_ERROR_CODE_MAP)) {
+      expect(Object.keys(BROWSER_ERROR_MESSAGES)).toContain(hubCode);
+      expect(typeof navigatorCode).toBe("string");
+    }
+  });
+
+  test("the previously unrepresentable codes are catalog members", () => {
+    // The pre-0.10.13 service union omitted these catalog codes; they could
+    // only flatten to navigator_error.
+    for (const code of [
+      "screenshot_too_large",
+      "artifact_too_large",
+      "screenshot_blocked_sensitive",
+      "screenshot_unmaskable",
+      "download_unsupported",
+    ]) {
+      expect(Object.keys(BROWSER_ERROR_MESSAGES)).toContain(code);
+    }
+  });
+
+  test("asBrowserServiceError maps every table entry to its Hub code and catalog text", () => {
+    for (const [navigatorCode, hubCode] of Object.entries(NAVIGATOR_ERROR_CODE_MAP)) {
+      const mapped = asBrowserServiceError(
+        new NavigatorError("raw navigator text", 500, navigatorCode),
+      );
+      expect(mapped).toBeInstanceOf(BrowserServiceError);
+      expect(mapped.code).toBe(hubCode);
+      // Hub-controlled text from the single owned catalog — never the raw
+      // navigator string.
+      expect(mapped.message).toBe(
+        BROWSER_ERROR_MESSAGES[hubCode as keyof typeof BROWSER_ERROR_MESSAGES],
+      );
+    }
+  });
+
+  test("the previously flattened screenshot codes keep their structured meaning", () => {
+    for (const code of [
+      "screenshot_too_large",
+      "artifact_too_large",
+      "screenshot_blocked_sensitive",
+      "screenshot_unmaskable",
+    ]) {
+      const mapped = asBrowserServiceError(new NavigatorError("raw", 500, code));
+      expect(mapped.code as string).toBe(code);
+      expect(mapped.code).not.toBe("navigator_error");
+    }
+  });
+
+  test("unmapped navigator codes and foreign errors fail closed to navigator_error", () => {
+    expect(asBrowserServiceError(new NavigatorError("raw", 500, "some_unknown_code")).code).toBe(
+      "navigator_error",
+    );
+    expect(asBrowserServiceError(new Error("boom")).code).toBe("navigator_error");
+    expect(asBrowserServiceError("nope").code).toBe("navigator_error");
+  });
+
+  test("a BrowserServiceError passes through untouched", () => {
+    const original = new BrowserServiceError("profile_io", "contextual text");
+    expect(asBrowserServiceError(original)).toBe(original);
+  });
+
+  test("the service error type represents every catalog code", () => {
+    // Compile-time membership is derived (BrowserServiceErrorCode = catalog
+    // keys); this runtime check constructs one error per catalog code.
+    for (const code of Object.keys(BROWSER_ERROR_MESSAGES)) {
+      const error = new BrowserServiceError(
+        code as keyof typeof BROWSER_ERROR_MESSAGES,
+        BROWSER_ERROR_MESSAGES[code as keyof typeof BROWSER_ERROR_MESSAGES],
+      );
+      expect(error.code as string).toBe(code);
+    }
+  });
+});
+
+describe("browser result vocabularies (SSOT-09)", () => {
+  test("the fill-status DTO accepts exactly the shared list", () => {
+    for (const status of BROWSER_FILL_STATUSES) {
+      const parsed = NavigatorFillSecretAnswerDto.validate({ ok: true, filled: [], status });
+      expect(parsed.ok).toBe(true);
+    }
+    expect(
+      NavigatorFillSecretAnswerDto.validate({ ok: true, filled: [], status: "bogus" }).ok,
+    ).toBe(false);
+  });
+
+  test("the open-answer DTO accepts exactly the shared profile statuses", () => {
+    for (const profileStatus of BROWSER_PROFILE_STATUSES) {
+      const parsed = NavigatorOpenAnswerDto.validate({ ok: true, sessionId: "s1", profileStatus });
+      expect(parsed.ok).toBe(true);
+    }
+    expect(
+      NavigatorOpenAnswerDto.validate({ ok: true, sessionId: "s1", profileStatus: "bogus" }).ok,
+    ).toBe(false);
+    // Absent stays valid (version skew).
+    expect(NavigatorOpenAnswerDto.validate({ ok: true, sessionId: "s1" }).ok).toBe(true);
+  });
+
+  test("the challenge-state guard accepts exactly the shared kinds plus null", () => {
+    for (const kind of BROWSER_CHALLENGE_KINDS) {
+      expect(isNavigatorChallengeState({ detected: true, kind })).toBe(true);
+    }
+    // null is the UNVERIFIABLE state, not a kind.
+    expect(isNavigatorChallengeState({ detected: true, kind: null })).toBe(true);
+    expect(isNavigatorChallengeState({ detected: false, kind: null })).toBe(true);
+    expect(isNavigatorChallengeState({ detected: true, kind: "bogus" })).toBe(false);
+    expect(isNavigatorChallengeState({ detected: "yes", kind: null })).toBe(false);
+    expect(isNavigatorChallengeState(null)).toBe(false);
+  });
+});

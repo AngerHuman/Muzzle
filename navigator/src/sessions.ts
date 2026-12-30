@@ -3,6 +3,8 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   type BrowserAutoScreenshotMode,
+  type BrowserFillStatus,
+  type BrowserProfileStatus,
   type BrowserSnapshotMode,
   MAX_DRAG_STEPS,
 } from "@muzzle/protocol/browser-dto";
@@ -1048,8 +1050,6 @@ export async function reconcileInjectedPasswords(session: Session): Promise<void
   }
 }
 
-export const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1: setTimeout overflow limit
-
 export interface OpenSessionInput {
   sessionId: string;
   exclaveId: string;
@@ -1106,7 +1106,7 @@ export interface OpenSessionInput {
 
 export interface OpenSessionResult {
   /** Phase 1: present when the session is bound to a persistent profile. */
-  profileStatus?: "created" | "restored";
+  profileStatus?: BrowserProfileStatus;
 }
 
 /**
@@ -3345,7 +3345,7 @@ export interface FillSecretResult {
    * distinguishes "not ready" from "no form" instead of returning a bare
    * {filled: []} for both.
    */
-  status: "filled" | "no_form" | "challenge";
+  status: BrowserFillStatus;
   /** Present when status is "challenge" — what the scan found. */
   challenge?: ChallengeState;
 }
