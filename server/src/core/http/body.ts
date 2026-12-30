@@ -1,6 +1,7 @@
 import { readBoundedJsonBody } from "@muzzle/protocol/http-body";
 import { HttpError } from "../errors";
 import { isRecord } from "../validation";
+import { currentEdge, resolveEdgeContext } from "./edge";
 
 export interface ReadJsonObjectOptions {
   /**
@@ -44,12 +45,22 @@ export async function readJsonObject(
   return body.value;
 }
 
-export function requestIp(server: Bun.Server<unknown>, req: Request): string {
-  const address = server.requestIP(req);
-  if (address?.address) return address.address;
-
-  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  return forwarded || "unknown";
+/**
+ * The client IP attributed to the request. Forwarded `X-Forwarded-For` is
+ * honored ONLY when the socket peer is a trusted proxy (MUZZLE_TRUST_PROXY);
+ * otherwise the peer address itself is the client — a direct client rotating
+ * the header must not dodge per-IP rate limits (the 0.10.5 split-brain fix).
+ * When an edge context was already resolved for this request (the ambient
+ * AsyncLocalStorage store), its client IP is returned as-is.
+ */
+export function requestIp(
+  server: Bun.Server<unknown>,
+  req: Request,
+  trustProxy: readonly string[] = [],
+): string {
+  const ambient = currentEdge();
+  if (ambient) return ambient.clientIp;
+  return resolveEdgeContext(req, server.requestIP(req)?.address, trustProxy).clientIp;
 }
 
 export function isApiPath(pathname: string): boolean {

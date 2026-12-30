@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
-import { cookieName, readCookie, serializeCookie } from "../../core/cookies";
+import { clearCookie, cookieName, readCookie, serializeCookie } from "../../core/cookies";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
 import type { RouteContext, RouteHandler } from "../../core/http/router";
@@ -216,6 +216,18 @@ export class Auth {
 
   clearSessionCookie(req: Request): string {
     return serializeCookie(req, SESSION_COOKIE, "", 0);
+  }
+
+  /**
+   * The Set-Cookie headers that clear every session-cookie name this host may
+   * hold: the port-suffixed name AND the unsuffixed fallback (a browser that
+   * once visited a portless URL can still carry it). Two headers, because
+   * Set-Cookie cannot be comma-combined.
+   */
+  clearSessionCookies(req: Request): string[] {
+    const expected = cookieName(req, SESSION_COOKIE);
+    const names = expected === SESSION_COOKIE ? [SESSION_COOKIE] : [expected, SESSION_COOKIE];
+    return names.map((name) => clearCookie(req, name));
   }
 
   /** Cookie names the browser may be holding for this host's ports. */

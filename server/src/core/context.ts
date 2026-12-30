@@ -1,8 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { EdgeContext } from "./http/edge";
 
 export interface AppContext {
   kind: "http" | "ws";
   requestId: string;
+  /** The resolved edge context (trusted-proxy client IP, secure hop, public host). */
+  edge?: EdgeContext;
   /** WS only: the exclave/session this socket belongs to. */
   exclaveId?: string;
   sessionId?: string;

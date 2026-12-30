@@ -8,9 +8,18 @@ export { startMuzzleServer };
 function passwordLine(config: ServerConfig): string {
   if (config.passwordSource === "env") return "supplied by MUZZLE_WEB_PASSWORD";
   if (config.passwordSource === "demo") {
-    return `${config.password} (demo mode — set MUZZLE_WEB_PASSWORD)`;
+    // The demo password is a well-known literal — never print it (0.10.5
+    // RC-1 masking). The operator opted in via MUZZLE_ALLOW_DEMO_PASSWORD
+    // and knows the value; the banner only names the mode.
+    return "demo mode (well-known default; set MUZZLE_WEB_PASSWORD)";
   }
-  return `${config.password} (generated — set MUZZLE_WEB_PASSWORD)`;
+  // A generated password is the only bootstrap credential. Print it once,
+  // and only on an interactive terminal: non-interactive logs (container
+  // logs, log aggregation) must not collect a reusable admin credential.
+  if (process.stdout.isTTY === true) {
+    return `${config.password} (generated — set MUZZLE_WEB_PASSWORD)`;
+  }
+  return "generated (printed only on an interactive terminal; set MUZZLE_WEB_PASSWORD)";
 }
 
 function startupBanner(config: ServerConfig, port: number): string {

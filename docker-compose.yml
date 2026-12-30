@@ -10,12 +10,16 @@ services:
       - "${MUZZLE_TCP_PORT:-8443}:8443"
     environment:
       API_PORT: "8081"
+      # The server binds loopback by default (0.10.5); inside the container it
+      # must bind all interfaces for the published ports above to work.
+      MUZZLE_HTTP_HOST: "0.0.0.0"
       MUZZLE_EXCLAVE_TCP_PORT: "8443"
       MUZZLE_DB_PATH: "/app/data/muzzle.db"
       MUZZLE_ARTIFACT_DIR: "/app/data/artifacts"
       MUZZLE_STATIC_DIR: "/app/web/dist"
-      # Required: without it the server generates a random password and only
-      # prints it to the container log. Set it in .env or the shell.
+      # Required: without it the server generates a random password that is
+      # printed only on an interactive terminal — a container log never
+      # collects it. Set it in .env or the shell.
       MUZZLE_WEB_PASSWORD: "${MUZZLE_WEB_PASSWORD:?set MUZZLE_WEB_PASSWORD (see README)}"
       # Optional vault seed. Copy secrets.example.json to secrets.json first,
       # then uncomment both lines below. Do not leave the mount active without

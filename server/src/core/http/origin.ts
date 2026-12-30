@@ -1,3 +1,21 @@
+import { currentEdge } from "./edge";
+
+/**
+ * The origin a same-origin request must match: the public scheme/host from
+ * the edge context when one was resolved (a trusted proxy's forwarded
+ * proto/host), otherwise the request URL. Behind a TLS-terminating trusted
+ * proxy the request URL says `http://internal` while the browser's Origin
+ * says `https://public` — comparing against the public pair is what lets
+ * same-origin mutations through the proxy work.
+ */
+function publicOrigin(url: URL): { protocol: string; host: string } {
+  const edge = currentEdge();
+  if (edge) {
+    return { protocol: edge.secure ? "https:" : "http:", host: edge.publicHost };
+  }
+  return { protocol: url.protocol, host: url.host };
+}
+
 /**
  * True when the request carries an `Origin` header that is neither this
  * host nor explicitly allowlisted (MUZZLE_CORS_ORIGIN). A missing Origin is
@@ -13,7 +31,8 @@ export function crossOrigin(req: Request, url: URL, allowedOrigins: readonly str
   if (allowedOrigins.includes(origin)) return false;
   try {
     const originUrl = new URL(origin);
-    return originUrl.protocol !== url.protocol || originUrl.host !== url.host;
+    const pub = publicOrigin(url);
+    return originUrl.protocol !== pub.protocol || originUrl.host !== pub.host;
   } catch {
     return true;
   }
@@ -37,4 +56,39 @@ export function originAbsentOrCross(
   const origin = req.headers.get("origin");
   if (origin === null || origin.trim() === "") return true;
   return crossOrigin(req, url, allowedOrigins);
+}
+
+/** True when the request carries a body (a non-zero length or a streamed one). */
+function hasRequestBody(req: Request): boolean {
+  const length = req.headers.get("content-length");
+  if (length !== null) return length.trim() !== "0";
+  return req.headers.get("transfer-encoding") !== null;
+}
+
+/** True when the Content-Type is application/json (parameters allowed). */
+export function isJsonContentType(req: Request): boolean {
+  const type = (req.headers.get("content-type") ?? "").split(";")[0] ?? "";
+  return type.trim().toLowerCase() === "application/json";
+}
+
+/**
+ * The strict CSRF guard for cookie-authenticated browser mutations
+ * (0.10.5 RC-1): any non-GET/HEAD request that carries a cookie header must
+ * prove a non-empty same-origin Origin (`originAbsentOrCross` — a missing
+ * Origin reads as cross-site) and, when it carries a body, a JSON
+ * Content-Type. A cross-site HTML form can neither omit Origin on a POST
+ * fetch nor send `application/json` without a CORS preflight, so both
+ * classic CSRF shapes are closed. Requests without a cookie header
+ * (Bearer/Basic tools) skip the guard entirely; body-less mutations (the
+ * browser's logout POST) are not required to declare a Content-Type.
+ */
+export function strictCookieMutationBlocked(
+  req: Request,
+  url: URL,
+  allowedOrigins: readonly string[],
+): boolean {
+  if (req.method === "GET" || req.method === "HEAD") return false;
+  if (req.headers.get("cookie") === null) return false;
+  if (originAbsentOrCross(req, url, allowedOrigins)) return true;
+  return hasRequestBody(req) && !isJsonContentType(req);
 }

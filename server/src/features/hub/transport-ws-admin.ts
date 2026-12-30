@@ -19,6 +19,11 @@ export interface AdminTransportDeps {
    * fails the typecheck instead of silently weakening the guard.
    */
   corsOrigins: readonly string[];
+  /**
+   * Trusted reverse proxies (`MUZZLE_TRUST_PROXY`): forwarded client IPs are
+   * honored only when the socket peer matches one of these entries.
+   */
+  trustProxy: readonly string[];
 }
 
 /** The Bun side of an admin subscription; the domain sees only the port. */
@@ -67,7 +72,7 @@ export class AdminWsTransport {
       return errorJson("Method not allowed.", 405, { allow: "GET" });
     }
 
-    const ip = requestIp(server, req);
+    const ip = requestIp(server, req, this.deps.trustProxy);
     const retryAfter = this.deps.auth.rateLimit(ip);
     if (retryAfter !== undefined) {
       return errorJson("Too many failed attempts. Try again in a minute.", 429, {

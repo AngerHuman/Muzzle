@@ -52,6 +52,7 @@ async function makeHarness(corsOrigins: readonly string[] = []): Promise<Harness
     auth,
     notifications: noopNotifications,
     corsOrigins,
+    trustProxy: [],
   });
   return harness;
 }

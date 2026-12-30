@@ -16,6 +16,7 @@ import {
   type WireMessage,
 } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
+import { cookieName } from "../src/core/cookies";
 import { PRODUCT_VERSION } from "../src/core/version";
 import { SESSION_COOKIE } from "../src/features/auth";
 import type { ExclaveRecord } from "../src/features/exclaves";
@@ -124,7 +125,10 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
       }
       const body = (await response.json()) as { token: string };
       ctx.token = body.token;
-      ctx.cookie = `${SESSION_COOKIE}=${body.token}`;
+      // The browser holds the cookie under the name the server set for this
+      // host:port (port-suffixed) — mirror that exactly (0.10.5 port rule:
+      // an unsuffixed cookie is only read back on a portless host).
+      ctx.cookie = `${cookieName(new Request(baseUrl), SESSION_COOKIE)}=${body.token}`;
       return ctx.token;
     },
     loginAttempt(password) {

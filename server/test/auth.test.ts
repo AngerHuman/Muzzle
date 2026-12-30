@@ -241,9 +241,11 @@ describe("pairing codes", () => {
   test("redeem sets an HttpOnly cookie that authenticates the browser", async () => {
     const code = await issueCode();
 
+    // A real browser always sends Origin on a POST; the strict redeem guard
+    // (0.10.5 RC-1) requires the non-empty same-origin one.
     const redeem = await fetch(`${ctx.baseUrl}/api/auth/pair/redeem`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: ctx.baseUrl },
       body: JSON.stringify({ code: `${code.slice(0, 3)} ${code.slice(3)}` }),
     });
     expect(redeem.status).toBe(200);
@@ -264,7 +266,7 @@ describe("pairing codes", () => {
     // Single use: the same code is gone.
     const again = await fetch(`${ctx.baseUrl}/api/auth/pair/redeem`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: ctx.baseUrl },
       body: JSON.stringify({ code }),
     });
     expect(again.status).toBe(401);
