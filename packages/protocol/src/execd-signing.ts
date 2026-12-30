@@ -31,7 +31,7 @@ export const EXECD_RELEASE_SIGN_ALG = "ed25519";
  * change that rolls out the new secret (see docs/design/self-update.md §11).
  */
 export const EXECD_RELEASE_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEA/6sgqJjzWjIqNt4qzSFLurcPGZHo0zVyF4bCGKz+XnQ=
+MCowBQYDK2VwAyEAd8h8lMyuAqxrs/tWc8QeHg9ExDsvxqAVQ1D02LHJWrU=
 -----END PUBLIC KEY-----`;
 
 /** The release asset that pins every binary's sha256. */
