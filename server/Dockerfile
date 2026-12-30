@@ -20,6 +20,7 @@ COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY scripts/package.json ./scripts/
+COPY packages/node-kit/package.json packages/node-kit/tsconfig.json ./packages/node-kit/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY packages/wire/package.json packages/wire/tsconfig.json ./packages/wire/
@@ -74,6 +75,7 @@ COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY scripts/package.json ./scripts/
+COPY packages/node-kit/package.json packages/node-kit/tsconfig.json ./packages/node-kit/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY packages/wire/package.json packages/wire/tsconfig.json ./packages/wire/
@@ -102,6 +104,9 @@ COPY packages/validator ./packages/validator
 # exclave build.
 COPY packages/wire ./packages/wire
 COPY packages/tunnel ./packages/tunnel
+# The shared node fs/crypto primitives: imported at runtime by the server and
+# by the exclave/execd trees the console compiles into artifacts in this image.
+COPY packages/node-kit ./packages/node-kit
 COPY --from=web /app/web/dist ./web/dist
 
 # 0.10.9 T25: the server now runs as the non-root `bun` user (the entrypoint
