@@ -118,7 +118,8 @@ an existing deployment. Check these before restarting an upgraded Hub:
    otherwise a random password is generated. Generated passwords and the
    rotating pairing code are printed only on an interactive terminal —
    non-interactive logs (containers, aggregation) never collect them; use
-   `bun run pair` on the host to mint a pairing code.
+   `bun run pair` on the host, or `docker exec -it muzzle bun run pair`
+   against the running container (0.10.13 T45), to mint a pairing code.
 5. **Stricter cookie-mutation CSRF.** Browser cookie mutations now require a
    non-empty same-origin `Origin` and (when a body is present) a
    `Content-Type: application/json`; `POST /api/auth/pair/redeem` likewise.
@@ -301,6 +302,7 @@ opt-in) → random password generated at startup. A generated password is printe
 once in the startup banner and only on an interactive terminal — non-interactive
 logs (containers, log aggregation) never collect a reusable credential, and the
 rotating pairing code is likewise printed only on a terminal (use `bun run pair`
+on the host, or `docker exec -it muzzle bun run pair` in the container,
 otherwise).
 
 **Build-time (not in `ServerConfig`):** `MUZZLE_EMBED_SERVER_CERTS` is a JSON
@@ -311,6 +313,9 @@ is; an invalid array logs a warning and falls back to a single pin.
 **Non-server variables:** `MUZZLE_URL` is read by `scripts/pair.ts` and
 `web/vite.config.ts` (as `VITE_API_BASE`); `MUZZLE_PUBLIC_URL` and
 `MUZZLE_PASSWORD` (third password fallback) are used by `scripts/pair.ts`.
+`scripts/pair.ts` resolves its target URL as: explicit `MUZZLE_URL`, then the
+`API_PORT` the server binds (so `docker exec -it muzzle bun run pair` hits the
+port the Hub actually listens on), then the shared default 8081.
 
 ---
 

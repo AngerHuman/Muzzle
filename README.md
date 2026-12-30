@@ -27,7 +27,10 @@ MUZZLE_WEB_PASSWORD=change-me bun run start
 ```
 
 Sign in to the web console with a one-time pairing code — `bun run pair` prints one
-(valid 5 minutes, single use); see [`web/README.md`](web/README.md).
+(valid 5 minutes, single use); see [`web/README.md`](web/README.md). Against a
+running container: `docker exec -it muzzle bun run pair` (the image carries the
+script; it targets `API_PORT`, or `MUZZLE_URL` when set — see
+[`docs/ops/docker-deployment.md`](docs/ops/docker-deployment.md)).
 
 **Docker:** `docker compose up` now _requires_ `MUZZLE_WEB_PASSWORD` — the
 compose file fails fast (`${MUZZLE_WEB_PASSWORD:?…}`) instead of starting with
