@@ -1,9 +1,11 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, createSource, syncSource } from "../api";
+import { relationRuleTexts, validateSourceConfigForm } from "../shared/source-config";
 import {
   DEFAULT_SOURCE_MODES,
   type SecretModes,
-  SOURCE_ENV_NAME_RE,
+  SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_RE,
   type SourceKindDescriptor,
 } from "../shared/types";
 import { Button } from "./Button";
@@ -24,26 +26,6 @@ interface Props {
   onCreated: () => void;
   /** Re-runs GET /api/sources/kinds after a failed load. */
   onRetryKinds: () => void;
-}
-
-/** Mirrors NAME_RE in server/src/features/sources/validation.ts. */
-const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-
-/**
- * Human-readable relation rules, in the same order validate() checks them.
- * Field names are resolved to the labels the form actually renders.
- */
-function relationRules(kind: SourceKindDescriptor): string[] {
-  const label = (name: string) =>
-    kind.config.fields.find((field) => field.name === name)?.label ?? name;
-  const rules: string[] = [];
-  if (kind.config.atLeastOneOf.length > 0) {
-    rules.push(`Provide one of: ${kind.config.atLeastOneOf.map(label).join(", ")}.`);
-  }
-  for (const group of kind.config.together) {
-    rules.push(`Provide all of ${group.map(label).join(", ")} or none of them.`);
-  }
-  return rules;
 }
 
 /**
@@ -95,7 +77,6 @@ export function AddSourceDialog({
   }, [open, kinds]);
 
   const activeKind = kinds.find((entry) => entry.kind === kind);
-  const filled = (field: string) => (values[field] ?? "").trim() !== "";
 
   const setField = (field: string, value: string) => {
     setValues((previous) => ({ ...previous, [field]: value }));
@@ -114,7 +95,7 @@ export function AddSourceDialog({
     if (kindsLoading)
       return { error: "Source kinds are still loading. Try again in a moment.", config };
     if (!name.trim()) return { error: "A name is required.", config };
-    if (!NAME_RE.test(name.trim())) {
+    if (!SOURCE_NAME_RE.test(name.trim())) {
       return {
         error: "Use 1–32 lowercase letters, digits or dashes, starting with a letter or digit.",
         config,
@@ -142,95 +123,14 @@ export function AddSourceDialog({
       }
     }
 
-    // Descriptor-driven, mirroring the server's readField per type so the
-    // console rejects what the server would reject. The HTML controls
-    // (maxLength, select options) are UX hints only — this loop is the submit
-    // gate; the server remains the authoritative validator.
-    for (const field of activeKind.config.fields) {
-      const rawValue = values[field.name] ?? "";
-      const raw = rawValue.trim();
-      if (field.required && raw === "") return { error: `${field.label} is required.`, config };
-      if (raw === "") continue;
-
-      switch (field.type) {
-        case "int": {
-          const number = Number(raw);
-          const outOfRange =
-            (field.min !== undefined && number < field.min) ||
-            (field.max !== undefined && number > field.max);
-          if (!Number.isSafeInteger(number) || outOfRange) {
-            const bounds =
-              field.min !== undefined && field.max !== undefined
-                ? ` between ${field.min} and ${field.max}`
-                : "";
-            return { error: `${field.label} must be a whole number${bounds}.`, config };
-          }
-          config[field.name] = number;
-          break;
-        }
-        case "email": {
-          // The server checks the value it receives — the console sends the
-          // trimmed email — against `maxLength ?? 255`.
-          const maxLength = field.maxLength ?? 255;
-          if (!raw.includes("@")) {
-            return { error: `${field.label} must be a valid email address.`, config };
-          }
-          if (raw.length > maxLength) {
-            return { error: `${field.label} must be at most ${maxLength} characters.`, config };
-          }
-          config[field.name] = raw; // the server trims email
-          break;
-        }
-        case "env": {
-          // Verbatim, like the server: env values are stored untrimmed, so the
-          // shared source-env rule is tested against the raw value.
-          if (!SOURCE_ENV_NAME_RE.test(rawValue)) {
-            return { error: `${field.label} must be an environment variable name.`, config };
-          }
-          config[field.name] = rawValue;
-          break;
-        }
-        case "enum": {
-          // Membership is checked against the descriptor, not the rendered
-          // options, so a crafted/DOM-injected value is refused here too.
-          const allowed = field.values;
-          if (allowed !== undefined && !allowed.includes(rawValue)) {
-            return { error: `${field.label} must be one of: ${allowed.join(", ")}.`, config };
-          }
-          config[field.name] = rawValue;
-          break;
-        }
-        case "secret":
-        case "string": {
-          // Verbatim, like the server: never trim; maxLength is enforced on
-          // the exact value that is sent.
-          if (field.maxLength !== undefined && rawValue.length > field.maxLength) {
-            return {
-              error: `${field.label} must be at most ${field.maxLength} characters.`,
-              config,
-            };
-          }
-          config[field.name] = rawValue;
-          break;
-        }
-      }
-    }
-
-    const rules = relationRules(activeKind);
-    const offset = activeKind.config.atLeastOneOf.length > 0 ? 1 : 0;
-    if (offset && !activeKind.config.atLeastOneOf.some(filled)) {
-      return { error: rules[0] ?? "Provide one of the required fields.", config };
-    }
-    for (const [index, group] of activeKind.config.together.entries()) {
-      const count = group.filter(filled).length;
-      if (count > 0 && count < group.length) {
-        return {
-          error: rules[index + offset] ?? "Provide all fields in the group or none of them.",
-          config,
-        };
-      }
-    }
-    return { error: null, config };
+    // Descriptor-driven submit gate: the shared protocol interpreter owns the
+    // field and relation rules; the adapter only normalizes the form's string
+    // inputs and maps the first issue to this dialog's wording. The HTML
+    // controls (maxLength, select options) are UX hints only — the server
+    // remains the authoritative validator.
+    const checked = validateSourceConfigForm(activeKind.config, values);
+    if (checked.error !== null) return { error: checked.error, config };
+    return { error: null, config: checked.config };
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -277,7 +177,7 @@ export function AddSourceDialog({
     }
   };
 
-  const hint = activeKind ? relationRules(activeKind).join(" ") : "";
+  const hint = activeKind ? relationRuleTexts(activeKind.config).join(" ") : "";
 
   const actions = kindsError ? (
     <div className="dialog__actions">
@@ -344,7 +244,7 @@ export function AddSourceDialog({
                 if (error) setError(null);
               }}
               placeholder="home-vault"
-              maxLength={32}
+              maxLength={SOURCE_NAME_MAX_LENGTH}
               aria-required="true"
               autoComplete="off"
             />

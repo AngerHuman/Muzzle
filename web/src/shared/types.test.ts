@@ -3,6 +3,9 @@ import {
   KEY_RE as PROTOCOL_KEY_RE,
   MAX_KEY_LENGTH as PROTOCOL_MAX_KEY_LENGTH,
   MAX_SCOPE_ITEMS as PROTOCOL_MAX_SCOPE_ITEMS,
+  SOURCE_NAME_MAX_LENGTH as PROTOCOL_SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_MIN_LENGTH as PROTOCOL_SOURCE_NAME_MIN_LENGTH,
+  SOURCE_NAME_RE as PROTOCOL_SOURCE_NAME_RE,
   SECRET_FIELDS_BY_TYPE,
   SECRET_TYPES,
 } from "@muzzle/protocol/vocabulary";
@@ -26,6 +29,9 @@ import {
   MAX_SCOPE_ITEMS,
   requiredFieldsFor,
   SECRET_FIELDS,
+  SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_MIN_LENGTH,
+  SOURCE_NAME_RE,
   SUDO_REQUEST_STATUSES,
 } from "./types";
 
@@ -456,5 +462,24 @@ describe("secret key and scope limit parity, web side (DRY-17)", () => {
     expect(KEY_RE.test("a".repeat(MAX_KEY_LENGTH + 1))).toBe(false);
     expect(KEY_RE.test("bad key")).toBe(false);
     expect(KEY_RE.test("")).toBe(false);
+  });
+});
+
+describe("source-name rule parity, web side (DRY-16 / SSOT-18)", () => {
+  test("the web re-exports ARE the protocol owners, not local copies", () => {
+    expect(SOURCE_NAME_RE).toBe(PROTOCOL_SOURCE_NAME_RE);
+    expect(SOURCE_NAME_MIN_LENGTH).toBe(PROTOCOL_SOURCE_NAME_MIN_LENGTH);
+    expect(SOURCE_NAME_MAX_LENGTH).toBe(PROTOCOL_SOURCE_NAME_MAX_LENGTH);
+  });
+
+  test("the shared name rule accepts and rejects the same shapes as the protocol", () => {
+    expect(SOURCE_NAME_RE.test("home-vault")).toBe(true);
+    expect(SOURCE_NAME_RE.test("a")).toBe(true);
+    expect(SOURCE_NAME_RE.test("a".repeat(SOURCE_NAME_MAX_LENGTH))).toBe(true);
+    expect(SOURCE_NAME_RE.test("a".repeat(SOURCE_NAME_MAX_LENGTH + 1))).toBe(false);
+    expect(SOURCE_NAME_RE.test("Home-Vault")).toBe(false);
+    expect(SOURCE_NAME_RE.test("-leading-dash")).toBe(false);
+    expect(SOURCE_NAME_RE.test("under_score")).toBe(false);
+    expect(SOURCE_NAME_RE.test("")).toBe(false);
   });
 });

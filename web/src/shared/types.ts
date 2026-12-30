@@ -42,6 +42,7 @@ export type {
   SecretFreshness,
   SecretOrigin,
   SessionUser,
+  SourceConfigDescriptor,
   SourceConfigFieldDescriptor,
   SudoPublicKeyInfo,
   SudoRequestsResponse,
@@ -108,6 +109,9 @@ export {
   MAX_URI_BYTES,
   MAX_URIS,
   SOURCE_ENV_NAME_RE,
+  SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_MIN_LENGTH,
+  SOURCE_NAME_RE,
 } from "@muzzle/protocol/vocabulary";
 // Imported above and re-exported for consumers of `web/src/shared/types`.
 export {
