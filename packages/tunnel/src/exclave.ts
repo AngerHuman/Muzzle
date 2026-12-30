@@ -25,6 +25,7 @@ import type {
   Event,
   Hello,
   Op,
+  OpCancel,
   OpResult,
   ProtocolPhase,
   Ready,
@@ -120,13 +121,21 @@ export interface ExclaveSessionOptions extends TunnelTimingOptions {
 }
 
 /**
- * Messages the session may send on a live tunnel: the handshake openers, ops
- * and the small acks. Inbound-only shapes (welcome, ready, events, cert
- * rotations) are deliberately absent. Together with the session state this
+ * Messages the session may send on a live tunnel: the handshake openers, ops,
+ * the T21 OP_CANCEL and the small acks. Inbound-only shapes (welcome, ready,
+ * events, cert rotations) are deliberately absent. Together with the session state this
  * union is the whole gate for `send()`: the phase is checked at the type
  * level, never at runtime.
  */
-export type ExclaveOutboundMessage = Hello | Attest | Enroll | Op | EventAck | DrainAck | Renew;
+export type ExclaveOutboundMessage =
+  | Hello
+  | Attest
+  | Enroll
+  | Op
+  | OpCancel
+  | EventAck
+  | DrainAck
+  | Renew;
 
 /**
  * One logical session: at most one live tunnel, but many over time.

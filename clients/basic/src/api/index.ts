@@ -501,11 +501,16 @@ export abstract class Api {
    * `secrets.get`: the sync fast-path answers the bare value; when the secret
    * row carries `require_approval = 1` the Hub instead creates a
    * `secret.plain` operation and answers the waiting_human branch — the value
-   * is revealed only at `operations.claim` (0.10.0 PR 2).
+   * is revealed only at `operations.claim` (0.10.0 PR 2). `signal` (T21)
+   * cancels the op wait (OP_CANCEL on capable Hubs).
    */
-  abstract get(key: string, field?: string): Promise<string | WaitingHumanResult>;
+  abstract get(
+    key: string,
+    field?: string,
+    signal?: AbortSignal,
+  ): Promise<string | WaitingHumanResult>;
 
-  abstract list(paging?: SecretListPaging): Promise<SecretSummaryList>;
+  abstract list(paging?: SecretListPaging, signal?: AbortSignal): Promise<SecretSummaryList>;
 
   /**
    * The one inject call: `env` maps each environment variable name to the
@@ -519,6 +524,7 @@ export abstract class Api {
     env: Record<string, string>,
     command: string,
     args?: string[],
+    signal?: AbortSignal,
   ): Promise<InjectResult | WaitingHumanResult>;
 
   // --- browser (navigator) ops -------------------------------------------------
@@ -534,8 +540,10 @@ export abstract class Api {
 
   /**
    * `browser.open`: launch a session bound to this exclave + Hub tunnel.
-   * `signal` (0.9.18) aborts the bounded egress-identity wait only — the
-   * shared background probe is never cancelled by a caller.
+   * `signal` (T21) covers the FULL open wait — the bounded egress-identity
+   * wait, the op round-trip (OP_CANCEL on capable Hubs) and the egress
+   * tunnel ready wait; the shared background probe is never cancelled by a
+   * caller.
    */
   abstract browserOpen(
     params?: BrowserOpenParams,
@@ -552,6 +560,7 @@ export abstract class Api {
       snapshotMode?: BrowserSnapshotMode;
       includeScreenshot?: boolean;
     },
+    signal?: AbortSignal,
   ): Promise<BrowserNavigateResult>;
 
   /**
@@ -565,16 +574,22 @@ export abstract class Api {
   abstract browserReload(
     sessionId: string,
     options?: BrowserReloadParams,
+    signal?: AbortSignal,
   ): Promise<BrowserNavigateResult>;
 
   /** `browser.snapshot`: aria snapshot with `eN` refs, password values masked. */
   abstract browserSnapshot(
     sessionId: string,
     options?: BrowserSnapshotOptions,
+    signal?: AbortSignal,
   ): Promise<BrowserSnapshotResult>;
 
   /** `browser.act`: one whitelisted action (click/fill/type/press by ref, click_at by coordinates, drag by from/to endpoints). */
-  abstract browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult>;
+  abstract browserAct(
+    sessionId: string,
+    params: BrowserActParams,
+    signal?: AbortSignal,
+  ): Promise<BrowserActResult>;
 
   /**
    * `browser.fill_secret`: the Hub resolves the secret (local vault or
@@ -586,10 +601,14 @@ export abstract class Api {
     secretKey: string,
     ref?: string,
     field?: string,
+    signal?: AbortSignal,
   ): Promise<BrowserFillSecretResult>;
 
   /** `browser.screenshot`: base64 image + MIME type, bounded by the ops frame. */
-  abstract browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult>;
+  abstract browserScreenshot(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserScreenshotResult>;
 
   /**
    * `browser.downloads`: the session's recent file-download descriptors
@@ -600,7 +619,10 @@ export abstract class Api {
    * (`browserDownloadSave`). Fails with `download_unsupported` on a Hub that
    * answers it for a client without the direct-media capability.
    */
-  abstract browserDownloads(sessionId: string): Promise<DownloadArtifactDescriptor[]>;
+  abstract browserDownloads(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<DownloadArtifactDescriptor[]>;
 
   /**
    * `browser.download_save` (navigator file download support; CLIENT-LOCAL —
@@ -612,24 +634,25 @@ export abstract class Api {
    */
   abstract browserDownloadSave(
     params: BrowserDownloadSaveParams,
+    signal?: AbortSignal,
   ): Promise<BrowserDownloadSaveResult>;
 
   /** `browser.close`: destroy the context; also accepts terminated sessions. */
-  abstract browserClose(sessionId: string): Promise<BrowserCloseResult>;
+  abstract browserClose(sessionId: string, signal?: AbortSignal): Promise<BrowserCloseResult>;
 
   /**
    * `browser.profiles.list`: the calling exclave's saved persistent browser
    * profiles (name, lastUsedAt/expiresAt epoch ms, inUse). Scoped to this
    * exclave by the Hub.
    */
-  abstract browserProfilesList(): Promise<BrowserProfilesListResult>;
+  abstract browserProfilesList(signal?: AbortSignal): Promise<BrowserProfilesListResult>;
 
   /**
    * `browser.profile.delete`: delete one saved profile by name. Fails with
    * `profile_in_use` while a live session is bound to it, `not_found` when
    * the name is unknown, `browser_disabled` when the feature is off.
    */
-  abstract browserProfileDelete(profile: string): Promise<{ ok: boolean }>;
+  abstract browserProfileDelete(profile: string, signal?: AbortSignal): Promise<{ ok: boolean }>;
 
   /**
    * Stop every live browser egress tunnel (TcpApi only; other Api
@@ -649,6 +672,7 @@ export abstract class Api {
   abstract sudoRequest(
     params: SudoRequestParams,
     idempotencyKey: string,
+    signal?: AbortSignal,
   ): Promise<SudoRequestResult>;
 
   /** The `sudo.report` op: the audit half of the request lifecycle. */
@@ -665,23 +689,30 @@ export abstract class Api {
   // retryable.
 
   /** `operations.get`: the current structured snapshot of one operation. */
-  abstract operationGet(operationId: string): Promise<OperationsGetResult>;
+  abstract operationGet(operationId: string, signal?: AbortSignal): Promise<OperationsGetResult>;
 
   /**
    * `operations.wait`: bounded long-poll slice (`waitMs`, Hub-capped at 25 s).
    * Answers the current snapshot on timeout, notify or terminal state.
    */
-  abstract operationWait(operationId: string, waitMs?: number): Promise<OperationsWaitResult>;
+  abstract operationWait(
+    operationId: string,
+    waitMs?: number,
+    signal?: AbortSignal,
+  ): Promise<OperationsWaitResult>;
 
   /**
    * `operations.claim`: the one-shot atomic consume of a ready operation plus
    * the registered materializer's result. NOT retryable — a repeat answers
    * `operation_already_consumed` and never re-mints or re-reveals.
    */
-  abstract operationClaim(operationId: string): Promise<OperationClaimResult>;
+  abstract operationClaim(operationId: string, signal?: AbortSignal): Promise<OperationClaimResult>;
 
   /** `operations.cancel`: cancel this exclave's own active operation. */
-  abstract operationCancel(operationId: string): Promise<OperationsCancelResult>;
+  abstract operationCancel(
+    operationId: string,
+    signal?: AbortSignal,
+  ): Promise<OperationsCancelResult>;
 
   /** Subscribes to the hub's `sudo.revoke` nudges; returns the unsubscribe. */
   abstract onSudoRevoke(listener: (event: SudoRevokeEventPayload) => void): () => void;

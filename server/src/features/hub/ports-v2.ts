@@ -24,7 +24,11 @@
 import type { Database } from "bun:sqlite";
 import { TRAFFIC_TAG_CAPABILITY_PREFIX, TRAFFIC_TAG_VALUES } from "@muzzle/protocol/admin";
 import { opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
-import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
+import {
+  MAX_PRODUCT_VERSION_LENGTH,
+  OP_CANCEL_CAPABILITY,
+  PRODUCT_VERSION_RE,
+} from "@muzzle/protocol/vocabulary";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
 import type { EventAck, Hello, Tunnel } from "@muzzle/tunnel";
 import type {
@@ -217,6 +221,15 @@ const OP_TIMEOUT_ERROR_CODE = "op_timeout";
  */
 const OP_TOO_LARGE_ERROR_CODE = "too_large";
 
+/**
+ * T21: the structured code answered when a peer's OP_CANCEL cancels an
+ * in-flight op. Hub-level like `op_timeout`; the cancelling client has
+ * already rejected locally and drops the late answer through its timed-out
+ * ring, so the frame mainly keeps the exactly-one-answer invariant and
+ * gives the audit row its code.
+ */
+const OP_CANCELLED_ERROR_CODE = "cancelled";
+
 /** The op_timeout error text (metadata only: a duration, never params). */
 function opTimeoutMessage(deadlineMs: number): string {
   return `Operation timed out after ${deadlineMs}ms.`;
@@ -248,6 +261,12 @@ interface OpInvocation {
   answered: boolean;
   /** T20: the structured code substituted for the requested frame, if any. */
   substitutedCode: string | undefined;
+  /**
+   * T21: set by `runOpUnderDeadline` while the handler runs — aborts the
+   * work and resolves the deadline race as `cancelled`. Cleared when the
+   * dispatch settles; undefined afterwards, so a late OP_CANCEL is ignored.
+   */
+  cancel: (() => void) | undefined;
 }
 
 /**
@@ -328,6 +347,7 @@ class TunnelExclaveConnection implements ExclaveConnection {
       muted: false,
       answered: false,
       substitutedCode: undefined,
+      cancel: undefined,
     };
     this.invocations.set(opId, invocation);
     if (this.invocations.size > TunnelExclaveConnection.INVOCATIONS_CAP) {
@@ -911,7 +931,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             sendWindowBytes: 0,
             eventWindow: 0,
           },
-          capabilities: [...descriptor.capabilities],
+          // T21: advertise OP_CANCEL support so capability-gated clients
+          // may send it; old clients ignore the unknown token.
+          capabilities: [...descriptor.capabilities, OP_CANCEL_CAPABILITY],
           serverTime: new Date().toISOString(),
         });
         encodeWireMessage(welcome);
@@ -996,7 +1018,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       let ready: Ready;
       try {
         ready = Ready.build({
-          capabilities: [...ops.describe().capabilities],
+          capabilities: [...ops.describe().capabilities, OP_CANCEL_CAPABILITY],
           // Absent resolver (not wired): `Boolean(undefined)` keeps every
           // exclave at `sudoEnabled: false`; app.ts wires the sudo-domain one.
           sudoEnabled: Boolean(deps.resolveSudoEnabled?.(exclaveId, attest.posture)),
@@ -1103,6 +1125,16 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     const deadlineFired = new Promise<"timeout">((resolve) => {
       resolveDeadline = () => resolve("timeout");
     });
+    // T21: a peer OP_CANCEL resolves the race as `cancelled` and aborts the
+    // in-flight work through the same controller the deadline uses.
+    let resolveCancel!: () => void;
+    const cancelFired = new Promise<"cancelled">((resolve) => {
+      resolveCancel = () => resolve("cancelled");
+    });
+    invocation.cancel = () => {
+      controller.abort();
+      resolveCancel();
+    };
     const timer = setTimeout(() => {
       // Claim first: an op that already settled (answered or released) is
       // not claimable and gets no second answer.
@@ -1137,7 +1169,13 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       );
 
     try {
-      const settled = await Promise.race([handlerSettled, deadlineFired]);
+      const settled = await Promise.race([handlerSettled, deadlineFired, cancelFired]);
+      if (settled === "cancelled") {
+        // T21: same lingering shape as a deadline win — the invocation stays
+        // registered (muted) until the handler actually settles.
+        void handlerSettled.finally(() => connection.endOp(invocation));
+        return { status: "err", errorCode: OP_CANCELLED_ERROR_CODE };
+      }
       if (settled === "timeout") {
         // T17 bounded lingering: the invocation stays registered (muted)
         // until the handler ACTUALLY settles — the race winning must not
@@ -1159,6 +1197,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       return settled.outcome;
     } finally {
       clearTimeout(timer);
+      invocation.cancel = undefined;
     }
   }
 
@@ -1266,6 +1305,29 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           ts,
         );
       });
+    },
+
+    /**
+     * T21: one OP_CANCEL from the peer. Claims the still-unanswered
+     * invocation, answers it once with `cancelled`, mutes it (the handler's
+     * late frame is dropped) and fires the cancel hook (abort + race
+     * release). Unknown or already-settled opIds are ignored — a cancel
+     * never creates an answer out of nothing.
+     */
+    onOpCancel(exclaveId: ExclaveId, cancel: { opId: number }): void {
+      const tunnel = tunnelsByExclave.get(exclaveId);
+      const connection = tunnel === undefined ? undefined : connections.get(tunnel);
+      if (connection === undefined) return;
+      const invocation = connection.claimInvocation(cancel.opId);
+      if (invocation === undefined) return;
+      connection.sendForInvocation(invocation, {
+        type: "err",
+        opId: invocation.opId,
+        code: OP_CANCELLED_ERROR_CODE,
+        message: "Operation cancelled.",
+      });
+      invocation.muted = true;
+      invocation.cancel?.();
     },
 
     onEventAck(exclaveId: ExclaveId, ack: EventAck): void {

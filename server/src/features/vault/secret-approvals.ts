@@ -396,6 +396,8 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
         undefined,
         details.field,
         deps.flight,
+        // T21: the Hub claim-deadline signal rides the materializer context.
+        ctx.signal,
       );
       if ("error" in revealed) throw new Error(revealFailureMessage(revealed));
       return { kind: "secret.plain", operationId: ctx.operation.id, value: revealed.value };
@@ -422,6 +424,8 @@ export function createSecretMaterializers(deps: SecretMaterializerDeps): Operati
         details.bin,
         fields,
         deps.flight,
+        // T21: the Hub claim-deadline signal rides the materializer context.
+        ctx.signal,
       );
       if ("error" in revealed) throw new Error(revealFailureMessage(revealed));
       return {

@@ -122,26 +122,45 @@ export class VaultwardenDriver implements SecretProvider {
     };
   }
 
+  /**
+   * T21: `callerSignal` is the calling op's Hub-internal cancellation signal
+   * (never on the wire, never logged). It is combined with this driver's own
+   * timeout via `AbortSignal.any`, so EITHER the caller cancelling the op OR
+   * the timeout firing aborts the fetch.
+   */
   private async fetchJson(
     path: string,
     init: RequestInit,
     redactValues: readonly string[],
+    callerSignal?: AbortSignal,
   ): Promise<
     | { ok: true; status: number; data: unknown }
     | { ok: false; error: ProviderError; detail: string; status?: number }
   > {
+    const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+    const signal =
+      callerSignal === undefined ? timeoutSignal : AbortSignal.any([callerSignal, timeoutSignal]);
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}${path}`, {
         ...init,
         redirect: "error",
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal,
       });
     } catch (error) {
       if (
         error instanceof Error &&
         (error.name === "TimeoutError" || error.name === "AbortError")
       ) {
+        if (callerSignal?.aborted === true) {
+          // The caller (Hub op deadline / peer OP_CANCEL / slot release)
+          // cancelled the work — not an upstream failure.
+          return {
+            ok: false,
+            error: "upstream_unavailable",
+            detail: "request aborted by caller",
+          };
+        }
         return {
           ok: false,
           error: "upstream_timeout",
@@ -201,6 +220,7 @@ export class VaultwardenDriver implements SecretProvider {
   private async ensureToken(
     creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
     forceRefresh = false,
+    signal?: AbortSignal,
   ): Promise<
     { ok: true; accessToken: string } | { ok: false; error: ProviderError; detail: string }
   > {
@@ -222,7 +242,7 @@ export class VaultwardenDriver implements SecretProvider {
         device_name: "muzzle",
       });
     } else {
-      const kdf = await this.ensureKdf(creds);
+      const kdf = await this.ensureKdf(creds, signal);
       if (!kdf.ok) return kdf;
       const masterKey = deriveMasterKey(creds.masterPassword, this.config.email, kdf.kdf);
       const pwHash = deriveMasterPasswordHash(masterKey, creds.masterPassword);
@@ -251,6 +271,7 @@ export class VaultwardenDriver implements SecretProvider {
         body: form.toString(),
       },
       redacts,
+      signal,
     );
     if (!res.ok) return res;
 
@@ -266,11 +287,14 @@ export class VaultwardenDriver implements SecretProvider {
     return { ok: true, accessToken: obj.access_token };
   }
 
-  private async ensureKdf(creds: {
-    clientId: string | null;
-    clientSecret: string | null;
-    masterPassword: string;
-  }): Promise<{ ok: true; kdf: KdfParams } | { ok: false; error: ProviderError; detail: string }> {
+  private async ensureKdf(
+    creds: {
+      clientId: string | null;
+      clientSecret: string | null;
+      masterPassword: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; kdf: KdfParams } | { ok: false; error: ProviderError; detail: string }> {
     if (this.kdfParams) return { ok: true, kdf: this.kdfParams };
 
     const res = await this.fetchJson(
@@ -281,6 +305,7 @@ export class VaultwardenDriver implements SecretProvider {
         body: JSON.stringify({ email: this.config.email }),
       },
       [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword],
+      signal,
     );
     if (!res.ok) return res;
 
@@ -300,26 +325,28 @@ export class VaultwardenDriver implements SecretProvider {
   private async authedGet(
     path: string,
     creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
+    signal?: AbortSignal,
   ) {
-    const tok = await this.ensureToken(creds);
+    const tok = await this.ensureToken(creds, false, signal);
     if (!tok.ok) return tok;
 
     const first = await this.fetchJson(
       path,
       { headers: { authorization: `Bearer ${tok.accessToken}` } },
       [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword, tok.accessToken],
+      signal,
     );
     if (first.ok || first.status !== 401) return first;
 
     // Retry once on 401 with a fresh token.
-    const refreshed = await this.ensureToken(creds, true);
+    const refreshed = await this.ensureToken(creds, true, signal);
     if (!refreshed.ok) return refreshed;
-    return this.fetchJson(path, { headers: { authorization: `Bearer ${refreshed.accessToken}` } }, [
-      creds.clientId ?? "",
-      creds.clientSecret ?? "",
-      creds.masterPassword,
-      refreshed.accessToken,
-    ]);
+    return this.fetchJson(
+      path,
+      { headers: { authorization: `Bearer ${refreshed.accessToken}` } },
+      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword, refreshed.accessToken],
+      signal,
+    );
   }
 
   private unlockFromProfile(
@@ -386,35 +413,46 @@ export class VaultwardenDriver implements SecretProvider {
     }
   }
 
-  private async ensureUnlocked(creds: {
-    clientId: string | null;
-    clientSecret: string | null;
-    masterPassword: string;
-  }): Promise<
+  private async ensureUnlocked(
+    creds: {
+      clientId: string | null;
+      clientSecret: string | null;
+      masterPassword: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<
     | { ok: true; keys: UnlockedKeys; syncData?: Record<string, unknown> }
     | { ok: false; error: ProviderError; detail: string }
   > {
     if (this.keys) return { ok: true, keys: this.keys };
 
-    return this.flight.run("unlock", async () => {
-      if (this.keys) return { ok: true, keys: this.keys };
+    // T21: the caller's signal is the WAITER signal of the shared unlock —
+    // this caller stops waiting when it aborts, and the shared unlock's
+    // fetches (which run under the flight's own signal) are aborted once the
+    // last waiter detaches.
+    return this.flight.run(
+      "unlock",
+      async (shared) => {
+        if (this.keys) return { ok: true, keys: this.keys };
 
-      const kdf = await this.ensureKdf(creds);
-      if (!kdf.ok) return kdf;
+        const kdf = await this.ensureKdf(creds, shared);
+        if (!kdf.ok) return kdf;
 
-      const sync = await this.authedGet("/api/sync", creds);
-      if (!sync.ok) return sync;
+        const sync = await this.authedGet("/api/sync", creds, shared);
+        if (!sync.ok) return sync;
 
-      const data = sync.data as Record<string, unknown>;
-      const profile = (data.profile ?? data.Profile) as Record<string, unknown> | undefined;
-      if (!profile || typeof profile !== "object") {
-        return { ok: false, error: "invalid_response", detail: "sync response missing profile" };
-      }
+        const data = sync.data as Record<string, unknown>;
+        const profile = (data.profile ?? data.Profile) as Record<string, unknown> | undefined;
+        if (!profile || typeof profile !== "object") {
+          return { ok: false, error: "invalid_response", detail: "sync response missing profile" };
+        }
 
-      const unlocked = this.unlockFromProfile(profile, creds.masterPassword, kdf.kdf);
-      if (!unlocked.ok) return unlocked;
-      return { ok: true, keys: unlocked.keys, syncData: data };
-    });
+        const unlocked = this.unlockFromProfile(profile, creds.masterPassword, kdf.kdf);
+        if (!unlocked.ok) return unlocked;
+        return { ok: true, keys: unlocked.keys, syncData: data };
+      },
+      signal,
+    );
   }
 
   private decryptOpt(value: unknown, key: SymmetricKey): string | undefined {
@@ -643,7 +681,11 @@ export class VaultwardenDriver implements SecretProvider {
     return { items };
   }
 
-  async reveal(ref: ExternalRef): Promise<ProviderReveal> {
+  /**
+   * T21: `signal` is the calling op's Hub-internal cancellation signal — an
+   * aborted reveal stops the upstream fetches instead of lingering.
+   */
+  async reveal(ref: ExternalRef, signal?: AbortSignal): Promise<ProviderReveal> {
     const creds = this.resolveCreds();
     if (!creds.ok) {
       return {
@@ -652,10 +694,10 @@ export class VaultwardenDriver implements SecretProvider {
       };
     }
 
-    const unlocked = await this.ensureUnlocked(creds);
+    const unlocked = await this.ensureUnlocked(creds, signal);
     if (!unlocked.ok) return { error: unlocked.error, detail: unlocked.detail };
 
-    const res = await this.authedGet(`/api/ciphers/${encodeURIComponent(ref.ref)}`, creds);
+    const res = await this.authedGet(`/api/ciphers/${encodeURIComponent(ref.ref)}`, creds, signal);
     if (!res.ok) return { error: res.error, detail: res.detail };
 
     const decoded = this.decodeCipher(res.data, unlocked.keys);

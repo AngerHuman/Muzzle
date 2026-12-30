@@ -39,6 +39,12 @@ export type ExternalRevealResult =
  * cache-revision guard, then validate-before-return over the requested
  * targets (one bad field fails the whole reveal with zero values).
  *
+ * `signal` (T21) is the calling op's Hub-internal cancellation signal. With
+ * a flight, it is the waiter signal of the shared call: this waiter stops
+ * waiting when it aborts, and the underlying provider fetch is aborted once
+ * the LAST waiter detaches. Without a flight it rides straight into the
+ * provider fetch. Hub-internal only — never on the wire, never logged.
+ *
  * Everything around the core stays with the calling surface: the pre-flight
  * policy/binding gates, the post-flight error mapping and messages, and what
  * the validated values are used for.
@@ -48,24 +54,36 @@ export async function revealExternalBinding(
   flight: SingleFlight | undefined,
   binding: RevealBindingRef,
   targets: readonly string[],
+  signal?: AbortSignal,
 ): Promise<ExternalRevealResult> {
   const { sourceId, externalRef } = binding;
   let revealed: ProviderReveal;
   try {
-    const call = (): Promise<ProviderReveal> =>
-      registry.withProvider(sourceId, (provider) =>
-        provider.reveal({
-          sourceId,
-          ref: externalRef,
-          // A revision guards a *cached* copy against going stale. An `op` read
-          // is fresh by definition, so demanding a token there would turn every
-          // upstream edit into an unreadable secret until the next sync pass.
-          ...(binding.refreshMode === "cache" && binding.revision
-            ? { revision: binding.revision }
-            : {}),
-        }),
+    // `active` is the signal the provider fetch actually runs under: the
+    // flight's shared signal when deduped (aborted once the last waiter
+    // detaches), the caller's own signal otherwise.
+    const call = (active: AbortSignal | undefined): Promise<ProviderReveal> =>
+      registry.withProvider(
+        sourceId,
+        (provider, passed) =>
+          provider.reveal(
+            {
+              sourceId,
+              ref: externalRef,
+              // A revision guards a *cached* copy against going stale. An `op` read
+              // is fresh by definition, so demanding a token there would turn every
+              // upstream edit into an unreadable secret until the next sync pass.
+              ...(binding.refreshMode === "cache" && binding.revision
+                ? { revision: binding.revision }
+                : {}),
+            },
+            passed,
+          ),
+        active,
       );
-    revealed = flight ? await flight.run(`${sourceId} ${externalRef}`, call) : await call();
+    revealed = flight
+      ? await flight.run(`${sourceId} ${externalRef}`, call, signal)
+      : await call(signal);
   } catch (error) {
     if (error instanceof RegistryError) {
       return { ok: false, failure: { kind: "registry", code: error.code, message: error.message } };

@@ -38,6 +38,16 @@ export const OP_STATUSES = ["ok", "err"] as const;
 export type OpLogStatus = (typeof OP_STATUSES)[number];
 
 /**
+ * T21 (0.10.6): the WELCOME/READY capability token advertising OP_CANCEL
+ * support. A client sends OP_CANCEL only when the Hub advertised this
+ * token, so mixed 0.10.x fleets never send the frame to a Hub that cannot
+ * handle it — and the optional-range type byte (0x81) means an unaware peer
+ * would skip it anyway instead of killing the tunnel (it would still spend
+ * the unknown-frame budget, which is why the gate matters).
+ */
+export const OP_CANCEL_CAPABILITY = "op_cancel.v1";
+
+/**
  * The ops an exclave can invoke. One list because three surfaces read it:
  * the gateway's capability descriptor, the ops log and the console's method
  * filter — they had already drifted apart once.

@@ -449,8 +449,9 @@ export class BrowserOpenTool extends Tool {
     const validated = BrowserOpenInputDto.validate(input ?? {});
     if (!validated.ok) throw firstIssue(validated);
     const { recordVideo, profile, autoScreenshot } = validated.value;
-    // 0.9.18: the cancellation signal rides into TcpApi.browserOpen — it
-    // aborts the bounded egress-identity wait only, never the shared probe.
+    // T21: the cancellation signal rides into TcpApi.browserOpen and covers
+    // the FULL open wait — the bounded egress-identity wait, the op
+    // round-trip and the egress tunnel ready wait (never the shared probe).
     return await this.api.browserOpen(
       {
         ...(recordVideo === true ? { recordVideo: true } : {}),
@@ -508,7 +509,7 @@ export class BrowserNavigateTool extends Tool {
     "A navigation-triggered file download returns a metadata-only download descriptor (never the bytes) — save it with browser_download_save.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_navigate.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = NavigateDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     // 0.9.7 + 0.9.13: a snapshotMode with includeSnapshot omitted implies the
@@ -517,12 +518,17 @@ export class BrowserNavigateTool extends Tool {
     // explicit false + mode was already rejected by the DTO).
     const { sessionId, url, waitUntil, includeScreenshot } = validated.value;
     const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
-    const result = await this.api.browserNavigate(sessionId, url, {
-      ...(waitUntil !== undefined ? { waitUntil } : {}),
-      ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
-      ...(snapshotMode !== undefined ? { snapshotMode } : {}),
-      ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
-    });
+    const result = await this.api.browserNavigate(
+      sessionId,
+      url,
+      {
+        ...(waitUntil !== undefined ? { waitUntil } : {}),
+        ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+        ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+        ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+      },
+      signal,
+    );
     // 0.9.3: mixed [text, image] content when an inline screenshot rode along.
     return withInlineScreenshotContent(result as unknown as Record<string, unknown>);
   }
@@ -566,7 +572,7 @@ export class BrowserReloadTool extends Tool {
     "A reload is NOT safely retryable after a timeout — the timed-out attempt may have applied; take a fresh browser_snapshot before retrying.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_reload.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = ReloadDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     // Same capture defaults as browser_navigate (0.9.13), resolved on the
@@ -574,12 +580,16 @@ export class BrowserReloadTool extends Tool {
     // opt-in. An explicit false + mode was already rejected by the DTO.
     const { sessionId, waitUntil, includeScreenshot } = validated.value;
     const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
-    const result = await this.api.browserReload(sessionId, {
-      ...(waitUntil !== undefined ? { waitUntil } : {}),
-      ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
-      ...(snapshotMode !== undefined ? { snapshotMode } : {}),
-      ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
-    });
+    const result = await this.api.browserReload(
+      sessionId,
+      {
+        ...(waitUntil !== undefined ? { waitUntil } : {}),
+        ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+        ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+        ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+      },
+      signal,
+    );
     // 0.9.3: mixed [text, image] content when an inline screenshot rode along.
     return withInlineScreenshotContent(result as unknown as Record<string, unknown>);
   }
@@ -633,7 +643,7 @@ export class BrowserSnapshotTool extends Tool {
     "Input values are redacted and cookies never appear; while a filled password is visible in plain text the snapshot is refused with snapshot_blocked_sensitive (hide it or navigate away first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_snapshot.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = SnapshotDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     const { sessionId, mode, maxDepth } = validated.value;
@@ -642,10 +652,14 @@ export class BrowserSnapshotTool extends Tool {
     // snapshot after a truncated navigate fits the budget instead of failing
     // snapshot_too_large. An explicit "full"/"interactive" passes through
     // unchanged; the Hub/Navigator wire default stays "full".
-    return await this.api.browserSnapshot(sessionId, {
-      mode: mode ?? "compact",
-      ...(maxDepth !== undefined ? { maxDepth } : {}),
-    });
+    return await this.api.browserSnapshot(
+      sessionId,
+      {
+        mode: mode ?? "compact",
+        ...(maxDepth !== undefined ? { maxDepth } : {}),
+      },
+      signal,
+    );
   }
 }
 
@@ -703,7 +717,7 @@ export class BrowserActTool extends Tool {
     'includeScreenshot: true alone attaches a bounded inline JPEG for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly. snapshotMode "interactive"/"full"/"diff" selects a different detail level ("diff" returns only the lines changed since the previous snapshot in this session, auto-falling back to "compact"); snapshotMode alone implies includeSnapshot. A capture problem never fails the action — snapshotOmitted carries a reason code.';
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_act.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = ActDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     // 0.9.7 + 0.9.21: a snapshotMode with includeSnapshot omitted implies the
@@ -716,23 +730,27 @@ export class BrowserActTool extends Tool {
     const { sessionId, action, ref, text, key, x, y, from, to, steps, actions, includeScreenshot } =
       validated.value;
     const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
-    const result = await this.api.browserAct(sessionId, {
-      ...(action !== undefined ? { action } : {}),
-      ...(ref !== undefined ? { ref } : {}),
-      ...(text !== undefined ? { text } : {}),
-      ...(key !== undefined ? { key } : {}),
-      ...(x !== undefined ? { x } : {}),
-      ...(y !== undefined ? { y } : {}),
-      // 0.9.19: drag endpoints + the optional steps hint ride the same op
-      // (rebuilt as plain wire shapes — no DTO instance rides the params).
-      ...(from !== undefined ? { from: dragEndpointWire(from) } : {}),
-      ...(to !== undefined ? { to: dragEndpointWire(to) } : {}),
-      ...(steps !== undefined ? { steps } : {}),
-      ...(actions !== undefined ? { actions: actions.map(actActionItemWire) } : {}),
-      ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
-      ...(snapshotMode !== undefined ? { snapshotMode } : {}),
-      ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
-    });
+    const result = await this.api.browserAct(
+      sessionId,
+      {
+        ...(action !== undefined ? { action } : {}),
+        ...(ref !== undefined ? { ref } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(key !== undefined ? { key } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        // 0.9.19: drag endpoints + the optional steps hint ride the same op
+        // (rebuilt as plain wire shapes — no DTO instance rides the params).
+        ...(from !== undefined ? { from: dragEndpointWire(from) } : {}),
+        ...(to !== undefined ? { to: dragEndpointWire(to) } : {}),
+        ...(steps !== undefined ? { steps } : {}),
+        ...(actions !== undefined ? { actions: actions.map(actActionItemWire) } : {}),
+        ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+        ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+        ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+      },
+      signal,
+    );
     // 0.9.3: mixed [text, image] content when an inline screenshot rode along.
     return withInlineScreenshotContent(result as unknown as Record<string, unknown>);
   }
@@ -809,7 +827,7 @@ export class BrowserFillSecretTool extends Tool {
     if (ref !== undefined && field === undefined) {
       throw new Error("Invalid input: field is required when ref is given.");
     }
-    const result = await this.api.browserFillSecret(sessionId, secretKey, ref, field);
+    const result = await this.api.browserFillSecret(sessionId, secretKey, ref, field, signal);
     if (!isWaitingHumanResult(result)) {
       // Sync fast-path unchanged: the value-free fill answer.
       return result;
@@ -832,7 +850,7 @@ export class BrowserFillSecretTool extends Tool {
     }
     if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
     if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
-    const claimed = await claimOperationOnce(this.api, result.operationId);
+    const claimed = await claimOperationOnce(this.api, result.operationId, signal);
     if (claimed.outcome === "error") return claimed.result;
     const claim = readSecretBrowserClaim(claimed.claim);
     return {
@@ -876,11 +894,12 @@ export class BrowserScreenshotTool extends Tool {
     "Password inputs are always masked; after a fill_secret, a filled password visible in plain text fails the call with screenshot_blocked_sensitive (hide it or navigate away, then retry), and an oversized capture fails with artifact_too_large.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_screenshot.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = SessionIdDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     const result: BrowserScreenshotResult = await this.api.browserScreenshot(
       validated.value.sessionId,
+      signal,
     );
     // Return native MCP image content — the handler picks up $mcpContent and
     // sends it as an image block instead of JSON text.
@@ -921,10 +940,10 @@ export class BrowserDownloadsTool extends Tool {
     "navigate/act results also carry a download descriptor directly when that call triggered the download.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_downloads.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = SessionIdDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    return await this.api.browserDownloads(validated.value.sessionId);
+    return await this.api.browserDownloads(validated.value.sessionId, signal);
   }
 }
 
@@ -962,16 +981,19 @@ export class BrowserDownloadSaveTool extends Tool {
     "A symbolic-link destination is always refused; an existing file is refused unless overwrite: true; an executable target is refused even then; an unknown artifactId fails with download_not_found (list the session's downloads with browser_downloads first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_download_save.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = BrowserDownloadSaveDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     const { sessionId, artifactId, destPath, overwrite } = validated.value;
-    return await this.api.browserDownloadSave({
-      sessionId,
-      artifactId,
-      destPath,
-      ...(overwrite !== undefined ? { overwrite } : {}),
-    });
+    return await this.api.browserDownloadSave(
+      {
+        sessionId,
+        artifactId,
+        destPath,
+        ...(overwrite !== undefined ? { overwrite } : {}),
+      },
+      signal,
+    );
   }
 }
 
@@ -999,7 +1021,7 @@ export class BrowserCloseTool extends Tool {
     "A profile-bound session returns profileSaved: true when its cookies/storage were saved into the named profile (restored on the next browser_open with the same name); unnamed sessions keep cookies in RAM only, wiped at close.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_close.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = SessionIdDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
     // The close answer may carry a recording descriptor (metadata only,
@@ -1007,7 +1029,7 @@ export class BrowserCloseTool extends Tool {
     // passed through to the caller. The video bytes are never fetched over
     // MCP: retrieval is operator-only via the Hub artifact relay during the
     // bounded post-close retention window.
-    return await this.api.browserClose(validated.value.sessionId);
+    return await this.api.browserClose(validated.value.sessionId, signal);
   }
 }
 
@@ -1040,10 +1062,10 @@ export class BrowserProfilesListTool extends Tool {
     "Profiles expire after 30 days idle, limited to 10 per exclave. Pass a name to browser_open's profile argument to restore that profile's cookies/storage.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_profiles_list.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = BrowserProfilesListInputDto.validate(input ?? {});
     if (!validated.ok) throw firstIssue(validated);
-    const result: BrowserProfilesListResult = await this.api.browserProfilesList();
+    const result: BrowserProfilesListResult = await this.api.browserProfilesList(signal);
     return result;
   }
 }
@@ -1079,10 +1101,10 @@ export class BrowserProfileDeleteTool extends Tool {
     "Usually only needed to free a slot (10 per exclave) or drop a credential set's stored cookies/storage for good.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_profile_delete.inputSchema;
 
-  async execute(input: unknown) {
+  async execute(input: unknown, signal?: AbortSignal) {
     const validated = BrowserProfileDeleteInputDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    return await this.api.browserProfileDelete(validated.value.profile);
+    return await this.api.browserProfileDelete(validated.value.profile, signal);
   }
 }
 

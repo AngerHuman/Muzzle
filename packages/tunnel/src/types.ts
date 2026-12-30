@@ -114,6 +114,7 @@ export type {
   EventAck,
   Hello,
   Op,
+  OpCancel,
   OpResult,
   Ready,
   Renew,

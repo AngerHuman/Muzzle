@@ -24,6 +24,7 @@ import {
   isWireCloseCode,
   MAX_OP_ID,
   MESSAGE_TYPE,
+  type OpCancel,
 } from "@muzzle/wire";
 import { closePhaseViolation, runQuietly as notifyQuietly } from "./phase";
 import { createTunnel } from "./tunnel";
@@ -148,6 +149,13 @@ export interface HubOpsPort {
    * then a clean close.
    */
   onEphemeralOp?(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
+  /**
+   * T21: one OP_CANCEL for an in-flight op. The port cancels the invocation
+   * (one structured answer, mute, abort); unknown or already-settled opIds
+   * are ignored. Optional: hosts without cancellation support leave it
+   * unwired, and capability-gated peers never send the frame to them.
+   */
+  onOpCancel?(exclaveId: ExclaveId, cancel: OpCancel): void;
 }
 
 /**
@@ -879,6 +887,23 @@ export function createHubServer(options: HubServerOptions): HubServer {
           acceptedOpIds.add(msg.opId);
           opQueue.push(msg);
           kickDispatcher(exclaveId);
+          break;
+        }
+        case MESSAGE_TYPE.OP_CANCEL: {
+          // T21: ready/draining only — a cancel references an in-flight op,
+          // which exists only after admission. The port owns the cancel
+          // semantics; an unwired port ignores the frame (capability-gated
+          // peers never send it to a host that cannot serve it).
+          if (phaseState.phase === "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          try {
+            ops.onOpCancel?.(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
           break;
         }
         case MESSAGE_TYPE.EVENT_ACK: {

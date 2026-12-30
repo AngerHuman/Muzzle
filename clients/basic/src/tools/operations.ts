@@ -346,7 +346,9 @@ export async function waitInlineForOperation(
     // rounds up to it (the total budget overshoots by under one slice).
     const sliceMs = Math.min(Math.max(remaining, OPERATION_LIMITS.minWaitMs), INLINE_WAIT_SLICE_MS);
     const snapshot = await raceSignal(
-      api.operationWait(operationId, sliceMs),
+      // T21: the signal rides into the wire op too, so an abort also sends
+      // OP_CANCEL to a capable Hub instead of only abandoning the local wait.
+      api.operationWait(operationId, sliceMs, signal),
       signal,
       "muzzle: operation wait aborted",
     );
@@ -357,7 +359,7 @@ export async function waitInlineForOperation(
   }
   // The budget elapsed while the operation was still active: classify the
   // last slice (or one fresh read when no slice ever ran).
-  const snapshot = lastSnapshot ?? (await api.operationGet(operationId));
+  const snapshot = lastSnapshot ?? (await api.operationGet(operationId, signal));
   return classifySnapshot(snapshot);
 }
 
@@ -375,9 +377,10 @@ export type ClaimOutcome =
 export async function claimOperationOnce(
   api: Pick<Api, "operationClaim">,
   operationId: string,
+  signal?: AbortSignal,
 ): Promise<ClaimOutcome> {
   try {
-    return { outcome: "claimed", claim: await api.operationClaim(operationId) };
+    return { outcome: "claimed", claim: await api.operationClaim(operationId, signal) };
   } catch (error) {
     if (error instanceof ApiOpError) {
       return { outcome: "error", result: mapOpError(error, operationId) };
@@ -599,7 +602,7 @@ export class WaitForOperationTool extends Tool {
       snapshot = lastSnapshot;
     } else {
       try {
-        snapshot = await this.api.operationGet(operationId);
+        snapshot = await this.api.operationGet(operationId, signal);
       } catch (error) {
         return mapOpError(error, operationId);
       }
@@ -624,7 +627,9 @@ export class WaitForOperationTool extends Tool {
     signal?: AbortSignal,
   ): Promise<OperationSnapshot> {
     return raceSignal(
-      this.api.operationWait(operationId, waitMs),
+      // T21: the signal rides into the wire op too (OP_CANCEL on capable
+      // Hubs), not only into the local race.
+      this.api.operationWait(operationId, waitMs, signal),
       signal,
       "muzzle: wait_for_operation aborted",
     );
@@ -640,6 +645,12 @@ export class WaitForOperationTool extends Tool {
    * through this tool.
    */
   private async claimReady(snapshot: OperationSnapshot, signal?: AbortSignal): Promise<unknown> {
+    // T21: an aborted call fails closed BEFORE any claim side effect — no
+    // continuation hook runs, no op frame is sent and the one-shot operation
+    // is not burned.
+    if (signal?.aborted === true) {
+      throw new Error("muzzle: wait_for_operation aborted");
+    }
     const continuation = this.continuations.resolve(snapshot.kind);
     if (continuation === undefined) {
       // Fail closed WITHOUT claiming: the one-shot operation is not burned,
@@ -699,8 +710,9 @@ export class WaitForOperationTool extends Tool {
     let claim: OperationClaimResult;
     try {
       // One-shot and NOT retried: a transport failure propagates, a domain
-      // error maps to its structured answer.
-      claim = await this.api.operationClaim(snapshot.operationId);
+      // error maps to its structured answer. T21: the signal rides into the
+      // claim op — an abort rejects before the frame is sent.
+      claim = await this.api.operationClaim(snapshot.operationId, signal);
     } catch (error) {
       return mapOpError(error, snapshot.operationId);
     }
@@ -741,12 +753,12 @@ export class CancelOperationTool extends Tool {
     "already terminal.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.cancel_operation.inputSchema;
 
-  async execute(input: unknown): Promise<unknown> {
+  async execute(input: unknown, signal?: AbortSignal): Promise<unknown> {
     const validated = CancelOperationInputDto.validate(input);
     if (!validated.ok) throw new Error(validated.issues[0]?.message ?? "Invalid input.");
     const { operationId } = validated.value;
     try {
-      return await this.api.operationCancel(operationId);
+      return await this.api.operationCancel(operationId, signal);
     } catch (error) {
       return mapOpError(error, operationId);
     }

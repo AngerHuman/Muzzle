@@ -2,7 +2,7 @@ import type { Bye, Drain, DrainAck, Ping, Pong } from "./control";
 import type { CertNext, Enroll, EnrollResult, Renew } from "./enrollment";
 import type { Event, EventAck } from "./events";
 import type { Attest, Hello, Ready, Welcome } from "./handshake";
-import type { ErrorMessage, Op, OpResult } from "./ops";
+import type { ErrorMessage, Op, OpCancel, OpResult } from "./ops";
 
 /**
  * The typed message union: what a host may send or receive, and what the
@@ -22,6 +22,7 @@ export type DomainMessage =
   | Ready
   | Op
   | OpResult
+  | OpCancel
   | ErrorMessage
   | Event
   | EventAck

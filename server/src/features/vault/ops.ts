@@ -124,6 +124,11 @@ interface OpContext {
   params: Record<string, unknown>;
   /** The full op frame payload — carries the hub-internal `idempotencyKey`. */
   payload: Record<string, unknown>;
+  /**
+   * T21: the Hub-internal op-cancellation signal (deadline, peer OP_CANCEL,
+   * slot release). Hub-internal only — never on the wire, never logged.
+   */
+  signal?: AbortSignal;
   registry?: ProviderRegistry;
   flight?: SingleFlight;
   /** The PR 2 approval plane; absent means no approval wiring (fail closed). */
@@ -525,6 +530,7 @@ async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
     undefined,
     field,
     ctx.flight,
+    ctx.signal,
   );
   if ("error" in revealed) return sendRevealFailure(ctx.conn, ctx.opId, revealed);
   return sendOpOk(ctx.conn, ctx.opId, { value: revealed.value }, revealed.sourceId);
@@ -563,6 +569,7 @@ async function opSecretsInject(
     command,
     fields,
     ctx.flight,
+    ctx.signal,
   );
   if ("error" in revealed) return sendRevealFailure(ctx.conn, ctx.opId, revealed);
 
@@ -616,6 +623,10 @@ export function createVaultOpsHandler(
     async handle(conn, payload): Promise<OpOutcome> {
       // The shared dispatch shell (core/ops dispatchOpFrame); the vault's own
       // error texts ride through sendOpErr.
+      // T21: the Hub ports attach the op-cancellation signal to the payload
+      // (hub-internal — never on the wire); thread it into the op context so
+      // a cancelled op stops its upstream work.
+      const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
       return dispatchOpFrame(
         conn,
         payload,
@@ -629,6 +640,7 @@ export function createVaultOpsHandler(
               opId: admitted.opId,
               params: admitted.params,
               payload,
+              signal,
               registry,
               flight,
               approvals,

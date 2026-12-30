@@ -1,5 +1,6 @@
 import { isRecord } from "@muzzle/protocol/guards";
 import { opClientDeadlineMs, opHubDeadlineMs } from "@muzzle/protocol/op-deadlines";
+import { OP_CANCEL_CAPABILITY } from "@muzzle/protocol/vocabulary";
 import type { ErrorMessage } from "@muzzle/wire";
 import {
   encodeWireMessage,
@@ -8,6 +9,7 @@ import {
   MAX_U32,
   MESSAGE_TYPE,
   Op,
+  OpCancel,
 } from "@muzzle/wire";
 import type { ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
 import { ApiOpError, ApiRateLimitedError, ApiTransportError, ApiUnsupportedMethodError } from ".";
@@ -58,6 +60,8 @@ interface PendingOp {
   resolve(result: Record<string, unknown>): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
+  /** T21: removes the caller-signal abort listener when the op settles. */
+  detach?: () => void;
 }
 
 /** The per-call options of `TcpOpsTransport.request`. */
@@ -65,6 +69,16 @@ export interface TcpOpRequestOptions {
   idempotencyKey?: string;
   timeoutMs?: number;
   onSent?: () => void;
+  /**
+   * T21: caller cancellation. An already-aborted signal rejects before any
+   * side effect; an abort while the op is in flight rejects the local wait
+   * immediately, remembers the opId so the Hub's late answer is dropped,
+   * and — only when the Hub advertised `op_cancel.v1` — sends one OP_CANCEL
+   * frame so the Hub stops the in-flight work (browser.open, operations.wait,
+   * ...). Mixed 0.10.x fleets never send the frame to a Hub that did not
+   * advertise it.
+   */
+  signal?: AbortSignal;
 }
 
 export interface TcpOpsTransportOptions {
@@ -202,6 +216,12 @@ export class TcpOpsTransport {
       );
     }
 
+    // T21: an already-aborted signal rejects BEFORE any side effect — no
+    // opId is allocated and no frame is sent.
+    if (options?.signal?.aborted === true) {
+      return Promise.reject(new ApiTransportError(`muzzle: op ${method} aborted before send`));
+    }
+
     // T17: the id allocation must never collide with a PENDING op — a reused
     // in-flight opId would miscorrelate the answers (the wrap at MAX_OP_ID
     // is the obvious case, but any reuse is checked). The skip loop is
@@ -250,8 +270,11 @@ export class TcpOpsTransport {
     }
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
+      let sent = false;
       const timer = setTimeout(() => {
+        const pending = this.pending.get(opId);
         this.pending.delete(opId);
+        pending?.detach?.();
         // F05: remember the timed-out opId so a late answer is dropped
         // safely (and a late browser.open sessionId gets closed best-effort).
         this.rememberTimedOutOp(opId, method);
@@ -259,16 +282,49 @@ export class TcpOpsTransport {
       }, timeoutMs);
       timer.unref?.();
 
-      this.pending.set(opId, { resolve, reject, timer });
+      // T21: caller cancellation (see TcpOpRequestOptions.signal).
+      const signal = options?.signal;
+      const onAbort = (): void => {
+        const pending = this.pending.get(opId);
+        if (pending === undefined) return;
+        this.pending.delete(opId);
+        pending.detach?.();
+        this.rememberTimedOutOp(opId, method);
+        if (sent && this.session.capabilities().includes(OP_CANCEL_CAPABILITY)) {
+          try {
+            const cancel = OpCancel.build({ opId });
+            this.session.send(cancel, encodeWireMessage(cancel));
+          } catch {
+            // The session is gone; the local rejection stands.
+          }
+        }
+        pending.reject(new ApiTransportError(`muzzle: op ${method} aborted`));
+      };
+      const detach = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+
+      this.pending.set(opId, { resolve, reject, timer, detach });
+
+      if (signal !== undefined) {
+        signal.addEventListener("abort", onAbort, { once: true });
+        // Close the window between the pre-check and the listener.
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+      }
 
       // Hand the already-encoded bytes to the tunnel so the op is not
       // encoded a second time inside the kernel (SpeedUp Phase 1).
       if (!this.session.send(op, encoded)) {
         clearTimeout(timer);
         this.pending.delete(opId);
+        detach();
         reject(new ApiTransportError("muzzle: exclave session lost (send failed)"));
         return;
       }
+      sent = true;
       // The op is on the wire from here: notify the caller (browserClose
       // uses this to decide whether the egress tunnel may stop).
       options?.onSent?.();
@@ -286,6 +342,7 @@ export class TcpOpsTransport {
       }
       this.pending.delete(answer.opId);
       clearTimeout(op.timer);
+      op.detach?.();
       op.resolve(isRecord(answer.result) ? answer.result : {});
       return;
     }
@@ -306,6 +363,7 @@ export class TcpOpsTransport {
     }
     this.pending.delete(answer.opId);
     clearTimeout(op.timer);
+    op.detach?.();
 
     // `rate_limited` is the one error with structured details: the caller
     // waits `retryAfterMs` and retries the same op, so it gets its own error
@@ -376,6 +434,7 @@ export class TcpOpsTransport {
     for (const [opId, op] of Array.from(this.pending)) {
       this.pending.delete(opId);
       clearTimeout(op.timer);
+      op.detach?.();
       op.reject(new ApiTransportError(reason, recoverable));
     }
   }

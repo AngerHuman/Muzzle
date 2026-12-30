@@ -407,7 +407,13 @@ describe("onHello", () => {
       sendWindowBytes: 0,
       eventWindow: 0,
     });
-    expect(welcome.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
+    // T21: the OP_CANCEL capability token rides along the method list.
+    expect(welcome.capabilities).toEqual([
+      "secrets.list",
+      "secrets.get",
+      "secrets.inject",
+      "op_cancel.v1",
+    ]);
     expect(Number.isNaN(Date.parse(welcome.serverTime))).toBe(false);
     expect(typeof welcome.sessionId).toBe("string");
     expect(typeof welcome.serverNonce).toBe("string");
@@ -465,7 +471,12 @@ describe("onAttest", () => {
 
     const ready = decision.ready;
     expect(ready.type).toBe(MESSAGE_TYPE.READY);
-    expect(ready.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
+    expect(ready.capabilities).toEqual([
+      "secrets.list",
+      "secrets.get",
+      "secrets.inject",
+      "op_cancel.v1",
+    ]);
     expect(ready.sudoEnabled).toBe(false);
     expect(ready.trustEpoch).toBe(0);
     expect(Date.parse(ready.expiresAt)).toBeGreaterThan(Date.now());
@@ -2370,5 +2381,106 @@ describe("T3 admission atomicity", () => {
       .query("SELECT close_reason FROM sessions WHERE disconnected_at IS NOT NULL")
       .all() as Array<{ close_reason: string }>;
     expect(reasons.map((r) => r.close_reason)).toContain("superseded");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T21 OP_CANCEL: the peer cancels one in-flight op
+// ---------------------------------------------------------------------------
+
+describe("T21 OP_CANCEL", () => {
+  const limits = {
+    maxOpFrameBytes: 131_072,
+    maxConcurrentOps: 4,
+    opsPerWindow: 20,
+    windowMs: 10_000,
+    sessionStaleMs: 60_000,
+  };
+
+  function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
+    seedExclave(rig.db, exclaveId, FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
+    return tunnel;
+  }
+
+  test("cancelling an in-flight op answers cancelled, aborts the handler, drops the late frame", async () => {
+    let releaseHandler!: () => void;
+    let handlerAborted = false;
+    const handler: ExclaveOpsHandler = {
+      describe: () => ({ capabilities: ["secrets.list"], limits }),
+      handle: (conn, payload) => {
+        const signal = payload.signal as AbortSignal;
+        signal.addEventListener("abort", () => {
+          handlerAborted = true;
+        });
+        return new Promise<OpOutcome>((resolve) => {
+          releaseHandler = () => {
+            conn.send({ type: "ok", opId: payload.opId, result: { late: true } });
+            resolve({ status: "ok", errorCode: null });
+          };
+        });
+      },
+    };
+    const rig = makeRig({}, { ops: handler });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    const pending = rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(50, "secrets.list", {}),
+      deadlineMs: 60_000,
+    });
+    // Let the dispatch reach the handler.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    // The peer cancels opId 50.
+    rig.ports.opsPort.onOpCancel?.("ex_1", { type: MESSAGE_TYPE.OP_CANCEL, opId: 50 });
+
+    // One structured cancelled answer; the handler's signal aborted.
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 50, code: "cancelled" });
+    expect(handlerAborted).toBe(true);
+
+    // The dispatch settled with the cancelled outcome; the audit row says so.
+    await pending;
+    expect(opLogRows(rig.db)[0]).toMatchObject({
+      op_id: 50,
+      status: "err",
+      error_code: "cancelled",
+    });
+
+    // The handler's late frame is dropped (muted) — never a second answer.
+    releaseHandler();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(tunnel.results()).toHaveLength(0);
+    expect(tunnel.sent).toHaveLength(1);
+  });
+
+  test("cancelling an unknown or already-settled opId is ignored", async () => {
+    const rig = makeRig();
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // Unknown opId: no frame, no audit row.
+    rig.ports.opsPort.onOpCancel?.("ex_1", { type: MESSAGE_TYPE.OP_CANCEL, opId: 999 });
+    expect(tunnel.sent).toHaveLength(0);
+    expect(opLogRows(rig.db)).toHaveLength(0);
+
+    // Already settled: the cancel creates no second answer.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(51, "secrets.list", {}));
+    const sentBefore = tunnel.sent.length;
+    rig.ports.opsPort.onOpCancel?.("ex_1", { type: MESSAGE_TYPE.OP_CANCEL, opId: 51 });
+    expect(tunnel.sent.length).toBe(sentBefore);
+  });
+
+  test("the welcome and ready advertise the op_cancel.v1 capability (T21)", async () => {
+    const rig = makeRig();
+    const hello = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
+    if (!hello.ok) throw new Error("welcome expected");
+    expect(hello.welcome.capabilities).toContain("op_cancel.v1");
+
+    seedExclave(rig.db, "ex_1", FP_A);
+    const attest = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]), new FakeTunnel());
+    if (!attest.ok) throw new Error("ready expected");
+    expect(attest.ready.capabilities).toContain("op_cancel.v1");
   });
 });

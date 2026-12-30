@@ -360,6 +360,10 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
       return impl(id, tunnel, op);
     };
   }
+  if (overrides.ops?.onOpCancel !== undefined) {
+    const impl = overrides.ops.onOpCancel;
+    ops.onOpCancel = (id, cancel) => impl(id, cancel);
+  }
 
   const notify: HubNotifyPort = {
     onAdmitted: (id, tunnel, ready, peer) => {
@@ -937,6 +941,50 @@ describe("createHubServer", () => {
     gates[1]?.();
 
     await teardown(hub);
+  });
+
+  test("13c. OP_CANCEL dispatches to the ops port; an unwired port ignores it (T21)", async () => {
+    const cancels: number[] = [];
+    const hub = createTestHub({
+      ops: {
+        onOpCancel: (_id, cancel) => {
+          cancels.push(cancel.opId);
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 42 });
+    await waitFor("the cancel is dispatched", () => cancels.length === 1);
+    expect(cancels).toEqual([42]);
+    // The tunnel stays up: a cancel is not a phase violation once ready.
+    expect(client.state).toBe("open");
+
+    await teardown(hub);
+  });
+
+  test("13d. OP_CANCEL with an unwired ops port is ignored, and pre-READY it is a phase violation (T21)", async () => {
+    // Unwired port: the frame is ignored, the tunnel stays up.
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+    client.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 7 });
+    await sleep(20);
+    expect(client.state).toBe("open");
+    await teardown(hub);
+
+    // Pre-READY: a cancel references an op that cannot exist yet.
+    const hub2 = createTestHub();
+    await hub2.server.listen();
+    const conn2 = hub2.accept();
+    const client2 = await clientOf(conn2);
+    client2.send({ type: MESSAGE_TYPE.OP_CANCEL, opId: 7 });
+    const info = await client2.closed;
+    expect(info.code).toBe(1002);
+    await teardown(hub2);
   });
 
   test("14. close racing resolvePeer leaves no tunnel behind", async () => {

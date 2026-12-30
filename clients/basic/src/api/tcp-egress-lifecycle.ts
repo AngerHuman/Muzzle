@@ -55,14 +55,18 @@ import type { TcpOpsTransport } from "./tcp-ops-transport";
 /** The manager contract TcpApi relies on (EgressManager satisfies it). */
 export interface EgressManagerLike {
   start(): void;
-  waitReady(timeoutMs: number): Promise<boolean>;
+  waitReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
   stop(reason?: string): void;
   /**
    * Download one media artifact over the direct :9444 ingress path
    * (Phase 0 binary streaming). Present on the real EgressManager; absent on
-   * test doubles — a descriptor answer without it fails closed.
+   * test doubles — a descriptor answer without it fails closed. `signal`
+   * (T21) aborts the dial and the in-flight fetch.
    */
-  fetchArtifact?(artifact: MediaArtifactDescriptor, opts?: { maxBytes?: number }): Promise<Buffer>;
+  fetchArtifact?(
+    artifact: MediaArtifactDescriptor,
+    opts?: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<Buffer>;
   /**
    * Download ONE single Range of a media artifact (Phase 1, RFC 9110) over
    * the direct :9444 path. Present on the real EgressManager.
@@ -70,7 +74,7 @@ export interface EgressManagerLike {
   fetchArtifactRange?(
     artifact: MediaArtifactDescriptor,
     range: { start?: number; end?: number; suffix?: number },
-    opts?: { maxBytes?: number; timeoutMs?: number },
+    opts?: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<{ data: Buffer; start: number; end: number; total: number }>;
 }
 
@@ -151,6 +155,7 @@ export class TcpEgressCoordinator {
   async open(
     result: Record<string, unknown>,
     configuredExclaveId: string,
+    signal?: AbortSignal,
   ): Promise<BrowserOpenResult> {
     const { sessionId, grant, profile, profileStatus } = readBrowserOpenResult(
       result,
@@ -201,14 +206,22 @@ export class TcpEgressCoordinator {
         })`,
       );
     }
-    const ready = await manager.waitReady(this.egressReadyTimeoutMs);
+    // T21: the caller signal covers the ready wait too — an aborted open
+    // tears the half-started tunnel down and closes the Hub-side session
+    // best-effort, exactly like the ready-timeout path.
+    const ready = await manager.waitReady(this.egressReadyTimeoutMs, signal);
     if (!ready) {
       this.egressManagers.delete(sessionId);
-      manager.stop("ready_timeout");
+      const aborted = signal?.aborted === true;
+      manager.stop(aborted ? "aborted" : "ready_timeout");
       // Best-effort close of the Hub-side session so no orphan browser
       // context outlives a tunnel that never came up.
       void this.close(sessionId).catch(() => {});
-      throw new Error("muzzle: browser.open: egress tunnel did not become ready");
+      throw new Error(
+        aborted
+          ? "muzzle: browser.open aborted while the egress tunnel was starting"
+          : "muzzle: browser.open: egress tunnel did not become ready",
+      );
     }
     // The MCP-facing result carries the sessionId plus the profile echo —
     // never the grant.
@@ -231,7 +244,7 @@ export class TcpEgressCoordinator {
    * (the artifact store is wiped Hub-side), so the cache must not outlive
    * the session.
    */
-  async close(sessionId: string): Promise<BrowserCloseResult> {
+  async close(sessionId: string, signal?: AbortSignal): Promise<BrowserCloseResult> {
     let sent = false;
     try {
       const result = await this.transport.request(
@@ -241,6 +254,7 @@ export class TcpEgressCoordinator {
           onSent: () => {
             sent = true;
           },
+          signal,
         },
       );
       return readBrowserCloseResult(result);
@@ -260,8 +274,8 @@ export class TcpEgressCoordinator {
    * cached locally so a later browser.download_save can fetch the bytes over
    * the direct :9444 media path without a re-list.
    */
-  async downloads(sessionId: string): Promise<DownloadArtifactDescriptor[]> {
-    const result = await this.transport.request("browser.downloads", { sessionId });
+  async downloads(sessionId: string, signal?: AbortSignal): Promise<DownloadArtifactDescriptor[]> {
+    const result = await this.transport.request("browser.downloads", { sessionId }, { signal });
     const downloads = readBrowserDownloadsResult(result);
     for (const descriptor of downloads) {
       this.cacheDownloadDescriptor(sessionId, descriptor);
@@ -280,7 +294,10 @@ export class TcpEgressCoordinator {
    * files, forbidden data trees, escaping symlinks and executable targets
    * are refused).
    */
-  async downloadSave(params: BrowserDownloadSaveParams): Promise<BrowserDownloadSaveResult> {
+  async downloadSave(
+    params: BrowserDownloadSaveParams,
+    signal?: AbortSignal,
+  ): Promise<BrowserDownloadSaveResult> {
     const descriptor = this.downloadDescriptors.get(params.sessionId)?.get(params.artifactId);
     if (descriptor === undefined) {
       throw new Error(
@@ -304,13 +321,16 @@ export class TcpEgressCoordinator {
     // The strict MediaArtifactDescriptorDto behind fetchArtifact does not
     // carry the download-only `filename` key, so the media descriptor is
     // rebuilt field-by-field (the same pattern as readBrowserOpenResult).
-    const bytes = await manager.fetchArtifact({
-      artifactId: descriptor.artifactId,
-      mimeType: descriptor.mimeType,
-      byteLength: descriptor.byteLength,
-      sha256: descriptor.sha256,
-      expiresAt: descriptor.expiresAt,
-    });
+    const bytes = await manager.fetchArtifact(
+      {
+        artifactId: descriptor.artifactId,
+        mimeType: descriptor.mimeType,
+        byteLength: descriptor.byteLength,
+        sha256: descriptor.sha256,
+        expiresAt: descriptor.expiresAt,
+      },
+      { signal },
+    );
     // The write itself is confined to the safe download root
     // (MUZZLE_DOWNLOAD_DIR, default <cwd>/muzzle-downloads) — see
     // ./download-root for the full confinement contract.
@@ -328,6 +348,7 @@ export class TcpEgressCoordinator {
   async fetchScreenshotArtifact(
     sessionId: string,
     artifact: MediaArtifactDescriptor,
+    signal?: AbortSignal,
   ): Promise<Buffer> {
     const manager = this.egressManagers.get(sessionId);
     if (manager === undefined || manager.fetchArtifact === undefined) {
@@ -335,7 +356,7 @@ export class TcpEgressCoordinator {
         "muzzle: browser.screenshot: no egress tunnel available for the media artifact",
       );
     }
-    return manager.fetchArtifact(artifact, { maxBytes: MEDIA_MAX_ARTIFACT_BYTES });
+    return manager.fetchArtifact(artifact, { maxBytes: MEDIA_MAX_ARTIFACT_BYTES, signal });
   }
 
   /** Cache one download descriptor under its session (metadata only). */

@@ -53,12 +53,15 @@ export class ListSecretsTool extends Tool {
   // (see the contract note in schema-contract.ts).
   inputSchema = TOOL_SCHEMA_CONTRACTS.list_secrets.inputSchema;
 
-  async execute(input?: unknown) {
+  async execute(input?: unknown, signal?: AbortSignal) {
     const result = ListPagingDto.validate(input ?? {});
     const paging = result.ok ? result.value : {};
-    return await this.api.list({
-      limit: paging.limit,
-      offset: paging.offset,
-    });
+    return await this.api.list(
+      {
+        limit: paging.limit,
+        offset: paging.offset,
+      },
+      signal,
+    );
   }
 }

@@ -75,6 +75,7 @@ const samples: readonly WireMessage[] = [
   { type: MESSAGE_TYPE.RENEW, newCertPem: "PEM2", nonce: "n2" },
   { type: MESSAGE_TYPE.CERT_NEXT, notAfter: "soon", overlapUntil: "later" },
   { type: MESSAGE_TYPE.BYE, code: 1001, reason: "shutdown", retryAfterMs: 500 },
+  { type: MESSAGE_TYPE.OP_CANCEL, opId: 7 },
 ];
 
 function encodeForReader(message: WireMessage): WireFrame {
@@ -105,16 +106,16 @@ function emptyBodyFrame(type: MESSAGE_TYPE): Uint8Array {
 
 describe("codec", () => {
   test("the union covers every registered type exactly once", () => {
-    expect(MESSAGE_ENTRIES.length).toBe(18);
-    expect(new Set(MESSAGE_ENTRIES.map((entry) => entry.type)).size).toBe(18);
-    expect(new Set(samples.map((message) => message.type)).size).toBe(18);
+    expect(MESSAGE_ENTRIES.length).toBe(19);
+    expect(new Set(MESSAGE_ENTRIES.map((entry) => entry.type)).size).toBe(19);
+    expect(new Set(samples.map((message) => message.type)).size).toBe(19);
     for (const message of samples) {
       const entry = getMessageEntry(message.type);
       expect(entry?.type).toBe(message.type);
     }
   });
 
-  test("encodeWireMessage → reader → decodeFrame round-trips all 18 types", () => {
+  test("encodeWireMessage → reader → decodeFrame round-trips all 19 types", () => {
     for (const message of samples) {
       const frame = encodeForReader(message);
       expect(frame.type).toBe(getMessageEntry(message.type)?.type ?? -1);

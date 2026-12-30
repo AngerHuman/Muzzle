@@ -90,7 +90,7 @@ describe("WireFrameReader", () => {
 
   test("an unknown optional frame in the middle of a stream changes nothing", () => {
     const first = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 1 });
-    const ext = encodeWireFrame({ type: 0x81 }, encoder.encode("extension"));
+    const ext = encodeWireFrame({ type: 0x83 }, encoder.encode("extension"));
     const second = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 2 });
 
     const reader = new WireFrameReader();

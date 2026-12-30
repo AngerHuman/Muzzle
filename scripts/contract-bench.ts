@@ -1152,6 +1152,8 @@ async function main(): Promise<Metrics> {
         "operations.claim",
         "operations.cancel",
         "operations.v1",
+        // 0.10.6 T21: capability-gated OP_CANCEL frame for in-flight aborts.
+        "op_cancel.v1",
       ]),
       `welcome.capabilities mismatch: ${JSON.stringify(welcome.capabilities)}`,
     );
