@@ -32,6 +32,7 @@ import {
   type MediaArtifactDescriptor,
   sanitizeDownloadFilename,
 } from "@muzzle/protocol/egress-policy";
+import { MAX_TIMER_DELAY_MS } from "@muzzle/protocol/vocabulary";
 import {
   type Browser,
   type BrowserContext,
@@ -135,7 +136,6 @@ import {
   MAX_CONCURRENT_DOWNLOADS_PER_SESSION,
   MAX_RAW_SNAPSHOT_BYTES,
   MAX_SNAPSHOT_BASELINE_BYTES,
-  MAX_TIMER_MS,
   NAVIGATE_TIMEOUT_MS,
   type NavigateOptions,
   type NavigateResult,
@@ -1012,8 +1012,9 @@ export class SessionService {
 
     /**
      * Arm the grant-expiry close timer. Re-arms safely past the 2^31-1 ms
-     * setTimeout overflow limit: a very long TTL schedules at most MAX_TIMER_MS
-     * ahead and re-checks the remaining time each time the timer fires. Every
+     * setTimeout overflow limit: a very long TTL schedules at most
+     * MAX_TIMER_DELAY_MS ahead and re-checks the remaining time each time the
+     * timer fires. Every
      * re-arm stores the new handle on the session so teardown can clear it. At
      * expiry the session closes itself — ingress revoke first, then
      * proxy/context/browser.
@@ -1033,7 +1034,7 @@ export class SessionService {
             session.grantExpiryTimer = null;
             arm();
           },
-          Math.min(remaining, MAX_TIMER_MS),
+          Math.min(remaining, MAX_TIMER_DELAY_MS),
         );
         session.grantExpiryTimer.unref?.();
       };

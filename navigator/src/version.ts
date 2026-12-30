@@ -12,20 +12,7 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
-import { IsString, Matches, MaxLength, Trim, Validator } from "@muzzle/validator";
-
-/** One message for everything that is not one product version line. */
-const SEMVER_MESSAGE = "expected a SemVer like 0.2.0";
-
-/** One trimmed `version.txt` line: the only version this product admits. */
-class ProductVersionDto extends Validator {
-  @Matches(PRODUCT_VERSION_RE, SEMVER_MESSAGE)
-  @MaxLength(MAX_PRODUCT_VERSION_LENGTH, SEMVER_MESSAGE)
-  @Trim()
-  @IsString(SEMVER_MESSAGE)
-  version: string;
-}
+import { parseProductVersionLine } from "@muzzle/protocol/version-dto";
 
 /** Absolute path of the product `version.txt`, resolved from this module. */
 export const PRODUCT_VERSION_FILE = fileURLToPath(new URL("../../version.txt", import.meta.url));
@@ -33,11 +20,5 @@ export const PRODUCT_VERSION_FILE = fileURLToPath(new URL("../../version.txt", i
 /** The navigator's own version, read once at startup (the shared owner). */
 export const NAVIGATOR_VERSION = (() => {
   const raw = readFileSync(PRODUCT_VERSION_FILE, "utf8");
-  const result = ProductVersionDto.validate({ version: raw });
-  if (!result.ok) {
-    throw new Error(
-      `${PRODUCT_VERSION_FILE}: ${result.issues[0]?.message ?? SEMVER_MESSAGE}, got ${JSON.stringify(raw)}`,
-    );
-  }
-  return result.value.version;
+  return parseProductVersionLine(raw, PRODUCT_VERSION_FILE);
 })();

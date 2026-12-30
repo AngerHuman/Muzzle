@@ -11,6 +11,7 @@ import {
   MAX_LOCALE_LENGTH,
   MAX_TIMEZONE_LENGTH,
 } from "@muzzle/protocol/browser-dto";
+import { DEFAULT_PROFILE_STORE_QUOTAS } from "@muzzle/protocol/vocabulary";
 import { ID_SEGMENT_RE, ID_SEGMENT_SOURCE } from "@muzzle/protocol/wire-shapes";
 import {
   Custom,
@@ -127,14 +128,6 @@ export interface ProfileStoreQuotas {
   /** Orphan staging/commit-temp reclamation TTL in ms. 0 = disabled. */
   stagingTtlMs: number;
 }
-
-export const DEFAULT_PROFILE_STORE_QUOTAS: ProfileStoreQuotas = {
-  profileBytes: 512 * 1024 * 1024,
-  profileInodes: 65536,
-  storeBytes: 8 * 1024 * 1024 * 1024,
-  storeInodes: 1048576,
-  stagingTtlMs: 3600 * 1000,
-};
 
 /**
  * Constructor-opt shape for the quotas (AGENTS.md: structured configuration

@@ -1050,8 +1050,6 @@ export async function reconcileInjectedPasswords(session: Session): Promise<void
   }
 }
 
-export const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1: setTimeout overflow limit
-
 export interface OpenSessionInput {
   sessionId: string;
   exclaveId: string;

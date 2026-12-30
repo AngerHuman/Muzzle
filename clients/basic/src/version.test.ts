@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { MAX_PRODUCT_VERSION_LENGTH } from "@muzzle/protocol/vocabulary";
 import {
   BUILD_VERSION,
   EMBEDDED_VERSION,
@@ -51,6 +52,19 @@ describe("normalizeVersion", () => {
     expect(normalizeVersion("unknown")).toBe("");
     expect(normalizeVersion("")).toBe("");
     expect(normalizeVersion(undefined)).toBe("");
+  });
+
+  test("drops an overlong version — the shared length cap applies here too (DRY-05)", () => {
+    // 0.10.13: the client validates with the shared ProductVersionDto, so the
+    // Hub's MAX_PRODUCT_VERSION_LENGTH cap governs build-env versions as well
+    // (previously the client's local DTO had no MaxLength at all).
+    const overlong = `1.0.0+${"x".repeat(MAX_PRODUCT_VERSION_LENGTH)}`;
+    expect(overlong.length).toBeGreaterThan(MAX_PRODUCT_VERSION_LENGTH);
+    expect(normalizeVersion(overlong)).toBe("");
+    // ...and the fallback chain still finds the next valid source.
+    expect(embeddedVersion({ MUZZLE_EMBED_VERSION: overlong, MUZZLE_VERSION: "0.2.0" })).toBe(
+      "0.2.0",
+    );
   });
 });
 

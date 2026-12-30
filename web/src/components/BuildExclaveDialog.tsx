@@ -1,3 +1,4 @@
+import { DEFAULT_API_PORT } from "@muzzle/protocol/vocabulary";
 import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "../api";
 import { formatBytes } from "../format";
@@ -21,6 +22,9 @@ const BUILD_STEPS = [
   "Embedding credentials",
   "Preparing artifact",
 ] as const;
+
+/** The pre-filled server port: the shared Hub API default (0.10.13 DRY-07). */
+const DEFAULT_PORT_TEXT = String(DEFAULT_API_PORT);
 
 type Phase = "form" | "building" | "success";
 
@@ -48,7 +52,7 @@ export function BuildExclaveDialog({
   // server the exclave calls home to. A pre-filled literal is a build that
   // points at someone else's LAN, one untouched field away.
   const [baseUrl, setBaseUrl] = useState("");
-  const [port, setPort] = useState("8081");
+  const [port, setPort] = useState(DEFAULT_PORT_TEXT);
   const [target, setTarget] = useState<BuildTarget>("bun-linux-x64");
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<BuildExclaveResponse | null>(null);
@@ -63,7 +67,7 @@ export function BuildExclaveDialog({
     setPhase("form");
     setName("");
     setBaseUrl("");
-    setPort("8081");
+    setPort(DEFAULT_PORT_TEXT);
     setTarget("bun-linux-x64");
     setError(null);
     setResult(null);
@@ -319,7 +323,7 @@ export function BuildExclaveDialog({
                   setPort(event.target.value.replace(/[^\d]/g, ""));
                   if (error) setError(null);
                 }}
-                placeholder="8081"
+                placeholder={DEFAULT_PORT_TEXT}
                 inputMode="numeric"
                 maxLength={5}
               />

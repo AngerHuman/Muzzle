@@ -28,7 +28,8 @@
     "./network": "./src/network.ts",
     "./env": "./src/env.ts",
     "./op-deadlines": "./src/op-deadlines.ts",
-    "./update": "./src/update.ts"
+    "./update": "./src/update.ts",
+    "./version-dto": "./src/version-dto.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"

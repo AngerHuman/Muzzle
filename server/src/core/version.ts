@@ -1,10 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import {
-  compareProductVersions,
-  MAX_PRODUCT_VERSION_LENGTH,
-  PRODUCT_VERSION_RE,
-} from "@muzzle/protocol/vocabulary";
+import { parseProductVersionLine } from "@muzzle/protocol/version-dto";
+import { compareProductVersions, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim, Validator } from "@muzzle/validator";
 
 /**
@@ -20,18 +17,6 @@ import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim, Validator } from "
 
 /** The shared product SemVer shape (`@muzzle/protocol/vocabulary`), re-exported for callers. */
 export { PRODUCT_VERSION_RE };
-
-/** One message for everything that is not one product version line. */
-const SEMVER_MESSAGE = "expected a SemVer like 0.2.0";
-
-/** One trimmed `version.txt` line: the only version this product admits. */
-class ProductVersionDto extends Validator {
-  @Matches(PRODUCT_VERSION_RE, SEMVER_MESSAGE)
-  @MaxLength(MAX_PRODUCT_VERSION_LENGTH, SEMVER_MESSAGE)
-  @Trim()
-  @IsString(SEMVER_MESSAGE)
-  version: string;
-}
 
 /**
  * A commit reference as the image carries it (`MUZZLE_COMMIT`: a short sha or a
@@ -56,13 +41,7 @@ export const PRODUCT_VERSION_FILE = fileURLToPath(new URL("../../../version.txt"
 
 /** Validates one `version.txt` line; `source` only names the file in the error. */
 export function parseProductVersion(raw: string, source = "version.txt"): string {
-  const result = ProductVersionDto.validate({ version: raw });
-  if (!result.ok) {
-    throw new Error(
-      `${source}: ${result.issues[0]?.message ?? SEMVER_MESSAGE}, got ${JSON.stringify(raw)}`,
-    );
-  }
-  return result.value.version;
+  return parseProductVersionLine(raw, source);
 }
 
 /** Reads and validates a `version.txt`; throws rather than serve a bogus version. */

@@ -11,7 +11,7 @@
  * It knows nothing about Bun: dialling goes through `ExclaveDialer`.
  */
 
-import { DrainAck, EventAck, MESSAGE_TYPE } from "@muzzle/wire";
+import { DrainAck, EventAck, MAX_TIMER_DELAY_MS, MESSAGE_TYPE } from "@muzzle/wire";
 import { closePhaseViolation, runQuietly as quietly } from "./phase";
 import { createTunnel } from "./tunnel";
 import type {
@@ -163,8 +163,6 @@ export interface ExclaveSession {
   send(message: ExclaveOutboundMessage, encoded?: Uint8Array): boolean;
 }
 
-/** Upper bound for any renewal delay: the 32-bit setTimeout cap, not a policy choice. */
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
 /** Renewal delay used when `expiresAt` cannot be parsed. */
 const INVALID_EXPIRY_FALLBACK_MS = 60_000;
 

@@ -481,6 +481,17 @@ export const MAX_INT31 = 2 ** 31 - 1;
  * two owners to the same value instead.
  */
 export const MAX_OP_ID = MAX_INT31;
+/**
+ * Largest delay any setTimeout-style timer may schedule (0.10.13 DRY-18):
+ * Node/Bun clamp larger values to 1 ms with a TimeoutOverflowWarning, so
+ * every re-arm/backoff loop in the product bounds its delay by this constant
+ * instead of mirroring the 2^31-1 literal. The kernel-level wire package
+ * (`@muzzle/wire` messages/constants) declares the same value for its own
+ * consumers — that package must stay dependency-free, so it cannot import
+ * this one; the contract test (server/test/wire-constants-contract.test.ts)
+ * pins the two owners to the same value instead.
+ */
+export const MAX_TIMER_DELAY_MS = MAX_INT31;
 /** Default concurrent ops the Hub admits per exclave session (`welcome.limits.maxInflight`). */
 export const DEFAULT_OPS_MAX_CONCURRENT = 4;
 /** The `secrets.list` entry cap: 1..512. */
@@ -497,6 +508,25 @@ export const DEFAULT_EXCLAVE_TCP_PORT = 8443;
 export const DEFAULT_API_PORT = 8081;
 /** Default navigator egress ingress port, in-container (TLS :9444 the exclave dials). */
 export const DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT = 9444;
+
+// --- navigator profile-store quota defaults (0.10.13 SSOT-11) -----------------------------------
+
+/**
+ * Default ProfileStore quotas — ONE owner for the values that
+ * `navigator/src/profile-store.ts` (constructor defaults), `navigator/src/main.ts`
+ * (env-var fallbacks) and `docker-compose.yml` (the `NAVIGATOR_*` env defaults)
+ * used to mirror independently. `scripts/check-compose.ts` (rendered config)
+ * and `scripts/deployment-defaults.test.ts` (compose/entrypoint text) pin the
+ * deployment literals to this table. `stagingTtlMs` is milliseconds; the
+ * compose env carries SECONDS (value / 1000).
+ */
+export const DEFAULT_PROFILE_STORE_QUOTAS = {
+  profileBytes: 512 * 1024 * 1024,
+  profileInodes: 65536,
+  storeBytes: 8 * 1024 * 1024 * 1024,
+  storeInodes: 1048576,
+  stagingTtlMs: 3600 * 1000,
+};
 
 // --- e2e port overlay set (F28: browser e2e suite publishes on these host ports) -----------------
 

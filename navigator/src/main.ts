@@ -1,10 +1,14 @@
+import {
+  DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
+  DEFAULT_PROFILE_STORE_QUOTAS,
+} from "@muzzle/protocol/vocabulary";
 import { ArtifactStore } from "./artifact-store";
 import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
 import { envControlHost, envControlToken, envOptionalPath, envPort, envQuota } from "./env";
 import { resolveNavigatorKnobEnv } from "./env-knobs";
 import { startPidsGauge } from "./pids-gauge";
-import { DEFAULT_PROFILE_STORE_QUOTAS, ProfileStore } from "./profile-store";
+import { ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
 import { CAMOUCAT_ENTRY, logLine } from "./sessions";
 
@@ -121,7 +125,10 @@ if (tlsKeyPath === undefined && tlsCertPath === undefined && !allowInsecure) {
 // Fail-closed: no key+cert means no navigator — the data path never runs
 // plaintext, regardless of the control channel's dev opt-in.
 const ingressHost = envOptionalPath(process.env.NAVIGATOR_EGRESS_INGRESS_HOST) ?? "0.0.0.0";
-const ingressPort = envPort(process.env.NAVIGATOR_EGRESS_INGRESS_PORT, 9444);
+const ingressPort = envPort(
+  process.env.NAVIGATOR_EGRESS_INGRESS_PORT,
+  DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT,
+);
 const ingressKeyPath = envOptionalPath(process.env.NAVIGATOR_EGRESS_TLS_KEY) ?? tlsKeyPath;
 const ingressCertPath = envOptionalPath(process.env.NAVIGATOR_EGRESS_TLS_CERT) ?? tlsCertPath;
 

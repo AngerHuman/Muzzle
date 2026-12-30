@@ -78,6 +78,7 @@
  */
 import type tls from "node:tls";
 import type { EgressGrant, MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
+import { MAX_TIMER_DELAY_MS } from "@muzzle/protocol/vocabulary";
 import {
   type ArtifactRangeSpec,
   FetchArtifactError,
@@ -103,11 +104,6 @@ export const REFILL_DEBOUNCE_MS = 50;
 /** Reconnect backoff: 500ms doubling to a 5s cap, plus jitter. */
 export const RECONNECT_BASE_MS = 500;
 export const RECONNECT_CAP_MS = 5_000;
-/**
- * setTimeout clamps delays above 2^31-1 ms (~24.8 days); the grant-expiry
- * timer never schedules past this and re-checks the remaining TTL instead.
- */
-const MAX_TIMER_MS = 2_147_483_647;
 
 export interface EgressManagerOptions {
   grant: EgressGrant;
@@ -456,7 +452,7 @@ export class EgressManager {
    * Arm the grant-expiry timer: when grantExpiresAt arrives the manager
    * stops through the same teardown path as stop(). setTimeout clamps
    * delays above 2^31-1 ms, so the timer never schedules more than
-   * MAX_TIMER_MS ahead and re-checks the remaining TTL each time it fires.
+   * MAX_TIMER_DELAY_MS ahead and re-checks the remaining TTL each time it fires.
    * An already-expired grant gets a 0 ms delay so the stop still runs
    * asynchronously — never synchronously inside the constructor, because
    * onStop evicts the manager from TcpApi's registry, which registers it
@@ -465,7 +461,7 @@ export class EgressManager {
   private armExpiryTimer(): void {
     if (this.stopped) return;
     const remainingMs = this.grant.grantExpiresAt - Date.now();
-    const delayMs = Math.min(Math.max(remainingMs, 0), MAX_TIMER_MS);
+    const delayMs = Math.min(Math.max(remainingMs, 0), MAX_TIMER_DELAY_MS);
     this.expiryTimer = setTimeout(() => {
       this.expiryTimer = null;
       if (this.grantExpired()) {

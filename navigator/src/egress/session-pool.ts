@@ -27,6 +27,7 @@ import {
   type EgressReadyErrorCode,
   type MediaErrorCode,
 } from "@muzzle/protocol/egress-policy";
+import { MAX_TIMER_DELAY_MS } from "@muzzle/protocol/vocabulary";
 import {
   ID_SEGMENT_RE,
   SHA256_HEX_RE,
@@ -44,8 +45,6 @@ export const MAX_READY_PER_SESSION = EGRESS_READY_POOL_CAP;
  * never the token or grant material.
  */
 export const REVOKED_TOMBSTONE_MS = 10 * 60_000;
-/** setTimeout clamps delays above 2^31-1 ms; re-arm loops never schedule past this. */
-const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1
 
 /**
  * The artifact lookup slice the ingress serves media downloads from (the
@@ -286,8 +285,8 @@ export class IngressSessionPool {
 
   /**
    * Arm the grant-expiry revoke timer, re-arming safely past the 2^31-1 ms
-   * setTimeout overflow limit: a very long TTL schedules at most MAX_TIMER_MS
-   * ahead and re-checks the remaining time when the timer fires.
+   * setTimeout overflow limit: a very long TTL schedules at most
+   * MAX_TIMER_DELAY_MS ahead and re-checks the remaining time when the timer fires.
    */
   private scheduleGrantExpiry(session: SessionState, sessionId: string): void {
     const arm = (): void => {
@@ -301,7 +300,7 @@ export class IngressSessionPool {
           session.grantExpiryTimer = null;
           arm();
         },
-        Math.min(remaining, MAX_TIMER_MS),
+        Math.min(remaining, MAX_TIMER_DELAY_MS),
       );
       session.grantExpiryTimer.unref?.();
     };
@@ -415,7 +414,7 @@ export class IngressSessionPool {
           session.mediaRetentionTimer = null;
           arm();
         },
-        Math.min(remaining, MAX_TIMER_MS),
+        Math.min(remaining, MAX_TIMER_DELAY_MS),
       );
       session.mediaRetentionTimer.unref?.();
     };
