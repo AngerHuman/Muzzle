@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.10.14](https://github.com/AngerHuman/Muzzle/compare/v0.10.13...v0.10.14) (2026-12-30)
+
+
+### Bug Fixes
+
+* 0.10.14 DRY/SSOT cleanup batch (T42-T44) ([dfa1665](https://github.com/AngerHuman/Muzzle/commit/dfa1665977fe1dc7f85fb6c37d0558f96901e9a6))
+* clean remaining lower-priority duplicate helpers and policy constants (T44) ([1cf9970](https://github.com/AngerHuman/Muzzle/commit/1cf997051d1c75dd3638e0038d38bc29a581f186))
+* **navigator:** share challenge detection and the native-intrinsics vault prelude (T43) ([2284624](https://github.com/AngerHuman/Muzzle/commit/2284624d735a42b2a33d4b47181cf57ee1c1152f))
+* **protocol:** share source-config validation and source-name rules between server and web (T42) ([dbd8bb4](https://github.com/AngerHuman/Muzzle/commit/dbd8bb4ce70e551ff59b4246e3d11a879a1518b4))
+
 ## [0.10.13](https://github.com/AngerHuman/Muzzle/compare/v0.10.12...v0.10.13) (2026-12-30)
 
 
