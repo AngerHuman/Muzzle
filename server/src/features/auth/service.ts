@@ -89,6 +89,8 @@ export function credentialFromRequest(req: Request): AdminCredential | undefined
 export class Auth {
   readonly user: SessionUser;
   private readonly failedAttempts = new Map<string, number[]>();
+  /** Session-revocation listeners (the admin WS transport ties channels to sessions). */
+  private readonly revocationListeners = new Set<(tokenHash: string) => void>();
 
   constructor(
     private readonly db: Database,
@@ -96,6 +98,18 @@ export class Auth {
   ) {
     this.user = { name: config.username, role: "Administrator" };
     this.purgeExpired();
+  }
+
+  /**
+   * Subscribes to session revocations (logout, explicit delete). The listener
+   * receives the SHA-256 hash of the revoked token — never the token itself.
+   * Returns an unsubscribe function.
+   */
+  onSessionRevoked(listener: (tokenHash: string) => void): () => void {
+    this.revocationListeners.add(listener);
+    return () => {
+      this.revocationListeners.delete(listener);
+    };
   }
 
   async verifyPassword(candidate: string): Promise<boolean> {
@@ -167,6 +181,10 @@ export class Auth {
   async deleteSession(token: string): Promise<void> {
     const tokenHash = await this.hashToken(token);
     deleteAdminSession(this.db, tokenHash);
+    // Publish the revocation so long-lived channels bound to this session
+    // (the admin WS transport) close immediately instead of streaming events
+    // to a logged-out operator.
+    for (const listener of this.revocationListeners) listener(tokenHash);
   }
 
   async sessionFromRequest(req: Request): Promise<AdminIdentity | undefined> {
@@ -193,12 +211,32 @@ export class Auth {
 
   /** Resolves a session cookie, a Bearer session token or Basic credentials. */
   async identityFromRequest(req: Request): Promise<AdminIdentity | undefined> {
+    return (await this.identityAndTokenHashFromRequest(req))?.identity;
+  }
+
+  /**
+   * Like `identityFromRequest`, but also returns the SHA-256 hash of the
+   * session token that authenticated (cookie or bearer; Basic presents no
+   * session token, so the hash is undefined). Long-lived consumers (the admin
+   * WS transport) use the hash to bind the channel to the session lifecycle
+   * without ever holding the raw token.
+   */
+  async identityAndTokenHashFromRequest(
+    req: Request,
+  ): Promise<{ identity: AdminIdentity; tokenHash: string | undefined } | undefined> {
     for (const credential of credentialsFromRequest(req)) {
-      const identity =
-        credential.kind === "basic"
-          ? await this.authenticateCredentials(credential.username, credential.password)
-          : await this.sessionFromToken(credential.token);
-      if (identity) return identity;
+      if (credential.kind === "basic") {
+        const identity = await this.authenticateCredentials(
+          credential.username,
+          credential.password,
+        );
+        if (identity) return { identity, tokenHash: undefined };
+        continue;
+      }
+      const identity = await this.sessionFromToken(credential.token);
+      if (identity) {
+        return { identity, tokenHash: await this.hashToken(credential.token) };
+      }
     }
     return undefined;
   }

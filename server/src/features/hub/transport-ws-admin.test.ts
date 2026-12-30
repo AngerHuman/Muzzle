@@ -205,3 +205,190 @@ describe("admin WS transport: CSWSH guard", () => {
     expect(harness.upgraded).toBe(false);
   });
 });
+
+/**
+ * Session lifecycle (0.10.5 RC-1): a cookie/Bearer upgrade binds the channel
+ * to the authenticating session (token HASH + expiry in the socket data);
+ * logout revocation closes the channel at once, the sweep closes expired
+ * channels, and the message path re-checks expiry before forwarding.
+ */
+describe("admin WS transport: session lifecycle", () => {
+  class FakeSocket {
+    readonly sent: string[] = [];
+    closed: { code: number; reason: string } | null = null;
+    pinged = 0;
+
+    constructor(readonly data: SocketData) {}
+
+    send(text: string): number {
+      this.sent.push(text);
+      return Buffer.byteLength(text, "utf8");
+    }
+
+    close(code: number, reason: string): void {
+      this.closed = { code, reason };
+    }
+
+    ping(): void {
+      this.pinged += 1;
+    }
+  }
+
+  interface LifecycleHarness {
+    transport: AdminWsTransport;
+    auth: Auth;
+    token: string;
+    upgradeData: SocketData | undefined;
+    server: Bun.Server<SocketData>;
+    subscribed: AdminChannel[];
+    unsubscribed: AdminChannel[];
+    requested: number;
+  }
+
+  async function makeLifecycleHarness(): Promise<LifecycleHarness> {
+    const db = openDatabase(":memory:");
+    const config = loadConfig({ dbPath: ":memory:", password: "secret" }, {});
+    const auth = new Auth(db, config);
+    const { token } = await auth.createSession();
+    const harness: LifecycleHarness = {
+      transport: undefined as unknown as AdminWsTransport,
+      auth,
+      token,
+      upgradeData: undefined,
+      server: undefined as unknown as Bun.Server<SocketData>,
+      subscribed: [],
+      unsubscribed: [],
+      requested: 0,
+    };
+    const notifications: AdminNotifications = {
+      subscribe: (channel) => harness.subscribed.push(channel),
+      unsubscribe: (channel) => harness.unsubscribed.push(channel),
+      heartbeat: () => {},
+      request: () => {
+        harness.requested += 1;
+      },
+      broadcast: () => {},
+      shutdown: () => {},
+    };
+    harness.server = {
+      requestIP: () => ({ address: "127.0.0.1", family: "IPv4", port: 4321 }),
+      upgrade: (_req: Request, options: { data: SocketData }) => {
+        harness.upgradeData = options.data;
+        return true;
+      },
+    } as unknown as Bun.Server<SocketData>;
+    harness.transport = new AdminWsTransport({
+      auth,
+      notifications,
+      corsOrigins: [],
+      trustProxy: [],
+    });
+    return harness;
+  }
+
+  function asSocket(fake: FakeSocket): Bun.ServerWebSocket<SocketData> {
+    return fake as unknown as Bun.ServerWebSocket<SocketData>;
+  }
+
+  test("a cookie upgrade binds the socket data to the session hash and expiry", async () => {
+    const harness = await makeLifecycleHarness();
+    const response = await harness.transport.upgrade(
+      upgradeRequest({ ...cookieAuth(harness.token), origin: "http://muzzle.test" }),
+      harness.server,
+    );
+    expect(response).toBeUndefined();
+    expect(harness.upgradeData?.sessionTokenHash).toBeTruthy();
+    expect(harness.upgradeData?.sessionTokenHash).not.toBe(harness.token);
+    expect(harness.upgradeData?.sessionExpiresAt).toBeTruthy();
+  });
+
+  test("logout revocation closes the bound channel with 4401 and unsubscribes it", async () => {
+    const harness = await makeLifecycleHarness();
+    await harness.transport.upgrade(
+      upgradeRequest({ ...cookieAuth(harness.token), origin: "http://muzzle.test" }),
+      harness.server,
+    );
+    const fake = new FakeSocket(harness.upgradeData as SocketData);
+    harness.transport.open(asSocket(fake));
+    expect(harness.subscribed.length).toBe(1);
+
+    await harness.auth.deleteSession(harness.token);
+
+    expect(fake.closed).toEqual({ code: 4401, reason: "session_revoked" });
+    expect(harness.unsubscribed.length).toBe(1);
+  });
+
+  test("revoking a different token leaves the channel open", async () => {
+    const harness = await makeLifecycleHarness();
+    await harness.transport.upgrade(
+      upgradeRequest({ ...cookieAuth(harness.token), origin: "http://muzzle.test" }),
+      harness.server,
+    );
+    const fake = new FakeSocket(harness.upgradeData as SocketData);
+    harness.transport.open(asSocket(fake));
+
+    const other = await harness.auth.createSession();
+    await harness.auth.deleteSession(other.token);
+
+    expect(fake.closed).toBeNull();
+    expect(harness.unsubscribed.length).toBe(0);
+  });
+
+  test("the sweep closes channels whose session expired", async () => {
+    const harness = await makeLifecycleHarness();
+    await harness.transport.upgrade(
+      upgradeRequest({ ...cookieAuth(harness.token), origin: "http://muzzle.test" }),
+      harness.server,
+    );
+    const data = { ...(harness.upgradeData as SocketData) };
+    const fake = new FakeSocket(data);
+    harness.transport.open(asSocket(fake));
+
+    // Not yet expired: the sweep closes nothing.
+    expect(harness.transport.sweepExpiredSessions(Date.now())).toBe(0);
+    expect(fake.closed).toBeNull();
+
+    // Past the session expiry: the sweep closes the channel.
+    const expiryMs = Date.parse(data.sessionExpiresAt as string);
+    expect(harness.transport.sweepExpiredSessions(expiryMs + 1)).toBe(1);
+    expect(fake.closed).toEqual({ code: 4401, reason: "session_expired" });
+    expect(harness.unsubscribed.length).toBe(1);
+  });
+
+  test("the message path re-checks expiry before forwarding a frame", async () => {
+    const harness = await makeLifecycleHarness();
+    await harness.transport.upgrade(
+      upgradeRequest({ ...cookieAuth(harness.token), origin: "http://muzzle.test" }),
+      harness.server,
+    );
+    const data = { ...(harness.upgradeData as SocketData) };
+    // An already-expired session (the sweep interval has not fired yet).
+    data.sessionExpiresAt = new Date(Date.now() - 1_000).toISOString();
+    const fake = new FakeSocket(data);
+    harness.transport.open(asSocket(fake));
+
+    harness.transport.message(asSocket(fake), JSON.stringify({ type: "resync" }));
+    expect(fake.closed).toEqual({ code: 4401, reason: "session_expired" });
+    expect(harness.requested).toBe(0);
+  });
+
+  test("a Basic upgrade carries no session binding and is never sweep-closed", async () => {
+    const harness = await makeLifecycleHarness();
+    const basic = Buffer.from("operator:secret").toString("base64");
+    const response = await harness.transport.upgrade(
+      upgradeRequest({ authorization: `Basic ${basic}` }),
+      harness.server,
+    );
+    expect(response).toBeUndefined();
+    expect(harness.upgradeData?.sessionTokenHash).toBeUndefined();
+    expect(harness.upgradeData?.sessionExpiresAt).toBeUndefined();
+
+    const fake = new FakeSocket(harness.upgradeData as SocketData);
+    harness.transport.open(asSocket(fake));
+    // Revoking any session and sweeping far into the future leave a
+    // Basic-authenticated channel alone: it presents no session lifecycle.
+    await harness.auth.deleteSession(harness.token);
+    expect(harness.transport.sweepExpiredSessions(Date.now() + 365 * 86_400_000)).toBe(0);
+    expect(fake.closed).toBeNull();
+  });
+});

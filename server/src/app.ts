@@ -208,6 +208,7 @@ interface ServerHandle {
   stopPairingBanner: () => void;
   stopLogPrune: () => void;
   stopOperationsExpiry: () => void;
+  stopAdminWsSweep: () => void;
   stopSources: () => void;
   browserService: BrowserService | null;
 }
@@ -218,6 +219,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopPairingBanner();
   handle.stopLogPrune();
   handle.stopSources();
+  handle.stopAdminWsSweep();
   // Browser sessions first: their teardown closes navigator contexts (and
   // with them the ingress pools) while the rest of the server is still up.
   await handle.browserService?.stop();
@@ -730,6 +732,21 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     }
   }, OPERATION_LIMITS.sweeperIntervalMs);
   operationsExpiryTimer.unref?.();
+  // Admin WS session sweep (0.10.5 RC-1): on the heartbeat interval, close
+  // admin channels whose session expired — logout revocation closes them
+  // immediately through the Auth event; this catches silent expiry.
+  const adminWsSweepTimer = setInterval(() => {
+    try {
+      adminTransport.sweepExpiredSessions();
+    } catch (error) {
+      console.warn(
+        `[muzzle-server] admin WS session sweep failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }, config.heartbeatIntervalMs);
+  adminWsSweepTimer.unref?.();
   const logPruneTimer = setInterval(
     () => {
       pruneOpLogs(db);
@@ -876,6 +893,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           db,
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
+          stopAdminWsSweep: () => clearInterval(adminWsSweepTimer),
           stopOperationsExpiry: () => {
             clearInterval(operationsExpiryTimer);
             // Hub shutdown drops the in-memory waiters (they resolve with a
