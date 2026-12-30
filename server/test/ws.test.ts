@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol";
+import { createCsr } from "@muzzle/protocol/x509";
 import { MESSAGE_TYPE, OP_REQUEST_MAX_BYTES } from "@muzzle/wire";
 import { openDatabase } from "../src/core/db";
 import { projectSecretSummary } from "../src/core/secret-crypto";
@@ -23,7 +24,6 @@ import {
   type ErrFrame,
   isMessage,
   isType,
-  type MockExclaveCredentials,
   makeTestServer,
   type OkFrame,
   openExclave,
@@ -1943,14 +1943,50 @@ describe("restart and persistence", () => {
         headers: { authorization },
       });
       const artifact = (await download.json()) as {
-        runtime: MockExclaveCredentials;
+        runtime: {
+          clientCert?: string;
+          clientKey?: string;
+          enrollToken?: string;
+          serverCert: string;
+          exclaveTcpPort: number;
+        };
       };
+
+      // 0.10.10 T24b: the default artifact carries no client key — only an
+      // enrollment token. Enroll a fresh keypair through the real endpoint,
+      // exactly like the compiled binary does at first run.
+      let clientCert = artifact.runtime.clientCert;
+      let clientKey = artifact.runtime.clientKey;
+      if (clientCert === undefined || clientKey === undefined) {
+        const enrollToken = artifact.runtime.enrollToken;
+        if (!enrollToken) throw new Error("artifact carries no enrollment token");
+        const csr = createCsr({ cn: built.exclave.id, algorithm: "ml-dsa-65" });
+        const enroll = await fetch(`${base}/api/exclaves/${built.exclave.id}/enroll`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${enrollToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ csr: csr.csrPem }),
+        });
+        if (enroll.status !== 200) {
+          throw new Error(`enrollment failed: ${enroll.status} ${await enroll.text()}`);
+        }
+        clientCert = ((await enroll.json()) as { certificate: string }).certificate;
+        clientKey = csr.keyPem;
+      }
 
       const { connection, welcome } = await openExclave(
         { instance, tcpPort: instance.exclaveTcpPort } as TestContext,
         // The artifact runtime carries no exclaveId; the handshake reconciles
         // welcome.sessionId with the domain session row by it.
-        { ...artifact.runtime, exclaveId: built.exclave.id },
+        {
+          exclaveId: built.exclave.id,
+          clientCert,
+          clientKey,
+          serverCert: artifact.runtime.serverCert,
+          tcpPort: instance.exclaveTcpPort,
+        },
       );
       sessionId = String(welcome.sessionId);
 

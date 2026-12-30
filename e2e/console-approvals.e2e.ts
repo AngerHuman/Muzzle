@@ -149,7 +149,11 @@ beforeAll(async () => {
   });
 
   built = await server.buildExclave("approvals");
-  client = new McpProcess(built.binaryPath);
+  // 0.10.10: the spawned binary enrolls on first run and writes its identity
+  // into its runtime dir — keep that inside the e2e temp dir, not the real $HOME.
+  client = new McpProcess(built.binaryPath, {
+    MUZZLE_RUNTIME_DIR: join(server.dir, "runtime"),
+  });
   await client.initialize();
   await server.waitForConnected(built.exclaveId);
 

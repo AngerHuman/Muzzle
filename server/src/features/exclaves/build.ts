@@ -53,10 +53,21 @@ export interface ArtifactBuildInput {
   baseUrl: string;
   /** Exclave TCP channel port the built binary should dial (mTLS). */
   exclaveTcpPort: number;
-  /** Self-signed client certificate (PEM) for mTLS; embedded in the binary. */
-  clientCert: string;
-  /** Private key (PEM) matching `clientCert`; embedded, never logged. */
-  clientKey: string;
+  /**
+   * Legacy-embed identity (0.10.10 T24b, `config.exclaveLegacyEmbed`): the
+   * self-signed client certificate (PEM) embedded in the binary. Absent for
+   * enrollment-era builds, which carry no identity.
+   */
+  clientCert?: string;
+  /** Private key (PEM) matching `clientCert`; embedded, never logged. Legacy-embed only. */
+  clientKey?: string;
+  /**
+   * Enrollment token (0.10.10 T24b): embedded as `MUZZLE_EMBED_ENROLL_TOKEN`
+   * so the binary can enroll its own freshly generated keypair at first run
+   * through `POST /api/exclaves/:id/enroll`. Mutually exclusive with the
+   * legacy client cert/key pair. A secret: redacted from diagnostics.
+   */
+  enrollToken?: string;
   /** Server TLS certificate (PEM); embedded as the pin (`ca`) for server verification. */
   serverCertPem: string;
   fileName: string;
@@ -218,6 +229,7 @@ export function buildSpawnEnv(
     | "exclaveTcpPort"
     | "clientCert"
     | "clientKey"
+    | "enrollToken"
     | "serverCertPem"
     | "exclaveId"
   >,
@@ -235,8 +247,16 @@ export function buildSpawnEnv(
   env.BUILD_TARGET = input.target;
   env.MUZZLE_EMBED_BASE_URL = input.baseUrl;
   env.MUZZLE_EMBED_EXCLAVE_TCP_PORT = String(input.exclaveTcpPort);
-  env.MUZZLE_EMBED_CLIENT_CERT = input.clientCert;
-  env.MUZZLE_EMBED_CLIENT_KEY = input.clientKey;
+  // 0.10.10 T24b: exactly one identity provisioning travels into the build —
+  // the legacy embedded client cert/key pair, or the enrollment token. A
+  // default build embeds NO private key.
+  if (input.clientCert !== undefined && input.clientKey !== undefined) {
+    env.MUZZLE_EMBED_CLIENT_CERT = input.clientCert;
+    env.MUZZLE_EMBED_CLIENT_KEY = input.clientKey;
+  }
+  if (input.enrollToken !== undefined) {
+    env.MUZZLE_EMBED_ENROLL_TOKEN = input.enrollToken;
+  }
   env.MUZZLE_EMBED_SERVER_CERT = input.serverCertPem;
   // The product version of the Hub that builds the artifact: a compiled
   // binary cannot read `version.txt`, so its version is whatever was
@@ -273,8 +293,12 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
       runtime: {
         baseUrl: input.baseUrl,
         exclaveTcpPort: input.exclaveTcpPort,
-        clientCert: input.clientCert,
-        clientKey: input.clientKey,
+        // 0.10.10 T24b: the mock manifest mirrors the real build dichotomy —
+        // legacy client cert/key, or the enrollment token, never both.
+        ...(input.clientCert !== undefined && input.clientKey !== undefined
+          ? { clientCert: input.clientCert, clientKey: input.clientKey }
+          : {}),
+        ...(input.enrollToken !== undefined ? { enrollToken: input.enrollToken } : {}),
         serverCert: input.serverCertPem,
         // Additive: present only when MUZZLE_EMBED_SERVER_CERTS is configured.
         ...(serverCerts ? { serverCerts } : {}),
@@ -283,7 +307,8 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
       generatedAt: new Date().toISOString(),
     };
 
-    // The mock manifest embeds the client key: write it owner-only (0600).
+    // The mock manifest embeds the identity material (legacy client key or
+    // enrollment token): write it owner-only (0600).
     safeWriteFile(outfile, `${JSON.stringify(manifest, null, 2)}\n`);
     return statSync(outfile).size;
   }
@@ -319,8 +344,9 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
   if (exitCode !== 0) {
     removeIfPresent(outfile);
     const scrubbed = redactSecrets(stderr, [
-      input.clientKey,
-      input.clientCert,
+      input.clientKey ?? "",
+      input.clientCert ?? "",
+      input.enrollToken ?? "",
       input.config.password,
       input.config.navigatorToken ?? "",
       ...secretValues,
@@ -338,8 +364,9 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     throw new HttpError(502, "Exclave build finished without producing an artifact.");
   }
 
-  // The artifact embeds the exclave's client key: keep it owner-only even when
-  // the build script wrote it with a permissive umask.
+  // The artifact embeds identity material (a legacy client key or an
+  // enrollment token): keep it owner-only even when the build script wrote
+  // it with a permissive umask.
   chmodSync(outfile, 0o600);
 
   return statSync(outfile).size;

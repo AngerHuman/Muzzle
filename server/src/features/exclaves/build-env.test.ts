@@ -74,6 +74,25 @@ const SPAWN_INPUT = {
 } as const;
 
 describe("buildSpawnEnv allowlist", () => {
+  test("enrollment-era builds embed the enrollment token and no client key (0.10.10 T24b)", () => {
+    const env = buildSpawnEnv(
+      {
+        target: "bun-linux-x64",
+        baseUrl: "https://hub.example",
+        exclaveTcpPort: 9443,
+        enrollToken: "ex_live_enroll-token-value",
+        serverCertPem: "SERVER-CERT-PEM",
+        exclaveId: "ex_1",
+      },
+      "/tmp/out/artifact",
+    );
+
+    expect(env.MUZZLE_EMBED_ENROLL_TOKEN).toBe("ex_live_enroll-token-value");
+    // The default build embeds NO private key material.
+    expect(env.MUZZLE_EMBED_CLIENT_KEY).toBeUndefined();
+    expect(env.MUZZLE_EMBED_CLIENT_CERT).toBeUndefined();
+  });
+
   test("picks only the allowlist from the Hub env and never forwards credentials", async () => {
     await withHubEnv(
       { ...HUB_CREDENTIAL_VARS, MUZZLE_EMBED_SERVER_CERTS: '["pin-a"]' },
@@ -155,6 +174,52 @@ describe("buildSpawnEnv allowlist", () => {
 });
 
 describe("build stderr redaction", () => {
+  test("a failed enrollment-era build redacts the enrollment token (0.10.10 T24b)", async () => {
+    const dir = tempDir();
+    const scriptPath = join(dir, "fail.sh");
+    // The script leaks the enrollment token from its env.
+    writeFileSync(
+      scriptPath,
+      `#!/bin/sh\necho "token leak: \${MUZZLE_EMBED_ENROLL_TOKEN}" >&2\nexit 3\n`,
+    );
+    chmodSync(scriptPath, 0o755);
+    const artifactDir = join(dir, "artifacts");
+    const config = loadConfig(
+      {
+        dbPath: join(dir, "muzzle.db"),
+        artifactDir,
+        buildMock: false,
+        buildScript: scriptPath,
+        password: "test-password",
+      },
+      {},
+    );
+
+    let error: unknown;
+    try {
+      await buildArtifact({
+        config,
+        exclaveId: "ex_1",
+        name: "demo",
+        target: "bun-linux-x64",
+        baseUrl: "https://hub.example",
+        exclaveTcpPort: 9443,
+        enrollToken: "ex_live_secret-enroll-token",
+        serverCertPem: "SERVER-CERT-PEM",
+        fileName: "artifact.bin",
+        createdAt: new Date().toISOString(),
+      });
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(HttpError);
+    const httpError = error as HttpError;
+    expect(httpError.status).toBe(502);
+    expect(httpError.message).toContain("[redacted]");
+    expect(httpError.message).not.toContain("ex_live_secret-enroll-token");
+  });
+
   test("redactSecrets replaces every occurrence and skips empty values", () => {
     expect(redactSecrets("a tok-1 b tok-1 c", ["tok-1"])).toBe("a [redacted] b [redacted] c");
     expect(redactSecrets("abc", [""])).toBe("abc");

@@ -585,6 +585,51 @@ describe("runSudoGate", () => {
     expect(lines.join("\n")).toContain("MUZZLE_EMBED_EXCLAVE_ID");
   });
 
+  test("an enrollment-era binary with no stored identity gets an actionable error", async () => {
+    // 0.10.10: the binary carries no embedded client key; the installer reads
+    // the identity the agent stored on its first run — read-only, resolved
+    // with the AGENT user's home. Nobody started the agent yet, so the mint
+    // refuses with an actionable error instead of a confusing mTLS failure.
+    const { paths, root } = hostFixture();
+    // The agent's home inside the temp root, so the stored-identity lookup
+    // never touches the real filesystem.
+    const agentHome = join(root, "home", "agent");
+    writeFileSync(
+      paths.passwd,
+      ["root:x:0:0:root:/root:/bin/bash", `agent:x:1001:1001::${agentHome}:/bin/sh`].join("\n"),
+    );
+    const source = join(root, "Downloads", "muzzle-mcp");
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, "binary-v2");
+    // The runtime-dir resolution honors the process env first; keep it out.
+    const savedXdg = process.env.XDG_DATA_HOME;
+    const savedRuntime = process.env.MUZZLE_RUNTIME_DIR;
+    delete process.env.XDG_DATA_HOME;
+    delete process.env.MUZZLE_RUNTIME_DIR;
+    const lines: string[] = [];
+    try {
+      const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
+        paths,
+        getuid: () => 0,
+        config: { ...CONFIG, clientCert: undefined, clientKey: undefined },
+        binaryPath: source,
+        stat: rootOwnedStat(),
+        exec: fakeExec({}),
+        log: (line) => lines.push(line),
+      });
+      expect(code).toBe(1);
+    } finally {
+      if (savedXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = savedXdg;
+      if (savedRuntime === undefined) delete process.env.MUZZLE_RUNTIME_DIR;
+      else process.env.MUZZLE_RUNTIME_DIR = savedRuntime;
+    }
+    expect(lines.join("\n")).toContain("no mTLS identity available");
+    expect(lines.join("\n")).toContain("Start the agent once first");
+    // Root never writes the agent runtime dir — not even on the failure path.
+    expect(existsSync(join(agentHome, ".local", "share", "muzzle", CONFIG.exclaveId))).toBe(false);
+  });
+
   test("never copies itself into the agent's runtime directory", async () => {
     // The runtime binary is user-owned and replaced by the agent's own updater
     // (docs/design/self-update.md): root must not write it, or the installer

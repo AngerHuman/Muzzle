@@ -28,6 +28,9 @@ const ENV_KEYS = [
   "MUZZLE_EMBED_VERSION",
   "MUZZLE_VERSION",
   "MUZZLE_TRAFFIC_TAG",
+  "MUZZLE_EMBED_ENROLL_TOKEN",
+  "MUZZLE_ENROLL_TOKEN",
+  "ENROLL_TOKEN",
 ] as const;
 
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -106,11 +109,44 @@ describe("getConfig", () => {
     });
   });
 
-  test("rejects partial mTLS credentials", () => {
+  test("rejects exactly one legacy mTLS credential (both or neither since 0.10.10)", () => {
     process.env.BASE_URL = "http://env.example";
+    process.env.SERVER_CERT = CREDS.serverCert;
     process.env.CLIENT_CERT = CREDS.clientCert;
 
-    expect(() => getConfig()).toThrow("Incomplete mTLS credentials");
+    expect(() => getConfig()).toThrow(
+      "Incomplete legacy mTLS credentials: CLIENT_CERT and CLIENT_KEY must be set together",
+    );
+
+    delete process.env.CLIENT_CERT;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    expect(() => getConfig()).toThrow(
+      "Incomplete legacy mTLS credentials: CLIENT_CERT and CLIENT_KEY must be set together",
+    );
+  });
+
+  test("accepts both legacy credentials absent (enrollment-era binary)", () => {
+    process.env.BASE_URL = "http://env.example";
+    process.env.SERVER_CERT = CREDS.serverCert;
+    delete process.env.CLIENT_CERT;
+    delete process.env.CLIENT_KEY;
+    delete process.env.MUZZLE_EMBED_CLIENT_CERT;
+    delete process.env.MUZZLE_EMBED_CLIENT_KEY;
+
+    const config = getConfig();
+    expect(config.clientCert).toBeUndefined();
+    expect(config.clientKey).toBeUndefined();
+  });
+
+  test("a blank legacy credential reads as absent, not as half a pair", () => {
+    process.env.BASE_URL = "http://env.example";
+    process.env.SERVER_CERT = CREDS.serverCert;
+    process.env.CLIENT_CERT = "";
+    process.env.CLIENT_KEY = "";
+
+    const config = getConfig();
+    expect(config.clientCert).toBeUndefined();
+    expect(config.clientKey).toBeUndefined();
   });
 
   test("rejects a missing BASE_URL", () => {
@@ -204,6 +240,42 @@ describe("getConfig", () => {
     }
 
     expect(warnings).toEqual([]);
+  });
+});
+
+describe("getConfig enrollToken", () => {
+  function withBaseEnv() {
+    process.env.BASE_URL = "http://env.example";
+    process.env.SERVER_CERT = CREDS.serverCert;
+    delete process.env.CLIENT_CERT;
+    delete process.env.CLIENT_KEY;
+    delete process.env.MUZZLE_EMBED_CLIENT_CERT;
+    delete process.env.MUZZLE_EMBED_CLIENT_KEY;
+    delete process.env.MUZZLE_EMBED_ENROLL_TOKEN;
+    delete process.env.MUZZLE_ENROLL_TOKEN;
+    delete process.env.ENROLL_TOKEN;
+  }
+
+  test("is absent when nothing is set", () => {
+    withBaseEnv();
+    expect(getConfig().enrollToken).toBeUndefined();
+  });
+
+  test("precedence: input > MUZZLE_EMBED_ENROLL_TOKEN > MUZZLE_ENROLL_TOKEN > ENROLL_TOKEN", () => {
+    withBaseEnv();
+    process.env.ENROLL_TOKEN = "plain";
+    expect(getConfig().enrollToken).toBe("plain");
+    process.env.MUZZLE_ENROLL_TOKEN = "muzzle";
+    expect(getConfig().enrollToken).toBe("muzzle");
+    process.env.MUZZLE_EMBED_ENROLL_TOKEN = "embedded";
+    expect(getConfig().enrollToken).toBe("embedded");
+    expect(getConfig({ enrollToken: "explicit" }).enrollToken).toBe("explicit");
+  });
+
+  test("a blank token reads as absent", () => {
+    withBaseEnv();
+    process.env.MUZZLE_EMBED_ENROLL_TOKEN = "";
+    expect(getConfig().enrollToken).toBeUndefined();
   });
 });
 
@@ -394,17 +466,17 @@ describe("getConfig tcpPort / exclaveId / baseUrl borders", () => {
     expect(() => getConfig()).toThrow("BASE_URL is required");
   });
 
-  test("mTLS presence: each missing credential names the same incomplete-credentials error", () => {
+  test("mTLS presence: a missing SERVER_CERT names the server-cert error; a non-string credential is rejected", () => {
     withBaseEnv();
     delete process.env.SERVER_CERT;
     delete process.env.MUZZLE_EMBED_SERVER_CERT;
-    expect(() => getConfig()).toThrow(
-      "Incomplete mTLS credentials: CLIENT_CERT, CLIENT_KEY and SERVER_CERT are all required",
-    );
-    // A non-string credential is rejected with the same message (not coerced).
+    expect(() => getConfig()).toThrow("SERVER_CERT is required");
+    // A non-string credential is rejected with the pair message (not coerced).
     expect(() =>
       getConfig({ ...CREDS, baseUrl: "http://x", clientCert: 42 as unknown as string }),
-    ).toThrow("Incomplete mTLS credentials");
+    ).toThrow(
+      "Incomplete legacy mTLS credentials: CLIENT_CERT and CLIENT_KEY must be set together",
+    );
   });
 });
 

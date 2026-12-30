@@ -15,6 +15,7 @@ import { PRODUCT_VERSION } from "../../core/version";
 import { type Auth, withAdmin } from "../auth";
 import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
+import { enrollExclaveCertificate } from "./enrollment";
 import {
   createExclaveCredentials,
   deleteExclaveRow,
@@ -219,6 +220,31 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
     GET: withAdmin(deps.auth, (_req, ctx) => downloadExclave(decodeParam(ctx.params.id), deps)),
   });
 
+  // CSR enrollment (0.10.10 T24b): the binary generates its own keypair and
+  // sends a CSR here, authenticated with the enrollment token embedded in the
+  // artifact. Deliberately NOT withAdmin: the token is the credential, it
+  // rides only the Authorization header (never a URL), and attempts budget in
+  // the dedicated exclave_enroll domain inside the service.
+  router.add("/api/exclaves/:id/enroll", {
+    POST: async (req, ctx) => {
+      const token = readBearerToken(req);
+      if (token === null) {
+        return errorJson("A Bearer enrollment token is required.", 401);
+      }
+      const body = await readJsonObject(req);
+      const result = await enrollExclaveCertificate(
+        {
+          config: deps.config,
+          db: deps.db,
+          auth: deps.auth,
+          serverCertificate: deps.serverCertificate,
+        },
+        { exclaveId: decodeParam(ctx.params.id), token, body, ip: ctx.ip },
+      );
+      return json(result);
+    },
+  });
+
   router.add("/api/exclaves/:id/revoke", {
     POST: withAdmin(deps.auth, async (_req, ctx) => {
       const record = await revokeExclave(decodeParam(ctx.params.id), deps);
@@ -248,6 +274,18 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
   });
 }
 
+/**
+ * The Bearer credential of a request, or null when absent/malformed.
+ * Documented AGENTS.md exception: low-level wire framing (Authorization header
+ * parsing), not DTO-shaped input — same category as the sudo routes' token read.
+ */
+function readBearerToken(req: Request): string | null {
+  const header = req.headers.get("authorization");
+  if (header === null || !header.startsWith("Bearer ")) return null;
+  const token = header.slice("Bearer ".length).trim();
+  return token.length > 0 ? token : null;
+}
+
 /** sha256 of a file, streamed: a compiled Bun binary is tens of MiB. */
 function sha256File(path: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -271,6 +309,7 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
     input.target,
     deps.config.exclaveCertAlg,
     deps.config.tlsCertDays,
+    deps.config.exclaveLegacyEmbed,
   );
   const createdAt = new Date().toISOString();
   const artifactPath = join(deps.config.artifactDir, credentials.fileName);
@@ -283,8 +322,11 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       target: input.target,
       baseUrl: input.baseUrl,
       exclaveTcpPort: deps.exclaveTcpPort,
-      clientCert: credentials.clientCert,
-      clientKey: credentials.clientKey,
+      // 0.10.10 T24b: legacy-embed builds carry the minted client cert/key;
+      // enrollment-era builds carry the enrollment token instead — never both.
+      ...(credentials.clientCert !== undefined && credentials.clientKey !== undefined
+        ? { clientCert: credentials.clientCert, clientKey: credentials.clientKey }
+        : { enrollToken: credentials.token }),
       serverCertPem: deps.serverCertificate.certPem,
       fileName: credentials.fileName,
       createdAt,
@@ -304,14 +346,14 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       name: input.name,
       tokenHash: credentials.tokenHash,
       tokenPrefix: credentials.tokenPrefix,
-      certFingerprint: credentials.certFingerprint,
+      certFingerprint: credentials.certFingerprint ?? null,
       baseUrl: input.baseUrl,
       target: input.target,
       artifactPath,
       artifactSize: size,
       artifactVersion: PRODUCT_VERSION,
       artifactSha256,
-      artifactCertFingerprint: credentials.certFingerprint,
+      artifactCertFingerprint: credentials.certFingerprint ?? null,
       createdAt,
     });
 

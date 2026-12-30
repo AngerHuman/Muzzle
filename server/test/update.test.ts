@@ -126,7 +126,8 @@ describe("update.check over the exclave channel", () => {
       version: PRODUCT_VERSION,
       sha256: sha256(bytes),
       sizeBytes: bytes.length,
-      certFingerprint: row.cert_fingerprint ?? "",
+      // A synthetic artifact file carries no embedded identity (0.10.10 T24b).
+      certFingerprint: null,
     });
 
     const { connection } = await openExclave(ctx, built.credentials);
@@ -292,10 +293,18 @@ describe("admin release routes", () => {
     const after = getExclaveRow(ctx.instance.db, built.exclave.id);
     expect(after?.artifact_version).toBe(PRODUCT_VERSION);
     expect(after?.artifact_sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(after?.artifact_cert_fingerprint).not.toBe(before?.artifact_cert_fingerprint);
-    expect(after?.next_cert_fingerprint).toBe(after?.artifact_cert_fingerprint ?? "");
-    // The running binary's identity is untouched until the new one connects.
+    // 0.10.10 T24b: an enrollment-era rebuild embeds no client certificate —
+    // no fingerprint is staged at build time; the new binary enrolls its own
+    // keypair at first start and recordEnrolledIdentity stages the issued
+    // fingerprint then.
+    expect(after?.artifact_cert_fingerprint).toBeNull();
+    expect(after?.next_cert_fingerprint).toBeNull();
+    // The running binary's enrolled identity is untouched until a new one
+    // connects.
     expect(after?.cert_fingerprint).toBe(before?.cert_fingerprint);
+    // The rebuild rotated the enrollment token: an artifact cloned before it
+    // can no longer enroll.
+    expect(after?.token_prefix).not.toBe(before?.token_prefix);
     expect(after?.previous_artifact_path).toBe(before?.artifact_path);
   });
 
@@ -343,12 +352,12 @@ describe("admin release routes", () => {
     const rolledBack = getExclaveRow(ctx.instance.db, built.exclave.id);
     expect(rolledBack?.artifact_path).toBe(updated?.artifact_path);
     expect(rolledBack?.artifact_version).toBe(updated?.artifact_version);
-    // The newer artifact becomes the rollback target, and the restored
-    // identity is offered as `next` so its handshake promotes it.
+    // The newer artifact becomes the rollback target.
     expect(rolledBack?.previous_artifact_path).toBe(latest?.artifact_path);
-    // The restored artifact's own identity becomes the promotional one, so a
-    // host on the rolled-back release can connect and be promoted.
-    expect(rolledBack?.next_cert_fingerprint).toBe(updated?.artifact_cert_fingerprint ?? "");
+    // 0.10.10 T24b: enrollment-era artifacts carry no embedded identity, so
+    // the rollback re-offers no fingerprint — the host keeps its stored
+    // (enrolled) identity across the rollback.
+    expect(rolledBack?.next_cert_fingerprint).toBeNull();
     expect(rolledBack?.artifact_allow_downgrade).toBe(1);
 
     const { connection } = await openExclave(ctx, built.credentials);
@@ -435,7 +444,7 @@ describe("deleting an exclave with a release on disk", () => {
       version: PRODUCT_VERSION,
       sha256: sha256(new TextEncoder().encode("the newer release")),
       sizeBytes: 17,
-      certFingerprint: "b".repeat(64),
+      certFingerprint: null,
     });
     expect(getExclaveRow(ctx.instance.db, id)?.previous_artifact_path).toBe(installed ?? null);
 
@@ -483,7 +492,8 @@ describe("update audit logging", () => {
       version: PRODUCT_VERSION,
       sha256: sha256(bytes),
       sizeBytes: size,
-      certFingerprint: row.cert_fingerprint ?? "",
+      // A synthetic artifact file carries no embedded identity (0.10.10 T24b).
+      certFingerprint: null,
     });
     return { built, size };
   }
@@ -551,7 +561,7 @@ describe("update audit logging", () => {
       version: "0.0.0-next",
       sha256: row.artifact_sha256 ?? "",
       sizeBytes: row.artifact_size,
-      certFingerprint: row.cert_fingerprint ?? "",
+      certFingerprint: null,
     });
     await checkManifest(connection, 4);
     rows = auditRows(built.exclave.id, "update.check");

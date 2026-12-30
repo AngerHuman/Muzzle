@@ -54,8 +54,9 @@ describe("exclaves API", () => {
       runtime: {
         protocol: string;
         exclaveTcpPort: number;
-        clientCert: string;
-        clientKey: string;
+        clientCert?: string;
+        clientKey?: string;
+        enrollToken?: string;
         serverCert: string;
       };
     };
@@ -66,8 +67,15 @@ describe("exclaves API", () => {
     expect(artifact.exclave.version).toBe(PRODUCT_VERSION);
     expect(artifact.runtime.protocol).toBe("muzzle-tcp-v2");
     expect(artifact.runtime.exclaveTcpPort).toBe(ctx.tcpPort);
-    expect(artifact.runtime.clientCert).toBe(built.credentials.clientCert);
-    expect(artifact.runtime.clientKey).toBe(built.credentials.clientKey);
+    // 0.10.10 T24b: the default artifact embeds NO private key — only the
+    // enrollment token the binary exchanges for a Hub-issued certificate at
+    // first run (the legacy client cert/key pair appears only behind
+    // MUZZLE_EXCLAVE_LEGACY_EMBED).
+    expect(artifact.runtime.clientCert).toBeUndefined();
+    expect(artifact.runtime.clientKey).toBeUndefined();
+    expect(artifact.runtime.enrollToken?.startsWith("ex_live_")).toBe(true);
+    // The enrollment token must never leak into API records either.
+    expect(JSON.stringify(built.exclave)).not.toContain(artifact.runtime.enrollToken ?? "");
     expect(artifact.runtime.serverCert).toBe(ctx.serverCert);
 
     const list = (await (await ctx.api("/api/exclaves")).json()) as ExclaveRecord[];

@@ -2,9 +2,11 @@
  * Self-update release management (`docs/design/self-update.md`).
  *
  * An update is a rebuild, not a patch: every artifact carries its own exclave
- * identity (id, mTLS certificate and key, server pins, base URL), so moving a
- * host to a new version means compiling a new binary with a new key pair and
- * letting the running exclave replace itself. This module owns the Hub half:
+ * provisioning (id, server pins, base URL, and either a legacy embedded
+ * client certificate/key pair or — since 0.10.10 T24b — an enrollment token
+ * the binary exchanges for a Hub-issued certificate at first run), so moving
+ * a host to a new version means compiling a new binary and letting the
+ * running exclave replace itself. This module owns the Hub half:
  *
  * - build the new artifact and record it as the release `update.check` hands
  *   out, keeping the artifact it replaces as the rollback target;
@@ -12,10 +14,14 @@
  * - roll back to the previous artifact, explicitly, with a downgrade exception
  *   that only that operator action can set.
  *
- * The certificate rule is the load-bearing one: a rebuild mints a new client
- * certificate, so `cert_fingerprint` keeps identifying the *running* binary
- * until the new identity completes a handshake and `promoteNextCertFingerprint`
- * (features/hub) swaps it. See `repository.ts` for the column semantics.
+ * The identity rule is the load-bearing one. Legacy-embed rebuilds mint a new
+ * client certificate, so `cert_fingerprint` keeps identifying the *running*
+ * binary until the new identity completes a handshake and
+ * `promoteNextCertFingerprint` (features/hub) swaps it. Enrollment-era
+ * rebuilds mint no certificate at all: they rotate the enrollment token
+ * (killing artifacts cloned before the rebuild) and the new binary enrolls
+ * its own keypair at first start, staging the issued fingerprint through
+ * `recordEnrolledIdentity`. See `repository.ts` for the column semantics.
  */
 
 import type { Database } from "bun:sqlite";
@@ -33,6 +39,7 @@ import {
   createExclaveCredentials,
   getExclaveRow,
   listExclaveRows,
+  rotateEnrollmentToken,
   setArtifactSha256,
   swapArtifactRelease,
   toExclaveRecord,
@@ -154,10 +161,13 @@ function fileNameForUpdate(row: ExclaveRow): string {
  * Rebuilds one exclave's artifact and records it as the offered release.
  *
  * The row keeps its `cert_fingerprint`: that is the identity the running binary
- * presents, and it must stay valid until the new binary connects. The new
- * identity is stored as `next_cert_fingerprint`, which the handshake accepts and
- * promotes. Nothing about the live session is touched — the update is pulled by
- * the exclave on its own schedule.
+ * presents, and it must stay valid until the new binary connects. A legacy-
+ * embed rebuild stages the new identity as `next_cert_fingerprint`, which the
+ * handshake accepts and promotes. An enrollment-era rebuild (0.10.10 T24b)
+ * stages no fingerprint — it rotates the enrollment token instead (artifacts
+ * cloned before the rebuild can no longer enroll) and the new binary enrolls
+ * its own keypair at first start. Nothing about the live session is touched —
+ * the update is pulled by the exclave on its own schedule.
  */
 export async function updateExclave(
   deps: ExclaveUpdateDeps,
@@ -170,11 +180,13 @@ export async function updateExclave(
   }
 
   const target = row.target as BuildTarget;
+  const legacyEmbed = deps.config.exclaveLegacyEmbed;
   const credentials = await createExclaveCredentials(
     row.name,
     target,
     deps.config.exclaveCertAlg,
     deps.config.tlsCertDays,
+    legacyEmbed,
   );
   const fileName = fileNameForUpdate(row);
   const artifactPath = join(deps.config.artifactDir, fileName);
@@ -189,8 +201,9 @@ export async function updateExclave(
         target,
         baseUrl: row.base_url,
         exclaveTcpPort: deps.exclaveTcpPort,
-        clientCert: credentials.clientCert,
-        clientKey: credentials.clientKey,
+        ...(credentials.clientCert !== undefined && credentials.clientKey !== undefined
+          ? { clientCert: credentials.clientCert, clientKey: credentials.clientKey }
+          : { enrollToken: credentials.token }),
         serverCertPem: deps.serverCertificate.certPem,
         fileName,
         createdAt: new Date().toISOString(),
@@ -202,6 +215,12 @@ export async function updateExclave(
     throw error;
   }
 
+  // Enrollment-era rebuild: persist the rotated token so the embedded value
+  // verifies, and the previous token (and any artifact cloned with it) dies.
+  if (!legacyEmbed) {
+    rotateEnrollmentToken(deps.db, row.id, credentials.tokenHash, credentials.tokenPrefix);
+  }
+
   const sha256 = await sha256File(artifactPath);
   const superseded = row.previous_artifact_path;
 
@@ -210,7 +229,7 @@ export async function updateExclave(
     version: PRODUCT_VERSION,
     sha256,
     sizeBytes: size,
-    certFingerprint: credentials.certFingerprint,
+    certFingerprint: credentials.certFingerprint ?? null,
   });
 
   // The artifact two releases back is no longer reachable (only one step of

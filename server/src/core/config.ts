@@ -137,6 +137,17 @@ export interface ServerConfig {
   tlsCertDays: number;
   /** Algorithm of the self-signed exclave client certificate. Default `ml-dsa-65`; `ed25519` = rollback. */
   exclaveCertAlg: SelfSignedCertAlgorithm;
+  /**
+   * Legacy identity embed opt-in (0.10.10 T24b): when true, builds mint a
+   * self-signed client certificate server-side and embed cert+key into the
+   * artifact (`MUZZLE_EMBED_CLIENT_CERT`/`MUZZLE_EMBED_CLIENT_KEY`), the
+   * pre-0.10.10 behavior. Default false: artifacts carry no private key —
+   * the binary enrolls at first run with its embedded enrollment token
+   * (`MUZZLE_EMBED_ENROLL_TOKEN`) through `POST /api/exclaves/:id/enroll`
+   * and stores the issued identity on the host. Set only while migrating a
+   * fleet that cannot enroll yet; meant to be removed again.
+   */
+  exclaveLegacyEmbed: boolean;
   seedFilePath?: string;
   seedDemo: boolean;
   /** Interval of the background health + presence sync timer for enabled sources. */
@@ -1157,6 +1168,7 @@ export function loadConfig(
       overrides.tlsCertDays ??
       positiveInt(env.MUZZLE_TLS_CERT_DAYS, DEFAULT_CERT_DAYS, "MUZZLE_TLS_CERT_DAYS"),
     exclaveCertAlg,
+    exclaveLegacyEmbed: overrides.exclaveLegacyEmbed ?? boolEnv(env.MUZZLE_EXCLAVE_LEGACY_EMBED),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
     sourceSyncMs:

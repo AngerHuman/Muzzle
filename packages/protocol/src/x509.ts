@@ -3,6 +3,7 @@ import {
   createPrivateKey,
   createPublicKey,
   sign as cryptoSign,
+  verify as cryptoVerify,
   generateKeyPairSync,
   type KeyObject,
   randomBytes,
@@ -13,9 +14,12 @@ import { SUDO_GRANT_ALGS, type SudoGrantAlg } from "./sudo";
 import { SPKI_PIN_RE } from "./wire-shapes";
 
 /**
- * Minimal self-signed X.509 (v3) generation in pure TS — replaces the `openssl
- * req -x509` CLI call. Encodes only what mTLS pinning needs: CN, validity, SAN
- * (DNS/IP), self-signature. Algorithm (Ed25519/ML-DSA-65, RFC 9881) is explicit.
+ * Minimal X.509 in pure TS — replaces the `openssl req -x509` / `openssl req`
+ * CLI calls. Self-signed v3 certificates (createSelfSignedCert), PKCS#10
+ * certification requests (createCsr / parseCsr) and issuer-signed v3
+ * certificates (createIssuedCert). Encodes only what mTLS pinning and CSR
+ * enrollment need: CN, validity, SAN (DNS/IP), signatures. Algorithm
+ * (Ed25519/ML-DSA-65, RFC 9881) is explicit.
  */
 
 // --- DER primitives -------------------------------------------------------
@@ -232,46 +236,74 @@ const ALGORITHMS: Record<SelfSignedCertAlgorithm, CertAlgorithmSpec> = {
   },
 };
 
+interface CertificateBuildParams {
+  subjectCn: string;
+  issuerCn: string;
+  days: number;
+  subjectPublicKeyInfo: Buffer;
+  signingKey: KeyObject;
+  signatureAlgorithmOid: string;
+  /** Extension DER values; when empty no [3] extensions wrapper is emitted. */
+  extensions?: Buffer[];
+}
+
 /**
- * Shared self-signed v3 builder; the signature AlgorithmIdentifier is encoded without
- * parameters (correct for Ed25519 and ML-DSA-*). The SubjectPublicKeyInfo is the
- * key's exported SPKI DER for both algorithms (Ed25519's is the fixed
- * `302a300506032b6570032100` prefix plus the raw 32-byte key).
+ * Shared v3 certificate builder; the signature AlgorithmIdentifier is encoded
+ * without parameters (correct for Ed25519 and ML-DSA-*). The SubjectPublicKeyInfo
+ * is the key's exported SPKI DER for both algorithms (Ed25519's is the fixed
+ * `302a300506032b6570032100` prefix plus the raw 32-byte key). Field order is
+ * the RFC 5280 TBSCertificate sequence; self-signed and issuer-signed
+ * certificates differ only in the issuer name, the extensions and the signing
+ * key, so both go through here.
  */
-function buildSelfSignedCert(
-  params: SelfSignedCertParams,
-  signatureAlgorithmOid: string,
-  subjectPublicKeyInfo: Buffer,
-  privateKey: KeyObject,
-): SelfSignedCertResult {
+function buildCertificate(params: CertificateBuildParams): { certPem: string; certDer: Buffer } {
   const serial = randomBytes(16);
   serial[0] = (serial[0] ?? 0) & 0x7f;
 
   const notBefore = new Date(Date.now() - 60_000);
   const notAfter = new Date(notBefore.getTime() + params.days * 86_400_000);
 
-  const signatureAlgorithm = seq(oid(signatureAlgorithmOid));
-
-  const extensions: Buffer[] = [];
-  if (params.sans && params.sans.length > 0) {
-    extensions.push(subjectAltName(params.sans, params.cn.trim() === ""));
-  }
+  const signatureAlgorithm = seq(oid(params.signatureAlgorithmOid));
+  const extensions = params.extensions ?? [];
 
   const tbsCertificate = seq(
     ctxConstructed(0, integer(Buffer.from([2]))), // version v3
     integer(serial),
     signatureAlgorithm,
-    name(params.cn), // issuer
+    name(params.issuerCn),
     seq(rfc5280Time(notBefore), rfc5280Time(notAfter)),
-    name(params.cn), // subject
-    subjectPublicKeyInfo,
+    name(params.subjectCn),
+    params.subjectPublicKeyInfo,
     ...(extensions.length > 0 ? [ctxConstructed(3, seq(...extensions))] : []),
   );
 
-  const signature = cryptoSign(null, tbsCertificate, privateKey);
+  const signature = cryptoSign(null, tbsCertificate, params.signingKey);
   const certDer = seq(tbsCertificate, signatureAlgorithm, bitString(signature));
 
   const certPem = `-----BEGIN CERTIFICATE-----\n${toPemBody(certDer.toString("base64"))}\n-----END CERTIFICATE-----\n`;
+  return { certPem, certDer };
+}
+
+/** Self-signed variant: issuer = subject, optional SAN extensions, plus the PKCS#8 key export. */
+function buildSelfSignedCert(
+  params: SelfSignedCertParams,
+  signatureAlgorithmOid: string,
+  subjectPublicKeyInfo: Buffer,
+  privateKey: KeyObject,
+): SelfSignedCertResult {
+  const extensions: Buffer[] = [];
+  if (params.sans && params.sans.length > 0) {
+    extensions.push(subjectAltName(params.sans, params.cn.trim() === ""));
+  }
+  const { certPem, certDer } = buildCertificate({
+    subjectCn: params.cn,
+    issuerCn: params.cn,
+    days: params.days,
+    subjectPublicKeyInfo,
+    signingKey: privateKey,
+    signatureAlgorithmOid,
+    extensions,
+  });
   // ML-DSA keys export as a seed-only PKCS#8 — the only form BoringSSL accepts.
   // The PEM export is byte-identical to wrapping the DER export by hand.
   const keyPem = privateKey.export({ type: "pkcs8", format: "pem" });
@@ -323,6 +355,344 @@ export function createSelfSignedMlDsa65Cert(
   params: Omit<SelfSignedCertParams, "algorithm">,
 ): SelfSignedCertResult {
   return createSelfSignedCert({ ...params, algorithm: "ml-dsa-65" });
+}
+
+// --- CSR (PKCS#10) ---------------------------------------------------------
+
+export interface CsrResult {
+  csrPem: string;
+  keyPem: string;
+  publicKeyPem: string;
+}
+
+/**
+ * PKCS#10 CertificationRequest (v1) for the requested algorithm: the subject
+ * is the CN only, the attributes [0] is empty (no extensionRequest is
+ * claimed), and the signature AlgorithmIdentifier carries no parameters.
+ * When `keyPem` is given the key pair is loaded instead of generated
+ * (same-key enrollment), and its type must match `algorithm` — a CSR signed
+ * by a different key than its embedded SPKI proves nothing.
+ */
+export function createCsr(params: {
+  cn: string;
+  algorithm: SelfSignedCertAlgorithm;
+  keyPem?: string;
+}): CsrResult {
+  // The registry keys are the union members, so an unknown algorithm is a type error.
+  const spec = ALGORITHMS[params.algorithm];
+  let publicKey: KeyObject;
+  let privateKey: KeyObject;
+  if (params.keyPem !== undefined) {
+    // Same-key CSR: reuse the given private key instead of generating one.
+    // `!== undefined` (not truthiness) so an empty string is an error, not a
+    // silent new key that would change the requested identity behind the
+    // caller's back.
+    try {
+      privateKey = createPrivateKey({ key: params.keyPem, format: "pem" });
+    } catch (error) {
+      throw new Error(`keyPem is not a parseable private key (${(error as Error).message})`);
+    }
+    const keyType = privateKey.asymmetricKeyType;
+    if (keyType !== params.algorithm) {
+      throw new Error(
+        `keyPem is a "${keyType ?? "unknown"}" key but algorithm is "${params.algorithm}": ` +
+          `a CSR must be signed by the very key it asks a certificate for`,
+      );
+    }
+    publicKey = createPublicKey(privateKey);
+  } else {
+    ({ publicKey, privateKey } = spec.generateKeyPair());
+  }
+  const subjectPublicKeyInfo = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+  const signatureAlgorithm = seq(oid(spec.oid));
+  const certificationRequestInfo = seq(
+    integer(Buffer.from([0])), // version v1
+    name(params.cn),
+    subjectPublicKeyInfo,
+    ctxConstructed(0, Buffer.alloc(0)), // attributes: empty
+  );
+  // Ed25519/ML-DSA sign with a null algorithm; the DER bytes of the
+  // certificationRequestInfo are signed verbatim.
+  const signature = cryptoSign(null, certificationRequestInfo, privateKey);
+  const csrDer = seq(certificationRequestInfo, signatureAlgorithm, bitString(signature));
+
+  const csrPem = `-----BEGIN CERTIFICATE REQUEST-----\n${toPemBody(csrDer.toString("base64"))}\n-----END CERTIFICATE REQUEST-----\n`;
+  const keyPem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" });
+  return { csrPem, keyPem, publicKeyPem };
+}
+
+// --- Minimal strict DER reader (parseCsr only) ------------------------------
+
+interface DerTlv {
+  tag: number;
+  /** Content octets, without the tag/length header. */
+  content: Buffer;
+  /** The complete TLV encoding, verbatim from the input. */
+  raw: Buffer;
+  /** Offset of the next TLV. */
+  next: number;
+}
+
+/**
+ * Reads one TLV at `offset`. Strict on purpose: truncation, indefinite
+ * lengths and non-minimal length encodings are rejected — a parser that
+ * accepts what the encoder would never emit cannot verify a signature over
+ * exact bytes.
+ */
+function readDerTlv(der: Buffer, offset: number): DerTlv {
+  if (offset + 2 > der.length) {
+    throw new Error("malformed DER: truncated element header");
+  }
+  const tag = der[offset] ?? 0;
+  const firstLength = der[offset + 1] ?? 0;
+  if (firstLength === 0x80) {
+    throw new Error("malformed DER: indefinite length is not allowed");
+  }
+  let headerLength = 2;
+  let length = firstLength;
+  if ((firstLength & 0x80) !== 0) {
+    const lengthBytes = firstLength & 0x7f;
+    if (lengthBytes > 4 || offset + 2 + lengthBytes > der.length) {
+      throw new Error("malformed DER: truncated or oversized length");
+    }
+    if (der[offset + 2] === 0) {
+      throw new Error("malformed DER: non-minimal length encoding");
+    }
+    length = 0;
+    for (let i = 0; i < lengthBytes; i++) {
+      length = length * 256 + (der[offset + 2 + i] ?? 0);
+    }
+    if (length < 0x80) {
+      throw new Error("malformed DER: non-minimal length encoding");
+    }
+    headerLength = 2 + lengthBytes;
+  }
+  const end = offset + headerLength + length;
+  if (end > der.length) {
+    throw new Error("malformed DER: truncated content");
+  }
+  return {
+    tag,
+    content: der.subarray(offset + headerLength, end),
+    raw: der.subarray(offset, end),
+    next: end,
+  };
+}
+
+const CSR_PEM_RE =
+  /^-----BEGIN CERTIFICATE REQUEST-----\s+([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE REQUEST-----\s*$/;
+
+/** Strict PEM → DER: exactly one CERTIFICATE REQUEST block whose base64 body round-trips. */
+function decodeCsrPem(csrPem: string): Buffer {
+  const body = CSR_PEM_RE.exec(csrPem)?.[1];
+  if (body === undefined) {
+    throw new Error("bad PEM armor: expected one '-----BEGIN CERTIFICATE REQUEST-----' block");
+  }
+  const base64 = body.replace(/\s+/g, "");
+  const der = Buffer.from(base64, "base64");
+  // Buffer.from ignores non-base64 octets silently; re-encoding catches any
+  // body that is not canonical base64 (misplaced padding, stray characters).
+  if (der.toString("base64") !== base64) {
+    throw new Error("bad PEM armor: the base64 body is not canonical");
+  }
+  return der;
+}
+
+/** The single CN of a subject Name; zero or several CN attributes are refused. */
+function subjectCnOf(subjectContent: Buffer): string {
+  const cnOid = oid(OID_COMMON_NAME);
+  const cns: string[] = [];
+  let rdnOffset = 0;
+  while (rdnOffset < subjectContent.length) {
+    const rdn = readDerTlv(subjectContent, rdnOffset);
+    if (rdn.tag !== 0x31) {
+      throw new Error("malformed CSR: subject Name element is not a SET");
+    }
+    let attributeOffset = 0;
+    while (attributeOffset < rdn.content.length) {
+      const attribute = readDerTlv(rdn.content, attributeOffset);
+      if (attribute.tag !== 0x30) {
+        throw new Error("malformed CSR: subject attribute is not a SEQUENCE");
+      }
+      const attributeOid = readDerTlv(attribute.content, 0);
+      if (attributeOid.tag !== 0x06) {
+        throw new Error("malformed CSR: subject attribute carries no OID");
+      }
+      const value = readDerTlv(attribute.content, attributeOid.next);
+      if (value.next !== attribute.content.length) {
+        throw new Error("malformed CSR: trailing data in a subject attribute");
+      }
+      // readDerTlv enforces minimal length encodings, so the raw TLV bytes
+      // are a canonical form and compare equal byte-for-byte.
+      if (attributeOid.raw.equals(cnOid)) {
+        // DirectoryString: only UTF8String and PrintableString are accepted here.
+        if (value.tag !== 0x0c && value.tag !== 0x13) {
+          throw new Error("malformed CSR: the CN value is not a UTF8String/PrintableString");
+        }
+        cns.push(value.content.toString("utf8"));
+      }
+      attributeOffset = attribute.next;
+    }
+    rdnOffset = rdn.next;
+  }
+  if (cns.length === 0) {
+    throw new Error("CSR subject carries no CN attribute");
+  }
+  if (cns.length > 1) {
+    throw new Error("CSR subject carries more than one CN attribute");
+  }
+  return cns[0] ?? "";
+}
+
+export interface ParsedCsr {
+  cn: string;
+  publicKeyPem: string;
+  keyType: string | null;
+  spkiDer: Buffer;
+}
+
+/**
+ * Parses a PKCS#10 CSR and verifies its proof of possession: the signature
+ * must verify over the EXACT raw DER bytes of the certificationRequestInfo
+ * against the embedded subjectPublicKeyInfo. Returns the CN, the SPKI (PEM
+ * and raw DER) and the key type. Throws on bad armor, malformed DER, wrong
+ * structure, a signature that does not verify, or a missing/duplicate CN.
+ */
+export function parseCsr(csrPem: string): ParsedCsr {
+  const der = decodeCsrPem(csrPem);
+
+  const request = readDerTlv(der, 0);
+  if (request.tag !== 0x30) {
+    throw new Error("malformed CSR: the outer element is not a SEQUENCE");
+  }
+  if (request.next !== der.length) {
+    throw new Error("malformed CSR: trailing bytes after the outer SEQUENCE");
+  }
+
+  const certificationRequestInfo = readDerTlv(request.content, 0);
+  if (certificationRequestInfo.tag !== 0x30) {
+    throw new Error("malformed CSR: certificationRequestInfo is not a SEQUENCE");
+  }
+  const signatureAlgorithm = readDerTlv(request.content, certificationRequestInfo.next);
+  if (signatureAlgorithm.tag !== 0x30 || readDerTlv(signatureAlgorithm.content, 0).tag !== 0x06) {
+    throw new Error("malformed CSR: signatureAlgorithm is not an AlgorithmIdentifier");
+  }
+  const signatureValue = readDerTlv(request.content, signatureAlgorithm.next);
+  if (signatureValue.tag !== 0x03) {
+    throw new Error("malformed CSR: signature is not a BIT STRING");
+  }
+  if (signatureValue.next !== request.content.length) {
+    throw new Error("malformed CSR: trailing elements after the signature");
+  }
+
+  const version = readDerTlv(certificationRequestInfo.content, 0);
+  if (version.tag !== 0x02 || version.content.length !== 1 || version.content[0] !== 0) {
+    throw new Error("malformed CSR: unsupported certificationRequestInfo version");
+  }
+  const subject = readDerTlv(certificationRequestInfo.content, version.next);
+  if (subject.tag !== 0x30) {
+    throw new Error("malformed CSR: subject is not a Name");
+  }
+  const subjectPublicKeyInfo = readDerTlv(certificationRequestInfo.content, subject.next);
+  if (subjectPublicKeyInfo.tag !== 0x30) {
+    throw new Error("malformed CSR: subjectPublicKeyInfo is not a SEQUENCE");
+  }
+  const attributes = readDerTlv(certificationRequestInfo.content, subjectPublicKeyInfo.next);
+  if (attributes.tag !== 0xa0) {
+    throw new Error("malformed CSR: attributes is not a [0] constructed element");
+  }
+  if (attributes.next !== certificationRequestInfo.content.length) {
+    throw new Error("malformed CSR: trailing elements in certificationRequestInfo");
+  }
+
+  // Proof of possession, over the exact CRI bytes — not a re-encoding.
+  const signatureContent = signatureValue.content;
+  if (signatureContent.length === 0 || signatureContent[0] !== 0) {
+    throw new Error("malformed CSR: the signature BIT STRING has unused bits");
+  }
+  let publicKey: KeyObject;
+  try {
+    publicKey = createPublicKey({ key: subjectPublicKeyInfo.raw, format: "der", type: "spki" });
+  } catch (error) {
+    throw new Error(
+      `malformed CSR: subjectPublicKeyInfo is not a parseable SPKI (${(error as Error).message})`,
+    );
+  }
+  if (!cryptoVerify(null, certificationRequestInfo.raw, publicKey, signatureContent.subarray(1))) {
+    throw new Error("CSR proof-of-possession signature does not verify");
+  }
+
+  return {
+    cn: subjectCnOf(subject.content),
+    publicKeyPem: publicKey.export({ type: "spki", format: "pem" }),
+    keyType: publicKey.asymmetricKeyType ?? null,
+    spkiDer: Buffer.from(subjectPublicKeyInfo.raw),
+  };
+}
+
+// --- Issued certificates ----------------------------------------------------
+
+export interface IssuedCertParams {
+  cn: string;
+  days: number;
+  subjectPublicKeyPem: string;
+  issuerCn: string;
+  issuerKeyPem: string;
+}
+
+export interface IssuedCertResult {
+  certPem: string;
+  certDer: Buffer;
+}
+
+/** Signature AlgorithmIdentifier OID per issuer key type — the issuer's algorithm signs. */
+const ISSUER_SIGNATURE_OIDS: Record<string, string> = {
+  ed25519: OID_ED25519,
+  "ml-dsa-65": OID_ML_DSA_65,
+};
+
+/**
+ * X.509 v3 certificate issued by `issuerCn` (holding `issuerKeyPem`) for the
+ * subject key `subjectPublicKeyPem`, with the CN as the only identity: no SAN
+ * extensions are emitted. The signature algorithm follows the ISSUER key type
+ * (ed25519 / ml-dsa-65; anything else is refused), so a mixed-algorithm pair
+ * — e.g. an ML-DSA-65 CA issuing an Ed25519 device certificate — is explicit
+ * rather than accidental.
+ */
+export function createIssuedCert(params: IssuedCertParams): IssuedCertResult {
+  let subjectPublicKey: KeyObject;
+  try {
+    subjectPublicKey = createPublicKey({ key: params.subjectPublicKeyPem, format: "pem" });
+  } catch (error) {
+    throw new Error(
+      `subjectPublicKeyPem is not a parseable public key (${(error as Error).message})`,
+    );
+  }
+  let issuerKey: KeyObject;
+  try {
+    issuerKey = createPrivateKey({ key: params.issuerKeyPem, format: "pem" });
+  } catch (error) {
+    throw new Error(`issuerKeyPem is not a parseable private key (${(error as Error).message})`);
+  }
+  const issuerKeyType = issuerKey.asymmetricKeyType ?? "unknown";
+  const signatureAlgorithmOid = ISSUER_SIGNATURE_OIDS[issuerKeyType];
+  if (signatureAlgorithmOid === undefined) {
+    throw new Error(
+      `issuerKeyPem is a "${issuerKeyType}" key: only ed25519 and ml-dsa-65 keys can issue certificates`,
+    );
+  }
+  const subjectPublicKeyInfo = Buffer.from(
+    subjectPublicKey.export({ type: "spki", format: "der" }),
+  );
+  return buildCertificate({
+    subjectCn: params.cn,
+    issuerCn: params.issuerCn,
+    days: params.days,
+    subjectPublicKeyInfo,
+    signingKey: issuerKey,
+    signatureAlgorithmOid,
+  });
 }
 
 /**

@@ -10,6 +10,12 @@ if [ -n "${BASE_URL:-}" ] && [ -z "${MUZZLE_EMBED_BASE_URL:-}" ]; then
   export MUZZLE_EMBED_BASE_URL="${BASE_URL}"
 fi
 
+# 0.10.10: the Hub embeds MUZZLE_EMBED_ENROLL_TOKEN instead of a client private
+# key by default (the binary enrolls its own keypair at first run); the legacy
+# MUZZLE_EMBED_CLIENT_CERT/KEY embed stays behind the server's
+# MUZZLE_EXCLAVE_LEGACY_EMBED. No change needed below: the --env="MUZZLE_EMBED_*"
+# wildcard already inlines the new variable.
+
 set -- "${BUN_BIN}" build --compile \
   --no-compile-autoload-dotenv \
   --no-compile-autoload-bunfig \

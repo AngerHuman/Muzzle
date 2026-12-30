@@ -25,8 +25,18 @@ Run it as root on the target Linux host (systemd with cgroup v2). The command
 comes **prefilled from the Console** (Exclaves → exclave → Sudo → _Host setup_):
 just the agent uid — the command is **secret-free**. Enable «Allow sudo» in the
 Console first if the switch is off: the installer mints its own single-use
-download token over the binary's embedded mTLS credentials, so no token ever
-appears in the command, a URL or a log line.
+download token over the binary's mTLS identity, so no token ever appears in the
+command, a URL or a log line.
+
+> **0.10.10 (T24b) — enrollment-era binaries:** default builds embed no client
+> private key, so the installer resolves the mTLS identity **read-only**:
+> embedded legacy credentials, or the identity the agent stored on its first
+> run (`~/.local/share/muzzle/<exclaveId>/identity-*.pem`, 0600 agent-owned).
+> Root never writes the agent's runtime dir — so on a fresh host, **start the
+> agent once first** (it enrolls and stores its identity), then run
+> `--sudo-gate`. Offline installs (`--execd-file` / `--grant-keys-file`) need no
+> identity at all. Legacy-embed builds (`MUZZLE_EXCLAVE_LEGACY_EMBED=1`) keep
+> the pre-0.10.10 one-command flow.
 
 ```bash
 sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
@@ -60,8 +70,9 @@ overwrites an existing `grant-keys.json` — that file is owned by rotation (see
 `keys set` below) and by the two-step key dance.
 
 The download token is minted **by the installer itself** over the exclave mTLS
-channel (one ephemeral `sudo.execdDownloadToken` op; the embedded certificate
-names the exclave — canonical flow: `docs/design/sudo-gate.md` §2.1). The Hub
+channel (one ephemeral `sudo.execdDownloadToken` op; the exclave's certificate
+— embedded legacy or enrolled since 0.10.10 — names the exclave; canonical
+flow: `docs/design/sudo-gate.md` §2.1). The Hub
 answers only for an active, non-revoked, gate-enabled exclave and binds the
 token to that exclave and target; no admin mint route exists. The Hub resolves
 the latest public `execd-v*` release of `AngerHuman/Muzzle` (override with
