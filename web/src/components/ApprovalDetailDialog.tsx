@@ -7,6 +7,11 @@ import {
   listSudoRequests,
 } from "../api";
 import {
+  isFailedMaterialization,
+  operationStatusLabel,
+  operationStatusTone,
+} from "../shared/operation-status";
+import {
   isOperationSnapshot,
   isSudoRequestRecord,
   type OperationSnapshot,
@@ -130,19 +135,6 @@ function detailRows(
   }
 }
 
-/** The status pill tone per operation status (matches the queue table). */
-const STATUS_TONE: Record<string, string> = {
-  pending: "warn",
-  waiting_human: "warn",
-  ready: "active",
-  consumed: "ok",
-  denied: "err",
-  failed: "err",
-  expired: "offline",
-  cancelled: "offline",
-  revoked: "revoked",
-};
-
 /**
  * The approval detail dialog (0.10.0 PR 4): the full sanitized details of one
  * operation, an optional decision note, and the Approve/Deny decision against
@@ -152,6 +144,11 @@ const STATUS_TONE: Record<string, string> = {
  * inline instead of retrying blindly. A 401 rides the shared
  * `UNAUTHORIZED_EVENT` redirect. React text rendering escapes every value —
  * no detail is ever injected as HTML.
+ *
+ * 0.10.7 T4: a `consumed` snapshot that carries an `errorCode` is a
+ * post-consume materialization failure — the status pill renders as an error
+ * labeled "failed" (never a clean "ok"), and the error code, the error
+ * message and the remediation hint are surfaced below.
  */
 export function ApprovalDetailDialog({
   operationId,
@@ -339,10 +336,10 @@ export function ApprovalDetailDialog({
             <MetaItem label="Kind">{snapshot.kind}</MetaItem>
             <MetaItem label="Status">
               <span
-                className={`status-pill status-pill--${STATUS_TONE[snapshot.status] ?? "offline"}`}
+                className={`status-pill status-pill--${operationStatusTone(snapshot.status, snapshot.errorCode)}`}
               >
                 <span className="status-dot" />
-                {snapshot.status}
+                {operationStatusLabel(snapshot.status, snapshot.errorCode)}
               </span>
             </MetaItem>
             {exclaveName !== undefined ? <MetaItem label="Exclave">{exclaveName}</MetaItem> : null}
@@ -361,6 +358,9 @@ export function ApprovalDetailDialog({
             {snapshot.errorCode !== undefined ? (
               <MetaItem label="Error">{snapshot.errorCode}</MetaItem>
             ) : null}
+            {snapshot.errorMessage !== undefined ? (
+              <MetaItem label="Error detail">{snapshot.errorMessage}</MetaItem>
+            ) : null}
           </div>
 
           {snapshot.status === "expired" ? (
@@ -368,6 +368,14 @@ export function ApprovalDetailDialog({
               This operation expired before the exclave claimed it — the claim window after approval
               is 60 s, and an unapproved request expires with its wait window. No grant or value was
               minted; ask the agent to send a fresh request.
+            </p>
+          ) : null}
+
+          {isFailedMaterialization(snapshot.status, snapshot.errorCode) ? (
+            <p className="field__hint">
+              This operation was consumed, but its materialization failed ({snapshot.errorCode}) —
+              the run never happened and no grant or value was minted. Ask the agent to send a fresh
+              request.
             </p>
           ) : null}
 

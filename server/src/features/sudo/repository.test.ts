@@ -68,19 +68,23 @@ function insertOperation(
     status?: OperationStatus;
     createdAt?: string;
     sessionId?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
   },
 ): void {
   const createdAt = row.createdAt ?? "2026-01-01T00:00:00.000Z";
   db.query(
     `INSERT INTO operations (id, exclave_id, session_id, kind, requires_approval, request_hash,
-       status, summary, details_json, created_at, updated_at, expires_at)
-     VALUES (?, ?, ?, ?, 0, 'hash', ?, 'summary', '{}', ?, ?, NULL)`,
+       status, summary, details_json, error_code, error_message, created_at, updated_at, expires_at)
+     VALUES (?, ?, ?, ?, 0, 'hash', ?, 'summary', '{}', ?, ?, ?, ?, NULL)`,
   ).run(
     row.id,
     row.exclaveId ?? EXCLAVE_A,
     row.sessionId ?? "sess-1",
     row.kind ?? "sudo.exec",
     row.status ?? "consumed",
+    row.errorCode ?? null,
+    row.errorMessage ?? null,
     createdAt,
     createdAt,
   );
@@ -118,6 +122,8 @@ function seedRequest(
     kind?: string;
     status?: OperationStatus;
     createdAt?: string;
+    errorCode?: string | null;
+    errorMessage?: string | null;
     execution?: Partial<NewSudoExecutionRow>;
   } = {},
 ): string {
@@ -127,6 +133,8 @@ function seedRequest(
     kind: seed.kind,
     status: seed.status,
     createdAt: seed.createdAt,
+    errorCode: seed.errorCode,
+    errorMessage: seed.errorMessage,
   });
   insertSudoExecution(db, executionRow(id, seed.execution));
   return id;
@@ -277,6 +285,18 @@ describe("operationStatusToLegacy", () => {
       expect(operationStatusToLegacy(operation) as string).toBe(legacy);
     }
   });
+
+  test("0.10.7 T4: a consumed row with an error code projects as expired, never approved", () => {
+    // A post-consume materialization failure: the run never happened.
+    expect(operationStatusToLegacy("consumed", "materialization_failed")).toBe("expired");
+    expect(operationStatusToLegacy("consumed", "some_other_error")).toBe("expired");
+    // A clean consumed row (no error stamp) still projects as approved.
+    expect(operationStatusToLegacy("consumed", null)).toBe("approved");
+    expect(operationStatusToLegacy("consumed")).toBe("approved");
+    // The error code only reclassifies `consumed`; other statuses are untouched.
+    expect(operationStatusToLegacy("ready", "materialization_failed")).toBe("approved");
+    expect(operationStatusToLegacy("failed", null)).toBe("expired");
+  });
 });
 
 // --- the join projection --------------------------------------------------------------------------------
@@ -334,6 +354,61 @@ describe("the operations ⋈ sudo_executions audit projection", () => {
     expect(ids("denied")).toEqual(["op_denied"]);
     expect(ids("expired")).toEqual(["op_expired", "op_failed"]);
     expect(ids("revoked")).toEqual(["op_cancelled", "op_revoked"]);
+  });
+
+  test("0.10.7 T4: a materialization-failed consumed row filters as expired, never approved", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_clean", { status: "consumed" });
+    seedRequest(db, "op_matfail", {
+      status: "consumed",
+      errorCode: "materialization_failed",
+      errorMessage: "signing key unavailable",
+    });
+
+    const ids = (status: string) =>
+      listSudoRequestRows(db, { status, limit: 50 })
+        .map((row) => row.id)
+        .sort();
+    // The filter stays consistent with the projection: the failed row is
+    // expired, the clean row approved — never the other way round.
+    expect(ids("approved")).toEqual(["op_clean"]);
+    expect(ids("expired")).toEqual(["op_matfail"]);
+  });
+
+  test("0.10.7 T4: the list and detail projections surface the materialization failure", () => {
+    const db = openDatabase(":memory:");
+    seedRequest(db, "op_clean", { status: "consumed" });
+    seedRequest(db, "op_matfail", {
+      status: "consumed",
+      errorCode: "materialization_failed",
+      errorMessage: "signing key unavailable",
+    });
+
+    const rows = listSudoRequestRows(db, { limit: 10 });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const cleanRow = byId.get("op_clean");
+    const failedRow = byId.get("op_matfail");
+    if (cleanRow === undefined || failedRow === undefined) throw new Error("row missing");
+
+    // A clean consumed row projects exactly as before (no regression).
+    const clean = toSudoRequestListItem(cleanRow);
+    expect(clean.status).toBe("approved");
+    expect(clean.errorCode).toBeUndefined();
+    expect(clean.errorMessage).toBeUndefined();
+
+    // The failed row projects as expired and exposes errorCode/errorMessage.
+    const failed = toSudoRequestListItem(failedRow);
+    expect(failed.status).toBe("expired");
+    expect(failed.errorCode).toBe("materialization_failed");
+    expect(failed.errorMessage).toBe("signing key unavailable");
+
+    // The detail read projects the same truth.
+    const detailRow = getSudoRequestJoinRow(db, "op_matfail");
+    if (detailRow === undefined) throw new Error("row missing");
+    const record = toSudoRequestRecord(detailRow);
+    expect(record.status).toBe("expired");
+    expect(record.errorCode).toBe("materialization_failed");
+    expect(record.errorMessage).toBe("signing key unavailable");
   });
 
   test("keyset pagination on (created_at, id) walks every row exactly once", () => {

@@ -120,7 +120,10 @@ export interface NewSudoExecutionRow {
  * reads serve (`GET /api/sudo/requests`). `operation_status` is the
  * operations lifecycle status; the wire status is the legacy sudo vocabulary
  * it maps onto (`operationStatusToLegacy` in `repository.ts`, mapping
- * documented there). `id`/`created_at` are the operations row's — the
+ * documented there). `error_code`/`error_message` are the operations row's
+ * failure stamp: a `consumed` row that carries one is a post-consume
+ * materialization failure and projects as `expired`, never `approved`
+ * (0.10.7 T4). `id`/`created_at` are the operations row's — the
  * operation id IS the request id on the wire.
  */
 export interface SudoRequestJoinRow {
@@ -128,6 +131,8 @@ export interface SudoRequestJoinRow {
   exclave_id: string;
   session_id: string | null;
   operation_status: OperationStatus;
+  error_code: string | null;
+  error_message: string | null;
   created_at: string;
   host_id: string;
   caller_uid: number;

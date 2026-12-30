@@ -50,7 +50,8 @@ const SUDO_EXECUTION_SELECT = `
  * execution context and telemetry from `sudo_executions`.
  */
 const SUDO_REQUEST_JOIN_SELECT = `
-  SELECT o.id, o.exclave_id, o.session_id, o.status AS operation_status, o.created_at,
+  SELECT o.id, o.exclave_id, o.session_id, o.status AS operation_status,
+         o.error_code, o.error_message, o.created_at,
          e.host_id, e.caller_uid, e.profile, e.command, e.exec_path, e.binary_sha256,
          e.args_json, e.cwd, e.reason, e.timeout_ms, e.jti, e.grant_expires_at,
          e.exit_code, e.signal, e.duration_ms, e.stdout_bytes, e.stderr_bytes,
@@ -306,7 +307,9 @@ export function revokeActiveSudoOperations(db: Database, exclaveId: string, now:
  * | operations status        | wire status |
  * |--------------------------|-------------|
  * | pending, waiting_human   | pending     |
- * | ready, consumed          | approved    |
+ * | ready                    | approved    |
+ * | consumed (no error_code) | approved    |
+ * | consumed + error_code    | expired     |
  * | denied                   | denied      |
  * | expired, failed          | expired     |
  * | revoked, cancelled       | revoked     |
@@ -315,15 +318,26 @@ export function revokeActiveSudoOperations(db: Database, exclaveId: string, now:
  * one claim away; `failed` reads as `expired` because the run never happened
  * (a pre-consume gate re-check or a materialization failure); `cancelled`
  * reads as `revoked` because the operation was withdrawn before use.
+ *
+ * 0.10.7 T4: a `consumed` row that carries an `error_code` is a post-consume
+ * materialization failure — the consume happened but the run never did, and
+ * no grant or value was minted — so it projects as `expired` (like
+ * `failed`), NEVER as `approved`. The status filter
+ * (`legacyStatusFilterSql`) splits `consumed` on `error_code IS NULL` so the
+ * filter answers exactly the rows this projection shows.
  */
-export function operationStatusToLegacy(status: OperationStatus): SudoRequestListItem["status"] {
+export function operationStatusToLegacy(
+  status: OperationStatus,
+  errorCode?: string | null,
+): SudoRequestListItem["status"] {
   switch (status) {
     case "pending":
     case "waiting_human":
       return "pending";
     case "ready":
-    case "consumed":
       return "approved";
+    case "consumed":
+      return errorCode !== undefined && errorCode !== null ? "expired" : "approved";
     case "denied":
       return "denied";
     case "expired":
@@ -343,6 +357,25 @@ const LEGACY_STATUS_TO_OPERATION_STATUSES: Record<string, readonly OperationStat
   expired: ["expired", "failed"],
   revoked: ["revoked", "cancelled"],
 };
+
+/**
+ * The SQL predicate of one legacy status filter. `consumed` sits in both the
+ * `approved` and the `expired` mapping (0.10.7 T4): a consumed row that
+ * carries an `error_code` is a post-consume materialization failure and
+ * projects as `expired`, never `approved` (see `operationStatusToLegacy`), so
+ * the two filters split `consumed` on `error_code IS NULL` — the filter must
+ * answer exactly the rows the projection shows.
+ */
+function legacyStatusFilterSql(legacy: string, statuses: readonly OperationStatus[]): string {
+  const list = statuses.map((status) => `'${status}'`).join(",");
+  if (legacy === "approved") {
+    return `(o.status IN (${list}) AND (o.status <> 'consumed' OR o.error_code IS NULL))`;
+  }
+  if (legacy === "expired") {
+    return `(o.status IN (${list}) OR (o.status = 'consumed' AND o.error_code IS NOT NULL))`;
+  }
+  return `o.status IN (${list})`;
+}
 
 /**
  * Audit history, newest first: optional exclave/status filters plus an opaque
@@ -366,7 +399,7 @@ export function listSudoRequestRows(
   if (query.status !== undefined) {
     const statuses = LEGACY_STATUS_TO_OPERATION_STATUSES[query.status];
     if (statuses !== undefined) {
-      clauses.push(`o.status IN (${statuses.map((s) => `'${s}'`).join(",")})`);
+      clauses.push(legacyStatusFilterSql(query.status, statuses));
     } else {
       // An unknown filter matches nothing rather than dropping the filter.
       clauses.push("1 = 0");
@@ -453,7 +486,11 @@ const ARGS_PREVIEW_CHARS = 200;
  * The admin-wire LIST projection of one audit row: the full argv is replaced
  * by `argsCount` + a bounded `argsPreview`, so a page of rows cannot carry
  * megabytes of exclave-supplied text. The status is the legacy wire vocabulary
- * the operation status maps onto (`operationStatusToLegacy`).
+ * the operation status maps onto (`operationStatusToLegacy`) — a `consumed`
+ * row that carries an `error_code` (a post-consume materialization failure,
+ * 0.10.7 T4) projects as `expired`, never `approved`, and surfaces its
+ * `errorCode`/`errorMessage` so the console can tell the failure apart from
+ * a clean consumption.
  */
 export function toSudoRequestListItem(row: SudoRequestJoinRow): SudoRequestListItem {
   const args = parseArgsJson(row.args_json);
@@ -473,7 +510,7 @@ export function toSudoRequestListItem(row: SudoRequestJoinRow): SudoRequestListI
       joined.length > ARGS_PREVIEW_CHARS ? `${joined.slice(0, ARGS_PREVIEW_CHARS)}…` : joined,
     cwd: row.cwd,
     reason: row.reason,
-    status: operationStatusToLegacy(row.operation_status),
+    status: operationStatusToLegacy(row.operation_status, row.error_code),
     timeoutMs: row.timeout_ms,
     jti: row.jti,
     grantExpiresAt: row.grant_expires_at,
@@ -486,6 +523,8 @@ export function toSudoRequestListItem(row: SudoRequestJoinRow): SudoRequestListI
     outputSha256: row.output_sha256,
     createdAt: row.created_at,
     reportedAt: row.reported_at,
+    ...(row.error_code !== null ? { errorCode: row.error_code } : {}),
+    ...(row.error_message !== null ? { errorMessage: row.error_message } : {}),
   };
 }
 

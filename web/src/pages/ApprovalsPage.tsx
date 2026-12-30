@@ -8,6 +8,11 @@ import type { Notify } from "../components/Toast";
 import { EmptyState, InlineError, PageHeader } from "../components/Ui";
 import { clipPreview } from "../format";
 import { useAdminLive } from "../shared/admin-live";
+import {
+  isFailedMaterialization,
+  operationStatusLabel,
+  operationStatusTone,
+} from "../shared/operation-status";
 import { type AdminOperationProjection, isAdminOperationProjection } from "../shared/types";
 
 /** The queue views; Pending is the default tab. */
@@ -19,19 +24,6 @@ const KIND_LABELS: Record<string, string> = {
   "secret.plain": "Secret plain",
   "secret.inject": "Secret inject",
   "secret.browser": "Secret browser",
-};
-
-/** The status pill tone per operation status. */
-const STATUS_TONE: Record<string, string> = {
-  pending: "warn",
-  waiting_human: "warn",
-  ready: "active",
-  consumed: "ok",
-  denied: "err",
-  failed: "err",
-  expired: "offline",
-  cancelled: "offline",
-  revoked: "revoked",
 };
 
 /** The live countdown to `expiresAt` as `m:ss`; past due reads "expired". */
@@ -72,8 +64,10 @@ function preferOperation(
  * Honesty rules: a failed first read replaces the table with the error; a
  * failed refresh keeps the last read under a banner; a decide that lost a
  * race (409) refreshes the queue and states the conflict inline; a 401 rides
- * the shared global redirect. Reads merge by newest `updatedAt` under a
- * monotonic sequence, so a slow earlier read or a stale pending snapshot can
+ * the shared global redirect. A `consumed` row that carries an `errorCode`
+ * is a post-consume materialization failure (0.10.7 T4) — it renders as an
+ * error labeled "failed", never as a clean "ok" consumption. Reads merge by
+ * newest `updatedAt` under a monotonic sequence, so a slow earlier read or a stale pending snapshot can
  * never overwrite fresher rows — including ones that arrived over the socket
  * mid-read — and a snapshot after a reconnect triggers a reconciling read.
  *
@@ -309,11 +303,20 @@ export function ApprovalsPage({ notify }: { notify: Notify }) {
         key: "status",
         header: "Status",
         render: (operation) => (
+          // 0.10.7 T4: a consumed row that carries an errorCode is a
+          // post-consume materialization failure — it renders as an error
+          // labeled "failed", never as a clean "ok" consumption. The tooltip
+          // names the error code so the queue row itself tells the truth.
           <span
-            className={`status-pill status-pill--${STATUS_TONE[operation.status] ?? "offline"}`}
+            className={`status-pill status-pill--${operationStatusTone(operation.status, operation.errorCode)}`}
+            title={
+              isFailedMaterialization(operation.status, operation.errorCode)
+                ? operation.errorCode
+                : undefined
+            }
           >
             <span className="status-dot" />
-            {operation.status}
+            {operationStatusLabel(operation.status, operation.errorCode)}
           </span>
         ),
       },

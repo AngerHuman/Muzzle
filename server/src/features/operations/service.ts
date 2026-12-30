@@ -239,9 +239,32 @@ function requireOperation(
  * `consumed` → `operation_already_consumed` (the one-shot guard, never a
  * re-mint or re-reveal), any other terminal status →
  * `operation_already_terminal` with the decision metadata.
+ *
+ * 0.10.7 T4: a `consumed` row that carries an `error_code` is a post-consume
+ * materialization failure — the consume happened but the run never did. The
+ * one-shot guard still answers (the wire code stays `operation_already_consumed`
+ * — the row WAS consumed, and the vault/browser ops mappers only translate
+ * the known codes), but the answer must not read as success: the message
+ * names the failure and the details carry `errorCode`/`errorMessage`, so the
+ * caller learns the materialization failed instead of "all went well".
  */
 function terminalReplayError(row: OperationRow): OperationsError {
   if (row.status === "consumed") {
+    if (row.error_code !== null) {
+      return new OperationsError(
+        "operation_already_consumed",
+        `Operation was already consumed, but its materialization failed (${row.error_code}): ${
+          row.error_message ?? "no detail recorded"
+        }. No grant or value was minted; request a fresh operation.`,
+        {
+          operationId: row.id,
+          status: row.status,
+          ...(row.consumed_at !== null ? { consumedAt: row.consumed_at } : {}),
+          errorCode: row.error_code,
+          ...(row.error_message !== null ? { errorMessage: row.error_message } : {}),
+        },
+      );
+    }
     return new OperationsError("operation_already_consumed", "Operation was already consumed.", {
       operationId: row.id,
       status: row.status,
