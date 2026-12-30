@@ -14,15 +14,24 @@
  *    (`0644 root:root`), then `fsync` the directory,
  * 5. release the lock.
  *
- * The lock is an `O_EXCL` lock file with the owner pid in it — Bun/Node expose
- * no `flock(2)`, and this is the same mutual-exclusion contract the plan asks
- * for: a second `--sudo-gate` waits instead of losing an update, a lock left by
- * a killed run is stolen only once its pid is gone (or it is older than
+ * The lock is a lock file with the owner pid in it — Bun/Node expose no
+ * `flock(2)`, and this is the same mutual-exclusion contract the plan asks
+ * for: a second `--sudo-gate` waits instead of losing an update, a lock left
+ * by a killed run is stolen only once its pid is gone (or it is older than
  * `LOCK_STALE_MS`), and nothing is ever written outside the lock.
+ *
+ * The lock is created ATOMICALLY (T5): the pid is written to a unique temp
+ * file first (`<lock>.<pid>.tmp`), then `linkSync` hard-links it into place.
+ * Hard-link creation is atomic and fails with `EEXIST` when the lock exists,
+ * so the pid is complete the instant the lock file appears — the old
+ * `openSync("wx")` + `writeSync` sequence left a window in which a concurrent
+ * reader saw an empty lock, read no live pid, judged it stale and stole a
+ * lock whose owner was alive.
  */
 
 import {
   closeSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -98,23 +107,44 @@ function pidAlive(pid: number): boolean {
  * path (the caller unlinks it). A lock whose pid is gone — or that is older
  * than `LOCK_STALE_MS` — is stolen, because a `sudo --sudo-gate` killed mid-run
  * must not wedge the next one.
+ *
+ * The pid is staged in a unique temp file and hard-linked into place: the
+ * link is the atomic, fail-if-exists creation, so a concurrent reader either
+ * sees no lock file at all or one whose pid is already complete — never the
+ * empty/partial file the old create-then-write sequence exposed.
  */
 function acquireLock(path: string, sleep: (ms: number) => void, now: () => number): string {
   const lockPath = `${path}.lock`;
   const deadline = now() + LOCK_WAIT_MS;
   for (;;) {
+    const temp = `${lockPath}.${process.pid}.tmp`;
+    let acquired = false;
     try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      writeSync(fd, `${process.pid}\n`);
-      closeSync(fd);
-      return lockPath;
+      const fd = openSync(temp, "w", 0o600);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      // Atomic creation: fails with EEXIST when the lock already exists.
+      linkSync(temp, lockPath);
+      acquired = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         throw new HostStateError(
           `cannot lock ${path}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+    } finally {
+      // The temp file is only the staging area; the lock is the hard link.
+      // Clean it up on every path — success, EEXIST, or a write failure.
+      try {
+        unlinkSync(temp);
+      } catch {
+        // Never created (the open failed) or already removed.
+      }
     }
+    if (acquired) return lockPath;
 
     let stale = false;
     try {

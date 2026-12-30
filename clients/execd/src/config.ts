@@ -1,10 +1,8 @@
-import { createHash, createPublicKey, type KeyObject } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
-import { GRANT_KEYS_VERSION } from "@muzzle/protocol/daemon-unit";
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { type HostState, validateHostState } from "@muzzle/protocol/host-state";
-import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
-import { SPKI_PIN_RE } from "@muzzle/protocol/wire-shapes";
+import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
+import { type ValidatedGrantKey, validateGrantKeysRecord } from "@muzzle/protocol/x509";
 
 /**
  * The two root-owned inputs of `muzzle-execd` and the compiled-in ceilings it
@@ -14,21 +12,23 @@ import { SPKI_PIN_RE } from "@muzzle/protocol/wire-shapes";
  *   the `allowedUids` / `allowedExclaves` allow lists. Its shape and validator
  *   live in `@muzzle/protocol/host-state` because the installer in
  *   `clients/basic` writes the very same file: writer and reader cannot drift.
- * - `grant-keys.json` (`loadGrantKeys`) — the pinned grant-signing public keys.
+ * - `grant-keys.json` (`loadGrantKeys`) — the pinned grant-signing public
+ *   keys. Its validator lives in `@muzzle/protocol/x509` for the same reason:
+ *   the `--sudo-gate` installer validates a candidate key set with the very
+ *   same function before writing the file.
  * - `EXECD_DEFAULTS` — every resource/time ceiling. There is no config file for
  *   them any more: the allow-all gate has no policy to parse, so the ceilings
  *   are compiled in and a host cannot be talked into widening them. Tests
  *   override them through `ExecdRuntimeConfig` literals.
- *
- * Both files are validated by hand — no schema library — because every
- * violation is a startup failure the operator must read in journald: each
- * error names the file and the field that broke the contract.
  *
  * Documented exception to the AGENTS.md validator rule (T15): these startup
  * loaders parse root-owned operator configuration files where every violation
  * is a startup failure that must name the file and the field in journald, so
  * the field checks stay handwritten next to the loader that reports them —
  * the error texts and their file/field locators cannot drift apart. The
+ * grant-keys field checks themselves live in the shared
+ * `@muzzle/protocol/x509` validator (same exception there); this module adds
+ * only the file rule and the `[muzzle-execd] <path>:` locator prefix. The
  * unknown-key policy below is enforced the same way: fail closed, loudly.
  *
  * The file rule (`readRootOwnedConfigFile`) is the one from the policy era: the
@@ -54,9 +54,6 @@ export class ExecdStartupError extends Error {
 export interface ConfigLoadOptions {
   enforcePermissions?: boolean;
 }
-
-/** `kid`: first 16 hex chars of `sha256(spkiDer)`, lowercase. */
-const KID_RE = /^[0-9a-f]{16}$/;
 
 // --- the compiled-in runtime ceilings -------------------------------------------------
 
@@ -186,34 +183,6 @@ function readConfigObject(path: string, options?: ConfigLoadOptions): Record<str
   return parsed as Record<string, unknown>;
 }
 
-/**
- * The `v` field must be the one format version the writer owns
- * (`GRANT_KEYS_VERSION` in @muzzle/protocol/daemon-unit, the same constant
- * `grantKeysJson` serializes) — reader and writer cannot drift.
- */
-function requireVersionOne(record: Record<string, unknown>, path: string): void {
-  if (record.v !== GRANT_KEYS_VERSION) {
-    throw new ExecdStartupError(`[muzzle-execd] ${path}: v must be ${GRANT_KEYS_VERSION}.`);
-  }
-}
-
-/**
- * One string field. `where` is the message locator — the file path plus the
- * field name for a flat file, or the indexed entry path for `grant-keys.json` —
- * so every error names where the value was expected.
- */
-function requireString(
-  value: unknown,
-  where: string,
-  requirement: string,
-  isValid: (value: string) => boolean,
-): string {
-  if (typeof value !== "string" || !isValid(value)) {
-    throw new ExecdStartupError(`[muzzle-execd] ${where} must be ${requirement}.`);
-  }
-  return value;
-}
-
 // --- the fail-closed unknown-key policy (T15) -------------------------------------------
 
 /** The only keys `host.json` may carry. */
@@ -223,10 +192,6 @@ const HOST_STATE_KEYS: ReadonlySet<string> = new Set([
   "allowedUids",
   "allowedExclaves",
 ]);
-/** The only keys `grant-keys.json` may carry at the top level. */
-const GRANT_KEYS_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set(["v", "keys"]);
-/** The only keys one `grant-keys.json` entry may carry. */
-const GRANT_KEY_ENTRY_KEYS: ReadonlySet<string> = new Set(["kid", "alg", "pubPem", "spkiSha256"]);
 
 /**
  * Fail-closed unknown-key policy (T15): a config file carrying a key this
@@ -271,18 +236,12 @@ export function loadHostState(path: string, options?: ConfigLoadOptions): HostSt
 
 // --- grant-keys.json -----------------------------------------------------------------
 
-/** One pinned grant-signing public key, derived from `grant-keys.json`. */
-export interface GrantPublicKey {
-  /** First 16 hex chars of `sha256(spkiDer)` — what exclave postures pin. */
-  kid: string;
-  alg: SudoGrantAlg;
-  /** SPKI PEM, kept verbatim so the operator can diff it against the Hub. */
-  pubPem: string;
-  /** Full 64-hex `sha256` of the SPKI DER. */
-  spkiSha256: string;
-  /** Parsed once at load: verification must not re-parse a PEM per `exec`. */
-  key: KeyObject;
-}
+/**
+ * One pinned grant-signing public key, derived from `grant-keys.json` — the
+ * shared shape lives in `@muzzle/protocol/x509` (`ValidatedGrantKey`), the
+ * same validator the `--sudo-gate` installer runs before writing the file.
+ */
+export type GrantPublicKey = ValidatedGrantKey;
 
 /** The loaded key set: one ordered array; the kid lookup is a linear `find`. */
 export interface GrantKeySet {
@@ -290,115 +249,27 @@ export interface GrantKeySet {
 }
 
 /**
- * Loads and validates `/etc/muzzle/grant-keys.json`. An empty `keys` array is
- * valid — the executor boots and refuses every grant (deny-all): rotation can
- * temporarily leave the host keyless, and that is a posture, not a
- * corruption. Each entry is checked three ways: the `kid` shape and the
- * `alg` membership up front, then — after importing the PEM — that the key's
- * actual algorithm and `sha256(spkiDer)` agree with the declared `alg`/`kid`,
- * so a copy-pasted PEM cannot silently pin the wrong identity. An entry may
- * also carry an optional `spkiSha256` pin (T15): when present it must be the
- * CANONICAL RFC 7469 pin of this key's SPKI digest (`sha256/` + the base64 of
- * exactly 32 bytes — 43 chars + one `=` pad, the shared `SPKI_PIN_RE` shape)
- * and must agree with the PEM, so a copy-pasted pin cannot silently pin the
- * wrong identity either. Unknown keys — at the top level or inside an
+ * Loads and validates `/etc/muzzle/grant-keys.json` with the SHARED
+ * `@muzzle/protocol/x509` validator, so the daemon that reads the file and
+ * the installer that writes it cannot drift apart. This module adds only the
+ * root-owned file rule (above) and the `[muzzle-execd] <path>:` locator
+ * prefix every startup failure carries into journald.
+ *
+ * An empty `keys` array is valid — the executor boots and refuses every grant
+ * (deny-all): rotation can temporarily leave the host keyless, and that is a
+ * posture, not a corruption. Each entry is checked three ways by the shared
+ * validator: the `kid` shape and the `alg` membership up front, then — after
+ * importing the PEM — that the key's actual algorithm and `sha256(spkiDer)`
+ * agree with the declared `alg`/`kid`, so a copy-pasted PEM cannot silently
+ * pin the wrong identity; an optional `spkiSha256` pin must be the canonical
+ * RFC 7469 pin of the same key. Unknown keys — at the top level or inside an
  * entry — fail startup closed (T15).
  */
 export function loadGrantKeys(path: string, options?: ConfigLoadOptions): GrantKeySet {
   const record = readConfigObject(path, options);
-  refuseUnknownKeys(record, GRANT_KEYS_TOP_LEVEL_KEYS, path, "the top level");
-  requireVersionOne(record, path);
-
-  const rawKeys = record.keys;
-  if (!Array.isArray(rawKeys)) {
-    throw new ExecdStartupError(`[muzzle-execd] ${path}: keys must be an array.`);
+  const validation = validateGrantKeysRecord(record);
+  if (!validation.ok) {
+    throw new ExecdStartupError(`[muzzle-execd] ${path}: ${validation.message}`);
   }
-
-  const keys: GrantPublicKey[] = [];
-  const seenKids = new Set<string>();
-  for (const [index, entry] of (rawKeys as unknown[]).entries()) {
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-      throw new ExecdStartupError(`[muzzle-execd] ${path}: keys[${index}] must be an object.`);
-    }
-    const key = entry as Record<string, unknown>;
-    const where = `keys[${index}]`;
-    refuseUnknownKeys(key, GRANT_KEY_ENTRY_KEYS, path, where);
-
-    const kid = requireString(key.kid, `${path}: ${where}.kid`, "16 lowercase hex chars", (value) =>
-      KID_RE.test(value),
-    );
-
-    const algValue = key.alg;
-    if (
-      typeof algValue !== "string" ||
-      !(SUDO_GRANT_ALGS as readonly string[]).includes(algValue)
-    ) {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path}: ${where}.alg must be one of: ${SUDO_GRANT_ALGS.join(", ")}.`,
-      );
-    }
-    const alg = algValue as SudoGrantAlg;
-
-    const pubPem = requireString(
-      key.pubPem,
-      `${path}: ${where}.pubPem`,
-      "a non-empty PEM public key",
-      (value) => value.length > 0,
-    );
-
-    let publicKey: KeyObject;
-    try {
-      publicKey = createPublicKey({ key: pubPem, format: "pem" });
-    } catch {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path}: ${where}.pubPem is not a parseable PEM public key.`,
-      );
-    }
-
-    const keyType = publicKey.asymmetricKeyType;
-    if (keyType !== alg) {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path}: ${where} declares alg "${alg}" but the PEM carries a ` +
-          `"${keyType ?? "unknown"}" key.`,
-      );
-    }
-
-    const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
-    const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
-    if (spkiSha256.slice(0, 16) !== kid) {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path}: ${where}.kid "${kid}" does not match the PEM ` +
-          `("${spkiSha256.slice(0, 16)}").`,
-      );
-    }
-    // The optional operator-supplied pin (T15): when present it must be the
-    // canonical RFC 7469 pin of THIS key's SPKI digest — shape-checked against
-    // the shared SPKI_PIN_RE, then cross-checked against the PEM — so a
-    // copy-pasted pin cannot silently pin the wrong identity (the same rule
-    // the kid check applies).
-    const declaredPin = key.spkiSha256;
-    if (declaredPin !== undefined) {
-      if (typeof declaredPin !== "string" || !SPKI_PIN_RE.test(declaredPin)) {
-        throw new ExecdStartupError(
-          `[muzzle-execd] ${path}: ${where}.spkiSha256 must be a canonical ` +
-            "sha256/<base64> pin of exactly 32 bytes (43 base64 chars + one '=' pad).",
-        );
-      }
-      const derivedPin = `sha256/${createHash("sha256").update(spkiDer).digest("base64")}`;
-      if (declaredPin !== derivedPin) {
-        throw new ExecdStartupError(
-          `[muzzle-execd] ${path}: ${where}.spkiSha256 "${declaredPin}" does not match the PEM ` +
-            `("${derivedPin}").`,
-        );
-      }
-    }
-    if (seenKids.has(kid)) {
-      throw new ExecdStartupError(`[muzzle-execd] ${path}: duplicate grant key kid "${kid}".`);
-    }
-    seenKids.add(kid);
-
-    keys.push({ kid, alg, pubPem, spkiSha256, key: publicKey });
-  }
-
-  return { keys };
+  return { keys: validation.keys };
 }

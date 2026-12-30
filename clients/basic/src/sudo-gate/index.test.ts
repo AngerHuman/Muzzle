@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -24,6 +24,7 @@ import {
   parseSudoGateArgs,
   redactToken,
   runSudoGate,
+  SUDO_GATE_ROOT_PATH,
   SUDO_GATE_USAGE,
 } from "./index";
 import type { SudoGatePaths } from "./paths";
@@ -118,6 +119,28 @@ function sha256(bytes: Uint8Array | string): string {
 const FAKE_EXECD_BYTES = new TextEncoder().encode("#!/bin/sh\necho execd\n");
 const FAKE_EXECD_SHA256 = sha256(FAKE_EXECD_BYTES);
 
+/**
+ * A REAL grant-signing public key for the fixtures — the installer validates
+ * a candidate key set with the same shared validator the daemon runs at
+ * startup (kid = sha256(spkiDer).slice(0, 16), alg must match the PEM), so a
+ * placeholder PEM would now be refused before anything is written. Test-only
+ * key, generated here, never a secret.
+ */
+const TEST_GRANT_KEY = (() => {
+  const { publicKey } = generateKeyPairSync("ed25519");
+  const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+  return {
+    kid: createHash("sha256").update(spkiDer).digest("hex").slice(0, 16),
+    alg: "ed25519",
+    pubPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+  };
+})();
+
+/** A valid grant-keys.json document carrying the test key. */
+function validGrantKeysJson(): string {
+  return JSON.stringify({ v: 1, keys: [TEST_GRANT_KEY] });
+}
+
 /** A fake `exec` that answers `--version`, systemctl and the group commands. */
 function fakeExec(
   options: { versions?: Record<string, string>; defaultVersion?: string; active?: boolean } = {},
@@ -176,12 +199,7 @@ function fakeFetch(
     }
     const keysBody = new TextEncoder().encode(
       JSON.stringify({
-        grantKeysJson:
-          options.grantKeysJson ??
-          JSON.stringify({
-            v: 1,
-            keys: [{ kid: "0123456789abcdef", alg: "ed25519", pubPem: "PEM" }],
-          }),
+        grantKeysJson: options.grantKeysJson ?? validGrantKeysJson(),
       }),
     );
     return {
@@ -840,55 +858,123 @@ describe("runSudoGate", () => {
     expect(afterSecond.allowedUids).toEqual([1001]);
   });
 
-  test("a running service is reloaded on a same-version reinstall or an in-range reuse", async () => {
-    // One shape, two runs: an active service, a unit that already matches what
-    // the installer writes, an installed 2.0.0. The first run forces a download
-    // (the installed version is out of range), the second reuses the installed
-    // binary; both change only host.json/keys, so a SIGHUP suffices, never a restart.
-    const run = async (range: string | null) => {
-      const { paths } = hostFixture();
-      const target = homeBinary(paths);
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, "binary-v2");
-      mkdirSync(dirname(paths.execdBinary), { recursive: true });
-      writeFileSync(paths.execdBinary, "old");
-      mkdirSync(dirname(paths.unit), { recursive: true });
-      writeFileSync(
-        paths.unit,
-        execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
-      );
-      const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
-      const mint = fakeMint();
+  test("a same-version download with DIFFERENT bytes is installed and restarts the daemon (T5)", async () => {
+    // The installed 2.0.0 is outside ^2.1.0, so the installer downloads; the
+    // artifact also reports 2.0.0. The version string alone would call this
+    // "unchanged" and never restart the daemon while the on-disk image
+    // changed under it — the SHA-256 byte comparison catches it.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old-bytes");
+    mkdirSync(dirname(paths.unit), { recursive: true });
+    writeFileSync(
+      paths.unit,
+      execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
+    );
+    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+    const lines: string[] = [];
 
-      const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
-        paths,
-        getuid: () => 0,
-        config: range === null ? CONFIG : { ...CONFIG, execdVersionAllowed: range },
-        binaryPath: target,
-        stat: rootOwnedStat(),
-        exec,
-        fetch: fakeFetch().fetch,
-        mintDownloadToken: mint.mintDownloadToken,
-        log: () => {},
-      });
-      return { code, argv: callsOf(exec).map((call) => call.join(" ")), mint, paths };
-    };
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
+      log: (line) => lines.push(line),
+    });
 
-    // Download path: the installed 2.0.0 is outside ^2.1.0, the artifact also
-    // reports 2.0.0 — same version, so a SIGHUP is enough.
-    const downloaded = await run("^2.1.0");
-    expect(downloaded.code).toBe(0);
-    expect(downloaded.argv).toContain("systemctl reload muzzle-execd");
-    expect(downloaded.argv).not.toContain("systemctl restart muzzle-execd");
+    expect(code).toBe(0);
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl restart muzzle-execd");
+    expect(argv).not.toContain("systemctl reload muzzle-execd");
+    expect(lines.join("\n")).toContain("— replaced 2.0.0 -> 2.0.0 (same version, different bytes)");
+    // The new bytes are on disk.
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(
+      new TextDecoder().decode(FAKE_EXECD_BYTES),
+    );
+  });
 
+  test("a same-version download with IDENTICAL bytes stays unchanged and only reloads (T5)", async () => {
+    // Same shape as the byte-change test, but the installed file already
+    // carries exactly the artifact bytes: the SHA-256 comparison says
+    // unchanged, so a SIGHUP (host.json + grant-keys.json re-read) suffices,
+    // never a restart.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, FAKE_EXECD_BYTES);
+    mkdirSync(dirname(paths.unit), { recursive: true });
+    writeFileSync(
+      paths.unit,
+      execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
+    );
+    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl reload muzzle-execd");
+    expect(argv).not.toContain("systemctl restart muzzle-execd");
+    expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0");
+    expect(lines.join("\n")).not.toContain("different bytes");
+  });
+
+  test("an in-range installed muzzle-execd is reused and only reloaded, never restarted", async () => {
     // Reuse path: the installed 2.0.0 satisfies "*", so no binary download at
-    // all — the mint ran only for the missing grant keys.
-    const reused = await run(null);
-    expect(reused.code).toBe(0);
-    expect(reused.mint.calls()).toBe(1);
-    expect(reused.argv).toContain("systemctl reload muzzle-execd");
-    expect(reused.argv).not.toContain("systemctl restart muzzle-execd");
-    expect(readFileSync(reused.paths.execdBinary, "utf8")).toBe("old");
+    // all — the mint ran only for the missing grant keys, and the service is
+    // reloaded (SIGHUP) because only host.json/keys changed.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old");
+    mkdirSync(dirname(paths.unit), { recursive: true });
+    writeFileSync(
+      paths.unit,
+      execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
+    );
+    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+    const mint = fakeMint();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      mintDownloadToken: mint.mintDownloadToken,
+      log: () => {},
+    });
+
+    expect(code).toBe(0);
+    expect(mint.calls()).toBe(1);
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl reload muzzle-execd");
+    expect(argv).not.toContain("systemctl restart muzzle-execd");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("old");
   });
 
   test("an upgrade restarts instead of reloading", async () => {
@@ -1178,6 +1264,9 @@ describe("re-running without a download", () => {
     mkdirSync(dirname(source), { recursive: true });
     writeFileSync(source, "execd-from-file\n");
     const lines: string[] = [];
+    const exec = fakeHostExec({
+      probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+    });
 
     const code = await runSudoGate(
       [
@@ -1194,9 +1283,7 @@ describe("re-running without a download", () => {
         config: CONFIG,
         binaryPath: target,
         stat: rootOwnedStat(),
-        exec: fakeHostExec({
-          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-        }),
+        exec,
         fetch: fakeFetch().fetch,
         exists: () => true,
         log: (line) => lines.push(line),
@@ -1205,8 +1292,12 @@ describe("re-running without a download", () => {
 
     expect(code).toBe(0);
     expect(readFileSync(paths.execdBinary, "utf8")).toBe("execd-from-file\n");
-    // The artifact went through the staging + version comparison path.
-    expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0");
+    // The artifact went through the staging + version + byte comparison path:
+    // same reported version, different bytes — installed, and the daemon is
+    // restarted so the running process picks up the new image (T5).
+    expect(lines.join("\n")).toContain("— replaced 2.0.0 -> 2.0.0 (same version, different bytes)");
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl restart muzzle-execd");
     // The opt-in is loud about what it skipped.
     expect(lines.join("\n")).toContain("WITHOUT a sha256 pin");
   });
@@ -1571,5 +1662,195 @@ describe("the posture probe", () => {
     );
     expect(summary).not.toContain("error —");
     expect(summary).not.toContain("as root");
+  });
+});
+
+describe("the root command PATH (T5)", () => {
+  test("system directories precede /usr/local, so a dropped binary cannot shadow them", () => {
+    // A binary planted in /usr/local/sbin must never be picked instead of the
+    // system /usr/sbin one for a root command.
+    expect(SUDO_GATE_ROOT_PATH).toBe(
+      "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin",
+    );
+    const entries = SUDO_GATE_ROOT_PATH.split(":");
+    expect(entries.indexOf("/usr/sbin")).toBeLessThan(entries.indexOf("/usr/local/sbin"));
+    expect(entries.indexOf("/usr/bin")).toBeLessThan(entries.indexOf("/usr/local/bin"));
+    expect(entries.indexOf("/sbin")).toBeLessThan(entries.indexOf("/usr/local/sbin"));
+    expect(entries.indexOf("/bin")).toBeLessThan(entries.indexOf("/usr/local/bin"));
+  });
+});
+
+describe("--grant-keys-file (T5: trusted source, validated before anything is written)", () => {
+  /**
+   * Runs the installer with `--grant-keys-file <source>` on a host whose
+   * execd is already installed and in range (so the run needs no download and
+   * the keys step is isolated). The `stat` seam reports a root-owned tree
+   * except for the keys source file, whose uid/mode the test controls.
+   */
+  const runWithKeysFile = async (
+    keysContent: string,
+    sourceFile: { uid: number; mode: number },
+  ) => {
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "installed-execd\n");
+    const source = join(paths.configDir, "grant-keys.source.json");
+    writeFileSync(source, keysContent);
+    const lines: string[] = [];
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--grant-keys-file", source],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: (path: string) => {
+          const isSource = path.endsWith("grant-keys.source.json");
+          const isBinary = path.endsWith("muzzle-mcp");
+          return {
+            isDirectory: () => !isSource && !isBinary,
+            isFile: () => isSource || isBinary,
+            uid: isSource ? sourceFile.uid : 0,
+            mode: isSource ? sourceFile.mode : 0o755,
+          };
+        },
+        exec: fakeExec({}),
+        log: (line) => lines.push(line),
+      },
+    );
+    return { code, lines, paths };
+  };
+
+  test("a grant-keys file in an agent-writable location is refused before anything is written", async () => {
+    // The file is owned by the agent uid and group-writable — exactly what
+    // the agent user could have planted; the directories stay root-owned.
+    const { code, lines, paths } = await runWithKeysFile(validGrantKeysJson(), {
+      uid: 1001,
+      mode: 0o664,
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain("is not a trustworthy source");
+    expect(summary).toContain("grant-keys.source.json");
+    expect(summary).toContain("is owned by uid 1001");
+    // The keys step runs before the binary/host-state steps: nothing landed.
+    expect(existsSync(paths.grantKeys)).toBe(false);
+    expect(existsSync(paths.hostState)).toBe(false);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("installed-execd\n");
+  });
+
+  test("a root-owned read-only grant-keys file is accepted and installed", async () => {
+    const { code, lines, paths } = await runWithKeysFile(validGrantKeysJson(), {
+      uid: 0,
+      mode: 0o444,
+    });
+
+    expect(code).toBe(0);
+    expect(lines.join("\n")).toContain("grant-keys.json — installed");
+    const installed = JSON.parse(readFileSync(paths.grantKeys, "utf8")) as {
+      keys: Array<{ kid: string }>;
+    };
+    expect(installed.keys.map((key) => key.kid)).toEqual([TEST_GRANT_KEY.kid]);
+  });
+
+  test("a malformed PEM is rejected before anything is written", async () => {
+    const content = JSON.stringify({
+      v: 1,
+      keys: [
+        {
+          kid: TEST_GRANT_KEY.kid,
+          alg: "ed25519",
+          pubPem: "-----BEGIN PUBLIC KEY-----\nnope\n-----END PUBLIC KEY-----\n",
+        },
+      ],
+    });
+    const { code, lines, paths } = await runWithKeysFile(content, { uid: 0, mode: 0o444 });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("refusing to install grant-keys.json");
+    expect(lines.join("\n")).toContain("pubPem is not a parseable PEM public key");
+    expect(existsSync(paths.grantKeys)).toBe(false);
+    expect(existsSync(paths.hostState)).toBe(false);
+  });
+
+  test("an unknown alg is rejected before anything is written", async () => {
+    const content = JSON.stringify({
+      v: 1,
+      keys: [{ kid: TEST_GRANT_KEY.kid, alg: "rsa", pubPem: TEST_GRANT_KEY.pubPem }],
+    });
+    const { code, lines, paths } = await runWithKeysFile(content, { uid: 0, mode: 0o444 });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("alg must be one of");
+    expect(existsSync(paths.grantKeys)).toBe(false);
+  });
+
+  test("a missing or blank kid is rejected before anything is written", async () => {
+    const missing = JSON.stringify({
+      v: 1,
+      keys: [{ alg: "ed25519", pubPem: TEST_GRANT_KEY.pubPem }],
+    });
+    const blank = JSON.stringify({
+      v: 1,
+      keys: [{ kid: "", alg: "ed25519", pubPem: TEST_GRANT_KEY.pubPem }],
+    });
+    for (const content of [missing, blank]) {
+      const { code, lines, paths } = await runWithKeysFile(content, { uid: 0, mode: 0o444 });
+      expect(code).toBe(1);
+      expect(lines.join("\n")).toContain("kid must be 16 lowercase hex chars");
+      expect(existsSync(paths.grantKeys)).toBe(false);
+    }
+  });
+
+  test("a kid that does not match the PEM is rejected before anything is written", async () => {
+    const content = JSON.stringify({
+      v: 1,
+      keys: [{ kid: "0123456789abcdef", alg: "ed25519", pubPem: TEST_GRANT_KEY.pubPem }],
+    });
+    const { code, lines, paths } = await runWithKeysFile(content, { uid: 0, mode: 0o444 });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("does not match the PEM");
+    expect(existsSync(paths.grantKeys)).toBe(false);
+  });
+
+  test("malformed keys served by the Hub are refused the same way", async () => {
+    // The fetch path validates with the same shared validator: a broken
+    // signing-keys response is refused in the terminal, not in journald.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "installed-execd\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeExec({}),
+      fetch: fakeFetch({
+        grantKeysJson: JSON.stringify({
+          v: 1,
+          keys: [{ kid: "0123456789abcdef", alg: "ed25519", pubPem: "PEM" }],
+        }),
+      }).fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain(
+      "refusing to install grant-keys.json from the Hub signing-keys response",
+    );
+    expect(existsSync(paths.grantKeys)).toBe(false);
+    expect(existsSync(paths.hostState)).toBe(false);
   });
 });

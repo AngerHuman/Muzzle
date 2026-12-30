@@ -8,6 +8,9 @@ import {
   randomBytes,
   X509Certificate,
 } from "node:crypto";
+import { GRANT_KEYS_VERSION } from "./daemon-unit";
+import { SUDO_GRANT_ALGS, type SudoGrantAlg } from "./sudo";
+import { SPKI_PIN_RE } from "./wire-shapes";
 
 /**
  * Minimal self-signed X.509 (v3) generation in pure TS — replaces the `openssl
@@ -465,3 +468,175 @@ export function pinsHashOfCerts(certPems: string[]): string {
  * it from TLSOptions — one shared intersection instead of a local copy per file.
  */
 export type BunTlsOptionsWithSigalgs = Bun.TLSOptions & { sigalgs?: string };
+
+// --- grant-keys.json validation (shared by the daemon loader and the installer) ---
+//
+// Like `host-state.ts` for `host.json`, the `grant-keys.json` contract is
+// validated in ONE place so the writer (the `--sudo-gate` installer in
+// clients/basic) and the reader (`muzzle-execd`'s startup loader in
+// clients/execd) cannot drift: a key set the installer accepts is exactly one
+// the daemon will load, and a malformed set is refused in the operator's
+// terminal before anything is written, instead of surfacing as a journald
+// startup failure after the next reload.
+//
+// It lives in this module rather than a pure protocol subpath because the
+// kid/alg cross-checks must parse the PEM and hash the SPKI DER (node:crypto)
+// — this is the module the runtime-purity rule already exempts for exactly
+// those SPKI helpers.
+//
+// Documented exception to the AGENTS.md validator rule (same reason as the
+// execd startup loaders, T15): root-owned operator configuration where every
+// violation must name the field in one readable line, so the field checks
+// stay handwritten next to the messages that report them.
+
+/** `kid`: first 16 hex chars of `sha256(spkiDer)`, lowercase. */
+export const GRANT_KEY_KID_RE = /^[0-9a-f]{16}$/;
+
+/** The only keys `grant-keys.json` may carry at the top level. */
+const GRANT_KEYS_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set(["v", "keys"]);
+
+/** The only keys one `grant-keys.json` entry may carry. */
+const GRANT_KEY_ENTRY_KEYS: ReadonlySet<string> = new Set(["kid", "alg", "pubPem", "spkiSha256"]);
+
+/** One validated grant-signing public key, derived from a `grant-keys.json` entry. */
+export interface ValidatedGrantKey {
+  /** First 16 hex chars of `sha256(spkiDer)` — what exclave postures pin. */
+  kid: string;
+  alg: SudoGrantAlg;
+  /** SPKI PEM, kept verbatim so the operator can diff it against the Hub. */
+  pubPem: string;
+  /** Full 64-hex `sha256` of the SPKI DER. */
+  spkiSha256: string;
+  /** Parsed once at validation: verification must not re-parse a PEM per `exec`. */
+  key: KeyObject;
+}
+
+/** The outcome of validating one candidate `grant-keys.json` content. */
+export type GrantKeysValidation =
+  | { ok: true; keys: ValidatedGrantKey[] }
+  | { ok: false; message: string };
+
+function invalidGrantKeys(message: string): GrantKeysValidation {
+  return { ok: false, message };
+}
+
+/**
+ * Validates one parsed `grant-keys.json` value — the same checks the daemon
+ * applies at startup, so the installer that writes the file and the loader
+ * that reads it agree on every field. Messages are locator-relative (no file
+ * name): each caller prefixes its own (the daemon names the file for
+ * journald; the installer names the source it refuses).
+ *
+ * Each entry is checked three ways: the `kid` shape and the `alg` membership
+ * up front, then — after importing the PEM — that the key's actual algorithm
+ * and `sha256(spkiDer)` agree with the declared `alg`/`kid`, so a copy-pasted
+ * PEM cannot silently pin the wrong identity. An entry may also carry an
+ * optional `spkiSha256` pin: when present it must be the CANONICAL RFC 7469
+ * pin of this key's SPKI digest (the shared `SPKI_PIN_RE` shape) and must
+ * agree with the PEM. Unknown keys — at the top level or inside an entry —
+ * are refused (fail closed). An empty `keys` array is valid: a keyless
+ * executor denies every grant (deny-all), which is a posture, not a
+ * corruption.
+ */
+export function validateGrantKeysRecord(value: unknown): GrantKeysValidation {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return invalidGrantKeys("must contain a JSON object.");
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!GRANT_KEYS_TOP_LEVEL_KEYS.has(key)) {
+      return invalidGrantKeys(`the top level carries an unknown key "${key}".`);
+    }
+  }
+  if (record.v !== GRANT_KEYS_VERSION) {
+    return invalidGrantKeys(`v must be ${GRANT_KEYS_VERSION}.`);
+  }
+  const rawKeys = record.keys;
+  if (!Array.isArray(rawKeys)) {
+    return invalidGrantKeys("keys must be an array.");
+  }
+
+  const keys: ValidatedGrantKey[] = [];
+  const seenKids = new Set<string>();
+  for (const [index, entry] of (rawKeys as unknown[]).entries()) {
+    const where = `keys[${index}]`;
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      return invalidGrantKeys(`${where} must be an object.`);
+    }
+    const candidate = entry as Record<string, unknown>;
+    for (const key of Object.keys(candidate)) {
+      if (!GRANT_KEY_ENTRY_KEYS.has(key)) {
+        return invalidGrantKeys(`${where} carries an unknown key "${key}".`);
+      }
+    }
+
+    const kid = candidate.kid;
+    if (typeof kid !== "string" || !GRANT_KEY_KID_RE.test(kid)) {
+      return invalidGrantKeys(`${where}.kid must be 16 lowercase hex chars.`);
+    }
+
+    const algValue = candidate.alg;
+    if (
+      typeof algValue !== "string" ||
+      !(SUDO_GRANT_ALGS as readonly string[]).includes(algValue)
+    ) {
+      return invalidGrantKeys(`${where}.alg must be one of: ${SUDO_GRANT_ALGS.join(", ")}.`);
+    }
+    const alg = algValue as SudoGrantAlg;
+
+    const pubPem = candidate.pubPem;
+    if (typeof pubPem !== "string" || pubPem.length === 0) {
+      return invalidGrantKeys(`${where}.pubPem must be a non-empty PEM public key.`);
+    }
+
+    let publicKey: KeyObject;
+    try {
+      publicKey = createPublicKey({ key: pubPem, format: "pem" });
+    } catch {
+      return invalidGrantKeys(`${where}.pubPem is not a parseable PEM public key.`);
+    }
+
+    const keyType = publicKey.asymmetricKeyType;
+    if (keyType !== alg) {
+      return invalidGrantKeys(
+        `${where} declares alg "${alg}" but the PEM carries a "${keyType ?? "unknown"}" key.`,
+      );
+    }
+
+    const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+    const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
+    if (spkiSha256.slice(0, 16) !== kid) {
+      return invalidGrantKeys(
+        `${where}.kid "${kid}" does not match the PEM ("${spkiSha256.slice(0, 16)}").`,
+      );
+    }
+    // The optional operator-supplied pin: when present it must be the
+    // canonical RFC 7469 pin of THIS key's SPKI digest — shape-checked against
+    // the shared SPKI_PIN_RE, then cross-checked against the PEM — so a
+    // copy-pasted pin cannot silently pin the wrong identity (the same rule
+    // the kid check applies).
+    const declaredPin = candidate.spkiSha256;
+    if (declaredPin !== undefined) {
+      if (typeof declaredPin !== "string" || !SPKI_PIN_RE.test(declaredPin)) {
+        return invalidGrantKeys(
+          `${where}.spkiSha256 must be a canonical sha256/<base64> pin of exactly 32 bytes ` +
+            "(43 base64 chars + one '=' pad).",
+        );
+      }
+      const derivedPin = `sha256/${createHash("sha256").update(spkiDer).digest("base64")}`;
+      if (declaredPin !== derivedPin) {
+        return invalidGrantKeys(
+          `${where}.spkiSha256 "${declaredPin}" does not match the PEM ("${derivedPin}").`,
+        );
+      }
+    }
+    if (seenKids.has(kid)) {
+      return invalidGrantKeys(`duplicate grant key kid "${kid}".`);
+    }
+    seenKids.add(kid);
+
+    keys.push({ kid, alg, pubPem, spkiSha256, key: publicKey });
+  }
+
+  return { ok: true, keys };
+}

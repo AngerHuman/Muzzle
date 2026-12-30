@@ -95,6 +95,16 @@ export interface StatusReport {
 }
 
 /**
+ * The `PATH` every root command of the executor tooling runs with
+ * (`status`, `keys set`, `uninstall`). System directories come FIRST: a
+ * binary dropped into `/usr/local/sbin` (or `/usr/local/bin`) must never
+ * shadow the system `/usr/sbin` / `/usr/bin` one for a root command, so the
+ * `/usr/local` entries come last, after `/sbin:/bin` (T5). Exported so the
+ * order is pinned by a test.
+ */
+export const EXECD_ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin";
+
+/**
  * The production command runner: no shell, fixed `PATH`, captured output.
  * Exported so `keys-set.ts` and `uninstall.ts` share this one implementation
  * instead of re-declaring it.
@@ -104,7 +114,7 @@ export const defaultExec: ExecFn = (argv) => {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" },
+    env: { PATH: EXECD_ROOT_PATH, LC_ALL: "C" },
   });
   return {
     status: proc.exitCode ?? 1,
