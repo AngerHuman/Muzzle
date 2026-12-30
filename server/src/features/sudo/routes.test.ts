@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExecdSignatureVerifyFn } from "@muzzle/node-kit/crypto";
 import type { ExclavePosture } from "@muzzle/protocol";
 import type { OperationStatus } from "@muzzle/protocol/operations";
 import { loadConfig, type ServerConfig } from "../../core/config";
@@ -19,7 +20,6 @@ import {
   WaiterHub,
 } from "../operations";
 import { ExecdDistribution, type ExecdDistributionDeps, type ReleaseFetchFn } from "./execd-dist";
-import type { ExecdSignatureVerifyFn } from "./execd-signing";
 import { registerSudoRoutes } from "./routes";
 import { ensureSudoSigningKeys } from "./signing";
 import type { SudoServiceDeps } from "./types";

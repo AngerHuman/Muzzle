@@ -570,10 +570,9 @@ for grant signatures and exclave certificates, and Bun/Node verify it natively
   SPKI PEM, plus the algorithm name, the `<asset>.sig` naming rule and the
   signature base64 shape). The module is runtime-pure (no `node:` imports), so
   the web console can import it; the `node:crypto` verify code itself lives in
-  a small documented copy on each verification side
-  (`server/src/features/sudo/execd-signing.ts` and
-  `clients/basic/src/sudo-gate/execd-signing.ts` — the same accepted
-  duplication pattern as `writeAtomicRootOwned`).
+  the node-capable `@muzzle/node-kit/crypto` subpath
+  (`verifyExecdReleaseSignature`) — one implementation shared by the Hub and
+  the installer since 0.10.13, both reading the pinned key above.
 
 ### Secret setup (operator)
 

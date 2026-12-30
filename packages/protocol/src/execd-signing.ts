@@ -2,11 +2,10 @@
  * The muzzle-execd release-signing trust anchor (0.10.8 T24a) — PURE
  * constants and naming rules only, so this subpath stays runtime-pure (no
  * `node:` imports, see scripts/check-boundaries.test.ts) and the web console
- * can import it. The Ed25519 verify code itself cannot live here: it needs
- * `node:crypto`, so a small documented copy lives on each verification side
- * (server/src/features/sudo/execd-signing.ts and
- * clients/basic/src/sudo-gate/execd-signing.ts — the same accepted
- * duplication pattern as writeAtomicRootOwned in clients/execd).
+ * can import it. The Ed25519 verify mechanics need `node:crypto`, so they
+ * live in the node-capable `@muzzle/node-kit/crypto` subpath
+ * (verifyExecdReleaseSignature) — one implementation shared by the Hub and
+ * the installer since 0.10.13 (DRY-13), both reading the trust anchor below.
  *
  * The scheme (docs/design/self-update.md §11): the release workflow signs
  * `sha256sums.txt` and each `muzzle-execd-<ver>-<platform>` binary with an

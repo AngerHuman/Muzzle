@@ -39,9 +39,9 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
+import { sha256File } from "@muzzle/node-kit/fs";
 import type { UpdateManifest } from "@muzzle/protocol/update";
 import { SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
-import { sha256File } from "./self-check";
 import { parseStagedMarker, type StagedMarker } from "./validate";
 
 /** The blob the running binary must say about itself (see `--self-check`). */

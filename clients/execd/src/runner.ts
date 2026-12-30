@@ -1,13 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import {
-  createReadStream,
-  existsSync,
-  lstatSync,
-  realpathSync,
-  type Stats,
-  statSync,
-} from "node:fs";
+import { existsSync, lstatSync, realpathSync, type Stats, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { sha256File as sha256FileShared } from "@muzzle/node-kit/fs";
 import {
   type ExecdExecResult,
   type ExecdPrepareResult,
@@ -125,20 +119,22 @@ async function readCapped(
   return { bytes: Buffer.concat(chunks), totalBytes, truncated };
 }
 
-/** Streams one file through sha256 and returns 64 lowercase hex chars. */
+/**
+ * Streams one file through sha256 and returns 64 lowercase hex chars. The
+ * digest itself is the shared @muzzle/node-kit primitive (DRY-11); the
+ * RunnerError wrapping stays here because it is part of the runner's error
+ * contract (an unreadable binary is an internal_error frame, not a raw fs
+ * exception).
+ */
 async function sha256File(path: string): Promise<string> {
-  const hash = createHash("sha256");
   try {
-    for await (const chunk of createReadStream(path)) {
-      hash.update(chunk);
-    }
+    return await sha256FileShared(path);
   } catch (error) {
     throw new RunnerError(
       "internal_error",
       `sha256 of ${path} failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return hash.digest("hex");
 }
 
 /**

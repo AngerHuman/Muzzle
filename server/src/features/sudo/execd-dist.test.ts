@@ -3,10 +3,10 @@ import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExecdSignatureVerifyFn } from "@muzzle/node-kit/crypto";
 import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
 import { ExecdDistribution, type ExecdDistributionDeps, type ReleaseFetchFn } from "./execd-dist";
-import type { ExecdSignatureVerifyFn } from "./execd-signing";
 
 const dirs: string[] = [];
 

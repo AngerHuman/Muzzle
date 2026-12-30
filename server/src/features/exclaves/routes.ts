@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { basename, join } from "node:path";
+import { sha256File } from "@muzzle/node-kit/fs";
 import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import type { ServerConfig } from "../../core/config";
 import { isSqliteConstraintError } from "../../core/db";
@@ -282,17 +281,6 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
       await deleteExclave(decodeParam(ctx.params.id), deps);
       return empty(204);
     }),
-  });
-}
-
-/** sha256 of a file, streamed: a compiled Bun binary is tens of MiB. */
-function sha256File(path: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(path);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex")));
-    stream.on("error", reject);
   });
 }
 

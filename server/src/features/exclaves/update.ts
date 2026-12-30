@@ -25,9 +25,9 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
-import { createReadStream, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join } from "node:path";
+import { sha256File } from "@muzzle/node-kit/fs";
 import type { ExclaveReleaseInfo, UpdateManifest } from "@muzzle/protocol/update";
 import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
@@ -67,17 +67,6 @@ export interface ExclaveUpdateDeps {
   presence?: PresenceSource;
   /** Broadcasts `exclave.updated`; injected so this feature never imports the hub. */
   announce?: (record: ExclaveRecord) => void;
-}
-
-/** sha256 of a file, streamed: a compiled Bun binary is tens of MiB. */
-function sha256File(path: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(path);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex")));
-    stream.on("error", reject);
-  });
 }
 
 function fileSize(path: string): number | null {

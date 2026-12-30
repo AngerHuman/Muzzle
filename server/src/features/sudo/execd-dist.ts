@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "@muzzle/node-kit/crypto";
 import type { ExecdLatestResponse } from "@muzzle/protocol/admin";
 import { parseSemVer } from "@muzzle/protocol/execd";
 import {
@@ -26,7 +27,6 @@ import {
   outboundFetch,
   verifyCachedSha256,
 } from "../../core/http/outbound";
-import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "./execd-signing";
 
 /**
  * Execd distribution: the Hub does NOT build `muzzle-execd` anymore. It resolves

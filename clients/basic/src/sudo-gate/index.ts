@@ -62,6 +62,8 @@ import {
   unlinkSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "@muzzle/node-kit/crypto";
+import { writeAtomicRootOwned } from "@muzzle/node-kit/fs";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
 import {
   compareSemVer,
@@ -78,8 +80,6 @@ import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { validateGrantKeysRecord } from "@muzzle/protocol/x509";
 import { resolveStoredIdentity } from "../channel/enroll";
 import { type Config, getConfig } from "../config";
-import { writeAtomicRootOwned } from "./atomic-write";
-import { type ExecdSignatureVerifyFn, verifyExecdReleaseSignature } from "./execd-signing";
 import { ensureHostState } from "./host-state";
 import { mintExecdDownloadTokenOverMtls } from "./mtls-mint";
 import {

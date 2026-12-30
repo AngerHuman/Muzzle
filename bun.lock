@@ -15,6 +15,7 @@
     "clients/basic": {
       "name": "@muzzle/exclave",
       "dependencies": {
+        "@muzzle/node-kit": "workspace:*",
         "@muzzle/protocol": "workspace:*",
         "@muzzle/tunnel": "workspace:*",
         "@muzzle/validator": "workspace:*",
@@ -24,6 +25,7 @@
     "clients/execd": {
       "name": "@muzzle/execd",
       "dependencies": {
+        "@muzzle/node-kit": "workspace:*",
         "@muzzle/protocol": "workspace:*",
         "@muzzle/validator": "workspace:*",
       },
@@ -43,6 +45,12 @@
         "@muzzle/validator": "workspace:*",
         "camoucat": "0.5.12",
         "playwright-core": "1.62.0",
+      },
+    },
+    "packages/node-kit": {
+      "name": "@muzzle/node-kit",
+      "dependencies": {
+        "@muzzle/protocol": "workspace:*",
       },
     },
     "packages/protocol": {
@@ -76,6 +84,7 @@
     "server": {
       "name": "@muzzle/server",
       "dependencies": {
+        "@muzzle/node-kit": "workspace:*",
         "@muzzle/protocol": "workspace:*",
         "@muzzle/tunnel": "workspace:*",
         "@muzzle/validator": "workspace:*",
@@ -144,6 +153,8 @@
     "@muzzle/execd": ["@muzzle/execd@workspace:clients/execd"],
 
     "@muzzle/navigator": ["@muzzle/navigator@workspace:navigator"],
+
+    "@muzzle/node-kit": ["@muzzle/node-kit@workspace:packages/node-kit"],
 
     "@muzzle/protocol": ["@muzzle/protocol@workspace:packages/protocol"],
 

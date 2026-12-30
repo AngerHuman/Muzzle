@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@muzzle/node-kit": "workspace:*",
     "@muzzle/protocol": "workspace:*",
     "@muzzle/tunnel": "workspace:*",
     "@muzzle/validator": "workspace:*",

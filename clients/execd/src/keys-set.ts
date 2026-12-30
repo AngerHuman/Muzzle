@@ -24,17 +24,7 @@
  * instead of pretending the host is healthy.
  */
 
-import {
-  chmodSync,
-  chownSync,
-  closeSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  renameSync,
-  writeSync,
-} from "node:fs";
-import { dirname } from "node:path";
+import { writeAtomicRootOwned } from "@muzzle/node-kit/fs";
 import { grantKeysJson } from "@muzzle/protocol/daemon-unit";
 import { loadGrantKeys } from "./config";
 import { defaultExec, type ExecFn } from "./status";
@@ -53,50 +43,6 @@ export interface KeysSetDeps {
   err?: (line: string) => void;
   /** `false` only for tests running as a non-root user (see `config.ts`). */
   enforcePermissions?: boolean;
-}
-
-/**
- * Writes `bytes` to `path` atomically as `0644 root:root`, fsyncing both.
- *
- * Deliberately a LOCAL copy (SSOT F18 remainder): the repo boundary contract
- * (scripts/check-boundaries.test.ts) keeps every `@muzzle/protocol` subpath
- * runtime-pure — no `node:` imports, so the web console can import any of
- * them — and the two client packages must not link each other (the root
- * executor never links the agent). No legal single owner exists without a new
- * package, so the executor keeps this copy; `clients/basic/src/sudo-gate/
- * atomic-write.ts` holds the agent-side one. Any durability fix must land in
- * both.
- */
-export function writeAtomicRootOwned(path: string, bytes: string, mode = 0o644): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o755 });
-  const temp = `${path}.tmp-${process.pid}`;
-  const fd = openSync(temp, "w", mode);
-  try {
-    writeSync(fd, bytes);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  chmodSync(temp, mode);
-  try {
-    // We run as root, so the owner is already root; the explicit chown keeps
-    // the file root-owned even under an odd umask or a copied-in file.
-    chownSync(temp, 0, 0);
-  } catch {
-    // Non-root tests cannot chown; the file is still written as the test user.
-  }
-  renameSync(temp, path);
-  // Durability: the rename is only metadata until the directory is synced.
-  try {
-    const dirFd = openSync(dirname(path), "r");
-    try {
-      fsyncSync(dirFd);
-    } finally {
-      closeSync(dirFd);
-    }
-  } catch {
-    // Directory fsync is best-effort (some filesystems refuse a read-only fd).
-  }
 }
 
 /**
@@ -135,7 +81,7 @@ export function runKeysSet(options: KeysSetOptions, deps: KeysSetDeps = {}): num
   );
 
   try {
-    writeAtomicRootOwned(options.targetPath, body, 0o644);
+    writeAtomicRootOwned(options.targetPath, body, { mode: 0o644 });
   } catch (error) {
     err(
       `muzzle-execd keys set: cannot write ${options.targetPath} — ` +
