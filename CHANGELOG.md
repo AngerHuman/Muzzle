@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [0.10.4](https://github.com/AngerHuman/Muzzle/compare/v0.10.3...v0.10.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **client:** bound id-less MCP calls and harden protocol edges ([3f41ede](https://github.com/AngerHuman/Muzzle/commit/3f41ede57b5a6a82c9920dea21aafd14f5c15c7d))
+* **client:** confine browser_download_save to safe download root ([1f93418](https://github.com/AngerHuman/Muzzle/commit/1f934186fded6154df43c59f8949a5157ca6bf9b))
+* **navigator:** close reveal and fill-origin trust-boundary siblings ([13cc4ec](https://github.com/AngerHuman/Muzzle/commit/13cc4ecd26b712d7a8085af7dfaaa81739c13485))
+* **navigator:** move injected-password lifecycle out of page main world ([ca560a0](https://github.com/AngerHuman/Muzzle/commit/ca560a0a71d883ee4563c5ce6fc951b2e6ad0dbc))
+* **security:** 0.10.4 audit wave A (T26a/T9a/T1/T19a/T12a/T8) ([4b5c8df](https://github.com/AngerHuman/Muzzle/commit/4b5c8dff0c9fff1f77cade426cdd7101a21f608c))
+* **security:** address review follow-ups on jti decorator order and prerelease comparison ([20b9689](https://github.com/AngerHuman/Muzzle/commit/20b9689e40b6a016a736f13cefb5ce9f8a3bfe94))
+* **security:** close targeted local secret, execd and ops vulnerabilities ([1b4474c](https://github.com/AngerHuman/Muzzle/commit/1b4474c513ad266dfe3d51b1a483ac44b82a5177))
+
 ## [0.10.3](https://github.com/AngerHuman/Muzzle/compare/v0.10.2...v0.10.3) (2026-12-29)
 
 
