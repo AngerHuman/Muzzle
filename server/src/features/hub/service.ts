@@ -100,6 +100,15 @@ export class Hub implements PresenceSource, AdminNotifications {
     this.lifecycle.evictExclave(exclaveId);
   }
 
+  /**
+   * Conflict displace (T3): full supersede semantics for the live slot —
+   * used by the ports adapter when the kernel already promised READY to a
+   * newcomer that the domain initially read as a conflict.
+   */
+  supersedeExclave(exclaveId: string): void {
+    this.lifecycle.supersedeExclave(exclaveId);
+  }
+
   /** Build completed: announce the new row to every admin channel. */
   exclaveCreated(record: ExclaveRecord): void {
     this.adminBus.broadcast({ type: "exclave.created", exclave: record });

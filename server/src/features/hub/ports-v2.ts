@@ -75,6 +75,7 @@ import { isRecord } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
+  getExclaveRow,
   promoteNextCertFingerprint,
   recordConflict,
   resolveExclaveByCertFingerprint,
@@ -312,16 +313,17 @@ class TunnelExclaveConnection implements ExclaveConnection {
   }
 
   /**
-   * F05: claims an op whose Hub deadline just fired. Returns true exactly
-   * when the op was still unanswered (its timing entry present) — the
-   * single-threaded check-and-claim makes the deadline callback and a
-   * concurrent handler response mutually exclusive, so exactly one answer
-   * per op ever leaves. The caller then sends the op_timeout frame and calls
+   * F05: claims an op that is still unanswered. Returns true exactly when
+   * the op's timing entry is present — the single-threaded check-and-claim
+   * makes the deadline callback, a handler crash answer and a concurrent
+   * handler response mutually exclusive, so exactly one answer per op ever
+   * leaves. The caller then sends its one frame (op_timeout for the
+   * deadline, server_error for a crash — T3) and, for the deadline, calls
    * {@link muteLateOp} so the handler's late frame is dropped in
    * {@link send}. Returns false when the op already settled (answered or
-   * aborted) — the deadline callback then sends nothing.
+   * aborted) — the caller then sends nothing.
    */
-  claimOpForTimeout(opId: number): boolean {
+  claimOpAnswer(opId: number): boolean {
     if (!this.opStartedAt.has(opId)) return false;
     this.opStartedAt.delete(opId);
     return true;
@@ -888,6 +890,13 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     },
 
     async onAttest(exclaveId: ExclaveId, attest, tunnel: Tunnel) {
+      // T3: revoked_at is re-checked mid-handshake — a revocation that
+      // landed after resolvePeer must refuse the attest instead of staging
+      // state for a revoked exclave.
+      const row = getExclaveRow(db, exclaveId);
+      if (row === undefined || row.revoked_at !== null) {
+        return { ok: false as const, code: 4403, reason: "revoked" };
+      }
       // F01: every DB mutation below is STAGED in per-tunnel memory and
       // committed only in `onAdmitted` after `hub.admit()` accepts — the
       // kernel's READY write succeeded and the domain admitted the session.
@@ -1013,8 +1022,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
    *   early never sees the deadline fire.
    *
    * `onHandlerCrash` maps a handler that threw before answering to the
-   * path's own crash outcome (the ephemeral path also answers a
-   * server_error frame — its peer is blocked on the one answer).
+   * path's own crash outcome; both paths answer the crash with one
+   * structured server_error frame when no answer already went out (T3) —
+   * a crashed op is never a silent hang.
    */
   async function runOpUnderDeadline(
     connection: TunnelExclaveConnection,
@@ -1040,7 +1050,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     const timer = setTimeout(() => {
       // Claim first: an op that already settled (answered or aborted) is
       // not claimable and gets no second answer.
-      if (!connection.claimOpForTimeout(op.opId)) return;
+      if (!connection.claimOpAnswer(op.opId)) return;
       // The one structured answer. Sent BEFORE the mute so this frame
       // itself is not dropped by the late-frame guard in `send`, and
       // BEFORE the abort so no synchronous abort listener can race a
@@ -1115,9 +1125,20 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         hub.heartbeat(connection);
 
         const outcome = await runOpUnderDeadline(connection, op, payload, () => {
-          // The handler crashed before any response went out: consume the
-          // timing entry the result/error responses would have consumed.
-          connection.noteOpAbort(op.opId);
+          // T3: a handler that crashed before answering still owes the peer
+          // one structured server_error answer — but only when no answer
+          // already went out (the timing entry is consumed by the
+          // result/error branches of send and by the deadline claim).
+          if (connection.claimOpAnswer(op.opId)) {
+            connection.send({
+              type: "err",
+              opId: op.opId,
+              code: "server_error",
+              message: "Internal server error.",
+            });
+          } else {
+            connection.noteOpAbort(op.opId);
+          }
           return { status: "err", errorCode: "server_error" };
         });
         // T20: an ok that overflowed the frame budget was answered with a
@@ -1227,24 +1248,37 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // exclave-id-only lookups (`opsPort.onEventAck`).
       tunnelsByExclave.set(exclaveId, tunnel);
       appContext.run(connection.identity.ctx, () => {
+        // T3: revoked_at is re-checked at the commit point — a revocation
+        // that landed mid-handshake (after resolvePeer/onAttest) must not
+        // install a slot or commit staged state.
+        const row = getExclaveRow(db, exclaveId);
+        if (row === undefined || row.revoked_at !== null) {
+          discardStaged(tunnel);
+          connection.close("revoked");
+          return;
+        }
         let decision = hub.admit(connection);
         if (decision.type === "conflict") {
           // slotPolicy called the live slot stale, but the domain still reads
           // it as fresh (a boundary race). The hub server already promised
-          // READY on this tunnel, so displace the old session and admit.
-          hub.evictExclave(exclaveId);
+          // READY on this tunnel, so displace the old session with full
+          // supersede semantics (T3: NOT the hard-delete evict, which skips
+          // the session-row close and would leave a zombie row behind) and
+          // admit.
+          hub.supersedeExclave(exclaveId);
           decision = hub.admit(connection);
         }
-        if (decision.type === "conflict") {
-          // F01: the domain refused admission even after eviction. The
+        if (decision.type !== "accept") {
+          // T3: the domain refused admission even after the displace. The
           // kernel already sent READY, but the domain never accepted the
-          // session — discard the staged handshake mutations instead of
-          // committing them.
+          // session — discard the staged handshake mutations and close the
+          // zombie READY tunnel; commitStaged runs ONLY on accept.
           console.warn(
-            `[muzzle-server] session conflict after eviction:` +
-              ` exclave ${exclaveId} could not be admitted`,
+            `[muzzle-server] session admission refused after READY:` +
+              ` exclave ${exclaveId} could not be admitted (${decision.type})`,
           );
           discardStaged(tunnel);
+          connection.close("error");
           return;
         }
         // F01: the domain accepted the session — this is the transaction's

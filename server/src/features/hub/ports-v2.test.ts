@@ -1447,16 +1447,47 @@ describe("opsPort deadline enforcement (F05)", () => {
     };
   }
 
-  test("onOp: a handler that throws SYNCHRONOUSLY maps to the crash outcome (pre-F05 contract)", async () => {
+  test("onOp: a handler that throws SYNCHRONOUSLY answers server_error (T3 crash frame)", async () => {
     const rig = makeRig({}, { ops: syncThrower() });
     const tunnel = admittedTunnel(rig, "ex_1");
     await rig.ports.opsPort.onOp("ex_1", tunnel, {
       ...makeOp(28, "secrets.list", {}),
       deadlineMs: 5_000,
     });
-    // The crash records a server_error outcome and sends no frame.
-    expect(tunnel.sent).toHaveLength(0);
+    // T3: the crash records a server_error outcome AND answers the peer
+    // with one structured server_error frame — never a silent hang.
+    const errors = tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ opId: 28, code: "server_error" });
     expect(opLogRows(rig.db)[0]).toMatchObject({ status: "err", error_code: "server_error" });
+  });
+
+  test("onOp: a handler that answered before crashing gets no second frame (T3)", async () => {
+    const answeredThenThrew: ExclaveOpsHandler = {
+      describe: () => ({
+        capabilities: ["secrets.list"],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: async (conn, payload) => {
+        conn.send({ type: "ok", opId: payload.opId, result: { handled: true } });
+        throw new Error("boom after answering");
+      },
+    };
+    const rig = makeRig({}, { ops: answeredThenThrew });
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(30, "secrets.list", {}),
+      deadlineMs: 5_000,
+    });
+    // Exactly one answer per op: the ok went out, the crash adds nothing.
+    expect(tunnel.results()).toHaveLength(1);
+    expect(tunnel.sent.filter((m) => m.type === MESSAGE_TYPE.ERROR)).toHaveLength(0);
   });
 
   test("ephemeral: a synchronous handler throw still answers a server_error frame", async () => {
@@ -2139,5 +2170,130 @@ describe("op audit recorder", () => {
     expect(rows[1]).toMatchObject({ op_id: null, error_code: "server_shutdown" });
     // Both rows were broadcast while the bus was still open.
     expect(channel.ofType("logs.entry")).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T3 admission atomicity: accept reports failure, commitStaged only on
+// success, revoked_at re-checked mid-handshake, zombie READY tunnel closed
+// ---------------------------------------------------------------------------
+
+describe("T3 admission atomicity", () => {
+  /** HELLO + ATTEST against one tunnel; returns the minted session id. */
+  async function handshake(rig: Rig, tunnel: FakeTunnel, exclaveId = "ex_1"): Promise<string> {
+    const hello = await rig.ports.authPort.onHello(exclaveId, makeHello(), tunnel);
+    if (!hello.ok) throw new Error("welcome expected");
+    const attest = await rig.ports.authPort.onAttest(
+      exclaveId,
+      {
+        ...makeAttest([FP_A]),
+        posture: { os: "test" },
+      },
+      tunnel,
+    );
+    if (!attest.ok) throw new Error("ready expected");
+    return hello.welcome.sessionId;
+  }
+
+  function sessionCount(db: Database): number {
+    const row = db.query("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
+    return row.n;
+  }
+
+  test("a failed admission commits no staged state and closes the tunnel", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    const sessionId = await handshake(rig, tunnel);
+    // Sanity: the attest STAGED a posture but committed nothing yet.
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBeNull();
+
+    // Force the session-row insert to fail: a row with the minted id exists.
+    rig.db
+      .query(
+        `INSERT INTO sessions (id, exclave_id, connected_at, last_heartbeat_at)
+         VALUES (?, 'ex_1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(sessionId);
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+
+    // The domain refused (the row insert threw): the staged posture was
+    // discarded, not committed, and the zombie READY tunnel was closed.
+    expect(tunnel.state).toBe("closed");
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBeNull();
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBeNull();
+    // No session row beyond the pre-existing blocker, and no live slot.
+    expect(sessionCount(rig.db)).toBe(1);
+    expect(rig.hub.getPresence("ex_1").connected).toBe(false);
+  });
+
+  test("a revocation between HELLO and ATTEST refuses the attest (T3)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    const hello = await rig.ports.authPort.onHello("ex_1", makeHello(), tunnel);
+    if (!hello.ok) throw new Error("welcome expected");
+
+    rig.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = 'ex_1'")
+      .run(new Date().toISOString());
+
+    const attest = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]), tunnel);
+    expect(attest.ok).toBe(false);
+    if (attest.ok) return;
+    expect(attest.code).toBe(4403);
+    expect(attest.reason).toBe("revoked");
+  });
+
+  test("onAdmitted re-checks revoked_at and closes without committing (T3)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    await handshake(rig, tunnel);
+    // The revocation lands after the attest staged its mutations.
+    rig.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = 'ex_1'")
+      .run(new Date().toISOString());
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+
+    expect(tunnel.state).toBe("closed");
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBeNull();
+    expect(sessionCount(rig.db)).toBe(0);
+    expect(rig.hub.getPresence("ex_1").connected).toBe(false);
+  });
+
+  test("a conflict displace supersedes the old session row instead of hard-evicting (T3)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    // First connection admitted and holding a fresh slot.
+    const first = new FakeTunnel();
+    await handshake(rig, first);
+    rig.ports.notifyPort.onAdmitted?.("ex_1", first, makeReady(), makePeer());
+    expect(rig.hub.getPresence("ex_1").connected).toBe(true);
+    const firstSessionId = getExclaveRow(rig.db, "ex_1") !== undefined ? sessionCount(rig.db) : 0;
+    expect(firstSessionId).toBe(1);
+
+    // Second connection for the same exclave while the first is fresh: the
+    // domain reads a conflict; the adapter displaces with supersede
+    // semantics and admits the newcomer.
+    const second = new FakeTunnel();
+    await handshake(rig, second);
+    rig.ports.notifyPort.onAdmitted?.("ex_1", second, makeReady(), makePeer());
+
+    // The newcomer was admitted; the old tunnel was closed as superseded.
+    expect(rig.hub.getPresence("ex_1").connected).toBe(true);
+    expect(first.state).toBe("closed");
+    // The old session row was CLOSED (superseded), not left open as the
+    // hard-delete evict path would leave it.
+    const open = rig.db
+      .query("SELECT COUNT(*) AS n FROM sessions WHERE disconnected_at IS NULL")
+      .get() as { n: number };
+    expect(open.n).toBe(1);
+    const reasons = rig.db
+      .query("SELECT close_reason FROM sessions WHERE disconnected_at IS NOT NULL")
+      .all() as Array<{ close_reason: string }>;
+    expect(reasons.map((r) => r.close_reason)).toContain("superseded");
   });
 });

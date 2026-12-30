@@ -36,9 +36,12 @@ export interface ExclaveConnection extends OpsPeer {
 
 /**
  * Newcomer arbitration result; the ADAPTER turns "conflict" into close `4409`
- * (a protocol error, never a session close reason).
+ * (a protocol error, never a session close reason). "error" (T3) means the
+ * domain failed to install the session (e.g. the row insert threw): the
+ * newcomer was NOT admitted and the adapter must not commit any staged
+ * handshake state for it.
  */
-export type AdmitDecision = { type: "accept" } | { type: "conflict" };
+export type AdmitDecision = { type: "accept" } | { type: "conflict" } | { type: "error" };
 
 /** The hub routes op messages to this handler; it never closes sockets. The handler only sees the OpsPeer slice (identity + send). */
 export type ExclaveOpsHandler = CoreExclaveOpsHandler<OpsPeer>;

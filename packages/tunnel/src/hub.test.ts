@@ -452,6 +452,51 @@ describe("createHubServer", () => {
     expect(hub.listenerCloseCalls).toBe(1);
   });
 
+  test("1c. a stalled resolvePeer is bounded and closes the socket (T3)", async () => {
+    const hub = createTestHub({
+      auth: {
+        // Never settles: the bound must fire and reject the socket.
+        resolvePeer: () => new Promise(() => {}),
+      },
+      server: { resolvePeerTimeoutMs: 50 },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.counters.onHello).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.admissionFailedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("1d. a resolvePeer that settles after its bound cannot admit (T3)", async () => {
+    let finish!: (value: { ok: true; exclaveId: string }) => void;
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: () =>
+          new Promise<{ ok: true; exclaveId: string }>((resolve) => {
+            finish = resolve;
+          }),
+      },
+      server: { resolvePeerTimeoutMs: 50 },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    // The late resolution must not create a tunnel or revive the dead socket.
+    finish({ ok: true, exclaveId: "exclave-1" });
+    await sleep(20);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.counters.onHello).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
   test("1b. resolvePeer reject sends a BYE with its code", async () => {
     let captured: ((accepted: AcceptedSocket) => void) | null = null;
     const listener: HubListener = {

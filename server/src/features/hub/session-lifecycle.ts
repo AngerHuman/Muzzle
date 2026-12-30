@@ -53,8 +53,10 @@ export class SessionLifecycle {
 
     if (live) this.supersede(live);
 
-    this.accept(conn, now);
-    return { type: "accept" };
+    // T3: accept() reports its own failure — the newcomer must not be told
+    // "accept" (and have staged handshake state committed for it) when the
+    // session row could not be installed.
+    return this.accept(conn, now) ? { type: "accept" } : { type: "error" };
   }
 
   /** The socket is gone: free the slot and close the session row. */
@@ -84,6 +86,11 @@ export class SessionLifecycle {
    * Hard delete: kick the live socket without broadcasting a `revoked` record
    * (the row is about to be gone, not revoked). The later `closed()` finds
    * no exclave row and stays silent — `exclaveDeleted` is the announcement.
+   *
+   * Deliberately NOT reused for conflict displacement (T3): this path skips
+   * the session-row close and the disconnect broadcast on purpose, because
+   * the row itself is being deleted. A conflict displace goes through
+   * {@link supersedeExclave} instead.
    */
   evictExclave(exclaveId: string): void {
     const connection = this.slots.get(exclaveId);
@@ -120,10 +127,12 @@ export class SessionLifecycle {
 
   /**
    * Creates the session row and installs the slot. The v2 WELCOME is sent by
-   * the tunnel kernel in `onHello` (ports-v2.ts), not here. A failure after
-   * the row exists closes the row and fails the connection closed.
+   * the tunnel kernel in `onHello` (ports-v2.ts), not here. Returns false
+   * when the row could not be installed — every partial mutation is rolled
+   * back (T3) so a failed admission leaves no slot, no row and no staged
+   * state behind.
    */
-  private accept(conn: ExclaveConnection, now: number): void {
+  private accept(conn: ExclaveConnection, now: number): boolean {
     const { exclaveId, remoteAddr, userAgent } = conn.identity;
     let sessionId: string | undefined;
     try {
@@ -153,9 +162,14 @@ export class SessionLifecycle {
           session: toSessionRecord(session),
         });
       }
+      return true;
     } catch {
+      // T3: roll back everything accept() installed before failing — the
+      // newcomer must not hold a slot (or an open row) it never earned.
+      if (this.slots.slotHolder(conn)) this.slots.delete(exclaveId);
       if (sessionId) closeSession(this.db, sessionId, "error");
       conn.close("error");
+      return false;
     }
   }
 
@@ -194,5 +208,21 @@ export class SessionLifecycle {
     connection.close("superseded");
     this.finishDisconnection(connection.identity.exclaveId, connection.sessionId, "superseded");
     this.onSessionEnd?.(connection.identity.exclaveId, connection.sessionId, "superseded");
+  }
+
+  /**
+   * Conflict displace by exclave id (T3): the kernel's slot policy chose
+   * evict-old but the domain still read the live slot as fresh (a boundary
+   * race) — the newcomer already got its READY, so the old slot is displaced
+   * with full supersede semantics: session row closed, disconnect broadcast,
+   * session-end notification. This is NOT {@link evictExclave} — the
+   * hard-delete path skips the row close and the broadcast on purpose, and
+   * using it here left a zombie open session row behind the displaced
+   * connection.
+   */
+  supersedeExclave(exclaveId: string): void {
+    const connection = this.slots.get(exclaveId);
+    if (!connection) return;
+    this.supersede(connection);
   }
 }

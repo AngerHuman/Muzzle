@@ -68,7 +68,9 @@ export interface AcceptedSocket {
 
 /** Transport listener port (Bun.listen adapter lands in Step 5). */
 export interface HubListener {
-  listen(onAccepted: (accepted: AcceptedSocket) => void): Promise<{ close(): Promise<void> }>;
+  listen(
+    onAccepted: (accepted: AcceptedSocket) => void | Promise<void>,
+  ): Promise<{ close(): Promise<void> }>;
 }
 
 /**
@@ -189,6 +191,12 @@ export interface HubNotifyPort {
 export interface HubServerOptions extends TunnelTimingOptions {
   /** Host-owned handshake deadline: the kernel has no protocol-phase knowledge. */
   handshakeTimeoutMs?: number;
+  /**
+   * Bound on `auth.resolvePeer` (T3): a stalled identity resolution must
+   * not hold an accepted socket open forever. Default: the handshake
+   * timeout. The socket is rejected (BYE + FIN) when the bound fires.
+   */
+  resolvePeerTimeoutMs?: number;
   listener: HubListener;
   auth: HubAuthPort;
   ops: HubOpsPort;
@@ -318,6 +326,10 @@ export function createHubServer(options: HubServerOptions): HubServer {
   const slotPolicy = options.slotPolicy ?? "evict-old";
   const rejectRetryAfterMs = options.rejectRetryAfterMs ?? DEFAULT_REJECT_RETRY_AFTER_MS;
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+  // T3: one bound per pre-admission phase — resolvePeer gets its own
+  // deadline (it runs before any tunnel exists, so the handshake timer
+  // cannot cover it), and the handshake timer takes over from there.
+  const resolvePeerTimeoutMs = options.resolvePeerTimeoutMs ?? handshakeTimeoutMs;
   const ephemeralOps = options.ephemeralOps ?? [];
 
   let binding: { close(): Promise<void> } | null = null;
@@ -408,11 +420,30 @@ export function createHubServer(options: HubServerOptions): HubServer {
     let resolved:
       | { ok: true; exclaveId: ExclaveId | null }
       | { ok: false; code: TunnelCloseCode; reason: string };
+    // T3: resolvePeer is bounded — a port that never settles must not hold
+    // the accepted socket open forever. The late resolution of a timed-out
+    // call is harmless: its promise handlers are already detached.
+    let resolveTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      resolved = await auth.resolvePeer(peer);
-    } catch {
-      rejectSocket(socket, 1011, "identity resolution failed");
+      resolved = await new Promise<typeof resolved>((resolve, reject) => {
+        resolveTimer = setTimeout(
+          () => reject(new Error("identity resolution timeout")),
+          resolvePeerTimeoutMs,
+        );
+        resolveTimer.unref?.();
+        auth.resolvePeer(peer).then(resolve, reject);
+      });
+    } catch (error) {
+      rejectSocket(
+        socket,
+        1011,
+        error instanceof Error && error.message === "identity resolution timeout"
+          ? "identity resolution timeout"
+          : "identity resolution failed",
+      );
       return;
+    } finally {
+      if (resolveTimer !== undefined) clearTimeout(resolveTimer);
     }
     if (!resolved.ok) {
       rejectSocket(socket, resolved.code, resolved.reason);
@@ -446,7 +477,15 @@ export function createHubServer(options: HubServerOptions): HubServer {
       return;
     }
     connections.add(handle.tunnel);
-    void serve(handle.tunnel, peer, exclaveId);
+    // T3: a serve() defect must not surface as an unhandled rejection —
+    // close the tunnel hard; cleanup fires the notify ports exactly once.
+    void serve(handle.tunnel, peer, exclaveId).catch(() => {
+      try {
+        handle.tunnel.close(1011, "serve failure", { hard: true });
+      } catch {
+        // The tunnel is already gone.
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -765,17 +804,22 @@ export function createHubServer(options: HubServerOptions): HubServer {
               // The handshake deadline no longer applies (the op may outlive
               // it); the kernel's dead window stays the backstop.
               clearTimeout(handshakeTimer);
-              void Promise.resolve()
-                .then(() => onEphemeralOp(exclaveId, tunnel, msg))
-                .catch(() => {
-                  tunnel.close(1011, "port failure", { hard: true });
-                })
-                .finally(() => {
-                  // One op, one answer, then a clean close (a dead tunnel needs no second close).
-                  if (tunnel.state === "open") {
-                    tunnel.close(1000, "ephemeral op complete");
-                  }
-                });
+              // T3: the read loop waits for the ephemeral op's ANSWER before
+              // it breaks — breaking first let the loop (and the connection's
+              // phase bookkeeping) run ahead of the one answer the peer is
+              // blocked on. One op per connection: frames behind it are
+              // never read, exactly as before.
+              try {
+                await onEphemeralOp(exclaveId, tunnel, msg);
+              } catch {
+                tunnel.close(1011, "port failure", { hard: true });
+                break readLoop;
+              }
+              // One op, one answer, then a clean close (a dead tunnel needs
+              // no second close).
+              if (tunnel.state === "open") {
+                tunnel.close(1000, "ephemeral op complete");
+              }
               break readLoop;
             }
             // Ready/draining only: any other op before admission is a phase
