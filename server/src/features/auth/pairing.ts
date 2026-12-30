@@ -1,4 +1,4 @@
-import { pruneWindow, recentInWindow, retryAfterSeconds } from "../../core/ratelimit";
+import { DEFAULT_RATE_LIMIT_CONFIGS, pruneWindow, RateLimiterRegistry } from "../../core/ratelimit";
 
 export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const PAIRING_TTL_SECONDS = PAIRING_TTL_MS / 1000;
@@ -26,13 +26,12 @@ function randomPairingCode(): string {
 
 /**
  * Guess budgets for `consume`/`redeem`. Unlike a 32-byte token, a 6-digit code
- * has only 10^6 values, so a bad guess must be budgeted: per-IP sliding window
- * plus a global block after a burst of failures from anywhere. These budgets
- * are deliberately separate from the admin credential budget in `service.ts`
- * — spraying codes must not lock the operator out of `/api/auth/pair`.
+ * has only 10^6 values, so a bad guess must be budgeted: a per-IP sliding
+ * window (the shared `auth_pairing` rate-limit domain, 0.10.5 RC-1) plus a
+ * global block after a burst of failures from anywhere. The per-IP budget
+ * lives in its own bounded domain — spraying codes must not lock the operator
+ * out of `/api/auth/pair`, the admin API or the mTLS exclave channel.
  */
-const MAX_FAILURES_PER_IP = 5;
-const FAILURE_WINDOW_MS = 60_000;
 const MAX_GLOBAL_FAILURES = 25;
 const GLOBAL_BLOCK_MS = 60_000;
 
@@ -48,13 +47,19 @@ const GLOBAL_BLOCK_MS = 60_000;
  */
 export class PairingCodes {
   private readonly codes = new Map<string, number>();
-  private readonly failuresByIp = new Map<string, number[]>();
   /** Global failures as timestamps in the same sliding window (never a bare counter). */
   private globalFailures: number[] = [];
   private blockedUntil = 0;
 
   /** Called with the code on every successful consume (the banner uses it to rotate at once). */
   onConsume: ((code: string) => void) | undefined;
+
+  constructor(
+    /** The shared registry; direct constructions (tests) get a private one. */
+    private readonly rateLimits: RateLimiterRegistry = new RateLimiterRegistry(
+      DEFAULT_RATE_LIMIT_CONFIGS,
+    ),
+  ) {}
 
   issue(now = Date.now()): { code: string; expiresIn: number } {
     this.prune(now);
@@ -85,15 +90,11 @@ export class PairingCodes {
       return Math.max(1, Math.ceil((this.blockedUntil - now) / 1000));
     }
 
-    const attempts = this.recentFailures(ip, now);
-    if (attempts.length < MAX_FAILURES_PER_IP) return undefined;
-    const oldest = attempts[0] ?? now;
-    return retryAfterSeconds(oldest, FAILURE_WINDOW_MS, now);
+    return this.rateLimits.retryAfter("auth_pairing", ip, now);
   }
 
   recordFailure(ip: string, now = Date.now()): void {
-    const attempts = this.recentFailures(ip, now);
-    this.failuresByIp.set(ip, [...attempts, now]);
+    this.rateLimits.recordFailure("auth_pairing", ip, now);
 
     this.globalFailures = [...this.recentGlobalFailures(now), now];
     if (this.globalFailures.length >= MAX_GLOBAL_FAILURES) {
@@ -110,7 +111,7 @@ export class PairingCodes {
    * hand an ongoing brute-force a fresh 25-guess budget mid-window.
    */
   clearFailures(ip: string): void {
-    this.failuresByIp.delete(ip);
+    this.rateLimits.clearFailures("auth_pairing", ip);
   }
 
   /** Deletes the code whether or not it is still valid: one attempt per code. */
@@ -127,23 +128,12 @@ export class PairingCodes {
   }
 
   private recentGlobalFailures(now: number): number[] {
-    return pruneWindow(this.globalFailures, now, FAILURE_WINDOW_MS);
-  }
-
-  private recentFailures(ip: string, now: number): number[] {
-    return recentInWindow(this.failuresByIp, ip, now, FAILURE_WINDOW_MS);
+    return pruneWindow(this.globalFailures, now, GLOBAL_BLOCK_MS);
   }
 
   private prune(now: number): void {
     for (const [code, expiresAt] of this.codes) {
       if (expiresAt <= now) this.codes.delete(code);
-    }
-    // Dead IPs (one-off failures from a rotating address) must not pile up
-    // in memory until restart: drop entries whose whole window has expired.
-    for (const [ip, attempts] of this.failuresByIp) {
-      if (attempts.every((timestamp) => now - timestamp >= FAILURE_WINDOW_MS)) {
-        this.failuresByIp.delete(ip);
-      }
     }
     this.globalFailures = this.recentGlobalFailures(now);
   }

@@ -317,12 +317,14 @@ describe("resolvePeer", () => {
     const decision = await rig.ports.authPort.resolvePeer(peer);
     expect(decision).toEqual({ ok: false, code: 4401, reason: "invalid_certificate" });
 
-    // recordFailure feeds the same per-IP budget as the HTTP path: after the
-    // full window of failures the rate limiter shuts the IP out.
+    // recordFailure feeds the DEDICATED exclave_mtls_auth domain (0.10.5
+    // RC-1): after the full window of failures the mTLS budget shuts the IP
+    // out — while the HTTP admin budget of the same IP stays untouched.
     for (let attempt = 0; attempt < 7; attempt += 1) {
       await rig.ports.authPort.resolvePeer(peer);
     }
-    expect(rig.auth.rateLimit("10.1.2.3")).not.toBeUndefined();
+    expect(rig.auth.rateLimit("10.1.2.3", "exclave_mtls_auth")).not.toBeUndefined();
+    expect(rig.auth.rateLimit("10.1.2.3", "admin_api_auth")).toBeUndefined();
   });
 
   test("revoked certificate: 4403 and no last_seen_at stamp", async () => {

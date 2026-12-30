@@ -130,16 +130,27 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       // The host presents the token its own mTLS mint produced; the keys are
       // public and the token is re-checked against the live gate state. Admin still works.
       const bearer = readBearerToken(req);
-      if (bearer === null || !deps.execdDist.validateDownloadToken(bearer)) {
-        await requireAdmin(req, deps.auth, ctx.ip);
+      if (bearer !== null && deps.execdDist.validateDownloadToken(bearer)) {
+        return signingKeysResponse(deps);
       }
-      const { signer } = deps.sudo;
-      const body: SudoSigningKeysResponse = {
-        active: signer.active,
-        staged: signer.staged ?? null,
-        grantKeysJson: signer.grantKeysJson(),
-      };
-      return json(body);
+      // Admin path (0.10.5 RC-1 domain separation): a presented-but-invalid
+      // download token budgets ONLY the execd_download domain, and only when
+      // the request carries no valid admin credential — an admin Bearer or
+      // session token presented to this route is not a download-token guess
+      // and must not burn that domain. Pure admin attempts (no bearer) go
+      // through the standard guard and its admin_api_auth domain.
+      if (bearer !== null && (await deps.auth.identityFromRequest(req)) === undefined) {
+        const retryAfter = deps.auth.rateLimit(ctx.ip, "execd_download");
+        if (retryAfter !== undefined) {
+          return errorJson("Too many failed attempts. Try again in a minute.", 429, {
+            "retry-after": String(retryAfter),
+          });
+        }
+        deps.auth.recordFailure(ctx.ip, "execd_download");
+        return errorJson("Not authenticated.", 401);
+      }
+      await requireAdmin(req, deps.auth, ctx.ip);
+      return signingKeysResponse(deps);
     },
   });
 
@@ -166,9 +177,17 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
   });
 
   router.add("/api/execd/download", {
-    GET: (req, _ctx) => {
+    GET: (req, ctx) => {
       // The token rides ONLY the Authorization header, never a URL query
       // (queries land in access logs/proxies/history); `?token=…` is ignored.
+      // Attempts budget in the dedicated execd_download domain (0.10.5 RC-1):
+      // token guessing must not touch the admin, login or mTLS budgets.
+      const retryAfter = deps.auth.rateLimit(ctx.ip, "execd_download");
+      if (retryAfter !== undefined) {
+        return errorJson("Too many download attempts. Try again in a minute.", 429, {
+          "retry-after": String(retryAfter),
+        });
+      }
       const bearer = readBearerToken(req);
       if (bearer === null) {
         return errorJson("A Bearer download token is required.", 401);
@@ -176,6 +195,7 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       // Single-use: consuming the token here is the point — a replayed value is dead on first use.
       const pending = deps.execdDist.consumeDownloadToken(bearer);
       if (pending === null) {
+        deps.auth.recordFailure(ctx.ip, "execd_download");
         return errorJson("Invalid, expired or already-used download token.", 401);
       }
       const file = Bun.file(pending.path);
@@ -190,6 +210,17 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       });
     },
   });
+}
+
+/** The signing-keys answer shared by the download-token and admin paths. */
+function signingKeysResponse(deps: SudoRouteDeps): Response {
+  const { signer } = deps.sudo;
+  const body: SudoSigningKeysResponse = {
+    active: signer.active,
+    staged: signer.staged ?? null,
+    grantKeysJson: signer.grantKeysJson(),
+  };
+  return json(body);
 }
 
 /**

@@ -179,9 +179,11 @@ async function redeemPairingCode(
 /**
  * Exchanges the server password for a session token. Kept for the CLI and
  * mobile/TUI clients; the browser signs in with a pairing code instead.
+ * Failures budget in the `auth_login` domain only (0.10.5 RC-1): a password
+ * guesser must not burn the admin API, pairing or mTLS budgets of its IP.
  */
 async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
-  const retryAfter = auth.rateLimit(ip);
+  const retryAfter = auth.rateLimit(ip, "auth_login");
 
   if (retryAfter !== undefined) {
     return errorJson("Too many sign-in attempts. Try again in a minute.", 429, {
@@ -196,11 +198,11 @@ async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   const candidate = parsed.password;
 
   if (candidate.length > MAX_PASSWORD_CHARS || !(await auth.verifyPassword(candidate))) {
-    auth.recordFailure(ip);
+    auth.recordFailure(ip, "auth_login");
     return errorJson("Incorrect password.", 401);
   }
 
-  auth.clearFailures(ip);
+  auth.clearFailures(ip, "auth_login");
   const { token, identity } = await auth.createSession();
   const response: LoginResponse = {
     token,

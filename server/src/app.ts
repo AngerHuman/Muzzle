@@ -21,6 +21,7 @@ import { clampOpRequestBytes, composeExclaveOps, type ExclaveEventPort } from ".
 import type { ProviderRegistry } from "./core/providers/port";
 import { createProviderRegistry } from "./core/providers/registry";
 import { createSingleFlight } from "./core/providers/singleflight";
+import { RateLimiterRegistry } from "./core/ratelimit";
 import { requireBunVersion } from "./core/runtime";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
 import {
@@ -209,6 +210,7 @@ interface ServerHandle {
   stopLogPrune: () => void;
   stopOperationsExpiry: () => void;
   stopAdminWsSweep: () => void;
+  stopRateLimitSweep: () => void;
   stopSources: () => void;
   browserService: BrowserService | null;
 }
@@ -220,6 +222,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopLogPrune();
   handle.stopSources();
   handle.stopAdminWsSweep();
+  handle.stopRateLimitSweep();
   // Browser sessions first: their teardown closes navigator contexts (and
   // with them the ingress pools) while the rest of the server is still up.
   await handle.browserService?.stop();
@@ -378,8 +381,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         `Exclave binaries pin this cert at build time; configure MUZZLE_TLS_CERT_PATH for production.`,
     );
   }
-  const auth = new Auth(db, config);
-  const pairing = new PairingCodes();
+  // The shared rate-limit registry (0.10.5 RC-1): independent bounded buckets
+  // per domain (auth_login, admin_api_auth, auth_pairing, exclave_mtls_auth,
+  // execd_download) — no domain shares state with another.
+  const rateLimits = new RateLimiterRegistry();
+  const auth = new Auth(db, config, rateLimits);
+  const pairing = new PairingCodes(rateLimits);
   const providers = createProviderRegistry((id) => loadProviderSlot(db, id, config));
   const revealFlight = createSingleFlight();
 
@@ -747,6 +754,21 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     }
   }, config.heartbeatIntervalMs);
   adminWsSweepTimer.unref?.();
+  // Rate-limit registry sweep (0.10.5 RC-1): dead keys (one-off failures from
+  // rotating addresses) are dropped periodically so the bounded domain maps
+  // never pile up until restart.
+  const rateLimitSweepTimer = setInterval(() => {
+    try {
+      rateLimits.sweep();
+    } catch (error) {
+      console.warn(
+        `[muzzle-server] rate-limit sweep failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }, 60_000);
+  rateLimitSweepTimer.unref?.();
   const logPruneTimer = setInterval(
     () => {
       pruneOpLogs(db);
@@ -894,6 +916,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
           stopAdminWsSweep: () => clearInterval(adminWsSweepTimer),
+          stopRateLimitSweep: () => clearInterval(rateLimitSweepTimer),
           stopOperationsExpiry: () => {
             clearInterval(operationsExpiryTimer);
             // Hub shutdown drops the in-memory waiters (they resolve with a

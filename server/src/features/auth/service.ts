@@ -4,7 +4,11 @@ import { clearCookie, cookieName, readCookie, serializeCookie } from "../../core
 import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
 import type { RouteContext, RouteHandler } from "../../core/http/router";
-import { recentInWindow, retryAfterSeconds } from "../../core/ratelimit";
+import {
+  DEFAULT_RATE_LIMIT_CONFIGS,
+  type RateLimitDomain,
+  RateLimiterRegistry,
+} from "../../core/ratelimit";
 import {
   deleteAdminSession,
   deleteExpiredAdminSessions,
@@ -26,8 +30,6 @@ export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
 /** The browser's session cookie. Its value is the bearer token itself. */
 export const SESSION_COOKIE = "muzzle_session";
 
-const MAX_ATTEMPTS = 8;
-const ATTEMPT_WINDOW_MS = 60_000;
 const BEARER_PREFIX = "Bearer ";
 
 function parseBasic(header: string | null): { username: string; password: string } | undefined {
@@ -88,13 +90,20 @@ export function credentialFromRequest(req: Request): AdminCredential | undefined
 
 export class Auth {
   readonly user: SessionUser;
-  private readonly failedAttempts = new Map<string, number[]>();
   /** Session-revocation listeners (the admin WS transport ties channels to sessions). */
   private readonly revocationListeners = new Set<(tokenHash: string) => void>();
 
   constructor(
     private readonly db: Database,
     private readonly config: ServerConfig,
+    /**
+     * The shared rate-limit registry (0.10.5 RC-1 domain separation). Direct
+     * constructions (tests) get a private registry with the default budgets;
+     * the composition root passes the shared, periodically swept one.
+     */
+    private readonly rateLimits: RateLimiterRegistry = new RateLimiterRegistry(
+      DEFAULT_RATE_LIMIT_CONFIGS,
+    ),
   ) {
     this.user = { name: config.username, role: "Administrator" };
     this.purgeExpired();
@@ -116,24 +125,26 @@ export class Auth {
     return constantTimeEqual(candidate, this.config.password);
   }
 
-  rateLimit(ip: string, now = Date.now()): number | undefined {
-    const attempts = this.recentFailures(ip, now);
-    if (attempts.length < MAX_ATTEMPTS) return undefined;
-    const oldest = attempts[0] ?? now;
-    return retryAfterSeconds(oldest, ATTEMPT_WINDOW_MS, now);
+  /**
+   * Seconds until the IP may try again in the given domain; `undefined` when
+   * the budget allows it. Domains are independent (0.10.5 RC-1): the default
+   * is the admin API budget; the login route, pairing and the mTLS transport
+   * pass their own domain explicitly.
+   */
+  rateLimit(
+    ip: string,
+    domain: RateLimitDomain = "admin_api_auth",
+    now = Date.now(),
+  ): number | undefined {
+    return this.rateLimits.retryAfter(domain, ip, now);
   }
 
-  recordFailure(ip: string, now = Date.now()): void {
-    const attempts = this.recentFailures(ip, now);
-    this.failedAttempts.set(ip, [...attempts, now]);
+  recordFailure(ip: string, domain: RateLimitDomain = "admin_api_auth", now = Date.now()): void {
+    this.rateLimits.recordFailure(domain, ip, now);
   }
 
-  clearFailures(ip: string): void {
-    this.failedAttempts.delete(ip);
-  }
-
-  private recentFailures(ip: string, now: number): number[] {
-    return recentInWindow(this.failedAttempts, ip, now, ATTEMPT_WINDOW_MS);
+  clearFailures(ip: string, domain: RateLimitDomain = "admin_api_auth"): void {
+    this.rateLimits.clearFailures(domain, ip);
   }
 
   hashToken(token: string): Promise<string> {
