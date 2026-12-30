@@ -1053,9 +1053,18 @@ function migrateSecretsPolicyDefaults(db: Database): void {
     db.exec("PRAGMA foreign_keys = ON;");
   }
 
-  const violations = db.query("PRAGMA foreign_key_check(secrets)").all();
-  if (violations.length > 0) {
-    throw new Error("secrets policy-defaults migration left unresolved foreign keys");
+  // `secrets` itself carries no outgoing foreign keys, so checking it would be
+  // vacuous: the rebuild's referential risk is the INCOMING references from
+  // the child tables. Verify those explicitly (each exists on every path —
+  // SCHEMA ran before this migration — but guard anyway for defense in depth).
+  const childTables = ["secret_values", "secret_bindings", "secret_exclave_grants"];
+  const existingTables = tableNames(db);
+  for (const child of childTables) {
+    if (!existingTables.has(child)) continue;
+    const violations = db.query(`PRAGMA foreign_key_check(${child})`).all();
+    if (violations.length > 0) {
+      throw new Error(`secrets policy-defaults migration left unresolved foreign keys in ${child}`);
+    }
   }
 }
 

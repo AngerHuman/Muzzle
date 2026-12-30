@@ -132,7 +132,8 @@ describe("decodeGrantPayload — UTF-8-safe base64url JSON decode", () => {
     expect(decodeGrantPayload(encode({ a: 1 }))).toEqual({ a: 1 });
     // Non-ASCII argv/cwd must decode to the same strings the signer wrote —
     // a latin1 read would mojibake them while the signature still verified.
-    const claim = { argv: ["prüfen", "日本語"], cwd: "/répertoire" };
+    // (Latin-script multi-byte UTF-8 only, per AGENTS.md.)
+    const claim = { argv: ["prüfen", "naïve"], cwd: "/répertoire" };
     expect(decodeGrantPayload(encode(claim))).toEqual(claim);
   });
 

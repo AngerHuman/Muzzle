@@ -162,7 +162,12 @@ describe("migrateSecretsPolicyDefaults (SSOT-01)", () => {
         .query("SELECT data FROM secret_values WHERE secret_id = 'sec_legacy'")
         .get() as { data: string };
       expect(child.data).toBe('{"type":"login","password":"pw"}');
-      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      // Referential integrity after the rebuild: the INCOMING references from
+      // every child table of `secrets` must be clean (secrets itself carries
+      // no outgoing FKs, so checking it would be vacuous).
+      for (const childTable of ["secret_values", "secret_bindings", "secret_exclave_grants"]) {
+        expect(db.query(`PRAGMA foreign_key_check(${childTable})`).all(), childTable).toEqual([]);
+      }
 
       // New column-less inserts now receive the fail-closed defaults.
       const fresh = insertColumnlessSecret(db, "sec_after");
@@ -170,6 +175,47 @@ describe("migrateSecretsPolicyDefaults (SSOT-01)", () => {
       expect(fresh.inject).toBe(0);
       expect(fresh.browser).toBe(0);
       expect(fresh.require_approval).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("child references still cascade through the rebuilt secrets table", () => {
+    // The strongest referential-integrity proof after a table rebuild: the
+    // ON DELETE CASCADE from each child table must still fire against the
+    // rebuilt parent — a broken incoming reference would leave orphans.
+    const path = tempDbPath();
+    createLegacyDefaultsDatabase(path);
+
+    const db = openDatabase(path);
+    try {
+      db.query(
+        "INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at) " +
+          "VALUES ('ex_cascade', 'laptop', 'hash-1', 'ag_live_x', 'http://host:8081', '/app', '2026-01-01')",
+      ).run();
+      db.query(
+        "INSERT INTO secret_exclave_grants (secret_id, exclave_id, created_at) " +
+          "VALUES ('sec_legacy', 'ex_cascade', '2026-01-01')",
+      ).run();
+      expect(
+        db
+          .query("SELECT COUNT(*) AS n FROM secret_exclave_grants WHERE secret_id = 'sec_legacy'")
+          .get(),
+      ).toEqual({ n: 1 });
+
+      db.query("DELETE FROM secrets WHERE id = 'sec_legacy'").run();
+
+      expect(
+        db.query("SELECT COUNT(*) AS n FROM secret_values WHERE secret_id = 'sec_legacy'").get(),
+      ).toEqual({ n: 0 });
+      expect(
+        db
+          .query("SELECT COUNT(*) AS n FROM secret_exclave_grants WHERE secret_id = 'sec_legacy'")
+          .get(),
+      ).toEqual({ n: 0 });
+      for (const childTable of ["secret_values", "secret_bindings", "secret_exclave_grants"]) {
+        expect(db.query(`PRAGMA foreign_key_check(${childTable})`).all(), childTable).toEqual([]);
+      }
     } finally {
       db.close();
     }
