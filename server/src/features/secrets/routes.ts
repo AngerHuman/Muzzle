@@ -4,6 +4,7 @@ import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
+import { policyEpoch } from "../../core/policy-epoch";
 import { type Auth, withAdmin } from "../auth";
 import {
   createSecret,
@@ -60,6 +61,9 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       const input = validateSecretCreate(await readJsonObject(req));
       const record = createSecret(deps.db, input);
       deps.events.broadcast({ type: "secret.created", secret: record });
+      // T16: every browser-policy notification site also bumps the policy
+      // epoch, so in-flight reveals/fills/claims re-validate fail-closed.
+      policyEpoch.bump("secret");
       await deps.onBrowserPolicyChanged?.({}, "secret created");
       return json(record, 201);
     }),
@@ -93,12 +97,14 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       deps.events.broadcast({ type: "secret.updated", secret: enriched });
       // Phase 1: the key scopes the profile cascade (profiles that filled
       // from this secret are revoked); the session scope stays global.
+      policyEpoch.bump("secret");
       await deps.onBrowserPolicyChanged?.({ secretKey: row.key }, "secret updated");
       return json(enriched);
     }),
     DELETE: withAdmin(deps.auth, async (_req, ctx) => {
       const record = deleteSecret(deps.db, decodeParam(ctx.params.id));
       deps.events.broadcast({ type: "secret.deleted", secret: record });
+      policyEpoch.bump("secret");
       await deps.onBrowserPolicyChanged?.({ secretKey: record.key }, "secret deleted");
       return empty(204);
     }),

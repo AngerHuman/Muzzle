@@ -18,6 +18,7 @@ import {
 } from "./core/http/response";
 import { Router } from "./core/http/router";
 import { clampOpRequestBytes, composeExclaveOps, type ExclaveEventPort } from "./core/ops";
+import { policyEpoch } from "./core/policy-epoch";
 import type { ProviderRegistry } from "./core/providers/port";
 import { createProviderRegistry } from "./core/providers/registry";
 import { createSingleFlight } from "./core/providers/singleflight";
@@ -394,7 +395,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const auth = new Auth(db, config, rateLimits);
   const pairing = new PairingCodes(rateLimits);
   const providers = createProviderRegistry((id) => loadProviderSlot(db, id, config));
-  const revealFlight = createSingleFlight();
+  // T16: the reveal single-flight is epoch-keyed — a policy mutation that
+  // lands mid-flight makes the next caller start a fresh execution instead
+  // of joining a call that began under stale policy.
+  const revealFlight = createSingleFlight({ epoch: () => policyEpoch.current() });
 
   // Sudo wiring (step 1.5a2). The grant signer is built first; the
   // `hub ↔ exclaveTransport ↔ sudoOps` cycle is broken with deferred
@@ -649,9 +653,17 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     // (the delete removes the secret_bindings rows before the cascade runs).
     sourceSecretKeys: (sourceId) => secretKeysForSource(db, sourceId),
     // A probe that unlocks a source also reconciles its items immediately,
-    // instead of waiting for the next periodic pass.
+    // instead of waiting for the next periodic pass. T16: a reconcile that
+    // changed bindings notifies the browser-policy hook (and bumps the
+    // policy epoch) through syncSourcePresence.
     onProbeOk: async (sourceId) => {
-      await syncSourcePresence(db, createSourceDirectory(db), sourceId, providers);
+      await syncSourcePresence(
+        db,
+        createSourceDirectory(db),
+        sourceId,
+        providers,
+        terminateBrowserSessions,
+      );
     },
     onBrowserPolicyChanged: terminateBrowserSessions,
   });
@@ -856,7 +868,14 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
    */
   const reconcilePresence = async (registry: ProviderRegistry): Promise<undefined> => {
     if (stopFlag.stopped) return undefined;
-    const presence = await syncAllSourcesPresence(db, createSourceDirectory(db), registry);
+    // T16: a pass that changed bindings notifies the browser-policy hook and
+    // bumps the policy epoch through syncAllSourcesPresence.
+    const presence = await syncAllSourcesPresence(
+      db,
+      createSourceDirectory(db),
+      registry,
+      terminateBrowserSessions,
+    );
     if (presence.failed > 0 || presence.missing > 0) {
       console.warn(
         `[muzzle-server] presence: ${presence.checked} reconciled, ` +
@@ -875,7 +894,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   void runSourceSyncPass(db, providers)
     .then(async (report) => {
       if (stopFlag.stopped) return;
-      const presence = await syncAllSourcesPresence(db, createSourceDirectory(db), providers);
+      const presence = await syncAllSourcesPresence(
+        db,
+        createSourceDirectory(db),
+        providers,
+        terminateBrowserSessions,
+      );
       if (report.checked === 0 && presence.checked === 0) return;
       console.log(
         `[muzzle-server] sources: ${report.checked} checked, ` +

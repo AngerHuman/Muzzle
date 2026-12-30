@@ -5,6 +5,7 @@ import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
 import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
+import { policyEpoch } from "../../core/policy-epoch";
 import type { ProviderRegistry } from "../../core/providers/port";
 import { type Auth, withAdmin } from "../auth";
 import {
@@ -52,10 +53,10 @@ export interface SourceRouteDeps {
    * Sources are global, so the session scope is global ({}); the composition
    * root force-terminates affected browser sessions. Phase 1: updates and
    * deletes also carry the source id so the persistent-profile cascade
-   * revokes profiles that filled from this source's secrets. Deliberately
-   * NOT wired to /api/sources/:id/probe or the periodic reconcile: fill_secret
-   * re-resolves the live value at fill time and fails closed
-   * (secret_pending) while an import is stale.
+   * revokes profiles that filled from this source's secrets. Since 0.10.7
+   * (T16) a presence sync that actually changed bindings also notifies
+   * through this hook (wired by the composition root into syncSourcePresence)
+   * and bumps the policy epoch — a no-change pass moves nothing.
    *
    * The scope/callback types are the shared core/browser-policy contract —
    * imported from core/ (not features/browser) so no cross-feature import
@@ -84,6 +85,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       const input = validateSourceCreate(await readJsonObject(req));
       const record = createSource(deps.db, input);
       deps.events.broadcast({ type: "source.created", source: record });
+      policyEpoch.bump("source");
       await deps.onBrowserPolicyChanged?.({}, "external source created");
       return json(record, 201);
     }),
@@ -105,6 +107,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       const patch = validateSourcePatch(row.kind, await readJsonObject(req));
       const record = updateSource(deps.db, row, patch, deps.registry);
       deps.events.broadcast({ type: "source.updated", source: record });
+      policyEpoch.bump("source");
       await deps.onBrowserPolicyChanged?.({ sourceId: row.id }, "external source updated");
       return json(record);
     }),
@@ -120,6 +123,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
         onForceUnbind: deps.onForceUnbind,
       });
       deps.events.broadcast({ type: "source.deleted", source: result });
+      policyEpoch.bump("source");
       await deps.onBrowserPolicyChanged?.(
         { sourceId: row.id, ...(secretKeys !== undefined ? { secretKeys } : {}) },
         "external source deleted",

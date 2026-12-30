@@ -16,6 +16,12 @@ export {
   type BrowserOpsApprovalDeps,
   createBrowserOpsHandler,
 } from "./ops";
+export {
+  CLOSE_RETRY_MAX_ATTEMPTS,
+  REVOCATION_CLOSE_TIMEOUT_MS,
+  RevocationCoordinator,
+  type RevocationCoordinatorDeps,
+} from "./revocation-coordinator";
 export { type BrowserRouteDeps, registerBrowserRoutes } from "./routes";
 export {
   type BrowserPolicyChangeScope,

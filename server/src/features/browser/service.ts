@@ -43,6 +43,11 @@ import {
 import { type NavigatorChallengeState, NavigatorClient, NavigatorError } from "./navigator-client";
 import { BrowserProfileCoordinator } from "./profile-coordinator";
 import { linkProfileSecret } from "./repository";
+import {
+  CLOSE_RETRY_MAX_ATTEMPTS,
+  REVOCATION_CLOSE_TIMEOUT_MS,
+  RevocationCoordinator,
+} from "./revocation-coordinator";
 
 /**
  * Headroom subtracted from the `OpResult` wire cap when deriving the
@@ -188,6 +193,13 @@ export class BrowserService {
    */
   private readonly profiles: BrowserProfileCoordinator;
   /**
+   * T16: the fail-closed revocation coordinator — navigator-close tombstones
+   * with bounded retry/reconcile, and the parallel close-with-timeout sweep
+   * terminateForPolicyChange uses. Extracted to revocation-coordinator.ts
+   * (same pattern as the profile coordinator); session ownership stays here.
+   */
+  private readonly revocations: RevocationCoordinator;
+  /**
    * Canonical in-flight open reservations, tracked by sessionId with their
    * exclaveId, hubSessionId, a cancellation flag and the recordVideo
    * opt-in. The opening counts toward the session caps are DERIVED from
@@ -236,6 +248,11 @@ export class BrowserService {
 
   constructor(private readonly deps: BrowserServiceDeps) {
     this.log = deps.log ?? ((entry) => console.log(JSON.stringify(entry)));
+    this.revocations = new RevocationCoordinator({
+      log: this.log,
+      closeTimeoutMs: REVOCATION_CLOSE_TIMEOUT_MS,
+      maxRetryAttempts: CLOSE_RETRY_MAX_ATTEMPTS,
+    });
     this.profiles = new BrowserProfileCoordinator({
       config: deps.config,
       navigator: deps.navigator,
@@ -374,6 +391,8 @@ export class BrowserService {
       clearTimeout(entry.timer);
     }
     this.closedRecordings.clear();
+    // T16: no close tombstone or retry may outlive the service either.
+    this.revocations.clear();
   }
 
   listSessions(): BrowserSession[] {
@@ -767,6 +786,10 @@ export class BrowserService {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
       });
+      // T16: the local teardown happened, but the navigator may still hold
+      // the context (and its cookies) — tombstone the close so the reconcile
+      // pass retries it instead of leaking it silently.
+      this.revocations.recordFailedClose(sessionId, reason);
     } finally {
       // Phase 1: the profile lock is released ONLY after the navigator close
       // (and its profile commit) has finished — releasing it before the await
@@ -902,7 +925,15 @@ export class BrowserService {
    * absent) and cancels in-flight opens in scope, so no browser session kept
    * running under stale policy or credentials after the change landed.
    * Fail-closed: close() always tears down the local registry entry; the
-   * navigator close is best-effort. Returns the number of sessions closed.
+   * navigator close is best-effort, and a failed or timed-out navigator
+   * close is tombstoned for the reconcile pass (T16). Returns the number of
+   * sessions closed.
+   *
+   * T16: the in-scope sessions close IN PARALLEL, each wait bounded by the
+   * revocation coordinator's Hub-side timeout — one slow navigator cannot
+   * serialize or stall the sweep — and the closed-recording relay entries in
+   * scope are dropped so no fetchable recording window outlives the
+   * revocation.
    *
    * Phase 1 persistent profiles: the extended scope also drives the PROFILE
    * cascade, independent of the session scope — a secret edit/delete
@@ -931,11 +962,16 @@ export class BrowserService {
       }
     }
     let closed = 0;
-    for (const session of [...this.sessions.values()]) {
-      if (inScope(session.exclaveId) && (await this.close(session.sessionId, reason))) {
-        closed++;
-      }
-    }
+    // T16: parallel close with a Hub-side timeout — one slow or hung
+    // navigator must not serialize or stall the revocation sweep. The local
+    // teardown is synchronous inside close(); a timed-out navigator wait is
+    // tombstoned by the coordinator for the reconcile pass.
+    const inScopeIds = [...this.sessions.values()]
+      .filter((session) => inScope(session.exclaveId))
+      .map((session) => session.sessionId);
+    closed += await this.revocations.closeParallel(inScopeIds, (sessionId) =>
+      this.close(sessionId, reason).then((result) => result !== false),
+    );
     // Phase 1 profile cascade (see the method doc above).
     if (
       scope.secretKey !== undefined ||
@@ -946,7 +982,34 @@ export class BrowserService {
     ) {
       closed += await this.profiles.revokeProfilesForScope(scope, reason);
     }
+    // T16: a revoked policy must not leave fetchable recording windows
+    // behind — drop the closed-recording relay entries in scope (their TTL
+    // timers are cleared with them).
+    for (const [sessionId, entry] of [...this.closedRecordings.entries()]) {
+      if (!inScope(entry.exclaveId)) continue;
+      clearTimeout(entry.timer);
+      this.closedRecordings.delete(sessionId);
+    }
     return closed;
+  }
+
+  /**
+   * T16 reconcile pass: retries the tombstoned navigator closes (bounded
+   * attempts, never saving a profile — a retried close is always forced).
+   * Wired into the health probe's healthy branch, so a navigator that comes
+   * back after an outage gets its lingering contexts closed instead of
+   * leaking cookies indefinitely; exposed for tests. A Hub restart needs no
+   * reconcile — the boot GC (revokeStale + the profile startup GC in
+   * start()) wipes what a previous process left behind.
+   */
+  async retryPendingCloses(): Promise<number> {
+    if (this.revocations.pendingCloseCount === 0) return 0;
+    return this.revocations.retryPending((sessionId) =>
+      this.deps.navigator.closeSession(sessionId, { saveProfile: false }).then(
+        () => true,
+        () => false,
+      ),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -1060,6 +1123,10 @@ export class BrowserService {
       // answer throws) — resolving here therefore means genuinely healthy.
       await this.deps.navigator.health();
       this.navigatorHealthy = true;
+      // T16: a navigator that answers again reconciles the tombstoned closes
+      // (bounded attempts inside retryPendingCloses). Best-effort: a reconcile
+      // failure must never flip the health state this probe just established.
+      await this.retryPendingCloses().catch(() => {});
     } catch {
       if (!this.navigatorHealthy) return;
       this.navigatorHealthy = false;

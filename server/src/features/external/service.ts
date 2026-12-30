@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import type { BrowserPolicyChangedCallback } from "../../core/browser-policy";
 import { HttpError } from "../../core/errors";
+import { policyEpoch } from "../../core/policy-epoch";
 import { httpStatusForProvider } from "../../core/providers/http-status";
 import {
   type ProviderError,
@@ -121,12 +123,20 @@ export function unbindAllForSource(db: Database, sourceId: string): number {
  *
  * A failed listing touches nothing but the source's own health: an outage or a
  * locked vault must never mark healthy bindings missing or blank metadata.
+ *
+ * T16: a pass that actually changed bindings (created / updated / newly
+ * missing) is a policy mutation — it bumps the policy epoch (so in-flight
+ * reveals, fills and claims re-validate fail-closed) and notifies the
+ * browser-policy hook the composition root injects (session termination +
+ * the persistent-profile cascade). A pass that changed nothing moves
+ * neither. Hook failures are logged, never thrown into the sync path.
  */
 export async function syncSourcePresence(
   db: Database,
   sources: SourceDirectory,
   sourceId: string,
   registry: ProviderRegistry,
+  onBrowserPolicyChanged?: BrowserPolicyChangedCallback,
 ): Promise<PresenceSyncReport> {
   const source = sources.get(sourceId);
   if (!source) throw new HttpError(404, "Source not found.");
@@ -308,6 +318,22 @@ export async function syncSourcePresence(
     sources.recordHealth(sourceId, { decryptable: true, syncedAt: checkedAt, lastError: null });
   })();
 
+  // T16: the mutation committed — move the epoch and notify the browser-policy
+  // hook, but only when this pass actually changed bindings.
+  if (report.applied > 0 || report.missing.length > 0) {
+    policyEpoch.bump("source");
+    if (onBrowserPolicyChanged !== undefined) {
+      try {
+        await onBrowserPolicyChanged({ sourceId }, "source presence synced");
+      } catch (error) {
+        console.warn(
+          `[external] browser policy notification failed after presence sync of ${sourceId}: ` +
+            (error instanceof Error ? error.message : String(error)),
+        );
+      }
+    }
+  }
+
   return report;
 }
 
@@ -315,6 +341,7 @@ export async function syncAllSourcesPresence(
   db: Database,
   sources: SourceDirectory,
   registry: ProviderRegistry,
+  onBrowserPolicyChanged?: BrowserPolicyChangedCallback,
 ): Promise<{ checked: number; failed: number; missing: number }> {
   let checked = 0;
   let failed = 0;
@@ -325,7 +352,13 @@ export async function syncAllSourcesPresence(
     // next pass reconciles as soon as a probe succeeds again.
     if (!source.decryptable) continue;
     try {
-      const report = await syncSourcePresence(db, sources, source.id, registry);
+      const report = await syncSourcePresence(
+        db,
+        sources,
+        source.id,
+        registry,
+        onBrowserPolicyChanged,
+      );
       checked += report.applied;
       missing += report.missing.length;
     } catch {
