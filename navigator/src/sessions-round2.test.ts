@@ -25,6 +25,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { EgressIngress } from "./egress-ingress";
+import { makeFakeOpHandle, runFakeInCtx } from "./fake-browser";
 import { SessionService } from "./session-service";
 import {
   DEFAULT_TYPE_BUDGET,
@@ -293,11 +294,9 @@ interface Round2State {
 function makeRound2Browser(spec: Round2Spec): { browser: Browser; state: Round2State } {
   const state: Round2State = { captures: 0, fills: [], clicks: [], dispatches: [] };
 
-  const runInCtx = (ctx: vm.Context, fn: (arg?: unknown) => unknown, arg?: unknown): unknown => {
-    const fnStr = fn.toString();
-    const argStr = arg === undefined ? "undefined" : JSON.stringify(arg);
-    return vm.runInContext(`(${fnStr})(${argStr})`, ctx);
-  };
+  // 0.10.4 T19a: shared vm runner + fake op handles (handle args pass by
+  // reference, like Playwright) — imported from the common fake harness.
+  const runInCtx = runFakeInCtx;
 
   const buildCtx = (frameSpec: Round2FrameSpec, doc: FakeDocument): vm.Context =>
     vm.createContext({
@@ -347,6 +346,15 @@ function makeRound2Browser(spec: Round2Spec): { browser: Browser; state: Round2S
           throw new Error("evaluate: Execution context was destroyed");
         }
         return runInCtx(rt.ctx, fn, arg);
+      },
+      // 0.10.4 T19a: phase-1 ops run through evaluateHandle; the fake op
+      // handle keeps the result (with its non-enumerable stash) in-page.
+      evaluateHandle: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+        rt.evaluateCalls += 1;
+        if (frameSpec.failEvaluates !== undefined && rt.evaluateCalls <= frameSpec.failEvaluates) {
+          throw new Error("evaluate: Execution context was destroyed");
+        }
+        return makeFakeOpHandle(rt.ctx, runInCtx(rt.ctx, fn, arg));
       },
       locator: (_selector: string) => ({
         ariaSnapshot: async () => {

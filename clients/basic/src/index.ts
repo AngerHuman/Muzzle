@@ -474,7 +474,14 @@ for await (const line of readLines(Bun.stdin.stream(), {
     const task = handler
       .handle(msg)
       .then((response) => {
-        if (response) console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
+        // 0.10.4 T8: stdio never prints a response without an id — a JSON-RPC
+        // answer must echo its request id, and a notification is never
+        // answered. The handler already withholds id-less answers; this guard
+        // keeps the write boundary fail-closed against any future path that
+        // returns a truthy id-less response.
+        if (response && response.id !== undefined) {
+          console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
+        }
       })
       .catch((error) => {
         log(
@@ -493,7 +500,10 @@ for await (const line of readLines(Bun.stdin.stream(), {
   // the request carries an id) instead of killing the process.
   try {
     const response = await handler.handle(msg);
-    if (response) console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
+    // Same write-boundary guard as the concurrent branch (0.10.4 T8).
+    if (response && response.id !== undefined) {
+      console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
+    }
   } catch (error) {
     log(`request handling failed: ${messageOf(error)}`);
     if (msg.id !== undefined) {

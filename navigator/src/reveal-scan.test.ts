@@ -1,6 +1,15 @@
 /**
  * Unit tests for the in-page reveal-scan op (navigator/src/reveal-scan.ts).
  *
+ * 0.10.4 T19a: the op EXTRACTS candidate strings (control values, rendered
+ * text, attribute values) and returns them — the request carries NO password
+ * values and the matching happens in the navigator process
+ * (textContainsInjectedPassword). The runScan helper below mirrors the
+ * production pipeline: run the extractor, fail closed on truncation, match
+ * the candidates node-side — so the (A)/(B) behavior tests below pin the
+ * end-to-end semantics while the extraction itself is pinned by the
+ * serialization tests.
+ *
  * The op is self-contained by contract (Playwright serializes its source into
  * the page), so it is tested here by calling it directly in Bun against a fake
  * globalThis.document — the same code path the browser runs. Covered:
@@ -18,14 +27,18 @@
  * - (B) text inside elements that never render (script/style/template/
  *   noscript/head) never contributes — no false positives from inline
  *   JS/CSS that merely mentions a password substring (0.7.14 test finding);
- * - (C) CSS-generated attribute reveal via computed `content: attr(...)` on
- *   ::before/::after/::marker — found (0.7.14 test finding);
+ * - (C) attribute values are candidates (0.10.4 T19a): a `content: attr(...)`
+ *   reveal renders the attribute value, so any attribute carrying a secret
+ *   is flagged — a fail-closed superset of the old computed-content-gated
+ *   check; literal pseudo-element content strings are a documented boundary;
  * - closed shadow roots recorded by the init-script registry are scanned;
  *   a tampered registry fails closed (0.7.14 test finding);
  * - shadow-root piercing for both (A) and (B);
- * - includePasswordInputs: password-input values are only checked when the
+ * - includePasswordInputs: password-input values are only extracted when the
  *   caller asks (route-change reconciliation);
- * - fail-closed shape: no document -> throws.
+ * - fail-closed shape: no document -> throws;
+ * - 0.10.4 T19a: prototype-polluted page realms cannot blind the extraction,
+ *   and the request never carries password values.
  *
  * The screenshot() orchestration around the op (pre/post scan, fail-closed
  * mapping, mask options, cross-origin frame filtering) is tested in
@@ -129,32 +142,28 @@ const PASSWORD = "s3cret-pass";
 
 const g = globalThis as unknown as Record<string, unknown>;
 let previousDocument: unknown;
-let previousGetComputedStyle: unknown;
 let previousRegistry: unknown;
 
 afterEach(() => {
   if (previousDocument === undefined) delete g.document;
   else g.document = previousDocument;
-  if (previousGetComputedStyle === undefined) delete g.getComputedStyle;
-  else g.getComputedStyle = previousGetComputedStyle;
   if (previousRegistry === undefined) delete g[CLOSED_SHADOW_REGISTRY_KEY];
   else g[CLOSED_SHADOW_REGISTRY_KEY] = previousRegistry;
 });
 
 interface ScanEnv {
-  /**
-   * Fake getComputedStyle: (el, pseudo) => { content }. When omitted, the
-   * ambient global (the repo test preload registers happy-dom's) is left in
-   * place — fake elements carry no matching attributes, so it is never
-   * consulted.
-   */
-  getComputedStyle?: (el: unknown, pseudo?: string) => { content?: string };
   /** Fake closed-shadow registry getter (what the init script installs). */
   closedRoots?: unknown[];
   /** Install a tampered registry value (fail-closed tests). */
   registryValue?: unknown;
 }
 
+/**
+ * The production scan pipeline in miniature (0.10.4 T19a): run the
+ * candidate extractor, fail closed on truncation, match the candidates
+ * node-side with textContainsInjectedPassword. The request carries no
+ * password values — matching happens here, in the "navigator process".
+ */
 function runScan(
   doc: FakeDocument,
   passwords: string[],
@@ -162,22 +171,24 @@ function runScan(
   request?: { includePasswordInputs?: boolean },
 ): { found: boolean } {
   previousDocument = g.document;
-  previousGetComputedStyle = g.getComputedStyle;
   previousRegistry = g[CLOSED_SHADOW_REGISTRY_KEY];
   g.document = doc;
-  if (env.getComputedStyle !== undefined) g.getComputedStyle = env.getComputedStyle;
   if (env.registryValue !== undefined) g[CLOSED_SHADOW_REGISTRY_KEY] = env.registryValue;
   else if (env.closedRoots !== undefined) {
     const roots = env.closedRoots;
     g[CLOSED_SHADOW_REGISTRY_KEY] = Object.freeze(() => roots.slice());
   }
   try {
-    return revealScanOp({ passwords, ...(request ?? {}) });
+    const extracted = revealScanOp({ ...(request ?? {}) });
+    if (extracted.truncated) return { found: true }; // fail-closed on bounds
+    return {
+      found: extracted.candidates.some((candidate) =>
+        textContainsInjectedPassword(candidate, passwords),
+      ),
+    };
   } finally {
     if (previousDocument === undefined) delete g.document;
     else g.document = previousDocument;
-    if (previousGetComputedStyle === undefined) delete g.getComputedStyle;
-    else g.getComputedStyle = previousGetComputedStyle;
     if (previousRegistry === undefined) delete g[CLOSED_SHADOW_REGISTRY_KEY];
     else g[CLOSED_SHADOW_REGISTRY_KEY] = previousRegistry;
   }
@@ -403,7 +414,7 @@ describe("reveal scan: fail-closed shapes", () => {
     previousDocument = g.document;
     delete g.document;
     try {
-      expect(() => revealScanOp({ passwords: [PASSWORD] })).toThrow("reveal scan: no document");
+      expect(() => revealScanOp({})).toThrow("reveal scan: no document");
     } finally {
       if (previousDocument === undefined) delete g.document;
       else g.document = previousDocument;
@@ -491,12 +502,16 @@ describe("reveal scan (B): non-rendered elements are skipped", () => {
 });
 
 // ---------------------------------------------------------------------------
-// (C) CSS-generated attribute reveal — 0.7.14 test finding: a span with
+// (C) attribute-carried reveals — 0.7.14 test finding: a span with
 // data-pw="..." and ::after { content: attr(data-pw) } renders the password
-// while its textContent stays empty.
+// while its textContent stays empty. 0.10.4 T19a: the extractor returns
+// every attribute value as a candidate (no getComputedStyle dependency), so
+// any attribute carrying a secret is flagged — a fail-closed SUPERSET of the
+// old computed-content-gated check. Literal pseudo-element `content: "…"`
+// strings are no longer scanned (documented boundary).
 // ---------------------------------------------------------------------------
 
-describe("reveal scan (C): CSS attr() pseudo-element reveal", () => {
+describe("reveal scan (C): attribute-carried reveals", () => {
   const attrSpan = (value: string): FakeEl => {
     const span = new FakeEl();
     span.tagName = "span";
@@ -504,76 +519,58 @@ describe("reveal scan (C): CSS attr() pseudo-element reveal", () => {
     return span;
   };
 
-  test("attr() referenced in computed ::after content is found", () => {
+  test("an attribute carrying the password is found (attr() reveal renders the value)", () => {
     const doc = new FakeDocument();
     doc.append(attrSpan(PASSWORD));
-    const env: ScanEnv = {
-      getComputedStyle: (_el, pseudo) =>
-        pseudo === "::after" ? { content: "attr(data-pw)" } : { content: "none" },
-    };
-    expect(runScan(doc, [PASSWORD], env)).toEqual({ found: true });
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
   });
 
-  test("attr() with a different attribute name than the carrier is NOT found", () => {
+  test("an attribute carrying the password is flagged even when no CSS renders it (fail-closed superset)", () => {
+    // 0.10.4 T19a: the old code required the computed content to reference
+    // the attribute; the candidate protocol flags the attribute value
+    // itself — fail-closed direction, accepted and documented.
     const doc = new FakeDocument();
     doc.append(attrSpan(PASSWORD));
-    const env: ScanEnv = {
-      getComputedStyle: () => ({ content: "attr(data-other)" }),
-    };
-    expect(runScan(doc, [PASSWORD], env)).toEqual({ found: false });
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
   });
 
-  test("an attribute carrying the password with no attr() content is NOT found", () => {
-    // data-pw present but nothing renders it — precise, not fail-closed noise.
+  test("an attribute with an unrelated value is NOT found", () => {
+    const doc = new FakeDocument();
+    doc.append(attrSpan("ordinary"));
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
+  });
+
+  test("attribute candidates do not depend on getComputedStyle (0.10.4 T19a)", () => {
     const doc = new FakeDocument();
     doc.append(attrSpan(PASSWORD));
-    const env: ScanEnv = { getComputedStyle: () => ({ content: "none" }) };
-    expect(runScan(doc, [PASSWORD], env)).toEqual({ found: false });
-  });
-
-  test("browsers that resolve attr() in computed content are caught via the content string", () => {
-    const doc = new FakeDocument();
-    doc.append(attrSpan(PASSWORD));
-    const env: ScanEnv = {
-      getComputedStyle: (_el, pseudo) =>
-        pseudo === "::before" ? { content: `"${PASSWORD}"` } : { content: "none" },
-    };
-    expect(runScan(doc, [PASSWORD], env)).toEqual({ found: true });
-  });
-
-  test("static CSS content containing the password IS found (it renders)", () => {
-    const doc = new FakeDocument();
-    const div = new FakeEl();
-    doc.append(div);
-    const env: ScanEnv = {
-      getComputedStyle: (_el, pseudo) =>
-        pseudo === "::after" ? { content: `"token ${PASSWORD}"` } : { content: "none" },
-    };
-    // No attribute matches, so getComputedStyle is never consulted — the
-    // static-content case needs an attribute match to reach the style read.
-    // Use an attribute that matches to enter the path:
-    div.setAttribute("data-x", PASSWORD);
-    expect(runScan(doc, [PASSWORD], env)).toEqual({ found: true });
-  });
-
-  test("unparseable attr() reference fails closed when an attribute matches", () => {
-    const doc = new FakeDocument();
-    doc.append(attrSpan(PASSWORD));
-    const env: ScanEnv = { getComputedStyle: () => ({ content: "attr()" }) };
-    expect(runScan(doc, [PASSWORD], env)).toEqual({ found: true });
-  });
-
-  test("without getComputedStyle the attribute path is inert (documented boundary)", () => {
-    const doc = new FakeDocument();
-    doc.append(attrSpan(PASSWORD));
-    // Explicitly remove the ambient (happy-dom) getComputedStyle.
+    // Explicitly remove the ambient (happy-dom) getComputedStyle — the
+    // extraction must not consult it at all.
     const previous = g.getComputedStyle;
     delete g.getComputedStyle;
     try {
-      expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
+      expect(runScan(doc, [PASSWORD])).toEqual({ found: true });
     } finally {
       g.getComputedStyle = previous;
     }
+  });
+
+  test("literal pseudo-element content strings are a documented boundary (no attribute carries the secret)", () => {
+    // 0.10.4 T19a: `content: "s3cret-pass"` hardcoded in CSS is not scanned
+    // (the old code only caught it when an attribute matched too). The
+    // element below carries no attribute with the password, so nothing
+    // flags it — same class as canvas rendering, documented in the module
+    // header and docs/design/navigator.md.
+    const doc = new FakeDocument();
+    const div = new FakeEl();
+    div.setAttribute("class", "toast");
+    doc.append(div);
+    expect(runScan(doc, [PASSWORD])).toEqual({ found: false });
+  });
+
+  test("a short password EXACT attribute value match is found regardless of length", () => {
+    const doc = new FakeDocument();
+    doc.append(attrSpan("abc"));
+    expect(runScan(doc, ["abc"])).toEqual({ found: true });
   });
 });
 
@@ -674,7 +671,16 @@ describe("serialization safety (fresh vm context, no module scope)", () => {
     return vm.runInContext(`(${fn.toString()})(${argStr})`, ctx);
   };
 
-  test("revealScanOp serialized source runs standalone and detects a reveal", () => {
+  /** Node-side match over the extracted candidates (the production pipeline). */
+  const matchCandidates = (extracted: unknown, passwords: string[]): boolean => {
+    const result = extracted as { candidates: string[]; truncated: boolean };
+    if (result.truncated) return true; // fail-closed
+    return result.candidates.some((candidate) =>
+      textContainsInjectedPassword(candidate, passwords),
+    );
+  };
+
+  test("revealScanOp serialized source runs standalone and extracts the reveal", () => {
     const password = "s3cret-vm-pass";
     const doc = {
       nodeType: 9,
@@ -686,12 +692,12 @@ describe("serialization safety (fresh vm context, no module scope)", () => {
         },
       ],
     };
-    expect(runSerialized(revealScanOp, [{ passwords: [password] }], { document: doc })).toEqual({
-      found: true,
-    });
+    // 0.10.4 T19a: the request carries NO passwords — only the non-secret flag.
+    const extracted = runSerialized(revealScanOp, [{}], { document: doc });
+    expect(matchCandidates(extracted, [password])).toBe(true);
   });
 
-  test("revealScanOp serialized source returns clean on an ordinary page", () => {
+  test("revealScanOp serialized source returns no matching candidates on an ordinary page", () => {
     const doc = {
       nodeType: 9,
       childNodes: [
@@ -702,9 +708,8 @@ describe("serialization safety (fresh vm context, no module scope)", () => {
         },
       ],
     };
-    expect(
-      runSerialized(revealScanOp, [{ passwords: ["s3cret-vm-pass"] }], { document: doc }),
-    ).toEqual({ found: false });
+    const extracted = runSerialized(revealScanOp, [{}], { document: doc });
+    expect(matchCandidates(extracted, ["s3cret-vm-pass"])).toBe(false);
   });
 
   test("revealScanOp serialized source skips script text (inline literal semantics)", () => {
@@ -719,9 +724,72 @@ describe("serialization safety (fresh vm context, no module scope)", () => {
         },
       ],
     };
-    expect(runSerialized(revealScanOp, [{ passwords: [password] }], { document: doc })).toEqual({
-      found: false,
+    const extracted = runSerialized(revealScanOp, [{}], { document: doc });
+    expect(matchCandidates(extracted, [password])).toBe(false);
+  });
+
+  test("0.10.4 T19a: the request never carries password values", () => {
+    // A request whose `passwords` property is a throwing getter: if the op
+    // ever read it, the scan would throw. It must sail through untouched.
+    const password = "s3cret-vm-pass";
+    const doc = {
+      nodeType: 9,
+      childNodes: [
+        {
+          nodeType: 1,
+          tagName: "div",
+          childNodes: [{ nodeType: 3, textContent: `leaked ${password}` }],
+        },
+      ],
+    };
+    const ctx = vm.createContext({ document: doc });
+    const extracted = vm.runInContext(
+      `(() => {
+        const request = {};
+        Object.defineProperty(request, "passwords", { get() { throw new Error("secret read!"); } });
+        return (${revealScanOp.toString()})(request);
+      })()`,
+      ctx,
+    ) as { candidates: string[]; truncated: boolean };
+    expect(extracted.truncated).toBe(false);
+    expect(
+      extracted.candidates.some((candidate) => textContainsInjectedPassword(candidate, [password])),
+    ).toBe(true);
+  });
+
+  test("0.10.4 T19a: prototype-polluted page realm cannot blind the extraction", () => {
+    // Page JS overrides the mutable prototypes the old in-page matcher
+    // depended on (String.prototype.includes to steal/hide needles,
+    // Array.prototype.push to drop candidates). The extractor uses indexed
+    // loops and direct comparisons, and the matching happens in the
+    // navigator realm — the reveal is still found.
+    const password = "s3cret-vm-pass";
+    const ctx = vm.createContext({
+      document: {
+        nodeType: 9,
+        childNodes: [
+          {
+            nodeType: 1,
+            tagName: "div",
+            childNodes: [{ nodeType: 3, textContent: `leaked ${password}` }],
+          },
+          { nodeType: 1, tagName: "input", type: "text", value: password, childNodes: [] },
+        ],
+      },
     });
+    vm.runInContext(
+      "String.prototype.includes = () => false; Array.prototype.push = () => 0; Array.prototype.slice = () => [];",
+      ctx,
+    );
+    const extracted = vm.runInContext(`(${revealScanOp.toString()})({})`, ctx) as {
+      candidates: string[];
+      truncated: boolean;
+    };
+    expect(extracted.truncated).toBe(false);
+    // Match in THIS realm (the navigator process) with clean prototypes.
+    expect(
+      extracted.candidates.some((candidate) => textContainsInjectedPassword(candidate, [password])),
+    ).toBe(true);
   });
 
   test("installClosedShadowRegistry serialized source installs the registry and the scan walks closed roots", () => {
@@ -748,11 +816,13 @@ describe("serialization safety (fresh vm context, no module scope)", () => {
     // serialized scan in the SAME context: the registry key literal must
     // agree between the two serialized functions.
     vm.runInContext("new Element().attachShadow({ mode: 'closed' });", ctx);
-    const found = vm.runInContext(
-      `(${revealScanOp.toString()})(${JSON.stringify({ passwords: [password] })})`,
-      ctx,
-    );
-    expect(found).toEqual({ found: true });
+    const extracted = vm.runInContext(`(${revealScanOp.toString()})({})`, ctx) as {
+      candidates: string[];
+      truncated: boolean;
+    };
+    expect(
+      extracted.candidates.some((candidate) => textContainsInjectedPassword(candidate, [password])),
+    ).toBe(true);
   });
 
   test("the exported registry key matches the inline literal used by the serialized functions", () => {
@@ -793,9 +863,10 @@ describe("textContainsInjectedPassword — snapshot string backstop (round-3 E38
     expect(textContainsInjectedPassword("anything", ["", null as unknown as string])).toBe(false);
   });
 
-  test("semantics mirror the in-page matches() predicate (drift guard)", () => {
-    // The in-page predicate and this node-side copy must agree on the
-    // boundary cases; pin both sides here.
+  test("semantics mirror the extraction pipeline (drift guard)", () => {
+    // 0.10.4 T19a: matching lives node-side now; pin that the extraction
+    // pipeline (runScan) agrees with a direct textContainsInjectedPassword
+    // call on the same candidate for the boundary cases.
     const candidates = [
       "s3cret-ticket-pass",
       "prefix s3cret-ticket-pass suffix",
@@ -806,19 +877,12 @@ describe("textContainsInjectedPassword — snapshot string backstop (round-3 E38
     const passwords = ["s3cret-ticket-pass", "abc"];
     for (const candidate of candidates) {
       const nodeSide = textContainsInjectedPassword(candidate, passwords);
-      // In-page side: run the serialized op against a one-text-node document.
-      const ctx = vm.createContext({
-        document: {
-          childNodes: [{ nodeType: 3, textContent: candidate }],
-        },
-      });
-      const inPage = vm.runInContext(
-        `(${revealScanOp.toString()})(${JSON.stringify({ passwords })})`,
-        ctx,
-      ) as { found: boolean };
-      // The in-page scan accumulates rendered text per node; a single text
-      // node document makes its match decision on exactly this candidate.
-      expect(nodeSide).toBe(inPage.found);
+      // Pipeline side: a one-text-node document makes the extracted
+      // candidate set contain exactly this text.
+      const doc = new FakeDocument();
+      doc.append(new FakeText(candidate));
+      const pipeline = runScan(doc, passwords).found;
+      expect(pipeline).toBe(nodeSide);
     }
   });
 });

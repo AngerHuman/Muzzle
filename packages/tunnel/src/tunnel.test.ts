@@ -315,6 +315,41 @@ describe("createTunnel", () => {
     teardown(b);
   });
 
+  test("0.10.4 T8: inbound bytes (a trickled partial frame) keep the dead window open", async () => {
+    // Regression: lastInboundAt only updated on COMPLETED frames, so a peer
+    // mid-frame — bytes flowing, no frame finished within the window — was
+    // killed as dead. Liveness must follow the bytes.
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA, heartbeatMs: 20, deadWindowMs: 400 });
+    // The peer never answers pings; it only trickles one OP frame in four
+    // chunks, each gap below the dead window but the total span above it.
+    pair.connect(a.hooks, noopHooks());
+    a.tunnel.start();
+    const seen = collect(a.tunnel);
+
+    const encoded = encodeWireMessage(makeOp(42));
+    const quarter = Math.ceil(encoded.length / 4);
+    const chunks = [0, 1, 2, 3].map((i) => encoded.subarray(i * quarter, (i + 1) * quarter));
+
+    pair.socketB.write(chunks[0] as Uint8Array);
+    await sleep(250);
+    expect(a.tunnel.state).toBe("open");
+    pair.socketB.write(chunks[1] as Uint8Array);
+    await sleep(250);
+    expect(a.tunnel.state).toBe("open");
+    pair.socketB.write(chunks[2] as Uint8Array);
+    await sleep(250);
+    // Total span ~750ms > deadWindowMs 400ms, yet every gap was below it.
+    expect(a.tunnel.state).toBe("open");
+    pair.socketB.write(chunks[3] as Uint8Array);
+
+    await waitFor("the completed frame is dispatched", () => seen.length === 1);
+    expect(a.tunnel.state).toBe("open");
+    expect(seen[0]).toMatchObject({ type: MESSAGE_TYPE.OP, opId: 42 });
+
+    teardown(a);
+  });
+
   test("dead window: a silent peer closes with 4408", async () => {
     const pair = new MemorySocketPair();
     const a = createTunnel({ socket: pair.socketA, heartbeatMs: 10, deadWindowMs: 60 });

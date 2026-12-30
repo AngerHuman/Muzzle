@@ -882,7 +882,10 @@ for provider-bound secrets such as Vaultwarden. **Field minimization**: when
 `ref`+`field` (or just `field`) targets a single field, the Hub sends ONLY that
 field's value to the navigator — never both. The navigator verifies the target
 element type immediately before filling: password values go only into
-`<input type="password">`, username values never into password inputs.
+`<input type="password">`, username values never into password inputs
+(0.10.4 T19a: the check cross-reads the IDL `type` property AND the content
+attribute and refuses elements carrying own `type`/`tagName` accessor
+overrides, so a page-defined getter can no longer spoof a password target).
 Browser fill never grants or consumes the plain/inject
 policy modes to resolve external values. External binding/source/provider
 states fail closed onto the shared op error vocabulary (`not_found`,
@@ -941,7 +944,7 @@ granted per-stream TLS egress data path dialed by the EgressManager):
 | `browser_fill_secret`   | `{sessionId, secretKey, ref?, field?}`                                                                                                                    | `{filled, status?, challenge?}` — or `{status: "waiting_human", operationId, expiresAt, summary}` when the secret requires approval (0.10.0 PR 3; the approved fill executes on the Hub at `operations.claim` and returns the same value-free shape)                                       |
 | `browser_screenshot`    | `{sessionId}`                                                                                                                                             | MCP `image` content block (JPEG) - artifact fetch over the direct :9444 media path for `browser_direct_media_v1` clients, legacy inline base64 otherwise                                                                                                                                   |
 | `browser_downloads`     | `{sessionId}`                                                                                                                                             | `{downloads: [{artifactId, filename, mimeType, byteLength, sha256, expiresAt}, ...]}` - the session's recent download descriptors (ring buffer)                                                                                                                                            |
-| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`                                                                                                                                                                     |
+| `browser_download_save` | `{sessionId, artifactId, destPath, overwrite?}`                                                                                                           | `{path, byteLength, sha256}` - fetches the bytes over :9444 (sha256-verified) and writes them atomically to `destPath`, confined to the safe download root (0.10.4 T26a)                                                                                                                   |
 | `browser_close`         | `{sessionId}`                                                                                                                                             | `{ok, recording?}` - metadata-only recording descriptor (Phase 1 `recordVideo`; operator retrieval only)                                                                                                                                                                                   |
 
 The `ref?`/`text?`/`key?`/`x?`/`y?`/`from?`/`to?`/`steps?` markers in the
@@ -1119,12 +1122,26 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   into visible text while the screenshot was already blocked. The snapshot
   additionally runs a string-level backstop on the returned (value-redacted)
   text, so a password that reached the aria capture through an accessible
-  name (aria-label etc.) refuses the snapshot too. Cross-origin frames are SKIPPED and
-  never receive the password values — a deliberate security decision: a
-  third-party iframe's page JS could hook the evaluate argument and steal the
-  passwords, and due to SOP a cross-origin frame cannot read the injected
-  password from another frame's DOM anyway (the password can only appear in
-  the injection frame or same-origin frames). Any input/textarea holding an
+  name (aria-label etc.) refuses the snapshot too. 0.10.4 (T19a) removed the password
+  values from the scan entirely: the request carries NO secrets to ANY
+  frame — the in-page op only EXTRACTS bounded candidate strings (control
+  values, rendered text, every attribute value) and the matching against
+  the injected-password set happens in the navigator process, so no
+  frame's page JS can hook an evaluate argument and steal passwords. The
+  extractor and the closed-shadow registry avoid mutable prototypes
+  (indexed loops, direct comparisons, no getComputedStyle), so page-side
+  prototype overrides cannot blind the scan. Cross-origin frames are
+  SKIPPED (scan scope), and about:blank/about:srcdoc frames are scanned
+  only when a no-argument SOP probe proves they INHERIT the parent origin
+  — a sandboxed one has an opaque origin and is excluded. A truncated or
+  malformed extraction fails CLOSED (the operation is refused). Threat
+  model: the reveal scan is defense-in-depth against BENIGN UI
+  accidentally exposing a filled password (show-password toggles, text
+  mirrored into the DOM); the hard boundary is the pre-fill
+  `allowed_domains` check — a malicious page can read the filled input
+  value with its own JS and render it where no scan looks (canvas, a
+  sandboxed srcdoc iframe, literal CSS pseudo-element content), a
+  documented residual rather than a scan bug. Any input/textarea holding an
   injected password
   while its type is not `password` (Show-password toggle, page-swapped
   element), or any visible text node containing an injected password
@@ -1451,9 +1468,12 @@ requests nothing gets byte-for-byte the pre-0.9.3 result shape.
   byte-identically to static text (`- generic [ref=eN]: text`), so no string
   rule can distinguish it — instead the snapshot operation briefly EMPTIES
   the editable regions in the page around the capture (atomic per-frame
-  clear, original child nodes stashed and re-appended afterwards, shadow
-  roots included, restore guarded against clobbering content added during
-  the window) and refuses the snapshot with the structured error
+  clear, original child nodes stashed NON-ENUMERABLY on the op result
+  object — held by the navigator as a driver JSHandle and passed back to
+  the restore op, never written to the page's globalThis, where page JS
+  could enumerate or tamper with the stash during the capture window
+  (0.10.4 T19a) — and re-appended afterwards, shadow roots included,
+  restore guarded against clobbering content added during the window) and refuses the snapshot with the structured error
   `snapshot_unredactable` (mapped through the Hub to the op error of the
   same name) whenever the clear or the post-capture verification scan cannot
   run on a capturable frame or finds content that reappeared mid-capture.
@@ -1733,7 +1753,18 @@ generic `navigator_error` — the download is captured, stored and described:
 - **Saving.** `browser_download_save {sessionId, artifactId, destPath,
   overwrite?}` fetches the bytes over :9444 (sha256-verified) and writes them
   atomically (unique temp file in the same directory, mode 0600) to an
-  absolute, `..`-free `destPath`; symbolic links are always refused and an
+  absolute, `..`-free `destPath`. 0.10.4 (T26a) confines the write to one
+  allowlisted **safe download root** — `MUZZLE_DOWNLOAD_DIR` when set,
+  otherwise the workspace-scoped `<cwd>/muzzle-downloads` (created on
+  demand, mode 0700): destinations outside the root are refused, dotfile
+  components (`.ssh`, `.bashrc`, …) and the muzzle-internal names
+  (`muzzle-mcp`, `muzzle-mcp.prev`, `activate.json`) are refused at the DTO
+  shape level and again at the write, the muzzle data tree
+  (`~/.local/share/muzzle`, `MUZZLE_RUNTIME_DIR`, `MUZZLE_DATA_DIR`) is a
+  forbidden zone lexically and after realpath resolution, intermediate
+  symlinks are resolved and must stay inside the root, and an executable
+  destination is refused even with `overwrite: true` (a download never
+  strips `+x`). Symbolic-link destinations are always refused and an
   existing destination requires `overwrite: true` — enforced atomically by
   the OS via `link(2)` (EEXIST) when overwrite is false, closing the
   check-then-act race, and via `rename(2)` (which replaces a symlink itself,

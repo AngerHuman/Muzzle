@@ -77,7 +77,12 @@ import {
   SUDO_GATE_PATHS,
   type SudoGatePaths,
 } from "./paths";
-import { assertTrustedSource, checkRuntimeDir, RUNTIME_DIR_MODE } from "./self-install";
+import {
+  assertTrustedSource,
+  type CheckPathOptions,
+  checkRuntimeDir,
+  RUNTIME_DIR_MODE,
+} from "./self-install";
 import { type AgentUser, parseGroup, resolveAgentUser } from "./user";
 
 export const SUDO_GATE_USAGE = `muzzle-mcp --sudo-gate — one-command host setup for the Muzzle sudo gate
@@ -87,7 +92,11 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --allow-uid <uid>       admit this existing uid (the Console prefills it)
   --agent-user <name>     admit this existing account instead of a uid
   --execd-file <path>     offline fallback: install this muzzle-execd binary
+                           (requires --execd-sha256, or the explicit
+                           --allow-unverified-execd-file opt-in)
   --execd-sha256 <hex>    with --execd-file: require this sha256 of the file
+  --allow-unverified-execd-file
+                           explicit opt-in: install --execd-file WITHOUT a digest
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
   --force-downgrade       allow installing an older muzzle-execd than the installed one
   --help                  this text
@@ -161,6 +170,7 @@ export interface SudoGateOptions {
   agentUser: string | null;
   execdFile: string | null;
   execdSha256: string | null;
+  allowUnverifiedExecdFile: boolean;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
   help: boolean;
@@ -182,6 +192,7 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
     agentUser: null,
     execdFile: null,
     execdSha256: null,
+    allowUnverifiedExecdFile: false,
     grantKeysFile: null,
     forceDowngrade: false,
     help: false,
@@ -252,6 +263,9 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
         i = at;
         break;
       }
+      case "--allow-unverified-execd-file":
+        options.allowUnverifiedExecdFile = true;
+        break;
       case "--grant-keys-file": {
         const [value, at] = takeValue(flag, inline, i);
         options.grantKeysFile = value;
@@ -266,6 +280,9 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
 
   if (options.execdSha256 !== null && options.execdFile === null) {
     throw new Error("--execd-sha256 only makes sense with --execd-file");
+  }
+  if (options.allowUnverifiedExecdFile && options.execdFile === null) {
+    throw new Error("--allow-unverified-execd-file only makes sense with --execd-file");
   }
   return options;
 }
@@ -346,16 +363,37 @@ async function resolveExecdArtifact(options: {
   execdFile: string | null;
   /** Optional sha256 pin for the `--execd-file` bytes (hex, lowercase). */
   execdSha256: string | null;
+  /** Explicit opt-in to install `--execd-file` without a digest. */
+  allowUnverifiedExecdFile: boolean;
+  /** Ownership inputs for the `--execd-file` trusted-source check. */
+  check: CheckPathOptions;
+  /** `statSync` seam for the trusted-source check. */
+  stat?: (path: string) => { isDirectory(): boolean; isFile(): boolean; uid: number; mode: number };
   /** The cached mTLS mint (once per run): token + the promised sha256. */
   getMint: () => Promise<SudoExecdDownloadTokenResult>;
   fetch: FetchFn;
   config: Config;
+  log: (line: string) => void;
 }): Promise<ExecdArtifact> {
   if (options.execdFile !== null) {
+    // 0.10.4 T12: the file is installed and then executed as root, so it is
+    // verified BEFORE anything is written — a sha256 pin (or the explicit
+    // opt-in) AND a trusted source path. Nothing the agent user could have
+    // written is ever installed as the root executor.
+    if (options.execdSha256 === null && !options.allowUnverifiedExecdFile) {
+      throw new Error(
+        "refusing to install an unverified --execd-file: pass --execd-sha256 <hex> " +
+          "(the sha256sum of the file), or --allow-unverified-execd-file to accept " +
+          "the risk explicitly",
+      );
+    }
+    assertTrustedSource({
+      binaryPath: options.execdFile,
+      check: options.check,
+      ...(options.stat === undefined ? {} : { stat: options.stat }),
+    });
     const bytes = new Uint8Array(readFileSync(options.execdFile));
     if (bytes.length === 0) throw new Error(`${options.execdFile} is empty`);
-    // The offline path pins by `--execd-sha256`; without it there is nothing
-    // to compare the bytes against (a truncated binary installed as root).
     if (options.execdSha256 !== null) {
       const actual = sha256Hex(bytes);
       if (actual !== options.execdSha256) {
@@ -363,6 +401,11 @@ async function resolveExecdArtifact(options: {
           `${options.execdFile} failed its sha256 check (expected ${options.execdSha256}, got ${actual})`,
         );
       }
+    } else {
+      options.log(
+        "warning — installing --execd-file WITHOUT a sha256 pin " +
+          "(explicit --allow-unverified-execd-file)",
+      );
     }
     return { bytes, source: "file" };
   }
@@ -1007,9 +1050,17 @@ export async function runSudoGate(
           paths,
           execdFile: options.execdFile,
           execdSha256: options.execdSha256,
+          allowUnverifiedExecdFile: options.allowUnverifiedExecdFile,
+          check: {
+            passwdPath: paths.passwd,
+            groupPath: paths.group,
+            ...(deps.readFile === undefined ? {} : { read: deps.readFile }),
+          },
+          ...(deps.stat === undefined ? {} : { stat: deps.stat }),
           getMint,
           fetch: fetchFn,
           config: cfg,
+          log,
         }),
         exec,
         forceDowngrade: options.forceDowngrade,

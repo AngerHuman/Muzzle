@@ -53,8 +53,31 @@ describe("the interpreter denylist", () => {
     expect(isInterpreterBasename("Dash")).toBe(true);
     // Only the basename is compared, so a normal command keeps working.
     expect(isInterpreterBasename("git")).toBe(false);
-    expect(isInterpreterBasename("python3.12")).toBe(false);
     expect(isInterpreterBasename("busybox")).toBe(false);
+  });
+
+  test("0.10.4 T12: versioned interpreters do not bypass the denylist after realpathSync", () => {
+    // Regression: the resolved binary keeps its versioned name, and the old
+    // exact-match check let python3.12 / node20 through.
+    for (const name of [
+      "python3.12",
+      "python3.11",
+      "python2.7",
+      "node20",
+      "nodejs18",
+      "perl5.36",
+      "ruby3.1",
+      "bash5",
+      "dash0.5",
+    ]) {
+      expect(isInterpreterBasename(name), name).toBe(true);
+    }
+    // Ordinary versioned binaries whose stem is NOT denied keep working.
+    for (const name of ["git2", "curl8", "openssl3", "vim9", "sum"]) {
+      expect(isInterpreterBasename(name), name).toBe(false);
+    }
+    expect(() => assertNotInterpreter("/usr/bin/python3.12")).toThrow(InvariantError);
+    expect(() => assertNotInterpreter("/usr/bin/git")).not.toThrow();
   });
 
   test("assertNotInterpreter refuses a shell and accepts an ordinary binary", () => {

@@ -12,32 +12,43 @@
  * pseudo-element. A screenshot taken in that state discloses the secret to
  * the agent (and to anything the agent's output reaches).
  *
- * Approach: the navigator keeps a RAM-only Set of every password value it
- * injected this document (never logged, never in errors or responses). While
- * that set is non-empty, screenshot() runs this read-only scan across all
- * same-origin page frames and shadow roots before AND after the capture:
+ * Approach (0.10.4 T19a — candidates out, match in the navigator process):
+ * the navigator keeps a RAM-only Set of every password value it injected
+ * this document (never logged, never in errors or responses). While that
+ * set is non-empty, screenshot() and snapshot() run this read-only scan
+ * across all same-origin page frames and shadow roots before AND after the
+ * capture. The in-page op (revealScanOp) EXTRACTS candidate strings —
+ * control values, rendered text, attribute values — and returns them; the
+ * MATCHING against the injected passwords happens in the navigator process
+ * (textContainsInjectedPassword). Plaintext passwords NEVER cross into the
+ * page main world as evaluate arguments: page JS hooks (overridden
+ * String.prototype.includes, Array.prototype.push, Function.prototype.call,
+ * …) could otherwise observe the secrets passed as arguments. The in-page
+ * op therefore also avoids mutable String.prototype/Array.prototype methods
+ * and getComputedStyle entirely (indexed loops, direct comparisons), so a
+ * page that pollutes prototypes cannot silently blind the extraction.
  *
- *   A) any input/textarea whose value equals or contains an injected
- *      password while its type is NOT "password" (a Show-password toggle or
- *      a page that swapped the element) — checked regardless of visibility.
- *      EXACT matches (value === password) are detected regardless of
- *      password length; substring matches require length >= 4 to avoid
- *      tiny-string false positives. With `includePasswordInputs` (used by
- *      the SPA route-change reconciliation in sessions.ts) password inputs
- *      are checked too, so the caller can prove a secret is fully gone from
- *      the DOM before dropping it.
- *   B) any RENDERED text containing an injected password (page JS copying
- *      the value into a div/span/toast). Rendered text is accumulated
- *      bottom-up during the walk, so passwords split across adjacent text
- *      nodes or inline spans (pass<span>word</span>) are detected at every
- *      ancestor level — while text inside elements that never render
+ * What the candidates cover:
+ *   A) any input/textarea VALUE (password inputs only when
+ *      includePasswordInputs is set — used by the SPA route-change
+ *      reconciliation, which must prove a secret is fully gone from every
+ *      control before dropping it; the screenshot/snapshot gates leave it
+ *      off because a masked password input is not a reveal);
+ *   B) RENDERED text, accumulated bottom-up during the walk, so passwords
+ *      split across adjacent text nodes or inline spans
+ *      (pass<span>word</span>) appear in every ancestor's candidate — while
+ *      text inside elements that never render
  *      (script/style/template/noscript/head) and inside inline
- *      `display: none` subtrees never contributes (no more false positives
- *      from inline JS/CSS that merely mentions a password substring).
- *   C) any element whose ::before/::after/::marker computed `content`
- *      renders an attribute carrying a password (`content: attr(data-pw)`).
- *      getComputedStyle is only consulted when an attribute value actually
- *      matches a password, so ordinary pages pay nothing.
+ *      `display: none` subtrees never contributes;
+ *   C) every element's ATTRIBUTE VALUES — 0.10.4 T19a: this replaces the
+ *      old getComputedStyle-gated CSS attr() check. A `content: attr(data-pw)`
+ *      reveal renders the attribute value, so the attribute value itself is
+ *      the candidate; flagging any attribute that carries a secret is a
+ *      fail-closed SUPERSET of the old behavior (the old code additionally
+ *      required the computed content to reference the attribute). Literal
+ *      pseudo-element `content: "…"` strings are no longer scanned (the old
+ *      code only caught those when an attribute matched too) — documented
+ *      boundary, same class as canvas rendering.
  *
  * Shadow roots: OPEN shadow roots are pierced directly. CLOSED shadow roots
  * are unreachable from page JS, so the navigator installs a per-frame
@@ -46,10 +57,14 @@
  * Element.prototype.attachShadow records every closed root under a
  * non-configurable global key, and this scan walks those roots too.
  *
+ * Extraction bounds: per frame the op caps the candidate count and the
+ * summed candidate characters; exceeding either sets `truncated`, and the
+ * caller FAILS CLOSED (a reveal beyond the bound must not pass silently).
+ *
  * A match — or a scan that cannot run (evaluation error, detached frame,
- * timeout) — fails the screenshot closed with screenshot_blocked_sensitive.
- * The scan is read-only: it never mutates the DOM, so page JS cannot observe
- * it and the page state is untouched.
+ * timeout, truncation) — fails the screenshot closed with
+ * screenshot_blocked_sensitive. The scan is read-only: it never mutates the
+ * DOM, so page JS cannot observe it and the page state is untouched.
  *
  * Visibility semantics (Antigravity review fix): only inline
  * `display: none` skips a subtree's TEXT — it genuinely prevents rendering
@@ -60,60 +75,73 @@
  * fail-closed (a false positive blocks, a false negative would leak).
  * Form-control values (A) are checked regardless of visibility.
  *
+ * Threat model (0.10.4 T19a, documented in docs/design/navigator.md): the
+ * reveal scan is DEFENSE-IN-DEPTH against benign UI (accidental reveals,
+ * show-password toggles, framework re-renders). The HARD boundary is
+ * pre-fill: a secret only ever goes to Hub-allowed domains
+ * (allowed_domains) and same-origin fill targets. A sufficiently malicious
+ * page can still bypass DOM inspection (canvas/WebGL rendering, tampered
+ * DOM getters) — accepted and documented.
+ *
  * Known boundaries (accepted, documented):
  * - stylesheet-driven `display: none` (CSS classes) is not computed, so a
  *   password in a class-hidden element still blocks (fail-closed direction);
  * - a page that renders the password via canvas/WebGL or an image cannot be
- *   detected by DOM inspection (out of scope for the MVP);
+ *   detected by DOM inspection (out of scope);
+ * - literal pseudo-element `content: "…"` strings are not scanned (see C);
  * - a page that obtains the NATIVE attachShadow (e.g. from a fresh
  *   same-origin iframe's Element.prototype) can create closed roots the
- *   registry never sees — an advanced bypass beyond this MVP's arms race;
- * - cross-origin frames never receive the password values (see
- *   runRevealScan in sessions.ts), and after the fill_secret cross-origin
- *   fix (ticket bafyreif3wvdw4dfd2lk3cqp3kdzgdwyxb56aafnu4gkscaue6gsa2kydxq)
- *   a secret is never injected into a cross-origin frame in the first place.
+ *   registry never sees — an advanced bypass beyond this arms race;
+ * - cross-origin frames are never scanned (SOP: the injected secret can
+ *   only appear in the injection frame or same-origin frames), and no
+ *   frame — same-origin or not — ever receives the password values.
  */
 
+/**
+ * The in-page extraction request. 0.10.4 T19a: NO password values — the
+ * request carries only the non-secret includePasswordInputs flag, so page
+ * JS can never observe an injected secret via hooked prototypes during the
+ * scan.
+ */
 export interface RevealScanRequest {
   /**
-   * The injected password values to look for. Passed as the evaluate
-   * argument to SAME-ORIGIN frames only (see runRevealScan in sessions.ts);
-   * never logged, never returned.
-   */
-  passwords: string[];
-  /**
-   * Also check <input type="password"> values (default false — a password
+   * Also extract <input type="password"> VALUES (default false — a password
    * input's value is masked in renders and must not itself trigger a
-   * block). Used by the route-change reconciliation scan, which must prove
-   * a secret is gone from EVERY control before dropping it.
+   * block). Used by the route-change reconciliation, which must prove a
+   * secret is gone from EVERY control before dropping it.
    */
   includePasswordInputs?: boolean;
 }
 
 export interface RevealScanResult {
-  /** Whether any injected password is visibly revealed in this frame. */
-  found: boolean;
+  /**
+   * Candidate strings extracted from this frame: control values, rendered
+   * text (per-node accumulated) and attribute values. The navigator process
+   * matches them against the injected passwords
+   * (textContainsInjectedPassword) — the page never sees the secrets.
+   */
+  candidates: string[];
+  /**
+   * True when the extraction hit its count/character bounds — the caller
+   * fails closed (treats the frame as revealing).
+   */
+  truncated: boolean;
 }
 
 /**
- * Node-side mirror of revealScanOp's in-page `matches()` predicate, used by
- * the snapshot path as a string-level backstop on the captured (and
- * value-redacted) snapshot text: a line that contains an injected password
- * refuses the snapshot even when the DOM walk found nothing (e.g. the page
- * put the password into an aria-label/accessible name, which is attributes
- * rather than rendered text and therefore invisible to the DOM scan but
- * present in the aria capture).
+ * Node-side mirror of the match predicate, used on the extracted candidates
+ * and as a string-level backstop on the captured (and value-redacted)
+ * snapshot text: a line that contains an injected password refuses the
+ * snapshot even when the DOM walk found nothing (e.g. the page put the
+ * password into an aria-label/accessible name, which is attributes rather
+ * than rendered text and therefore invisible to the DOM scan but present
+ * in the aria capture).
  *
- * Semantics are IDENTICAL to the in-page predicate — keep the two in sync:
+ * Semantics:
  * - exact match (candidate === password) detects any password regardless of
  *   length;
  * - substring match (candidate contains password) requires password length
  *   >= 4 to avoid tiny-string false positives.
- *
- * The minimum length (4) is duplicated as an inline literal inside
- * revealScanOp (serialized-function contract); this node-side copy is a
- * plain module binding. The vm serialization tests in reveal-scan.test.ts
- * pin the in-page literal; the unit tests below pin this one.
  */
 export function textContainsInjectedPassword(candidate: string, passwords: string[]): boolean {
   if (candidate === "") return false;
@@ -155,8 +183,12 @@ interface RevealDomEl extends RevealDomNode {
   style?: { display?: string } | null;
   shadowRoot?: RevealDomNode | null;
   attributes?: ArrayLike<unknown>;
-  getAttribute?: (name: string) => string | null;
 }
+
+/** Per-frame extraction bounds are INLINE LITERALS inside revealScanOp
+ * (serialized-function contract: the in-page function cannot reference
+ * module-scope bindings) — 16_384 candidates / 1_048_576 summed chars;
+ * exceeding either sets `truncated` and the caller fails closed. */
 
 /**
  * Context init script (ticket
@@ -175,14 +207,21 @@ interface RevealDomEl extends RevealDomNode {
  * Tamper resistance: the registry getter is frozen and defined
  * non-writable/non-configurable, and it returns COPIES of the internal
  * array, so page JS can neither replace the getter nor mute the registry by
- * mutating what it returns.
+ * mutating what it returns. 0.10.4 T19a: the copy is a manual indexed loop
+ * (no Array.prototype.slice) and the record is an indexed assignment (no
+ * Array.prototype.push) — mutable-prototype overrides cannot blind it.
  */
 export function installClosedShadowRegistry(): void {
   const g = globalThis as unknown as Record<string, unknown>;
   const KEY = "__muzzle_closed_shadow_roots__";
   if (g[KEY] !== undefined) return; // already installed in this frame
   const roots: unknown[] = [];
-  const read = Object.freeze(() => roots.slice());
+  const read = Object.freeze(() => {
+    // Manual copy — no Array.prototype.slice (mutable prototype).
+    const out: unknown[] = [];
+    for (let i = 0; i < roots.length; i++) out[i] = roots[i];
+    return out;
+  });
   try {
     Object.defineProperty(g, KEY, {
       value: read,
@@ -199,7 +238,7 @@ export function installClosedShadowRegistry(): void {
   const original = proto.attachShadow as (this: unknown, init: { mode?: string }) => unknown;
   const wrapped = function (this: unknown, init: { mode?: string }): unknown {
     const root = original.call(this, init);
-    if (init != null && init.mode === "closed") roots.push(root);
+    if (init != null && init.mode === "closed") roots[roots.length] = root;
     return root;
   };
   try {
@@ -212,16 +251,23 @@ export function installClosedShadowRegistry(): void {
 
 /**
  * The in-page half of the reveal scan, executed via frame.evaluate in every
- * SAME-ORIGIN frame of the page (cross-origin frames never receive the
- * password values — see runRevealScan in sessions.ts).
+ * SAME-ORIGIN frame of the page. 0.10.4 T19a: it EXTRACTS candidates and
+ * returns them — the request carries no secrets and the matching happens in
+ * the navigator process (see the module header).
  *
  * SELF-CONTAINED BY CONTRACT: Playwright serializes this function's source
  * and runs it inside the page, so it may reference ONLY its parameter and
  * globalThis — no module-scope runtime values, no imports, no closures.
  * (Type-only references are erased at runtime and are safe.) Every constant
- * is an INLINE LITERAL below (the minimum match length, the registry key) —
- * a module-scope binding would throw ReferenceError in a real page and fail
- * every post-secret screenshot closed. Keep every helper inline below.
+ * is an INLINE LITERAL below (the bounds, the registry key) — a module-scope
+ * binding would throw ReferenceError in a real page and fail every
+ * post-secret screenshot closed. Keep every helper inline below.
+ *
+ * Mutable-prototype hardening (0.10.4 T19a): the walk uses indexed loops
+ * and direct comparisons only — no Array.prototype.push/slice, no
+ * String.prototype includes/toLowerCase, no Set, no getComputedStyle — so a
+ * page that overrides those prototypes cannot silently blind the extraction
+ * (and never observes a secret: none is passed).
  *
  * Unit tests call this function directly in Bun against a fake
  * globalThis.document, AND evaluate its serialized source in a fresh
@@ -237,49 +283,35 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
     throw new Error("reveal scan: no document");
   }
 
-  const passwords: string[] = [];
-  for (const p of request.passwords) {
-    if (typeof p === "string" && p.length > 0) passwords.push(p);
-  }
-  if (passwords.length === 0) return { found: false };
-
   const includePasswordInputs = request.includePasswordInputs === true;
 
-  // Substring needles: only passwords long enough to avoid tiny-string
-  // false positives. Exact matches are checked separately against ALL
-  // passwords regardless of length. The minimum length (4) is an INLINE
-  // LITERAL — this function is serialized into the page and cannot
-  // reference module-scope bindings.
-  const substringNeedles: string[] = [];
-  for (const p of passwords) {
-    if (p.length >= 4) substringNeedles.push(p);
-  }
+  // Candidate collector with hard bounds — indexed assignment only (no
+  // Array.prototype.push). Exceeding either bound sets truncated; the
+  // caller fails closed.
+  const candidates: string[] = [];
+  let totalChars = 0;
+  let truncated = false;
+  const addCandidate = (value: string): void => {
+    if (truncated) return;
+    if (value === "") return;
+    if (candidates.length >= 16_384) {
+      truncated = true;
+      return;
+    }
+    totalChars += value.length;
+    if (totalChars > 1_048_576) {
+      truncated = true;
+      return;
+    }
+    candidates[candidates.length] = value;
+  };
 
   const asArray = (list: ArrayLike<unknown> | undefined): unknown[] => {
     const out: unknown[] = [];
     if (list !== undefined) {
-      for (let i = 0; i < list.length; i++) out.push(list[i]);
+      for (let i = 0; i < list.length; i++) out[i] = list[i];
     }
     return out;
-  };
-
-  /**
-   * Check a candidate string against the injected passwords.
-   * Exact match (candidate === password) detects any password regardless of
-   * length — a short password appearing verbatim as a complete value/text
-   * is a real reveal, not a false positive. Substring match (candidate
-   * contains password) requires length >= 4 to avoid tiny-string false
-   * positives like "a" or "ab" matching everywhere.
-   */
-  const matches = (candidate: string): boolean => {
-    if (candidate === "") return false;
-    for (const p of passwords) {
-      if (candidate === p) return true; // exact match, any length
-    }
-    for (const needle of substringNeedles) {
-      if (candidate.includes(needle)) return true;
-    }
-    return false;
   };
 
   /**
@@ -299,96 +331,29 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
   // text, so scanning it only produces false positives (an inline script or
   // stylesheet that merely mentions a password substring must not block
   // screenshots). Skipped entirely — no descent, no text, no controls.
-  const NON_RENDERED_TAGS = new Set(["script", "style", "template", "noscript", "head"]);
+  // Direct comparisons (no Set.prototype.has — mutable prototype); HTML
+  // tagName is uppercase, XML/SVG preserves the authored case, so both
+  // spellings are accepted.
+  const isNonRenderedTag = (tag: string): boolean =>
+    tag === "script" ||
+    tag === "SCRIPT" ||
+    tag === "style" ||
+    tag === "STYLE" ||
+    tag === "template" ||
+    tag === "TEMPLATE" ||
+    tag === "noscript" ||
+    tag === "NOSCRIPT" ||
+    tag === "head" ||
+    tag === "HEAD";
 
-  // ---------------------------------------------------------------------
-  // (C) CSS-generated attribute reveal: `content: attr(data-pw)` on a
-  // pseudo-element renders the attribute's value visibly while the element
-  // textContent stays empty.
-  // ---------------------------------------------------------------------
-
-  const getComputedStyleFn = g.getComputedStyle as
-    | ((el: unknown, pseudo?: string) => { content?: unknown } | null)
-    | undefined;
-
-  const attrValue = (el: RevealDomEl, name: string): string | null => {
-    if (typeof el.getAttribute !== "function") return null;
-    try {
-      const value = el.getAttribute(name);
-      return typeof value === "string" ? value : null;
-    } catch {
-      return null;
-    }
-  };
-
-  /** Whether any attribute value of the element matches a password. */
-  const anyAttributeMatches = (el: RevealDomEl): boolean => {
-    for (const raw of asArray(el.attributes)) {
-      const attr = raw as { value?: unknown };
-      if (typeof attr.value === "string" && attr.value !== "" && matches(attr.value)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  /**
-   * Attribute names referenced by attr() in a computed `content` string.
-   * Returns null when the content references attr() but no name could be
-   * parsed — the caller fails closed in that case.
-   */
-  const extractAttrNames = (content: string): string[] | null => {
-    if (!content.toLowerCase().includes("attr(")) return [];
-    const names: string[] = [];
-    const re = /attr\(\s*([^,)\s]+)/g;
-    let m: RegExpExecArray | null = re.exec(content);
-    while (m !== null) {
-      const name = m[1];
-      if (typeof name === "string" && name !== "") names.push(name.toLowerCase());
-      m = re.exec(content);
-    }
-    return names.length > 0 ? names : null;
-  };
-
-  /**
-   * (C) check for one element. getComputedStyle is only consulted when an
-   * attribute value actually matches a password — the common case (no
-   * attribute carries a secret) never pays for style computation.
-   */
-  const checkCssAttributeReveal = (el: RevealDomEl): boolean => {
-    if (typeof getComputedStyleFn !== "function") return false;
-    if (!anyAttributeMatches(el)) return false;
-    for (const pseudo of ["::before", "::after", "::marker"]) {
-      let content = "";
-      try {
-        const style = getComputedStyleFn.call(g, el, pseudo);
-        content = String(style?.content ?? "");
-      } catch {
-        continue;
-      }
-      if (content === "" || content === "none" || content === "normal") continue;
-      // Browsers that resolve attr() in the computed value render the
-      // substituted text directly — the content string is rendered text.
-      if (matches(content)) return true;
-      const names = extractAttrNames(content);
-      if (names === null) {
-        // attr() referenced but unparseable — fail closed: an attribute
-        // already matched a password above.
-        return true;
-      }
-      for (const name of names) {
-        const value = attrValue(el, name);
-        if (value !== null && matches(value)) return true;
-      }
-    }
-    return false;
-  };
+  const isInputTag = (tag: string): boolean => tag === "input" || tag === "INPUT";
+  const isTextareaTag = (tag: string): boolean => tag === "textarea" || tag === "TEXTAREA";
 
   // ---------------------------------------------------------------------
   // The walk: iterative post-order over one tree. Each node's RENDERED text
   // is the concatenation of its rendered descendants, accumulated on exit
   // and folded into the parent — so passwords split across adjacent text
-  // nodes or inline elements are detected at every ancestor level, while
+  // nodes or inline elements appear in every ancestor's candidate, while
   // non-rendered subtrees and inline display:none subtrees contribute
   // nothing. Shadow roots are scanned as separate trees (appended to the
   // caller's worklist).
@@ -407,7 +372,7 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
     displayNone: boolean;
   }
 
-  const scanTree = (tree: TreeRef, trees: TreeRef[]): boolean => {
+  const scanTree = (tree: TreeRef, trees: TreeRef[]): void => {
     const stack: WalkItem[] = [
       {
         node: tree.root,
@@ -429,56 +394,62 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
           if (nodeType === 3) {
             // Text node: contributes its text unless the subtree is
             // display:none. Marked entered so it folds on the next pop.
-            stack.push({
+            stack[stack.length] = {
               node: child,
               displayNone: item.displayNone,
               entered: true,
               text: child.textContent ?? "",
               parent: item,
-            });
+            };
             continue;
           }
           if (nodeType !== 1) continue; // comments etc. contribute nothing
-          const tag = (child.tagName ?? "").toLowerCase();
-          if (NON_RENDERED_TAGS.has(tag)) continue; // never rendered
+          const tag = child.tagName ?? "";
+          if (isNonRenderedTag(tag)) continue; // never rendered
           const childDisplayNone = item.displayNone || isDisplayNone(child);
-          // (A) form control holding an injected password while NOT a
-          // password input — checked regardless of visibility (a hidden
-          // type=text input holding the password is still a reveal risk).
-          // Exact value match is detected for passwords of ANY length.
-          if (tag === "input" || tag === "textarea") {
-            const type = tag === "input" ? (child.type ?? "").toLowerCase() : "";
-            const value = child.value ?? "";
-            const isPasswordInput = tag === "input" && type === "password";
-            if ((!isPasswordInput || includePasswordInputs) && value !== "" && matches(value)) {
-              return true;
+          // (A) form-control value — extracted regardless of visibility (a
+          // hidden type=text input holding the password is still a reveal
+          // risk). Password inputs only when the caller asked (their value
+          // is masked in renders and is not itself a reveal).
+          if (isInputTag(tag) || isTextareaTag(tag)) {
+            const type = isInputTag(tag) ? (child.type ?? "") : "";
+            const isPasswordInput = isInputTag(tag) && (type === "password" || type === "PASSWORD");
+            if (!isPasswordInput || includePasswordInputs) {
+              addCandidate(child.value ?? "");
             }
           }
-          // (C) CSS-generated attribute reveal.
-          if (checkCssAttributeReveal(child)) return true;
+          // (C) attribute values — 0.10.4 T19a: every attribute value is a
+          // candidate, so a `content: attr(data-pw)` reveal (which renders
+          // the attribute value) is caught fail-closed even without
+          // getComputedStyle. This is a fail-closed superset of the old
+          // computed-content-gated check.
+          const attrs = asArray(child.attributes);
+          for (let a = 0; a < attrs.length; a++) {
+            const attr = attrs[a] as { value?: unknown };
+            if (typeof attr.value === "string") addCandidate(attr.value);
+          }
           // Shadow roots are scanned as separate trees.
           if (child.shadowRoot != null) {
-            trees.push({ root: child.shadowRoot, displayNone: childDisplayNone });
+            trees[trees.length] = { root: child.shadowRoot, displayNone: childDisplayNone };
           }
-          stack.push({
+          stack[stack.length] = {
             node: child,
             displayNone: childDisplayNone,
             entered: false,
             text: "",
             parent: item,
-          });
+          };
         }
         continue;
       }
-      // Exit: match this node's accumulated rendered text, then fold it
-      // into the parent (unless the subtree is display:none).
+      // Exit: emit this node's accumulated rendered text as a candidate,
+      // then fold it into the parent (unless the subtree is display:none).
       stack.pop();
       if (!item.displayNone) {
-        if (item.text !== "" && matches(item.text)) return true;
+        addCandidate(item.text);
         if (item.parent !== null) item.parent.text += item.text;
       }
     }
-    return false;
   };
 
   // Tree worklist: the document, plus every shadow root discovered during
@@ -491,26 +462,31 @@ export function revealScanOp(request: RevealScanRequest): RevealScanResult {
     if (typeof registry !== "function") {
       // The key exists but is not the frozen getter — page JS tampered with
       // the registry. Fail closed.
-      return { found: true };
+      return { candidates: [], truncated: true };
     }
     let roots: unknown;
     try {
       roots = (registry as () => unknown)();
     } catch {
-      return { found: true }; // tampered/neutered — fail closed
+      return { candidates: [], truncated: true }; // tampered/neutered — fail closed
     }
-    if (Array.isArray(roots)) {
-      for (const root of roots) {
-        if (root !== null && typeof root === "object") {
-          trees.push({ root: root as RevealDomNode, displayNone: false });
+    // No Array.isArray (mutable prototype): accept any array-like with a
+    // numeric length and iterate it by index.
+    if (roots !== null && typeof roots === "object") {
+      const list = roots as { length?: unknown };
+      if (typeof list.length === "number" && list.length >= 0) {
+        for (let i = 0; i < list.length; i++) {
+          const root = (roots as ArrayLike<unknown>)[i];
+          if (root !== null && typeof root === "object") {
+            trees[trees.length] = { root: root as RevealDomNode, displayNone: false };
+          }
         }
       }
     }
   }
 
   for (let i = 0; i < trees.length; i++) {
-    const tree = trees[i] as TreeRef;
-    if (scanTree(tree, trees)) return { found: true };
+    scanTree(trees[i] as TreeRef, trees);
   }
-  return { found: false };
+  return { candidates, truncated };
 }

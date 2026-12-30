@@ -16,6 +16,7 @@ class StubTool extends Tool {
   readonly name: string;
   readonly description = "stub tool";
   readonly inputSchema = { type: "object", properties: {} };
+  executions = 0;
 
   constructor(
     name: string,
@@ -26,6 +27,7 @@ class StubTool extends Tool {
   }
 
   async execute(_input: unknown): Promise<unknown> {
+    this.executions += 1;
     return this.result;
   }
 }
@@ -296,6 +298,40 @@ describe("era and request-shape edge cases", () => {
     expect(await handler.handle({ method: "ping" })).toBeUndefined();
     expect(await handler.handle({ method: "notifications/cancelled" })).toBeUndefined();
     expect(await handler.handle({ method: "made/up" })).toBeUndefined();
+  });
+
+  test("0.10.4 T8: request methods without an id get no answer either", async () => {
+    const { handler } = makeHandler();
+    expect(await handler.handle({ method: "server/discover", params: {} })).toBeUndefined();
+    expect(await handler.handle({ method: "initialize", params: {} })).toBeUndefined();
+    expect(await handler.handle({ method: "tools/list", params: {} })).toBeUndefined();
+  });
+
+  test("0.10.4 T8: an id-less tools/call is refused — no execution, no answer", async () => {
+    // Regression: an id-less tools/call ran fire-and-forget, bypassing the
+    // concurrency cap and abortAll, and stdio printed a truthy id-less
+    // response for it.
+    const tool = new StubTool("whoami", { pid: 42 });
+    const logs: string[] = [];
+    const handler = createMcpHandler({ tools: [tool], log: (msg) => logs.push(msg) });
+    await handler.handle({ id: 1, method: "server/discover", params: {} });
+
+    const response = await handler.handle({
+      method: "tools/call",
+      params: { name: "whoami", arguments: {} },
+    });
+    expect(response).toBeUndefined();
+    expect(tool.executions).toBe(0);
+    expect(logs.some((line) => line.includes("refused id-less tools/call"))).toBe(true);
+
+    // The refusal does not poison the handler: an id-bearing call still runs.
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: { name: "whoami", arguments: {} },
+    });
+    expect(resultOf(call).resultType).toBe("complete");
+    expect(tool.executions).toBe(1);
   });
 });
 

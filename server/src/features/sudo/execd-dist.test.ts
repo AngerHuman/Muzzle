@@ -96,6 +96,55 @@ describe("ExecdDistribution: latest execd-v* release", () => {
     expect(await dist.latestRelease()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
   });
 
+  test("0.10.4 T12: the release list is paginated — an execd release past the first 30 tags is found", async () => {
+    // Regression: the single-page fetch (per_page=30, no page loop) reported
+    // "no execd-v* release found" when thirty newer app v* tags filled page 1.
+    const page1 = Array.from({ length: 30 }, (_, i) => ({
+      tag_name: `v0.9.${30 - i}`,
+      assets: [],
+    }));
+    const page2 = [
+      {
+        tag_name: "execd-v2.1.0",
+        published_at: "2026-02-01T00:00:00Z",
+        assets: [
+          {
+            name: "muzzle-execd-2.1.0-linux-x64",
+            browser_download_url: "https://dl.test/execd-x64",
+          },
+          { name: "sha256sums.txt", browser_download_url: "https://dl.test/sums" },
+        ],
+      },
+    ];
+    const urls: string[] = [];
+    const fetch: ReleaseFetchFn = async (url) => {
+      urls.push(url);
+      if (url.includes("/releases?")) {
+        const page = Number(new URL(url).searchParams.get("page") ?? "1");
+        const entries = page === 1 ? page1 : page2;
+        return { status: 200, json: async () => entries, bytes: async () => new Uint8Array() };
+      }
+      return { status: 404, json: async () => ({}), bytes: async () => new Uint8Array() };
+    };
+    const root = mkdtempSync(join(tmpdir(), "muzzle-execd-dist-"));
+    dirs.push(root);
+    const dist = new ExecdDistribution({
+      config: {
+        artifactDir: join(root, "artifacts"),
+        execdGithubRepo: "AngerHuman/Muzzle",
+        execdGithubApiBase: "https://api.test",
+      } as unknown as ServerConfig,
+      fetchFn: fetch,
+      isExclaveAllowed: () => true,
+    });
+
+    expect(await dist.latestRelease()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
+    const listUrls = urls.filter((url) => url.includes("/releases?"));
+    expect(listUrls).toHaveLength(2);
+    expect(listUrls[0]).toContain("per_page=30");
+    expect(listUrls[1]).toContain("page=2");
+  });
+
   test("a newer execd-v* prerelease is skipped in favour of the last stable one", async () => {
     const github = fakeGithub();
     github.releases.unshift({

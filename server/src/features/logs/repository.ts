@@ -93,11 +93,22 @@ export function pruneOpLogs(
     .all(maxRowsPerExclave) as Array<{ exclave_id: string }>;
 
   for (const { exclave_id: exclaveId } of overCap) {
+    // 0.10.4 T12: keep the newest `maxRowsPerExclave` rows by id ORDER, not
+    // by `MAX(id) - cap` arithmetic — ids are global across exclaves, so a
+    // per-exclave id sequence has gaps and the subtraction deleted the wrong
+    // rows (too many, or too few). The subquery names the (cap+1)-th newest
+    // id; everything at or below it goes. At or under the cap the subquery
+    // returns NULL and nothing is deleted.
     deleted += db
       .query(
         `DELETE FROM ops_log
          WHERE exclave_id = ?1
-           AND id <= (SELECT MAX(id) FROM ops_log WHERE exclave_id = ?1) - ?2`,
+           AND id <= (
+             SELECT id FROM ops_log
+             WHERE exclave_id = ?1
+             ORDER BY id DESC
+             LIMIT 1 OFFSET ?2
+           )`,
       )
       .run(exclaveId, maxRowsPerExclave).changes;
   }

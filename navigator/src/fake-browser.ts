@@ -2,11 +2,16 @@
  * Shared fake-browser harness for the navigator session tests (extracted
  * from sessions-tickets.test.ts in 0.9.19 so the drag/reload/deadline suites
  * exercise the same fake Page/Context/Browser surface). The fake browser
- * runs the REAL in-page functions (marker stamp/check, reveal scan,
- * challenge scan, target checks, editable-content ops) inside per-frame
- * node:vm contexts — each context is a fresh globalThis, so a simulated
- * navigation naturally loses non-configurable marker properties, exactly
- * like a real browser.
+ * runs the REAL in-page functions (reveal scan, challenge scan, target
+ * checks, editable-content ops) inside per-frame node:vm contexts — each
+ * context is a fresh globalThis, so a simulated navigation naturally gets a
+ * fresh document, exactly like a real browser.
+ *
+ * 0.10.4 T1: simulateNavigation() additionally fires the page's 'load'
+ * handlers — the host-side cross-document signal the injected-password
+ * lifecycle now runs on (a real navigation fires 'load'; a same-document
+ * pushState/hash change does not, and the harness's URL-only pushState
+ * helpers model exactly that).
  *
  * 0.9.19 extensions for the drag/reload suites: page.mouse.move/down/up
  * recording, locator.boundingBox for aria-ref endpoints, page.reload
@@ -149,7 +154,7 @@ export interface PageRuntime {
   closed: boolean;
   handlers: Record<string, Array<(arg: unknown) => void>>;
   page: Page;
-  /** Rebuild every frame context (fresh globalThis) — a real navigation. */
+  /** Rebuild every frame context (fresh globalThis) and fire 'load' — a real navigation. */
   simulateNavigation: () => void;
 }
 
@@ -191,6 +196,100 @@ export const originOf = (url: string, mainOrigin: string): string => {
   }
 };
 
+/**
+ * 0.10.4 T19a: a fake driver JSHandle over an in-page op result (the
+ * phase-1 clear/hide/prep result held for the phase-4 restore). Playwright
+ * passes handle args BY REFERENCE, so the fake tags its handles and
+ * runFakeInCtx substitutes the live in-page result object they wrap instead
+ * of JSON-round-tripping them (which would drop the non-enumerable stash).
+ * Exported so every vm-backed fake harness shares one implementation.
+ */
+export interface FakeOpHandle {
+  __muzzleFakeOpHandle: true;
+  __opResult: unknown;
+  evaluate: (summaryFn: (r: never) => unknown) => Promise<unknown>;
+  dispose: () => Promise<void>;
+}
+
+export const isFakeOpHandle = (v: unknown): v is FakeOpHandle =>
+  typeof v === "object" &&
+  v !== null &&
+  (v as Record<string, unknown>).__muzzleFakeOpHandle === true;
+
+const containsFakeOpHandle = (v: unknown): boolean => {
+  if (isFakeOpHandle(v)) return true;
+  if (Array.isArray(v)) return v.some(containsFakeOpHandle);
+  if (typeof v === "object" && v !== null) {
+    return Object.values(v).some(containsFakeOpHandle);
+  }
+  return false;
+};
+
+export const substituteFakeOpHandles = (v: unknown): unknown => {
+  if (isFakeOpHandle(v)) return v.__opResult;
+  if (Array.isArray(v)) return v.map(substituteFakeOpHandles);
+  if (typeof v === "object" && v !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v)) out[k] = substituteFakeOpHandles(val);
+    return out;
+  }
+  return v;
+};
+
+/**
+ * Run an in-page function in a vm context, JSON-serializing the argument
+ * like Playwright does for plain values — unless the argument carries a
+ * fake op handle, which is substituted by reference (the phase-4 restore
+ * request carries the phase-1 result handle as `result`).
+ */
+export const runFakeInCtx = (
+  ctx: vm.Context,
+  fn: (arg?: unknown) => unknown,
+  arg?: unknown,
+): unknown => {
+  const fnStr = fn.toString();
+  if (containsFakeOpHandle(arg)) {
+    (ctx as Record<string, unknown>).__arg = substituteFakeOpHandles(arg);
+    return vm.runInContext(`(${fnStr})(__arg)`, ctx);
+  }
+  const argStr = arg === undefined ? "undefined" : JSON.stringify(arg);
+  return vm.runInContext(`(${fnStr})(${argStr})`, ctx);
+};
+
+/**
+ * Host-side variant of makeFakeOpHandle for fakes that run the in-page ops
+ * directly in the test process (no vm context): handle.evaluate applies the
+ * summary fn to the result host-side, and runFakeInCtx-style arg
+ * substitution (substituteFakeOpHandles) passes the result back by
+ * reference when the handle rides on a later request.
+ */
+export function makeHostOpHandle(result: unknown): FakeOpHandle {
+  return {
+    __muzzleFakeOpHandle: true,
+    __opResult: result,
+    evaluate: async (summaryFn: (r: never) => unknown) => summaryFn(result as never),
+    dispose: async () => {},
+  };
+}
+
+/**
+ * Wrap an in-page op result as a fake driver JSHandle: handle.evaluate runs
+ * the summary fn IN THE SAME CONTEXT against the live result object (the
+ * non-enumerable stash stays in-page), dispose releases the context global.
+ */
+export function makeFakeOpHandle(ctx: vm.Context, result: unknown): FakeOpHandle {
+  (ctx as Record<string, unknown>).__opResult = result;
+  return {
+    __muzzleFakeOpHandle: true,
+    __opResult: result,
+    evaluate: async (summaryFn: (r: never) => unknown) =>
+      vm.runInContext(`(${summaryFn.toString()})(__opResult)`, ctx),
+    dispose: async () => {
+      delete (ctx as Record<string, unknown>).__opResult;
+    },
+  };
+}
+
 export function makeHarness(spec: TicketPageSpec): Harness {
   const state: HarnessState = {
     fillLog: [],
@@ -201,12 +300,6 @@ export function makeHarness(spec: TicketPageSpec): Harness {
     mouseEvents: [],
     reloadOptions: [],
     pages: [],
-  };
-
-  const runInCtx = (ctx: vm.Context, fn: (arg?: unknown) => unknown, arg?: unknown): unknown => {
-    const fnStr = fn.toString();
-    const argStr = arg === undefined ? "undefined" : JSON.stringify(arg);
-    return vm.runInContext(`(${fnStr})(${argStr})`, ctx);
   };
 
   const buildFrameCtx = (
@@ -286,6 +379,9 @@ export function makeHarness(spec: TicketPageSpec): Harness {
     form: field.form !== undefined ? makeFakeForm(frameRt, field) : null,
     parentElement: null,
     getClientRects: () => (field.visible === false ? [] : [{}]),
+    // 0.10.4 T19a: the fill-target gate cross-checks the IDL type property
+    // against the content attribute — the fake carries both consistently.
+    getAttribute: (name: string) => (name === "type" ? (field.type ?? "text") : null),
     __handle: handle,
   });
 
@@ -416,7 +512,14 @@ export function makeHarness(spec: TicketPageSpec): Harness {
       });
     };
     buildFrames();
-    pageRt.simulateNavigation = buildFrames;
+    // 0.10.4 T1: a real navigation replaces the document AND fires the
+    // driver 'load' event — the host-side signal reconcileInjectedPasswords
+    // runs on. Same-document pushState/hash helpers only change the URL and
+    // deliberately fire nothing.
+    pageRt.simulateNavigation = () => {
+      buildFrames();
+      for (const cb of pageRt.handlers.load ?? []) cb(undefined);
+    };
 
     const frameObjects = () =>
       pageRt.frames.map((frameRt) => {
@@ -425,7 +528,15 @@ export function makeHarness(spec: TicketPageSpec): Harness {
             url: () => frameRt.spec.url,
             evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
               if (frameRt.spec.evaluateThrows === true) throw new Error("frame detached");
-              return runInCtx(frameRt.ctx, fn, arg);
+              return runFakeInCtx(frameRt.ctx, fn, arg);
+            },
+            // 0.10.4 T19a: phase-1 ops run through evaluateHandle — the op
+            // result (carrying the non-enumerable stash) is held as a driver
+            // handle; handle.evaluate runs the summary fn IN THE SAME
+            // CONTEXT against the live result object.
+            evaluateHandle: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+              if (frameRt.spec.evaluateThrows === true) throw new Error("frame detached");
+              return makeFakeOpHandle(frameRt.ctx, runFakeInCtx(frameRt.ctx, fn, arg));
             },
             locator: (selector: string) => makeLocator(frameRt, pageRt, selector),
           };
@@ -497,7 +608,7 @@ export function makeHarness(spec: TicketPageSpec): Harness {
         return makeLocator(pageRt.frames[0] as FrameRuntime, pageRt, selector);
       },
       evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) =>
-        runInCtx((pageRt.frames[0] as FrameRuntime).ctx, fn, arg),
+        runFakeInCtx((pageRt.frames[0] as FrameRuntime).ctx, fn, arg),
       goto: async (url: string, options?: Record<string, unknown>) => {
         state.gotoOptions.push(options);
         pageSpec.url = url;

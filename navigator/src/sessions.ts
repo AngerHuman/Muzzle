@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -38,9 +37,18 @@ import { isPlaywrightTimeoutError } from "./browser-error-adapter";
 import { type ChallengeState, detectChallenge } from "./challenge";
 import { type ConnectProxyHandle } from "./connect-proxy";
 import type { ActAction, SecretField } from "./dto";
-import { type EditableContentRequest, editableContentOp } from "./editable-content";
+import {
+  type EditableContentRequest,
+  type EditableStash,
+  editableContentOp,
+} from "./editable-content";
 import { isBrowserChromeShortcut, isNativePickerInputType } from "./native-ui";
-import { type RevealScanRequest, type RevealScanResult, revealScanOp } from "./reveal-scan";
+import {
+  type RevealScanRequest,
+  type RevealScanResult,
+  revealScanOp,
+  textContainsInjectedPassword,
+} from "./reveal-scan";
 
 /**
  * Shared stateless surface for the navigator session layer: types, constants,
@@ -721,29 +729,29 @@ export interface Session {
    * AND snapshot() run a reveal scan (reveal-scan.ts) and block on any
    * plain-text reveal (round-3 E38 extended the scan to the snapshot
    * channel).
-   * Cleared on real document navigation, on teardown/close, and on SPA
-   * route transitions whose prove-it-is-gone scan finds the secret nowhere
-   * (ticket T8 — see reconcileInjectedPasswords).
+   * Cleared on real document navigation (host-side 'load' event, 0.10.4
+   * T1), on teardown/close, and on SPA route transitions whose
+   * prove-it-is-gone scan finds the secret nowhere (ticket T8 — see
+   * reconcileInjectedPasswords).
    */
   injectedPasswords: Set<string>;
   /**
-   * Marker stamped on the main frame's globalThis to detect document changes.
-   * The marker is defined via Object.defineProperty with writable:false,
-   * configurable:false under a RANDOM per-stamp key, so page JS cannot delete
-   * or overwrite it — the only way it disappears is a real document
-   * navigation (a new document gets a fresh globalThis). A hash-only
-   * navigation keeps the same document and the marker survives.
-   * documentMarkerKey is null when no marker has been (successfully) stamped;
-   * documentMarker holds the random value. Both are reset on detected
-   * navigation and on teardown.
+   * Host-side count of completed cross-document document loads ('load'
+   * events) on passwordPage at the moment the current passwords were
+   * injected (0.10.4 T1). reconcileInjectedPasswords compares it against
+   * the live count: a delta means a REAL navigation replaced the document
+   * that received the password. The count comes from a Playwright driver
+   * event (main frame, cross-document loads only) — page JS can neither
+   * forge nor suppress it, unlike the removed main-world document marker
+   * (whose read path page JS could neutralize by overriding
+   * Object.getOwnPropertyDescriptor).
    */
-  documentMarkerKey: string | null;
-  documentMarker: string | null;
+  passwordLoadCount: number;
   /**
    * The page whose document received the current injected passwords (tickets
-   * T8/T12): the document marker lives on ITS main frame's globalThis, so
-   * reconciliation must read that page even after a followed popup became
-   * the active page. Null when no password is injected.
+   * T8/T12): reconciliation reads THAT page's host-side navigation state and
+   * URL even after a followed popup became the active page. Null when no
+   * password is injected.
    */
   passwordPage: Page | null;
   /**
@@ -911,73 +919,41 @@ export function withSessionLock<T>(session: Session, fn: () => Promise<T>): Prom
 // Injected-password tracking (screenshot disclosure protection, ticket
 // bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba).
 //
-// A per-document marker on the main frame's globalThis detects real document
-// navigations: a new document gets a fresh globalThis WITHOUT the marker,
-// while a hash-only navigation (same document) keeps it.
-//
-// Security properties (Antigravity review fix):
-// - The marker is defined via Object.defineProperty with writable:false and
-//   configurable:false, so page JS CANNOT delete or overwrite it — the only
-//   way it disappears is a real document navigation (fresh globalThis).
-// - The property key is RANDOM per stamp (not a fixed constant), so page JS
-//   cannot pre-emptively squat or target it.
-// - The stamp is VERIFIED by reading back the property descriptor; a page
-//   that neutered Object.defineProperty causes stamp failure, which leaves
-//   documentMarkerKey null — and the change-check then fails CLOSED (keeps
-//   the passwords) instead of clearing them.
+// 0.10.4 T1: the document-change signal is HOST-SIDE. The previous
+// main-world marker (a non-configurable property stamped on the page's
+// globalThis and read back via Object.getOwnPropertyDescriptor) could be
+// neutralized by page JS overriding Object.getOwnPropertyDescriptor — the
+// read then "proved" a navigation that never happened and dropped the
+// protection while the password was still on screen. The lifecycle now
+// runs on Playwright driver events and driver-side state, which page JS
+// cannot influence:
+// - a completed cross-document navigation is detected via the page's
+//   'load' event (emitted by the driver for the MAIN frame on real document
+//   loads only — same-document pushState/hash navigations never fire it);
+// - same-document route transitions (SPA pushState/replaceState) are
+//   detected via the driver-side page URL (page.url() is driver state, not
+//   page JS) against the injection-time scope.
 // ---------------------------------------------------------------------------
 
 /**
- * Stamp a fresh random marker on the main frame's globalThis as a
- * non-writable, non-configurable property under a random key, and record it
- * on the session. Called when a password is injected (so the session has a
- * baseline for the document the password went into).
- *
- * Fail-closed: any failure (evaluate error, defineProperty neutered by page
- * JS, verification mismatch) leaves documentMarkerKey null. The
- * change-check treats a null key as "cannot verify" and KEEPS the passwords
- * rather than clearing them.
+ * Per-page count of completed main-frame document loads ('load' events).
+ * Module-level WeakMap: the count is driver-event bookkeeping, not session
+ * shape, and pages are created both at open and for adopted popups.
  */
-async function stampDocumentMarker(session: Session, page: Page): Promise<void> {
-  const key = `__muzzle_doc_${randomBytes(8).toString("hex")}`;
-  const marker = randomBytes(8).toString("hex");
-  try {
-    const verified = await page.evaluate(
-      (arg: { key: string; value: string }) => {
-        try {
-          Object.defineProperty(globalThis, arg.key, {
-            value: arg.value,
-            writable: false,
-            configurable: false,
-            enumerable: false,
-          });
-        } catch {
-          return false;
-        }
-        // Verify the stamp actually took and is tamper-proof. Page JS could
-        // have replaced Object.defineProperty with a no-op; reading back the
-        // descriptor catches that.
-        const desc = Object.getOwnPropertyDescriptor(globalThis, arg.key);
-        return (
-          desc !== undefined &&
-          desc.value === arg.value &&
-          desc.writable === false &&
-          desc.configurable === false
-        );
-      },
-      { key, value: marker },
-    );
-    if (verified === true) {
-      session.documentMarkerKey = key;
-      session.documentMarker = marker;
-    } else {
-      session.documentMarkerKey = null;
-      session.documentMarker = null;
-    }
-  } catch {
-    session.documentMarkerKey = null;
-    session.documentMarker = null;
-  }
+const pageLoadCounts = new WeakMap<Page, number>();
+
+/**
+ * Record one completed cross-document load on a page (0.10.4 T1). Called
+ * from the page 'load' listener wired in attachPageGuards (session-service)
+ * for every page — the main page and every popup.
+ */
+export function notePageLoad(page: Page): void {
+  pageLoadCounts.set(page, (pageLoadCounts.get(page) ?? 0) + 1);
+}
+
+/** The live host-side load count of a page (0 when never tracked). */
+function pageLoadCount(page: Page): number {
+  return pageLoadCounts.get(page) ?? 0;
 }
 
 /** URL without the fragment — hash-only changes are the same route. */
@@ -986,70 +962,53 @@ function stripHash(url: string): string {
   return index === -1 ? url : url.slice(0, index);
 }
 
-/** Drop all injected-password tracking state (values, marker, scope). */
+/** Drop all injected-password tracking state (values, scope, load baseline). */
 export function clearInjectedPasswordState(session: Session): void {
   session.injectedPasswords.clear();
-  session.documentMarkerKey = null;
-  session.documentMarker = null;
+  session.passwordLoadCount = 0;
   session.passwordPage = null;
   session.injectedUrlScope = null;
 }
 
 /**
  * Reconcile the injected-password set with the live document (tickets T8 /
- * T5). Runs under the session lock from navigate, act and the screenshot
+ * T1). Runs under the session lock from navigate, act and the screenshot
  * path.
  *
- * Fail-closed semantics (Antigravity review fix), preserved and extended:
- * - If no marker was ever successfully stamped (documentMarkerKey null —
- *   e.g. stamp failure), RE-STAMP on the document that received the password
- *   (fail-safe when the initial stamp failed: future navigations become
- *   detectable again) and KEEP the passwords either way — clearing on an
- *   unverifiable document would be fail-open.
- * - If the marker read fails (page gone, evaluate error), KEEP the
+ * Fail-closed semantics:
+ * - A completed cross-document load on the receiving page since the fill
+ *   (host-side 'load' count delta) means a REAL navigation replaced the
+ *   document that received the password → clear unconditionally. The old
+ *   document — and any reveal in it — is gone; page JS can neither forge
+ *   nor suppress the driver event (0.10.4 T1).
+ * - No completed load: a same-document route transition (pushState /
+ *   replaceState — these never fire 'load') is detected by the driver-side
+ *   URL. A changed path triggers the prove-it-is-gone scan below; a
+ *   hash-only change keeps the set. A cross-document navigation whose load
+ *   event has not fired yet also lands here — the scan decides, and any
+ *   scan error KEEPS the set (fail-closed).
+ * - The scan proves the secret is gone from every same-origin frame
+ *   (control values via includePasswordInputs plus rendered text) before
+ *   the set is dropped — blindly clearing on a route change would open a
+ *   reveal window (fail-open), so the scan decides (ticket T8).
+ * - Any unreadable state (page gone, URL unreadable, scan error) KEEPS the
  *   passwords — an unverifiable document must not silently drop protection.
- * - The marker is non-configurable/non-writable, so page JS cannot delete
- *   or forge it; a missing/mismatched marker can only mean a real document
- *   navigation → clear.
- * - Same document, but the URL path changed (history.pushState route
- *   transition — ticket T8): clear ONLY when a full scan (including
- *   password-input values, via includePasswordInputs) proves the secret is
- *   gone from every same-origin frame. A value still present in any control
- *   or rendered text keeps the set armed — blindly clearing on pushState
- *   would open a reveal window (fail-open), so the scan decides.
  *
- * The marker is read on session.passwordPage (the page that received the
+ * The state is read on session.passwordPage (the page that received the
  * password), not necessarily the active page — a followed popup must not
  * clear the original page's protection.
  */
 export async function reconcileInjectedPasswords(session: Session): Promise<void> {
   if (session.injectedPasswords.size === 0) return; // fast path
   const page = session.passwordPage ?? session.page;
-  // Fail-closed: never stamped successfully → re-baseline the marker on the
-  // receiving document, then keep the passwords (do NOT clear).
-  const markerKey = session.documentMarkerKey;
-  if (markerKey === null) {
-    await stampDocumentMarker(session, page);
-    return;
-  }
-  let pageMarker: unknown;
-  try {
-    pageMarker = await page.evaluate((key: string) => {
-      const desc = Object.getOwnPropertyDescriptor(globalThis, key);
-      return desc !== undefined ? desc.value : undefined;
-    }, markerKey);
-  } catch {
-    return; // cannot verify — keep the passwords (fail-closed)
-  }
-  if (pageMarker !== session.documentMarker) {
-    // Marker is gone or different. Since the property is non-configurable
-    // and non-writable, page JS cannot have removed or altered it — this can
-    // only be a real document navigation (fresh globalThis without it).
+  // 0.10.4 T1: host-side cross-document detection — a completed 'load'
+  // event on the receiving page since the fill.
+  if (pageLoadCount(page) > session.passwordLoadCount) {
     clearInjectedPasswordState(session);
     return;
   }
-  // Same document. Hash-only changes keep the scope; a pushState route
-  // transition (path change) triggers the prove-it-is-gone scan below.
+  // Same document (no completed load). Hash-only changes keep the scope; a
+  // pushState route transition (path change) triggers the scan below.
   const scope = session.injectedUrlScope;
   if (scope === null) return;
   let currentUrl: string;
@@ -1912,32 +1871,56 @@ export async function probeFrameCapturable(frame: Frame): Promise<boolean> {
  * Phase 4 of a snapshot cycle (DRY #5 — one parameterized helper for the
  * restore and restoreHidden tiers): put the stashed child nodes (clear tier)
  * or the previous inline display (hide tier) back — ONLY in the frames whose
- * phase-1 op succeeded (the only frames holding a stash under stashKey).
- * Skipped/untouched frames never received a stash, so restoring them only
- * produced false-alarm logs and could block the finally on a wedged
- * evaluate. Best-effort per frame — a restore failure cannot leak (the
- * capture already ran on cleared/hidden regions); it can only leave a region
- * empty or hidden, which is logged without page details. Frames that detached
- * since the phase-1 op are skipped: their stash died with the frame. The
- * guard inside the in-page op never clobbers content added during the capture
- * window. Exported for the phase unit tests.
+ * phase-1 op succeeded and returned a stash (the map keys). Skipped/untouched
+ * frames never received a stash, so restoring them only produced false-alarm
+ * logs and could block the finally on a wedged evaluate. Best-effort per
+ * frame — a restore failure cannot leak (the capture already ran on
+ * cleared/hidden regions); it can only leave a region empty or hidden, which
+ * is logged without page details. Frames that detached since the phase-1 op
+ * are skipped: their stash died with the frame. The guard inside the in-page
+ * op never clobbers content added during the capture window.
+ *
+ * 0.10.4 T19a: each phase-1 result (carrying its stash) is a driver
+ * JSHandle held by this process — passed back into the page as the request's
+ * `result` (Playwright resolves nested handles in evaluate arguments). The
+ * stash never lived on the page's globalThis, so page JS could not enumerate
+ * or tamper with it during the capture window. Every handle is disposed
+ * here.
+ * Exported for the phase unit tests.
  */
 export async function restoreEditableContentPhase(
   page: Page,
   sessionId: string,
   tier: "clear" | "hide",
-  stashKey: string,
-  frames: Set<Frame>,
+  stashes: ReadonlyMap<Frame, JSHandle>,
 ): Promise<void> {
   const op = tier === "clear" ? "restore" : "restoreHidden";
   // SpeedUp Phase 1: the per-frame restores are independent and best-effort
   // each (a failure is logged, never thrown), so they run CONCURRENTLY.
-  const attached = [...frames].filter((frame) => isFrameAttached(page, frame));
+  const attached = [...stashes.keys()].filter((frame) => isFrameAttached(page, frame));
+  // Detached frames keep no restorable stash (it died with the frame), but
+  // their driver handles are still disposed — every handle is released here.
+  for (const frame of stashes.keys()) {
+    if (!attached.includes(frame)) {
+      await stashes
+        .get(frame)
+        ?.dispose()
+        .catch(() => {});
+    }
+  }
   await Promise.allSettled(
     attached.map((frame) =>
       (async () => {
+        const handle = stashes.get(frame);
+        if (handle === undefined) return;
         try {
-          const request: EditableContentRequest = { op, stashKey };
+          // The nested JSHandle is resolved by Playwright's argument
+          // serializer into the live phase-1 result object inside the page;
+          // the restore op reads the stash off it.
+          const request: EditableContentRequest = {
+            op,
+            result: handle as unknown as { stash?: EditableStash },
+          };
           await withTimeout(
             frame.evaluate(editableContentOp, request),
             SNAPSHOT_TIMEOUT_MS,
@@ -1946,6 +1929,8 @@ export async function restoreEditableContentPhase(
           );
         } catch {
           logLine({ event: "snapshot.editable_restore_failed", sessionId });
+        } finally {
+          await handle.dispose().catch(() => {});
         }
       })(),
     ),
@@ -3444,7 +3429,6 @@ export async function executeFillSecret(
     }
     if (field === "password") {
       trackInjectedPassword(session, page, value);
-      await stampDocumentMarker(session, page);
     }
     filled.push(field);
     // SpeedUp Phase 2: a completed fill is profile-mutating activity.
@@ -3503,7 +3487,6 @@ export async function executeFillSecret(
       await fillHandle(passwordHandle, password, "password");
       filled.push("password");
       trackInjectedPassword(session, page, password);
-      await stampDocumentMarker(session, page);
     }
   } finally {
     for (const handle of spent) {
@@ -3565,10 +3548,10 @@ function mainFrameOrigin(page: Page): string {
 
 /**
  * Record an injected password for screenshot disclosure protection and scope
- * it to the receiving document (tickets T5/T8). Called only AFTER the fill
- * succeeded: a failed fill must not arm the reveal scan, and the marker is
- * stamped by the caller after this (stamping before the fill opened an
- * awaited window between the host check and the injection).
+ * it to the receiving document (tickets T5/T8/T1). Called only AFTER the
+ * fill succeeded: a failed fill must not arm the reveal scan. The
+ * host-side load baseline is snapshotted here (0.10.4 T1) — no page-world
+ * state is touched, so page JS cannot influence the navigation detection.
  */
 function trackInjectedPassword(session: Session, page: Page, value: string): void {
   session.injectedPasswords.add(value);
@@ -3577,6 +3560,7 @@ function trackInjectedPassword(session: Session, page: Page, value: string): voi
   if (session.recordVideo) session.recordingSuppressed = true;
   session.passwordPage = page;
   session.injectedUrlScope = stripHash(page.url());
+  session.passwordLoadCount = pageLoadCount(page);
 }
 
 /**
@@ -3602,19 +3586,53 @@ function trackInjectedPassword(session: Session, page: Page, value: string): voi
  * and still refuses cross-origin frames and sandboxed opaque-origin frames
  * (whose top access throws), failing closed. `top` is [Unforgeable] on
  * Window, so page JS cannot fake the probe.
+ *
+ * 0.10.4 T19a — the target TYPE is cross-checked, not trusted: the IDL
+ * `el.type` getter can be spoofed by page JS (an own getter on the element
+ * or an overridden HTMLInputElement.prototype getter) to make a visible
+ * text input masquerade as a password input and receive the secret. The
+ * evaluate therefore returns the IDL property, the content attribute
+ * (getAttribute("type") — the attribute drives the actual masking
+ * rendering), and whether the element carries an own ACCESSOR "type"/
+ * "tagName" property (a getter spoof — genuine inputs carry both as
+ * prototype data/accessor pairs, never as own accessors). The node-side
+ * gate requires the property and the attribute to AGREE (a password target
+ * must genuinely carry type="password" — the attribute that makes the
+ * browser mask the rendering) and refuses own-accessor spoofs, failing
+ * closed on disagreement. Residual (documented): a page that consistently
+ * overrides BOTH the prototype type getter and getAttribute can still
+ * mislabel an input — the reveal scan (control-value candidates) is the
+ * backstop that catches the visible result.
  */
 async function assertFillTarget(handle: ElementHandle, field: SecretField): Promise<void> {
   // Read the element's tag/type and run the same-origin probe via a single
   // evaluate. The navigator runs in Bun (no DOM lib types), so the callback
   // uses plain property access — Playwright serializes it to the browser
   // where DOM types exist. The evaluate runs in the element's own frame.
-  let info: { tag: string; type: string; sameOriginWithTop: boolean } | null = null;
+  // Raw values cross unmodified — all normalization happens node-side.
+  let info: {
+    tag: string;
+    typeProp: string;
+    typeAttr: string | null;
+    ownTypeAccessor: boolean;
+    ownTagAccessor: boolean;
+    sameOriginWithTop: boolean;
+  } | null = null;
   try {
     info = await handle.evaluate((el) => {
-      const node = el as unknown as { tagName?: string; type?: string };
-      const tag = (node.tagName ?? "").toLowerCase();
+      const node = el as unknown as {
+        tagName?: string;
+        type?: string;
+        getAttribute?: (name: string) => string | null;
+      };
       const g = globalThis as unknown as {
         top?: { location?: { href?: string } } | null;
+        Object?: {
+          getOwnPropertyDescriptor?: (
+            o: object,
+            k: string,
+          ) => { get?: unknown; set?: unknown } | undefined;
+        };
       };
       let sameOriginWithTop = false;
       try {
@@ -3627,9 +3645,38 @@ async function assertFillTarget(handle: ElementHandle, field: SecretField): Prom
       } catch {
         sameOriginWithTop = false;
       }
+      let typeAttr: string | null = null;
+      try {
+        typeAttr = typeof node.getAttribute === "function" ? node.getAttribute("type") : null;
+      } catch {
+        typeAttr = null;
+      }
+      // Own-accessor spoof check (0.10.4 T19a): a getter/setter defined
+      // directly on the element shadows the genuine prototype property.
+      // Object itself can be neutered by page JS — a missing
+      // Object.getOwnPropertyDescriptor fails closed (accessor assumed).
+      let ownTypeAccessor = true;
+      let ownTagAccessor = true;
+      const getDesc = g.Object?.getOwnPropertyDescriptor;
+      if (typeof getDesc === "function") {
+        try {
+          const typeDesc = getDesc.call(g.Object, el, "type");
+          const tagDesc = getDesc.call(g.Object, el, "tagName");
+          ownTypeAccessor =
+            typeDesc !== undefined && (typeDesc.get !== undefined || typeDesc.set !== undefined);
+          ownTagAccessor =
+            tagDesc !== undefined && (tagDesc.get !== undefined || tagDesc.set !== undefined);
+        } catch {
+          ownTypeAccessor = true;
+          ownTagAccessor = true;
+        }
+      }
       return {
-        tag,
-        type: tag === "input" ? (node.type ?? "").toLowerCase() : "",
+        tag: node.tagName ?? "",
+        typeProp: node.type ?? "",
+        typeAttr,
+        ownTypeAccessor,
+        ownTagAccessor,
         sameOriginWithTop,
       };
     });
@@ -3644,9 +3691,29 @@ async function assertFillTarget(handle: ElementHandle, field: SecretField): Prom
     throw new NavigatorError("fill target is in a cross-origin frame", "fill_cross_origin_target");
   }
 
-  const isInput = info.tag === "input";
-  const isPasswordInput = isInput && info.type === "password";
-  const isTextInput = isInput && ["text", "email", "tel", "url", "search", ""].includes(info.type);
+  // 0.10.4 T19a: an own accessor (getter/setter) for "type"/"tagName" on the
+  // element is a spoof attempt — refuse closed.
+  if (info.ownTypeAccessor || info.ownTagAccessor) {
+    throw new NavigatorError("fill target failed the element integrity check");
+  }
+  // Normalize node-side (the page's String.prototype cannot be trusted).
+  const tag = info.tag.toLowerCase();
+  const typeProp = info.typeProp.toLowerCase();
+  const typeAttr = info.typeAttr === null ? null : info.typeAttr.toLowerCase();
+
+  const isInput = tag === "input";
+  // A password target must GENUINELY carry type="password": the content
+  // attribute (which makes the browser mask the rendering) and the IDL
+  // property must agree. A spoofed getter on an attribute-less or text
+  // input fails the attribute check; a spoofed getAttribute fails the
+  // property check.
+  const isPasswordInput = isInput && typeAttr === "password" && typeProp === "password";
+  // Username targets must not be password inputs in either signal, and the
+  // effective type (attribute when present, else the IDL default) must be
+  // text-like.
+  const effectiveType = typeAttr ?? typeProp;
+  const isTextInput =
+    isInput && ["text", "email", "tel", "url", "search", ""].includes(effectiveType);
 
   if (field === "password") {
     if (!isPasswordInput) {
@@ -3656,7 +3723,7 @@ async function assertFillTarget(handle: ElementHandle, field: SecretField): Prom
   }
 
   // field === "username"
-  if (isPasswordInput) {
+  if (isInput && (typeAttr === "password" || typeProp === "password")) {
     throw new NavigatorError("username target must not be a password input");
   }
   if (!isTextInput) {
@@ -3885,19 +3952,31 @@ const SNAPSHOT_REVEAL_GATE: RevealScanGate = {
 };
 
 /**
- * Run the in-page reveal scan in every SAME-ORIGIN frame of the page, each
- * call bounded by `options.timeoutMs`. Read-only: the scan never mutates the DOM.
+ * Run the reveal scan in every SAME-ORIGIN frame of the page, each call
+ * bounded by `options.timeoutMs`. Read-only: the scan never mutates the DOM.
  *
- * Cross-origin frames NEVER receive the password values (Antigravity review
- * fix): a third-party iframe's page JS could hook String.prototype.includes
- * or array methods and steal the passwords passed as the evaluate argument.
- * Due to SOP, a cross-origin frame cannot read the injected password from
- * another frame's DOM anyway, so scanning it is unnecessary — the password
- * can only appear in the injection frame or same-origin frames (and after
- * the fill_secret cross-origin fix, a secret is never injected into a
- * cross-origin frame at all).
+ * 0.10.4 T19a — candidates out, match here: the in-page op receives NO
+ * password values (only the non-secret includePasswordInputs flag) and
+ * returns candidate strings (control values, rendered text, attribute
+ * values); the matching against `passwords` happens in THIS process via
+ * textContainsInjectedPassword. Plaintext secrets never cross into the page
+ * main world, so page-JS prototype hooks (overridden
+ * String.prototype.includes & friends) can neither observe the secrets nor
+ * blind the match. A frame whose extraction hit its bounds (truncated) or
+ * whose result is malformed fails closed.
  *
- * `includePasswordInputs` (ticket T8) also checks password-input VALUES —
+ * Cross-origin frames are never scanned (Antigravity review fix): due to
+ * SOP a cross-origin frame cannot read the injected password from another
+ * frame's DOM anyway, so scanning it is unnecessary — the password can only
+ * appear in the injection frame or same-origin frames (and after the
+ * fill_secret cross-origin fix, a secret is never injected into a
+ * cross-origin frame at all). about:blank / about:srcdoc frames inherit
+ * their parent's origin ONLY when they are not sandboxed: each such frame
+ * gets a no-argument SOP probe (top.location.href access — [Unforgeable],
+ * throws for sandboxed opaque-origin frames) and is scanned only when the
+ * probe proves the inherited origin. No secrets are involved in the probe.
+ *
+ * `includePasswordInputs` (ticket T8) also extracts password-input VALUES —
  * used by the route-change reconciliation, which must prove a secret is
  * gone from every control before dropping it. The screenshot and snapshot
  * gates leave it off: a masked password input is not a reveal.
@@ -3910,11 +3989,17 @@ const SNAPSHOT_REVEAL_GATE: RevealScanGate = {
  * list (detached/crashed page), throw so the caller blocks the operation
  * rather than silently passing with zero results.
  */
+
+/** Per-frame scan verdict for the callers (found === true blocks fail-closed). */
+interface ScanFrameVerdict {
+  found: boolean;
+}
+
 async function runRevealScan(
   page: Page,
   passwords: string[],
   options: RevealScanGate & { includePasswordInputs?: boolean; timeoutMs?: number },
-): Promise<RevealScanResult[]> {
+): Promise<ScanFrameVerdict[]> {
   const frames = page.frames();
   if (frames.length === 0) {
     throw new NavigatorError(options.blockedMessage, options.blockedCode);
@@ -3927,23 +4012,65 @@ async function runRevealScan(
     throw new NavigatorError(options.blockedMessage, options.blockedCode);
   }
   const request: RevealScanRequest = {
-    passwords,
     ...(options.includePasswordInputs === true ? { includePasswordInputs: true } : {}),
   };
   const timeoutMs = options.timeoutMs ?? SCREENSHOT_TIMEOUT_MS;
-  // Cross-origin frames never receive the password values (filtered before
-  // any evaluate is dispatched).
+  // Same-origin filter (URL classification first; about:blank/srcdoc frames
+  // additionally need the SOP probe — see below). No evaluate carries any
+  // secret, so the filter protects scan scope, not secret material.
   const sameOriginFrames = frames.filter((frame) => {
-    const origin = frameOrigin(frame.url(), mainOrigin);
+    let url: string;
+    try {
+      url = frame.url();
+    } catch {
+      return false;
+    }
+    const origin = frameOrigin(url, mainOrigin);
     return origin !== null && origin === mainOrigin;
   });
+  // 0.10.4 T19a: about:blank / about:srcdoc frames are same-origin only
+  // when they INHERIT the parent origin — a sandboxed one has an opaque
+  // origin. Prove it with a no-argument SOP probe per such frame (the probe
+  // carries no secrets; top.location.href is [Unforgeable] and throws for
+  // opaque-origin frames). A probe that cannot run excludes the frame
+  // (fail-closed for scan scope; no secret is involved either way).
+  const scannedFrames: Frame[] = [];
+  for (const frame of sameOriginFrames) {
+    let url: string;
+    try {
+      url = frame.url();
+    } catch {
+      continue;
+    }
+    if (url !== "about:blank" && url !== "about:srcdoc") {
+      scannedFrames.push(frame);
+      continue;
+    }
+    try {
+      const inherited = await withTimeout(
+        frame.evaluate(() => {
+          try {
+            const g = globalThis as unknown as { top?: { location?: { href?: string } } };
+            void g.top?.location?.href;
+            return g.top != null;
+          } catch {
+            return false;
+          }
+        }),
+        timeoutMs,
+        options.timeoutMessage,
+        options.timeoutCode,
+      );
+      if (inherited === true) scannedFrames.push(frame);
+    } catch {}
+  }
   // SpeedUp Phase 1: the per-frame scans are independent and read-only, so
   // they run CONCURRENTLY. allSettled keeps the fail-closed semantics: every
   // scan settles, then the first failure in FRAME ORDER is thrown (the same
   // frame the sequential loop would have failed on) — a scan failure of any
   // kind still refuses the operation closed via the caller's gate.
   const settled = await Promise.allSettled(
-    sameOriginFrames.map((frame) =>
+    scannedFrames.map((frame) =>
       withTimeout(
         frame.evaluate(revealScanOp, request),
         timeoutMs,
@@ -3952,10 +4079,35 @@ async function runRevealScan(
       ),
     ),
   );
-  const results: RevealScanResult[] = [];
+  const results: ScanFrameVerdict[] = [];
   for (const entry of settled) {
     if (entry.status === "rejected") throw entry.reason;
-    results.push(entry.value);
+    const extracted = entry.value;
+    // Malformed results fail closed: a result without a candidates array
+    // blocks the operation rather than silently passing.
+    if (
+      extracted === null ||
+      typeof extracted !== "object" ||
+      !Array.isArray((extracted as RevealScanResult).candidates)
+    ) {
+      results.push({ found: true });
+      continue;
+    }
+    const { candidates, truncated } = extracted as RevealScanResult;
+    if (truncated === true) {
+      // Extraction hit its bounds — fail closed.
+      results.push({ found: true });
+      continue;
+    }
+    // Match in the navigator process — the page never saw the passwords.
+    let found = false;
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && textContainsInjectedPassword(candidate, passwords)) {
+        found = true;
+        break;
+      }
+    }
+    results.push({ found });
   }
   return results;
 }
@@ -4003,7 +4155,7 @@ async function assertRevealScanClean(
   passwords: string[],
   gate: RevealScanGate,
 ): Promise<void> {
-  let results: RevealScanResult[];
+  let results: ScanFrameVerdict[];
   try {
     results = await runRevealScan(page, passwords, gate);
   } catch (err) {

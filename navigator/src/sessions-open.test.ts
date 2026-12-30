@@ -25,6 +25,7 @@ import { errors as playwrightErrors } from "playwright-core";
 import { ArtifactStore } from "./artifact-store";
 import type { SnapshotPrepRequest, SnapshotPrepResult } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
+import { makeHostOpHandle, substituteFakeOpHandles } from "./fake-browser";
 import { ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
 import {
@@ -191,6 +192,12 @@ interface FakeBrowserOptions {
  */
 function defaultFrameEvaluate(_fn: (arg: unknown) => unknown, arg: unknown): Promise<unknown> {
   const request = arg as { op?: string; isMainFrame?: boolean } | undefined;
+  if (request !== undefined && typeof request === "object" && !("op" in request)) {
+    // 0.10.4 T19a reveal scan: the request is an object WITHOUT an op field
+    // (it carries no passwords — only the optional includePasswordInputs
+    // flag). A clean page extracts no candidates.
+    return Promise.resolve({ candidates: [], truncated: false });
+  }
   const op = request?.op;
   if (op === "prep") {
     const result: SnapshotPrepResult = {
@@ -218,7 +225,6 @@ interface AnyFrameOpRequest {
   op: string;
   tier?: "clear" | "hide";
   isMainFrame?: boolean;
-  stashKey?: string;
 }
 
 /**
@@ -239,8 +245,17 @@ function preppedEditableResult(tier: "clear" | "hide", isMainFrame: boolean): Sn
 }
 
 function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOptions = {}): Browser {
+  const evaluateImpl = options.frameEvaluate ?? defaultFrameEvaluate;
   const frame = {
-    evaluate: options.frameEvaluate ?? defaultFrameEvaluate,
+    // 0.10.4 T19a: a request can carry a driver JSHandle (the phase-1
+    // result held for the phase-4 restore) — Playwright passes handle args
+    // BY REFERENCE, so substitute the wrapped result before dispatch.
+    evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) =>
+      evaluateImpl(fn, substituteFakeOpHandles(arg)),
+    // The phase-1 ops run through evaluateHandle — the fake wraps the
+    // result in a host op handle whose evaluate applies the summary fn.
+    evaluateHandle: async (fn: (arg: unknown) => unknown, arg: unknown) =>
+      makeHostOpHandle(await evaluateImpl(fn, substituteFakeOpHandles(arg))),
     url: () => "https://example.com/",
     locator: options.frameLocator ?? (() => ({})),
   };
@@ -506,9 +521,13 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
     // Fake browser whose reveal scan passes pre-capture and fails
     // post-capture, plus a fill-capable page so a password gets injected.
     let scans = 0;
-    let stamped: string | null = null;
     const frame = {
-      evaluate: async () => ({ found: scans++ > 0 }),
+      // 0.10.4 T19a wire format: pre-capture scan clean, post-capture scan
+      // returns a candidate carrying the filled password.
+      evaluate: async () =>
+        scans++ > 0
+          ? { candidates: ["leaked hunter2-e2e"], truncated: false }
+          : { candidates: [], truncated: false },
       url: () => "https://example.com/",
       locator: () => ({}),
     };
@@ -519,13 +538,19 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
           ? {
               evaluate: async () => ({
                 tag: "input",
-                type: "password",
+                typeProp: "password",
+                typeAttr: "password",
+                ownTypeAccessor: false,
+                ownTagAccessor: false,
                 sameOriginWithTop: true,
               }),
               elementHandle: async () => ({
                 evaluate: async () => ({
                   tag: "input",
-                  type: "password",
+                  typeProp: "password",
+                  typeAttr: "password",
+                  ownTypeAccessor: false,
+                  ownTagAccessor: false,
                   sameOriginWithTop: true,
                 }),
                 fill: async () => {},
@@ -534,13 +559,7 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
               fill: async () => {},
             }
           : { ariaSnapshot: async () => "" },
-      evaluate: async (_fn: unknown, arg: unknown) => {
-        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
-          stamped = (arg as { value: string }).value;
-          return true;
-        }
-        return stamped;
-      },
+      evaluate: async () => undefined,
       screenshot: async () => Buffer.alloc(100, 0xab),
       url: () => "https://example.com/",
       title: async () => "Fake",
@@ -585,9 +604,13 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
     // the reveal must still surface as screenshot_blocked_sensitive, and the
     // pre-existing artifact must remain untouched.
     let scans = 0;
-    let stamped: string | null = null;
     const frame = {
-      evaluate: async () => ({ found: scans++ > 0 }),
+      // 0.10.4 T19a wire format: pre-capture scan clean, post-capture scan
+      // returns a candidate carrying the filled password.
+      evaluate: async () =>
+        scans++ > 0
+          ? { candidates: ["leaked hunter2-e2e"], truncated: false }
+          : { candidates: [], truncated: false },
       url: () => "https://example.com/",
       locator: () => ({}),
     };
@@ -598,13 +621,19 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
           ? {
               evaluate: async () => ({
                 tag: "input",
-                type: "password",
+                typeProp: "password",
+                typeAttr: "password",
+                ownTypeAccessor: false,
+                ownTagAccessor: false,
                 sameOriginWithTop: true,
               }),
               elementHandle: async () => ({
                 evaluate: async () => ({
                   tag: "input",
-                  type: "password",
+                  typeProp: "password",
+                  typeAttr: "password",
+                  ownTypeAccessor: false,
+                  ownTagAccessor: false,
                   sameOriginWithTop: true,
                 }),
                 fill: async () => {},
@@ -613,13 +642,7 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
               fill: async () => {},
             }
           : { ariaSnapshot: async () => "" },
-      evaluate: async (_fn: unknown, arg: unknown) => {
-        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
-          stamped = (arg as { value: string }).value;
-          return true;
-        }
-        return stamped;
-      },
+      evaluate: async () => undefined,
       screenshot: async () => Buffer.alloc(100, 0xab),
       url: () => "https://example.com/",
       title: async () => "Fake",
@@ -674,9 +697,11 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
     // The very first reveal scan already fails: capture must never run and
     // nothing may enter the artifact store or its log.
     let captures = 0;
-    let stamped: string | null = null;
     const frame = {
-      evaluate: async () => ({ found: true }),
+      // 0.10.4 T19a wire format: the extraction returns candidates; the
+      // navigator process matches them (this canned frame "reveals" the
+      // password in a candidate).
+      evaluate: async () => ({ candidates: ["leaked hunter2-e2e"], truncated: false }),
       url: () => "https://example.com/",
       locator: () => ({}),
     };
@@ -687,13 +712,19 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
           ? {
               evaluate: async () => ({
                 tag: "input",
-                type: "password",
+                typeProp: "password",
+                typeAttr: "password",
+                ownTypeAccessor: false,
+                ownTagAccessor: false,
                 sameOriginWithTop: true,
               }),
               elementHandle: async () => ({
                 evaluate: async () => ({
                   tag: "input",
-                  type: "password",
+                  typeProp: "password",
+                  typeAttr: "password",
+                  ownTypeAccessor: false,
+                  ownTagAccessor: false,
                   sameOriginWithTop: true,
                 }),
                 fill: async () => {},
@@ -702,13 +733,7 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
               fill: async () => {},
             }
           : { ariaSnapshot: async () => "" },
-      evaluate: async (_fn: unknown, arg: unknown) => {
-        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
-          stamped = (arg as { value: string }).value;
-          return true;
-        }
-        return stamped;
-      },
+      evaluate: async () => undefined,
       screenshot: async () => {
         captures += 1;
         return Buffer.alloc(100, 0xab);
@@ -1638,7 +1663,12 @@ describe("snapshot editable-content frame classification", () => {
     const built = frames.map((spec) => ({
       spec,
       frame: {
-        evaluate: spec.evaluate,
+        // 0.10.4 T19a: handle-carrying requests pass the wrapped result by
+        // reference; phase-1 ops run through evaluateHandle.
+        evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) =>
+          spec.evaluate(fn, substituteFakeOpHandles(arg)),
+        evaluateHandle: async (fn: (arg: unknown) => unknown, arg: unknown) =>
+          makeHostOpHandle(await spec.evaluate(fn, substituteFakeOpHandles(arg))),
         url: () => (typeof spec.url === "function" ? spec.url() : spec.url),
         locator: (selector: string) => ({
           ariaSnapshot: async () => {
@@ -2166,11 +2196,25 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
   function makeStateFakeBrowser(state: FakePageState): Browser {
     const g = globalThis as unknown as Record<string, unknown>;
 
-    const fieldInfo = () => ({
-      ...(state.fieldInfo ?? { tag: "input", type: "text" }),
-      sameOriginWithTop: state.fieldSameOrigin !== false,
-      editable: state.fieldEditable === true,
-    });
+    const fieldInfo = () => {
+      const base = state.fieldInfo ?? { tag: "input", type: "text" };
+      // 0.10.4 T19a: canned assertFillTarget response in the new shape
+      // (IDL property + content attribute + own-accessor flags). The legacy
+      // `type` key and the click-precheck keys stay: this canned response
+      // serves every handle.evaluate consumer (fill gate, click precheck).
+      return {
+        tag: base.tag,
+        type: base.type,
+        typeProp: base.type,
+        typeAttr: base.type === "" ? null : base.type,
+        ownTypeAccessor: false,
+        ownTagAccessor: false,
+        sameOriginWithTop: state.fieldSameOrigin !== false,
+        editable: state.fieldEditable === true,
+        syntheticCheckbox: false,
+        downloadLink: false,
+      };
+    };
 
     /** A fake ElementHandle — the fill path resolves targets to handles. */
     const makeHandle = (selector: string) => ({
@@ -2850,10 +2894,12 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
 //
 // A purpose-built fake browser using node:vm contexts to simulate the
 // browser's per-document globalThis: each VM context is a fresh globalThis,
-// so a "navigation" (new context) naturally loses non-configurable marker
-// properties — exactly like a real browser. The REAL revealScanOp runs
-// against a mutable fake DOM via frame.evaluate; the REAL marker stamp/check
-// functions run via page.evaluate inside the VM context.
+// so a "navigation" (new context) is a fresh document — exactly like a real
+// browser. The REAL revealScanOp runs against a mutable fake DOM via
+// frame.evaluate. 0.10.4 T1: the injected-password lifecycle runs on
+// host-side driver state (page 'load' events + the driver-side URL), so the
+// fake page wires an event registry and __simulateNavigation() fires 'load'
+// like a real cross-document navigation.
 // ---------------------------------------------------------------------------
 
 describe("screenshot disclosure protection", () => {
@@ -2923,7 +2969,13 @@ describe("screenshot disclosure protection", () => {
     /** Screenshot buffer size in bytes. */
     screenshotBytes: number;
     /** Extra frames to include in page.frames() (for cross-origin tests). */
-    extraFrames?: Array<{ url: string; evaluateResult?: unknown; evaluateThrows?: boolean }>;
+    extraFrames?: Array<{
+      url: string;
+      evaluateResult?: unknown;
+      evaluateThrows?: boolean;
+      /** 0.10.4 T19a: model a sandboxed (opaque-origin) about:blank/srcdoc frame. */
+      sandboxed?: boolean;
+    }>;
     /** Recorded frame.evaluate calls: which frames received the passwords. */
     evaluatedFrames: Array<{ url: string; arg: unknown }>;
     /** When set, page.frames() returns this instead of the default. */
@@ -2936,8 +2988,8 @@ describe("screenshot disclosure protection", () => {
     const g = globalThis as unknown as Record<string, unknown>;
 
     // Each VM context simulates one document's globalThis. A "navigation"
-    // creates a fresh context — non-configurable marker properties from the
-    // old context are gone, exactly like a real browser navigation.
+    // creates a fresh context — a fresh document, exactly like a real
+    // browser navigation.
     let currentContext = vm.createContext({});
 
     const runInPage = (fn: (arg?: unknown) => unknown, arg?: unknown): unknown => {
@@ -2948,7 +3000,7 @@ describe("screenshot disclosure protection", () => {
 
     /** A fake ElementHandle — the fill path resolves targets to handles. */
     const makeHandle = () => ({
-      evaluate: async () => ({ ...state.fieldInfo, sameOriginWithTop: true }),
+      evaluate: async () => disclosureFieldInfo(state),
       evaluateHandle: async () => ({ asElement: () => null, dispose: async () => {} }),
       fill: async (value: string) => {
         state.fillValues.push(value);
@@ -2965,7 +3017,7 @@ describe("screenshot disclosure protection", () => {
 
     const makeFrame = (
       frameUrl: string,
-      opts?: { evaluateResult?: unknown; evaluateThrows?: boolean },
+      opts?: { evaluateResult?: unknown; evaluateThrows?: boolean; sandboxed?: boolean },
     ) => ({
       url: () => frameUrl,
       locator: (selector: string) => locatorStub(selector),
@@ -2977,14 +3029,27 @@ describe("screenshot disclosure protection", () => {
         if (opts?.evaluateResult !== undefined) return opts.evaluateResult;
         if (state.malformedResult !== undefined) return state.malformedResult;
         // Run the REAL in-page function against the fake document, like
-        // Playwright would inside the browser.
+        // Playwright would inside the browser. A fake `top` is swapped in so
+        // the 0.10.4 T19a SOP probe sees an inherited origin — or a
+        // SecurityError for sandboxed (opaque-origin) frames.
         const previous = g.document;
+        const previousTop = g.top;
         g.document = state.document;
+        g.top =
+          opts?.sandboxed === true
+            ? {
+                get location(): never {
+                  throw new Error("SecurityError: sandboxed frame");
+                },
+              }
+            : { location: { href: state.url } };
         try {
           return fn(arg);
         } finally {
           if (previous === undefined) delete g.document;
           else g.document = previous;
+          if (previousTop === undefined) delete g.top;
+          else g.top = previousTop;
         }
       },
     });
@@ -2998,7 +3063,7 @@ describe("screenshot disclosure protection", () => {
         elementHandle: async () => (i === 0 && isSelectorVisible(selector) ? makeHandle() : null),
       }),
       isVisible: async () => isSelectorVisible(selector),
-      evaluate: async () => ({ ...state.fieldInfo, sameOriginWithTop: true }),
+      evaluate: async () => disclosureFieldInfo(state),
       elementHandle: async () => (isSelectorVisible(selector) ? makeHandle() : null),
       fill: async (value: string) => {
         state.fillValues.push(value);
@@ -3006,17 +3071,22 @@ describe("screenshot disclosure protection", () => {
       ariaSnapshot: async () => '- heading "Fake"',
     });
 
+    const pageHandlers: Record<string, Array<(arg: unknown) => void>> = {};
     const page = {
       frames: () => {
         if (state.framesOverride === "empty") return [];
         const extra = (state.extraFrames ?? []).map((f) =>
-          makeFrame(f.url, { evaluateResult: f.evaluateResult, evaluateThrows: f.evaluateThrows }),
+          makeFrame(f.url, {
+            evaluateResult: f.evaluateResult,
+            evaluateThrows: f.evaluateThrows,
+            sandboxed: f.sandboxed,
+          }),
         );
         return [mainFrame, ...extra];
       },
       locator: (selector: string) => locatorStub(selector),
-      // page.evaluate runs the REAL marker stamp/check functions inside the
-      // current VM context (simulating the page's globalThis).
+      // page.evaluate runs in-page functions inside the current VM context
+      // (simulating the page's globalThis).
       evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => runInPage(fn, arg),
       goto: async (url: string) => {
         state.url = url;
@@ -3030,9 +3100,17 @@ describe("screenshot disclosure protection", () => {
       },
       viewportSize: () => ({ width: 1280, height: 720 }),
       setViewportSize: async () => {},
-      // Test seam: simulate a real document navigation (fresh globalThis).
+      on: (event: string, cb: (arg: unknown) => void) => {
+        const handlers = pageHandlers[event] ?? [];
+        handlers.push(cb);
+        pageHandlers[event] = handlers;
+      },
+      // Test seam: simulate a real document navigation (fresh globalThis +
+      // the driver 'load' event a real cross-document navigation fires —
+      // 0.10.4 T1 host-side detection).
       __simulateNavigation: () => {
         currentContext = vm.createContext({});
+        for (const cb of pageHandlers.load ?? []) cb(undefined);
       },
     } as unknown as Page & { __simulateNavigation: () => void };
     const context = {
@@ -3043,6 +3121,22 @@ describe("screenshot disclosure protection", () => {
       newContext: async () => context,
       close: async () => {},
     } as unknown as Browser;
+  }
+
+  /**
+   * Canned assertFillTarget evaluate response (0.10.4 T19a shape) built from
+   * the state's fieldInfo: IDL property + consistent content attribute, no
+   * own-accessor spoof flags.
+   */
+  function disclosureFieldInfo(state: DisclosureFakeState) {
+    return {
+      tag: state.fieldInfo.tag,
+      typeProp: state.fieldInfo.type,
+      typeAttr: state.fieldInfo.type === "" ? null : state.fieldInfo.type,
+      ownTypeAccessor: false,
+      ownTagAccessor: false,
+      sameOriginWithTop: true,
+    };
   }
 
   function makeState(overrides: Partial<DisclosureFakeState> = {}): DisclosureFakeState {
@@ -3181,7 +3275,7 @@ describe("screenshot disclosure protection", () => {
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
       // Simulate a real document navigation: fresh VM context (fresh
-      // globalThis without the non-configurable marker) + fresh DOM.
+      // document) + the driver 'load' event + fresh DOM.
       lastPage?.__simulateNavigation();
       state.document = new FakeDocument();
       await navigate(SESSION, "https://example.com/other");
@@ -3192,17 +3286,47 @@ describe("screenshot disclosure protection", () => {
     }
   });
 
-  test("hash-only navigation (same document, marker survives) does NOT clear injectedPasswords", async () => {
+  test("hash-only navigation (same document, no load event) does NOT clear injectedPasswords", async () => {
     const state = makeState();
     const input = addPasswordInput(state, PASSWORD, "password");
     configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
     await openSession(openInput());
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
-      // Hash-only navigation: same document (same VM context), marker
-      // survives. The page then reveals the password — protection active.
+      // Hash-only navigation: same document, no 'load' event, same
+      // stripHash scope. The page then reveals the password — protection
+      // must still be active.
       input.type = "text";
       await navigate(SESSION, "https://example.com/#section");
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("0.10.4 T1: page JS overriding Object.getOwnPropertyDescriptor does NOT clear the set", async () => {
+    // The removed main-world marker was read back via
+    // Object.getOwnPropertyDescriptor — page JS could override it to fake a
+    // navigation and drop the protection while the password was still on
+    // screen. The lifecycle now runs on host-side driver state, so the
+    // override is irrelevant: the set must stay armed.
+    const state = makeState();
+    const input = addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      // Page JS neuters the descriptor read (the old marker read path).
+      lastPage?.evaluate(async () => {
+        Object.getOwnPropertyDescriptor = () => undefined;
+      });
+      // Reveal the password and capture: the screenshot path reconciles
+      // first — the set must still be armed (no navigation happened), so
+      // the reveal scan blocks the capture. Under the old marker read this
+      // override faked a navigation and the capture sailed through.
+      input.type = "text";
       await expect(screenshot(SESSION)).rejects.toMatchObject({
         code: "screenshot_blocked_sensitive",
       });
@@ -3271,78 +3395,35 @@ describe("screenshot disclosure protection", () => {
   // Antigravity security review fixes
   // -------------------------------------------------------------------------
 
-  test("FIX 1: stamp failure (documentMarkerKey null) does NOT clear injectedPasswords (fail-closed)", async () => {
+  test("0.10.4 T1: a real navigation (driver load event) clears the set", async () => {
     const state = makeState();
-    const input = addPasswordInput(state, PASSWORD, "password");
+    addPasswordInput(state, PASSWORD, "password");
     configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
     await openSession(openInput());
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
-      // Simulate stamp failure: the session's documentMarkerKey is null
-      // because the page neutered Object.defineProperty. We simulate this by
-      // navigating (new context) WITHOUT re-stamping — but the fill already
-      // stamped. Instead, directly verify: after a navigation that loses the
-      // marker, if the marker key were null the passwords would be KEPT.
-      // The real assertion: a page-JS delete attempt must not clear.
-      // Page JS tries to delete the marker — non-configurable, so it survives.
-      lastPage?.evaluate(async () => {
-        // Find and try to delete any __muzzle_doc_ key
-        for (const k of Object.getOwnPropertyNames(globalThis)) {
-          if (k.startsWith("__muzzle_doc_")) {
-            delete (globalThis as Record<string, unknown>)[k];
-          }
-        }
-      });
-      // The marker survives (non-configurable). Now reveal the password —
-      // protection must still be active.
-      input.type = "text";
-      await expect(screenshot(SESSION)).rejects.toMatchObject({
-        code: "screenshot_blocked_sensitive",
-      });
+      // Real navigation: fresh document + driver 'load' event. The
+      // host-side load-count delta clears the set at the next reconcile.
+      lastPage?.__simulateNavigation();
+      state.document = new FakeDocument();
+      await navigate(SESSION, "https://example.com/other");
+      // Plant the password as visible text on the NEW document — a cleared
+      // set cannot block; a stale armed set would.
+      const toast = new FakeEl();
+      toast.append(new FakeText(`leaked ${PASSWORD}`));
+      state.document.append(toast);
+      const result = await screenshot(SESSION);
+      expect(result.mimeType).toBe("image/jpeg");
     } finally {
       await closeSession(SESSION);
     }
   });
 
-  test("FIX 1: page JS cannot overwrite the non-writable marker", async () => {
-    const state = makeState();
-    const input = addPasswordInput(state, PASSWORD, "password");
-    configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
-    await openSession(openInput());
-    try {
-      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
-      // Page JS tries to overwrite any __muzzle_doc_ property.
-      lastPage?.evaluate(async () => {
-        for (const k of Object.getOwnPropertyNames(globalThis)) {
-          if (k.startsWith("__muzzle_doc_")) {
-            try {
-              Object.defineProperty(globalThis, k, { value: "forged" });
-            } catch {
-              // Non-configurable: defineProperty throws — expected.
-            }
-            try {
-              (globalThis as Record<string, unknown>)[k] = "forged";
-            } catch {
-              // Non-writable: assignment throws in strict mode.
-            }
-          }
-        }
-      });
-      // Marker still intact. Reveal the password — protection still active.
-      input.type = "text";
-      await expect(screenshot(SESSION)).rejects.toMatchObject({
-        code: "screenshot_blocked_sensitive",
-      });
-    } finally {
-      await closeSession(SESSION);
-    }
-  });
-
-  test("FIX 3: cross-origin frames never receive the password values", async () => {
+  test("FIX 3: cross-origin frames are never scanned and no evaluate arg ever carries a password (0.10.4 T19a)", async () => {
     const state = makeState({
       extraFrames: [
-        { url: "https://evil.example/iframe", evaluateResult: { found: false } },
-        { url: "https://ads.tracker.com/pixel", evaluateResult: { found: false } },
+        { url: "https://evil.example/iframe" },
+        { url: "https://ads.tracker.com/pixel" },
       ],
     });
     addPasswordInput(state, PASSWORD, "password");
@@ -3351,32 +3432,33 @@ describe("screenshot disclosure protection", () => {
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
       await screenshot(SESSION);
-      // Only the main frame (same-origin) received the password VALUES in the
-      // reveal-scan argument. The mask probe evaluates every frame with NO
-      // argument (a bare () => true — no data crosses into cross-origin
-      // frames), so probe calls on cross-origin frames are fine as long as
-      // they carry no passwords.
+      // 0.10.4 T19a: the scan request carries NO password values anywhere —
+      // matching happens in the navigator process. Pin both halves:
+      // (1) no evaluate argument on ANY frame contains the secret;
+      for (const call of state.evaluatedFrames) {
+        expect(JSON.stringify(call.arg ?? null)).not.toContain(PASSWORD);
+        expect((call.arg as { passwords?: unknown } | undefined)?.passwords).toBeUndefined();
+      }
+      // (2) reveal-scan calls (object args without an `op` key) hit only
+      // same-origin frames — cross-origin frames are never scanned.
       const scanCalls = state.evaluatedFrames.filter(
-        (c) => (c.arg as { passwords?: string[] } | undefined)?.passwords !== undefined,
+        (c) =>
+          c.arg !== undefined &&
+          typeof c.arg === "object" &&
+          !("op" in (c.arg as Record<string, unknown>)),
       );
       expect(scanCalls.length).toBeGreaterThan(0);
       for (const call of scanCalls) {
         expect(call.url).toBe("https://example.com/");
-        expect((call.arg as { passwords: string[] }).passwords).toContain(PASSWORD);
-      }
-      for (const call of state.evaluatedFrames) {
-        if (call.url !== "https://example.com/") {
-          expect((call.arg as { passwords?: string[] } | undefined)?.passwords).toBeUndefined();
-        }
       }
     } finally {
       await closeSession(SESSION);
     }
   });
 
-  test("FIX 3: about:blank iframe (inherits origin) DOES receive the scan", async () => {
+  test("FIX 3: about:blank iframe (inherits origin) IS scanned after the SOP probe (0.10.4 T19a)", async () => {
     const state = makeState({
-      extraFrames: [{ url: "about:blank", evaluateResult: { found: false } }],
+      extraFrames: [{ url: "about:blank" }],
     });
     addPasswordInput(state, PASSWORD, "password");
     configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
@@ -3384,8 +3466,49 @@ describe("screenshot disclosure protection", () => {
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
       await screenshot(SESSION);
-      const evaluatedUrls = state.evaluatedFrames.map((f) => f.url);
-      expect(evaluatedUrls).toContain("about:blank");
+      // The no-argument SOP probe proves the inherited origin (the fake top
+      // is same-origin), so the frame is scanned: its evaluate calls include
+      // the probe AND the candidate extraction.
+      const calls = state.evaluatedFrames.filter((f) => f.url === "about:blank");
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      const scanCalls = calls.filter(
+        (c) =>
+          c.arg !== undefined &&
+          typeof c.arg === "object" &&
+          !("op" in (c.arg as Record<string, unknown>)),
+      );
+      expect(scanCalls.length).toBeGreaterThan(0);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("0.10.4 T19a: a sandboxed about:blank iframe (opaque origin) is NOT scanned", async () => {
+    const state = makeState({
+      extraFrames: [{ url: "about:blank", sandboxed: true }],
+    });
+    addPasswordInput(state, PASSWORD, "password");
+    configureBrowserLaunch({ launcher: async () => makeTrackedFakeBrowser(state) });
+    await openSession(openInput());
+    try {
+      await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
+      await screenshot(SESSION);
+      // The SOP probe throws for the sandboxed frame (fake top raises a
+      // SecurityError), so the frame is excluded from the scan: only the
+      // probe call itself touches it, and no scan call does.
+      const calls = state.evaluatedFrames.filter((f) => f.url === "about:blank");
+      expect(calls.length).toBeGreaterThan(0);
+      const scanCalls = calls.filter(
+        (c) =>
+          c.arg !== undefined &&
+          typeof c.arg === "object" &&
+          !("op" in (c.arg as Record<string, unknown>)),
+      );
+      expect(scanCalls).toEqual([]);
+      // And no evaluate argument anywhere carries the secret.
+      for (const call of state.evaluatedFrames) {
+        expect(JSON.stringify(call.arg ?? null)).not.toContain(PASSWORD);
+      }
     } finally {
       await closeSession(SESSION);
     }
@@ -3394,8 +3517,14 @@ describe("screenshot disclosure protection", () => {
   test("FIX 4: mask locators are built across all frames", async () => {
     const state = makeState({
       extraFrames: [
-        { url: "https://example.com/iframe1", evaluateResult: { found: false } },
-        { url: "https://example.com/iframe2", evaluateResult: { found: false } },
+        {
+          url: "https://example.com/iframe1",
+          evaluateResult: { candidates: [], truncated: false },
+        },
+        {
+          url: "https://example.com/iframe2",
+          evaluateResult: { candidates: [], truncated: false },
+        },
       ],
     });
     addPasswordInput(state, PASSWORD, "password");
@@ -3539,13 +3668,19 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
           ? {
               evaluate: async () => ({
                 tag: "input",
-                type: "password",
+                typeProp: "password",
+                typeAttr: "password",
+                ownTypeAccessor: false,
+                ownTagAccessor: false,
                 sameOriginWithTop: true,
               }),
               elementHandle: async () => ({
                 evaluate: async () => ({
                   tag: "input",
-                  type: "password",
+                  typeProp: "password",
+                  typeAttr: "password",
+                  ownTypeAccessor: false,
+                  ownTagAccessor: false,
                   sameOriginWithTop: true,
                 }),
                 fill: async () => {},
@@ -3554,14 +3689,7 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
               fill: async () => {},
             }
           : { ariaSnapshot: async () => '- heading "Fake"' },
-      evaluate: async (_fn: unknown, arg?: unknown) => {
-        // Document-marker stamp/check (used when a password was injected).
-        if (typeof arg === "object" && arg !== null && "key" in (arg as object)) {
-          markerValue = (arg as { value: string }).value;
-          return true;
-        }
-        return typeof arg === "string" ? markerValue : undefined;
-      },
+      evaluate: async () => undefined,
       screenshot: async (options: Record<string, unknown>) => {
         capture.options.push(options);
         // Simulate Playwright mask resolution: every mask locator is
@@ -3582,7 +3710,6 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
       viewportSize: () => ({ width: 1280, height: 720 }),
       setViewportSize: async () => {},
     } as unknown as Page;
-    let markerValue: string | null = null;
     const context = {
       newPage: async () => page,
       close: async () => {},
@@ -3594,15 +3721,18 @@ describe("screenshot mask frame classification (wedged challenge frames)", () =>
     return { browser, capture, locatorCalls };
   }
 
-  /** A healthy, evaluable frame. Records reveal-scan calls (arg.passwords). */
+  /**
+   * A healthy, evaluable frame. Records reveal-scan calls — 0.10.4 T19a:
+   * the scan request is an object without an `op` key (editable ops carry
+   * one; mask probes pass no argument) and carries no passwords.
+   */
   function healthyFrame(scans: string[], url = "https://example.com/"): MaskFrameSpec {
     return {
       url,
       evaluate: async (_fn, arg) => {
-        const request = arg as { passwords?: string[] } | undefined;
-        if (request !== undefined && "passwords" in request) {
+        if (arg !== undefined && typeof arg === "object" && !("op" in (arg as object))) {
           scans.push("scan");
-          return { found: false };
+          return { candidates: [], truncated: false };
         }
         return true; // mask probe
       },
@@ -4296,7 +4426,14 @@ describe("0.9.21 fused snapshot fast path", () => {
     const filledValues: string[] = [];
     // A fake ElementHandle for the generic password fill.
     const handle = {
-      evaluate: async () => ({ tag: "input", type: "password", sameOriginWithTop: true }),
+      evaluate: async () => ({
+        tag: "input",
+        typeProp: "password",
+        typeAttr: "password",
+        ownTypeAccessor: false,
+        ownTagAccessor: false,
+        sameOriginWithTop: true,
+      }),
       evaluateHandle: async () => ({ asElement: () => null, dispose: async () => {} }),
       fill: async (value: string) => {
         filledValues.push(value);
@@ -4307,11 +4444,13 @@ describe("0.9.21 fused snapshot fast path", () => {
       launcher: async () =>
         makeFakeBrowser(controls(), {
           frameEvaluate: async (_fn, arg) => {
-            const request = arg as AnyFrameOpRequest & { passwords?: string[] };
-            if (Array.isArray(request.passwords)) {
-              // Reveal scan (pre/post capture) — nothing revealed.
+            const request = arg as AnyFrameOpRequest | undefined;
+            if (request === undefined) return true; // mask probe
+            if (!("op" in request)) {
+              // Reveal scan (pre/post capture), 0.10.4 T19a wire format —
+              // nothing revealed. The request carries no passwords.
               revealScans += 1;
-              return { found: false };
+              return { candidates: [], truncated: false };
             }
             ops.push(request.op);
             if (request.op === "prep") {
@@ -4362,36 +4501,43 @@ describe("0.9.21 fused snapshot fast path", () => {
     const mainOps: string[] = [];
     const lateOps: string[] = [];
     let lateAdded = false;
+    const mainEvaluate = async (_fn: (arg: unknown) => unknown, arg: unknown) => {
+      const request = arg as AnyFrameOpRequest;
+      mainOps.push(request.op);
+      if (request.op === "prep") {
+        // A clean main frame: nothing editable, no stash.
+        const prep: SnapshotPrepResult = {
+          cleared: 0,
+          hidden: 0,
+          editableElementsFound: 0,
+          stashed: false,
+          challengeKind: null,
+          rootSelector: "body",
+        };
+        return prep;
+      }
+      if (request.op === "scan") return { found: false };
+      return { restored: 0, skipped: 0 };
+    };
+    const lateEvaluate = async (_fn: (arg: unknown) => unknown, arg: unknown) => {
+      const request = arg as AnyFrameOpRequest;
+      lateOps.push(request.op);
+      // The late frame was never prepped — the fail-closed scan covers it.
+      if (request.op === "scan") return { found: false };
+      return { restored: 0, skipped: 0 };
+    };
+    // 0.10.4 T19a: phase-1 ops run through evaluateHandle.
     const mainFrame = {
-      evaluate: async (_fn: (arg: unknown) => unknown, arg: unknown) => {
-        const request = arg as AnyFrameOpRequest;
-        mainOps.push(request.op);
-        if (request.op === "prep") {
-          // A clean main frame: nothing editable, no stash.
-          const prep: SnapshotPrepResult = {
-            cleared: 0,
-            hidden: 0,
-            editableElementsFound: 0,
-            stashed: false,
-            challengeKind: null,
-            rootSelector: "body",
-          };
-          return prep;
-        }
-        if (request.op === "scan") return { found: false };
-        return { restored: 0, skipped: 0 };
-      },
+      evaluate: mainEvaluate,
+      evaluateHandle: async (fn: (arg: unknown) => unknown, arg: unknown) =>
+        makeHostOpHandle(await mainEvaluate(fn, arg)),
       url: () => "https://example.com/",
       locator: () => ({}),
     };
     const lateFrame = {
-      evaluate: async (_fn: (arg: unknown) => unknown, arg: unknown) => {
-        const request = arg as AnyFrameOpRequest;
-        lateOps.push(request.op);
-        // The late frame was never prepped — the fail-closed scan covers it.
-        if (request.op === "scan") return { found: false };
-        return { restored: 0, skipped: 0 };
-      },
+      evaluate: lateEvaluate,
+      evaluateHandle: async (fn: (arg: unknown) => unknown, arg: unknown) =>
+        makeHostOpHandle(await lateEvaluate(fn, arg)),
       url: () => "https://example.com/late",
       locator: () => ({}),
     };

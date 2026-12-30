@@ -45,7 +45,12 @@ import { HttpError } from "../../core/errors";
 export const EXECD_DOWNLOAD_TOKEN_TTL_MS = 10 * 60 * 1000;
 
 /** How long the resolved latest `execd-v*` release is cached before re-listing. */
-export const EXECD_RELEASE_LIST_TTL_MS = 5 * 60 * 1000;
+export /** GitHub releases page size (0.10.4 T12: the list is paginated). */
+const EXECD_RELEASE_LIST_PER_PAGE = 30;
+/** Bounded pagination: at most this many pages (300 releases) are scanned. */
+const EXECD_RELEASE_LIST_MAX_PAGES = 10;
+
+const EXECD_RELEASE_LIST_TTL_MS = 5 * 60 * 1000;
 
 /** muzzle-execd is a Linux host daemon; only Linux targets are distributed. */
 export const EXECD_BUILD_TARGETS: readonly BuildTarget[] = BUILD_TARGETS.filter((target) =>
@@ -189,23 +194,49 @@ export class ExecdDistribution {
    * configured repo. The release list is cached for `EXECD_RELEASE_LIST_TTL_MS`;
    * a fetch failure falls back to the cached value (stale-while-revalidate)
    * and only fails when nothing was ever resolved.
+   *
+   * 0.10.4 T12: the list is PAGINATED (`per_page=30`, bounded at
+   * EXECD_RELEASE_LIST_MAX_PAGES pages) — the first page alone can be thirty
+   * newer app `v*` tags with the execd release sitting on page two, which the
+   * single-page fetch reported as "no execd-v* release found".
    */
   private async latestReleaseJson(): Promise<{ release: ReleaseJson; version: string }> {
     const cached = this.releaseCache;
     if (cached !== null && this.now() - cached.fetchedAtMs < this.releaseListTtlMs) {
       return cached;
     }
-    const url = `${this.deps.config.execdGithubApiBase}/repos/${this.deps.config.execdGithubRepo}/releases?per_page=30`;
-    let releases: unknown;
+    const base = `${this.deps.config.execdGithubApiBase}/repos/${this.deps.config.execdGithubRepo}/releases`;
+    let resolved: { release: ReleaseJson; version: string } | null = null;
     try {
-      const response = await this.fetchFn(url, this.apiHeaders());
-      if (response.status !== 200) {
-        throw new HttpError(
-          502,
-          `GitHub releases list for ${this.deps.config.execdGithubRepo} answered HTTP ${response.status}.`,
-        );
+      for (let page = 1; page <= EXECD_RELEASE_LIST_MAX_PAGES; page += 1) {
+        const url = `${base}?per_page=${EXECD_RELEASE_LIST_PER_PAGE}&page=${page}`;
+        const response = await this.fetchFn(url, this.apiHeaders());
+        if (response.status !== 200) {
+          throw new HttpError(
+            502,
+            `GitHub releases list for ${this.deps.config.execdGithubRepo} answered HTTP ${response.status}.`,
+          );
+        }
+        const entries: unknown = await response.json();
+        if (!Array.isArray(entries)) {
+          throw new HttpError(502, "GitHub releases list did not decode to an array.");
+        }
+        // Releases come newest-first; the first stable (non-prerelease)
+        // `execd-v*` tag wins — a newer `execd-v*-rc` prerelease is never
+        // distributed as latest.
+        for (const entry of entries) {
+          const release = entry as ReleaseJson;
+          if (release.prerelease === true) continue;
+          if (typeof release.tag_name !== "string") continue;
+          const version = versionFromTag(release.tag_name);
+          if (version === null) continue;
+          resolved = { release, version };
+          break;
+        }
+        if (resolved !== null) break;
+        // A short page is the last one — nothing further to scan.
+        if (entries.length < EXECD_RELEASE_LIST_PER_PAGE) break;
       }
-      releases = await response.json();
     } catch (error) {
       if (cached !== null) return cached;
       if (error instanceof HttpError) throw error;
@@ -214,19 +245,7 @@ export class ExecdDistribution {
         `cannot list GitHub releases for ${this.deps.config.execdGithubRepo}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    if (!Array.isArray(releases)) {
-      if (cached !== null) return cached;
-      throw new HttpError(502, "GitHub releases list did not decode to an array.");
-    }
-    // Releases come newest-first; the first stable (non-prerelease) `execd-v*`
-    // tag wins — a newer `execd-v*-rc` prerelease is never distributed as latest.
-    for (const entry of releases) {
-      const release = entry as ReleaseJson;
-      if (release.prerelease === true) continue;
-      if (typeof release.tag_name !== "string") continue;
-      const version = versionFromTag(release.tag_name);
-      if (version === null) continue;
-      const resolved = { release, version };
+    if (resolved !== null) {
       this.releaseCache = { ...resolved, fetchedAtMs: this.now() };
       return resolved;
     }

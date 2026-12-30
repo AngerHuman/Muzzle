@@ -5,15 +5,17 @@
  * lcov records are only produced for modules the test run loaded, so the gate
  * asserts something stronger and more stable than a number: every product file
  * under `server/src/**`, `clients/basic/src/**`, `clients/execd/src/**`,
- * `navigator/src/**`, `packages/protocol/src/**` and
- * `packages/validator/src/**` has an `SF` record.
+ * `navigator/src/**`, `packages/protocol/src/**`, `packages/validator/src/**`,
+ * `packages/wire/src/**`, `packages/tunnel/src/**` and `web/src/**` has an
+ * `SF` record.
  * Files that exist but were never loaded (dead code, missing tests) fail the
  * gate by name. Percentages are printed as advisory output only.
  *
- * `clients/basic/src/index.ts` and `navigator/src/main.ts` are the e2e-only
- * exemptions: they are executed
- * exclusively as spawned processes (compiled binary / compose service /
- * navigator entry point), which `bun test` cannot instrument.
+ * `clients/basic/src/index.ts`, `navigator/src/main.ts` and
+ * `web/src/frontend.tsx` are the entry-point exemptions: they are executed
+ * exclusively as spawned/built artifacts (compiled binary / compose service /
+ * navigator entry point / the browser bundle mounted from `web/src/index.html`
+ * by `bun run build:web`), which `bun test` cannot instrument.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -36,8 +38,19 @@ const PRODUCT_ROOTS = [
   "navigator/src",
   "packages/protocol/src",
   "packages/validator/src",
+  "packages/wire/src",
+  "packages/tunnel/src",
+  "web/src",
 ] as const;
-const E2E_ONLY = new Set(["clients/basic/src/index.ts", "navigator/src/main.ts"]);
+/**
+ * Entry-point exemption: executed only as a spawned/built artifact, never
+ * loaded by `bun test` (see the header comment).
+ */
+const E2E_ONLY = new Set([
+  "clients/basic/src/index.ts",
+  "navigator/src/main.ts",
+  "web/src/frontend.tsx",
+]);
 /**
  * Interfaces and type aliases only: the re-export is `export type { … }`, so
  * the module is erased at compile time and no test can ever load it.
@@ -58,7 +71,14 @@ function walk(root: string): string[] {
     const path = `${root}/${entry.name}`;
     if (entry.isDirectory()) {
       files.push(...walk(path));
-    } else if (entry.isFile() && !entry.name.endsWith(".test.ts")) {
+    } else if (
+      entry.isFile() &&
+      /\.(ts|tsx)$/.test(entry.name) &&
+      !entry.name.endsWith(".test.ts") &&
+      !entry.name.endsWith(".test.tsx")
+    ) {
+      // TypeScript product files only: styles, fonts, images and HTML
+      // (web/src) can never carry an lcov SF record.
       files.push(path);
     }
   }
@@ -154,7 +174,7 @@ function main(): void {
 
   console.log(`coverage manifest: ${product.length} product files present in lcov`);
   console.log(
-    `e2e-only exemption: ${[...E2E_ONLY].join(", ")} (spawned process; not instrumentable by bun test)`,
+    `entry-point exemption: ${[...E2E_ONLY].join(", ")} (spawned/built artifact; not instrumentable by bun test)`,
   );
   console.log(
     `type-only exemption: ${[...TYPES_ONLY].join(", ")} (erased at compile time; never loaded)`,

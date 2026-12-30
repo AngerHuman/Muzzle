@@ -17,6 +17,7 @@ import {
   revealSecret,
   revealSecretFields,
   sensitiveFieldsForType,
+  stripUriForAgents,
   toSecretRecord,
   updateSecret,
 } from "./service";
@@ -61,6 +62,32 @@ describe("secret masking", () => {
     expect(maskSecretValue("eyJhbGciOiJIUzI1NiJ9.demo")).toBe("eyJhbGciOi••••");
     expect(maskSecretValue("plainvalue1234")).toBe("••••••••1234");
     expect(maskSecretValue("short")).toBe("••••••••");
+  });
+
+  test("0.10.4 T12: a Base64 secret with trailing = padding is never revealed through the separator branch", () => {
+    // Regression: indexOf("=") treated Base64 padding as a key/value
+    // separator and revealed everything up to it (11 of 12 chars here).
+    expect(maskSecretValue("QUJDREVGR0g=")).toBe("••••••••g=");
+    expect(maskSecretValue("QUJDREVRRw==")).toBe("••••••••==");
+    // 13+ chars with padding still never reveal a prefix.
+    expect(maskSecretValue("QUJDREVGR0hJSg==")).toBe("••••••••Sg==");
+  });
+
+  test("0.10.4 T12: short secrets (length 9-12) reveal at most the last 2 chars", () => {
+    expect(maskSecretValue("abcdefghi")).toBe("••••••••hi");
+    expect(maskSecretValue("abcdefghij")).toBe("••••••••ij");
+    expect(maskSecretValue("abcdefghijk")).toBe("••••••••jk");
+    expect(maskSecretValue("abcdefghijkl")).toBe("••••••••kl");
+    // 13+ chars keep the conventional last-4.
+    expect(maskSecretValue("abcdefghijklm")).toBe("••••••••jklm");
+    // A short value with an interior "=" reveals no prefix either.
+    expect(maskSecretValue("ab=cdefgh")).toBe("••••••••gh");
+    // A long env-file shape keeps a CAPPED key prefix.
+    expect(maskSecretValue("session=abcdef")).toBe("session=••••••••");
+    expect(maskSecretValue("MY_VERY_LONG_KEY_NAME=abcdefgh")).toBe("MY_VERY_••••••••");
+    // A short eyJ value is masked completely (the 10-char header reveal
+    // only applies to long tokens).
+    expect(maskSecretValue("eyJhbGciOiA")).toBe("••••••••");
   });
 
   test("maps a row to the public record", () => {
@@ -311,6 +338,24 @@ describe("corrupt data blobs", () => {
     } finally {
       db.close();
     }
+  });
+
+  test("0.10.4 T12: protocol-relative and backslash URIs are redacted, never passed through", () => {
+    // Regression: without "://" to anchor the scheme, the authority split
+    // never ran and "//user:pass@host/path" reached agents verbatim.
+    expect(stripUriForAgents("//user:pass@example.com/login")).toBe("<REDACTED>");
+    expect(stripUriForAgents("///example.com/login")).toBe("<REDACTED>");
+    expect(stripUriForAgents("/user:pass@example.com/login")).toBe("<REDACTED>");
+    expect(stripUriForAgents("https:\\user:pass@example.com/login")).toBe("<REDACTED>");
+    expect(stripUriForAgents("\\user:pass@example.com")).toBe("<REDACTED>");
+    // The suffix strip still applies first: a token after ?/# never leaks
+    // even when the shape itself is redacted.
+    expect(stripUriForAgents("//user:pass@example.com/?token=SECRET")).toBe("<REDACTED>");
+    // Well-formed URIs keep their existing stripped form.
+    expect(stripUriForAgents("https://user:pass@example.com/login?a=1#f")).toBe(
+      "https://example.com/login",
+    );
+    expect(stripUriForAgents("web+widget:plain-no-parse")).toBe("web+widget:plain-no-parse");
   });
 });
 

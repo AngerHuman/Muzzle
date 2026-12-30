@@ -14,7 +14,8 @@
  *   username/password pairs.
  * - T8: SPA pushState route transitions reconcile the injected-password set
  *   via a prove-it-is-gone scan (fail-closed when the secret is still
- *   present); real navigations clear; a failed marker stamp is re-attempted.
+ *   present); real navigations clear via the host-side driver 'load'
+ *   event (0.10.4 T1) — page JS cannot forge or suppress it.
  * - T9: browser_act fill refuses non-fillable targets (button, heading, file
  *   input) with a sanitized error instead of silent no-op success.
  * - T12: popups opened during an action are followed (adopted) and reported;
@@ -36,11 +37,10 @@
  *   name; no false positives for a password only inside its own password
  *   input, for unarmed sessions, or for a stale set after a real navigation.
  *
- * The fake browser runs the REAL in-page functions (marker stamp/check,
- * reveal scan, challenge scan, target checks) inside per-frame node:vm
- * contexts — each context is a fresh globalThis, so a simulated navigation
- * naturally loses non-configurable marker properties, exactly like a real
- * browser.
+ * The fake browser runs the REAL in-page functions (reveal scan,
+ * challenge scan, target checks) inside per-frame node:vm contexts — each
+ * context is a fresh globalThis, so a simulated navigation is a fresh
+ * document and fires the driver 'load' event, exactly like a real browser.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -354,6 +354,93 @@ describe("T4: fill_secret cross-origin iframe policy", () => {
 // ---------------------------------------------------------------------------
 
 describe("T5: fill TOCTOU handle binding", () => {
+  test("0.10.4 T19a: a text input with a spoofed own type getter is refused", async () => {
+    // The IDL el.type getter can be spoofed by page JS to make a visible
+    // text input masquerade as a password input. The gate cross-checks the
+    // content attribute and refuses own-accessor spoofs.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      // Spoof the resolved element: an own ACCESSOR `type` getter claiming
+      // "password" while the content attribute genuinely says "text".
+      const field = (harness.mainPage.spec.frames[0] as TicketFrameSpec).fields?.[0];
+      if (field === undefined) throw new Error("test setup: no field");
+      field.__el = {
+        tagName: "INPUT",
+        get type(): string {
+          return "password";
+        },
+        getAttribute: (name: string) => (name === "type" ? "text" : null),
+        isContentEditable: false,
+        form: null,
+        parentElement: null,
+        getClientRects: () => [{}],
+      };
+      const err = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toBe("fill target failed the element integrity check");
+      expect(harness.state.fillLog).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
+  test("0.10.4 T19a: a type property/attribute disagreement is refused", async () => {
+    // Own DATA property claiming "password" (defineProperty spoof) while the
+    // content attribute genuinely says "text" — the agreement check refuses.
+    const harness = makeHarness({
+      url: "https://example.com/",
+      frames: [
+        {
+          url: "https://example.com/",
+          fields: [passwordField("pw", { ref: "e1" })],
+          dom: [],
+        },
+      ],
+    });
+    configureBrowserLaunch({ launcher: async () => harness.browser });
+    await openSession(openInput());
+    try {
+      const field = (harness.mainPage.spec.frames[0] as TicketFrameSpec).fields?.[0];
+      if (field === undefined) throw new Error("test setup: no field");
+      field.__el = {
+        tagName: "INPUT",
+        type: "password", // own data property — shadows the IDL getter
+        getAttribute: (name: string) => (name === "type" ? "text" : null),
+        isContentEditable: false,
+        form: null,
+        parentElement: null,
+        getClientRects: () => [{}],
+      };
+      const err = await fillSecret(SESSION, {
+        password: PASSWORD,
+        ref: "e1",
+        field: "password",
+        expectedHost: "example.com",
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NavigatorError);
+      expect((err as Error).message).toBe("password target is not a password input");
+      expect(harness.state.fillLog).toEqual([]);
+    } finally {
+      await closeSession(SESSION);
+    }
+  });
+
   test("a navigation during the target check detaches the handle; the fill fails closed and the password is never armed", async () => {
     const harness = makeHarness({
       url: "https://example.com/",
@@ -559,7 +646,7 @@ describe("T8: SPA pushState injected-password reconciliation", () => {
     await openSession(openInput());
     try {
       await fillPassword();
-      // SPA route transition: same document (marker survives), new path.
+      // SPA route transition: same document (no load event), new path.
       pushState(harness, "https://example.com/dashboard");
       // Trigger reconciliation via an act, then reveal the password by
       // flipping the input type — the set must still be armed.
@@ -605,7 +692,7 @@ describe("T8: SPA pushState injected-password reconciliation", () => {
     }
   });
 
-  test("a real navigation clears the set (marker lost)", async () => {
+  test("a real navigation clears the set (host-side load event, 0.10.4 T1)", async () => {
     const harness = makeHarness({
       url: "https://example.com/login",
       frames: [
@@ -620,6 +707,7 @@ describe("T8: SPA pushState injected-password reconciliation", () => {
     await openSession(openInput());
     try {
       await fillPassword();
+      // Real navigation: fresh frame contexts + the driver 'load' event.
       harness.simulateNavigation();
       await navigate(SESSION, "https://example.com/other");
       // Plant the password as visible text — a cleared set cannot block.
@@ -633,41 +721,37 @@ describe("T8: SPA pushState injected-password reconciliation", () => {
     }
   });
 
-  test("a failed marker stamp is re-attempted on reconcile (fail-safe)", async () => {
+  test("0.10.4 T1: page JS overriding Object.getOwnPropertyDescriptor does NOT clear the set", async () => {
+    // Regression for the removed main-world marker: its read path
+    // (Object.getOwnPropertyDescriptor on the page's globalThis) could be
+    // neutralized by page JS, faking a navigation and dropping the
+    // protection while the password was still on screen. The lifecycle now
+    // runs on host-side driver state, so the override changes nothing.
+    const pwInput: FakeDomNode = domEl("input", [], { type: "password", value: PASSWORD });
     const harness = makeHarness({
       url: "https://example.com/login",
       frames: [
         {
           url: "https://example.com/login",
           fields: [passwordField("pw", { ref: "e1" })],
-          dom: [],
+          dom: [pwInput],
         },
       ],
     });
     configureBrowserLaunch({ launcher: async () => harness.browser });
     await openSession(openInput());
     try {
-      const mainCtx = (harness.mainPage.frames[0] as FrameRuntime).ctx;
-      // Neuter Object.defineProperty so the fill-time stamp fails.
-      vm.runInContext(
-        "globalThis.__origDefineProperty = Object.defineProperty; Object.defineProperty = () => { throw new Error('neutered'); };",
-        mainCtx,
-      );
       await fillPassword();
-      // Restore defineProperty, then trigger reconcile via an act: the
-      // re-stamp must succeed, re-baselining the marker.
-      vm.runInContext("Object.defineProperty = globalThis.__origDefineProperty;", mainCtx);
+      const mainCtx = (harness.mainPage.frames[0] as FrameRuntime).ctx;
+      // Page JS neuters the descriptor read (the old marker read path).
+      vm.runInContext("Object.getOwnPropertyDescriptor = () => undefined;", mainCtx);
+      // Trigger a reconcile via an act, then reveal the password — the set
+      // must still be armed (no navigation happened).
       await act(SESSION, { action: "click", ref: "e1" });
-      // Now a real navigation must clear the set (the re-stamped marker is
-      // gone). Without the re-stamp the key would still be null and the set
-      // would be kept forever.
-      harness.simulateNavigation();
-      await navigate(SESSION, "https://example.com/other");
-      (harness.mainPage.spec.frames[0] as TicketFrameSpec).dom = [
-        domEl("div", [domText(`leaked ${PASSWORD}`)]),
-      ];
-      const shot = await screenshot(SESSION);
-      expect(shot.mimeType).toBe("image/jpeg");
+      pwInput.type = "text";
+      await expect(screenshot(SESSION)).rejects.toMatchObject({
+        code: "screenshot_blocked_sensitive",
+      });
     } finally {
       await closeSession(SESSION);
     }
@@ -2423,8 +2507,8 @@ describe("0.9.3 inline visual feedback", () => {
       expect(onPasswordPage.screenshot).toBeUndefined();
       expect(onPasswordPage.screenshotOmitted).toBe("sensitive_page");
       expect(harness.state.screenshotOptions).toEqual([]);
-      // A real navigation clears the armed set (marker lost) — the automatic
-      // capture resumes.
+      // A real navigation clears the armed set (host-side load event,
+      // 0.10.4 T1) — the automatic capture resumes.
       harness.simulateNavigation();
       const away = await navigate(SESSION, "https://example.com/other");
       expect(away.screenshot?.bytes).toBe(100);

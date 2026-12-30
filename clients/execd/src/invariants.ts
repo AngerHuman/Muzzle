@@ -96,9 +96,20 @@ export class InvariantError extends Error {
   }
 }
 
+/**
+ * A trailing version suffix: `python3.12` -> stem `python`, `node20` ->
+ * `node`, `perl5.36` -> `perl`. 0.10.4 T12: versioned interpreters must not
+ * bypass the denylist after `realpathSync` (the resolved binary keeps its
+ * versioned name), so the stem is checked too.
+ */
+const VERSIONED_SUFFIX_RE = /^(.+?)[0-9]+(?:\.[0-9]+)*$/;
+
 /** True when `name` is a denied interpreter/systemd-unsafe basename. */
 export function isInterpreterBasename(name: string): boolean {
-  return INTERPRETER_DENYLIST.has(name.toLowerCase());
+  const lower = name.toLowerCase();
+  if (INTERPRETER_DENYLIST.has(lower)) return true;
+  const versioned = VERSIONED_SUFFIX_RE.exec(lower);
+  return versioned !== null && INTERPRETER_DENYLIST.has(versioned[1] as string);
 }
 
 /**

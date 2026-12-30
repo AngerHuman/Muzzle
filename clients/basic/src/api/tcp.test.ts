@@ -353,6 +353,7 @@ describe("TcpApi sudo ops", () => {
 
     const pending = api.sudoReport({
       requestId: "sr_1",
+      jti: "jti-1",
       exitCode: null,
       durationMs: 0,
       stdoutBytes: 0,
@@ -2887,10 +2888,21 @@ describe("TcpApi browser downloads (navigator file download support)", () => {
   }
 
   let dir: string;
+  let previousDownloadDir: string | undefined;
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "muzzle-dl-"));
+    // 0.10.4 T26a: browser_download_save is confined to the safe download
+    // root (MUZZLE_DOWNLOAD_DIR, default <cwd>/muzzle-downloads) — point the
+    // root at this suite's temp dir so the saves below stay inside it.
+    previousDownloadDir = process.env.MUZZLE_DOWNLOAD_DIR;
+    process.env.MUZZLE_DOWNLOAD_DIR = dir;
   });
   afterAll(() => {
+    if (previousDownloadDir === undefined) {
+      delete process.env.MUZZLE_DOWNLOAD_DIR;
+    } else {
+      process.env.MUZZLE_DOWNLOAD_DIR = previousDownloadDir;
+    }
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -3190,6 +3202,26 @@ describe("TcpApi browser downloads (navigator file download support)", () => {
     // Neither the link target nor the link itself was touched.
     expect(readFileSync(targetPath).toString()).toBe("target-content");
     expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+  });
+
+  test("0.10.4 T26a: browserDownloadSave refuses a destination outside the safe download root before any fetch", async () => {
+    const manager = new FetchManager(PAYLOAD);
+    const { api } = await openWithCachedDownload(manager);
+    const outside = mkdtempSync(join(tmpdir(), "muzzle-dl-outside-"));
+    try {
+      await expect(
+        api.browserDownloadSave({
+          sessionId: GRANT.sessionId,
+          artifactId: DESCRIPTOR.artifactId,
+          destPath: join(outside, "evil.bin"),
+        }),
+      ).rejects.toThrow("download_save_refused");
+      // Fail-fast: the confinement refusal happens BEFORE the bytes move.
+      expect(manager.fetchCalls).toEqual([]);
+      expect(readdirSync(outside)).toEqual([]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   test("browserDownloadSave fails structured on an unknown artifactId, before any fetch", async () => {

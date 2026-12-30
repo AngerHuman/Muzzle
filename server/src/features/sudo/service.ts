@@ -35,6 +35,7 @@ import {
   getExclaveSudoRow,
   getSudoExecution,
   getSudoExecutionForExclave,
+  getSudoOperationStatus,
   insertSudoExecution,
   listSudoEnabledExclaveRows,
   parseArgsJson,
@@ -643,8 +644,9 @@ export async function handleSudoRequest(
  * an unknown OR foreign id answers the same `not_found`. One report per
  * operation (`already_reported` afterwards — the repository's
  * `reported_at IS NULL` stamp is the atomic guard, the pre-check the friendly
- * error), and when the client echoes its `jti` the row must carry exactly
- * that grant — a stale report cannot land on a re-minted grant.
+ * error). 0.10.4 T12: the echoed `jti` is REQUIRED and must match the stored
+ * grant exactly, and the operation must be `consumed` — a report that proves
+ * no grant possession stamps nothing.
  */
 export function handleSudoReport(
   deps: SudoServiceDeps,
@@ -664,9 +666,20 @@ export function handleSudoReport(
       requestId: report.requestId,
     });
   }
-  if (report.jti !== undefined && row.jti !== report.jti) {
+  // 0.10.4 T12: the report must prove grant possession — the STORED jti is
+  // non-null and matches the echoed one EXACTLY (a report that omits or
+  // guesses the grant id is refused; the repository's `jti = ?` scope never
+  // matches a NULL column either), and the operation must be consumed (the
+  // grant was actually used, not merely minted).
+  if (row.jti === null || row.jti !== report.jti) {
     throw new SudoError("bad_request", "jti mismatch", {
       reason: "jti_mismatch",
+      requestId: report.requestId,
+    });
+  }
+  if (getSudoOperationStatus(deps.db, exclaveId, report.requestId) !== "consumed") {
+    throw new SudoError("bad_request", "operation is not consumed", {
+      reason: "not_consumed",
       requestId: report.requestId,
     });
   }
@@ -675,7 +688,7 @@ export function handleSudoReport(
     deps.db,
     exclaveId,
     report.requestId,
-    report.jti ?? null,
+    report.jti,
     {
       exitCode: report.exitCode,
       signal: report.signal ?? null,

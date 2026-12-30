@@ -584,7 +584,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
         destPath: {
           type: "string",
           description:
-            "Absolute local destination path (no .. segments); symlinks refused, an existing file needs overwrite: true",
+            "Absolute local destination path (no .. segments) inside the safe download root (MUZZLE_DOWNLOAD_DIR, default <workspace>/muzzle-downloads); dotfiles and muzzle-internal files refused; symlinks refused, an existing file needs overwrite: true",
         },
         overwrite: {
           type: "boolean",
@@ -596,7 +596,7 @@ export const TOOL_SCHEMA_CONTRACTS = {
     },
     unknownKeys: "reject",
     outOfRange: "reject",
-    note: "Strict DTO: unknown keys rejected; destPath must be absolute, ..-free, control-char-free and at most 4096 chars (the live symlink/existing-file checks are domain logic in the Api layer, not DTO shape).",
+    note: "Strict DTO: unknown keys rejected; destPath must be absolute, ..-free, control-char-free, at most 4096 chars, free of dotfile components and muzzle-internal basenames (the root containment, live symlink/existing-file/executable checks are domain logic in the Api layer, not DTO shape).",
   }),
 
   browser_close: defineToolContract({

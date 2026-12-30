@@ -387,6 +387,7 @@ describe("sudo.report frames", () => {
     const again = oneFrame(
       await sendOp(h, peer, 3, "sudo.report", {
         requestId: result.requestId,
+        jti,
         exitCode: 0,
         durationMs: 10,
         stdoutBytes: 3,
@@ -408,6 +409,7 @@ describe("sudo.report frames", () => {
     const frame = oneFrame(
       await sendOp(h, peer, 1, "sudo.report", {
         requestId: "op_missing",
+        jti: "jti-unknown",
         exitCode: 0,
         durationMs: 1,
         stdoutBytes: 0,

@@ -96,7 +96,7 @@ const ARGS_MESSAGE = `args must be an array of at most ${MAX_ARGS} NUL-free stri
 const REASON_MESSAGE = `reason must be a non-empty string of at most ${MAX_REASON_LENGTH} chars.`;
 const TIMEOUT_MESSAGE = "timeoutMs must be a whole number of milliseconds.";
 const REQUEST_ID_MESSAGE = `requestId must be a non-empty string of at most ${MAX_REQUEST_ID_LENGTH} chars.`;
-const JTI_MESSAGE = "jti must be a string.";
+const JTI_MESSAGE = "jti must be a non-empty string.";
 const EXIT_CODE_MESSAGE = "exitCode must be a whole number or null.";
 const SIGNAL_MESSAGE = `signal must be a string of at most ${MAX_SIGNAL_LENGTH} chars or null.`;
 const DURATION_MESSAGE = "durationMs must be a whole number of milliseconds >= 0.";
@@ -224,9 +224,9 @@ class SudoReportParamsDto extends Validator {
   @IsString(REQUEST_ID_MESSAGE)
   requestId: string;
 
+  @IsNotEmpty(JTI_MESSAGE)
   @IsString(JTI_MESSAGE)
-  @IsOptional()
-  jti?: string;
+  jti: string;
 
   @IsInt(EXIT_CODE_MESSAGE)
   @IsNullable()
