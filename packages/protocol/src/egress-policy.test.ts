@@ -314,10 +314,6 @@ describe("parseConnectAuthority", () => {
       ["[::ffff:8.8.8.8]:8443", { host: "::ffff:8.8.8.8", port: 8443 }],
       // Underscores, hyphens and digits remain valid hostname characters.
       ["my_host-example.com:443", { host: "my_host-example.com", port: 443 }],
-      // Re-pinned from the pre-parameterization suite, which asserted these
-      // twice (once per rejecting test that ends on a valid control).
-      ["127.0.0.1:8443", { host: "127.0.0.1", port: 8443 }],
-      ["[2001:4860:4860::8888]:443", { host: "2001:4860:4860::8888", port: 443 }],
     ];
     for (const [authority, expected] of valid) {
       expect(parseConnectAuthority(authority), authority).toEqual(expected);
