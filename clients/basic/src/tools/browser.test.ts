@@ -249,10 +249,19 @@ class MockBrowserApi extends Api {
   }
 }
 
+/**
+ * [PROPOSED, counted in budget] CR16-08: the repeated MockBrowserApi + tool
+ * setup pair (93 adjacent sites). Returns both bindings so every test keeps
+ * direct access to the api's call log and the tool under test.
+ */
+function setup<T>(ToolClass: new (api: Api) => T): { api: MockBrowserApi; tool: T } {
+  const api = new MockBrowserApi();
+  return { api, tool: new ToolClass(api) };
+}
+
 describe("browser_open", () => {
   test("returns the sessionId from the Hub", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     const result = (await tool.execute({})) as BrowserOpenResult;
     expect(result.sessionId).toBe("sess-abc-123");
     expect(api.calls).toEqual([{ method: "browserOpen", args: [{}] }]);
@@ -268,8 +277,7 @@ describe("browser_open", () => {
   });
 
   test("passes the profile through and returns the profile echo", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     const result = (await tool.execute({ profile: "work" })) as BrowserOpenResult;
     expect(result).toEqual({
       sessionId: "sess-abc-123",
@@ -280,8 +288,7 @@ describe("browser_open", () => {
   });
 
   test("passes recordVideo and profile together", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     await tool.execute({ recordVideo: true, profile: "work" });
     expect(api.calls).toEqual([
       { method: "browserOpen", args: [{ recordVideo: true, profile: "work" }] },
@@ -289,8 +296,7 @@ describe("browser_open", () => {
   });
 
   test("forwards recordVideo only when true (true/false/omitted vector)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     // true rides the op params; false and omitted do not — the tool boundary
     // forwards only `true` (TcpApi applies the same rule independently), so
     // a simplification to passing the validated value through must not
@@ -306,8 +312,7 @@ describe("browser_open", () => {
   });
 
   test("rejects a malformed profile name before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     for (const profile of [
       ".hidden", // leading dot reads as a hidden file
       "-flag", // leading dash reads as an option flag
@@ -322,8 +327,7 @@ describe("browser_open", () => {
   });
 
   test("rejects unknown input keys (strict options inherited from the shared DTO)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     await expect(tool.execute({ profile: "work", bogus: 1 })).rejects.toThrow(
       'Unknown key "bogus".',
     );
@@ -333,8 +337,7 @@ describe("browser_open", () => {
 
 describe("browser_navigate", () => {
   test("passes sessionId and url through, defaults to a compact inline snapshot (0.9.13)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     const result = (await tool.execute({
       sessionId: "sess-1",
       url: "https://example.com/login",
@@ -353,8 +356,7 @@ describe("browser_navigate", () => {
   });
 
   test("rejects a non-https URL before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await expect(tool.execute({ sessionId: "sess-1", url: "http://example.com/" })).rejects.toThrow(
       "url must be an https:// URL",
     );
@@ -368,8 +370,7 @@ describe("browser_navigate", () => {
   });
 
   test("SpeedUp Phase 2: passes waitUntil through; includeSnapshot: true defaults the mode to compact (0.9.13)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await tool.execute({
       sessionId: "sess-1",
       url: "https://example.com/login",
@@ -389,8 +390,7 @@ describe("browser_navigate", () => {
   });
 
   test("SpeedUp Phase 2: rejects an unknown waitUntil before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await expect(
       tool.execute({ sessionId: "sess-1", url: "https://example.com/", waitUntil: "networkidle" }),
     ).rejects.toThrow("waitUntil must be one of");
@@ -401,8 +401,7 @@ describe("browser_navigate", () => {
   });
 
   test("0.9.2: passes snapshotMode through with includeSnapshot", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await tool.execute({
       sessionId: "sess-1",
       url: "https://example.com/login",
@@ -422,8 +421,7 @@ describe("browser_navigate", () => {
   });
 
   test("0.9.7: snapshotMode without includeSnapshot normalizes to includeSnapshot: true", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await tool.execute({
       sessionId: "sess-1",
       url: "https://example.com/login",
@@ -442,8 +440,7 @@ describe("browser_navigate", () => {
   });
 
   test("0.9.7: rejects snapshotMode with an explicit includeSnapshot: false before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await expect(
       tool.execute({
         sessionId: "sess-1",
@@ -464,8 +461,7 @@ describe("browser_navigate", () => {
   });
 
   test("0.9.13: navigate snapshot default truth table (client layer only, wire contract untouched)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     const nav = (extra: Record<string, unknown>) =>
       tool.execute({ sessionId: "sess-1", url: "https://example.com/", ...extra });
     const optionsOf = (callIndex: number) =>
@@ -525,8 +521,7 @@ describe("browser_navigate", () => {
   });
 
   test("rejects URLs with NUL/C0 control characters before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     // WHATWG new URL() would silently strip these — the DTO must reject
     // them instead of normalizing malformed input (A05).
     for (const url of [
@@ -545,8 +540,7 @@ describe("browser_navigate", () => {
   });
 
   test("rejects an IPv6 literal URL with wording that names the real reason", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     // No credentials are present — the old "without credentials" wording
     // misled agents about why the URL was refused (B12).
     await expect(
@@ -558,8 +552,7 @@ describe("browser_navigate", () => {
   });
 
   test("rejects a malformed sessionId before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await expect(
       tool.execute({ sessionId: "bad session!", url: "https://example.com/" }),
     ).rejects.toThrow("sessionId must be 1-64 chars");
@@ -570,8 +563,7 @@ describe("browser_navigate", () => {
   });
 
   test("rejects a missing url", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow();
     expect(api.calls).toEqual([]);
   });
@@ -599,8 +591,7 @@ describe("browser_navigate", () => {
   });
 
   test("omits the download key when no download fired (version skew)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { tool } = setup(BrowserNavigateTool);
     const result = (await tool.execute({
       sessionId: "sess-1",
       url: "https://example.com/login",
@@ -611,8 +602,7 @@ describe("browser_navigate", () => {
 
 describe("browser_reload", () => {
   test("0.9.19: reloads the current page with the navigate capture defaults (0.9.13 mirror)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserReloadTool(api);
+    const { api, tool } = setup(BrowserReloadTool);
     const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserNavigateResult;
     expect(result).toEqual({ url: "https://example.com/", title: "Login page" });
     // Both capture flags omitted -> the compact inline snapshot default,
@@ -626,8 +616,7 @@ describe("browser_reload", () => {
   });
 
   test("0.9.19: reload snapshot default truth table (client layer only, wire contract untouched)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserReloadTool(api);
+    const { api, tool } = setup(BrowserReloadTool);
     const reload = (extra: Record<string, unknown>) =>
       tool.execute({ sessionId: "sess-1", ...extra });
     const optionsOf = (callIndex: number) =>
@@ -662,8 +651,7 @@ describe("browser_reload", () => {
   });
 
   test("0.9.19: rejects a url key, unknown keys and malformed values before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserReloadTool(api);
+    const { api, tool } = setup(BrowserReloadTool);
     // url is deliberately NOT a reload field (strict unknown-key rejection).
     await expect(
       tool.execute({ sessionId: "sess-1", url: "https://example.com/" }),
@@ -728,8 +716,7 @@ describe("browser_reload", () => {
 
 describe("browser_snapshot", () => {
   test("returns the aria snapshot; an omitted mode defaults to compact (0.9.16)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserSnapshotTool(api);
+    const { api, tool } = setup(BrowserSnapshotTool);
     const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserSnapshotResult;
     expect(result.snapshot).toContain("ref=e3");
     // 0.9.16: the MCP tool layer sends mode "compact" when the caller omits
@@ -741,8 +728,7 @@ describe("browser_snapshot", () => {
   });
 
   test("0.9.16: an explicit full/interactive mode passes through unchanged", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserSnapshotTool(api);
+    const { api, tool } = setup(BrowserSnapshotTool);
     await tool.execute({ sessionId: "sess-1", mode: "full" });
     await tool.execute({ sessionId: "sess-1", mode: "interactive" });
     expect(api.calls).toEqual([
@@ -752,8 +738,7 @@ describe("browser_snapshot", () => {
   });
 
   test("0.9.2: passes mode and maxDepth through", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserSnapshotTool(api);
+    const { api, tool } = setup(BrowserSnapshotTool);
     await tool.execute({ sessionId: "sess-1", mode: "interactive", maxDepth: 4 });
     expect(api.calls).toEqual([
       { method: "browserSnapshot", args: ["sess-1", { mode: "interactive", maxDepth: 4 }] },
@@ -766,8 +751,7 @@ describe("browser_snapshot", () => {
   });
 
   test("0.9.2: rejects an invalid mode / maxDepth / unknown key before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserSnapshotTool(api);
+    const { api, tool } = setup(BrowserSnapshotTool);
     await expect(tool.execute({ sessionId: "sess-1", mode: "minimal" })).rejects.toThrow(
       "mode must be one of",
     );
@@ -782,16 +766,14 @@ describe("browser_snapshot", () => {
   });
 
   test("rejects a missing sessionId before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserSnapshotTool(api);
+    const { api, tool } = setup(BrowserSnapshotTool);
     await expect(tool.execute({})).rejects.toThrow("sessionId");
     await expect(tool.execute("not-an-object")).rejects.toThrow("arguments must be an object");
     expect(api.calls).toEqual([]);
   });
 
   test("surfaces session_not_found and session_terminated", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserSnapshotTool(api);
+    const { api, tool } = setup(BrowserSnapshotTool);
     api.browserError = new Error("muzzle: session_not_found: Browser session is no longer open.");
     await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("session_not_found");
     api.browserError = new Error(
@@ -803,8 +785,7 @@ describe("browser_snapshot", () => {
 
 describe("browser_act", () => {
   test("click passes action+ref (0.9.21: plus the compact snapshot default)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     const result = (await tool.execute({
       sessionId: "sess-1",
       action: "click",
@@ -828,8 +809,7 @@ describe("browser_act", () => {
   });
 
   test("fill passes action+ref+text", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({ sessionId: "sess-1", action: "fill", ref: "e3", text: "alice" });
     expect(api.calls[0]?.args[1]).toEqual({
       action: "fill",
@@ -841,8 +821,7 @@ describe("browser_act", () => {
   });
 
   test("press passes action+ref+key", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({ sessionId: "sess-1", action: "press", ref: "e4", key: "Enter" });
     expect(api.calls[0]?.args[1]).toEqual({
       action: "press",
@@ -854,8 +833,7 @@ describe("browser_act", () => {
   });
 
   test("rejects an unknown action before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({ sessionId: "sess-1", action: "evaluate", ref: "e1" }),
     ).rejects.toThrow("action must be one of");
@@ -866,8 +844,7 @@ describe("browser_act", () => {
   });
 
   test("rejects missing companion fields per action", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     // The companion rule runs inside the shared browser-act DTO
     // (@muzzle/protocol/browser-dto) this tool's ActDto extends — one
     // contract with the Hub op params and the navigator control DTO.
@@ -886,8 +863,7 @@ describe("browser_act", () => {
   });
 
   test("rejects a malformed ref", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({ sessionId: "sess-1", action: "click", ref: "#btn-submit" }),
     ).rejects.toThrow("ref must look like e12");
@@ -900,8 +876,7 @@ describe("browser_act", () => {
   test("accepts a frame-qualified ref (iframe challenge widget, e.g. Turnstile)", async () => {
     // The aria snapshot pierces cross-origin iframes; refs inside frame N
     // are fNeM. The agent clicks the Cloudflare checkbox through this shape.
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({ sessionId: "sess-1", action: "click", ref: "f1e2" });
     expect(api.calls[0]?.args[1]).toEqual({
       action: "click",
@@ -915,8 +890,7 @@ describe("browser_act", () => {
   });
 
   test("click_at passes action+x+y and no ref", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     const result = (await tool.execute({
       sessionId: "sess-1",
       action: "click_at",
@@ -942,8 +916,7 @@ describe("browser_act", () => {
   });
 
   test("click_at accepts boundary coordinates 0 and the cap", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({ sessionId: "sess-1", action: "click_at", x: 0, y: 0 });
     await tool.execute({ sessionId: "sess-1", action: "click_at", x: 100000, y: 100000 });
     expect(api.calls[0]?.args[1]).toMatchObject({ action: "click_at", x: 0, y: 0 });
@@ -951,8 +924,7 @@ describe("browser_act", () => {
   });
 
   test("SpeedUp Phase 2: a batched actions[] passes through in one call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({
       sessionId: "sess-1",
       actions: [
@@ -986,8 +958,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.2: passes snapshotMode through with includeSnapshot (single and batch)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({
       sessionId: "sess-1",
       action: "click",
@@ -1024,8 +995,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.7: snapshotMode without includeSnapshot normalizes to includeSnapshot: true (single and batch)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({
       sessionId: "sess-1",
       action: "click",
@@ -1055,8 +1025,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.7: rejects snapshotMode with an explicit includeSnapshot: false before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({
         sessionId: "sess-1",
@@ -1078,8 +1047,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.21: browser_act defaults to a compact post-action snapshot (client layer only, wire stays opt-in)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({ sessionId: "sess-1", action: "click", ref: "e5" });
     const params = api.calls[0]?.args[1] as Record<string, unknown>;
     expect(params.includeSnapshot).toBe(true);
@@ -1088,8 +1056,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.21: act snapshot default truth table (client layer only, wire contract untouched)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     const act = (extra: Record<string, unknown>) =>
       tool.execute({ sessionId: "sess-1", action: "click", ref: "e5", ...extra });
     const paramsOf = (callIndex: number) =>
@@ -1155,8 +1122,7 @@ describe("browser_act", () => {
   });
 
   test("SpeedUp Phase 2: actions[] is mutually exclusive with the single-action fields", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({
         sessionId: "sess-1",
@@ -1180,8 +1146,7 @@ describe("browser_act", () => {
   });
 
   test("SpeedUp Phase 2: batch items keep the per-action companion rules", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     // Item missing its required companion fails with the shared message.
     await expect(
       tool.execute({ sessionId: "sess-1", actions: [{ action: "fill", ref: "e1" }] }),
@@ -1208,8 +1173,7 @@ describe("browser_act", () => {
   });
 
   test("click_at rejects negative, float, string, over-cap and missing coordinates", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     for (const bad of [
       { x: -1, y: 10 },
       { x: 10, y: -1 },
@@ -1231,8 +1195,7 @@ describe("browser_act", () => {
   });
 
   test("click_at rejects ref/text/key companions and unknown extra keys", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({ sessionId: "sess-1", action: "click_at", x: 1, y: 2, ref: "e1" }),
     ).rejects.toThrow("click_at needs x+y and no ref/text/key");
@@ -1249,8 +1212,7 @@ describe("browser_act", () => {
   });
 
   test("ref actions reject x/y companions (they were unknown keys before click_at)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({ sessionId: "sess-1", action: "click", ref: "e1", x: 1, y: 2 }),
     ).rejects.toThrow();
@@ -1261,8 +1223,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.19: drag passes from/to endpoints and the steps hint", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     const result = (await tool.execute({
       sessionId: "sess-1",
       action: "drag",
@@ -1290,8 +1251,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.19: drag accepts frame-qualified refs, boundary coordinates and boundary steps", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({
       sessionId: "sess-1",
       action: "drag",
@@ -1331,8 +1291,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.19: drag requires from+to and forbids the top-level ref/text/key/x/y companions", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     // Missing endpoints fail with the drag-specific wording.
     await expect(
       tool.execute({ sessionId: "sess-1", action: "drag", to: { ref: "e2" } }),
@@ -1356,8 +1315,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.19: every other action forbids from/to/steps", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({ sessionId: "sess-1", action: "click", ref: "e1", from: { ref: "e2" } }),
     ).rejects.toThrow("forbidden for every other action");
@@ -1374,8 +1332,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.19: drag endpoints take exactly one of ref or x+y (strict nested DTO)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     const drag = (from: unknown, to: unknown) =>
       tool.execute({ sessionId: "sess-1", action: "drag", from, to });
     // Mixing ref with coordinates in one endpoint.
@@ -1415,8 +1372,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.19: a batched drag item rides actions[] and keeps the drag rules", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({
       sessionId: "sess-1",
       actions: [
@@ -1455,8 +1411,7 @@ describe("browser_act", () => {
   });
 
   test("0.9.19: actions[] is mutually exclusive with the drag fields", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await expect(
       tool.execute({
         sessionId: "sess-1",
@@ -1491,8 +1446,7 @@ describe("browser_act", () => {
 
 describe("browser_fill_secret", () => {
   test("passes sessionId+secretKey, returns filled field names only", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserFillSecretTool(api);
+    const { api, tool } = setup(BrowserFillSecretTool);
     const result = (await tool.execute({
       sessionId: "sess-1",
       secretKey: "site-login",
@@ -1507,8 +1461,7 @@ describe("browser_fill_secret", () => {
   });
 
   test("passes ref+field for a targeted fill", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserFillSecretTool(api);
+    const { api, tool } = setup(BrowserFillSecretTool);
     await tool.execute({
       sessionId: "sess-1",
       secretKey: "site-login",
@@ -1519,8 +1472,7 @@ describe("browser_fill_secret", () => {
   });
 
   test("rejects ref without field", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserFillSecretTool(api);
+    const { api, tool } = setup(BrowserFillSecretTool);
     await expect(
       tool.execute({ sessionId: "sess-1", secretKey: "site-login", ref: "e4" }),
     ).rejects.toThrow("field is required when ref is given");
@@ -1528,8 +1480,7 @@ describe("browser_fill_secret", () => {
   });
 
   test("rejects a malformed secretKey before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserFillSecretTool(api);
+    const { api, tool } = setup(BrowserFillSecretTool);
     await expect(tool.execute({ sessionId: "sess-1", secretKey: "bad key!" })).rejects.toThrow(
       "secretKey must be",
     );
@@ -1540,8 +1491,7 @@ describe("browser_fill_secret", () => {
   });
 
   test("rejects an invalid field value", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserFillSecretTool(api);
+    const { api, tool } = setup(BrowserFillSecretTool);
     await expect(
       tool.execute({ sessionId: "sess-1", secretKey: "k", ref: "e1", field: "totp" }),
     ).rejects.toThrow("field must be username or password");
@@ -1549,8 +1499,7 @@ describe("browser_fill_secret", () => {
   });
 
   test("surfaces the full Hub error vocabulary without leaking values", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserFillSecretTool(api);
+    const { api, tool } = setup(BrowserFillSecretTool);
     const cases: [string, string][] = [
       ["muzzle: secret_unsupported: Secret cannot be used for browser fill.", "secret_unsupported"],
       [
@@ -1588,8 +1537,7 @@ describe("browser_fill_secret", () => {
 
 describe("browser_screenshot", () => {
   test("returns native MCP image content block", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserScreenshotTool(api);
+    const { api, tool } = setup(BrowserScreenshotTool);
     const result = (await tool.execute({ sessionId: "sess-1" })) as {
       $mcpContent: { type: string; data: string; mimeType: string }[];
     };
@@ -1601,8 +1549,7 @@ describe("browser_screenshot", () => {
   });
 
   test("rejects a missing sessionId", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserScreenshotTool(api);
+    const { api, tool } = setup(BrowserScreenshotTool);
     await expect(tool.execute({})).rejects.toThrow("sessionId");
     expect(api.calls).toEqual([]);
   });
@@ -1610,16 +1557,14 @@ describe("browser_screenshot", () => {
 
 describe("browser_downloads", () => {
   test("returns the session's download descriptors", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadsTool(api);
+    const { api, tool } = setup(BrowserDownloadsTool);
     const result = (await tool.execute({ sessionId: "sess-1" })) as DownloadArtifactDescriptor[];
     expect(result).toEqual([DOWNLOAD_DESCRIPTOR]);
     expect(api.calls).toEqual([{ method: "browserDownloads", args: ["sess-1"] }]);
   });
 
   test("rejects a malformed sessionId before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadsTool(api);
+    const { api, tool } = setup(BrowserDownloadsTool);
     await expect(tool.execute({ sessionId: "bad session!" })).rejects.toThrow(
       "sessionId must be 1-64 chars",
     );
@@ -1628,8 +1573,7 @@ describe("browser_downloads", () => {
   });
 
   test("surfaces download_unsupported and Hub errors verbatim", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadsTool(api);
+    const { api, tool } = setup(BrowserDownloadsTool);
     api.browserError = new Error(
       "muzzle: download_unsupported: This exclave cannot fetch download bytes directly.",
     );
@@ -1645,8 +1589,7 @@ describe("browser_download_save", () => {
   };
 
   test("passes the params through and returns {path, byteLength, sha256}", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     const result = (await tool.execute(VALID)) as BrowserDownloadSaveResult;
     expect(result).toEqual({
       path: VALID.destPath,
@@ -1657,8 +1600,7 @@ describe("browser_download_save", () => {
   });
 
   test("passes overwrite: true through", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     await tool.execute({ ...VALID, overwrite: true });
     expect(api.calls).toEqual([
       { method: "browserDownloadSave", args: [{ ...VALID, overwrite: true }] },
@@ -1666,8 +1608,7 @@ describe("browser_download_save", () => {
   });
 
   test("rejects a relative destPath before any call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     for (const destPath of ["report.pdf", "./report.pdf", "tmp/report.pdf", ""]) {
       await expect(tool.execute({ ...VALID, destPath })).rejects.toThrow(
         "destPath must be an absolute path",
@@ -1677,8 +1618,7 @@ describe("browser_download_save", () => {
   });
 
   test("rejects .. traversal in destPath before any call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     for (const destPath of ["/tmp/../etc/passwd", "/..", "/tmp/foo/../../etc/passwd", "/tmp/.."]) {
       await expect(tool.execute({ ...VALID, destPath })).rejects.toThrow(
         "destPath must be an absolute path",
@@ -1688,8 +1628,7 @@ describe("browser_download_save", () => {
   });
 
   test("rejects control characters in destPath before any call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     for (const destPath of [
       "/tmp/a\u0000b",
       "/tmp/a\u0001b",
@@ -1707,8 +1646,7 @@ describe("browser_download_save", () => {
   test("enforces the shared destPath length cap (0.10.14 T44)", async () => {
     // The cap is the api layer's DEST_PATH_MAX_LENGTH, imported by this tool —
     // pin the boundary behaviorally so the two surfaces cannot drift.
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     const atCap = `/tmp/${"a".repeat(DEST_PATH_MAX_LENGTH - 5)}`;
     expect(atCap).toHaveLength(DEST_PATH_MAX_LENGTH);
     await tool.execute({ ...VALID, destPath: atCap });
@@ -1722,8 +1660,7 @@ describe("browser_download_save", () => {
   });
 
   test("rejects dotfile and muzzle-internal destPath before any call (0.10.4 T26a)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     for (const destPath of [
       "/home/agent/.bashrc",
       "/home/agent/.ssh/authorized_keys",
@@ -1742,8 +1679,7 @@ describe("browser_download_save", () => {
   });
 
   test("rejects a malformed artifactId before any call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     for (const artifactId of ["xyz", "A".repeat(32), "a".repeat(31), "a".repeat(33), 42]) {
       await expect(tool.execute({ ...VALID, artifactId })).rejects.toThrow(
         "artifactId must be 32 lowercase hex characters",
@@ -1753,8 +1689,7 @@ describe("browser_download_save", () => {
   });
 
   test("rejects missing fields and unknown keys before any call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     await expect(
       tool.execute({ artifactId: VALID.artifactId, destPath: VALID.destPath }),
     ).rejects.toThrow("sessionId");
@@ -1770,8 +1705,7 @@ describe("browser_download_save", () => {
   });
 
   test("rejects a non-boolean overwrite before any call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     await expect(tool.execute({ ...VALID, overwrite: "yes" })).rejects.toThrow(
       "overwrite must be a boolean",
     );
@@ -1779,8 +1713,7 @@ describe("browser_download_save", () => {
   });
 
   test("surfaces the save-flow errors verbatim (download_not_found, refusals)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserDownloadSaveTool(api);
+    const { api, tool } = setup(BrowserDownloadSaveTool);
     api.browserError = new Error(
       'muzzle: download_not_found: no download descriptor cached for artifactId "a" in session "sess-1"',
     );
@@ -1798,16 +1731,14 @@ describe("browser_download_save", () => {
 
 describe("browser_close", () => {
   test("returns ok:true", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserCloseTool(api);
+    const { api, tool } = setup(BrowserCloseTool);
     const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserCloseResult;
     expect(result).toEqual({ ok: true });
     expect(api.calls).toEqual([{ method: "browserClose", args: ["sess-1"] }]);
   });
 
   test("rejects a malformed sessionId before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserCloseTool(api);
+    const { api, tool } = setup(BrowserCloseTool);
     await expect(tool.execute({ sessionId: "" })).rejects.toThrow("sessionId");
     expect(api.calls).toEqual([]);
   });
@@ -1822,8 +1753,7 @@ describe("browser_close", () => {
 
 describe("browser_profiles_list", () => {
   test("returns the calling exclave's saved profiles", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserProfilesListTool(api);
+    const { api, tool } = setup(BrowserProfilesListTool);
     const result = (await tool.execute({})) as BrowserProfilesListResult;
     expect(result.profiles).toHaveLength(2);
     expect(result.profiles[0]).toEqual({
@@ -1837,15 +1767,13 @@ describe("browser_profiles_list", () => {
   });
 
   test("accepts an absent input (no arguments)", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserProfilesListTool(api);
+    const { api, tool } = setup(BrowserProfilesListTool);
     await tool.execute(undefined);
     expect(api.calls).toEqual([{ method: "browserProfilesList", args: [] }]);
   });
 
   test("rejects any input key before any Hub call (the op takes {})", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserProfilesListTool(api);
+    const { api, tool } = setup(BrowserProfilesListTool);
     await expect(tool.execute({ profile: "work" })).rejects.toThrow('Unknown key "profile".');
     expect(api.calls).toEqual([]);
   });
@@ -1860,16 +1788,14 @@ describe("browser_profiles_list", () => {
 
 describe("browser_profile_delete", () => {
   test("passes the profile name through and returns ok", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserProfileDeleteTool(api);
+    const { api, tool } = setup(BrowserProfileDeleteTool);
     const result = (await tool.execute({ profile: "work" })) as { ok: boolean };
     expect(result).toEqual({ ok: true });
     expect(api.calls).toEqual([{ method: "browserProfileDelete", args: ["work"] }]);
   });
 
   test("rejects a malformed profile name before any Hub call", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserProfileDeleteTool(api);
+    const { api, tool } = setup(BrowserProfileDeleteTool);
     for (const profile of [".hidden", "-flag", "bad name", "x".repeat(65), ""]) {
       await expect(tool.execute({ profile })).rejects.toThrow("profile must be 1-64 chars");
     }
@@ -1878,8 +1804,7 @@ describe("browser_profile_delete", () => {
   });
 
   test("rejects unknown input keys", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserProfileDeleteTool(api);
+    const { api, tool } = setup(BrowserProfileDeleteTool);
     await expect(tool.execute({ profile: "work", sessionId: "sess-1" })).rejects.toThrow(
       'Unknown key "sessionId".',
     );
@@ -1887,8 +1812,7 @@ describe("browser_profile_delete", () => {
   });
 
   test("surfaces profile_in_use and not_found verbatim", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserProfileDeleteTool(api);
+    const { api, tool } = setup(BrowserProfileDeleteTool);
     api.browserError = new Error(
       "muzzle: profile_in_use: Profile is bound to a live session; close it first.",
     );
@@ -2001,8 +1925,7 @@ describe("tool metadata", () => {
   });
 
   test("fill_secret description warns about human_required for MFA", () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserFillSecretTool(api);
+    const { tool } = setup(BrowserFillSecretTool);
     expect(tool.description).toContain("human_required");
   });
 
@@ -2472,8 +2395,7 @@ describe("0.9.3 inline visual feedback (client tools)", () => {
   const shot = { imageBase64: "aGVsbG8=", mimeType: "image/jpeg" as const, bytes: 5 };
 
   test("browser_open forwards autoScreenshot and rejects invalid values", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     await tool.execute({ autoScreenshot: "on_change" });
     expect(api.calls).toEqual([{ method: "browserOpen", args: [{ autoScreenshot: "on_change" }] }]);
     await expect(tool.execute({ autoScreenshot: "always" })).rejects.toThrow(
@@ -2485,8 +2407,7 @@ describe("0.9.3 inline visual feedback (client tools)", () => {
   });
 
   test("browser_navigate forwards includeScreenshot and rejects non-booleans", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserNavigateTool(api);
+    const { api, tool } = setup(BrowserNavigateTool);
     await tool.execute({
       sessionId: "sess-1",
       url: "https://example.com/",
@@ -2555,8 +2476,7 @@ describe("0.9.3 inline visual feedback (client tools)", () => {
   });
 
   test("browser_act forwards includeScreenshot and assembles mixed content", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     await tool.execute({
       sessionId: "sess-1",
       action: "click",
@@ -2602,8 +2522,7 @@ describe("0.9.3 inline visual feedback (client tools)", () => {
   });
 
   test("browser_act returns plain JSON when the capture was omitted or unchanged", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserActTool(api);
+    const { api, tool } = setup(BrowserActTool);
     api.actResult = { ok: true, screenshotOmitted: "too_large" };
     expect(await tool.execute({ sessionId: "sess-1", action: "click", ref: "e1" })).toEqual({
       ok: true,
@@ -2651,8 +2570,7 @@ describe("0.9.3 inline visual feedback (client tools)", () => {
 
 describe("browser_open tool egress identity plumbing (0.9.18)", () => {
   test("execute forwards the AbortSignal to api.browserOpen", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     const controller = new AbortController();
     let seenSignal: AbortSignal | undefined;
     const original = api.browserOpen.bind(api);
@@ -2665,8 +2583,7 @@ describe("browser_open tool egress identity plumbing (0.9.18)", () => {
   });
 
   test("execute without a signal keeps the pre-0.9.18 call shape", async () => {
-    const api = new MockBrowserApi();
-    const tool = new BrowserOpenTool(api);
+    const { api, tool } = setup(BrowserOpenTool);
     await tool.execute({ profile: "work" });
     expect(api.calls).toEqual([{ method: "browserOpen", args: [{ profile: "work" }] }]);
   });
