@@ -39,7 +39,10 @@ import {
   type BrowserSnapshotMode,
   normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
-import { MEDIA_ARTIFACT_ID_RE } from "@muzzle/protocol/egress-policy";
+import {
+  type DownloadArtifactDescriptor,
+  MEDIA_ARTIFACT_ID_RE,
+} from "@muzzle/protocol/egress-policy";
 import { isRecord } from "@muzzle/protocol/guards";
 import { KEY_RE, MAX_KEY_LENGTH } from "@muzzle/protocol/vocabulary";
 import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
@@ -55,13 +58,18 @@ import {
   MaxLength,
   STRICT_VALIDATE_OPTIONS,
   Validator,
+  type ValidatorClass,
 } from "@muzzle/validator";
 import type {
   BrowserActActionItem,
   BrowserAction,
+  BrowserCloseResult,
+  BrowserDownloadSaveResult,
   BrowserDragEndpoint,
+  BrowserOpenResult,
   BrowserProfilesListResult,
   BrowserScreenshotResult,
+  BrowserSnapshotResult,
 } from "../api";
 import { type Api, isWaitingHumanResult } from "../api";
 import {
@@ -76,6 +84,7 @@ import {
   INLINE_APPROVAL_WAIT_MS,
   type InlineWaitOptions,
   type OperationContinuation,
+  type OperationContinuationRegistry,
   operationConsumedResult,
   operationTerminalResult,
   readSecretBrowserClaim,
@@ -102,15 +111,23 @@ const SECRET_KEY_MESSAGE = `secretKey must be 1-${MAX_KEY_LENGTH} chars of lette
 
 const ROOT_MESSAGE = "arguments must be an object";
 
+/**
+ * The strict validate options shared by every browser tool input DTO
+ * (CR16-02): unknown keys are rejected — a typo must fail loudly, never
+ * silently change policy — and a non-object root answers the MCP wording.
+ * One constant so the DTOs cannot drift apart.
+ */
+const BROWSER_VALIDATE_OPTIONS: CompileOptions = {
+  ...STRICT_VALIDATE_OPTIONS,
+  rootMessage: ROOT_MESSAGE,
+};
+
 export class SessionIdDto extends Validator {
   @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
 
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
 }
 
 export class NavigateDto extends BrowserNavigateFieldsDto {
@@ -118,10 +135,7 @@ export class NavigateDto extends BrowserNavigateFieldsDto {
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
 
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
 }
 
 /**
@@ -140,10 +154,7 @@ export class ReloadDto extends BrowserReloadFieldsDto {
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
 
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
 }
 
 /**
@@ -161,10 +172,7 @@ export class SnapshotDto extends BrowserSnapshotFieldsDto {
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
 
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
 }
 
 /**
@@ -186,17 +194,16 @@ export class ActDto extends BrowserActInputDto {
   @IsString(SESSION_ID_MESSAGE)
   sessionId: string;
 
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
 }
 
-export class FillSecretDto extends Validator {
-  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
-  @IsString(SESSION_ID_MESSAGE)
-  sessionId: string;
-
+/**
+ * `browser_fill_secret` input: the shared `sessionId` shape (SessionIdDto
+ * base — base-first field order keeps sessionId validated first, identical
+ * to the previous declaration order) plus the secret key and the optional
+ * ref/field targeting. The strict options are inherited from SessionIdDto.
+ */
+export class FillSecretDto extends SessionIdDto {
   @Matches(KEY_RE, SECRET_KEY_MESSAGE)
   @IsString(SECRET_KEY_MESSAGE)
   secretKey: string;
@@ -210,11 +217,6 @@ export class FillSecretDto extends Validator {
   @IsString("field must be username or password")
   @IsOptional()
   field?: "username" | "password";
-
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
 }
 
 /**
@@ -238,11 +240,7 @@ const DEST_PATH_CONFINED_MESSAGE =
   "file names (muzzle-mcp, muzzle-mcp.prev, activate.json), and must stay inside the safe " +
   "download root (MUZZLE_DOWNLOAD_DIR, default <workspace>/muzzle-downloads)";
 
-export class BrowserDownloadSaveDto extends Validator {
-  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
-  @IsString(SESSION_ID_MESSAGE)
-  sessionId: string;
-
+export class BrowserDownloadSaveDto extends SessionIdDto {
   @Matches(MEDIA_ARTIFACT_ID_RE, ARTIFACT_ID_MESSAGE)
   @IsString(ARTIFACT_ID_MESSAGE)
   artifactId: string;
@@ -260,11 +258,6 @@ export class BrowserDownloadSaveDto extends Validator {
   @IsBoolean()
   @IsOptional()
   overwrite?: boolean;
-
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
 }
 
 /**
@@ -281,10 +274,6 @@ export class BrowserDownloadSaveDto extends Validator {
  * (they were unknown keys — rejected by the strict options — before
  * click_at existed).
  */
-function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Error {
-  return new Error(result.issues?.[0]?.message ?? "Invalid input.");
-}
-
 /**
  * Rebuild one validated drag endpoint (a nested BrowserDragEndpointDto
  * instance) as the plain wire shape for the op params — nothing beyond the
@@ -359,6 +348,39 @@ function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
 // --- the twelve tools -------------------------------------------------------
 
 /**
+ * The shared browser-tool skeleton (CR16-02): DTO validate -> throw the
+ * first issue -> run(validated, signal). Centralizing the validate/throw
+ * pair keeps the error wording identical across all twelve tools (the first
+ * issue's message, falling back to "Invalid input."). The DTO is passed as
+ * a class — never an unbound validate reference (AGENTS.md) — and
+ * validateOrThrow keeps `this` bound.
+ *
+ * `acceptsUndefinedInput` marks the two tools whose input DTO tolerates a
+ * missing arguments object (browser_open and browser_profiles_list validate
+ * `input ?? {}`); every other tool validates the raw input, so a missing
+ * object fails with the strict root message.
+ */
+export abstract class BrowserTool<Input, Output> extends Tool {
+  /** The input DTO class of this tool. */
+  protected abstract readonly inputDto: ValidatorClass<Input>;
+
+  /** True when a missing arguments object validates as `{}`. */
+  readonly acceptsUndefinedInput: boolean = false;
+
+  async execute(input: unknown, signal?: AbortSignal): Promise<Output> {
+    const raw = this.acceptsUndefinedInput ? (input ?? {}) : input;
+    const value = this.inputDto.validateOrThrow<Input>(
+      raw,
+      (issues) => new Error(issues[0]?.message ?? "Invalid input."),
+    );
+    return await this.run(value, signal);
+  }
+
+  /** The tool body, running on the validated input. */
+  protected abstract run(input: Input, signal?: AbortSignal): Promise<Output>;
+}
+
+/**
  * Client-layer inline-snapshot capture defaults (MCP tool layer only — the
  * Hub/Navigator wire contract keeps `includeSnapshot` opt-in and is
  * untouched). Shared by browser_navigate (0.9.13), browser_reload (0.9.19)
@@ -427,7 +449,7 @@ export class BrowserOpenInputDto extends BrowserOpenProfileFieldsDto {
  * monitoring) live here in the source docs, not in the agent-facing
  * description.
  */
-export class BrowserOpenTool extends Tool {
+export class BrowserOpenTool extends BrowserTool<BrowserOpenInputDto, BrowserOpenResult> {
   name = "browser_open";
   override readonly annotations = {
     title: "Open browser session",
@@ -444,12 +466,14 @@ export class BrowserOpenTool extends Tool {
   // The advertised schema is owned by the contract registry (F16); the DTO
   // above remains the validation boundary.
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_open.inputSchema;
+  protected readonly inputDto = BrowserOpenInputDto;
+  override readonly acceptsUndefinedInput = true;
 
-  async execute(input: unknown, signal?: AbortSignal) {
+  protected async run(
+    { recordVideo, profile, autoScreenshot }: BrowserOpenInputDto,
+    signal?: AbortSignal,
+  ): Promise<BrowserOpenResult> {
     // Default behavior unchanged: no arguments → no recording, no profile.
-    const validated = BrowserOpenInputDto.validate(input ?? {});
-    if (!validated.ok) throw firstIssue(validated);
-    const { recordVideo, profile, autoScreenshot } = validated.value;
     // T21: the cancellation signal rides into TcpApi.browserOpen and covers
     // the FULL open wait — the bounded egress-identity wait, the op
     // round-trip and the egress tunnel ready wait (never the shared probe).
@@ -493,7 +517,7 @@ export class BrowserOpenTool extends Tool {
  * the bytes). List a session's downloads with `browser_downloads` and save
  * the bytes to a local path with `browser_download_save`.
  */
-export class BrowserNavigateTool extends Tool {
+export class BrowserNavigateTool extends BrowserTool<NavigateDto, unknown> {
   name = "browser_navigate";
   override readonly annotations = {
     title: "Navigate browser session",
@@ -509,16 +533,15 @@ export class BrowserNavigateTool extends Tool {
     "includeScreenshot: true attaches a bounded inline JPEG (<= 96 KiB base64) for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly; a snapshot/screenshot problem never fails the navigation (snapshotOmitted/screenshotOmitted carries a reason code). " +
     "A navigation-triggered file download returns a metadata-only download descriptor (never the bytes) — save it with browser_download_save.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_navigate.inputSchema;
+  protected readonly inputDto = NavigateDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = NavigateDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
+  protected async run(value: NavigateDto, signal?: AbortSignal): Promise<unknown> {
     // 0.9.7 + 0.9.13: a snapshotMode with includeSnapshot omitted implies the
     // snapshot (normalizeSnapshotCompanion), then the client-layer defaults
     // resolve the compact default / opt-out / screenshot suppression (an
     // explicit false + mode was already rejected by the DTO).
-    const { sessionId, url, waitUntil, includeScreenshot } = validated.value;
-    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
+    const { sessionId, url, waitUntil, includeScreenshot } = value;
+    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(value);
     const result = await this.api.browserNavigate(
       sessionId,
       url,
@@ -557,7 +580,7 @@ export class BrowserNavigateTool extends Tool {
  * retrying. A reload-triggered file download returns a metadata-only
  * download descriptor, same contract as navigate/act.
  */
-export class BrowserReloadTool extends Tool {
+export class BrowserReloadTool extends BrowserTool<ReloadDto, unknown> {
   name = "browser_reload";
   override readonly annotations = {
     title: "Reload current page",
@@ -572,15 +595,14 @@ export class BrowserReloadTool extends Tool {
     'By default the result includes a compact post-reload aria snapshot (includeSnapshot: true with snapshotMode "compact"), so fresh refs arrive in the same round-trip; opt out with includeSnapshot: false, or pass snapshotMode "interactive"/"full" (snapshotMode alone implies includeSnapshot). includeScreenshot: true attaches a bounded inline JPEG and suppresses the default snapshot unless includeSnapshot: true is passed explicitly. ' +
     "A reload is NOT safely retryable after a timeout — the timed-out attempt may have applied; take a fresh browser_snapshot before retrying.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_reload.inputSchema;
+  protected readonly inputDto = ReloadDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = ReloadDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
+  protected async run(value: ReloadDto, signal?: AbortSignal): Promise<unknown> {
     // Same capture defaults as browser_navigate (0.9.13), resolved on the
     // MCP client layer only — the wire contract keeps includeSnapshot
     // opt-in. An explicit false + mode was already rejected by the DTO.
-    const { sessionId, waitUntil, includeScreenshot } = validated.value;
-    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
+    const { sessionId, waitUntil, includeScreenshot } = value;
+    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(value);
     const result = await this.api.browserReload(
       sessionId,
       {
@@ -626,7 +648,7 @@ export class BrowserReloadTool extends Tool {
  * Optional `maxDepth` (1..32) caps the emitted tree depth; clipped children
  * are replaced by a `- ... [truncated]` marker line.
  */
-export class BrowserSnapshotTool extends Tool {
+export class BrowserSnapshotTool extends BrowserTool<SnapshotDto, BrowserSnapshotResult> {
   name = "browser_snapshot";
   override readonly annotations = {
     title: "Get page aria snapshot",
@@ -643,11 +665,12 @@ export class BrowserSnapshotTool extends Tool {
     'Mode "diff" (0.9.21, opt-in) returns only the lines changed since the previous snapshot in this session: unchanged runs collapse to \'- ... [N unchanged lines]\', removed lines are never shown (no stale refs), an unchanged page answers a short no-changes header, and it auto-falls back to "compact" on the first capture, after a navigation or URL change, or when the diff would not save bytes. ' +
     "Input values are redacted and cookies never appear; while a filled password is visible in plain text the snapshot is refused with snapshot_blocked_sensitive (hide it or navigate away first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_snapshot.inputSchema;
+  protected readonly inputDto = SnapshotDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = SnapshotDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, mode, maxDepth } = validated.value;
+  protected async run(
+    { sessionId, mode, maxDepth }: SnapshotDto,
+    signal?: AbortSignal,
+  ): Promise<BrowserSnapshotResult> {
     // 0.9.16: the MCP tool layer defaults an omitted mode to "compact" (like
     // browser_navigate's inline snapshot since 0.9.13), so a follow-up
     // snapshot after a truncated navigate fits the budget instead of failing
@@ -698,7 +721,7 @@ export class BrowserSnapshotTool extends Tool {
  * keeps includeSnapshot opt-in — the defaults live only in this tool's
  * execute().
  */
-export class BrowserActTool extends Tool {
+export class BrowserActTool extends BrowserTool<ActDto, unknown> {
   name = "browser_act";
   override readonly annotations = {
     title: "Perform browser action",
@@ -717,10 +740,9 @@ export class BrowserActTool extends Tool {
     'By default the result includes a compact post-action aria snapshot (includeSnapshot: true with snapshotMode "compact", matching browser_navigate/browser_reload), so fresh refs arrive in the same round-trip instead of a separate browser_snapshot call; opt out with includeSnapshot: false (zero snapshot overhead, e.g. fire-and-forget actions). ' +
     'includeScreenshot: true alone attaches a bounded inline JPEG for a one-round-trip visual check and suppresses the default snapshot unless includeSnapshot: true is passed explicitly. snapshotMode "interactive"/"full"/"diff" selects a different detail level ("diff" returns only the lines changed since the previous snapshot in this session, auto-falling back to "compact"); snapshotMode alone implies includeSnapshot. A capture problem never fails the action — snapshotOmitted carries a reason code.';
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_act.inputSchema;
+  protected readonly inputDto = ActDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = ActDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
+  protected async run(value: ActDto, signal?: AbortSignal): Promise<unknown> {
     // 0.9.7 + 0.9.21: a snapshotMode with includeSnapshot omitted implies the
     // snapshot (normalizeSnapshotCompanion, applied inside the shared
     // resolver), then the client-layer capture defaults resolve the compact
@@ -729,8 +751,8 @@ export class BrowserActTool extends Tool {
     // rejected by the DTO). Batch mode resolves the same way — the navigator
     // captures once after the final action.
     const { sessionId, action, ref, text, key, x, y, from, to, steps, actions, includeScreenshot } =
-      validated.value;
-    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(validated.value);
+      value;
+    const { includeSnapshot, snapshotMode } = resolveInlineSnapshotDefaults(value);
     const result = await this.api.browserAct(
       sessionId,
       {
@@ -776,7 +798,7 @@ export class BrowserActTool extends Tool {
  * the inline window the tool returns the structured waiting_human result —
  * poll wait_for_operation with the operationId.
  */
-export class BrowserFillSecretTool extends Tool {
+export class BrowserFillSecretTool extends BrowserTool<FillSecretDto, unknown> {
   name = "browser_fill_secret";
   override readonly annotations = {
     title: "Fill login form from secret",
@@ -792,6 +814,7 @@ export class BrowserFillSecretTool extends Tool {
     "Secrets carrying MFA/TOTP material are refused with human_required; challenges are completed by the agent itself via browser_act, never handed to a human. " +
     "If the secret requires human approval, the tool waits briefly for a decision; when none arrives it returns a structured waiting_human result with the operationId — poll wait_for_operation with it; the approved fill executes on the Hub at claim time and returns the same value-free {filled, status} shape.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_fill_secret.inputSchema;
+  protected readonly inputDto = FillSecretDto;
 
   /** The inline approval-wait budget (default ~5 s; test seam overrides it). */
   private readonly inlineWaitMs: number;
@@ -821,10 +844,10 @@ export class BrowserFillSecretTool extends Tool {
     },
   };
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = FillSecretDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, secretKey, ref, field } = validated.value;
+  protected async run(
+    { sessionId, secretKey, ref, field }: FillSecretDto,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     if (ref !== undefined && field === undefined) {
       throw new Error("Invalid input: field is required when ref is given.");
     }
@@ -879,7 +902,7 @@ export class BrowserFillSecretTool extends Tool {
  * with `screenshot_blocked_sensitive` until the password is hidden or the
  * page navigates away. There is no human-takeover flow.
  */
-export class BrowserScreenshotTool extends Tool {
+export class BrowserScreenshotTool extends BrowserTool<SessionIdDto, unknown> {
   name = "browser_screenshot";
   override readonly annotations = {
     title: "Capture page screenshot",
@@ -894,14 +917,10 @@ export class BrowserScreenshotTool extends Tool {
     "Use only for visual layout, images or non-ARIA widgets (e.g. canvas or shadow-DOM challenge widgets you need to click_at) — prefer browser_snapshot for reading page content and finding actionable refs. " +
     "Password inputs are always masked; after a fill_secret, a filled password visible in plain text fails the call with screenshot_blocked_sensitive (hide it or navigate away, then retry), and an oversized capture fails with artifact_too_large.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_screenshot.inputSchema;
+  protected readonly inputDto = SessionIdDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = SessionIdDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
-    const result: BrowserScreenshotResult = await this.api.browserScreenshot(
-      validated.value.sessionId,
-      signal,
-    );
+  protected async run({ sessionId }: SessionIdDto, signal?: AbortSignal): Promise<unknown> {
+    const result: BrowserScreenshotResult = await this.api.browserScreenshot(sessionId, signal);
     // Return native MCP image content — the handler picks up $mcpContent and
     // sends it as an image block instead of JSON text.
     return {
@@ -926,7 +945,7 @@ export class BrowserScreenshotTool extends Tool {
  * save them with `browser_download_save`, which fetches them over the
  * direct :9444 media path (sha256-verified, 20 MiB per-download cap).
  */
-export class BrowserDownloadsTool extends Tool {
+export class BrowserDownloadsTool extends BrowserTool<SessionIdDto, DownloadArtifactDescriptor[]> {
   name = "browser_downloads";
   override readonly annotations = {
     title: "List session downloads",
@@ -940,11 +959,13 @@ export class BrowserDownloadsTool extends Tool {
     "The bytes are never included — save a download to a local path with browser_download_save. " +
     "navigate/act results also carry a download descriptor directly when that call triggered the download.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_downloads.inputSchema;
+  protected readonly inputDto = SessionIdDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = SessionIdDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
-    return await this.api.browserDownloads(validated.value.sessionId, signal);
+  protected async run(
+    { sessionId }: SessionIdDto,
+    signal?: AbortSignal,
+  ): Promise<DownloadArtifactDescriptor[]> {
+    return await this.api.browserDownloads(sessionId, signal);
   }
 }
 
@@ -966,7 +987,10 @@ export class BrowserDownloadsTool extends Tool {
  * is refused unless overwrite: true, and an executable target is refused
  * even then — a download never replaces an executable.
  */
-export class BrowserDownloadSaveTool extends Tool {
+export class BrowserDownloadSaveTool extends BrowserTool<
+  BrowserDownloadSaveDto,
+  BrowserDownloadSaveResult
+> {
   name = "browser_download_save";
   override readonly annotations = {
     title: "Save downloaded file",
@@ -981,20 +1005,16 @@ export class BrowserDownloadSaveTool extends Tool {
     "destPath must stay inside the safe download root (MUZZLE_DOWNLOAD_DIR, default <workspace>/muzzle-downloads); dotfile paths (.ssh, .bashrc, ...) and muzzle-internal files (muzzle-mcp, activate.json) are refused. " +
     "A symbolic-link destination is always refused; an existing file is refused unless overwrite: true; an executable target is refused even then; an unknown artifactId fails with download_not_found (list the session's downloads with browser_downloads first).";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_download_save.inputSchema;
+  protected readonly inputDto = BrowserDownloadSaveDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = BrowserDownloadSaveDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
-    const { sessionId, artifactId, destPath, overwrite } = validated.value;
-    return await this.api.browserDownloadSave(
-      {
-        sessionId,
-        artifactId,
-        destPath,
-        ...(overwrite !== undefined ? { overwrite } : {}),
-      },
-      signal,
-    );
+  protected async run(
+    value: BrowserDownloadSaveDto,
+    signal?: AbortSignal,
+  ): Promise<BrowserDownloadSaveResult> {
+    // runPlan already answers a fresh object with only the defined fields,
+    // and the validated shape is exactly BrowserDownloadSaveParams — the
+    // field-by-field rebuild was redundant.
+    return await this.api.browserDownloadSave(value, signal);
   }
 }
 
@@ -1008,7 +1028,7 @@ export class BrowserDownloadSaveTool extends Tool {
  * sessions, Phase 1) the answer carries `profileSaved: true` when the
  * session's cookies/storage were saved into the named profile.
  */
-export class BrowserCloseTool extends Tool {
+export class BrowserCloseTool extends BrowserTool<SessionIdDto, BrowserCloseResult> {
   name = "browser_close";
   override readonly annotations = {
     title: "Close browser session",
@@ -1021,16 +1041,18 @@ export class BrowserCloseTool extends Tool {
     "Close a browser session, destroy its context, and free its slot and profile lock. Returns {ok: true}; a recordVideo session also returns a metadata-only recording descriptor (the video bytes are never fetchable by the agent over MCP). " +
     "A profile-bound session returns profileSaved: true when its cookies/storage were saved into the named profile (restored on the next browser_open with the same name); unnamed sessions keep cookies in RAM only, wiped at close.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_close.inputSchema;
+  protected readonly inputDto = SessionIdDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = SessionIdDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
+  protected async run(
+    { sessionId }: SessionIdDto,
+    signal?: AbortSignal,
+  ): Promise<BrowserCloseResult> {
     // The close answer may carry a recording descriptor (metadata only,
     // Phase 1 recordVideo) and profileSaved (Phase 1 persistent profiles) —
     // passed through to the caller. The video bytes are never fetched over
     // MCP: retrieval is operator-only via the Hub artifact relay during the
     // bounded post-close retention window.
-    return await this.api.browserClose(validated.value.sessionId, signal);
+    return await this.api.browserClose(sessionId, signal);
   }
 }
 
@@ -1039,17 +1061,17 @@ export class BrowserCloseTool extends Tool {
  * STRICT options (the op takes `{}`).
  */
 export class BrowserProfilesListInputDto extends Validator {
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
 }
 
 /**
  * `browser_profiles_list` — list the calling exclave's saved persistent
  * browser profiles (Phase 1). Scoped to this exclave by the Hub.
  */
-export class BrowserProfilesListTool extends Tool {
+export class BrowserProfilesListTool extends BrowserTool<
+  BrowserProfilesListInputDto,
+  BrowserProfilesListResult
+> {
   name = "browser_profiles_list";
   override readonly annotations = {
     title: "List browser profiles",
@@ -1062,12 +1084,14 @@ export class BrowserProfilesListTool extends Tool {
     "List this exclave's saved browser profiles: {name, lastUsedAt, expiresAt, inUse} each (epoch ms); inUse is true while a live session is bound to the profile (browser_profile_delete refuses it then). " +
     "Profiles expire after 30 days idle, limited to 10 per exclave. Pass a name to browser_open's profile argument to restore that profile's cookies/storage.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_profiles_list.inputSchema;
+  protected readonly inputDto = BrowserProfilesListInputDto;
+  override readonly acceptsUndefinedInput = true;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = BrowserProfilesListInputDto.validate(input ?? {});
-    if (!validated.ok) throw firstIssue(validated);
-    const result: BrowserProfilesListResult = await this.api.browserProfilesList(signal);
-    return result;
+  protected async run(
+    _input: BrowserProfilesListInputDto,
+    signal?: AbortSignal,
+  ): Promise<BrowserProfilesListResult> {
+    return await this.api.browserProfilesList(signal);
   }
 }
 
@@ -1077,10 +1101,7 @@ export class BrowserProfilesListTool extends Tool {
  * constraint the Hub's `browser.profile.delete` params enforce).
  */
 export class BrowserProfileDeleteInputDto extends BrowserProfileNameFieldsDto {
-  static override readonly validateOptions: CompileOptions = {
-    ...STRICT_VALIDATE_OPTIONS,
-    rootMessage: ROOT_MESSAGE,
-  };
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
 }
 
 /**
@@ -1088,7 +1109,10 @@ export class BrowserProfileDeleteInputDto extends BrowserProfileNameFieldsDto {
  * name (Phase 1). Fails with `profile_in_use` while a live session is bound
  * to it and `not_found` when the name is unknown.
  */
-export class BrowserProfileDeleteTool extends Tool {
+export class BrowserProfileDeleteTool extends BrowserTool<
+  BrowserProfileDeleteInputDto,
+  { ok: boolean }
+> {
   name = "browser_profile_delete";
   override readonly annotations = {
     title: "Delete browser profile",
@@ -1101,11 +1125,13 @@ export class BrowserProfileDeleteTool extends Tool {
     "Delete a saved browser profile by name. Fails with profile_in_use while a session is using it (close that session with browser_close first) and not_found when the name is unknown (see browser_profiles_list). " +
     "Usually only needed to free a slot (10 per exclave) or drop a credential set's stored cookies/storage for good.";
   inputSchema = TOOL_SCHEMA_CONTRACTS.browser_profile_delete.inputSchema;
+  protected readonly inputDto = BrowserProfileDeleteInputDto;
 
-  async execute(input: unknown, signal?: AbortSignal) {
-    const validated = BrowserProfileDeleteInputDto.validate(input);
-    if (!validated.ok) throw firstIssue(validated);
-    return await this.api.browserProfileDelete(validated.value.profile, signal);
+  protected async run(
+    { profile }: BrowserProfileDeleteInputDto,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean }> {
+    return await this.api.browserProfileDelete(profile, signal);
   }
 }
 
@@ -1124,3 +1150,26 @@ export const BROWSER_TOOLS = [
   BrowserProfilesListTool,
   BrowserProfileDeleteTool,
 ] as const;
+
+/**
+ * The real tool registration loop of the MCP client (src/index.ts): instantiate
+ * the twelve tools from the BROWSER_TOOLS catalog so the listed set cannot
+ * drift from the tool definitions, and register the approval-gated fill
+ * tool's continuation so wait_for_operation claims a ready secret.browser
+ * operation through it. Extracted here (CR16-02) so the loop itself is
+ * unit-testable — the entry script cannot be imported. Fail-closed listing:
+ * the tools are always present; a Hub without the browser.* capabilities
+ * rejects the calls locally.
+ */
+export function registerBrowserTools(
+  api: Api,
+  continuations: OperationContinuationRegistry,
+): BrowserTool<unknown, unknown>[] {
+  const tools = BROWSER_TOOLS.map((ToolClass) => new ToolClass(api));
+  for (const tool of tools) {
+    if (tool instanceof BrowserFillSecretTool) {
+      continuations.register(tool.continuation);
+    }
+  }
+  return tools;
+}

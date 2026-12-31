@@ -34,7 +34,10 @@ import {
   BrowserReloadTool,
   BrowserScreenshotTool,
   BrowserSnapshotTool,
+  BrowserTool,
+  registerBrowserTools,
 } from "./browser";
+import { OperationContinuationRegistry } from "./operations";
 
 /** A sample download descriptor (navigator file download support). */
 const DOWNLOAD_DESCRIPTOR: DownloadArtifactDescriptor = {
@@ -282,6 +285,23 @@ describe("browser_open", () => {
     await tool.execute({ recordVideo: true, profile: "work" });
     expect(api.calls).toEqual([
       { method: "browserOpen", args: [{ recordVideo: true, profile: "work" }] },
+    ]);
+  });
+
+  test("forwards recordVideo only when true (true/false/omitted vector)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    // true rides the op params; false and omitted do not — the tool boundary
+    // forwards only `true` (TcpApi applies the same rule independently), so
+    // a simplification to passing the validated value through must not
+    // silently start forwarding false.
+    await tool.execute({ recordVideo: true });
+    await tool.execute({ recordVideo: false });
+    await tool.execute({});
+    expect(api.calls).toEqual([
+      { method: "browserOpen", args: [{ recordVideo: true }] },
+      { method: "browserOpen", args: [{}] },
+      { method: "browserOpen", args: [{}] },
     ]);
   });
 
@@ -2649,5 +2669,52 @@ describe("browser_open tool egress identity plumbing (0.9.18)", () => {
     const tool = new BrowserOpenTool(api);
     await tool.execute({ profile: "work" });
     expect(api.calls).toEqual([{ method: "browserOpen", args: [{ profile: "work" }] }]);
+  });
+});
+
+// --- CR16-02: the real registration loop (src/index.ts delegates to it) -------
+
+describe("browser tool registration loop (registerBrowserTools)", () => {
+  test("instantiates all twelve tools in BROWSER_TOOLS order on the shared skeleton", () => {
+    const api = new MockBrowserApi();
+    const tools = registerBrowserTools(api, new OperationContinuationRegistry());
+    expect(tools.map((t) => t.name)).toEqual([
+      "browser_open",
+      "browser_navigate",
+      "browser_reload",
+      "browser_snapshot",
+      "browser_act",
+      "browser_fill_secret",
+      "browser_screenshot",
+      "browser_downloads",
+      "browser_download_save",
+      "browser_close",
+      "browser_profiles_list",
+      "browser_profile_delete",
+    ]);
+    expect(tools).toHaveLength(BROWSER_TOOLS.length);
+    for (const tool of tools) {
+      expect(tool).toBeInstanceOf(BrowserTool);
+    }
+  });
+
+  test("registers exactly the fill tool's continuation (instanceof gate)", () => {
+    const api = new MockBrowserApi();
+    const continuations = new OperationContinuationRegistry();
+    const tools = registerBrowserTools(api, continuations);
+    const fill = tools.find((t) => t instanceof BrowserFillSecretTool);
+    expect(fill).toBeInstanceOf(BrowserFillSecretTool);
+    // The one registered continuation is the fill tool's own adapter, so
+    // wait_for_operation claims a ready secret.browser operation through it.
+    expect(continuations.resolve("secret.browser")).toBe(
+      (fill as BrowserFillSecretTool).continuation,
+    );
+  });
+
+  test("acceptsUndefinedInput is true only for browser_open and browser_profiles_list", () => {
+    const api = new MockBrowserApi();
+    const tools = registerBrowserTools(api, new OperationContinuationRegistry());
+    const flagged = tools.filter((t) => t.acceptsUndefinedInput).map((t) => t.name);
+    expect(flagged).toEqual(["browser_open", "browser_profiles_list"]);
   });
 });
