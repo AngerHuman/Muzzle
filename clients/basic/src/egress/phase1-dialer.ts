@@ -14,22 +14,17 @@
  * Phase1LifecycleHandlers, so this module stays a pure dial/phase-1 owner
  * while the manager keeps the lifecycle/timer ownership.
  */
-import { randomUUID, X509Certificate } from "node:crypto";
-import http from "node:http";
+import { X509Certificate } from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
 import {
   EGRESS_HEADER_ERROR,
-  EGRESS_HEADER_EXCLAVE_ID,
-  EGRESS_HEADER_GRANT_EXPIRES_AT,
-  EGRESS_HEADER_HUB_BOOT_ID,
-  EGRESS_HEADER_SESSION_ID,
   EGRESS_READY_PATH,
   EGRESS_UPGRADE_TOKEN,
   type EgressGrant,
-  formatConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
 import { spkiPinOfCertificate } from "@muzzle/protocol/x509";
+import { armIngressDeadline, ingressRequest } from "./ingress-http";
 import type { EgressPoolEntry, EgressPoolRegistry } from "./pool-registry";
 import { messageOf } from "./utils";
 
@@ -211,35 +206,29 @@ export async function openPhase1Connection(
   sock.once("end", onLoss);
   sock.once("error", onLoss);
 
-  // Phase 1: POST /egress/ready with Upgrade over the pinned TLS socket.
-  // Bun note: createConnection is honored only with NO agent option; the
-  // unique fake host keeps the global agent key unique and the real
-  // ingress authority rides in the explicit Host header.
-  const authority = formatConnectAuthority(grant.ingressHost, grant.ingressPort);
-  const req = http.request({
+  // Phase 1: POST /egress/ready with Upgrade over the pinned TLS socket,
+  // on the shared grant-authenticated ingress bootstrap (ingress-http.ts:
+  // Host authority, bearer grant + binding headers, Bun fake-host
+  // workaround — identical to the media GET in artifact-fetch.ts).
+  const req = ingressRequest({
     method: "POST",
     path: EGRESS_READY_PATH,
-    host: `ready-${randomUUID()}`,
-    port: 1,
+    grant,
+    sock,
+    hostPrefix: "ready",
     headers: {
-      Host: authority,
       Connection: "Upgrade",
       Upgrade: EGRESS_UPGRADE_TOKEN,
-      Authorization: `Bearer ${grant.token}`,
-      [EGRESS_HEADER_SESSION_ID]: grant.sessionId,
-      [EGRESS_HEADER_EXCLAVE_ID]: grant.exclaveId,
-      [EGRESS_HEADER_HUB_BOOT_ID]: grant.hubBootId,
-      [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(grant.grantExpiresAt),
     },
-    createConnection: () => sock,
   });
-  const phase1Timer = setTimeout(() => {
-    req.destroy(new Error("phase-1 request timed out"));
-  }, PHASE1_REQUEST_TIMEOUT_MS);
-  phase1Timer.unref?.();
+  const clearPhase1Timer = armIngressDeadline(
+    req,
+    PHASE1_REQUEST_TIMEOUT_MS,
+    "phase-1 request timed out",
+  );
 
   req.on("upgrade", (_res, _socket, head) => {
-    clearTimeout(phase1Timer);
+    clearPhase1Timer();
     if (handlers.isStopped()) {
       sock.destroy();
       return;
@@ -269,7 +258,7 @@ export async function openPhase1Connection(
     });
   });
   req.on("response", (res) => {
-    clearTimeout(phase1Timer);
+    clearPhase1Timer();
     const status = res.statusCode ?? 0;
     const codeHeader = res.headers[EGRESS_HEADER_ERROR];
     const code = typeof codeHeader === "string" ? codeHeader : `http_${status}`;
@@ -293,7 +282,7 @@ export async function openPhase1Connection(
     handlers.stop(`ready_${code}`);
   });
   req.on("error", (err) => {
-    clearTimeout(phase1Timer);
+    clearPhase1Timer();
     if (handlers.isStopped()) return;
     log({
       event: "egress.manager.phase1_failed",

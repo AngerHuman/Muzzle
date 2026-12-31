@@ -55,6 +55,10 @@ type MediaAnswer =
       extraBody?: Buffer;
       /** Answer 200 with the whole body even when a Range was sent. */
       ignoreRange?: boolean;
+      /** Hostile 206 overrides (characterization tests). */
+      contentRangeOverride?: string;
+      rangeContentLengthOverride?: string;
+      rangeBodyOverride?: Buffer;
     }
   | { kind: "error"; status: number; code: string };
 
@@ -164,12 +168,16 @@ beforeAll(async () => {
           );
           return;
         }
-        const slice = body.subarray(resolution.start, resolution.end + 1);
+        const slice =
+          answer.rangeBodyOverride ?? body.subarray(resolution.start, resolution.end + 1);
         sock.write(
           "HTTP/1.1 206 Partial Content\r\n" +
             `Content-Type: ${answer.mimeOverride ?? "image/jpeg"}\r\n` +
-            `Content-Range: bytes ${resolution.start}-${resolution.end}/${body.length}\r\n` +
-            `Content-Length: ${slice.length}\r\n` +
+            `Content-Range: ${
+              answer.contentRangeOverride ??
+              `bytes ${resolution.start}-${resolution.end}/${body.length}`
+            }\r\n` +
+            `Content-Length: ${answer.rangeContentLengthOverride ?? String(slice.length)}\r\n` +
             "Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n" +
             "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         );
@@ -585,6 +593,84 @@ describe("fetchArtifactRangeBytes (Phase 1, RFC 9110 single ranges)", () => {
     const result = await fetchArtifactRangeBytes(grant, descriptor, { start: 4, end: 9 });
     expect(result.data.equals(body.subarray(4, 10))).toBe(true);
     expect(result).toMatchObject({ start: 4, end: 9, total: 16 });
+  });
+
+  test("a 200 answer to a Range request still verifies the whole-artifact sha (wrong sha fails)", async () => {
+    // The 200 path ALWAYS verifies the sha (unlike a partial 206) — a server
+    // that ignores the Range cannot smuggle unverified bytes through.
+    const body = Buffer.from("0123456789abcdef");
+    answer = { kind: "ok", body, ignoreRange: true };
+    const err = await fetchArtifactRangeBytes(
+      makeGrant(),
+      makeDescriptor(body, { sha256: "0".repeat(64) }),
+      { start: 4, end: 9 },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchArtifactError);
+    expect((err as FetchArtifactError).code).toBe("sha_mismatch");
+  });
+
+  test("hostile 206 answers fail closed on Content-Range, Content-Length, MIME and cap", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    const grant = makeGrant();
+    const descriptor = makeDescriptor(body);
+    const range = { start: 4, end: 9 };
+
+    // Malformed Content-Range header (fails the wire DTO).
+    answer = { kind: "ok", body, contentRangeOverride: "bytes garbage" };
+    let err = await fetchArtifactRangeBytes(grant, descriptor, range).catch((e: unknown) => e);
+    expect((err as FetchArtifactError).code).toBe("bad_content_range");
+
+    // Well-formed but mismatched Content-Range (wrong start/end/total).
+    for (const contentRangeOverride of [
+      "bytes 0-15/16", // wrong start/end
+      "bytes 4-9/99", // wrong total
+      "bytes 5-9/16", // off-by-one start
+    ]) {
+      answer = { kind: "ok", body, contentRangeOverride };
+      err = await fetchArtifactRangeBytes(grant, descriptor, range).catch((e: unknown) => e);
+      expect((err as FetchArtifactError).code).toBe("bad_content_range");
+      expect((err as FetchArtifactError).httpStatus).toBe(206);
+    }
+
+    // Content-Length that does not match the resolved slice length.
+    answer = { kind: "ok", body, rangeContentLengthOverride: "999" };
+    err = await fetchArtifactRangeBytes(grant, descriptor, range).catch((e: unknown) => e);
+    expect((err as FetchArtifactError).code).toBe("bad_content_length");
+
+    // Wrong MIME on the partial answer.
+    answer = { kind: "ok", body, mimeOverride: "text/html" };
+    err = await fetchArtifactRangeBytes(grant, descriptor, range).catch((e: unknown) => e);
+    expect((err as FetchArtifactError).code).toBe("bad_mime");
+
+    // Body exceeding the declared range length: the parser may surface the
+    // trailing bytes as a transport error before the byte cap fires — either
+    // way it is a structured failure, never a slice returned as success.
+    answer = {
+      kind: "ok",
+      body,
+      rangeContentLengthOverride: "6",
+      rangeBodyOverride: Buffer.alloc(64, 0x61),
+    };
+    err = await fetchArtifactRangeBytes(grant, descriptor, range).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchArtifactError);
+    expect(["oversize", "transport"]).toContain((err as FetchArtifactError).code);
+    expect((err as Error).message).not.toContain("aaaa");
+  });
+
+  test("an end-only range spec is rejected before dialing (start-or-suffix wording)", async () => {
+    // Pins the live no-dial guard: {end} without start never reaches
+    // formatMediaRangeHeader (which would read it as bytes=0- and dial).
+    answer = { kind: "ok", body: Buffer.from("0123456789") };
+    const before = requests.length;
+    const err = await fetchArtifactRangeBytes(
+      makeGrant(),
+      makeDescriptor(Buffer.from("0123456789")),
+      { end: 1 },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchArtifactError);
+    expect((err as FetchArtifactError).code).toBe("bad_descriptor");
+    expect((err as Error).message).toContain("range spec needs start or suffix");
+    expect(requests.length).toBe(before);
   });
 
   test("416 unsatisfiable/multi answers map to range_not_satisfiable", async () => {
