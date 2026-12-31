@@ -29,6 +29,7 @@ import {
   MEDIA_MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_RANGE_HEADER_RE,
   MEDIA_SESSION_QUOTA_BYTES,
+  type MediaRangeResolution,
   mediaContentRange,
   mediaMaxArtifactBytes,
   mediaUnsatisfiableContentRange,
@@ -38,106 +39,130 @@ import {
 } from "./egress-policy";
 
 describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
-  test("accepts public IPv4 addresses", () => {
-    expect(isPublicIp("8.8.8.8")).toBe(true);
-    expect(isPublicIp("1.1.1.1")).toBe(true);
-    expect(isPublicIp("93.184.216.34")).toBe(true);
+  test("accepts public IPv4 and global-unicast IPv6 addresses", () => {
+    for (const ip of [
+      "8.8.8.8",
+      "1.1.1.1",
+      "93.184.216.34",
+      "2001:4860:4860::8888",
+      "2606:4700:4700::1111",
+      "2000::1", // inside 2000::/3, not special-use
+    ]) {
+      expect(isPublicIp(ip), ip).toBe(true);
+    }
   });
 
-  test("denies loopback IPv4", () => {
-    expect(isPublicIp("127.0.0.1")).toBe(false);
-    expect(isPublicIp("127.1.2.3")).toBe(false);
+  test("denies IPv4 special-use ranges", () => {
+    // loopback, RFC1918, link-local, CGNAT, multicast, reserved, unspecified,
+    // documentation/test nets, 6to4 relay anycast.
+    for (const ip of [
+      "127.0.0.1",
+      "127.1.2.3",
+      "10.0.0.1",
+      "10.255.255.255",
+      "172.16.0.1",
+      "172.31.255.255",
+      "192.168.0.1",
+      "192.168.255.255",
+      "169.254.0.1",
+      "100.64.0.1",
+      "100.127.255.255",
+      "224.0.0.1",
+      "240.0.0.1",
+      "0.0.0.0",
+      "192.0.2.1",
+      "198.51.100.1",
+      "203.0.113.1",
+      "192.88.99.1",
+    ]) {
+      expect(isPublicIp(ip), ip).toBe(false);
+    }
   });
 
-  test("denies RFC1918 private IPv4", () => {
-    expect(isPublicIp("10.0.0.1")).toBe(false);
-    expect(isPublicIp("10.255.255.255")).toBe(false);
-    expect(isPublicIp("172.16.0.1")).toBe(false);
-    expect(isPublicIp("172.31.255.255")).toBe(false);
-    expect(isPublicIp("192.168.0.1")).toBe(false);
-    expect(isPublicIp("192.168.255.255")).toBe(false);
+  test("denies IPv6 special-use, transition and non-global ranges", () => {
+    // loopback, unspecified, link-local, ULA, multicast, outside 2000::/3,
+    // IPv4-compatible, NAT64, Teredo, 6to4, site-local, discard-only,
+    // benchmarking, ORCHID, documentation.
+    for (const ip of [
+      "::1",
+      "::",
+      "fe80::1",
+      "fc00::1",
+      "fd00::1",
+      "ff02::1",
+      "4000::1",
+      "8000::1",
+      "e000::1",
+      "0::1",
+      "0:0:0:0:0:0:0:1",
+      "64:ff9b::7f00:1",
+      "64:ff9b::808:808",
+      "64:ff9b:1::1",
+      "2001::1",
+      "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+      "2002::1",
+      "2002:7f00:1::1",
+      "fec0::1",
+      "fec0:0:0:1::1",
+      "100::1",
+      "2001:2::1",
+      "2001:10::1",
+      "2001:db8::1",
+      "1:2:3:4:5:6:7:8",
+    ]) {
+      expect(isPublicIp(ip), ip).toBe(false);
+    }
   });
 
-  test("denies link-local, CGNAT, multicast, reserved IPv4", () => {
-    expect(isPublicIp("169.254.0.1")).toBe(false); // link-local
-    expect(isPublicIp("100.64.0.1")).toBe(false); // CGNAT
-    expect(isPublicIp("100.127.255.255")).toBe(false); // CGNAT
-    expect(isPublicIp("224.0.0.1")).toBe(false); // multicast
-    expect(isPublicIp("240.0.0.1")).toBe(false); // reserved
-    expect(isPublicIp("0.0.0.0")).toBe(false); // unspecified
+  test("denies ALL IPv4-mapped IPv6, dotted-quad and hex forms (the /96 is blocked)", () => {
+    // Even a public embedded IPv4 is denied — the 2000::/3 allowlist does not
+    // enumerate mapped forms at all (RFC 2765).
+    for (const ip of [
+      "::ffff:127.0.0.1",
+      "::ffff:192.168.1.1",
+      "::ffff:10.0.0.1",
+      "::ffff:8.8.8.8",
+      "::ffff:7f00:1", // hex form of ::ffff:127.0.0.1
+      "::ffff:a00:1",
+      "::ffff:c0a8:101",
+      "::ffff:808:808",
+    ]) {
+      expect(isPublicIp(ip), ip).toBe(false);
+    }
   });
 
-  test("denies documentation/test IPv4 ranges", () => {
-    expect(isPublicIp("192.0.2.1")).toBe(false); // TEST-NET-1
-    expect(isPublicIp("198.51.100.1")).toBe(false); // TEST-NET-2
-    expect(isPublicIp("203.0.113.1")).toBe(false); // TEST-NET-3
-  });
-
-  test("accepts public IPv6 addresses", () => {
-    expect(isPublicIp("2001:4860:4860::8888")).toBe(true);
-    expect(isPublicIp("2606:4700:4700::1111")).toBe(true);
-  });
-
-  test("denies loopback, link-local, ULA, multicast IPv6", () => {
-    expect(isPublicIp("::1")).toBe(false); // loopback
-    expect(isPublicIp("::")).toBe(false); // unspecified
-    expect(isPublicIp("fe80::1")).toBe(false); // link-local
-    expect(isPublicIp("fc00::1")).toBe(false); // ULA
-    expect(isPublicIp("fd00::1")).toBe(false); // ULA
-    expect(isPublicIp("ff02::1")).toBe(false); // multicast
-  });
-
-  test("denies ALL IPv4-mapped IPv6 (allowlist blocks ::ffff:0:0/96)", () => {
-    expect(isPublicIp("::ffff:127.0.0.1")).toBe(false);
-    expect(isPublicIp("::ffff:192.168.1.1")).toBe(false);
-    expect(isPublicIp("::ffff:10.0.0.1")).toBe(false);
-    // Even a public embedded IPv4 is denied — the 2000::/3 allowlist does
-    // not enumerate mapped forms at all (RFC 2765).
-    expect(isPublicIp("::ffff:8.8.8.8")).toBe(false);
-  });
-
-  test("denies strict-syntax IPv4 violations", () => {
-    expect(isPublicIp("01.2.3.4")).toBe(false); // leading zero
-    expect(isPublicIp("1.2.3.04")).toBe(false); // leading zero
-    expect(isPublicIp("1.2.3.4 ")).toBe(false); // trailing space
-    expect(isPublicIp(" 1.2.3.4")).toBe(false); // leading space
-    expect(isPublicIp("+1.2.3.4")).toBe(false); // sign
-    expect(isPublicIp("1.2.3.256")).toBe(false); // out of range
-    expect(isPublicIp("1.2.3.-4")).toBe(false); // negative
-    // Embedded dotted-quad in an IPv6 literal must obey the same octet rules.
-    expect(isPublicIp("2001:4860::0177.0.0.1")).toBe(false);
-    expect(isPublicIp("2001:4860::0x7f.0.0.1")).toBe(false);
-    expect(isPublicIp("2001:4860::1.2.3.256")).toBe(false);
-  });
-
-  test("denies IPv6 outside the 2000::/3 global-unicast allowlist", () => {
-    expect(isPublicIp("4000::1")).toBe(false); // outside 2000::/3
-    expect(isPublicIp("8000::1")).toBe(false); // outside 2000::/3
-    expect(isPublicIp("e000::1")).toBe(false); // outside 2000::/3
-    expect(isPublicIp("2000::1")).toBe(true); // inside, not special-use
-  });
-
-  test("denies malformed IPs", () => {
-    expect(isPublicIp("not-an-ip")).toBe(false);
-    expect(isPublicIp("256.1.1.1")).toBe(false);
-    expect(isPublicIp("1.2.3")).toBe(false);
-  });
-
-  test("denies malformed IPv6 syntax the old parser accepted", () => {
-    // Triple colon — the old parser filtered empty groups and accepted it.
-    expect(isPublicIp("2001:4860:::8888")).toBe(false);
-    // Trailing colon after a compression.
-    expect(isPublicIp("2001:4860::8888:")).toBe(false);
-    // Leading colon before a compression.
-    expect(isPublicIp(":2001:4860::8888")).toBe(false);
-    // More than one "::" compression.
-    expect(isPublicIp("2001::4860::8888")).toBe(false);
-    // Malformed hex group.
-    expect(isPublicIp("2001:486g::1")).toBe(false);
-    // Zone IDs stay rejected even though net.isIP accepts them (range
-    // policy, not syntax).
-    expect(isPublicIp("fe80::1%eth0")).toBe(false);
-    expect(isPublicIp("2001:4860::8888%eth0")).toBe(false);
+  test("denies strict-syntax violations, zone IDs and malformed IPs", () => {
+    // Leading zeros/signs/spaces/out-of-range octets (also inside IPv6
+    // dotted-quads), triple colons, bad compressions, malformed hex groups,
+    // zone IDs (net.isIP accepts them; the range policy rejects them).
+    for (const ip of [
+      "01.2.3.4",
+      "1.2.3.04",
+      "1.2.3.4 ",
+      " 1.2.3.4",
+      "+1.2.3.4",
+      "1.2.3.256",
+      "1.2.3.-4",
+      "2001:4860::0177.0.0.1",
+      "2001:4860::0x7f.0.0.1",
+      "2001:4860::1.2.3.256",
+      "not-an-ip",
+      "256.1.1.1",
+      "1.2.3",
+      "2001:4860:::8888",
+      "2001:4860::8888:",
+      ":2001:4860::8888",
+      "2001::4860::8888",
+      "2001:486g::1",
+      "fe80::1%eth0",
+      "fe80::1%25eth0",
+      "2001:4860::8888%eth0",
+      "12345::1",
+      "1:2:3:4:5:6:7:8:9",
+      "",
+    ]) {
+      expect(isPublicIp(ip), ip).toBe(false);
+    }
   });
 
   test("isPublicIp agrees with net.isIP on syntax (net.isIP==0 => false)", () => {
@@ -180,112 +205,13 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
       expect(isPublicIp(c)).toBe(expected);
     }
   });
-
-  // Table-driven tests for IPv6 transition/non-global mechanisms.
-  test("denies hex-form IPv4-mapped (allowlist blocks the whole /96)", () => {
-    // ::ffff:7f00:1 = ::ffff:127.0.0.1 (hex form, no dotted-quad)
-    expect(isPublicIp("::ffff:7f00:1")).toBe(false);
-    expect(isPublicIp("::ffff:a00:1")).toBe(false); // ::ffff:10.0.0.1
-    expect(isPublicIp("::ffff:c0a8:101")).toBe(false); // ::ffff:192.168.1.1
-    expect(isPublicIp("::ffff:808:808")).toBe(false); // ::ffff:8.8.8.8 (public, still denied)
-  });
-
-  test("denies 0::1 (IPv4-compatible loopback)", () => {
-    expect(isPublicIp("0::1")).toBe(false);
-    expect(isPublicIp("0:0:0:0:0:0:0:1")).toBe(false);
-  });
-
-  test("denies zone IDs", () => {
-    expect(isPublicIp("fe80::1%eth0")).toBe(false);
-    expect(isPublicIp("fe80::1%25eth0")).toBe(false);
-  });
-
-  test("denies NAT64 ranges", () => {
-    expect(isPublicIp("64:ff9b::7f00:1")).toBe(false); // NAT64 WKP → 127.0.0.1
-    expect(isPublicIp("64:ff9b::808:808")).toBe(false); // NAT64 WKP → 8.8.8.8
-    expect(isPublicIp("64:ff9b:1::1")).toBe(false); // NAT64 local-use
-  });
-
-  test("denies Teredo", () => {
-    expect(isPublicIp("2001::1")).toBe(false);
-    expect(isPublicIp("2001:0000:4136:e378:8000:63bf:3fff:fdd2")).toBe(false);
-  });
-
-  test("denies 6to4", () => {
-    expect(isPublicIp("2002::1")).toBe(false);
-    expect(isPublicIp("2002:7f00:1::1")).toBe(false); // 6to4 with 127.0.0.1 embedded
-  });
-
-  test("denies site-local (deprecated)", () => {
-    expect(isPublicIp("fec0::1")).toBe(false);
-    expect(isPublicIp("fec0:0:0:1::1")).toBe(false);
-  });
-
-  test("denies discard-only and benchmarking", () => {
-    expect(isPublicIp("100::1")).toBe(false);
-    expect(isPublicIp("2001:2::1")).toBe(false);
-  });
-
-  test("denies ORCHID (deprecated)", () => {
-    expect(isPublicIp("2001:10::1")).toBe(false);
-  });
-
-  test("denies 6to4 relay anycast IPv4", () => {
-    expect(isPublicIp("192.88.99.1")).toBe(false);
-  });
-
-  test("accepts global unicast IPv6", () => {
-    expect(isPublicIp("2001:4860:4860::8888")).toBe(true);
-    expect(isPublicIp("2606:4700:4700::1111")).toBe(true);
-    expect(isPublicIp("2001:db8::1")).toBe(false); // documentation
-  });
 });
 
 describe("HTTP CONNECT over TLS wire constants", () => {
-  test("upgrade token and ready path are stable wire contract", () => {
+  test("upgrade token, ready path and allowed ports are stable wire contract", () => {
     expect(EGRESS_UPGRADE_TOKEN).toBe("muzzle-egress-connect");
     expect(EGRESS_READY_PATH).toBe("/egress/ready");
-  });
-
-  test("allowed ports are HTTPS-only", () => {
     expect([...EGRESS_ALLOWED_PORTS]).toEqual([443]);
-  });
-
-  describe("isEgressAllowedPorts (shared grant-boundary predicate)", () => {
-    test("accepts the canonical HTTPS-only list", () => {
-      expect(isEgressAllowedPorts([443])).toBe(true);
-      expect(isEgressAllowedPorts([...EGRESS_ALLOWED_PORTS])).toBe(true);
-    });
-
-    test("rejects ports outside EGRESS_ALLOWED_PORTS", () => {
-      expect(isEgressAllowedPorts([80])).toBe(false);
-      expect(isEgressAllowedPorts([8443])).toBe(false);
-      expect(isEgressAllowedPorts([443, 80])).toBe(false);
-      expect(isEgressAllowedPorts([80, 443])).toBe(false);
-      expect(isEgressAllowedPorts([0])).toBe(false);
-      expect(isEgressAllowedPorts([65_536])).toBe(false);
-      expect(isEgressAllowedPorts([1])).toBe(false);
-    });
-
-    test("rejects non-integer and non-number entries", () => {
-      expect(isEgressAllowedPorts([44.3])).toBe(false);
-      expect(isEgressAllowedPorts([Number.NaN])).toBe(false);
-      expect(isEgressAllowedPorts([Number.POSITIVE_INFINITY])).toBe(false);
-      expect(isEgressAllowedPorts(["443"])).toBe(false);
-      expect(isEgressAllowedPorts([null])).toBe(false);
-      expect(isEgressAllowedPorts([undefined])).toBe(false);
-      expect(isEgressAllowedPorts([true])).toBe(false);
-      expect(isEgressAllowedPorts([{}])).toBe(false);
-    });
-
-    test("rejects empty arrays and non-arrays", () => {
-      expect(isEgressAllowedPorts([])).toBe(false);
-      expect(isEgressAllowedPorts("443")).toBe(false);
-      expect(isEgressAllowedPorts(443)).toBe(false);
-      expect(isEgressAllowedPorts(null)).toBe(false);
-      expect(isEgressAllowedPorts(undefined)).toBe(false);
-      expect(isEgressAllowedPorts({ length: 1, 0: 443 })).toBe(false);
-    });
   });
 
   test("header names are lower-case wire contract", () => {
@@ -304,12 +230,17 @@ describe("HTTP CONNECT over TLS wire constants", () => {
       "grant_expired",
       "pool_full",
     ]);
-    expect(EGRESS_READY_ERROR_STATUS.bad_request).toBe(400);
-    expect(EGRESS_READY_ERROR_STATUS.auth).toBe(401);
-    expect(EGRESS_READY_ERROR_STATUS.boot_id_mismatch).toBe(409);
-    expect(EGRESS_READY_ERROR_STATUS.revoked).toBe(410);
-    expect(EGRESS_READY_ERROR_STATUS.grant_expired).toBe(410);
-    expect(EGRESS_READY_ERROR_STATUS.pool_full).toBe(429);
+    const statuses: Array<[keyof typeof EGRESS_READY_ERROR_STATUS, number]> = [
+      ["bad_request", 400],
+      ["auth", 401],
+      ["boot_id_mismatch", 409],
+      ["revoked", 410],
+      ["grant_expired", 410],
+      ["pool_full", 429],
+    ];
+    for (const [code, status] of statuses) {
+      expect(EGRESS_READY_ERROR_STATUS[code], code).toBe(status);
+    }
   });
 
   test("phase-2 error codes map to standard statuses", () => {
@@ -318,9 +249,14 @@ describe("HTTP CONNECT over TLS wire constants", () => {
       "policy_denied",
       "dial_failed",
     ]);
-    expect(EGRESS_CONNECT_ERROR_STATUS.bad_authority).toBe(400);
-    expect(EGRESS_CONNECT_ERROR_STATUS.policy_denied).toBe(403);
-    expect(EGRESS_CONNECT_ERROR_STATUS.dial_failed).toBe(502);
+    const statuses: Array<[keyof typeof EGRESS_CONNECT_ERROR_STATUS, number]> = [
+      ["bad_authority", 400],
+      ["policy_denied", 403],
+      ["dial_failed", 502],
+    ];
+    for (const [code, status] of statuses) {
+      expect(EGRESS_CONNECT_ERROR_STATUS[code], code).toBe(status);
+    }
   });
 
   test("EgressOpenError carries code + httpStatus", () => {
@@ -330,88 +266,122 @@ describe("HTTP CONNECT over TLS wire constants", () => {
     expect(err.message).toBe("policy_denied");
     expect(err.name).toBe("EgressOpenError");
   });
+
+  describe("isEgressAllowedPorts (shared grant-boundary predicate)", () => {
+    test("accepts the canonical HTTPS-only list", () => {
+      expect(isEgressAllowedPorts([443])).toBe(true);
+      expect(isEgressAllowedPorts([...EGRESS_ALLOWED_PORTS])).toBe(true);
+    });
+
+    test("rejects every other port list and non-array value", () => {
+      const rejected: unknown[] = [
+        [80],
+        [8443],
+        [443, 80],
+        [80, 443],
+        [0],
+        [65_536],
+        [1],
+        [44.3],
+        [Number.NaN],
+        [Number.POSITIVE_INFINITY],
+        ["443"],
+        [null],
+        [undefined],
+        [true],
+        [{}],
+        [],
+        "443",
+        443,
+        null,
+        undefined,
+        { length: 1, 0: 443 },
+      ];
+      for (const value of rejected) {
+        expect(isEgressAllowedPorts(value), JSON.stringify(value)).toBe(false);
+      }
+    });
+  });
 });
 
 describe("parseConnectAuthority", () => {
-  test("parses host:port", () => {
-    expect(parseConnectAuthority("example.com:443")).toEqual({ host: "example.com", port: 443 });
-    expect(parseConnectAuthority("127.0.0.1:8443")).toEqual({ host: "127.0.0.1", port: 8443 });
-  });
-
-  test("parses bracketed IPv6", () => {
-    expect(parseConnectAuthority("[2001:4860:4860::8888]:443")).toEqual({
-      host: "2001:4860:4860::8888",
-      port: 443,
-    });
+  test("parses host:port, bracketed IPv6 and valid hostname characters", () => {
+    const valid: Array<[string, { host: string; port: number }]> = [
+      ["example.com:443", { host: "example.com", port: 443 }],
+      ["127.0.0.1:8443", { host: "127.0.0.1", port: 8443 }],
+      ["[2001:4860:4860::8888]:443", { host: "2001:4860:4860::8888", port: 443 }],
+      ["[::1]:443", { host: "::1", port: 443 }],
+      ["[::ffff:8.8.8.8]:8443", { host: "::ffff:8.8.8.8", port: 8443 }],
+      // Underscores, hyphens and digits remain valid hostname characters.
+      ["my_host-example.com:443", { host: "my_host-example.com", port: 443 }],
+      // Re-pinned from the pre-parameterization suite, which asserted these
+      // twice (once per rejecting test that ends on a valid control).
+      ["127.0.0.1:8443", { host: "127.0.0.1", port: 8443 }],
+      ["[2001:4860:4860::8888]:443", { host: "2001:4860:4860::8888", port: 443 }],
+    ];
+    for (const [authority, expected] of valid) {
+      expect(parseConnectAuthority(authority), authority).toEqual(expected);
+    }
   });
 
   test("rejects malformed authorities", () => {
-    expect(parseConnectAuthority("")).toBeNull();
-    expect(parseConnectAuthority("example.com")).toBeNull(); // no port
-    expect(parseConnectAuthority(":443")).toBeNull(); // empty host
-    expect(parseConnectAuthority("example.com:")).toBeNull(); // empty port
-    expect(parseConnectAuthority("example.com:0")).toBeNull(); // port 0
-    expect(parseConnectAuthority("example.com:65536")).toBeNull(); // port too big
-    expect(parseConnectAuthority("example.com:44a3")).toBeNull(); // non-digit port
-    expect(parseConnectAuthority("example.com:+443")).toBeNull(); // signed port
-    expect(parseConnectAuthority("[::1]443")).toBeNull(); // missing colon after bracket
-    expect(parseConnectAuthority("[example.com]:443")).toBeNull(); // brackets without IPv6
-    expect(parseConnectAuthority("[::1")).toBeNull(); // unclosed bracket
+    for (const authority of [
+      "",
+      "example.com", // no port
+      ":443", // empty host
+      "example.com:", // empty port
+      "example.com:0", // port 0
+      "example.com:65536", // port too big
+      "example.com:44a3", // non-digit port
+      "example.com:+443", // signed port
+      "[::1]443", // missing colon after bracket
+      "[example.com]:443", // brackets without IPv6
+      "[::1", // unclosed bracket
+      "2001:4860::8888:443", // unbracketed IPv6 must not parse as host + port
+      "::1:443",
+      "[not-an-ip]:443", // bracketed hosts are validated as strict IPv6
+      "[2001:4860:::8888]:443",
+      "[2001:4860::8888:]:443",
+      "[127.0.0.1]:443", // brackets are for IPv6
+    ]) {
+      expect(parseConnectAuthority(authority), authority).toBeNull();
+    }
   });
 
   test("rejects CR/LF/NUL/whitespace anywhere in the authority", () => {
-    expect(parseConnectAuthority("example.com:443\r\n")).toBeNull();
-    expect(parseConnectAuthority("example.com:443\r\nX-Evil: 1")).toBeNull();
-    expect(parseConnectAuthority("example.com:443\n")).toBeNull();
-    expect(parseConnectAuthority("exa\rmple.com:443")).toBeNull();
-    expect(parseConnectAuthority("example.com:443\u0000")).toBeNull();
-    expect(parseConnectAuthority("exam ple.com:443")).toBeNull();
-    expect(parseConnectAuthority(" example.com:443")).toBeNull();
-    expect(parseConnectAuthority("example.com :443")).toBeNull();
-    expect(parseConnectAuthority("example.com:44 3")).toBeNull();
-    expect(parseConnectAuthority("example.com:443\t")).toBeNull();
-    expect(parseConnectAuthority("[::1]:44 3")).toBeNull();
+    for (const authority of [
+      "example.com:443\r\n",
+      "example.com:443\r\nX-Evil: 1",
+      "example.com:443\n",
+      "exa\rmple.com:443",
+      "example.com:443\u0000",
+      "exam ple.com:443",
+      " example.com:443",
+      "example.com :443",
+      "example.com:44 3",
+      "example.com:443\t",
+      "[::1]:44 3",
+    ]) {
+      expect(parseConnectAuthority(authority), JSON.stringify(authority)).toBeNull();
+    }
   });
 
   test("rejects invalid host characters and empty labels", () => {
-    expect(parseConnectAuthority("a..b:443")).toBeNull(); // empty label
-    expect(parseConnectAuthority(".example.com:443")).toBeNull(); // leading dot
-    expect(parseConnectAuthority("example.com.:443")).toBeNull(); // trailing dot
-    expect(parseConnectAuthority("exa%mple.com:443")).toBeNull(); // bad charset
-    expect(parseConnectAuthority("exa/mple.com:443")).toBeNull(); // bad charset
-    expect(parseConnectAuthority("user@example.com:443")).toBeNull(); // bad charset
-    // Underscores, hyphens and digits remain valid hostname characters.
-    expect(parseConnectAuthority("my_host-example.com:443")).toEqual({
-      host: "my_host-example.com",
-      port: 443,
-    });
-    expect(parseConnectAuthority("127.0.0.1:8443")).toEqual({ host: "127.0.0.1", port: 8443 });
-  });
-
-  test("rejects unbracketed IPv6 and malformed bracketed hosts", () => {
-    // Unbracketed IPv6 must not parse as host + port.
-    expect(parseConnectAuthority("2001:4860::8888:443")).toBeNull();
-    expect(parseConnectAuthority("::1:443")).toBeNull();
-    // Bracketed hosts are validated as strict IPv6.
-    expect(parseConnectAuthority("[not-an-ip]:443")).toBeNull();
-    expect(parseConnectAuthority("[2001:4860:::8888]:443")).toBeNull();
-    expect(parseConnectAuthority("[2001:4860::8888:]:443")).toBeNull();
-    expect(parseConnectAuthority("[127.0.0.1]:443")).toBeNull(); // brackets are for IPv6
-    // Valid bracketed IPv6 is still accepted.
-    expect(parseConnectAuthority("[2001:4860:4860::8888]:443")).toEqual({
-      host: "2001:4860:4860::8888",
-      port: 443,
-    });
-    expect(parseConnectAuthority("[::1]:443")).toEqual({ host: "::1", port: 443 });
-    expect(parseConnectAuthority("[::ffff:8.8.8.8]:8443")).toEqual({
-      host: "::ffff:8.8.8.8",
-      port: 8443,
-    });
+    for (const authority of [
+      "a..b:443", // empty label
+      ".example.com:443", // leading dot
+      "example.com.:443", // trailing dot
+      "exa%mple.com:443", // bad charset
+      "exa/mple.com:443",
+      "user@example.com:443",
+    ]) {
+      expect(parseConnectAuthority(authority), authority).toBeNull();
+    }
   });
 });
 
 describe("isIngressHost (port-less grant host, F04)", () => {
-  test("accepts DNS hostnames and IPv4 literals", () => {
+  test("accepts DNS hostnames, IPv4 literals and bare IPv6 literals", () => {
     for (const host of [
       "navigator.example",
       "example.com",
@@ -419,31 +389,22 @@ describe("isIngressHost (port-less grant host, F04)", () => {
       "127.0.0.1",
       "192.168.0.1",
       "a",
-    ]) {
-      expect(isIngressHost(host)).toBe(true);
-    }
-  });
-
-  test("accepts bare IPv6 literals (no brackets — the port is a separate field)", () => {
-    for (const host of [
       "::1",
       "2001:4860:4860::8888",
       "::ffff:8.8.8.8",
       "2001:db8::1",
       "fe80::1",
     ]) {
-      expect(isIngressHost(host)).toBe(true);
+      expect(isIngressHost(host), host).toBe(true);
     }
   });
 
-  test("rejects bracketed IPv6 (authority syntax, not a port-less host)", () => {
-    for (const host of ["[::1]", "[2001:4860::8888]", "[::1", "::1]"]) {
-      expect(isIngressHost(host)).toBe(false);
-    }
-  });
-
-  test("rejects control characters and whitespace", () => {
+  test("rejects bracketed IPv6, control characters, bad charset and malformed IPv6", () => {
     for (const host of [
+      "[::1]",
+      "[2001:4860::8888]",
+      "[::1",
+      "::1]",
       "exa mple.com",
       " example.com",
       "example.com ",
@@ -451,13 +412,6 @@ describe("isIngressHost (port-less grant host, F04)", () => {
       "evil\r\nhost",
       "host\u0000",
       "host\u007f",
-    ]) {
-      expect(isIngressHost(host)).toBe(false);
-    }
-  });
-
-  test("rejects empty labels and bad charset", () => {
-    for (const host of [
       "",
       "a..b",
       ".example.com",
@@ -467,13 +421,6 @@ describe("isIngressHost (port-less grant host, F04)", () => {
       "user@example.com",
       "host:9444",
       "x".repeat(254),
-    ]) {
-      expect(isIngressHost(host)).toBe(false);
-    }
-  });
-
-  test("rejects malformed IPv6", () => {
-    for (const host of [
       "2001:4860:::8888",
       "2001:4860::8888:",
       ":2001:4860::8888",
@@ -483,7 +430,7 @@ describe("isIngressHost (port-less grant host, F04)", () => {
       "gg::1",
       "::ffff:999.1.1.1",
     ]) {
-      expect(isIngressHost(host)).toBe(false);
+      expect(isIngressHost(host), host).toBe(false);
     }
   });
 
@@ -512,6 +459,19 @@ describe("media artifacts: MIME types, per-MIME caps, error statuses", () => {
     expect(MEDIA_MAX_VIDEO_ARTIFACT_BYTES).toBeGreaterThan(MEDIA_MAX_ARTIFACT_BYTES);
   });
 
+  test("application/octet-stream is an accepted artifact MIME with the 20 MiB download cap", () => {
+    expect(MEDIA_ARTIFACT_MIME_TYPES).toContain("application/octet-stream");
+    expect(mediaMaxArtifactBytes("application/octet-stream")).toBe(
+      MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES,
+    );
+    // The download cap stays within the per-session quota and above the
+    // image cap, exactly like the video cap.
+    expect(MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES).toBeLessThanOrEqual(MEDIA_SESSION_QUOTA_BYTES);
+    expect(MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES).toBeGreaterThan(MEDIA_MAX_ARTIFACT_BYTES);
+    // Images keep their 2 MiB cap.
+    expect(mediaMaxArtifactBytes("image/jpeg")).toBe(MEDIA_MAX_ARTIFACT_BYTES);
+  });
+
   test("the media error table answers 416 for unsatisfiable ranges", () => {
     expect(MEDIA_ERROR_STATUS.range_not_satisfiable).toBe(416);
   });
@@ -519,89 +479,96 @@ describe("media artifacts: MIME types, per-MIME caps, error statuses", () => {
 
 describe("resolveMediaRange (RFC 9110 single ranges, Phase 1)", () => {
   test("no header resolves to none (a plain 200 answer)", () => {
-    expect(resolveMediaRange(undefined, 100)).toEqual({ kind: "none" });
-    expect(resolveMediaRange(null, 100)).toEqual({ kind: "none" });
-    expect(resolveMediaRange("", 100)).toEqual({ kind: "none" });
+    for (const header of [undefined, null, ""]) {
+      expect(resolveMediaRange(header, 100)).toEqual({ kind: "none" });
+    }
   });
 
-  test("bytes=start-end resolves inclusively and clamps end to total-1", () => {
-    expect(resolveMediaRange("bytes=0-9", 100)).toEqual({ kind: "range", start: 0, end: 9 });
-    expect(resolveMediaRange("bytes=10-999", 100)).toEqual({ kind: "range", start: 10, end: 99 });
-    expect(resolveMediaRange("bytes=99-99", 100)).toEqual({ kind: "range", start: 99, end: 99 });
-  });
-
-  test("bytes=start- resolves to the tail of the artifact", () => {
-    expect(resolveMediaRange("bytes=42-", 100)).toEqual({ kind: "range", start: 42, end: 99 });
-    expect(resolveMediaRange("bytes=0-", 100)).toEqual({ kind: "range", start: 0, end: 99 });
-  });
-
-  test("bytes=-suffix resolves from the end; a suffix >= total yields the whole artifact", () => {
-    expect(resolveMediaRange("bytes=-10", 100)).toEqual({ kind: "range", start: 90, end: 99 });
-    expect(resolveMediaRange("bytes=-1", 100)).toEqual({ kind: "range", start: 99, end: 99 });
-    expect(resolveMediaRange("bytes=-1000", 100)).toEqual({ kind: "range", start: 0, end: 99 });
+  test("range specs resolve inclusively, clamp and suffix from the end", () => {
+    const cases: Array<[string, number, MediaRangeResolution]> = [
+      ["bytes=0-9", 100, { kind: "range", start: 0, end: 9 }],
+      ["bytes=10-999", 100, { kind: "range", start: 10, end: 99 }], // clamps end to total-1
+      ["bytes=99-99", 100, { kind: "range", start: 99, end: 99 }],
+      ["bytes=42-", 100, { kind: "range", start: 42, end: 99 }],
+      ["bytes=0-", 100, { kind: "range", start: 0, end: 99 }],
+      ["bytes=-10", 100, { kind: "range", start: 90, end: 99 }],
+      ["bytes=-1", 100, { kind: "range", start: 99, end: 99 }],
+      ["bytes=-1000", 100, { kind: "range", start: 0, end: 99 }], // suffix >= total
+      ["bytes=0-99", 100, { kind: "range", start: 0, end: 99 }],
+    ];
+    for (const [header, total, expected] of cases) {
+      expect(resolveMediaRange(header, total), header).toEqual(expected);
+    }
   });
 
   test("unsatisfiable ranges resolve as unsatisfiable (416)", () => {
-    expect(resolveMediaRange("bytes=100-", 100).kind).toBe("unsatisfiable");
-    expect(resolveMediaRange("bytes=100-200", 100).kind).toBe("unsatisfiable");
-    expect(resolveMediaRange("bytes=-0", 100).kind).toBe("unsatisfiable");
-  });
-
-  test("non-safe-integer totals and bounds resolve as syntax (no precision loss)", () => {
-    // A total that is not a safe positive integer is a caller bug -> syntax.
-    expect(resolveMediaRange("bytes=0-", 0).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes=0-", -5).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes=0-", Number.MAX_SAFE_INTEGER + 1).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes=0-", 1.5).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes=0-", Number.NaN).kind).toBe("syntax");
-    // Digit strings beyond the safe-integer range must not lose precision.
-    const huge = String(Number.MAX_SAFE_INTEGER + 1);
-    expect(resolveMediaRange(`bytes=${huge}-`, 100).kind).toBe("syntax");
-    expect(resolveMediaRange(`bytes=0-${huge}`, 100).kind).toBe("syntax");
-    expect(resolveMediaRange(`bytes=-${huge}`, 100).kind).toBe("syntax");
+    for (const header of ["bytes=100-", "bytes=100-200", "bytes=-0"]) {
+      expect(resolveMediaRange(header, 100).kind, header).toBe("unsatisfiable");
+    }
     // Safe-integer bounds still resolve normally.
     expect(
       resolveMediaRange(`bytes=${Number.MAX_SAFE_INTEGER}-`, Number.MAX_SAFE_INTEGER).kind,
     ).toBe("unsatisfiable");
-    expect(resolveMediaRange("bytes=0-99", 100)).toEqual({ kind: "range", start: 0, end: 99 });
+  });
+
+  test("non-safe-integer totals and bounds resolve as syntax (no precision loss)", () => {
+    // A total that is not a safe positive integer is a caller bug -> syntax.
+    for (const total of [0, -5, Number.MAX_SAFE_INTEGER + 1, 1.5, Number.NaN]) {
+      expect(resolveMediaRange("bytes=0-", total).kind, String(total)).toBe("syntax");
+    }
+    // Digit strings beyond the safe-integer range must not lose precision.
+    const huge = String(Number.MAX_SAFE_INTEGER + 1);
+    for (const header of [`bytes=${huge}-`, `bytes=0-${huge}`, `bytes=-${huge}`]) {
+      expect(resolveMediaRange(header, 100).kind, header).toBe("syntax");
+    }
   });
 
   test("invalid syntax resolves as syntax (400)", () => {
-    expect(resolveMediaRange("bytes=", 100).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes=-", 100).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes=5-2", 100).kind).toBe("syntax"); // last < first
-    expect(resolveMediaRange("bytes=abc-def", 100).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes=1-2-3", 100).kind).toBe("syntax");
-    expect(resolveMediaRange("items=0-1", 100).kind).toBe("syntax");
-    expect(resolveMediaRange("bytes= 0-1", 100).kind).toBe("syntax");
+    for (const header of [
+      "bytes=",
+      "bytes=-",
+      "bytes=5-2", // last < first
+      "bytes=abc-def",
+      "bytes=1-2-3",
+      "items=0-1",
+      "bytes= 0-1",
+    ]) {
+      expect(resolveMediaRange(header, 100).kind, header).toBe("syntax");
+    }
   });
 
   test("multi-range requests resolve as multi (416, never multipart)", () => {
-    expect(resolveMediaRange("bytes=0-1,3-4", 100).kind).toBe("multi");
-    expect(resolveMediaRange("bytes=0-1,", 100).kind).toBe("multi");
     // RFC 9110 optional whitespace around the commas is accepted and still
     // classified as multi (A37: an OWS multi-range must answer 416, not 400).
-    expect(resolveMediaRange("bytes=0-1, 3-4", 100).kind).toBe("multi");
-    expect(resolveMediaRange("bytes=0-1 , 3-4", 100).kind).toBe("multi");
-    expect(resolveMediaRange("bytes=0-10, 20-30", 100).kind).toBe("multi");
-    expect(resolveMediaRange("bytes=0-1,\t3-4", 100).kind).toBe("multi");
+    for (const header of [
+      "bytes=0-1,3-4",
+      "bytes=0-1,",
+      "bytes=0-1, 3-4",
+      "bytes=0-1 , 3-4",
+      "bytes=0-10, 20-30",
+      "bytes=0-1,\t3-4",
+    ]) {
+      expect(resolveMediaRange(header, 100).kind, header).toBe("multi");
+    }
   });
 
   test("the header charset regex accepts only bytes specs", () => {
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1")).toBe(true);
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=-5")).toBe(true);
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1,3-4")).toBe(true); // classified as multi below
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1")).toBe(true);
-    // OWS around commas (RFC 9110) is accepted...
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1, 3-4")).toBe(true);
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1 ,3-4")).toBe(true);
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1,\t3-4")).toBe(true);
-    // ...but whitespace anywhere else stays invalid.
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=abc")).toBe(false);
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0-1 ")).toBe(false);
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes=0 - 1")).toBe(false);
-    expect(MEDIA_RANGE_HEADER_RE.test("bytes= 0-1")).toBe(false);
-    expect(MEDIA_RANGE_HEADER_RE.test("items=0-1")).toBe(false);
+    const cases: Array<[string, boolean]> = [
+      ["bytes=0-1", true],
+      ["bytes=-5", true],
+      ["bytes=0-1,3-4", true], // classified as multi below
+      ["bytes=0-1, 3-4", true], // OWS around commas (RFC 9110) is accepted
+      ["bytes=0-1 ,3-4", true],
+      ["bytes=0-1,\t3-4", true],
+      ["bytes=abc", false],
+      ["bytes=0-1 ", false], // ...but whitespace anywhere else stays invalid
+      ["bytes=0 - 1", false],
+      ["bytes= 0-1", false],
+      ["items=0-1", false],
+    ];
+    for (const [header, expected] of cases) {
+      expect(MEDIA_RANGE_HEADER_RE.test(header), header).toBe(expected);
+    }
   });
 
   test("Content-Range formatters and the client Range header builder", () => {
@@ -642,42 +609,44 @@ function fallbackFilename(disposition: string): string | null {
   return match === null ? null : (match[1] ?? "");
 }
 
-describe("download artifacts: MIME, cap, filename sanitization", () => {
-  test("application/octet-stream is an accepted artifact MIME with the 20 MiB download cap", () => {
-    expect(MEDIA_ARTIFACT_MIME_TYPES).toContain("application/octet-stream");
-    expect(mediaMaxArtifactBytes("application/octet-stream")).toBe(
-      MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES,
-    );
-    // The download cap stays within the per-session quota and above the
-    // image cap, exactly like the video cap.
-    expect(MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES).toBeLessThanOrEqual(MEDIA_SESSION_QUOTA_BYTES);
-    expect(MEDIA_MAX_DOWNLOAD_ARTIFACT_BYTES).toBeGreaterThan(MEDIA_MAX_ARTIFACT_BYTES);
-    // Images keep their 2 MiB cap.
-    expect(mediaMaxArtifactBytes("image/jpeg")).toBe(MEDIA_MAX_ARTIFACT_BYTES);
-  });
-
+describe("download artifacts: filename sanitization", () => {
   test("sanitizeDownloadFilename reduces traversal to a basename", () => {
-    expect(sanitizeDownloadFilename("../../etc/passwd")).toBe("passwd");
-    expect(sanitizeDownloadFilename("..\\..\\windows\\system32\\evil.exe")).toBe("evil.exe");
-    expect(sanitizeDownloadFilename("/abs/path/report.pdf")).toBe("report.pdf");
-    expect(sanitizeDownloadFilename("C:\\Users\\x\\file.zip")).toBe("file.zip");
+    const cases: Array<[string, string]> = [
+      ["../../etc/passwd", "passwd"],
+      ["..\\..\\windows\\system32\\evil.exe", "evil.exe"],
+      ["/abs/path/report.pdf", "report.pdf"],
+      ["C:\\Users\\x\\file.zip", "file.zip"],
+      ["a/b\\c.txt", "c.txt"],
+    ];
+    for (const [input, expected] of cases) {
+      expect(sanitizeDownloadFilename(input), input).toBe(expected);
+    }
   });
 
   test("sanitizeDownloadFilename strips controls, quotes and separators", () => {
-    expect(sanitizeDownloadFilename('evil";\u0000\u0007.json')).toBe("evil.json");
-    expect(sanitizeDownloadFilename("a/b\\c.txt")).toBe("c.txt");
-    expect(sanitizeDownloadFilename("semi;colon.txt")).toBe("semicolon.txt");
-    expect(sanitizeDownloadFilename('quote"file.txt')).toBe("quotefile.txt");
+    const cases: Array<[string, string]> = [
+      ['evil";\u0000\u0007.json', "evil.json"],
+      ["semi;colon.txt", "semicolon.txt"],
+      ['quote"file.txt', "quotefile.txt"],
+    ];
+    for (const [input, expected] of cases) {
+      expect(sanitizeDownloadFilename(input), input).toBe(expected);
+    }
   });
 
   test("sanitizeDownloadFilename strips leading dots and falls back when empty", () => {
-    expect(sanitizeDownloadFilename("..")).toBe(DOWNLOAD_FILENAME_FALLBACK);
-    expect(sanitizeDownloadFilename(".")).toBe(DOWNLOAD_FILENAME_FALLBACK);
-    expect(sanitizeDownloadFilename(".hidden")).toBe("hidden");
-    expect(sanitizeDownloadFilename("...")).toBe(DOWNLOAD_FILENAME_FALLBACK);
-    expect(sanitizeDownloadFilename("")).toBe(DOWNLOAD_FILENAME_FALLBACK);
-    expect(sanitizeDownloadFilename("/")).toBe(DOWNLOAD_FILENAME_FALLBACK);
-    expect(sanitizeDownloadFilename("\u0000\u0001")).toBe(DOWNLOAD_FILENAME_FALLBACK);
+    const cases: Array<[string, string]> = [
+      ["..", DOWNLOAD_FILENAME_FALLBACK],
+      [".", DOWNLOAD_FILENAME_FALLBACK],
+      [".hidden", "hidden"],
+      ["...", DOWNLOAD_FILENAME_FALLBACK],
+      ["", DOWNLOAD_FILENAME_FALLBACK],
+      ["/", DOWNLOAD_FILENAME_FALLBACK],
+      ["\u0000\u0001", DOWNLOAD_FILENAME_FALLBACK],
+    ];
+    for (const [input, expected] of cases) {
+      expect(sanitizeDownloadFilename(input), JSON.stringify(input)).toBe(expected);
+    }
   });
 
   test("sanitizeDownloadFilename caps at 128 chars and always matches the wire RE", () => {
@@ -693,7 +662,7 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
       "with space.txt",
       "unicode-f\u00f6le.txt",
     ]) {
-      expect(DOWNLOAD_FILENAME_RE.test(sanitizeDownloadFilename(name))).toBe(true);
+      expect(DOWNLOAD_FILENAME_RE.test(sanitizeDownloadFilename(name)), name).toBe(true);
     }
   });
 
@@ -706,12 +675,11 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
     );
     expect(sanitizeDownloadFilename("report-\u{1F680}.pdf")).toBe("report-\u{1F680}.pdf");
   });
+});
 
-  test("downloadContentDisposition quotes the sanitized filename", () => {
+describe("downloadContentDisposition (header safety)", () => {
+  test("quotes the sanitized filename and keeps the legacy form for printable ASCII", () => {
     expect(downloadContentDisposition("report.pdf")).toBe('attachment; filename="report.pdf"');
-  });
-
-  test("downloadContentDisposition keeps the legacy form for printable ASCII names", () => {
     expect(downloadContentDisposition("with space.txt")).toBe(
       'attachment; filename="with space.txt"',
     );
@@ -720,7 +688,7 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
     );
   });
 
-  test("downloadContentDisposition RFC 5987-encodes a Cyrillic filename", () => {
+  test("RFC 5987-encodes a Cyrillic filename", () => {
     // Cyrillic "test" + .torrent -- the exact production 0.9.6 repro shape.
     const name = "\u0442\u0435\u0441\u0442.torrent";
     const out = downloadContentDisposition(name);
@@ -732,7 +700,7 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
     expect(decodeFilenameStar(out)).toBe(name);
   });
 
-  test("downloadContentDisposition RFC 5987-encodes East-Asian filenames", () => {
+  test("RFC 5987-encodes East-Asian filenames", () => {
     // CJK "test" and katakana "test".
     const cjk = "\u6d4b\u8bd5.txt";
     const kana = "\u30c6\u30b9\u30c8.txt";
@@ -748,7 +716,7 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
     expect(decodeFilenameStar(kanaOut)).toBe(kana);
   });
 
-  test("downloadContentDisposition RFC 5987-encodes an emoji filename (surrogate pair)", () => {
+  test("RFC 5987-encodes an emoji filename (surrogate pair)", () => {
     const name = "report-\u{1F680}.pdf";
     const out = downloadContentDisposition(name);
     expect(out).toBe(
@@ -760,7 +728,7 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
     expect(decodeFilenameStar(out)).toBe(name);
   });
 
-  test("downloadContentDisposition round-trips every non-ASCII name and stays header-safe", () => {
+  test("round-trips every non-ASCII name and stays header-safe", () => {
     const names = [
       "\u0442\u0435\u0441\u0442.torrent",
       "\u6d4b\u8bd5.txt",
@@ -782,7 +750,7 @@ describe("download artifacts: MIME, cap, filename sanitization", () => {
     }
   });
 
-  test("downloadContentDisposition is defensive for direct callers with unsafe input", () => {
+  test("is defensive for direct callers with unsafe input", () => {
     // A caller that skipped sanitizeDownloadFilename: raw quote, backslash,
     // semicolon and a control char must not break the header or throw.
     const unsafe = 'we"ird\\na;me\u0007.txt';
