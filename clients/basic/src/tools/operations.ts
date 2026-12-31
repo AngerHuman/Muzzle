@@ -13,11 +13,20 @@ import { OperationIdBaseDto, operationWaitMessage } from "@muzzle/protocol/opera
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import {
   type CompileOptions,
+  Custom,
+  IsArrayOf,
+  IsBoolean,
+  IsIn,
   IsInt,
+  IsNullable,
   IsOptional,
+  IsString,
   Max,
   Min,
   STRICT_VALIDATE_OPTIONS,
+  Type,
+  ValidateNested,
+  Validator,
 } from "@muzzle/validator";
 import { type Api, ApiOpError, type BrowserFillStatus } from "../api";
 import { Tool } from ".";
@@ -167,6 +176,47 @@ export interface OperationErrorResult {
 }
 
 /**
+ * The defined entries of a record (undefined values dropped) — replaces the
+ * repeated `...(x !== undefined ? { x } : {})` optional-field spreads so the
+ * structured answers cannot drift apart (CR16-04).
+ */
+function pickDefined(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined));
+}
+
+/**
+ * One structured OperationErrorResult literal (CR16-04): the repeated
+ * status/code/operationId/message shape plus the defined optional fields.
+ * Every caller keeps its exact fields — undefined optionals are dropped,
+ * exactly like the conditional spreads this replaces. (mapOpError keeps its
+ * own literal: its `details` key rides always, even when undefined.)
+ */
+function operationError(fields: {
+  code: string;
+  operationId: string;
+  message: string;
+  kind?: string;
+  operationStatus?: string;
+  decisionNote?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}): OperationErrorResult {
+  return {
+    status: "error",
+    code: fields.code,
+    operationId: fields.operationId,
+    message: fields.message,
+    ...pickDefined({
+      kind: fields.kind,
+      operationStatus: fields.operationStatus,
+      decisionNote: fields.decisionNote,
+      errorCode: fields.errorCode,
+      errorMessage: fields.errorMessage,
+    }),
+  };
+}
+
+/**
  * The claimed answer: the continuation's SANITIZED outcome only. The raw
  * claim (secret values, the signed grant envelope) never rides an MCP tool
  * result (0.10.0 PR 2 review B1) — the continuation consumes it internally.
@@ -243,17 +293,16 @@ export function operationTerminalResult(snapshot: OperationSnapshot): OperationE
   // `operationConsumedResult` owns the consumed vocabulary — the clean
   // one-shot guard or a surfaced materialization failure (0.10.7 T4).
   if (snapshot.status === "consumed") return operationConsumedResult(snapshot);
-  return {
-    status: "error",
+  return operationError({
     code: "operation_terminal",
     operationId: snapshot.operationId,
     kind: snapshot.kind,
     operationStatus: snapshot.status,
     message: terminalMessage(snapshot),
-    ...(snapshot.decisionNote !== undefined ? { decisionNote: snapshot.decisionNote } : {}),
-    ...(snapshot.errorCode !== undefined ? { errorCode: snapshot.errorCode } : {}),
-    ...(snapshot.errorMessage !== undefined ? { errorMessage: snapshot.errorMessage } : {}),
-  };
+    decisionNote: snapshot.decisionNote,
+    errorCode: snapshot.errorCode,
+    errorMessage: snapshot.errorMessage,
+  });
 }
 
 /**
@@ -266,8 +315,7 @@ export function operationTerminalResult(snapshot: OperationSnapshot): OperationE
  */
 export function operationConsumedResult(snapshot: OperationSnapshot): OperationErrorResult {
   if (snapshot.errorCode !== undefined) {
-    return {
-      status: "error",
+    return operationError({
       code: "operation_failed",
       operationId: snapshot.operationId,
       kind: snapshot.kind,
@@ -277,17 +325,16 @@ export function operationConsumedResult(snapshot: OperationSnapshot): OperationE
         `(${snapshot.errorCode})${snapshot.errorMessage !== undefined ? `: ${snapshot.errorMessage}` : ""}. ` +
         "No grant or value was minted; retry the original request to create a fresh operation.",
       errorCode: snapshot.errorCode,
-      ...(snapshot.errorMessage !== undefined ? { errorMessage: snapshot.errorMessage } : {}),
-    };
+      errorMessage: snapshot.errorMessage,
+    });
   }
-  return {
-    status: "error",
+  return operationError({
     code: "operation_already_consumed",
     operationId: snapshot.operationId,
     kind: snapshot.kind,
     operationStatus: "consumed",
     message: "Operation was already consumed; the artifact is one-shot and is never re-revealed.",
-  };
+  });
 }
 
 /** Maps a claim/cancel wire error to a structured answer, or rethrows transport failures. */
@@ -301,11 +348,15 @@ function mapOpError(error: unknown, operationId: string): OperationErrorResult {
       code: error.code,
       operationId,
       message: error.message,
-      ...(typeof record.kind === "string" ? { kind: record.kind } : {}),
-      ...(typeof record.status === "string" ? { operationStatus: record.status } : {}),
-      ...(typeof record.decisionNote === "string" ? { decisionNote: record.decisionNote } : {}),
-      ...(typeof record.errorCode === "string" ? { errorCode: record.errorCode } : {}),
-      ...(typeof record.errorMessage === "string" ? { errorMessage: record.errorMessage } : {}),
+      ...pickDefined({
+        kind: typeof record.kind === "string" ? record.kind : undefined,
+        operationStatus: typeof record.status === "string" ? record.status : undefined,
+        decisionNote: typeof record.decisionNote === "string" ? record.decisionNote : undefined,
+        errorCode: typeof record.errorCode === "string" ? record.errorCode : undefined,
+        errorMessage: typeof record.errorMessage === "string" ? record.errorMessage : undefined,
+      }),
+      // details rides ALWAYS (even undefined) — the raw wire details are the
+      // diagnostic payload and are never dropped silently.
       details,
     };
   }
@@ -355,6 +406,79 @@ function classifySnapshot(snapshot: OperationSnapshot): InlineWaitOutcome {
   return { outcome: "terminal", snapshot };
 }
 
+/** The result of one bounded poll: the snapshot to answer from. */
+export interface PollOperationResult {
+  /** The first non-active snapshot, or the last active one at the budget. */
+  snapshot: OperationSnapshot;
+  /** True when the budget elapsed while the operation was still active. */
+  exhausted: boolean;
+}
+
+export interface PollOperationOptions {
+  /** The overall wait budget ms. */
+  budgetMs: number;
+  /** The per-slice cap ms (one wire call never exceeds this). */
+  sliceMs: number;
+  signal?: AbortSignal;
+  /** The abort error message — distinct per caller, frozen by tests. */
+  abortMessage: string;
+  /**
+   * Clamp every slice UP to the wire minimum before capping (the inline
+   * wait: a last partial slice rounds up to OPERATION_LIMITS.minWaitMs) or
+   * send the remaining budget as-is (the tool wait).
+   */
+  clampToWireMinimum?: boolean;
+}
+
+/**
+ * The shared bounded long-poll primitive (CR16-04): `operations.wait` slices
+ * over an overall budget, each slice raced against the AbortSignal, answering
+ * the first non-active snapshot — or, when the budget elapsed while the
+ * operation was still active, the last slice's snapshot (or one fresh
+ * `operationGet` when no slice ever ran). The primitive never claims, never
+ * maps domain errors and never invents a result: callers classify and answer
+ * the snapshot themselves (the inline wait classifies; the tool maps
+ * ApiOpError structured and claims ready operations).
+ */
+async function pollOperation(
+  api: Pick<Api, "operationWait" | "operationGet">,
+  operationId: string,
+  options: PollOperationOptions,
+): Promise<PollOperationResult> {
+  const { signal, abortMessage } = options;
+  const deadline = Date.now() + options.budgetMs;
+  let lastSnapshot: OperationSnapshot | undefined;
+  for (;;) {
+    if (signal?.aborted === true) {
+      throw new Error(abortMessage);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const sliceMs =
+      options.clampToWireMinimum === true
+        ? // Never send a waitMs below the wire minimum: the last partial
+          // slice rounds up to it (the total budget overshoots by under one
+          // slice).
+          Math.min(Math.max(remaining, OPERATION_LIMITS.minWaitMs), options.sliceMs)
+        : Math.min(remaining, options.sliceMs);
+    const snapshot = await raceSignal(
+      // T21: the signal rides into the wire op too, so an abort also sends
+      // OP_CANCEL to a capable Hub instead of only abandoning the local wait.
+      api.operationWait(operationId, sliceMs, signal),
+      signal,
+      abortMessage,
+    );
+    lastSnapshot = snapshot;
+    if (snapshot.status !== "pending" && snapshot.status !== "waiting_human") {
+      return { snapshot, exhausted: false };
+    }
+  }
+  // The budget elapsed while the operation was still active: answer the last
+  // slice (or one fresh read when no slice ever ran).
+  const snapshot = lastSnapshot ?? (await api.operationGet(operationId, signal));
+  return { snapshot, exhausted: true };
+}
+
 /**
  * The short abortable inline wait of the approval-gated tools (0.10.0 PR 2):
  * bounded `operations.wait` slices over a total budget (default ~5 s), each
@@ -368,33 +492,13 @@ export async function waitInlineForOperation(
   operationId: string,
   options: { totalMs?: number; signal?: AbortSignal } = {},
 ): Promise<InlineWaitOutcome> {
-  const signal = options.signal;
-  const deadline = Date.now() + (options.totalMs ?? INLINE_APPROVAL_WAIT_MS);
-  let lastSnapshot: OperationSnapshot | undefined;
-  for (;;) {
-    if (signal?.aborted === true) {
-      throw new Error("muzzle: operation wait aborted");
-    }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    // Never send a waitMs below the wire minimum: the last partial slice
-    // rounds up to it (the total budget overshoots by under one slice).
-    const sliceMs = Math.min(Math.max(remaining, OPERATION_LIMITS.minWaitMs), INLINE_WAIT_SLICE_MS);
-    const snapshot = await raceSignal(
-      // T21: the signal rides into the wire op too, so an abort also sends
-      // OP_CANCEL to a capable Hub instead of only abandoning the local wait.
-      api.operationWait(operationId, sliceMs, signal),
-      signal,
-      "muzzle: operation wait aborted",
-    );
-    lastSnapshot = snapshot;
-    if (snapshot.status !== "pending" && snapshot.status !== "waiting_human") {
-      return classifySnapshot(snapshot);
-    }
-  }
-  // The budget elapsed while the operation was still active: classify the
-  // last slice (or one fresh read when no slice ever ran).
-  const snapshot = lastSnapshot ?? (await api.operationGet(operationId, signal));
+  const { snapshot } = await pollOperation(api, operationId, {
+    budgetMs: options.totalMs ?? INLINE_APPROVAL_WAIT_MS,
+    sliceMs: INLINE_WAIT_SLICE_MS,
+    signal: options.signal,
+    abortMessage: "muzzle: operation wait aborted",
+    clampToWireMinimum: true,
+  });
   return classifySnapshot(snapshot);
 }
 
@@ -429,67 +533,121 @@ export async function claimOperationOnce(
 // The wire guard (isOperationClaimResult) proves only operationId/kind — the
 // claim union's open member leaves every payload field `unknown`, so each
 // known kind gets a strict reader here instead of a cast.
+//
+// [PROPOSED, counted in budget] CR16-04: the payload checks are
+// @muzzle/validator DTOs (AGENTS.md) with the DEFAULT tolerant options — the
+// claim union is open, so extra fields from a newer Hub are stripped, never
+// rejected. Every failure throws the exact malformedClaim error, so issue
+// precedence inside a reader is not observable.
 
 function malformedClaim(): Error {
   return new Error("muzzle: operations.claim returned a malformed result");
 }
 
-/** Reads the `sudo.exec` claim payload (the freshly minted one-shot grant). */
+/** The grant envelope shape (payloadB64/sigB64) — validated for shape only. */
+class SudoGrantEnvelopeDto extends Validator {
+  @IsString()
+  payloadB64: string;
+
+  @IsString()
+  sigB64: string;
+}
+
+/** The `sudo.exec` claim payload (the freshly minted one-shot grant). */
+class SudoExecClaimDto extends Validator {
+  @IsString()
+  requestId: string;
+
+  // The exact wire rule: a number strictly greater than 0.
+  @Custom((value) => typeof value === "number" && value > 0)
+  timeoutMs: number;
+
+  @IsString()
+  grantExpiresAt: string;
+}
+
+/**
+ * Reads the `sudo.exec` claim payload (the freshly minted one-shot grant).
+ * The grant envelope is validated for SHAPE only and returned by REFERENCE
+ * (no copy): the claimed grant must reach execd by identity (sudo.test.ts
+ * pins the exec grant with toBe), so the DTO's parsed copy is deliberately
+ * discarded.
+ */
 export function readSudoExecClaim(claim: OperationClaimResult): SudoExecClaimResult {
   if (claim.kind !== "sudo.exec") throw malformedClaim();
   const record = claim as unknown as Record<string, unknown>;
-  const grant = record.grant;
-  if (
-    typeof record.requestId !== "string" ||
-    !isRecord(grant) ||
-    typeof grant.payloadB64 !== "string" ||
-    typeof grant.sigB64 !== "string" ||
-    !(typeof record.timeoutMs === "number" && record.timeoutMs > 0) ||
-    typeof record.grantExpiresAt !== "string"
-  ) {
-    throw malformedClaim();
-  }
-  // The shape is validated above: pass the original envelope through (no
-  // copy), so callers can compare grants by reference.
-  const envelope = grant as unknown as SudoGrantEnvelope;
+  const parsed = SudoExecClaimDto.validateOrThrow(record, () => malformedClaim());
+  SudoGrantEnvelopeDto.validateOrThrow(record.grant, () => malformedClaim());
   return {
     operationId: claim.operationId,
     kind: "sudo.exec",
-    requestId: record.requestId,
-    grant: envelope,
-    timeoutMs: record.timeoutMs,
-    grantExpiresAt: record.grantExpiresAt,
+    requestId: parsed.requestId,
+    grant: record.grant as unknown as SudoGrantEnvelope,
+    timeoutMs: parsed.timeoutMs,
+    grantExpiresAt: parsed.grantExpiresAt,
   };
+}
+
+/** The `secret.plain` claim payload (the revealed value). */
+class SecretPlainClaimDto extends Validator {
+  @IsString()
+  value: string;
 }
 
 /** Reads the `secret.plain` claim payload (the revealed value). */
 export function readSecretPlainClaim(claim: OperationClaimResult): SecretPlainClaimResult {
   if (claim.kind !== "secret.plain") throw malformedClaim();
-  const value = (claim as unknown as Record<string, unknown>).value;
-  if (typeof value !== "string") throw malformedClaim();
-  return { operationId: claim.operationId, kind: "secret.plain", value };
+  const parsed = SecretPlainClaimDto.validateOrThrow(claim, () => malformedClaim());
+  return { operationId: claim.operationId, kind: "secret.plain", value: parsed.value };
+}
+
+/** The `secret.inject` claim payload (the revealed field values). */
+class SecretInjectClaimDto extends Validator {
+  // The field set is data (dynamic secret field names), so the
+  // record-of-strings rule is a @Custom predicate, not a fixed-field shape.
+  @Custom((value) => isRecord(value) && Object.values(value).every((v) => typeof v === "string"))
+  values: Record<string, string>;
+
+  @IsArrayOf("string")
+  sensitiveFields: string[];
 }
 
 /** Reads the `secret.inject` claim payload (the revealed field values). */
 export function readSecretInjectClaim(claim: OperationClaimResult): SecretInjectClaimResult {
   if (claim.kind !== "secret.inject") throw malformedClaim();
-  const record = claim as unknown as Record<string, unknown>;
-  const values = record.values;
-  const sensitiveFields = record.sensitiveFields;
-  if (
-    !isRecord(values) ||
-    !Object.values(values).every((value) => typeof value === "string") ||
-    !Array.isArray(sensitiveFields) ||
-    !sensitiveFields.every((field) => typeof field === "string")
-  ) {
-    throw malformedClaim();
-  }
+  const parsed = SecretInjectClaimDto.validateOrThrow(claim, () => malformedClaim());
+  // Copies ride the result — the raw claim record never does.
   return {
     operationId: claim.operationId,
     kind: "secret.inject",
-    values: { ...values } as Record<string, string>,
-    sensitiveFields: [...sensitiveFields],
+    values: { ...parsed.values },
+    sensitiveFields: [...parsed.sensitiveFields],
   };
+}
+
+/** The challenge shape nested in a `secret.browser` claim. */
+class ClaimChallengeDto extends Validator {
+  @IsBoolean()
+  detected: boolean;
+
+  @IsIn(BROWSER_CHALLENGE_KINDS)
+  @IsNullable()
+  kind: string | null;
+}
+
+/** The `secret.browser` claim payload (value-free fill outcome). */
+class SecretBrowserClaimDto extends Validator {
+  @IsArrayOf("string")
+  filled: string[];
+
+  @IsIn(BROWSER_FILL_STATUSES)
+  @IsString()
+  status: BrowserFillStatus;
+
+  @ValidateNested()
+  @Type(() => ClaimChallengeDto)
+  @IsOptional()
+  challenge?: ClaimChallengeDto;
 }
 
 /**
@@ -499,45 +657,17 @@ export function readSecretInjectClaim(claim: OperationClaimResult): SecretInject
  * not secrets: no value material can ride it. The status is validated
  * against the fill-status vocabulary and the challenge against its
  * {detected, kind} shape (the same contract the wire DTOs enforce) rather
- * than forwarded as unknown.
+ * than forwarded as unknown. `filled` is deduplicated on the way out.
  */
 export function readSecretBrowserClaim(claim: OperationClaimResult): SecretBrowserClaimResult {
   if (claim.kind !== "secret.browser") throw malformedClaim();
-  const record = claim as unknown as Record<string, unknown>;
-  const filled = record.filled;
-  const status = record.status;
-  if (
-    !Array.isArray(filled) ||
-    !filled.every((field) => typeof field === "string") ||
-    typeof status !== "string" ||
-    !(BROWSER_FILL_STATUSES as readonly string[]).includes(status)
-  ) {
-    throw malformedClaim();
-  }
-  let challenge: unknown;
-  if (record.challenge !== undefined) {
-    const candidate = record.challenge;
-    // The challenge shape contract: {detected: boolean, kind: one of the
-    // known interstitial kinds or null} — anything else is malformed.
-    if (
-      !isRecord(candidate) ||
-      typeof candidate.detected !== "boolean" ||
-      !(
-        candidate.kind === null ||
-        (typeof candidate.kind === "string" &&
-          (BROWSER_CHALLENGE_KINDS as readonly string[]).includes(candidate.kind))
-      )
-    ) {
-      throw malformedClaim();
-    }
-    challenge = { detected: candidate.detected, kind: candidate.kind };
-  }
+  const parsed = SecretBrowserClaimDto.validateOrThrow(claim, () => malformedClaim());
   return {
     operationId: claim.operationId,
     kind: "secret.browser",
-    filled: [...new Set<string>(filled)],
-    status: status as BrowserFillStatus,
-    ...(challenge !== undefined ? { challenge } : {}),
+    filled: [...new Set<string>(parsed.filled)],
+    status: parsed.status,
+    ...(parsed.challenge !== undefined ? { challenge: parsed.challenge } : {}),
   };
 }
 
@@ -590,81 +720,43 @@ export class WaitForOperationTool extends Tool {
     if (!validated.ok) throw new Error(validated.issues[0]?.message ?? "Invalid input.");
     const { operationId } = validated.value;
     const timeoutMs = validated.value.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
-    const deadline = Date.now() + timeoutMs;
 
-    let lastSnapshot: OperationSnapshot | undefined;
-    for (;;) {
-      if (signal?.aborted === true) {
-        throw new Error("muzzle: wait_for_operation aborted");
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-
-      // One bounded long-poll slice; the Hub caps each wait at 25 s and
-      // answers the current structured snapshot on timeout — never an error.
-      // The slice races the AbortSignal so an MCP cancellation interrupts an
-      // active long-poll promptly instead of waiting out the slice.
-      let snapshot: OperationSnapshot;
-      try {
-        snapshot = await this.waitSlice(operationId, Math.min(remaining, WAIT_SLICE_MS), signal);
-      } catch (error) {
-        // Domain errors (not_found, terminal races) answer structured;
-        // transport failures still propagate.
-        return mapOpError(error, operationId);
-      }
-      lastSnapshot = snapshot;
-
-      if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
-        continue; // still active: loop until the budget elapses
-      }
-      if (snapshot.status === "ready") {
-        return await this.claimReady(snapshot, signal);
-      }
-      if (snapshot.status === "consumed") {
-        return operationConsumedResult(snapshot);
-      }
-      return operationTerminalResult(snapshot);
+    let polled: PollOperationResult;
+    try {
+      // The shared bounded long-poll primitive: slices capped at WAIT_SLICE_MS
+      // over the overall timeoutMs budget, the remaining budget sent as-is
+      // (no wire-minimum clamp — unlike the inline wait).
+      polled = await pollOperation(this.api, operationId, {
+        budgetMs: timeoutMs,
+        sliceMs: WAIT_SLICE_MS,
+        signal,
+        abortMessage: "muzzle: wait_for_operation aborted",
+      });
+    } catch (error) {
+      // Domain errors (not_found, terminal races) answer structured;
+      // transport failures still propagate. The abort error is a plain
+      // Error, so mapOpError rethrows it verbatim.
+      return mapOpError(error, operationId);
     }
+    return await this.settleSnapshot(polled.snapshot, signal);
+  }
 
-    // The budget elapsed while the operation was still active. Answer the
-    // structured waiting state from the last slice (or one fresh read when
-    // the very first slice already exhausted the budget).
-    let snapshot: OperationSnapshot;
-    if (lastSnapshot !== undefined) {
-      snapshot = lastSnapshot;
-    } else {
-      try {
-        snapshot = await this.api.operationGet(operationId, signal);
-      } catch (error) {
-        return mapOpError(error, operationId);
-      }
-    }
+  /**
+   * Dispatches one polled snapshot to its structured answer: still active →
+   * the waiting result (budget elapsed); ready → the continuation-gated
+   * one-shot claim; consumed → the consumed answer; terminal → the terminal
+   * answer. Identical for a mid-poll snapshot and the at-budget fallback.
+   */
+  private async settleSnapshot(
+    snapshot: OperationSnapshot,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     if (snapshot.status === "pending" || snapshot.status === "waiting_human") {
       return waitingResult(snapshot);
     }
     if (snapshot.status === "ready") return await this.claimReady(snapshot, signal);
     if (snapshot.status === "consumed") return operationConsumedResult(snapshot);
     return operationTerminalResult(snapshot);
-  }
-
-  /**
-   * One bounded wait slice, raced against the AbortSignal: an abort resolves
-   * the race immediately (the in-flight wire op is abandoned, exactly like a
-   * transport-level cancellation) and the loop's next iteration throws the
-   * abort error.
-   */
-  private async waitSlice(
-    operationId: string,
-    waitMs: number,
-    signal?: AbortSignal,
-  ): Promise<OperationSnapshot> {
-    return raceSignal(
-      // T21: the signal rides into the wire op too (OP_CANCEL on capable
-      // Hubs), not only into the local race.
-      this.api.operationWait(operationId, waitMs, signal),
-      signal,
-      "muzzle: wait_for_operation aborted",
-    );
   }
 
   /**
@@ -687,8 +779,7 @@ export class WaitForOperationTool extends Tool {
     if (continuation === undefined) {
       // Fail closed WITHOUT claiming: the one-shot operation is not burned,
       // and no result is ever invented for an unregistered kind.
-      return {
-        status: "error",
+      return operationError({
         code: "operation_unsupported",
         operationId: snapshot.operationId,
         kind: snapshot.kind,
@@ -696,15 +787,14 @@ export class WaitForOperationTool extends Tool {
         message:
           `No local continuation is registered for operation kind "${snapshot.kind}"; ` +
           "the operation was NOT claimed. Register an adapter or cancel the operation.",
-      } satisfies OperationErrorResult;
+      });
     }
     if (continuation.afterClaim === undefined) {
       // Fail closed WITHOUT claiming: the raw claim carries secret values or
       // the signed grant envelope for the capability kinds, and a
       // continuation that cannot produce a sanitized answer must not burn
       // the one-shot operation or hand the raw artifact to the agent.
-      return {
-        status: "error",
+      return operationError({
         code: "operation_unsupported",
         operationId: snapshot.operationId,
         kind: snapshot.kind,
@@ -712,7 +802,7 @@ export class WaitForOperationTool extends Tool {
         message:
           `The continuation for operation kind "${snapshot.kind}" has no afterClaim hook; ` +
           "the operation was NOT claimed (the raw claim never rides a tool result).",
-      } satisfies OperationErrorResult;
+      });
     }
 
     if (continuation.beforeClaim !== undefined) {
@@ -726,28 +816,25 @@ export class WaitForOperationTool extends Tool {
         // Pre-claim failure (e.g. continuation_lost after a client restart):
         // fail closed WITHOUT calling operations.claim.
         if (error instanceof OperationContinuationError) {
-          return {
-            status: "error",
+          return operationError({
             code: error.code,
             operationId: snapshot.operationId,
             kind: snapshot.kind,
             operationStatus: snapshot.status,
             message: error.message,
-          } satisfies OperationErrorResult;
+          });
         }
         throw error;
       }
     }
 
-    let claim: OperationClaimResult;
-    try {
-      // One-shot and NOT retried: a transport failure propagates, a domain
-      // error maps to its structured answer. T21: the signal rides into the
-      // claim op — an abort rejects before the frame is sent.
-      claim = await this.api.operationClaim(snapshot.operationId, signal);
-    } catch (error) {
-      return mapOpError(error, snapshot.operationId);
-    }
+    // One-shot and NOT retried: a transport failure propagates, a domain
+    // error maps to its structured answer (claimOperationOnce owns that
+    // mapping). T21: the signal rides into the claim op — an abort rejects
+    // before the frame is sent.
+    const claimed = await claimOperationOnce(this.api, snapshot.operationId, signal);
+    if (claimed.outcome === "error") return claimed.result;
+    const claim = claimed.claim;
 
     // The continuation consumes the raw claim internally; only its sanitized
     // outcome rides the tool result (review B1).

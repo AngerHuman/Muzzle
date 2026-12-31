@@ -476,6 +476,80 @@ describe("wait_for_operation", () => {
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 
+  // CR16-04: the shared pollOperation primitive freezes the differences
+  // between the tool wait and the inline wait.
+
+  test("the tool wait caps each slice at 25 s (WAIT_SLICE_MS)", async () => {
+    const seen: number[] = [];
+    const fake = makeFakeApi({
+      waitBehavior: (_id, waitMs) => {
+        seen.push(waitMs ?? -1);
+        return snapshot({ status: "ready" });
+      },
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    await tool.execute({ operationId: OPERATION_ID, timeoutMs: 30_000 });
+    // One slice: min(30_000 remaining, 25_000 cap).
+    expect(seen).toEqual([25_000]);
+  });
+
+  test("the inline wait caps each slice at 1 s and clamps up to the wire minimum", async () => {
+    const seen: number[] = [];
+    let calls = 0;
+    const fake = makeFakeApi({
+      waitBehavior: (_id, waitMs) => {
+        seen.push(waitMs ?? -1);
+        calls += 1;
+        return calls < 3 ? snapshot({ status: "waiting_human" }) : snapshot({ status: "ready" });
+      },
+    });
+    const outcome = await waitInlineForOperation(fake.api, OPERATION_ID, { totalMs: 5_000 });
+    expect(outcome.outcome).toBe("ready");
+    // Every slice is exactly the 1 s inline cap (INLINE_WAIT_SLICE_MS).
+    expect(seen).toEqual([1_000, 1_000, 1_000]);
+  });
+
+  test("the inline wait rounds a partial last slice UP to the wire minimum", async () => {
+    const seen: number[] = [];
+    const fake = makeFakeApi({
+      waitBehavior: (_id, waitMs) => {
+        seen.push(waitMs ?? -1);
+        return snapshot({ status: "ready" });
+      },
+    });
+    // 100 ms of budget left: the inline wait rounds UP to the 1 s wire
+    // minimum (the budget overshoots by under one slice) — the tool wait
+    // would send the remaining budget as-is instead.
+    const outcome = await waitInlineForOperation(fake.api, OPERATION_ID, { totalMs: 100 });
+    expect(outcome.outcome).toBe("ready");
+    expect(seen).toEqual([1_000]);
+  });
+
+  test("the tool and inline waits use distinct abort messages", async () => {
+    const fake = makeFakeApi({
+      waitBehavior: () => snapshot({ status: "waiting_human" }),
+      sliceMs: 5_000,
+    });
+    const tool = new WaitForOperationTool(fake.api);
+    const toolController = new AbortController();
+    const executing = tool.execute(
+      { operationId: OPERATION_ID, timeoutMs: 30_000 },
+      toolController.signal,
+    );
+    await Bun.sleep(50);
+    toolController.abort();
+    await expect(executing).rejects.toThrow("muzzle: wait_for_operation aborted");
+
+    const inlineController = new AbortController();
+    const waiting = waitInlineForOperation(fake.api, OPERATION_ID, {
+      totalMs: 5_000,
+      signal: inlineController.signal,
+    });
+    await Bun.sleep(50);
+    inlineController.abort();
+    await expect(waiting).rejects.toThrow("muzzle: operation wait aborted");
+  });
+
   test("a wait domain error (not_found) answers structured instead of throwing", async () => {
     const fake = makeFakeApi({
       waitBehavior: () => {
@@ -639,6 +713,33 @@ describe("the inline approval wait helpers (0.10.0 PR 2)", () => {
         sensitiveFields: [],
       }),
     ).toThrow("malformed result");
+  });
+
+  test("readSudoExecClaim validates via DTO but returns the original grant reference", () => {
+    // CR16-04: the DTO check proves the shape only — the envelope that
+    // reaches execd must be the SAME reference (sudo.test.ts pins the exec
+    // grant with toBe), never the DTO's parsed copy.
+    const grant = { payloadB64: "p", sigB64: "s" };
+    const claim = readSudoExecClaim({
+      operationId: OPERATION_ID,
+      kind: "sudo.exec",
+      requestId: OPERATION_ID,
+      grant,
+      timeoutMs: 30_000,
+      grantExpiresAt: "2026-01-01T00:01:00Z",
+    });
+    expect(claim.grant).toBe(grant);
+    // Open-union tolerance: extra fields are stripped, never rejected.
+    const withExtra = readSudoExecClaim({
+      operationId: OPERATION_ID,
+      kind: "sudo.exec",
+      requestId: OPERATION_ID,
+      grant: { payloadB64: "p", sigB64: "s", futureField: 1 },
+      timeoutMs: 30_000,
+      grantExpiresAt: "2026-01-01T00:01:00Z",
+      futureTopLevel: true,
+    } as never);
+    expect(withExtra.requestId).toBe(OPERATION_ID);
   });
 });
 
