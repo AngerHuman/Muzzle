@@ -6,7 +6,14 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { MESSAGE_TYPE } from "@muzzle/wire";
+import {
+  makeAttest,
+  makeHello,
+  makeOp,
+  makeOpResult,
+  makeReady,
+  makeWelcome,
+} from "../test/frames";
 import { createTestCertificates, hasOpenssl } from "../test/test-certs";
 import { type BunDialerOptions, createBunDialer, createBunListener } from "./bun";
 import { createExclaveSession, type ExclaveSession, type ExclaveSessionState } from "./exclave";
@@ -17,18 +24,7 @@ import {
   type HubOpsPort,
   type HubServer,
 } from "./hub";
-import type {
-  Attest,
-  Drain,
-  DrainAck,
-  EventAck,
-  Hello,
-  Op,
-  OpResult,
-  Ready,
-  Tunnel,
-  Welcome,
-} from "./types";
+import type { Drain, DrainAck, EventAck, Op, OpResult, Tunnel } from "./types";
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
@@ -41,69 +37,6 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 3000
     if (Date.now() > deadline) throw new Error(`waitFor: ${label} timed out`);
     await sleep(2);
   }
-}
-
-function makeHello(): Hello {
-  return {
-    type: MESSAGE_TYPE.HELLO,
-    tenant: "tenant-1",
-    agentId: "agent-1",
-    instanceId: "instance-1",
-    bootId: "boot-1",
-    nonce: "nonce-1",
-    resume: null,
-    capabilities: [],
-    clientTime: "2026-01-01T00:00:00Z",
-  };
-}
-
-function makeWelcome(): Welcome {
-  return {
-    type: MESSAGE_TYPE.WELCOME,
-    sessionId: "session-1",
-    serverNonce: "server-nonce",
-    heartbeatMs: 15_000,
-    ackEvery: 1,
-    trustEpoch: 0,
-    resume: false,
-    limits: {
-      maxBody: 4096,
-      maxInflight: 2,
-      opsPerWindow: 100,
-      windowMs: 1000,
-      sendWindowBytes: 0,
-      eventWindow: 0,
-    },
-    capabilities: [],
-    serverTime: "2026-01-01T00:00:00Z",
-  };
-}
-
-function makeAttest(): Attest {
-  return { type: MESSAGE_TYPE.ATTEST, pins: [], posture: {}, binaryVersion: "1.0.0" };
-}
-
-function makeReady(): Ready {
-  return {
-    type: MESSAGE_TYPE.READY,
-    capabilities: [],
-    sudoEnabled: false,
-    expiresAt: "2026-01-01T01:00:00Z",
-  };
-}
-
-function makeOp(opId: number): Op {
-  return {
-    type: MESSAGE_TYPE.OP,
-    opId,
-    method: "test.method",
-    params: { i: opId },
-    deadlineMs: 5000,
-  };
-}
-
-function makeOpResult(opId: number): OpResult {
-  return { type: MESSAGE_TYPE.RESULT, opId, result: null, durationMs: 0 };
 }
 
 interface HubRig {

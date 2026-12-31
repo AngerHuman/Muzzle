@@ -14,6 +14,15 @@ import {
   WireFrameReader,
   type WireMessage as WireFrameUnion,
 } from "@muzzle/wire";
+import {
+  makeAttest,
+  makeEnroll,
+  makeEnrollResult,
+  makeHello,
+  makeOp,
+  makeReady,
+  makeWelcome,
+} from "../test/frames";
 import { MemorySocket, MemorySocketPair } from "../test/test-socket";
 import type {
   AcceptedSocket,
@@ -28,17 +37,12 @@ import type {
 import { createHubServer } from "./hub";
 import { createTunnel } from "./tunnel";
 import type {
-  Attest,
   ByteSocket,
   DrainAck,
-  Enroll,
-  EnrollResult,
-  Hello,
   Op,
   Ready,
   Tunnel,
   TunnelCloseInfo,
-  Welcome,
   WireMessage,
 } from "./types";
 
@@ -86,92 +90,40 @@ function patchIntervals(): { counts: { created: number; cleared: number }; resto
 }
 
 // ---------------------------------------------------------------------------
-// Valid wire messages (every required field)
+// Suite-local builders (shared wire messages live in ../test/frames)
 // ---------------------------------------------------------------------------
-
-function makeHello(): Hello {
-  return {
-    type: MESSAGE_TYPE.HELLO,
-    tenant: "tenant-1",
-    agentId: "agent-1",
-    instanceId: "instance-1",
-    bootId: "boot-1",
-    nonce: "nonce-1",
-    resume: null,
-    capabilities: [],
-    clientTime: "2026-01-01T00:00:00Z",
-  };
-}
-
-function makeWelcome(limits?: Partial<Welcome["limits"]>): Welcome {
-  const welcome: Welcome = {
-    type: MESSAGE_TYPE.WELCOME,
-    sessionId: "session-1",
-    serverNonce: "server-nonce",
-    heartbeatMs: 15_000,
-    ackEvery: 1,
-    trustEpoch: 0,
-    resume: false,
-    limits: {
-      maxBody: 4096,
-      maxInflight: 2,
-      opsPerWindow: 100,
-      windowMs: 1000,
-      sendWindowBytes: 0,
-      eventWindow: 0,
-    },
-    capabilities: [],
-    serverTime: "2026-01-01T00:00:00Z",
-  };
-  if (limits !== undefined) welcome.limits = { ...welcome.limits, ...limits };
-  return welcome;
-}
-
-function makeAttest(): Attest {
-  return { type: MESSAGE_TYPE.ATTEST, pins: [], posture: {}, binaryVersion: "1.0.0" };
-}
-
-function makeReady(): Ready {
-  return {
-    type: MESSAGE_TYPE.READY,
-    capabilities: [],
-    sudoEnabled: false,
-    expiresAt: "2026-01-01T01:00:00Z",
-  };
-}
-
-function makeOp(opId: number): Op {
-  return {
-    type: MESSAGE_TYPE.OP,
-    opId,
-    method: "test.method",
-    params: { i: opId },
-    deadlineMs: 5000,
-  };
-}
 
 function makeDrainAck(): DrainAck {
   return { type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 };
 }
 
-function makeEnroll(): Enroll {
-  return {
-    type: MESSAGE_TYPE.ENROLL,
-    token: "token-1",
-    certPem: "cert-pem",
-    instanceId: "instance-1",
-    hostname: "host-1",
-  };
-}
-
-function makeEnrollResult(): EnrollResult {
-  return {
-    type: MESSAGE_TYPE.ENROLL_RESULT,
-    agentId: "agent-1",
-    tenantId: "tenant-1",
-    pins: [],
-    epoch: 0,
-  };
+/**
+ * A ByteSocket wrapper that throws on the first write after arm() — used to
+ * make a READY/WELCOME write fail deterministically while the tunnel is still
+ * open (exercising the `!tunnel.send(...)` branches, not the early returns).
+ */
+class ArmedFailSocket implements ByteSocket {
+  private armed = false;
+  constructor(
+    private readonly inner: ByteSocket,
+    private readonly failure = "simulated socket failure on READY write",
+  ) {}
+  arm(): void {
+    this.armed = true;
+  }
+  write(chunk: Uint8Array): number | boolean {
+    if (this.armed) {
+      this.armed = false;
+      throw new Error(this.failure);
+    }
+    return this.inner.write(chunk);
+  }
+  end(): void {
+    this.inner.end();
+  }
+  terminate(): void {
+    this.inner.terminate();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1701,27 +1653,6 @@ describe("createHubServer", () => {
     // inside onAttest makes the READY write fail deterministically while the
     // tunnel is still open — exercising the `!tunnel.send(ready)` branch in
     // admit(), not the `tunnel.state !== "open"` early return.
-    class ArmedFailSocket implements ByteSocket {
-      private armed = false;
-      constructor(private readonly inner: ByteSocket) {}
-      arm(): void {
-        this.armed = true;
-      }
-      write(chunk: Uint8Array): number | boolean {
-        if (this.armed) {
-          this.armed = false;
-          throw new Error("simulated socket failure on READY write");
-        }
-        return this.inner.write(chunk);
-      }
-      end(): void {
-        this.inner.end();
-      }
-      terminate(): void {
-        this.inner.terminate();
-      }
-    }
-
     let captured: ((accepted: AcceptedSocket) => void) | null = null;
     const listener: HubListener = {
       listen(onAccepted) {
@@ -1805,27 +1736,6 @@ describe("createHubServer", () => {
   test("37b. F01: a failed READY write on evict-old does NOT evict the incumbent", async () => {
     // The evict-old branch must send READY before displacing the live tunnel:
     // a dead challenger socket must not kill a healthy incumbent session.
-    class ArmedFailSocket implements ByteSocket {
-      private armed = false;
-      constructor(private readonly inner: ByteSocket) {}
-      arm(): void {
-        this.armed = true;
-      }
-      write(chunk: Uint8Array): number | boolean {
-        if (this.armed) {
-          this.armed = false;
-          throw new Error("simulated socket failure on READY write");
-        }
-        return this.inner.write(chunk);
-      }
-      end(): void {
-        this.inner.end();
-      }
-      terminate(): void {
-        this.inner.terminate();
-      }
-    }
-
     let captured: ((accepted: AcceptedSocket) => void) | null = null;
     const listener: HubListener = {
       listen(onAccepted) {
@@ -2088,30 +1998,12 @@ describe("createHubServer", () => {
     // while the tunnel is still open — exercising the
     // `!tunnel.send(result.welcome)` branch, where the reconfigure must NOT
     // run (the peer never saw the negotiated heartbeat).
-    class ArmedFailSocket implements ByteSocket {
-      private armed = false;
-      constructor(private readonly inner: ByteSocket) {}
-      arm(): void {
-        this.armed = true;
-      }
-      write(chunk: Uint8Array): number | boolean {
-        if (this.armed) {
-          this.armed = false;
-          throw new Error("simulated socket failure on WELCOME write");
-        }
-        return this.inner.write(chunk);
-      }
-      end(): void {
-        this.inner.end();
-      }
-      terminate(): void {
-        this.inner.terminate();
-      }
-    }
-
     const reconfigureCalls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
     const pair = new MemorySocketPair();
-    const failSocket = new ArmedFailSocket(pair.socketA);
+    const failSocket = new ArmedFailSocket(
+      pair.socketA,
+      "simulated socket failure on WELCOME write",
+    );
     let captured: ((accepted: AcceptedSocket) => void) | null = null;
     const listener: HubListener = {
       listen(onAccepted) {

@@ -9,6 +9,20 @@
 
 import { describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
+import {
+  makeAttest,
+  makeCertNext,
+  makeEnroll,
+  makeEnrollResult,
+  makeErrorMessage,
+  makeEvent,
+  makeHello,
+  makeOp,
+  makeOpResult,
+  makeReady as makeReadyFrame,
+  makeRenew,
+  makeWelcome,
+} from "../test/frames";
 import { MemorySocket, MemorySocketPair } from "../test/test-socket";
 import {
   type ConnectedSocket,
@@ -27,15 +41,11 @@ import type {
   Attest,
   CertNext,
   Drain,
-  Enroll,
   EnrollResult,
   ErrorMessage,
   Event,
-  Hello,
-  Op,
   OpResult,
   Ready,
-  Renew,
   SocketHooks,
   Tunnel,
   TunnelCloseCode,
@@ -62,115 +72,18 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000
 }
 
 // ---------------------------------------------------------------------------
-// Valid wire messages (every required field)
+// Suite-local builders (shared wire messages live in ../test/frames)
 // ---------------------------------------------------------------------------
 
-function makeHello(): Hello {
-  return {
-    type: MESSAGE_TYPE.HELLO,
-    tenant: "tenant-1",
-    agentId: "agent-1",
-    instanceId: "instance-1",
-    bootId: "boot-1",
-    nonce: "nonce-1",
-    resume: null,
-    capabilities: [],
-    clientTime: "2026-01-01T00:00:00Z",
-  };
-}
-
-function makeWelcome(): Welcome {
-  return {
-    type: MESSAGE_TYPE.WELCOME,
-    sessionId: "session-1",
-    serverNonce: "server-nonce",
-    heartbeatMs: 15_000,
-    ackEvery: 1,
-    trustEpoch: 0,
-    resume: false,
-    limits: {
-      maxBody: 4096,
-      maxInflight: 2,
-      opsPerWindow: 100,
-      windowMs: 1000,
-      sendWindowBytes: 0,
-      eventWindow: 0,
-    },
-    capabilities: [],
-    serverTime: "2026-01-01T00:00:00Z",
-  };
-}
-
-function makeAttest(): Attest {
-  return { type: MESSAGE_TYPE.ATTEST, pins: [], posture: {}, binaryVersion: "1.0.0" };
-}
-
+// The exclave suite asserts expiry behavior against the current time, so its
+// READY default is live; the shared fixed default (../test/frames) is a past
+// timestamp kept for the hub-side suites.
 function makeReady(expiresAt = new Date(Date.now() + 3_600_000).toISOString()): Ready {
-  return { type: MESSAGE_TYPE.READY, capabilities: [], sudoEnabled: false, expiresAt };
-}
-
-function makeEnroll(): Enroll {
-  return {
-    type: MESSAGE_TYPE.ENROLL,
-    token: "token-1",
-    certPem: "cert-pem",
-    instanceId: "instance-1",
-    hostname: "host-1",
-  };
-}
-
-function makeEnrollResult(): EnrollResult {
-  return {
-    type: MESSAGE_TYPE.ENROLL_RESULT,
-    agentId: "agent-1",
-    tenantId: "tenant-1",
-    pins: [],
-    epoch: 0,
-  };
-}
-
-function makeOp(opId: number): Op {
-  return {
-    type: MESSAGE_TYPE.OP,
-    opId,
-    method: "test.method",
-    params: { i: opId },
-    deadlineMs: 5000,
-  };
-}
-
-function makeOpResult(opId: number): OpResult {
-  return { type: MESSAGE_TYPE.RESULT, opId, result: null, durationMs: 0 };
-}
-
-function makeErrorMessage(): ErrorMessage {
-  return {
-    type: MESSAGE_TYPE.ERROR,
-    opId: null,
-    code: "test_error",
-    message: "boom",
-    retryable: false,
-  };
-}
-
-function makeEvent(eventId: number): Event {
-  return { type: MESSAGE_TYPE.EVENT, eventId, kind: "test.event", payload: null };
+  return makeReadyFrame(expiresAt);
 }
 
 function makeDrain(): Drain {
   return { type: MESSAGE_TYPE.DRAIN, deadlineMs: 5000, reason: "maintenance" };
-}
-
-function makeRenew(): Renew {
-  return { type: MESSAGE_TYPE.RENEW, newCertPem: "pem", nonce: "nonce" };
-}
-
-function makeCertNext(): CertNext {
-  return {
-    type: MESSAGE_TYPE.CERT_NEXT,
-    notAfter: "2026-02-01T00:00:00Z",
-    overlapUntil: "2026-01-15T00:00:00Z",
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +147,17 @@ interface Calls {
   drains: Drain[];
   enrollResults: EnrollResult[];
   certNexts: CertNext[];
+}
+
+/** Spies on reconfigureTiming: records every call, then delegates. */
+function spyReconfigureTiming(tunnel: Tunnel) {
+  const calls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
+  const original = tunnel.reconfigureTiming.bind(tunnel);
+  tunnel.reconfigureTiming = (timing) => {
+    calls.push(timing);
+    original(timing);
+  };
+  return calls;
 }
 
 function makeCalls(): Calls {
@@ -1040,12 +964,7 @@ describe("createExclaveSession", () => {
     await sleep(80);
     expect(tunnel.lastActivityAt).toBe(beforeWelcome); // the 60 s fallback never fired
 
-    const reconfigureCalls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
-    const original = tunnel.reconfigureTiming.bind(tunnel);
-    tunnel.reconfigureTiming = (timing) => {
-      reconfigureCalls.push(timing);
-      original(timing);
-    };
+    const reconfigureCalls = spyReconfigureTiming(tunnel);
 
     attempt.hub.send({ ...makeWelcome(), heartbeatMs: 20 });
     await waitFor("attest sent", () =>
@@ -1075,12 +994,7 @@ describe("createExclaveSession", () => {
     const tunnel = session.currentTunnel;
     if (tunnel === null) throw new Error("no current tunnel");
 
-    const reconfigureCalls: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
-    const original = tunnel.reconfigureTiming.bind(tunnel);
-    tunnel.reconfigureTiming = (timing) => {
-      reconfigureCalls.push(timing);
-      original(timing);
-    };
+    const reconfigureCalls = spyReconfigureTiming(tunnel);
 
     // The explicit 120 s window wins over the 3x derivation (60 ms).
     attempt.hub.send({ ...makeWelcome(), heartbeatMs: 20 });
@@ -1102,12 +1016,7 @@ describe("createExclaveSession", () => {
     );
     const tunnel2 = rig2.session.currentTunnel;
     if (tunnel2 === null) throw new Error("no current tunnel");
-    const calls2: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
-    const original2 = tunnel2.reconfigureTiming.bind(tunnel2);
-    tunnel2.reconfigureTiming = (timing) => {
-      calls2.push(timing);
-      original2(timing);
-    };
+    const calls2 = spyReconfigureTiming(tunnel2);
     attempt2.hub.send({ ...makeWelcome(), heartbeatMs: 200_000 });
     await waitFor("second attest sent", () =>
       attempt2.received.some((m) => m.type === MESSAGE_TYPE.ATTEST),
@@ -1137,12 +1046,7 @@ describe("createExclaveSession", () => {
     const tunnel2 = session.currentTunnel;
     if (tunnel2 === null) throw new Error("no current tunnel on attempt 2");
 
-    const calls2: Array<{ heartbeatMs?: number; deadWindowMs?: number }> = [];
-    const original2 = tunnel2.reconfigureTiming.bind(tunnel2);
-    tunnel2.reconfigureTiming = (timing) => {
-      calls2.push(timing);
-      original2(timing);
-    };
+    const calls2 = spyReconfigureTiming(tunnel2);
 
     const attempt2 = attemptAt(dialer, 1);
     await waitFor("second hello sent", () =>

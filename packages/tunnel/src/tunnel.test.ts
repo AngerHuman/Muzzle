@@ -14,6 +14,7 @@ import {
   WireFrameReader,
   type WireMessage as WireFrameUnion,
 } from "@muzzle/wire";
+import { makeOp } from "../test/frames";
 import { MemorySocketPair } from "../test/test-socket";
 import { createTunnel } from "./tunnel";
 import type { Op, SocketHooks, TunnelHandle, WireMessage } from "./types";
@@ -39,10 +40,6 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000
     if (Date.now() > deadline) throw new Error(`waitFor: ${label} timed out`);
     await sleep(2);
   }
-}
-
-function makeOp(opId: number, method = "test.method"): Op {
-  return { type: MESSAGE_TYPE.OP, opId, method, params: { i: opId }, deadlineMs: 5000 };
 }
 
 function makeResult(opId: number): WireMessage {
