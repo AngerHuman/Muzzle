@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { codeOf } from "../test/test-helpers";
 import {
   decodeJsonBody,
   encodeJsonBody,
@@ -8,7 +9,6 @@ import {
   MESSAGE_TYPE,
   type WireMessage,
 } from "./index";
-import { codeOf } from "./test-helpers";
 
 const enc = (text: string) => new TextEncoder().encode(text);
 const dec = (bytes: Uint8Array) => new TextDecoder().decode(bytes);

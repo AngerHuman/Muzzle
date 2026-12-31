@@ -17,8 +17,8 @@ import {
   opClientDeadlineMs,
   opHubDeadlineMs,
 } from "@muzzle/protocol/op-deadlines";
+import { makeHarness, type PageRuntime, type TicketPageSpec } from "../test/fake-browser";
 import { EgressIngress } from "./egress-ingress";
-import { makeHarness, type PageRuntime, type TicketPageSpec } from "./fake-browser";
 import { SessionService } from "./session-service";
 import {
   ACT_TIMEOUT_MS,
@@ -204,7 +204,7 @@ const budgetSpec = (overrides: Partial<TicketPageSpec> = {}): TicketPageSpec => 
  * 0.9.21: the fused snapshot prep phase calls page.mainFrame() and
  * identity-compares frame === mainFrame to set the prep request's
  * isMainFrame. The shared fake-browser harness predates that call, so patch
- * mainFrame onto its pages from THIS file (fake-browser.ts is migrated
+ * mainFrame onto its pages from THIS file (test/fake-browser.ts is migrated
  * separately; the guard keeps this a no-op once the harness gains
  * mainFrame). The patch returns the SAME wrapper identity page.frames()
  * yields for the main frame — the fake caches one wrapper per frame and

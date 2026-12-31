@@ -95,10 +95,12 @@ describe("boundaries: the egress tree is self-contained", () => {
   test("no clients/basic/src/egress file imports from outside the tree", () => {
     // The tree is copied wholesale into the browser-e2e exclave image and
     // deployed on its own — a relative import escaping it (../…) resolves
-    // to a file the image does not contain.
-    const offenders = listFiles("clients/basic/src/egress/**/*.ts").filter((file) =>
-      specifiersOf(file).some((spec) => spec.startsWith("../")),
-    );
+    // to a file the image does not contain. Test files are excluded: they
+    // are not copied into the image (clients/basic/src/architecture.test.ts
+    // scans non-test files only, same rule).
+    const offenders = listFiles("clients/basic/src/egress/**/*.ts")
+      .filter((file) => !file.endsWith(".test.ts"))
+      .filter((file) => specifiersOf(file).some((spec) => spec.startsWith("../")));
     expect(offenders).toEqual([]);
   });
 });

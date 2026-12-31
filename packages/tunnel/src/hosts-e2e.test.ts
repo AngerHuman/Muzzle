@@ -10,6 +10,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
+import { MemorySocketPair } from "../test/test-socket";
 import {
   createExclaveSession,
   type ExclaveDialer,
@@ -28,7 +29,6 @@ import {
   type HubServer,
   type HubServerOptions,
 } from "./hub";
-import { MemorySocketPair } from "./test-socket";
 import type {
   Attest,
   CertNext,

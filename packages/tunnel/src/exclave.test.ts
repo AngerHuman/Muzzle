@@ -9,6 +9,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
+import { MemorySocket, MemorySocketPair } from "../test/test-socket";
 import {
   type ConnectedSocket,
   createExclaveSession,
@@ -21,7 +22,6 @@ import {
   type ExclaveSessionState,
   type ReconnectPolicy,
 } from "./exclave";
-import { MemorySocket, MemorySocketPair } from "./test-socket";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,

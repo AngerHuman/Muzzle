@@ -163,7 +163,7 @@ import {
   type TicketField,
   type TicketFrameSpec,
   type TicketPageSpec,
-} from "./fake-browser";
+} from "../test/fake-browser";
 
 function openInput(overrides: Record<string, unknown> = {}) {
   return {

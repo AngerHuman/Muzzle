@@ -22,10 +22,10 @@ import { Readable } from "node:stream";
 import vm from "node:vm";
 import type { Browser, BrowserContext, Download, Page } from "playwright-core";
 import { errors as playwrightErrors } from "playwright-core";
+import { makeHostOpHandle, substituteFakeOpHandles } from "../test/fake-browser";
 import { ArtifactStore } from "./artifact-store";
 import type { SnapshotPrepRequest, SnapshotPrepResult } from "./editable-content";
 import { EgressIngress } from "./egress-ingress";
-import { makeHostOpHandle, substituteFakeOpHandles } from "./fake-browser";
 import { ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
 import {

@@ -7,6 +7,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
+import { createTestCertificates, hasOpenssl } from "../test/test-certs";
 import { type BunDialerOptions, createBunDialer, createBunListener } from "./bun";
 import { createExclaveSession, type ExclaveSession, type ExclaveSessionState } from "./exclave";
 import {
@@ -16,7 +17,6 @@ import {
   type HubOpsPort,
   type HubServer,
 } from "./hub";
-import { createTestCertificates, hasOpenssl } from "./test-certs";
 import type {
   Attest,
   Drain,

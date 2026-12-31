@@ -14,6 +14,7 @@ import {
   WireFrameReader,
   type WireMessage as WireFrameUnion,
 } from "@muzzle/wire";
+import { MemorySocket, MemorySocketPair } from "../test/test-socket";
 import type {
   AcceptedSocket,
   ExclaveId,
@@ -25,7 +26,6 @@ import type {
   HubServerOptions,
 } from "./hub";
 import { createHubServer } from "./hub";
-import { MemorySocket, MemorySocketPair } from "./test-socket";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,

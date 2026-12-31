@@ -14,7 +14,7 @@ import {
   WireFrameReader,
   type WireMessage as WireFrameUnion,
 } from "@muzzle/wire";
-import { MemorySocketPair } from "./test-socket";
+import { MemorySocketPair } from "../test/test-socket";
 import { createTunnel } from "./tunnel";
 import type { Op, SocketHooks, TunnelHandle, WireMessage } from "./types";
 import {

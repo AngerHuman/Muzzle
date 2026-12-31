@@ -5,9 +5,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createTestCertificates, hasOpenssl, type TestCertificates } from "../test/test-certs";
 import { createBunDialer, createBunListener } from "./bun";
 import { ExclavePinError } from "./exclave";
-import { createTestCertificates, hasOpenssl, type TestCertificates } from "./test-certs";
 import type { ByteSocket, SocketHooks } from "./types";
 
 const encoder = new TextEncoder();
