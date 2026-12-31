@@ -30,6 +30,7 @@ import {
   Matches,
   Max,
   Min,
+  OmitWhen,
   Type,
   ValidateNested,
   type ValidationIssue,
@@ -74,6 +75,10 @@ import type {
  * field must come back as a string, nothing else may ride along, and the Hub's
  * `sensitiveFields` list must be present — a Hub that omits the metadata is a
  * malformed answer, never a silent "redact nothing" (or "redact everything").
+ *
+ * AGENTS.md documented exception: the accepted field set is data (derived
+ * from the requested env mappings), so this dynamic schema-driven check stays
+ * handwritten instead of a fixed-field DTO.
  */
 export function readInjectResult(
   result: Record<string, unknown>,
@@ -287,6 +292,10 @@ class BrowserNavigateResultDto extends Validator {
   @IsOptional()
   screenshotOmitted?: BrowserScreenshotOmittedReason;
 
+  // `false` never rides into the public result (the dedup marker is only
+  // meaningful when true): @OmitWhen drops it after the boolean check,
+  // never an error.
+  @OmitWhen((value) => value === false)
   @IsBoolean()
   @IsOptional()
   screenshotUnchanged?: boolean;
@@ -301,52 +310,13 @@ class BrowserNavigateResultDto extends Validator {
 }
 
 export function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
-  const parsed = BrowserNavigateResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("navigate", parsed.issues);
-  return navigateShapeResult(parsed.value);
-}
-
-/**
- * Map a validated navigate-shape result (navigate AND 0.9.19 reload share
- * the BrowserNavigateResultDto shape) field-by-field into the public result
- * — nothing beyond the validated shape rides into the MCP tool result.
- */
-function navigateShapeResult(value: {
-  url: string;
-  title: string;
-  challenge?: BrowserChallengeState;
-  httpStatus?: number;
-  snapshot?: string;
-  snapshotOmitted?: string;
-  screenshot?: BrowserInlineScreenshot;
-  screenshotOmitted?: BrowserScreenshotOmittedReason;
-  screenshotUnchanged?: boolean;
-  download?: DownloadArtifactDescriptor;
-}): BrowserNavigateResult {
-  const {
-    url,
-    title,
-    challenge,
-    httpStatus,
-    snapshot,
-    snapshotOmitted,
-    screenshot,
-    screenshotOmitted,
-    screenshotUnchanged,
-    download,
-  } = value;
-  return {
-    url,
-    title,
-    ...(challenge !== undefined ? { challenge } : {}),
-    ...(httpStatus !== undefined ? { httpStatus } : {}),
-    ...(snapshot !== undefined ? { snapshot } : {}),
-    ...(snapshotOmitted !== undefined ? { snapshotOmitted } : {}),
-    ...(screenshot !== undefined ? { screenshot } : {}),
-    ...(screenshotOmitted !== undefined ? { screenshotOmitted } : {}),
-    ...(screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-    ...(download !== undefined ? { download } : {}),
-  };
+  // runPlan already answers a fresh object holding only the defined,
+  // validated fields (unknown keys stripped, `screenshotUnchanged: false`
+  // dropped by @OmitWhen) — nothing beyond the validated shape rides into
+  // the MCP tool result.
+  return BrowserNavigateResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("navigate", issues),
+  );
 }
 
 /**
@@ -357,9 +327,9 @@ function navigateShapeResult(value: {
  * error differs ("browser.reload", not "browser.navigate").
  */
 export function readBrowserReloadResult(result: Record<string, unknown>): BrowserNavigateResult {
-  const parsed = BrowserNavigateResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("reload", parsed.issues);
-  return navigateShapeResult(parsed.value);
+  return BrowserNavigateResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("reload", issues),
+  );
 }
 
 class BrowserSnapshotResultDto extends Validator {
@@ -374,13 +344,9 @@ class BrowserSnapshotResultDto extends Validator {
 }
 
 export function readBrowserSnapshotResult(result: Record<string, unknown>): BrowserSnapshotResult {
-  const parsed = BrowserSnapshotResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("snapshot", parsed.issues);
-  const { snapshot, challenge } = parsed.value;
-  return {
-    snapshot,
-    ...(challenge !== undefined ? { challenge } : {}),
-  };
+  return BrowserSnapshotResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("snapshot", issues),
+  );
 }
 
 /** One executed item of a batched act result (SpeedUp Phase 2). */
@@ -453,6 +419,8 @@ class BrowserActResultDto extends Validator {
   @IsOptional()
   screenshotOmitted?: BrowserScreenshotOmittedReason;
 
+  // `false` never rides into the public result (same contract as navigate).
+  @OmitWhen((value) => value === false)
   @IsBoolean()
   @IsOptional()
   screenshotUnchanged?: boolean;
@@ -465,35 +433,12 @@ class BrowserActResultDto extends Validator {
 }
 
 export function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
-  const parsed = BrowserActResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("act", parsed.issues);
-  const {
-    ok,
-    url,
-    title,
-    urlChanged,
-    actions,
-    stoppedReason,
-    snapshot,
-    snapshotOmitted,
-    screenshot,
-    screenshotOmitted,
-    screenshotUnchanged,
-    download,
-  } = parsed.value;
-  const out: BrowserActResult = { ok };
-  if (url !== undefined) out.url = url;
-  if (title !== undefined) out.title = title;
-  if (urlChanged !== undefined) out.urlChanged = urlChanged;
-  if (actions !== undefined) out.actions = actions;
-  if (stoppedReason !== undefined) out.stoppedReason = stoppedReason;
-  if (snapshot !== undefined) out.snapshot = snapshot;
-  if (snapshotOmitted !== undefined) out.snapshotOmitted = snapshotOmitted;
-  if (screenshot !== undefined) out.screenshot = screenshot;
-  if (screenshotOmitted !== undefined) out.screenshotOmitted = screenshotOmitted;
-  if (screenshotUnchanged === true) out.screenshotUnchanged = true;
-  if (download !== undefined) out.download = download;
-  return out;
+  // Direct validated value: runPlan strips absent/unknown fields and
+  // @OmitWhen drops `screenshotUnchanged: false` (same contract as the
+  // handwritten rebuild this replaces).
+  return BrowserActResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("act", issues),
+  );
 }
 
 /**
@@ -510,9 +455,9 @@ class BrowserDownloadsResultDto extends Validator {
 export function readBrowserDownloadsResult(
   result: Record<string, unknown>,
 ): DownloadArtifactDescriptor[] {
-  const parsed = BrowserDownloadsResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("downloads", parsed.issues);
-  return parsed.value.downloads;
+  return BrowserDownloadsResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("downloads", issues),
+  ).downloads;
 }
 
 class BrowserFillSecretResultDto extends Validator {
@@ -531,6 +476,24 @@ class BrowserFillSecretResultDto extends Validator {
   challenge?: BrowserChallengeState;
 }
 
+/**
+ * The approval-gated waiting_human branch of the fill answer (0.10.0 PR 3):
+ * metadata only, never a value. `isWaitingHumanResult` discriminates the
+ * union (handwritten, like the screenshot answer's); the branch payload is
+ * DTO-validated because the guard's narrowing over-promises `expiresAt`/
+ * `summary` — the DTO check is load-bearing, not a restatement.
+ */
+class BrowserFillWaitingHumanDto extends Validator {
+  @IsString()
+  operationId: string;
+
+  @IsString()
+  expiresAt: string;
+
+  @IsString()
+  summary: string;
+}
+
 export function readBrowserFillSecretResult(
   result: Record<string, unknown>,
 ): BrowserFillSecretResult {
@@ -538,29 +501,18 @@ export function readBrowserFillSecretResult(
   // secret.browser operation; the fill executes at operations.claim. The
   // branch carries metadata only, never a value.
   if (isWaitingHumanResult(result)) {
-    if (typeof result.expiresAt !== "string" || typeof result.summary !== "string") {
-      throw new Error("muzzle: browser.fill_secret returned a malformed result");
-    }
-    return {
-      status: "waiting_human",
-      operationId: result.operationId,
-      expiresAt: result.expiresAt,
-      summary: result.summary,
-    };
+    const waiting = BrowserFillWaitingHumanDto.validateOrThrow(
+      result,
+      () => new Error("muzzle: browser.fill_secret returned a malformed result"),
+    );
+    return { status: "waiting_human", ...waiting };
   }
-  const parsed = BrowserFillSecretResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("fill_secret", parsed.issues);
-  const { filled, status, challenge } = parsed.value;
-  // The sync branch, built as its own object so the union member's optional
-  // fields stay assignable.
-  const out: {
-    filled: string[];
-    status?: BrowserFillStatus;
-    challenge?: BrowserChallengeState;
-  } = { filled: [...new Set<string>(filled)] };
-  if (status !== undefined) out.status = status;
-  if (challenge !== undefined) out.challenge = challenge;
-  return out;
+  const parsed = BrowserFillSecretResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("fill_secret", issues),
+  );
+  // `filled` is deduplicated — the one post-validation transform that is
+  // not plain undefined-stripping.
+  return { ...parsed, filled: [...new Set<string>(parsed.filled)] };
 }
 
 interface ParsedScreenshotResult {
@@ -633,14 +585,9 @@ class BrowserCloseResultDto extends Validator {
 }
 
 export function readBrowserCloseResult(result: Record<string, unknown>): BrowserCloseResult {
-  const parsed = BrowserCloseResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("close", parsed.issues);
-  const { ok, recording, profileSaved } = parsed.value;
-  return {
-    ok,
-    ...(recording !== undefined ? { recording } : {}),
-    ...(profileSaved !== undefined ? { profileSaved } : {}),
-  };
+  return BrowserCloseResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("close", issues),
+  );
 }
 
 /**
@@ -674,18 +621,11 @@ class BrowserProfilesListResultDto extends Validator {
 export function readBrowserProfilesListResult(
   result: Record<string, unknown>,
 ): BrowserProfilesListResult {
-  const parsed = BrowserProfilesListResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("profiles.list", parsed.issues);
-  // Rebuild each summary field-by-field: nothing beyond the validated shape
-  // rides into the MCP tool result.
-  return {
-    profiles: parsed.value.profiles.map((profile) => ({
-      name: profile.name,
-      lastUsedAt: profile.lastUsedAt,
-      expiresAt: profile.expiresAt,
-      inUse: profile.inUse,
-    })),
-  };
+  // The nested summaries are already fresh, field-stripped objects from
+  // IsArrayOf validation — the field-by-field rebuild was redundant.
+  return BrowserProfilesListResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("profiles.list", issues),
+  );
 }
 
 /** The `browser.profile.delete` answer: `{ ok: true }`. */
@@ -695,7 +635,7 @@ class BrowserProfileDeleteResultDto extends Validator {
 }
 
 export function readBrowserProfileDeleteResult(result: Record<string, unknown>): { ok: boolean } {
-  const parsed = BrowserProfileDeleteResultDto.validate(result);
-  if (!parsed.ok) throw malformedBrowserResult("profile.delete", parsed.issues);
-  return { ok: parsed.value.ok };
+  return BrowserProfileDeleteResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("profile.delete", issues),
+  );
 }

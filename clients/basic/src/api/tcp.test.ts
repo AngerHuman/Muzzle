@@ -2638,6 +2638,50 @@ describe("browser op result DTO guards (malformed vs version-skew)", () => {
     );
     await expect(inUse).rejects.toThrow("muzzle: profile_in_use");
   });
+
+  test("screenshotUnchanged: false is omitted from navigate/reload/act results", async () => {
+    const { session, api } = apiWithOps(["browser.navigate", "browser.reload", "browser.act"]);
+    // false is the dedup marker's off state — only `true` rides into the
+    // public result; a non-boolean still fails closed.
+    const navigated = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: "https://x.test/", title: "T", screenshotUnchanged: false });
+    await expect(navigated).resolves.toEqual({ url: "https://x.test/", title: "T" });
+
+    const reloaded = api.browserReload("sess-1");
+    answerResult(session, { url: "https://x.test/", title: "T", screenshotUnchanged: false });
+    await expect(reloaded).resolves.toEqual({ url: "https://x.test/", title: "T" });
+
+    const acted = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: true, screenshotUnchanged: false });
+    await expect(acted).resolves.toEqual({ ok: true });
+
+    const bad = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: "https://x.test/", title: "T", screenshotUnchanged: "yes" });
+    await expect(bad).rejects.toThrow("muzzle: browser.navigate returned a malformed result");
+  });
+
+  test("multi-invalid results keep the leading-field error precedence", async () => {
+    const { session, api } = apiWithOps(["browser.navigate", "browser.act"]);
+    // url/ok are declared BEFORE the tail capture fields; with abortEarly the
+    // first field's issue wins, so a bad leading field masks a bad download
+    // descriptor — the generic op wording, not the descriptor wording.
+    const badNavigate = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: 42, title: "T", download: {} });
+    await expect(badNavigate).rejects.toThrow(
+      "muzzle: browser.navigate returned a malformed result",
+    );
+
+    const badAct = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: "yes", download: {} });
+    await expect(badAct).rejects.toThrow("muzzle: browser.act returned a malformed result");
+
+    // Well-formed leading fields let the descriptor wording through.
+    const badDownload = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: "https://x.test/", title: "T", download: {} });
+    await expect(badDownload).rejects.toThrow(
+      "muzzle: browser.navigate returned a malformed download descriptor",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 import { planFor, runPlan } from "./compiler";
-import type { CompileOptions, ValidationResult } from "./types";
+import type { CompileOptions, ValidationIssue, ValidationResult } from "./types";
 
 /**
  * Strict validate options for policy-bearing DTOs: unknown keys are rejected,
@@ -50,6 +50,25 @@ export abstract class Validator {
   ): ValidationResult<Partial<T>> {
     // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass plan caching and validateOptions
     return runPlan(planFor(this), input, { ...this.validateOptions, partial: true });
+  }
+
+  /**
+   * validate + throw in one call: returns the parsed value when the input is
+   * valid, otherwise throws `toError(issues)` — the caller's feature-specific
+   * error mapping (e.g. an op's "malformed result" wording driven by the
+   * first issue's path). Same `this` caveat as `validate()`: call it as
+   * `Dto.validateOrThrow(...)` on the DTO class, never through an unbound
+   * static reference.
+   */
+  static validateOrThrow<T>(
+    this: (new () => T) & typeof Validator,
+    input: unknown,
+    toError: (issues: readonly ValidationIssue[]) => Error,
+  ): T {
+    // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass plan caching and validateOptions
+    const parsed = this.validate<T>(input);
+    if (parsed.ok) return parsed.value;
+    throw toError(parsed.issues);
   }
 }
 
