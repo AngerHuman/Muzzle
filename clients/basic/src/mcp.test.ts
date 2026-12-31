@@ -754,6 +754,12 @@ describe("conversation state across an activation", () => {
     expect(resultOf(response)).toMatchObject({ resultType: "complete" });
   });
 
+  test("a partial inherited state keeps the fields that are present", () => {
+    expect(decodeMcpState('{"era":"legacy"}')).toEqual({ era: "legacy" });
+    expect(decodeMcpState('{"initialized":true}')).toEqual({ legacyInitialized: true });
+    expect(decodeMcpState("{}")).toEqual({});
+  });
+
   test("a malformed inherited state is ignored, not fatal", () => {
     expect(decodeMcpState(undefined)).toBeUndefined();
     expect(decodeMcpState("")).toBeUndefined();

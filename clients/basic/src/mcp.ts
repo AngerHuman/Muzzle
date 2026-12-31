@@ -74,12 +74,12 @@ export const MCP_STATE_ENV = "MUZZLE_MCP_STATE";
  * value must fall back to a fresh conversation, never crash the server.
  */
 class McpStateDto extends Validator {
-  @IsOptional()
   @IsIn(["unknown", "legacy", "modern"])
+  @IsOptional()
   era?: "unknown" | "legacy" | "modern";
 
-  @IsOptional()
   @IsBoolean()
+  @IsOptional()
   initialized?: boolean;
 }
 
