@@ -407,18 +407,95 @@ function makeManager(overrides: {
   });
 }
 
+type ManagerOverrides = Parameters<typeof makeManager>[0];
+
+/**
+ * [PROPOSED, counted in budget] CR16-10: the lifecycle prelude repeated across
+ * the pool/CONNECT tests — makeManager + start() + waitReady resolving true.
+ * The grant defaults to the shared ctx.grant with the given session id and
+ * `overrides` wins; the manager is returned so tests keep direct access to
+ * readyCount/isStopped and the stop reason. Tests with a different waitReady
+ * outcome or a hand-built grant keep their handwritten setup.
+ */
+async function readyManager(
+  sessionId: string,
+  overrides: ManagerOverrides = {},
+): Promise<EgressManager> {
+  const manager = makeManager({
+    ...overrides,
+    grant: overrides.grant ?? { ...ctx.grant, sessionId },
+  });
+  manager.start();
+  expect(await manager.waitReady(5_000)).toBe(true);
+  return manager;
+}
+
+/**
+ * [PROPOSED, counted in budget] CR16-10: the fatal phase-1 rejection shape
+ * shared by the 401/410 tests — handler installed and restored, waitReady
+ * false, isStopped true, onStop fired exactly once with the mapped reason.
+ * Each test keeps its own declaration and parameters.
+ */
+async function expectFatalPhase1(
+  status: number,
+  code: string,
+  sessionId: string,
+  reason: string,
+): Promise<void> {
+  ctx.ingress.phase1Handler = () => ({ status, code });
+  try {
+    const stops: string[] = [];
+    const manager = makeManager({
+      grant: { ...ctx.grant, sessionId },
+      onStop: (r) => stops.push(r),
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(false);
+    expect(manager.isStopped).toBe(true);
+    expect(stops).toEqual([reason]);
+  } finally {
+    ctx.ingress.phase1Handler = null;
+  }
+}
+
+/**
+ * [PROPOSED, counted in budget] CR16-10: the pin-acceptance shape shared by
+ * the current/next-pin rotation tests — a manager whose grant carries the
+ * given pin list starts, becomes ready and keeps running.
+ */
+async function acceptsPin(sessionId: string, ingressSpkiPins: string[]): Promise<void> {
+  const manager = makeManager({ grant: { ...ctx.grant, sessionId, ingressSpkiPins } });
+  manager.start();
+  expect(await manager.waitReady(5_000)).toBe(true);
+  expect(manager.isStopped).toBe(false);
+  manager.stop("test done");
+}
+
+/** [PROPOSED, counted in budget] CR16-10: the session's phase-1 requests. */
+function phase1For(sessionId: string): Phase1Request[] {
+  return ctx.ingress.phase1Requests.filter(
+    (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
+  );
+}
+
+/** [PROPOSED, counted in budget] CR16-10: the session's parked READY conns. */
+function parkedCount(sessionId: string): number {
+  return ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length;
+}
+
+/** [PROPOSED, counted in budget] CR16-10: claim a parked conn for the echo target. */
+function claimTarget(sessionId: string) {
+  return ctx.ingress.claimConnect(sessionId, `example.com:${ctx.targetPort}`);
+}
+
 describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
   test("fills the pool to poolSize; waitReady resolves true on the first 101", async () => {
     const sessionId = "bs_fill";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
     expect(manager.isReady).toBe(true);
     // The fake ingress saw well-formed phase-1 POST upgrades with the grant headers.
-    const reqs = ctx.ingress.phase1Requests.filter(
-      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
-    );
+    const reqs = phase1For(sessionId);
     expect(reqs.length).toBeGreaterThanOrEqual(2);
     for (const req of reqs) {
       expect(req.method).toBe("POST");
@@ -475,67 +552,21 @@ describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
   test("accepts the presented cert pin as the first entry (current pin)", async () => {
     const currentPin = ctx.grant.ingressSpkiPins[0];
     if (currentPin === undefined) throw new Error("test grant must carry a pin");
-    const manager = makeManager({
-      grant: {
-        ...ctx.grant,
-        sessionId: "bs_pin_current",
-        ingressSpkiPins: [currentPin, ctx.otherPin],
-      },
-    });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
-    expect(manager.isStopped).toBe(false);
-    manager.stop("test done");
+    await acceptsPin("bs_pin_current", [currentPin, ctx.otherPin]);
   });
 
   test("accepts the presented cert pin as a later entry (next pin during rotation)", async () => {
     const currentPin = ctx.grant.ingressSpkiPins[0];
     if (currentPin === undefined) throw new Error("test grant must carry a pin");
-    const manager = makeManager({
-      grant: {
-        ...ctx.grant,
-        sessionId: "bs_pin_next",
-        ingressSpkiPins: [ctx.otherPin, currentPin],
-      },
-    });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
-    expect(manager.isStopped).toBe(false);
-    manager.stop("test done");
+    await acceptsPin("bs_pin_next", [ctx.otherPin, currentPin]);
   });
 
   test("a 401 auth phase-1 rejection is fatal: stop with onStop reason ready_auth", async () => {
-    ctx.ingress.phase1Handler = () => ({ status: 401, code: "auth" });
-    try {
-      const stops: string[] = [];
-      const manager = makeManager({
-        grant: { ...ctx.grant, sessionId: "bs_auth" },
-        onStop: (reason) => stops.push(reason),
-      });
-      manager.start();
-      expect(await manager.waitReady(5_000)).toBe(false);
-      expect(manager.isStopped).toBe(true);
-      expect(stops).toEqual(["ready_auth"]);
-    } finally {
-      ctx.ingress.phase1Handler = null;
-    }
+    await expectFatalPhase1(401, "auth", "bs_auth", "ready_auth");
   });
 
   test("other phase-1 error codes remain fatal (410 revoked)", async () => {
-    ctx.ingress.phase1Handler = () => ({ status: 410, code: "revoked" });
-    try {
-      const stops: string[] = [];
-      const manager = makeManager({
-        grant: { ...ctx.grant, sessionId: "bs_fatal" },
-        onStop: (reason) => stops.push(reason),
-      });
-      manager.start();
-      expect(await manager.waitReady(5_000)).toBe(false);
-      expect(manager.isStopped).toBe(true);
-      expect(stops).toEqual(["ready_revoked"]);
-    } finally {
-      ctx.ingress.phase1Handler = null;
-    }
+    await expectFatalPhase1(410, "revoked", "bs_fatal", "ready_revoked");
   });
 
   test("429 pool_full is nonfatal: backoff refill recovers when the ingress accepts again", async () => {
@@ -565,9 +596,7 @@ describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
 
   test("refills the pool after a connection drop (backoff-bounded)", async () => {
     const sessionId = "bs_refill";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
     // Drop one ingress-side parked connection; the manager must re-dial.
     const victim = ctx.ingress.parked.find((p) => p.sessionId === sessionId);
@@ -602,29 +631,17 @@ describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
     // torn down (the ingress observes the closes) and the stopped manager
     // dials nothing further.
     const sessionId = "bs_stop_cleanup";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
-    await waitFor(
-      () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length === 2,
-      5_000,
-      "parked pool fill",
-    );
+    await waitFor(() => parkedCount(sessionId) === 2, 5_000, "parked pool fill");
 
     manager.stop("session terminal");
     expect(manager.isStopped).toBe(true);
     expect(manager.readyCount).toBe(0);
     // The ingress side observes both parked sockets close.
-    await waitFor(
-      () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length === 0,
-      5_000,
-      "parked pool teardown",
-    );
+    await waitFor(() => parkedCount(sessionId) === 0, 5_000, "parked pool teardown");
     // No refill after stop: the phase-1 request count for the session stays put.
-    const phase1ForSession = (): number =>
-      ctx.ingress.phase1Requests.filter((r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId)
-        .length;
+    const phase1ForSession = (): number => phase1For(sessionId).length;
     const requestsAfterStop = phase1ForSession();
     await new Promise((r) => setTimeout(r, 500));
     expect(phase1ForSession()).toBe(requestsAfterStop);
@@ -634,15 +651,10 @@ describe.skipIf(!hasOpenssl)("EgressManager pool (HTTP wire)", () => {
 describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
   test("serves CONNECT through the policy dialer and pipes raw bytes end-to-end", async () => {
     const sessionId = "bs_connect";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
 
-    const { status, sock } = await ctx.ingress.claimConnect(
-      sessionId,
-      `example.com:${ctx.targetPort}`,
-    );
+    const { status, sock } = await claimTarget(sessionId);
     expect(status).toBe(200);
     // Raw pipe: fake ingress -> manager -> policy dialer -> echo target -> back.
     const payload = "ping-through-tunnel";
@@ -655,9 +667,7 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
 
   test("denies a CONNECT to a disallowed port with 403 policy_denied", async () => {
     const sessionId = "bs_deny";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
 
     // Port 1 is not in the grant's allowedPorts: the check-only gate denies
@@ -688,10 +698,7 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
     expect(await manager.waitReady(5_000)).toBe(true);
     await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
 
-    const { status, code, sock } = await ctx.ingress.claimConnect(
-      sessionId,
-      `example.com:${ctx.targetPort}`,
-    );
+    const { status, code, sock } = await claimTarget(sessionId);
     expect(status).toBe(403);
     expect(code).toBe("policy_denied");
     sock.destroy();
@@ -700,9 +707,7 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
 
   test("answers a malformed CONNECT authority with 400 bad_authority", async () => {
     const sessionId = "bs_badauth";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId, { poolSize: 1 });
     await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
 
     const { status, code, line, sock } = await ctx.ingress.claimConnect(sessionId, "no-port-here");
@@ -745,12 +750,7 @@ describe.skipIf(!hasOpenssl)("EgressManager CONNECT serving (phase 2)", () => {
   test("revoke propagates: dropped conns re-READY into 410 revoked and stop", async () => {
     const sessionId = "bs_revoke";
     const stops: string[] = [];
-    const manager = makeManager({
-      grant: { ...ctx.grant, sessionId },
-      onStop: (reason) => stops.push(reason),
-    });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId, { onStop: (reason) => stops.push(reason) });
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
 
     // Hub closed the session: the navigator kills the pool and rejects
@@ -786,13 +786,9 @@ describe.skipIf(!hasOpenssl)("EgressManager grant expiry (local fail-closed)", (
     expect(manager.readyCount).toBe(0);
     expect(await manager.waitReady(100)).toBe(false);
     // No reconnect storm after the expiry stop: no new phase-1 dials.
-    const dialsBefore = ctx.ingress.phase1Requests.filter(
-      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
-    ).length;
+    const dialsBefore = phase1For(sessionId).length;
     await new Promise((r) => setTimeout(r, 1_200));
-    const dialsAfter = ctx.ingress.phase1Requests.filter(
-      (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
-    ).length;
+    const dialsAfter = phase1For(sessionId).length;
     expect(dialsAfter).toBe(dialsBefore);
     // The expiry stop is idempotent with a later explicit stop().
     manager.stop("test done");
@@ -814,9 +810,7 @@ describe.skipIf(!hasOpenssl)("EgressManager grant expiry (local fail-closed)", (
     expect(stops).toEqual(["grant_expired"]);
     expect(await manager.waitReady(100)).toBe(false);
     await new Promise((r) => setTimeout(r, 300));
-    expect(
-      ctx.ingress.phase1Requests.filter((r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId),
-    ).toEqual([]);
+    expect(phase1For(sessionId)).toEqual([]);
     manager.stop("test done");
     expect(stops).toEqual(["grant_expired"]);
   });
@@ -835,10 +829,7 @@ describe.skipIf(!hasOpenssl)("EgressManager grant expiry (local fail-closed)", (
       // the local gate must refuse the new stream on its own, without
       // waiting for the navigator-side rejection.
       setSystemTime(grant.grantExpiresAt);
-      const { status, code, sock } = await ctx.ingress.claimConnect(
-        sessionId,
-        `example.com:${ctx.targetPort}`,
-      );
+      const { status, code, sock } = await claimTarget(sessionId);
       expect(status).toBe(403);
       expect(code).toBe("policy_denied");
       sock.destroy();
@@ -852,9 +843,7 @@ describe.skipIf(!hasOpenssl)("EgressManager grant expiry (local fail-closed)", (
 describe.skipIf(!hasOpenssl)("EgressManager phase-2 HTTP hardening", () => {
   test("a non-CONNECT request gets 405 + Connection: close and the socket closes", async () => {
     const sessionId = "bs_nonconnect";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId, { poolSize: 1 });
     await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
 
     const sock = ctx.ingress.takeParked(sessionId);
@@ -869,9 +858,7 @@ describe.skipIf(!hasOpenssl)("EgressManager phase-2 HTTP hardening", () => {
 
   test("an oversized phase-2 head (over the 8192-byte cap) is rejected with 431 and the socket closes", async () => {
     const sessionId = "bs_bighead";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId, { poolSize: 1 });
     await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
 
     const sock = ctx.ingress.takeParked(sessionId);
@@ -887,15 +874,10 @@ describe.skipIf(!hasOpenssl)("EgressManager phase-2 HTTP hardening", () => {
 
   test("a normal CONNECT still succeeds under the 8192-byte head cap (wire contract stable)", async () => {
     const sessionId = "bs_capconnect";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId }, poolSize: 1 });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId, { poolSize: 1 });
     await waitFor(() => manager.readyCount === 1, 5_000, "pool fill");
 
-    const { status, sock } = await ctx.ingress.claimConnect(
-      sessionId,
-      `example.com:${ctx.targetPort}`,
-    );
+    const { status, sock } = await claimTarget(sessionId);
     expect(status).toBe(200);
     sock.destroy();
     manager.stop("test done");
@@ -1260,7 +1242,7 @@ describe.skipIf(!hasOpenssl)("EgressManager pool registry transitions (behaviora
       ctx.ingress.silent = false;
       expect(await manager.waitReady(15_000)).toBe(true);
       await waitFor(() => manager.readyCount === 2, 5_000, "pool fill after pending loss");
-      const parkedFor = () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length;
+      const parkedFor = () => parkedCount(sessionId);
       await waitFor(() => parkedFor() === 2, 5_000, "parked pool fill");
       await new Promise((r) => setTimeout(r, 400));
       expect(manager.readyCount).toBe(2);
@@ -1273,11 +1255,9 @@ describe.skipIf(!hasOpenssl)("EgressManager pool registry transitions (behaviora
 
   test("ready -> lost: a dropped READY conn leaves the pool and the refill restores exactly poolSize", async () => {
     const sessionId = "bs_ready_lost";
-    const manager = makeManager({ grant: { ...ctx.grant, sessionId } });
-    manager.start();
-    expect(await manager.waitReady(5_000)).toBe(true);
+    const manager = await readyManager(sessionId);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
-    const parkedFor = () => ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length;
+    const parkedFor = () => parkedCount(sessionId);
     await waitFor(() => parkedFor() === 2, 5_000, "parked pool fill");
     // Drop one parked READY conn ingress-side; onLoss fires while available.
     const victim = ctx.ingress.parked.find((p) => p.sessionId === sessionId);
@@ -1312,10 +1292,7 @@ describe.skipIf(!hasOpenssl)("EgressManager pool registry transitions (behaviora
     manager.start();
     expect(await manager.waitReady(5_000)).toBe(true);
     await waitFor(() => manager.readyCount === 2, 5_000, "pool fill");
-    const { status, sock } = await ctx.ingress.claimConnect(
-      sessionId,
-      `example.com:${ctx.targetPort}`,
-    );
+    const { status, sock } = await claimTarget(sessionId);
     expect(status).toBe(200);
     // The claim moved the conn out of the available pool at CONNECT time;
     // the slow replacement dial keeps the count at 1 long enough to observe.
@@ -1366,9 +1343,7 @@ describe.skipIf(!hasOpenssl)("EgressManager pool registry transitions (behaviora
     // No refill after stop: no new dial starts and no phase-1 request is sent.
     await new Promise((r) => setTimeout(r, 400));
     expect(held.length).toBe(2);
-    expect(
-      ctx.ingress.phase1Requests.filter((r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId),
-    ).toEqual([]);
+    expect(phase1For(sessionId)).toEqual([]);
     manager.stop("again");
   }, 20_000);
 });
