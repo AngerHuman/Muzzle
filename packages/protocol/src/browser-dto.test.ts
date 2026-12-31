@@ -279,6 +279,8 @@ describe("browser_act fields (BrowserActFieldsDto / BrowserActInputDto)", () => 
     }
     // The Input DTO reports an absent from first when both endpoints are missing.
     expectInvalid(BrowserActInputDto, { action: "drag" }, { message: DRAG_FROM_MESSAGE });
+    // The action field itself is required (restored CR15-07 follow-up pin).
+    expectInvalid(BrowserActFieldsDto, {});
     // Steps hints at the bounds are accepted.
     expectValid(BrowserActFieldsDto, { action: "drag", from: refFrom, to: refTo, steps: 1 });
     expectValid(BrowserActFieldsDto, {
