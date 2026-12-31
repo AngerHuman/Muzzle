@@ -77,7 +77,7 @@ export function renderTemplate(template: string, subs: Record<string, string>): 
   for (const [placeholder, value] of Object.entries(subs)) {
     out = out.split(placeholder).join(value);
   }
-  const leftover = /@@[A-Z_]+@@/.exec(out);
+  const leftover = /@@[A-Z0-9_]+@@/.exec(out);
   if (leftover) {
     throw new Error(`unsubstituted placeholder ${leftover[0]} — add it to substitutions()`);
   }

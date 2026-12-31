@@ -515,10 +515,11 @@ export const DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT = 9444;
  * Default ProfileStore quotas — ONE owner for the values that
  * `navigator/src/profile-store.ts` (constructor defaults), `navigator/src/main.ts`
  * (env-var fallbacks) and `docker-compose.yml` (the `NAVIGATOR_*` env defaults)
- * used to mirror independently. `scripts/check-compose.ts` (rendered config)
- * and `scripts/deployment-defaults.test.ts` (compose/entrypoint text) pin the
- * deployment literals to this table. `stagingTtlMs` is milliseconds; the
- * compose env carries SECONDS (value / 1000).
+ * used to mirror independently. `scripts/generate-compose.ts` renders the
+ * compose defaults from this table (templates in `deploy/`;
+ * `bun run check:compose` fails when a checked-in file drifts), and
+ * `scripts/deployment-defaults.test.ts` pins the remaining shell/TS literals.
+ * `stagingTtlMs` is milliseconds; the compose env carries SECONDS (value / 1000).
  */
 export const DEFAULT_PROFILE_STORE_QUOTAS = {
   profileBytes: 512 * 1024 * 1024,

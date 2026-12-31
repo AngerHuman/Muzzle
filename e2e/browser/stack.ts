@@ -48,7 +48,8 @@ export const targetCertDir = path.join(stateDir, "target-certs");
 
 // F28: the e2e port overrides come from the shared constants in
 // @muzzle/protocol/vocabulary so the harness cannot drift from the compose
-// contract (scripts/check-compose.ts asserts the same values).
+// contract (scripts/generate-compose.ts renders the compose defaults from the
+// same constants; `bun run check:compose` fails when a checked-in file drifts).
 export const HUB_PORT = Number(process.env.MUZZLE_HTTP_PORT ?? E2E_API_PORT);
 export const HUB_TCP_PORT = Number(process.env.MUZZLE_TCP_PORT ?? E2E_EXCLAVE_TCP_PORT);
 export const HUB = `http://127.0.0.1:${HUB_PORT}`;

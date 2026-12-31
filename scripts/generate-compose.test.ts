@@ -63,6 +63,14 @@ describe("renderTemplate", () => {
       "unsubstituted placeholder",
     );
   });
+
+  test("throws on a digit-containing placeholder with no substitution", () => {
+    // The leftover scan must catch digits too, or a typo like @@API_PORT2@@
+    // would render through silently.
+    expect(() => renderTemplate("x @@API_PORT2@@ y", substitutions())).toThrow(
+      "unsubstituted placeholder @@API_PORT2@@",
+    );
+  });
 });
 
 describe("checked-in compose files match their templates", () => {
@@ -73,7 +81,7 @@ describe("checked-in compose files match their templates", () => {
     });
 
     test(`${output} renders without leftover placeholders`, () => {
-      expect(rendered).not.toMatch(/@@[A-Z_]+@@/);
+      expect(rendered).not.toMatch(/@@[A-Z0-9_]+@@/);
     });
   }
 });
