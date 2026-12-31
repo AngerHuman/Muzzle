@@ -1,0 +1,351 @@
+services:
+  muzzle:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    ports:
+      # Host ports are parameterized so a local dev Hub can keep @@API_PORT@@/@@TCP_PORT@@
+      # while the browser e2e suite uses @@E2E_API_PORT@@/@@E2E_TCP_PORT@@.
+      - "${MUZZLE_HTTP_PORT:-@@API_PORT@@}:@@API_PORT@@"
+      - "${MUZZLE_TCP_PORT:-@@TCP_PORT@@}:@@TCP_PORT@@"
+    environment:
+      API_PORT: "@@API_PORT@@"
+      # The server binds loopback by default (0.10.5); inside the container it
+      # must bind all interfaces for the published ports above to work.
+      MUZZLE_HTTP_HOST: "0.0.0.0"
+      MUZZLE_EXCLAVE_TCP_PORT: "@@TCP_PORT@@"
+      MUZZLE_DB_PATH: "/app/data/muzzle.db"
+      MUZZLE_ARTIFACT_DIR: "/app/data/artifacts"
+      MUZZLE_STATIC_DIR: "/app/web/dist"
+      # Required: without it the server generates a random password that is
+      # printed only on an interactive terminal — a container log never
+      # collects it. Set it in .env or the shell.
+      MUZZLE_WEB_PASSWORD: "${MUZZLE_WEB_PASSWORD:?set MUZZLE_WEB_PASSWORD (see README)}"
+      # Optional vault seed. Copy secrets.example.json to secrets.json first,
+      # then uncomment both lines below. Do not leave the mount active without
+      # the file: Docker would create a directory at that path.
+      # VAULT_SEED_FILE_PATH: "/app/secrets.json"
+      # --- Browser feature (disabled by default; see docs/design/navigator.md) ---
+      # A configured MUZZLE_NAVIGATOR_URL is itself the enable signal — there
+      # is no separate master switch. When enabling the browser profile, also set:
+      #   MUZZLE_NAVIGATOR_URL: "https://navigator:9300"   (P1-20: HTTPS required)
+      #   MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN}"
+      #   MUZZLE_NAVIGATOR_CA_CERT: "/run/navigator-tls/ca.crt"
+      #   MUZZLE_BROWSER_EGRESS_INGRESS_HOST: "navigator.example.com"
+      #     (the host EXCLAVES dial for the navigator egress ingress :@@INGRESS_PORT@@ —
+      #      must be resolvable by the exclave, not by the Hub)
+      #   MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/...,sha256/..."
+      #     (comma-separated list of accepted SPKI pins of the navigator
+      #      ingress TLS certificate — current + next during rotation;
+      #      compute each with
+      #      openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER |
+      #      openssl dgst -sha256 -binary | openssl base64)
+      # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod;
+      # refused at startup under NODE_ENV=production unless the explicit harness
+      # allowance MUZZLE_ALLOW_INSECURE_KNOBS=1 is set — see docs/design/navigator.md)
+      # Persistent browser profiles (Phase 1, optional): saved profiles are
+      # limited per exclave and expire after an idle TTL —
+      #   MUZZLE_BROWSER_MAX_PROFILES_PER_EXCLAVE: "10"   (default 10)
+      #   MUZZLE_BROWSER_PROFILE_TTL_DAYS: "30"           (default 30)
+    # 0.10.9 T25 container hardening (same model as the navigator below;
+    # scripts/generate-compose.ts renders these values in CI from the shared
+    # constants in @muzzle/protocol/vocabulary):
+    # - The image entrypoint starts as root ONLY to chown /app/data on
+    #   existing root-owned bind mounts, then setpriv-drops to the `bun`
+    #   user (uid 1000) with --clear-groups --no-new-privs; the server runs
+    #   with an empty capability set. cap_add below grants the root phase
+    #   exactly the three capabilities it needs on top of cap_drop: ALL.
+    cap_add:
+      - CHOWN # entrypoint root phase: fix up /app/data ownership (migration)
+      - SETUID # entrypoint root phase: setpriv drop to the bun user
+      - SETGID # entrypoint root phase: setpriv drop to the bun group
+    cap_drop:
+      - ALL # everything else is dropped for the container root phase
+    security_opt:
+      - no-new-privileges:true # no setuid/file-capability privilege gain, anywhere
+    read_only: true # rootfs read-only; writable paths are the bind mount + tmpfs below
+    # Resource limits, parameterized like the navigator's. The Hub is a Bun
+    # server, far lighter than the browser; the defaults are sized from the
+    # heaviest Hub workload — concurrent exclave artifact builds (BuildQueue
+    # limit 2; one cross-target `bun build --compile` peaks around 350 MB
+    # RSS) plus the server baseline — with headroom (see HUB_MEM_LIMIT_BYTES
+    # / HUB_PIDS_LIMIT in @muzzle/protocol/vocabulary):
+    # - mem_limit (default @@HUB_MEM_LIMIT@@): bounds the Hub's memory; a runaway build
+    #   cannot exhaust the host. Override with MUZZLE_HUB_MEM_LIMIT.
+    # - memswap_limit (same value as mem_limit): caps container swap at the
+    #   memory limit, so a heavy spike OOM-kills the Hub cleanly instead of
+    #   thrashing the host disk through swap.
+    # - pids_limit (default @@HUB_PIDS_LIMIT@@): bounds process count (server + build +
+    #   provider subprocesses; fork-bomb guard). Override with
+    #   MUZZLE_HUB_PIDS_LIMIT.
+    mem_limit: "${MUZZLE_HUB_MEM_LIMIT:-@@HUB_MEM_LIMIT@@}"
+    memswap_limit: "${MUZZLE_HUB_MEM_LIMIT:-@@HUB_MEM_LIMIT@@}"
+    pids_limit: "${MUZZLE_HUB_PIDS_LIMIT:-@@HUB_PIDS_LIMIT@@}"
+    volumes:
+      - ./data:/app/data
+      # - ./secrets.json:/app/secrets.json:ro
+      # P1-20: CA cert for verifying the navigator's HTTPS control channel.
+      # Mount the same directory as the navigator's TLS certs.
+      # - ${MUZZLE_NAVIGATOR_TLS_DIR:?set MUZZLE_NAVIGATOR_TLS_DIR}:/run/navigator-tls:ro
+    # Writable runtime paths via tmpfs (container-local, lost on restart;
+    # required because the rootfs is read-only):
+    # - /tmp: temp files of the server, the exclave build subprocess and
+    #   provider CLIs — world-writable (1777), owned by the runtime uid.
+    # - /home/bun: the runtime user's HOME (the image sets HOME=/home/bun) —
+    #   provider CLIs (e.g. the Vaultwarden CLI) write their config/state
+    #   here. The persistent cross-target bun compile cache does NOT live
+    #   here: the image points BUN_INSTALL_CACHE_DIR at /app/data/.bun-cache
+    #   (inside the ./data bind mount) so it survives restarts.
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=1777,size=256m
+      - /home/bun:uid=1000,gid=1000,mode=0700,size=64m
+    networks:
+      default:
+      # Hub side of the internal navigator network (see navigator below).
+      navigator_net:
+        ipv4_address: "${MUZZLE_NAVIGATOR_HUB_IP:-172.28.0.10}"
+
+  # Optional navigator (ticket
+  # bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm): the Camoucat
+  # browser behind a per-session loopback CONNECT proxy, controlled by the Hub
+  # over a narrow authenticated control API and reached by the agent only
+  # through the browser.* ops. Starts ONLY with the "browser" profile AND the
+  # Hub-side MUZZLE_BROWSER_* configuration (see docs/design/navigator.md) — a
+  # plain `docker compose up` never starts it and the browser feature stays
+  # disabled.
+  #
+  # Network shape (per-stream TLS egress):
+  # - navigator_net (internal): Hub -> navigator control API :9300 only.
+  # - egress_net: the dedicated ingress the EXCLAVE hosts dial OUT to
+  #   (TLS :@@INGRESS_PORT@@, one connection per browser stream, READY pool). Published
+  #   on the host so real exclave hosts can reach it; TLS is NOT terminated
+  #   at any proxy so the SPKI pin in the grant holds.
+  # - The navigator initiates NO outbound connections: the entrypoint
+  #   default-drops OUTPUT (fail-closed) except loopback and replies on the
+  #   two inbound service ports, and rejects all UDP.
+  navigator:
+    build:
+      context: .
+      dockerfile: navigator/Dockerfile
+    profiles: ["browser"]
+    ports:
+      # The dedicated egress ingress: exclave hosts dial OUT to this port
+      # (TLS, L4 passthrough — never terminate TLS at a load balancer or the
+      # SPKI pin in the grant breaks). Parameterized so a local dev setup can
+      # move it.
+      - "${MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT:-@@INGRESS_PORT@@}:@@INGRESS_PORT@@"
+    environment:
+      # Shared secret for the Hub<->navigator control channel. NO default:
+      # the navigator refuses to start with an empty token (fail-closed).
+      # Set MUZZLE_NAVIGATOR_TOKEN in .env or the shell — production MUST set
+      # a real secret. Must match the Hub's MUZZLE_NAVIGATOR_TOKEN.
+      NAVIGATOR_CONTROL_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-}"
+      NAVIGATOR_PORT: "9300"
+      # Egress ingress (:@@INGRESS_PORT@@): the dedicated TLS listener the exclave dials
+      # out to. TLS key/cert default to the control-channel identity; set
+      # NAVIGATOR_EGRESS_TLS_KEY/CERT for a separate identity (the Hub's
+      # MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS list must contain the pin of
+      # whichever cert is served here — include current + next during
+      # rotation).
+      NAVIGATOR_EGRESS_INGRESS_PORT: "@@INGRESS_PORT@@"
+      NAVIGATOR_EGRESS_INGRESS_HOST: "0.0.0.0"
+      # R4 control-channel isolation: the control API binds ONLY this address
+      # (the navigator's static navigator_net IP) — egress_net peers have no
+      # listener to reach. The entrypoint additionally firewalls the control
+      # port on INPUT to this subnet and destination-scopes its reply rule.
+      NAVIGATOR_CONTROL_HOST: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
+      NAVIGATOR_CONTROL_SOURCE_CIDR: "${MUZZLE_NAVIGATOR_NET_SUBNET:-172.28.0.0/24}"
+      # P1-20: TLS for the Hub<->navigator control channel (carries secrets).
+      # The navigator REFUSES to start without both key+cert unless
+      # NAVIGATOR_ALLOW_INSECURE_HTTP=1 is set (dev-only). Production MUST
+      # provision certs — see docs/design/navigator.md.
+      # Operator: set MUZZLE_NAVIGATOR_TLS_DIR to a directory containing
+      # navigator.key and navigator.crt (PEM), plus ca.crt for the Hub.
+      NAVIGATOR_TLS_KEY: "/run/navigator-tls/navigator.key"
+      NAVIGATOR_TLS_CERT: "/run/navigator-tls/navigator.crt"
+      # Dev-only escape hatch — NEVER set in production. The image sets
+      # NODE_ENV=production, so the shared insecure-knob gate REFUSES this at
+      # startup unless the explicit harness allowance
+      # MUZZLE_ALLOW_INSECURE_KNOBS=1 is also set (e2e/test overlays only):
+      # NAVIGATOR_ALLOW_INSECURE_HTTP: "${MUZZLE_NAVIGATOR_ALLOW_INSECURE_HTTP:-0}"
+      # fpgen fingerprint model, pre-provisioned on the host (the navigator has
+      # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.
+      CAMOUCAT_FPGEN_DATA: "/models/fpgen"
+      # Phase 1 persistent browser profiles: the dedicated profile volume
+      # (named volume navigator-profiles below). Saved profiles contain
+      # cookies/session tokens in PLAINTEXT — encrypt the host disk and its
+      # backups. Unset this to disable profile opens (they fail closed with
+      # profile_storage_disabled).
+      NAVIGATOR_PROFILES_DIR: "/var/lib/navigator/profiles"
+      # 0.10.9 (T31) profile quotas, enforced by the navigator's ProfileStore
+      # at commit time (fail-closed, never silently truncated; see
+      # docs/design/navigator.md). Defaults below match the store defaults;
+      # "0" disables the respective cap. A malformed value reads as the
+      # default — it never disables a quota.
+      #   per-profile byte / inode caps (default @@PROFILE_QUOTA_MIB@@ MiB / @@PROFILE_QUOTA_INODES@@ entries):
+      NAVIGATOR_PROFILE_QUOTA_BYTES: "${MUZZLE_NAVIGATOR_PROFILE_QUOTA_BYTES:-@@PROFILE_QUOTA_BYTES@@}"
+      NAVIGATOR_PROFILE_QUOTA_INODES: "${MUZZLE_NAVIGATOR_PROFILE_QUOTA_INODES:-@@PROFILE_QUOTA_INODES@@}"
+      #   store-wide byte / inode caps (default @@STORE_QUOTA_GIB@@ GiB / @@STORE_QUOTA_INODES@@ entries):
+      NAVIGATOR_PROFILES_QUOTA_BYTES: "${MUZZLE_NAVIGATOR_PROFILES_QUOTA_BYTES:-@@STORE_QUOTA_BYTES@@}"
+      NAVIGATOR_PROFILES_QUOTA_INODES: "${MUZZLE_NAVIGATOR_PROFILES_QUOTA_INODES:-@@STORE_QUOTA_INODES@@}"
+      #   orphan staging/commit-temp reclamation TTL, seconds (default @@STAGING_TTL_SECONDS@@):
+      NAVIGATOR_PROFILE_STAGING_TTL_SECONDS: "${MUZZLE_NAVIGATOR_PROFILE_STAGING_TTL_SECONDS:-@@STAGING_TTL_SECONDS@@}"
+      # 0.10.9 (T31) browser session isolation mode for the uid-split
+      # wrapper. "0" (default): shared browser uid 1001, group-scoped profile
+      # grant (no world bits) — NO sibling-session isolation (same-uid
+      # processes cannot be isolated by POSIX modes). "1": per-session
+      # uid+gid derived from the profile dir path — real sibling isolation,
+      # OPT-IN pending e2e validation against the pinned camoucat build (the
+      # entrypoint then also opens /home/browser mode 1777 sticky; see
+      # navigator/browser-launcher.sh and docs/design/navigator.md for the
+      # precise enforced/residual statement).
+      NAVIGATOR_BROWSER_PER_SESSION_UID: "${MUZZLE_NAVIGATOR_PER_SESSION_UID:-0}"
+    # Networks: navigator_net (internal) carries ONLY the Hub control
+    # channel; egress_net carries the inbound exclave ingress. The
+    # entrypoint's OUTPUT default-drop makes the navigator unable to
+    # initiate any outbound connection on either network — its only path
+    # out is the tunnel the exclave initiates inbound on :@@INGRESS_PORT@@.
+    networks:
+      navigator_net:
+        ipv4_address: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
+      egress_net:
+    cap_add:
+      # Entrypoint root phase only (all dropped before the supervisor starts;
+      # NoNewPrivs prevents any regain via setuid/file capabilities):
+      - NET_ADMIN # iptables/ip6tables egress lockdown
+      - DAC_OVERRIDE # read operator-provided TLS keys mounted 0600 (host uid);
+        # ALSO kept by the supervisor (ambient) so Playwright can delete the
+        # browser-uid-owned profile tree at close (Firefox umask 077 makes
+        # its subdirs 0700) — the wrapper clears all caps before the browser
+        # exec, so the browser itself keeps none
+      - CHOWN # prepare tmpfs ownership (browser home, secure TLS dir)
+      - SETUID # setpriv drop to the bun supervisor
+      - SETGID # setpriv drop to the bun supervisor
+    cap_drop:
+      - ALL # everything else is dropped for the container root phase
+    security_opt:
+      - no-new-privileges:true # no setuid/file-capability privilege gain, anywhere
+    read_only: true # rootfs read-only; writable paths are the tmpfs mounts below
+    # P0-13/R4 container hardening (F28: limits are parameterized and derived
+    # from the shared contract in @muzzle/protocol/vocabulary — rendered by
+    # scripts/generate-compose.ts from deploy/docker-compose.template.yml):
+    # - shm_size (default @@NAV_SHM_SIZE@@): Firefox's default 64m /dev/shm causes tab
+    #   crashes. Override with MUZZLE_NAVIGATOR_SHM_SIZE.
+    # - mem_limit (default @@NAV_MEM_LIMIT@@): bounds the browser's memory; a runaway page
+    #   cannot exhaust the host. Derived from the Hub's global session cap
+    #   (MUZZLE_BROWSER_MAX_SESSIONS, default @@DEFAULT_MAX_SESSIONS@@) using the shared formula
+    #   navigatorMemoryBytes(cap) = cap x @@SESSION_MEMORY_GB@@ GB worst case per Camoucat+Firefox
+    #   session + @@HEADROOM_GB@@ GB runtime headroom: cap @@DEFAULT_MAX_SESSIONS@@ => @@NAV_MEM_LIMIT@@, cap @@MAX_SESSIONS_NEXT@@ => @@NAV_MEM_LIMIT_NEXT@@. Override
+    #   directly with MUZZLE_NAVIGATOR_MEM_LIMIT, or raise the session cap and
+    #   set MUZZLE_NAVIGATOR_MEM_LIMIT to the computed value (the compose file
+    #   cannot evaluate the formula itself; scripts/generate-compose.ts renders
+    #   the default from it). If you raise the caps without raising mem_limit, the
+    #   kernel OOM-kills the navigator and ALL sessions at once.
+    # - memswap_limit (same value as mem_limit): caps container swap at the
+    #   memory limit, so a heavy spike OOM-kills the navigator cleanly
+    #   instead of thrashing the host disk through swap.
+    # - pids_limit (default @@NAV_PIDS_LIMIT@@): bounds process count (Firefox spawns many
+    #   processes); prevents fork bombs from a compromised page. Override with
+    #   MUZZLE_NAVIGATOR_PIDS_LIMIT.
+    # - R4 read_only + cap_drop ALL + no-new-privileges: the supervisor runs
+    #   as uid 1000 (bun) with only ambient CAP_SETUID/CAP_SETGID (for the
+    #   browser uid-split wrapper) + CAP_DAC_OVERRIDE (so Playwright can
+    #   delete the browser-uid-owned profile tree at close — Firefox umask
+    #   077 makes its subdirs 0700); the browser child runs as uid 1001 with
+    #   zero capabilities (or a derived per-session uid when
+    #   MUZZLE_NAVIGATOR_PER_SESSION_UID=1, 0.10.9 T31). /app is root-owned
+    #   and read-only for both.
+    shm_size: "${MUZZLE_NAVIGATOR_SHM_SIZE:-@@NAV_SHM_SIZE@@}"
+    mem_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-@@NAV_MEM_LIMIT@@}"
+    memswap_limit: "${MUZZLE_NAVIGATOR_MEM_LIMIT:-@@NAV_MEM_LIMIT@@}"
+    pids_limit: "${MUZZLE_NAVIGATOR_PIDS_LIMIT:-@@NAV_PIDS_LIMIT@@}"
+    volumes:
+      # P1-20: TLS certs for the HTTPS control channel. Operator-provisioned:
+      # set MUZZLE_NAVIGATOR_TLS_DIR to a directory containing navigator.key,
+      # navigator.crt (PEM, signed by a CA the Hub trusts). Mounted read-only.
+      # The navigator refuses to start without these (fail-closed at runtime).
+      # The e2e overlay replaces this mount with its own cert paths.
+      - ${MUZZLE_NAVIGATOR_TLS_DIR:-./data/navigator-tls}:/run/navigator-tls:ro
+      # Camoucat browser cache (pinned build v159.0-beta.48, ~2.5 GB),
+      # pre-provisioned from the host. Override with CAMOUCAT_CACHE_DIR if
+      # the cache lives elsewhere. Mounted READ-ONLY (:ro) — the kernel
+      # enforces EROFS on writes, so a compromised browser process cannot
+      # tamper with the shared browser binaries. (Note: :ro is enforced by
+      # the kernel at the VFS layer; capabilities like CAP_DAC_OVERRIDE do
+      # NOT bypass it — that capability affects file permission checks, not
+      # mount flags.)
+      # Writable runtime paths the browser needs (fontconfig cache, locks)
+      # are provided via tmpfs overlays below, NOT via RW host mounts.
+      - ${CAMOUCAT_CACHE_DIR:-${HOME}/.cache/camoucat}:/home/bun/.cache/camoucat:ro
+      # fpgen model dir (see CAMOUCAT_FPGEN_DATA above); pre-provision it
+      # before starting the profile or launches fail. Mounted READ-ONLY (:ro)
+      # — the model files are immutable inputs; the launcher's transient
+      # lock file is handled by the tmpfs overlay below.
+      - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen:ro
+      # Phase 1 persistent browser profiles (named volume, NOT tmpfs):
+      # saved profiles + the .staging area live here so a normal close
+      # commits with a same-filesystem atomic rename and concurrent
+      # sessions cannot exhaust the 256m /home/browser tmpfs. The
+      # entrypoint prepares the root (uid 1000, mode 0711) and .staging
+      # (0711) while still root; saved profile dirs are 0700 uid 1000 —
+      # inaccessible to the browser uid. PLAINTEXT cookies/session
+      # tokens: encrypt the host disk and backups. Byte/inode quotas are
+      # enforced at commit (NAVIGATOR_PROFILE_QUOTA_* /
+      # NAVIGATOR_PROFILES_QUOTA_* above, 0.10.9 T31).
+      - navigator-profiles:/var/lib/navigator/profiles
+    # Writable runtime paths via tmpfs (container-local, lost on restart;
+    # required because the rootfs is read-only):
+    # - fontconfig: the launcher writes a runtime conf here at every launch
+    #   (the hash varies with the container's font set). Without a writable
+    #   overlay, launches fail with EROFS on the :ro cache mount.
+    # - /tmp: Playwright temp profiles, crash dumps, and the per-session Xvfb
+    #   display socket/lock (headless: "virtual" launch; the entrypoint
+    #   pre-creates /tmp/.X11-unix mode 1777) — world-writable.
+    # - R4 /home/browser: the browser uid's (1001) home — profile probe dir
+    #   and any browser-local state; owned by the browser uid, not the
+    #   supervisor, so the supervisor cannot read browser-state files either.
+    # - R4 /opt/browser-runtime: the uid-split wrapper + symlinks the
+    #   entrypoint prepares at start (root-owned).
+    # - R4 /run/navigator-tls-secure: root:bun 0640 copies of the TLS key
+    #   material, readable only by the supervisor.
+    # The entrypoint chowns/prepares these while still root, before dropping
+    # privileges (the compose uid/gid settings are the primary mechanism).
+    tmpfs:
+      - /home/bun/.cache/camoucat/fontconfig:uid=1000,gid=1000,mode=0755,size=64m
+      - /tmp:uid=1000,gid=1000,mode=1777,size=512m
+      - /home/browser:uid=1001,gid=1001,mode=0755,size=256m
+      # exec: Docker mounts tmpfs noexec by default — the uid-split wrapper
+      # must be executable from here (root-owned dir, root-owned script only).
+      - /opt/browser-runtime:exec,mode=0755,size=16m
+      - /run/navigator-tls-secure:mode=0755,size=1m
+
+networks:
+  # Hub-side internal network for the optional navigator (profile
+  # "browser"). internal:true => no default route on this network; the
+  # control API :9300 is reachable only from the Hub. The subnet
+  # and static IPs are parameterized so a colliding local Docker network can
+  # be avoided by overriding the env vars.
+  navigator_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${MUZZLE_NAVIGATOR_NET_SUBNET:-172.28.0.0/24}"
+  # The dedicated egress ingress network (profile "browser"): exclave hosts
+  # reach the navigator's :@@INGRESS_PORT@@ through it (published port above). NOT
+  # internal — real exclave hosts live outside compose — so the navigator
+  # has a default route here; the entrypoint's fail-closed OUTPUT
+  # default-drop is what prevents any outbound connection.
+  egress_net:
+    ipam:
+      config:
+        - subnet: "${MUZZLE_NAVIGATOR_EGRESS_NET_SUBNET:-172.32.0.0/24}"
+
+volumes:
+  # Phase 1 persistent browser profiles (navigator service): saved Firefox
+  # profiles + the .staging area. PLAINTEXT cookies/session tokens — encrypt
+  # the host disk and its backups. Per-profile and store-wide byte/inode
+  # quotas are enforced by the navigator at commit time (0.10.9 T31; knobs
+  # in the navigator environment above). Remove with
+  # `docker compose down -v` only when you intend to destroy every saved
+  # profile.
+  navigator-profiles:
