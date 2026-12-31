@@ -46,6 +46,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  JsonSchema,
   Matches,
   Max,
   MaxLength,
@@ -67,7 +68,6 @@ import {
   readSudoExecClaim,
   waitInlineForOperation,
 } from "./operations";
-import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 interface SudoExecInput {
   command: string;
@@ -105,6 +105,22 @@ const TIMEOUT_RANGE_MESSAGE = `timeoutMs must be between ${MIN_TIMEOUT_MS} and $
  * texts the tests assert. Exported for the catalog parity tests
  * (catalog.test.ts).
  */
+@JsonSchema({
+  fields: {
+    command: {
+      description: "Executable or command name to run (no shell, no path traversal)",
+    },
+    args: { description: "Arguments passed to the command directly (no shell)" },
+    cwd: { description: "Optional working directory" },
+    reason: {
+      description: "Why this command must run; recorded in the audit log",
+    },
+    timeoutMs: {
+      description: `Execution budget in ms; values outside ${SUDO_REQUEST_LIMITS.minTimeoutMs}..${SUDO_REQUEST_LIMITS.maxTimeoutMs} are rejected, the grant is clamped to the host's budget`,
+    },
+  },
+  note: "Two-stage timeout policy: timeoutMs outside the wire SUDO_REQUEST_LIMITS is rejected at the DTO; an in-range value above the host's budget is clamped to the host budget in tools/sudo.ts execute(). Unknown keys are rejected. 0.10.0 PR 2: the approve policy answers waiting_human with an operationId — the tool waits briefly inline (abortable, ~5 s) and either claims seamlessly via operations.claim or returns the structured waiting_human result (poll wait_for_operation); a transport failure on sudo.request fails closed with sudo_transport_lost (the grant is one-shot, never re-minted).",
+})
 export class SudoExecInputDto extends Validator implements SudoExecInput {
   @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MAX_MESSAGE)
   @Matches(/\S/, COMMAND_REQUIRED_MESSAGE)
@@ -246,11 +262,12 @@ export class SudoExecTool extends Tool {
     "When approval is required the tool waits briefly for a decision; if none arrives it " +
     "returns a structured waiting_human result with the operationId — poll wait_for_operation " +
     "with it to claim the grant and run the command once approved.";
-  // The advertised schema is owned by the contract registry (F16); the DTO
-  // above remains the validation boundary. The two-stage timeout policy
-  // (wire bounds rejected at the DTO, host budget clamped here in execute())
-  // is documented in the contract note in schema-contract.ts.
-  inputSchema = TOOL_SCHEMA_CONTRACTS.sudo_exec.inputSchema;
+  // The advertised schema is DERIVED from the DTO above (CR16-12:
+  // Dto.toJsonSchema); the DTO remains the validation boundary. The
+  // two-stage timeout policy (wire bounds rejected at the DTO, host budget
+  // clamped here in execute()) is documented in the @JsonSchema note on
+  // SudoExecInputDto.
+  inputSchema = SudoExecInputDto.toJsonSchema();
 
   /**
    * Monotonic epoch bumped by every `sudo.revoke`. Captured before the Hub

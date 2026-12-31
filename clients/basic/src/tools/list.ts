@@ -1,7 +1,6 @@
 import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
-import { IsOptional, OmitWhen, Validator } from "@muzzle/validator";
+import { IsOptional, JsonSchema, OmitWhen, Validator } from "@muzzle/validator";
 import { Tool } from ".";
-import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 /**
  * The `list_secrets` paging params (AGENTS.md). Invalid values are dropped
@@ -11,11 +10,28 @@ import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
  * (it clamps limit into 1..MAX_LIST_ENTRIES and offset to >= 0, see
  * listSecretSummaries), so the client DTO and the inputSchema bounds cannot
  * drift into a rejection the server would never produce. The advertised
- * inputSchema lives in TOOL_SCHEMA_CONTRACTS (schema-contract.ts, F16: one
- * owner) and DERIVES its bounds from the same shared MAX_LIST_ENTRIES
- * constant; the intentional leniency vs the advertised
- * `additionalProperties: false` is documented in that contract's note.
+ * inputSchema is DERIVED from this DTO (CR16-12: Dto.toJsonSchema); the
+ * `@JsonSchema` metadata below keeps the deliberately stricter advertised
+ * shape (additionalProperties: false, 1..MAX bounds) and documents the
+ * intentional leniency in its note.
  */
+@JsonSchema({
+  additionalProperties: false,
+  fields: {
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: MAX_LIST_ENTRIES,
+      description: `Page size (1..${MAX_LIST_ENTRIES}); the server clamps out-of-range values`,
+    },
+    offset: {
+      type: "integer",
+      minimum: 0,
+      description: "Rows to skip, sorted by key; the server clamps negatives to 0",
+    },
+  },
+  note: "Intentional leniency (do not tighten): ListPagingDto strips unknown keys (default validate options), drops non-integer limit/offset (@OmitWhen) and lets integers — including out-of-range ones — pass through; the SERVER clamps limit into 1..MAX_LIST_ENTRIES and offset to >= 0 (server/src/features/secrets/service.ts). The advertised additionalProperties:false and bounds are deliberately stricter than the DTO so existing callers keep working.",
+})
 export class ListPagingDto extends Validator {
   @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
   @IsOptional()
@@ -48,10 +64,11 @@ export class ListSecretsTool extends Tool {
     "List available secrets with type, modes, field presence markers, the non-secret note (e.g. host URL) and login URIs (never values or sizes). " +
     `Returns {secrets, total, truncated}: page with limit (1-${MAX_LIST_ENTRIES}) / offset for large vaults, ` +
     "truncated=true means more rows exist beyond this page - keep paging with offset";
-  // The advertised schema is owned by the contract registry (F16); the DTO
-  // above remains the validation boundary and is intentionally more lenient
-  // (see the contract note in schema-contract.ts).
-  inputSchema = TOOL_SCHEMA_CONTRACTS.list_secrets.inputSchema;
+  // The advertised schema is DERIVED from the DTO above (CR16-12:
+  // Dto.toJsonSchema); the DTO remains the validation boundary and is
+  // intentionally more lenient than the advertised shape (see the
+  // @JsonSchema note on ListPagingDto).
+  inputSchema = ListPagingDto.toJsonSchema();
 
   async execute(input?: unknown, signal?: AbortSignal) {
     const result = ListPagingDto.validate(input ?? {});

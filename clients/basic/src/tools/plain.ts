@@ -3,6 +3,7 @@ import {
   type CompileOptions,
   IsOptional,
   IsString,
+  JsonSchema,
   Matches,
   STRICT_VALIDATE_OPTIONS,
   Validator,
@@ -19,7 +20,6 @@ import {
   readSecretPlainClaim,
   waitInlineForOperation,
 } from "./operations";
-import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 const KEY_MESSAGE = `muzzle: key must be 1–${MAX_KEY_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
@@ -30,8 +30,19 @@ const KEY_MESSAGE = `muzzle: key must be 1–${MAX_KEY_LENGTH} chars of letters,
  * `field` must fail loudly rather than silently changing which secret field
  * is revealed. `field` stays optional (text/note secrets reveal their single
  * `value` field without it); the Hub owns which fields a typed secret
- * actually has. Exported for the catalog parity tests (catalog.test.ts).
+ * actually has. Exported for the catalog parity tests (catalog.test.ts). The
+ * advertised inputSchema is DERIVED from this DTO (CR16-12: Dto.toJsonSchema).
  */
+@JsonSchema({
+  fields: {
+    key: { description: "Key of the secret to get" },
+    field: {
+      description:
+        'Field of a typed secret (e.g. "username", "password" for a login; "number" for a card); required for login/card secrets, omit for text/note',
+    },
+  },
+  note: "Strict DTO: unknown keys and malformed key/field shapes are rejected before any round-trip. 0.10.0 PR 2: an approval-gated secret (require_approval) answers waiting_human with an operationId — the tool waits briefly inline, then returns the structured waiting_human result; the value is revealed only at operations.claim (poll wait_for_operation). The tool is therefore neither read-only nor idempotent.",
+})
 export class GetPlainSecretInputDto extends Validator {
   @Matches(KEY_RE, KEY_MESSAGE)
   @IsString(KEY_MESSAGE)
@@ -69,9 +80,10 @@ export class GetPlainSecretTool extends Tool {
     "If the secret requires human approval, the tool waits briefly for a decision; when none " +
     "arrives it returns a structured waiting_human result with the operationId — poll " +
     "wait_for_operation with it to receive the value once approved.";
-  // The advertised schema is owned by the contract registry (F16); the DTO
-  // above remains the validation boundary (strict unknown-key rejection).
-  inputSchema = TOOL_SCHEMA_CONTRACTS.get_plain_secret.inputSchema;
+  // The advertised schema is DERIVED from the DTO above (CR16-12:
+  // Dto.toJsonSchema); the DTO remains the validation boundary (strict
+  // unknown-key rejection).
+  inputSchema = GetPlainSecretInputDto.toJsonSchema();
 
   /** The inline approval-wait budget (default ~5 s; test seam overrides it). */
   private readonly inlineWaitMs: number;

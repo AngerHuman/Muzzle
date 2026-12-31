@@ -1,4 +1,5 @@
 import { planFor, runPlan } from "./compiler";
+import { emitJsonSchema, freezeSchema } from "./schema";
 import type { CompileOptions, ValidationIssue, ValidationResult } from "./types";
 
 /**
@@ -70,7 +71,39 @@ export abstract class Validator {
     if (parsed.ok) return parsed.value;
     throw toError(parsed.issues);
   }
+
+  /**
+   * The JSON Schema of this DTO, DERIVED from the same decorators that
+   * validate its input (CR16-12) — one source of truth for the advertised
+   * shape and the validation boundary. Property order is deterministic
+   * (base-class fields first, the collectFields order); `required` comes
+   * from the non-optional fields; `additionalProperties` is false exactly
+   * when validateOptions reject unknown keys (lenient policies are
+   * documented via `@JsonSchema` metadata). `@JsonSchema` metadata supplies
+   * descriptions and schema-only keywords and is ignored by validate().
+   *
+   * The result is cached and deep-frozen per concrete DTO subclass (stable
+   * identity across calls). Same `this` caveat as validate(): call it as
+   * `Dto.toJsonSchema()` on the DTO class, never through an unbound static
+   * reference.
+   */
+  static toJsonSchema(
+    this: (new () => unknown) & typeof Validator,
+  ): Readonly<Record<string, unknown>> {
+    // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass caching and validateOptions
+    let schema = schemaCache.get(this);
+    if (schema === undefined) {
+      // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass caching and validateOptions
+      schema = freezeSchema(emitJsonSchema(this));
+      // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass caching and validateOptions
+      schemaCache.set(this, schema);
+    }
+    return schema;
+  }
 }
+
+/** Per-concrete-subclass cache of the emitted (frozen) JSON Schema. */
+const schemaCache = new WeakMap<object, Readonly<Record<string, unknown>>>();
 
 /** A DTO class that extends `Validator`: pass the class, not an unbound method. */
 export type ValidatorClass<T> = (new () => T) & typeof Validator;

@@ -38,6 +38,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  JsonSchema,
   Matches,
   Max,
   MaxLength,
@@ -563,6 +564,10 @@ function dragEndpointPredicate(_value: unknown, args?: ValidationArguments): boo
  * rejected, not stripped.
  */
 export class BrowserDragEndpointDto extends Validator {
+  @JsonSchema({
+    description:
+      "Snapshot ref from browser_snapshot (e12, possibly frame-qualified like f1e2); exactly one of ref or x+y per endpoint",
+  })
   @Matches(BROWSER_REF_RE, BROWSER_REF_MESSAGE)
   @IsString(BROWSER_REF_MESSAGE)
   @IsOptional()
@@ -573,12 +578,18 @@ export class BrowserDragEndpointDto extends Validator {
   })
   ref?: string;
 
+  @JsonSchema({
+    description: "Viewport pixel x (top-left origin); exactly one of ref or x+y per endpoint",
+  })
   @Max(MAX_CLICK_COORD, CLICK_COORD_MESSAGE)
   @Min(0, CLICK_COORD_MESSAGE)
   @IsInt(CLICK_COORD_MESSAGE)
   @IsOptional()
   x?: number;
 
+  @JsonSchema({
+    description: "Viewport pixel y (top-left origin); exactly one of ref or x+y per endpoint",
+  })
   @Max(MAX_CLICK_COORD, CLICK_COORD_MESSAGE)
   @Min(0, CLICK_COORD_MESSAGE)
   @IsInt(CLICK_COORD_MESSAGE)
@@ -839,6 +850,14 @@ function actCompanionsPredicate(_value: unknown, args?: ValidationArguments): bo
  * fields this version does not know is malformed input, never a silently
  * partial one.
  */
+@JsonSchema({
+  // MCP batch-item wording for the inherited drag endpoint fields (the
+  // top-level browser_act wording lives on the client's ActDto override).
+  fields: {
+    from: { description: "Drag source endpoint (drag items only)" },
+    to: { description: "Drag destination endpoint (drag items only)" },
+  },
+})
 export class BrowserActFieldsDto extends BrowserActDragFieldsDto {
   @ValidateBy({
     name: "actCompanions",

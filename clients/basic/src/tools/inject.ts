@@ -1,3 +1,4 @@
+import { MAX_INJECT_ENV_FIELDS } from "@muzzle/protocol/vocabulary";
 import {
   type CompileOptions,
   IsArrayOf,
@@ -5,6 +6,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  JsonSchema,
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
@@ -21,7 +23,6 @@ import {
   readSecretInjectClaim,
   waitInlineForOperation,
 } from "./operations";
-import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 interface InjectInput {
   key: string;
@@ -43,8 +44,26 @@ const CWD_MESSAGE = "cwd must be a string";
  * @muzzle/validator). Field order is the historical check order (key, command,
  * env); presence only — the Hub owns the env-name policy, the field names and
  * the map limit, and nothing is spawned until it answers. Exported for the
- * catalog parity tests (catalog.test.ts).
+ * catalog parity tests (catalog.test.ts). The advertised inputSchema is
+ * DERIVED from this DTO (CR16-12: Dto.toJsonSchema); the `@JsonSchema`
+ * metadata carries the agent-facing descriptions and the one intentionally
+ * open map (env).
  */
+@JsonSchema({
+  fields: {
+    key: { description: "Key of the secret to inject" },
+    env: {
+      additionalProperties: { type: "string" },
+      description:
+        'Map of environment variable name to secret field, e.g. {USER: "username", PASS: "password"}. ' +
+        `All entries are revealed from the same secret in one atomic call; at most ${MAX_INJECT_ENV_FIELDS} entries.`,
+    },
+    command: { description: "Executable or command name to run" },
+    args: { description: "Arguments to pass to the command" },
+    cwd: { description: "Optional working directory" },
+  },
+  note: "Strict DTO, with one open map: env accepts arbitrary string values (the Hub owns the env-name policy, the field names and the MAX_INJECT_ENV_FIELDS map limit; nothing is spawned until it answers). 0.10.0 PR 2: an approval-gated secret answers waiting_human with an operationId — the tool stores the NON-SECRET continuation context (command/args/cwd/env field mapping) in the module-level PendingContinuationMap and waits briefly inline; a missing map entry at claim time fails closed with continuation_lost WITHOUT claiming (spawn params are never reconstructed from Hub details_json).",
+})
 export class InjectInputDto extends Validator implements InjectInput {
   @IsNotEmpty(KEY_REQUIRED_MESSAGE)
   @IsString(KEY_REQUIRED_MESSAGE)
@@ -169,10 +188,11 @@ export class InjectSecretTool extends Tool {
     "If the secret requires human approval, the tool waits briefly for a decision; when none " +
     "arrives it returns a structured waiting_human result with the operationId — poll " +
     "wait_for_operation with it to run the command once approved.";
-  // The advertised schema is owned by the contract registry (F16); the DTO
-  // above remains the validation boundary. The env map stays an open string
-  // map by design (see the contract note in schema-contract.ts).
-  inputSchema = TOOL_SCHEMA_CONTRACTS.inject_secret.inputSchema;
+  // The advertised schema is DERIVED from the DTO above (CR16-12:
+  // Dto.toJsonSchema); the DTO remains the validation boundary. The env map
+  // stays an open string map by design (see the @JsonSchema note on
+  // InjectInputDto).
+  inputSchema = InjectInputDto.toJsonSchema();
 
   /** The inline approval-wait budget (default ~5 s; test seam overrides it). */
   private readonly inlineWaitMs: number;

@@ -4,9 +4,11 @@ import {
   type CallbackState,
   type CheckOutcome,
   type Constructor,
+  type FieldSchemaHint,
   makeArgs,
   makeCheckCallback,
   planFor,
+  recordSchemaHint,
   ruleEnabled,
   runPlan,
   type StepInfo,
@@ -48,8 +50,11 @@ function metaFrom(opts: Opts): ValidationOptions | undefined {
   return opts === undefined ? undefined : normalize(opts);
 }
 
-function callback(item: Callback): MuzzleFieldDecorator {
-  return (_value, ctx) => addCallback(ctx, item);
+function callback(item: Callback, hint?: FieldSchemaHint): MuzzleFieldDecorator {
+  return (_value, ctx) => {
+    if (hint !== undefined) recordSchemaHint(ctx, hint);
+    addCallback(ctx, item);
+  };
 }
 
 /** Registers one generic check callback. */
@@ -59,9 +64,11 @@ function check(
   test: (value: unknown, args?: ValidationArguments) => CheckOutcome,
   opts?: Opts,
   constraints?: unknown[],
+  hint?: FieldSchemaHint,
 ): MuzzleFieldDecorator {
   return callback(
     makeCheckCallback({ code, message: defaultMessage, test, meta: metaFrom(opts), constraints }),
+    hint,
   );
 }
 
@@ -73,6 +80,8 @@ export function IsString(opts?: Opts): MuzzleFieldDecorator {
     "$property must be a string",
     (value) => typeof value === "string",
     opts,
+    undefined,
+    { type: "string" },
   );
 }
 
@@ -92,6 +101,8 @@ export function IsInt(opts?: Opts): MuzzleFieldDecorator {
     "$property must be an integer number",
     (value) => typeof value === "number" && Number.isSafeInteger(value),
     opts,
+    undefined,
+    { type: "integer" },
   );
 }
 
@@ -101,6 +112,8 @@ export function IsBoolean(opts?: Opts): MuzzleFieldDecorator {
     "$property must be a boolean value",
     (value) => typeof value === "boolean",
     opts,
+    undefined,
+    { type: "boolean" },
   );
 }
 
@@ -110,11 +123,20 @@ export function IsObject(opts?: Opts): MuzzleFieldDecorator {
     "$property must be an object",
     (value) => value !== null && typeof value === "object" && !Array.isArray(value),
     opts,
+    undefined,
+    { type: "object" },
   );
 }
 
 export function IsArray(opts?: Opts): MuzzleFieldDecorator {
-  return check("isArray", "$property must be an array", (value) => Array.isArray(value), opts);
+  return check(
+    "isArray",
+    "$property must be an array",
+    (value) => Array.isArray(value),
+    opts,
+    undefined,
+    { type: "array" },
+  );
 }
 
 export function IsDate(opts?: Opts): MuzzleFieldDecorator {
@@ -133,6 +155,7 @@ export function Min(min: number, opts?: Opts): MuzzleFieldDecorator {
     (value) => typeof value === "number" && value >= min,
     opts,
     [min],
+    { minimum: min },
   );
 }
 
@@ -143,6 +166,7 @@ export function Max(max: number, opts?: Opts): MuzzleFieldDecorator {
     (value) => typeof value === "number" && value <= max,
     opts,
     [max],
+    { maximum: max },
   );
 }
 
@@ -204,6 +228,7 @@ export function IsIn(values: readonly unknown[], opts?: Opts): MuzzleFieldDecora
     (value) => values.includes(value),
     opts,
     [values],
+    { enum: values },
   );
 }
 
@@ -236,6 +261,7 @@ export function IsNumber(
     (value) => isNumber(value, options),
     validationOptions,
     [options],
+    { type: "number" },
   );
 }
 
@@ -302,13 +328,16 @@ export function Matches(
  * checks and fails unless `@IsNullable()` (placed below it) accepts it.
  */
 export function IsOptional(): MuzzleFieldDecorator {
-  return callback((value, state) => {
-    if (value === undefined) {
-      state.omit = true;
-      state.stop = true;
-    }
-    return value;
-  });
+  return callback(
+    (value, state) => {
+      if (value === undefined) {
+        state.omit = true;
+        state.stop = true;
+      }
+      return value;
+    },
+    { optional: true },
+  );
 }
 
 /** `null` ends the field with the value kept (place it BELOW the checks). Extension. */
@@ -533,6 +562,10 @@ export function IsArrayOf(
       abortEarly: state.options.abortEarly,
     }),
   );
+  const hint: FieldSchemaHint = {
+    type: "array",
+    items: typeof item === "string" ? { type: item } : { nested: item as () => Constructor },
+  };
   return callback((value, state) => {
     if (state.stop) return value;
     if (meta && !ruleEnabled(meta, state.object, value)) return value;
@@ -634,7 +667,7 @@ export function IsArrayOf(
       }
     }
     return out;
-  });
+  }, hint);
 }
 
 // --- custom rules -------------------------------------------------------------

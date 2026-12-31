@@ -21,6 +21,7 @@ import {
   IsNullable,
   IsOptional,
   IsString,
+  JsonSchema,
   Max,
   Min,
   STRICT_VALIDATE_OPTIONS,
@@ -30,7 +31,6 @@ import {
 } from "@muzzle/validator";
 import { type Api, ApiOpError, type BrowserFillStatus } from "../api";
 import { Tool } from ".";
-import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
 
 /**
  * The unified-operations MCP tools (0.10.0 PR 1): `wait_for_operation` and
@@ -38,7 +38,9 @@ import { TOOL_SCHEMA_CONTRACTS } from "./schema-contract";
  * adapter (PR 2/3: sudo, secrets, browser) and lives on the Hub; these tools
  * let the agent wait for its result or cancel it. Input validation goes
  * through @muzzle/validator DTOs (AGENTS.md) with strict unknown-key
- * rejection; the advertised schemas are owned by TOOL_SCHEMA_CONTRACTS (F16).
+ * rejection; the advertised schemas are DERIVED from these DTOs (CR16-12:
+ * Dto.toJsonSchema, with the agent-facing descriptions in `@JsonSchema`
+ * metadata).
  *
  * The operation-id and wait-bounds rules are NOT redeclared here: the DTOs
  * subclass the shared `@muzzle/protocol/operations-dto` bases (DRY-14), which
@@ -64,6 +66,19 @@ const DEFAULT_RETRY_AFTER_MS = 5_000;
  * `timeoutMs` keeps the MCP field name; its bounds and refusal text come
  * from the shared wait-field rule under that name.
  */
+@JsonSchema({
+  fields: {
+    operationId: {
+      description:
+        "Operation id (op_<48 lowercase hex>) from the tool that created the async operation",
+    },
+    timeoutMs: {
+      description:
+        "Overall wait budget in ms (default 25000); the tool polls in bounded slices and returns a structured waiting state — not an error — when the budget elapses",
+    },
+  },
+  note: "Strict DTO: unknown keys and malformed operationId/timeoutMs are rejected before any round-trip. The still-waiting outcome is a structured result with a re-poll hint, not an error; the ready branch claims once (never retried) through the registered local continuation, and fails closed without claiming when no continuation is registered for the kind.",
+})
 export class WaitForOperationInputDto extends OperationIdBaseDto {
   @Max(OPERATION_LIMITS.maxWaitMs, operationWaitMessage("timeoutMs"))
   @Min(OPERATION_LIMITS.minWaitMs, operationWaitMessage("timeoutMs"))
@@ -78,6 +93,14 @@ export class WaitForOperationInputDto extends OperationIdBaseDto {
 }
 
 /** The `cancel_operation` tool input: one operation id, nothing else. */
+@JsonSchema({
+  fields: {
+    operationId: {
+      description: "Operation id (op_<48 lowercase hex>) of this exclave's own active operation",
+    },
+  },
+  note: "Strict DTO: unknown keys and malformed operationId are rejected. Domain outcomes (unknown/foreign id, already terminal) return a structured answer; transport failures propagate.",
+})
 export class CancelOperationInputDto extends OperationIdBaseDto {
   static override readonly validateOptions: CompileOptions = {
     ...STRICT_VALIDATE_OPTIONS,
@@ -706,7 +729,7 @@ export class WaitForOperationTool extends Tool {
     "operationId. When the operation is ready, claims it once (one-shot, never retried) and runs " +
     "the registered local continuation; terminal states return a structured error with the " +
     "decision note.";
-  inputSchema = TOOL_SCHEMA_CONTRACTS.wait_for_operation.inputSchema;
+  inputSchema = WaitForOperationInputDto.toJsonSchema();
 
   constructor(
     api: Api,
@@ -870,7 +893,7 @@ export class CancelOperationTool extends Tool {
     "Cancel an active async operation owned by this exclave. Returns the cancelled operation's " +
     "structured snapshot, or a structured error when the operation is unknown, foreign, or " +
     "already terminal.";
-  inputSchema = TOOL_SCHEMA_CONTRACTS.cancel_operation.inputSchema;
+  inputSchema = CancelOperationInputDto.toJsonSchema();
 
   async execute(input: unknown, signal?: AbortSignal): Promise<unknown> {
     const validated = CancelOperationInputDto.validate(input);
