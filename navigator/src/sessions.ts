@@ -1514,39 +1514,6 @@ export interface SnapshotResult {
 }
 
 /**
- * The aria-capture root selector (ticket T19): "body" for HTML documents
- * that have a body, ":root" for non-HTML/bodiless documents (raw SVG/XML),
- * where a "body" locator matches nothing and the capture fails opaquely.
- * Falls back to "body" when the document shape cannot be read — the
- * battle-tested default. The read is bounded and never taints the session.
- */
-export async function snapshotRootSelector(page: Page): Promise<string> {
-  try {
-    const selector = await withTimeout(
-      page.evaluate(() => {
-        // In-page function: read `document` off globalThis (the navigator
-        // compiles without the DOM lib — same pattern as challenge.ts).
-        const g = globalThis as unknown as {
-          document?: {
-            documentElement?: { tagName?: string } | null;
-            body?: unknown;
-          };
-        };
-        const doc = g.document;
-        const tag = (doc?.documentElement?.tagName ?? "").toLowerCase();
-        return tag === "html" && doc?.body != null ? "body" : ":root";
-      }),
-      PAGE_META_TIMEOUT_MS,
-      "snapshot root read timed out",
-      "snapshot_timeout",
-    );
-    return selector === ":root" ? ":root" : "body";
-  } catch {
-    return "body";
-  }
-}
-
-/**
  * Internal refusal with a machine-readable reason, so the snapshot driver can
  * distinguish transient frame churn (retry the cycle) from reactive-editor
  * re-dirtying (retry, then the hidden fallback tier). Serializes exactly like

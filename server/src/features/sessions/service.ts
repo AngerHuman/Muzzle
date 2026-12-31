@@ -3,7 +3,6 @@ import {
   closeAllOpenSessionRows,
   closeOpenExclaveSessionRows,
   closeSessionRow,
-  countSessionRows,
   countSessionRowsSummary,
   findSessionRow,
   insertSessionRow,
@@ -86,10 +85,6 @@ export function closeOpenExclaveSessions(
   now = new Date().toISOString(),
 ): number {
   return closeOpenExclaveSessionRows(db, exclaveId, reason, now);
-}
-
-export function countSessions(db: Database, activeOnly = false): number {
-  return countSessionRows(db, activeOnly);
 }
 
 export function countSessionsSummary(db: Database): { active: number; total: number } {

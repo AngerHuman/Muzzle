@@ -23,12 +23,9 @@
  */
 
 import { basename } from "node:path";
-import { isAbsolutePath } from "@muzzle/validator";
 
 /** The one PATH the executor resolves through — never `process.env.PATH`. */
 export const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
-
-const MAX_PATH_LENGTH = 1024;
 
 /**
  * Basenames the executor refuses to run: shells and interpreters that turn a
@@ -80,14 +77,6 @@ export const FORBIDDEN_ENV_KEYS: ReadonlySet<string> = new Set([
   "LOCPATH",
 ]);
 
-/**
- * The three keys the runner always sets itself. Nothing else may provide them
- * (a caller-supplied `PATH` would re-point command lookup), which is why they
- * are listed here next to — but separate from — the forbidden set: the runner
- * legitimately emits them, an input never may.
- */
-export const RUNNER_OWNED_ENV_KEYS: ReadonlySet<string> = new Set(["PATH", "HOME", "LANG"]);
-
 /** One violated invariant; callers map it onto their own error vocabulary. */
 export class InvariantError extends Error {
   constructor(message: string) {
@@ -126,11 +115,6 @@ export function assertNotInterpreter(execPath: string): void {
   }
 }
 
-/** An absolute path without a `..` segment, within the executor's path cap. */
-export function isAbsolutePathWithoutDotDot(value: string): boolean {
-  return value.length <= MAX_PATH_LENGTH && isAbsolutePath(value);
-}
-
 /** True when `key` would let the caller steer the loader or the lookup path. */
 export function isForbiddenEnvKey(key: string): boolean {
   return FORBIDDEN_ENV_KEYS.has(key) || key.startsWith("LD_");
@@ -152,9 +136,4 @@ export function assertSafeEnv(env: Record<string, string>): void {
       );
     }
   }
-}
-
-/** True when the text carries a NUL, which no argv/path may. */
-export function hasNul(value: string): boolean {
-  return value.includes("\0");
 }
