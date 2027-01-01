@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 import { VaultwardenDriver } from "./vaultwarden";
+import * as vaultCrypto from "./vaultwarden-crypto";
 import { deriveMasterKey, type SymmetricKey, stretchMasterKey } from "./vaultwarden-crypto";
 
 /**
@@ -270,6 +271,209 @@ describe("VaultwardenDriver T14 revisionDate anomalies", () => {
     const revealed = await driver.reveal({ sourceId: "src_1", ref: "cipher-ok", revision });
     expect("fields" in revealed).toBe(true);
     if ("fields" in revealed) expect(revealed.fields).toEqual({ username: "octocat" });
+    driver.dispose();
+  });
+});
+
+describe("VaultwardenDriver key zeroing (CR19-04)", () => {
+  test("unlock zeroes the stretched key material and dispose zeroes the unlocked keys", async () => {
+    const email = "zero@example.com";
+    const password = "pw";
+    const { protectedKey } = await unlockedFixture(email, password);
+    const mock = await mockVault({
+      prelogin: { kdf: 0, kdfIterations: 1_000 },
+      profileKey: protectedKey,
+      ciphers: [],
+      email,
+      password,
+    });
+    // Bun's spyOn intercepts the driver's cross-module calls to the crypto
+    // namespace and still calls through, so the argument buffers are the
+    // real key material — inspectable after the call.
+    const zeroSpy = spyOn(vaultCrypto, "zeroSymmetricKey");
+    try {
+      const driver = makeDriver(mock.baseUrl, email, password);
+      const probe = await driver.probe();
+      expect(probe.ok).toBe(true);
+
+      // unlockFromProfile zeroed the stretched master-key material.
+      const duringUnlock = zeroSpy.mock.calls.length;
+      expect(duringUnlock).toBeGreaterThanOrEqual(1);
+      for (const call of zeroSpy.mock.calls) {
+        const key = call[0] as SymmetricKey;
+        expect(key.encKey.every((b) => b === 0)).toBe(true);
+        expect(key.macKey.every((b) => b === 0)).toBe(true);
+      }
+
+      // dispose -> clearKeys zeroes the unlocked user key (and org keys).
+      driver.dispose();
+      expect(zeroSpy.mock.calls.length).toBeGreaterThan(duringUnlock);
+      const disposedKey = zeroSpy.mock.calls.at(-1)?.[0] as SymmetricKey;
+      expect(disposedKey.encKey.every((b) => b === 0)).toBe(true);
+      expect(disposedKey.macKey.every((b) => b === 0)).toBe(true);
+    } finally {
+      zeroSpy.mockRestore();
+    }
+  });
+
+  test("a per-item cipher key is zeroed after decode while the shared user key keeps working", async () => {
+    const email = "itemkey@example.com";
+    const password = "pw";
+    const { userKey, protectedKey } = await unlockedFixture(email, password);
+    // A modern per-item key: 64-byte symmetric key wrapped under the user key.
+    const itemKeyBytes = randomBytes(64);
+    const itemKey: SymmetricKey = {
+      encKey: itemKeyBytes.subarray(0, 32),
+      macKey: itemKeyBytes.subarray(32, 64),
+    };
+    const revision = "2026-11-30T00:00:00.000Z";
+    const cipherWithItemKey = {
+      id: "cipher-itemkey",
+      type: 1,
+      key: encryptType2(itemKeyBytes, userKey),
+      name: encryptType2("Item key login", itemKey),
+      revisionDate: revision,
+      deletedDate: null,
+      login: {
+        username: encryptType2("itemuser", itemKey),
+        password: null,
+        totp: null,
+        uris: null,
+      },
+    };
+    const cipherPlain = {
+      id: "cipher-plain",
+      type: 1,
+      name: encryptType2("Plain login", userKey),
+      revisionDate: revision,
+      deletedDate: null,
+      login: {
+        username: encryptType2("plainuser", userKey),
+        password: null,
+        totp: null,
+        uris: null,
+      },
+    };
+    const mock = await mockVault({
+      prelogin: { kdf: 0, kdfIterations: 1_000 },
+      profileKey: protectedKey,
+      ciphers: [cipherWithItemKey, cipherPlain],
+      email,
+      password,
+    });
+    const zeroSpy = spyOn(vaultCrypto, "zeroSymmetricKey");
+    try {
+      const driver = makeDriver(mock.baseUrl, email, password);
+      const listed = await driver.list();
+      expect("items" in listed).toBe(true);
+      if ("items" in listed) {
+        expect(listed.items).toHaveLength(2);
+        expect(listed.items.every((item) => item.decryptable)).toBe(true);
+      }
+
+      // Both reveals decrypt: the second uses the SHARED user key, so if
+      // decodeCipher had zeroed the shared key instead of the owned item
+      // key, this reveal would come back undecryptable.
+      const first = await driver.reveal({ sourceId: "src_1", ref: "cipher-itemkey" });
+      expect("fields" in first && first.fields.username).toBe("itemuser");
+      const second = await driver.reveal({ sourceId: "src_1", ref: "cipher-plain" });
+      expect("fields" in second && second.fields.username).toBe("plainuser");
+
+      // The owned item key was zeroed after use (every recorded argument
+      // buffer is all-zero after its call).
+      expect(zeroSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+      for (const call of zeroSpy.mock.calls) {
+        const key = call[0] as SymmetricKey;
+        expect(key.encKey.every((b) => b === 0)).toBe(true);
+        expect(key.macKey.every((b) => b === 0)).toBe(true);
+      }
+      driver.dispose();
+    } finally {
+      zeroSpy.mockRestore();
+    }
+  });
+});
+
+describe("VaultwardenDriver PascalCase alias tolerance (CR19-04)", () => {
+  test("a PascalCase upstream answer unlocks, lists and reveals identically to camelCase", async () => {
+    const email = "pascal@example.com";
+    const password = "pw";
+    const { userKey, protectedKey } = await unlockedFixture(email, password);
+    const revision = "2026-11-30T00:00:00.000Z";
+    // The same fixture answer under PascalCase keys — Bitwarden's
+    // serializer has shipped both casings across versions, and the driver
+    // tolerates either (documented external-format exception).
+    const pascalCipher = {
+      Id: "cipher-pascal",
+      Type: 1,
+      Name: encryptType2("Pascal login", userKey),
+      RevisionDate: revision,
+      DeletedDate: null,
+      Login: {
+        Username: encryptType2("pascaluser", userKey),
+        Password: null,
+        Totp: null,
+        Uris: [{ Uri: encryptType2("https://pascal.example", userKey) }],
+      },
+    };
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/identity/accounts/prelogin" && req.method === "POST") {
+          return Response.json({ Kdf: 0, KdfIterations: 1_000 });
+        }
+        if (url.pathname === "/identity/connect/token" && req.method === "POST") {
+          return Response.json({ access_token: "tok_pascal", expires_in: 3600 });
+        }
+        if (req.headers.get("authorization") !== "Bearer tok_pascal") {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (url.pathname === "/api/sync") {
+          return Response.json({ Profile: { Key: protectedKey }, Ciphers: [pascalCipher] });
+        }
+        if (url.pathname.startsWith("/api/ciphers/")) {
+          return Response.json(pascalCipher);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    servers.push(server);
+
+    const driver = makeDriver(`http://127.0.0.1:${server.port}`, email, password);
+    // Kdf/KdfIterations/Key aliases carry the unlock.
+    const probe = await driver.probe();
+    expect(probe.ok).toBe(true);
+
+    // Profile/Ciphers/Id/Type/Name/RevisionDate/DeletedDate/Login/Username/
+    // Uri aliases carry the list.
+    const listed = await driver.list();
+    expect("items" in listed).toBe(true);
+    if ("items" in listed) {
+      expect(listed.items).toHaveLength(1);
+      expect(listed.items[0]).toMatchObject({
+        externalRef: "cipher-pascal",
+        type: "login",
+        label: "Pascal login",
+        revision,
+        updatedAt: revision,
+        deletedAt: null,
+        decryptable: true,
+      });
+      expect(listed.items[0]?.fieldPresence).toEqual({
+        username: true,
+        password: false,
+        totp: false,
+      });
+      expect(listed.items[0]?.uris).toEqual([{ uri: "https://pascal.example" }]);
+    }
+
+    const revealed = await driver.reveal({ sourceId: "src_1", ref: "cipher-pascal", revision });
+    expect("fields" in revealed).toBe(true);
+    if ("fields" in revealed) {
+      expect(revealed.fields).toEqual({ username: "pascaluser" });
+      expect(revealed.revision).toBe(revision);
+    }
     driver.dispose();
   });
 });
