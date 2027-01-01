@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.10.24](https://github.com/AngerHuman/Muzzle/compare/v0.10.23...v0.10.24) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* release 0.10.24 ([836309c](https://github.com/AngerHuman/Muzzle/commit/836309c88e014686473ad083310ea59db0bd54d2))
+
 ## [0.10.23](https://github.com/AngerHuman/Muzzle/compare/v0.10.14...v0.10.23) (2027-01-01)
 
 
