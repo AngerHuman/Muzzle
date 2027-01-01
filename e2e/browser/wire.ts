@@ -49,6 +49,15 @@ export function setHubToken(t: string): void {
   token = t;
 }
 
+/**
+ * The admin token set via setHubToken. hubApi attaches it automatically; the
+ * operator live-view WebSocket upgrade needs it raw for its Authorization
+ * header (the ticket itself rides the first WS frame, never the URL).
+ */
+export function getHubToken(): string {
+  return token;
+}
+
 export async function hubApi(p: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   if (token) headers.set("authorization", `Bearer ${token}`);

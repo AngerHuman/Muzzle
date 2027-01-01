@@ -1,5 +1,6 @@
 import {
   type AdminOperationProjection,
+  type BrowserTakeoverUpdatedPayload,
   CONFIG_FIELD_TYPES,
   EXCLAVE_STATUSES,
   type ExclaveRecord,
@@ -12,6 +13,7 @@ import {
   type SourceKindDescriptor,
   type SourceRecord,
 } from "@muzzle/protocol/admin";
+import { BROWSER_TAKEOVER_STATUSES } from "@muzzle/protocol/browser-takeover";
 import { OPERATION_STATUSES } from "@muzzle/protocol/operations";
 import { UPDATE_STATUSES } from "@muzzle/protocol/update";
 import {
@@ -33,6 +35,7 @@ import {
   IsOptional,
   IsString,
   isRecord,
+  Min,
   Type,
   ValidateNested,
   Validator,
@@ -463,6 +466,228 @@ export class SourceKindDescriptorDto extends Validator {
   config!: SourceConfigDto;
 }
 
+// --- HITP Phase 1 PR 5: the browser live-view wire shapes ------------------------
+//
+// The producer interfaces live server-side (server/src/features/browser/
+// service.ts: BrowserSessionAdminProjection / BrowserTakeoverAdminProjection,
+// routes.ts answer shapes), so unlike the DTOs above there is no protocol
+// interface to assert against — the runtime guards in ./types check EVERY
+// field the console dereferences, which is the load-bearing half of the
+// CR22-03 contract here. Only the admin-event payload has a protocol
+// interface (BrowserTakeoverUpdatedPayload) and gets the compile assertion
+// below.
+
+/** The session statuses of the admin projection (server: BrowserSessionStatus). */
+const BROWSER_SESSION_STATUSES = ["active", "terminated"] as const;
+
+/**
+ * The compact takeover projection carried by the sessions list (with the
+ * relay-sourced `viewerCount`), the claim/release answers and the
+ * `takeover_state` WS frames (without it). Never lease ids, input, pixels
+ * or coordinates.
+ */
+export class BrowserTakeoverProjectionDto extends Validator {
+  @IsIn(BROWSER_TAKEOVER_STATUSES)
+  status!: string;
+
+  @IsString()
+  @IsNullable()
+  operationId!: string | null;
+
+  @IsString()
+  @IsNullable()
+  reason!: string | null;
+
+  @IsString()
+  @IsNullable()
+  claimedBy!: string | null;
+
+  @IsString()
+  @IsNullable()
+  expiresAt!: string | null;
+
+  // Present only on the sessions-list projection (the route layer adds it
+  // from the live relay); absent on claim/release answers and WS frames.
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  viewerCount?: number;
+}
+
+/** One row of `GET /api/browser/sessions` (the safe admin projection). */
+export class BrowserSessionProjectionDto extends Validator {
+  @IsString()
+  sessionId!: string;
+
+  @IsString()
+  exclaveId!: string;
+
+  @IsIn(BROWSER_SESSION_STATUSES)
+  status!: string;
+
+  // Hostname of the last completed navigation; null when none completed.
+  @IsString()
+  @IsNullable()
+  urlHost!: string | null;
+
+  @IsString()
+  createdAt!: string;
+
+  @IsString()
+  grantExpiresAt!: string;
+
+  @ValidateNested()
+  @Type(() => BrowserTakeoverProjectionDto)
+  takeover!: BrowserTakeoverProjectionDto;
+}
+
+/** The `POST .../live-ticket` answer: the single-use ticket, returned once. */
+export class BrowserLiveTicketResponseDto extends Validator {
+  @IsString()
+  ticket!: string;
+
+  @IsString()
+  expiresAt!: string;
+}
+
+/** The `POST .../takeover/claim` answer. */
+export class BrowserTakeoverClaimResponseDto extends Validator {
+  @IsString()
+  leaseId!: string;
+
+  @IsString()
+  status!: string;
+
+  @IsString()
+  @IsNullable()
+  operationId!: string | null;
+
+  @IsString()
+  expiresAt!: string;
+
+  @IsString()
+  claimedBy!: string;
+
+  @ValidateNested()
+  @Type(() => BrowserTakeoverProjectionDto)
+  @IsNullable()
+  takeover!: BrowserTakeoverProjectionDto | null;
+}
+
+/** The `POST .../takeover/release` answer. */
+export class BrowserTakeoverReleaseResponseDto extends Validator {
+  @IsBoolean()
+  ok!: boolean;
+
+  @IsBoolean()
+  released!: boolean;
+
+  @IsString()
+  @IsNullable()
+  operationId!: string | null;
+
+  @ValidateNested()
+  @Type(() => BrowserTakeoverProjectionDto)
+  @IsNullable()
+  takeover!: BrowserTakeoverProjectionDto | null;
+}
+
+/** The `browser.takeover.updated` admin-event payload (protocol interface). */
+export class BrowserTakeoverUpdatedPayloadDto extends Validator {
+  @IsString()
+  sessionId!: string;
+
+  @IsIn(BROWSER_TAKEOVER_STATUSES)
+  status!: string;
+
+  @IsString()
+  @IsNullable()
+  operationId!: string | null;
+
+  @IsString()
+  @IsNullable()
+  reason!: string | null;
+
+  @IsString()
+  @IsNullable()
+  claimedBy!: string | null;
+
+  @IsString()
+  @IsNullable()
+  expiresAt!: string | null;
+}
+
+// --- the live-view WS server frames (Hub → client, JSON control plane) ------------
+//
+// Unknown keys are tolerated (the default strip policy) so a hub that adds a
+// field never breaks an older console; unknown frame TYPES are ignored by the
+// consumer's dispatch, so old and new clients coexist.
+
+/** The viewport dimensions of an auth_ok frame (CSS pixels). */
+export class BrowserLiveViewportDto extends Validator {
+  @Min(1)
+  @IsInt()
+  width!: number;
+
+  @Min(1)
+  @IsInt()
+  height!: number;
+}
+
+/** The auth_ok frame: the relay's role decision plus the current projections. */
+export class BrowserLiveAuthOkFrameDto extends Validator {
+  @IsIn(["auth_ok"])
+  type!: string;
+
+  @IsIn(["controller", "viewer"])
+  role!: string;
+
+  @ValidateNested()
+  @Type(() => BrowserTakeoverProjectionDto)
+  @IsNullable()
+  takeover!: BrowserTakeoverProjectionDto | null;
+
+  @ValidateNested()
+  @Type(() => BrowserLiveViewportDto)
+  @IsNullable()
+  viewport!: BrowserLiveViewportDto | null;
+}
+
+/** The frame_suppressed control frame — zero pixel bytes, credit-consuming. */
+export class BrowserLiveFrameSuppressedFrameDto extends Validator {
+  @IsIn(["frame_suppressed"])
+  type!: string;
+
+  @Min(0)
+  @IsInt()
+  seq!: number;
+
+  @IsIn(["sensitive", "unmaskable"])
+  reason!: string;
+}
+
+/** The takeover_state frame pushed on every takeover transition. */
+export class BrowserLiveTakeoverStateFrameDto extends Validator {
+  @IsIn(["takeover_state"])
+  type!: string;
+
+  @ValidateNested()
+  @Type(() => BrowserTakeoverProjectionDto)
+  takeover!: BrowserTakeoverProjectionDto;
+}
+
+/** The error frame (structured refusals, e.g. shortcut_blocked). */
+export class BrowserLiveErrorFrameDto extends Validator {
+  @IsIn(["error"])
+  type!: string;
+
+  @IsString()
+  code!: string;
+
+  @IsString()
+  message!: string;
+}
+
 // --- compile-time protocol contract checks (CR22-03) ---------------------------
 //
 // Every wire DTO above mirrors a @muzzle/protocol interface. These assertions
@@ -512,4 +737,7 @@ type _SourceConfigContract = AssertContract<
 >;
 type _SourceKindDescriptorContract = AssertContract<
   WireDtoContract<SourceKindDescriptorDto, SourceKindDescriptor>
+>;
+type _BrowserTakeoverUpdatedPayloadContract = AssertContract<
+  WireDtoContract<BrowserTakeoverUpdatedPayloadDto, BrowserTakeoverUpdatedPayload>
 >;

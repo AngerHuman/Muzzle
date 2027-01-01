@@ -1,21 +1,29 @@
 /**
  * Shared WebSocket stub for live-path tests. It records every frame the client
  * sends (`sent`) so tests can assert what the page requested from the hub, and
- * it exposes `fireOpen`/`fireMessage`/`fireRaw`/`fireClose` so the test can
- * drive the socket the way the hub does.
+ * it exposes `fireOpen`/`fireMessage`/`fireRaw`/`fireBinary`/`fireClose` so the
+ * test can drive the socket the way the hub does. `binaryType` is a plain
+ * property so a client under test can set `"arraybuffer"` and the test can
+ * assert it; `fireBinary` delivers an ArrayBuffer frame (the browser-live
+ * relay's binary JPEG frames).
  */
 export class StubWebSocket {
   static instances: StubWebSocket[] = [];
   static CONNECTING = 0;
   static OPEN = 1;
+  static CLOSING = 2;
   static CLOSED = 3;
 
   readyState = StubWebSocket.CONNECTING;
+  binaryType = "blob";
   /** Every payload passed to `send`, verbatim. */
   sent: string[] = [];
+  /** The code/reason of the last `close()` call, when any. */
+  closeCode: number | null = null;
+  closeReason: string | null = null;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: ((event: { code: number; reason: string }) => void) | null = null;
+  onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
   onerror: (() => void) | null = null;
 
   constructor(readonly url: string = "ws://localhost/ws/admin") {
@@ -26,8 +34,10 @@ export class StubWebSocket {
     this.sent.push(data);
   }
 
-  close(): void {
+  close(code = 1000, reason = ""): void {
     this.readyState = StubWebSocket.CLOSED;
+    this.closeCode = code;
+    this.closeReason = reason;
   }
 
   /** Drive the live path the way the hub does: open, then frames. */
@@ -36,9 +46,9 @@ export class StubWebSocket {
     this.onopen?.();
   }
 
-  fireClose(): void {
+  fireClose(code = 1000, reason = ""): void {
     this.readyState = StubWebSocket.CLOSED;
-    this.onclose?.();
+    this.onclose?.({ code, reason });
   }
 
   fireMessage(event: unknown): void {
@@ -46,6 +56,11 @@ export class StubWebSocket {
   }
 
   fireRaw(data: string): void {
+    this.onmessage?.({ data });
+  }
+
+  /** Delivers one binary frame (an ArrayBuffer, as with binaryType="arraybuffer"). */
+  fireBinary(data: ArrayBuffer): void {
     this.onmessage?.({ data });
   }
 
@@ -59,6 +74,11 @@ export class StubWebSocket {
         return "";
       }
     });
+  }
+
+  /** Frames this socket sent, parsed as JSON (throws on a non-JSON frame). */
+  sentJson(): unknown[] {
+    return this.sent.map((frame) => JSON.parse(frame));
   }
 }
 

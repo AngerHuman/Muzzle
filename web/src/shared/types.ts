@@ -1,5 +1,6 @@
 import {
   type AdminOperationProjection,
+  type BrowserTakeoverUpdatedPayload,
   type ExclaveRecord,
   type ExclaveSession,
   type OpLogEntry,
@@ -7,6 +8,7 @@ import {
   type SourceKindDescriptor,
   type SourceRecord,
 } from "@muzzle/protocol/admin";
+import { type BrowserTakeoverStatus } from "@muzzle/protocol/browser-takeover";
 import {
   type BuildTarget,
   compareProductVersions,
@@ -22,6 +24,16 @@ import {
 } from "@muzzle/protocol/vocabulary";
 import {
   AdminOperationProjectionDto,
+  BrowserLiveAuthOkFrameDto,
+  BrowserLiveErrorFrameDto,
+  BrowserLiveFrameSuppressedFrameDto,
+  BrowserLiveTakeoverStateFrameDto,
+  BrowserLiveTicketResponseDto,
+  BrowserSessionProjectionDto,
+  BrowserTakeoverClaimResponseDto,
+  BrowserTakeoverProjectionDto,
+  BrowserTakeoverReleaseResponseDto,
+  BrowserTakeoverUpdatedPayloadDto,
   ExclaveRecordDto,
   ExclaveSessionDto,
   OpLogEntryDto,
@@ -38,6 +50,7 @@ export type {
   AdminOperationProjection,
   AdminReqId,
   ApprovalsListResponse,
+  BrowserTakeoverUpdatedPayload,
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveStatus,
@@ -55,6 +68,14 @@ export type {
   SudoRotationStatus,
 } from "@muzzle/protocol/admin";
 export { isSudoRequestsResponse } from "@muzzle/protocol/admin";
+// The browser-takeover vocabulary (HITP Phase 1): the status list and the
+// shared deadline limits. Dependency-free by design, so the console imports
+// it without pulling Validator subclasses into its program.
+export {
+  BROWSER_TAKEOVER_LIMITS,
+  BROWSER_TAKEOVER_STATUSES,
+  type BrowserTakeoverStatus,
+} from "@muzzle/protocol/browser-takeover";
 // The execd's own SemVer helpers (pure): the console compares the attested
 // executor version with the latest public release and the allowed range.
 export {
@@ -230,6 +251,214 @@ export function isOpLogEntry(value: unknown): value is OpLogEntry {
 export function isAdminOperationProjection(value: unknown): value is AdminOperationProjection {
   return AdminOperationProjectionDto.validate(value).ok;
 }
+
+// --- HITP Phase 1 PR 5: the browser live-view wire shapes -------------------------
+//
+// The producer interfaces live server-side (BrowserSessionAdminProjection /
+// BrowserTakeoverAdminProjection in server/src/features/browser/service.ts),
+// so the console declares its own consumption shapes here; the runtime guards
+// below check EVERY field the pages dereference (the load-bearing half of the
+// wire contract — the CR22-03 compile assertions only cover the protocol-owned
+// admin-event payload). Metadata only: never lease ids beyond the claim
+// answer, never input, pixels or coordinates.
+
+/**
+ * The compact takeover projection as the console consumes it. `viewerCount`
+ * rides only the sessions-list rows (the route layer adds it from the live
+ * relay); the claim/release answers and the `takeover_state` WS frames omit
+ * it.
+ */
+export interface BrowserTakeoverProjection {
+  status: BrowserTakeoverStatus;
+  operationId: string | null;
+  reason: string | null;
+  claimedBy: string | null;
+  /** ISO deadline of the current state; null when no deadline applies. */
+  expiresAt: string | null;
+  viewerCount?: number;
+}
+
+/** One row of `GET /api/browser/sessions` (the safe admin projection). */
+export interface BrowserSessionProjection {
+  sessionId: string;
+  exclaveId: string;
+  status: "active" | "terminated";
+  /** Hostname of the last completed navigation; null when none completed. */
+  urlHost: string | null;
+  createdAt: string;
+  grantExpiresAt: string;
+  takeover: BrowserTakeoverProjection;
+}
+
+/** The `POST .../live-ticket` answer: the single-use ticket, returned once. */
+export interface BrowserLiveTicketResponse {
+  ticket: string;
+  expiresAt: string;
+}
+
+/** The `POST .../takeover/claim` answer (carries the exclusive lease id). */
+export interface BrowserTakeoverClaimResponse {
+  leaseId: string;
+  status: string;
+  operationId: string | null;
+  expiresAt: string;
+  claimedBy: string;
+  takeover: BrowserTakeoverProjection | null;
+}
+
+/** The `POST .../takeover/release` answer. */
+export interface BrowserTakeoverReleaseResponse {
+  ok: boolean;
+  released: boolean;
+  operationId: string | null;
+  takeover: BrowserTakeoverProjection | null;
+}
+
+/** Console label per takeover status — exhaustive over the protocol union. */
+export const TAKEOVER_STATUS_LABELS: Record<BrowserTakeoverStatus, string> = {
+  none: "None",
+  requested: "Takeover requested",
+  active: "Operator in control",
+};
+
+/**
+ * Runtime guard for the takeover projection crossing the wire (sessions
+ * list rows, claim/release answers, `takeover_state` frames). Backed by
+ * `BrowserTakeoverProjectionDto` (`./wire-dtos`).
+ */
+export function isBrowserTakeoverProjection(value: unknown): value is BrowserTakeoverProjection {
+  return BrowserTakeoverProjectionDto.validate(value).ok;
+}
+
+/**
+ * Runtime guard for one `GET /api/browser/sessions` row. A row that fails
+ * here is a wire-contract drift, not an empty list — the API helper answers
+ * MalformedReply instead of dropping it silently.
+ */
+export function isBrowserSessionProjection(value: unknown): value is BrowserSessionProjection {
+  return BrowserSessionProjectionDto.validate(value).ok;
+}
+
+/** Runtime guard for the live-ticket answer. */
+export function isBrowserLiveTicketResponse(value: unknown): value is BrowserLiveTicketResponse {
+  return BrowserLiveTicketResponseDto.validate(value).ok;
+}
+
+/** Runtime guard for the claim answer. */
+export function isBrowserTakeoverClaimResponse(
+  value: unknown,
+): value is BrowserTakeoverClaimResponse {
+  return BrowserTakeoverClaimResponseDto.validate(value).ok;
+}
+
+/** Runtime guard for the release answer. */
+export function isBrowserTakeoverReleaseResponse(
+  value: unknown,
+): value is BrowserTakeoverReleaseResponse {
+  return BrowserTakeoverReleaseResponseDto.validate(value).ok;
+}
+
+/**
+ * Runtime guard for the `browser.takeover.updated` admin-event payload
+ * (AdminLiveProvider forwards every event unvalidated; the consumer
+ * validates what it dereferences). Backed by
+ * `BrowserTakeoverUpdatedPayloadDto`, which mirrors the protocol interface.
+ */
+export function isBrowserTakeoverUpdatedPayload(
+  value: unknown,
+): value is BrowserTakeoverUpdatedPayload {
+  return BrowserTakeoverUpdatedPayloadDto.validate(value).ok;
+}
+
+// --- the live-view WS server frames (JSON control plane, Hub → client) -------------
+
+/** The viewport dimensions of an auth_ok frame (CSS pixels). */
+export interface BrowserLiveViewport {
+  width: number;
+  height: number;
+}
+
+/** The role the relay assigned on auth_ok. */
+export type BrowserLiveRole = "controller" | "viewer";
+
+/** The auth_ok frame: the role decision plus the current projections. */
+export interface BrowserLiveAuthOkFrame {
+  type: "auth_ok";
+  role: BrowserLiveRole;
+  takeover: BrowserTakeoverProjection | null;
+  viewport: BrowserLiveViewport | null;
+}
+
+/** The frame_suppressed control frame — zero pixel bytes, credit-consuming. */
+export interface BrowserLiveFrameSuppressedFrame {
+  type: "frame_suppressed";
+  seq: number;
+  reason: "sensitive" | "unmaskable";
+}
+
+/** The takeover_state frame pushed on every takeover transition. */
+export interface BrowserLiveTakeoverStateFrame {
+  type: "takeover_state";
+  takeover: BrowserTakeoverProjection;
+}
+
+/** The error frame (structured refusals, e.g. shortcut_blocked). */
+export interface BrowserLiveErrorFrame {
+  type: "error";
+  code: string;
+  message: string;
+}
+
+/** Runtime guard for the auth_ok frame. */
+export function isBrowserLiveAuthOkFrame(value: unknown): value is BrowserLiveAuthOkFrame {
+  return BrowserLiveAuthOkFrameDto.validate(value).ok;
+}
+
+/** Runtime guard for the frame_suppressed control frame. */
+export function isBrowserLiveFrameSuppressedFrame(
+  value: unknown,
+): value is BrowserLiveFrameSuppressedFrame {
+  return BrowserLiveFrameSuppressedFrameDto.validate(value).ok;
+}
+
+/** Runtime guard for the takeover_state frame. */
+export function isBrowserLiveTakeoverStateFrame(
+  value: unknown,
+): value is BrowserLiveTakeoverStateFrame {
+  return BrowserLiveTakeoverStateFrameDto.validate(value).ok;
+}
+
+/** Runtime guard for the error frame. */
+export function isBrowserLiveErrorFrame(value: unknown): value is BrowserLiveErrorFrame {
+  return BrowserLiveErrorFrameDto.validate(value).ok;
+}
+
+// --- the operator-input events the modal sends (client → Hub) ------------------------
+
+/**
+ * The mouse-button vocabulary. Mirrors the protocol's OPERATOR_MOUSE_BUTTONS
+ * ("left" | "middle" | "right"); declared locally because the protocol module
+ * that exports it (@muzzle/protocol/browser-dto) pulls Validator subclass
+ * declarations into the program, which the web tsconfig's
+ * strictPropertyInitialization rejects — the same reason
+ * @muzzle/protocol/browser-takeover is dependency-free.
+ */
+export type OperatorMouseButton = "left" | "middle" | "right";
+
+/**
+ * One operator-input event the live modal sends inside an `input` frame.
+ * Mirrors the protocol's OperatorInputDto companion rules (mouse_move takes
+ * x+y only; mouse_down/mouse_up take x+y+button; wheel takes x+y+deltaX+
+ * deltaY; key_down/key_up take key only; insert_text takes text only) — the
+ * Hub validates every frame against the DTO, so a malformed event is refused
+ * server-side, never dispatched.
+ */
+export type OperatorInputEvent =
+  | { action: "mouse_move"; x: number; y: number }
+  | { action: "mouse_down" | "mouse_up"; x: number; y: number; button: OperatorMouseButton }
+  | { action: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
+  | { action: "key_down" | "key_up"; key: string }
+  | { action: "insert_text"; text: string };
 
 /**
  * The three access modes in display order, with the one sentence each surface

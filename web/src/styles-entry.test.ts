@@ -21,6 +21,7 @@ const EXPECTED_ORDER = [
   "styles/form-extras.css",
   "styles/exclaves.css",
   "styles/logs.css",
+  "styles/browser.css",
   "styles/theme.css",
   "styles/print.css",
 ];

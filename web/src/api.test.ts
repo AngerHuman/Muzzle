@@ -2,11 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { exclave, sudoState } from "../test/fixtures";
 import {
   ApiError,
+  browserLiveWsUrl,
   buildExclave,
+  claimBrowserTakeover,
+  createBrowserLiveTicket,
   downloadExclaveArtifact,
   fetchHealth,
   fetchSession,
   listApprovals,
+  listBrowserSessions,
   listLogs,
   listSourceKinds,
   listSources,
@@ -15,11 +19,12 @@ import {
   MalformedReply,
   probeSession,
   redeemPairCode,
+  releaseBrowserTakeover,
   revokeExclaveSudo,
   UNAUTHORIZED_EVENT,
   updateExclaveSudo,
 } from "./api";
-import type { SourceSummary, SudoRequestRecord } from "./shared/types";
+import type { BrowserSessionProjection, SourceSummary, SudoRequestRecord } from "./shared/types";
 
 const realFetch = globalThis.fetch;
 
@@ -279,5 +284,157 @@ describe("query building (CR17-03)", () => {
     expect(calls[0]?.url).toBe("/api/approvals");
     await listApprovals({ status: "waiting_human", limit: 20 });
     expect(calls[1]?.url).toBe("/api/approvals?status=waiting_human&limit=20");
+  });
+});
+
+// --- browser live view (HITP Phase 1 PR 5) -----------------------------------------
+
+const SESSION_ID = "bs_0123456789abcdef0123456789abcdef";
+const LEASE_ID = `lse_${"ab".repeat(16)}`;
+
+function browserSessionRow(): BrowserSessionProjection {
+  return {
+    sessionId: SESSION_ID,
+    exclaveId: "ex_1",
+    status: "active",
+    urlHost: "login.poc.test",
+    createdAt: "2026-12-12T09:59:00.000Z",
+    grantExpiresAt: "2026-12-12T10:59:00.000Z",
+    takeover: {
+      status: "requested",
+      operationId: "op_1",
+      reason: "Need a human",
+      claimedBy: null,
+      expiresAt: "2026-12-12T10:04:00.000Z",
+      viewerCount: 1,
+    },
+  };
+}
+
+describe("browser live-view endpoints", () => {
+  test("listBrowserSessions GETs /api/browser/sessions and guards every row", async () => {
+    const calls = mockFetch(() => Response.json({ sessions: [browserSessionRow()] }));
+    const rows = await listBrowserSessions();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.takeover.viewerCount).toBe(1);
+    expect(calls[0]?.url).toBe("/api/browser/sessions");
+    expect(calls[0]?.init?.credentials).toBe("include");
+  });
+
+  test("listBrowserSessions throws MalformedReply on a bad envelope or a bad row", async () => {
+    for (const body of [
+      {},
+      { sessions: "nope" },
+      { sessions: [{ sessionId: 42 }] },
+      {
+        sessions: [
+          {
+            ...browserSessionRow(),
+            takeover: {
+              status: "bogus",
+              operationId: null,
+              reason: null,
+              claimedBy: null,
+              expiresAt: null,
+            },
+          },
+        ],
+      },
+    ]) {
+      mockFetch(() => Response.json(body));
+      await expect(listBrowserSessions()).rejects.toBeInstanceOf(MalformedReply);
+    }
+  });
+
+  test("createBrowserLiveTicket POSTs an empty JSON object (the CSRF shape)", async () => {
+    const calls = mockFetch(() =>
+      Response.json({ ticket: "cd".repeat(32), expiresAt: "2026-12-12T10:00:30.000Z" }),
+    );
+    const ticket = await createBrowserLiveTicket(SESSION_ID);
+    expect(ticket.ticket).toBe("cd".repeat(32));
+    expect(calls[0]?.url).toBe(`/api/browser/sessions/${SESSION_ID}/live-ticket`);
+    expect(calls[0]?.init?.method).toBe("POST");
+    expect(calls[0]?.init?.body).toBe("{}");
+    expect(new Headers(calls[0]?.init?.headers).get("content-type")).toBe("application/json");
+  });
+
+  test("createBrowserLiveTicket throws MalformedReply on a garbage answer", async () => {
+    mockFetch(() => Response.json({ ticket: 42 }));
+    await expect(createBrowserLiveTicket(SESSION_ID)).rejects.toBeInstanceOf(MalformedReply);
+  });
+
+  test("claimBrowserTakeover POSTs {} and guards the answer", async () => {
+    const calls = mockFetch(() =>
+      Response.json({
+        leaseId: LEASE_ID,
+        status: "active",
+        operationId: "op_1",
+        expiresAt: "2026-12-12T10:14:00.000Z",
+        claimedBy: "Ops",
+        takeover: {
+          status: "active",
+          operationId: "op_1",
+          reason: null,
+          claimedBy: "Ops",
+          expiresAt: "2026-12-12T10:14:00.000Z",
+        },
+      }),
+    );
+    const claim = await claimBrowserTakeover(SESSION_ID);
+    expect(claim.leaseId).toBe(LEASE_ID);
+    expect(calls[0]?.url).toBe(`/api/browser/sessions/${SESSION_ID}/takeover/claim`);
+    expect(calls[0]?.init?.body).toBe("{}");
+
+    mockFetch(() => Response.json({ leaseId: LEASE_ID }));
+    await expect(claimBrowserTakeover(SESSION_ID)).rejects.toBeInstanceOf(MalformedReply);
+  });
+
+  test("releaseBrowserTakeover POSTs the lease id and guards the answer", async () => {
+    const calls = mockFetch(() =>
+      Response.json({
+        ok: true,
+        released: true,
+        operationId: "op_1",
+        takeover: {
+          status: "none",
+          operationId: "op_1",
+          reason: null,
+          claimedBy: null,
+          expiresAt: null,
+        },
+      }),
+    );
+    const released = await releaseBrowserTakeover(SESSION_ID, LEASE_ID);
+    expect(released.released).toBe(true);
+    expect(calls[0]?.url).toBe(`/api/browser/sessions/${SESSION_ID}/takeover/release`);
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ leaseId: LEASE_ID }));
+
+    mockFetch(() => Response.json({ ok: "yes" }));
+    await expect(releaseBrowserTakeover(SESSION_ID, LEASE_ID)).rejects.toBeInstanceOf(
+      MalformedReply,
+    );
+  });
+
+  test("the browser endpoints dispatch UNAUTHORIZED_EVENT on a 401", async () => {
+    mockFetch(() => new Response(JSON.stringify({ error: "no" }), { status: 401 }));
+    let events = 0;
+    const listener = () => {
+      events += 1;
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, listener);
+    await expect(listBrowserSessions()).rejects.toBeInstanceOf(ApiError);
+    await expect(createBrowserLiveTicket(SESSION_ID)).rejects.toBeInstanceOf(ApiError);
+    window.removeEventListener(UNAUTHORIZED_EVENT, listener);
+    expect(events).toBe(2);
+  });
+
+  test("browserLiveWsUrl derives ws:// from the page origin with no query or ticket", () => {
+    expect(browserLiveWsUrl(SESSION_ID)).toBe(
+      `ws://localhost/ws/browser/sessions/${SESSION_ID}/live`,
+    );
+    // No query string, no fragment, no ticket in the URL.
+    const url = new URL(browserLiveWsUrl(SESSION_ID));
+    expect(url.search).toBe("");
+    expect(url.hash).toBe("");
   });
 });

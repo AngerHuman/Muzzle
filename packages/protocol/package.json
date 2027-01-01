@@ -19,6 +19,7 @@
     "./egress-dto": "./src/egress-dto.ts",
     "./guards": "./src/guards.ts",
     "./browser-dto": "./src/browser-dto.ts",
+    "./browser-live-frame": "./src/browser-live-frame.ts",
     "./browser-takeover": "./src/browser-takeover.ts",
     "./host-state": "./src/host-state.ts",
     "./operations": "./src/operations.ts",

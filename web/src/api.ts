@@ -1,5 +1,9 @@
 import type {
   ApprovalsListResponse,
+  BrowserLiveTicketResponse,
+  BrowserSessionProjection,
+  BrowserTakeoverClaimResponse,
+  BrowserTakeoverReleaseResponse,
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveRecord,
@@ -21,7 +25,15 @@ import type {
   SudoRequestsResponse,
   SudoRevokeResponse,
 } from "./shared/types";
-import { draftToCreateBody, draftToPatchBody, draftToPolicyPatchBody } from "./shared/types";
+import {
+  draftToCreateBody,
+  draftToPatchBody,
+  draftToPolicyPatchBody,
+  isBrowserLiveTicketResponse,
+  isBrowserSessionProjection,
+  isBrowserTakeoverClaimResponse,
+  isBrowserTakeoverReleaseResponse,
+} from "./shared/types";
 
 export const UNAUTHORIZED_EVENT = "muzzle:unauthorized";
 
@@ -547,4 +559,105 @@ export function decideApproval(
       ...(input.note !== undefined && input.note !== "" ? { note: input.note } : {}),
     },
   );
+}
+
+// --- browser live view (HITP Phase 1 PR 5) -----------------------------------------
+//
+// The operator surfaces PR 4 shipped (server/src/features/browser/routes.ts):
+// the sessions list, the single-use live-ticket mint, and the takeover
+// claim/release. Every mutation carries a JSON body (`{}` for the ticket and
+// the claim) — the strict cookie-CSRF guard requires a JSON Content-Type on
+// cookie-carrying mutations, so sendJson is used even for the empty bodies.
+// Every answer is runtime-guarded: a malformed reply is MalformedReply, never
+// a silently degraded page.
+
+/**
+ * The live browser sessions (`GET /api/browser/sessions`): the safe admin
+ * projection — hostname only, takeover projection + viewerCount, never the
+ * raw session. A missing/non-array `sessions` key or any malformed row is
+ * MalformedReply (listEnvelope alone only checks the array; the rows are
+ * guarded here).
+ */
+export async function listBrowserSessions(): Promise<BrowserSessionProjection[]> {
+  const payload = await request<Record<string, unknown>>("/api/browser/sessions");
+  const rows = payload?.sessions;
+  if (!Array.isArray(rows)) {
+    throw new MalformedReply("GET /api/browser/sessions did not answer a `sessions` array.");
+  }
+  if (!rows.every(isBrowserSessionProjection)) {
+    throw new MalformedReply("GET /api/browser/sessions answered a malformed session row.");
+  }
+  return rows;
+}
+
+/**
+ * Mints a single-use, session- and operator-bound live-view ticket
+ * (`POST /api/browser/sessions/:id/live-ticket`, body `{}`). The ticket is
+ * returned exactly once, in this response body — it never rides a URL.
+ */
+export async function createBrowserLiveTicket(
+  sessionId: string,
+): Promise<BrowserLiveTicketResponse> {
+  const payload = await sendJson<unknown>(
+    `/api/browser/sessions/${encodeURIComponent(sessionId)}/live-ticket`,
+    "POST",
+    {},
+  );
+  if (!isBrowserLiveTicketResponse(payload)) {
+    throw new MalformedReply("The live-ticket answer was malformed.");
+  }
+  return payload;
+}
+
+/**
+ * Claims the exclusive operator lease (`POST .../takeover/claim`, body
+ * `{}`). A 409 means another operator holds the lease — the caller maps it
+ * onto a conflict notice.
+ */
+export async function claimBrowserTakeover(
+  sessionId: string,
+): Promise<BrowserTakeoverClaimResponse> {
+  const payload = await sendJson<unknown>(
+    `/api/browser/sessions/${encodeURIComponent(sessionId)}/takeover/claim`,
+    "POST",
+    {},
+  );
+  if (!isBrowserTakeoverClaimResponse(payload)) {
+    throw new MalformedReply("The takeover claim answer was malformed.");
+  }
+  return payload;
+}
+
+/** Releases the operator lease (`POST .../takeover/release`, body `{leaseId}`). */
+export async function releaseBrowserTakeover(
+  sessionId: string,
+  leaseId: string,
+): Promise<BrowserTakeoverReleaseResponse> {
+  const payload = await sendJson<unknown>(
+    `/api/browser/sessions/${encodeURIComponent(sessionId)}/takeover/release`,
+    "POST",
+    { leaseId },
+  );
+  if (!isBrowserTakeoverReleaseResponse(payload)) {
+    throw new MalformedReply("The takeover release answer was malformed.");
+  }
+  return payload;
+}
+
+/**
+ * The live-view WebSocket URL (`/ws/browser/sessions/:id/live`), derived the
+ * same way the admin socket derives `/ws/admin`: the API base (empty =
+ * same-origin) with http→ws, the base path kept for subpath reverse proxies,
+ * and NO query or ticket in the URL — the single-use ticket travels as the
+ * first WS frame, never in a URL.
+ */
+export function browserLiveWsUrl(sessionId: string): string {
+  const docOrigin = globalThis.location?.origin;
+  const baseOrigin = docOrigin && docOrigin !== "null" ? docOrigin : "http://localhost";
+  const url = new URL(API_BASE || baseOrigin, baseOrigin);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}/ws/browser/sessions/${encodeURIComponent(sessionId)}/live`;
+  url.search = "";
+  url.hash = "";
+  return url.toString();
 }

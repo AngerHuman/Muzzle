@@ -15,6 +15,7 @@ The shell routes (`src/shared/routes.ts`) are:
 | `/secrets`  | Secrets  | vault inventory: create/edit/delete secrets, `plain` / `inject` / `browser` modes, bindings to sources; stat cards on top                                                                                                                 |
 | `/sources`  | Sources  | external secret sources: kinds, create/edit, probe, sync                                                                                                                                                                                  |
 | `/logs`     | Logs     | the unified **flight recorder**: one chronological, filterable, live-updating ledger over ops log + sudo request history (lifecycle RPCs fold into one row per request), with an inspector drawer, pause buffer and deep-linkable filters |
+| `/browser`  | Browser  | live browser sessions + the operator live view / exclusive takeover (`BrowserPage` + `BrowserLiveModal`; HITP Phase 1)                                                                                                                    |
 
 Aggregate stats and the session list are also exposed as admin REST
 (`GET /api/stats`, `GET /api/sessions` — see below and `server/README.md`).
@@ -184,6 +185,11 @@ The pages call the real server API (`src/api.ts`):
 | GET            | `/api/sudo/requests?requestId=`                         | One full audit record (the only surface with the complete `args` argv; list rows carry `argsCount` + `argsPreview`) |
 | GET            | `/api/sudo/rotation-status?kid=`                        | Grant-key rotation gate over the enabled exclaves' `pinnedGrantKids`                                                |
 | WS             | `/ws/admin`                                             | Live admin event tail (logs page)                                                                                   |
+| GET            | `/api/browser/sessions`                                 | Browser session list (`listBrowserSessions`) — metadata-only projection with takeover state                         |
+| POST           | `/api/browser/sessions/:id/live-ticket`                 | Mint a single-use 30 s live-view ticket (`createBrowserLiveTicket`)                                                 |
+| POST           | `/api/browser/sessions/:id/takeover/claim`              | Claim exclusive operator control (`claimBrowserTakeover`) → leaseId                                                 |
+| POST           | `/api/browser/sessions/:id/takeover/release`            | Release control back to the agent (`releaseBrowserTakeover`)                                                        |
+| WS             | `/ws/browser/sessions/:id/live`                         | Live-view relay for `BrowserLiveModal` (binary JPEG frames + JSON control)                                          |
 
 `POST /api/auth/login` still exists for CLI and mobile clients, but this console
 does not use it. The full admin REST contract is in `server/README.md`.

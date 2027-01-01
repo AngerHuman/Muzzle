@@ -59,6 +59,7 @@ function stubApi({
     }
     if (url.pathname === "/api/exclaves") return json([]);
     if (url.pathname === "/api/approvals") return json({ approvals: [], nextBefore: null });
+    if (url.pathname === "/api/browser/sessions") return json({ sessions: [] });
     return json({ error: "not found" }, 404);
   }) as typeof fetch;
 
@@ -207,6 +208,19 @@ describe("App shell", () => {
 
     expect(document.title).toBe("Exclaves · Muzzle");
     expect(window.location.pathname).toBe("/exclaves");
+  });
+
+  test("the /browser deep link renders the browser page, title and nav item", async () => {
+    stubApi();
+    installStubWebSocket();
+    window.history.replaceState(null, "", "/browser");
+    await mount();
+
+    expect(document.title).toBe("Browser · Muzzle");
+    expect(text()).toContain("Live browser sessions");
+    expect(text()).toContain("No active browser sessions");
+    const active = document.querySelector(".nav-item.is-active");
+    expect(active?.getAttribute("href")).toBe("/browser");
   });
 
   test("UNAUTHORIZED_EVENT drops the shell and moves the URL to /login", async () => {
