@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.11.0](https://github.com/AngerHuman/Muzzle/compare/v0.10.24...v0.11.0) (2027-01-01)
+
+
+### Features
+
+* **browser:** HITP Phase 1 PR1 — takeover contracts and shared input gate ([c772199](https://github.com/AngerHuman/Muzzle/commit/c772199fc6254d6cb98063ac047dff2e6207ce79))
+* **browser:** HITP Phase 1 PR1 — takeover contracts and shared input gate ([1f19cb5](https://github.com/AngerHuman/Muzzle/commit/1f19cb57ad39de12dfb104d6f2d2812fdc54378e))
+* **browser:** HITP Phase 1 PR2 — Navigator live frame, operator input and takeover state ([b136b2c](https://github.com/AngerHuman/Muzzle/commit/b136b2c19c0c08720de642fe65cebd4e4a6eddf0))
+* **browser:** HITP Phase 1 PR2 — Navigator live frame, operator input and takeover state ([c0af0c9](https://github.com/AngerHuman/Muzzle/commit/c0af0c9616eb546128dc0a50844c87c36546218e))
+* **browser:** HITP Phase 1 PR3 — Hub takeover lifecycle and agent request_takeover tool ([ee5c059](https://github.com/AngerHuman/Muzzle/commit/ee5c059315b296079d800d3c1caab16802a162cd))
+* **browser:** HITP Phase 1 PR3 — Hub takeover lifecycle and agent request_takeover tool ([da84f5e](https://github.com/AngerHuman/Muzzle/commit/da84f5e79d5c59dfdcb6f7d886eec4497f048166))
+* **browser:** HITP Phase 1 PR4 — live-view auth, binary relay and takeover events ([be6d800](https://github.com/AngerHuman/Muzzle/commit/be6d80030d2417598907f5cca8f321a80296de2c))
+* **browser:** HITP Phase 1 PR4 — live-view auth, binary relay and takeover events ([84145ba](https://github.com/AngerHuman/Muzzle/commit/84145ba8a839e9f6906a422ba399acb518ae8f2e))
+* **web:** HITP Phase 1 PR5 — /browser operator UI, live view modal, e2e and docs ([dc51997](https://github.com/AngerHuman/Muzzle/commit/dc5199721b85a607ef83310a502a063c8f2a5919))
+* **web:** HITP Phase 1 PR5 — /browser operator UI, live view modal, e2e and docs ([b6eefa0](https://github.com/AngerHuman/Muzzle/commit/b6eefa071fa0620f3014b74a9bce2c0cad0fc3c7))
+
 ## [0.10.24](https://github.com/AngerHuman/Muzzle/compare/v0.10.23...v0.10.24) (2027-01-01)
 
 
