@@ -228,6 +228,7 @@ describe("compiled binary against a separate server process", () => {
         "browser_profiles_list",
         "browser_profile_delete",
         "browser_reload",
+        "browser_request_takeover",
         // 0.10.0 PR 1: the unified-operations tools, statically listed like
         // the secrets tools (a Hub without operations.* rejects the calls).
         "wait_for_operation",
@@ -543,6 +544,7 @@ describe("compiled binary against a separate server process", () => {
         "browser_profiles_list",
         "browser_profile_delete",
         "browser_reload",
+        "browser_request_takeover",
         // 0.10.0 PR 1: the unified-operations tools, statically listed like
         // the secrets tools (a Hub without operations.* rejects the calls).
         "wait_for_operation",
