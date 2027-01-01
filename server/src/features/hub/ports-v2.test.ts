@@ -7,7 +7,6 @@
 
 import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import type { AdminEvent } from "@muzzle/protocol";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
 import type {
   Attest,
@@ -24,16 +23,21 @@ import type {
 import { MESSAGE_TYPE } from "@muzzle/tunnel";
 import type { HubAuthPort, PeerIdentity } from "@muzzle/tunnel/hub";
 import { OP_REQUEST_MAX_BYTES } from "@muzzle/wire";
-import { loadConfig, type ServerConfig } from "../../core/config";
-import { openDatabase } from "../../core/db";
+import {
+  createHubCore,
+  FakeAdminChannel,
+  makeWireAttest,
+  makeWireHello,
+  seedExclave,
+} from "../../../test/hub-test-support";
+import type { ServerConfig } from "../../core/config";
 import type { OpAuditPolicy, OpAuditTeardownContext, OpOutcome } from "../../core/ops";
 import { composeExclaveOps } from "../../core/ops";
-import { PRODUCT_VERSION } from "../../core/version";
-import { Auth } from "../auth";
+import type { Auth } from "../auth";
 import { createVaultOpsHandler } from "../vault";
-import type { AdminChannel, ExclaveOpsHandler } from "./ports";
+import type { ExclaveOpsHandler } from "./ports";
 import { createHubPortsV2, type HubPortsV2, type HubPortsV2Deps } from "./ports-v2";
-import { Hub } from "./service";
+import type { Hub } from "./service";
 
 const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
@@ -86,23 +90,6 @@ async function* emptyMessages(): AsyncGenerator<WireMessage> {
   // No inbound messages in these tests; the kernel drives the real ones.
 }
 
-class FakeAdminChannel implements AdminChannel {
-  readonly frames: AdminEvent[] = [];
-
-  send(payload: unknown): boolean {
-    this.frames.push(payload as AdminEvent);
-    return true;
-  }
-
-  close(): void {}
-
-  ping(): void {}
-
-  ofType(type: AdminEvent["type"]): AdminEvent[] {
-    return this.frames.filter((frame) => frame.type === type);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Rig
 // ---------------------------------------------------------------------------
@@ -123,13 +110,16 @@ function makeRig(
   overrides: Partial<ServerConfig> = {},
   portDeps: Partial<HubPortsV2Deps> = {},
 ): Rig {
-  const config = loadConfig(overrides, {});
-  const db = openDatabase(":memory:");
-  const auth = new Auth(db, config);
+  const core = createHubCore({ overrides });
+  const { config, db } = core;
+  const auth = core.auth;
+  const hub = core.hub;
+  if (auth === undefined || hub === undefined) {
+    throw new Error("makeRig requires the core's Auth and Hub");
+  }
   // Composed exactly like the production wiring (app.ts): the rate gate lives
   // in `composeExclaveOps`, not in the vault handler.
   const ops = composeExclaveOps([createVaultOpsHandler(db, config)], config);
-  const hub = new Hub(db, config);
   // `portDeps` layers optional hooks (or an ops override) on top of the
   // vault handler the domain objects use.
   const ports = createHubPortsV2({ auth, db, hub, config, ops, ...portDeps });
@@ -141,10 +131,7 @@ function makeRig(
     hub,
     ops,
     ports,
-    cleanup: () => {
-      hub.shutdown();
-      db.close();
-    },
+    cleanup: () => core.cleanup(),
   };
   return rig;
 }
@@ -176,76 +163,12 @@ function getExclaveRow(db: Database, id: string): ExclaveRowLite | undefined {
   );
 }
 
-function insertExclave(
-  db: Database,
-  row: {
-    id: string;
-    name: string;
-    tokenHash: string;
-    tokenPrefix: string;
-    certFingerprint: string;
-    baseUrl: string;
-    target: string;
-    artifactPath: string;
-    artifactSize: number;
-    createdAt: string;
-  },
-): void {
-  db.query(
-    `INSERT INTO exclaves
-      (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target, artifact_path,
-       artifact_size, downloads, created_at, revoked_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`,
-  ).run(
-    row.id,
-    row.name,
-    row.tokenHash,
-    row.tokenPrefix,
-    row.certFingerprint,
-    row.baseUrl,
-    row.target,
-    row.artifactPath,
-    row.artifactSize,
-    row.createdAt,
-  );
-}
-
-function seedExclave(db: Database, id: string, fingerprint: string, revoked = false): void {
-  insertExclave(db, {
-    id,
-    name: `exclave-${id}`,
-    tokenHash: `th_${id}`,
-    tokenPrefix: id.slice(-4),
-    certFingerprint: fingerprint,
-    baseUrl: "http://127.0.0.1:8081",
-    target: "bun-linux-x64",
-    artifactPath: `/tmp/${id}`,
-    artifactSize: 0,
-    createdAt: new Date().toISOString(),
-  });
-  if (revoked) {
-    db.query("UPDATE exclaves SET revoked_at = ? WHERE id = ?").run(new Date().toISOString(), id);
-  }
-}
-
 function makeHello(): Hello {
-  return {
-    type: MESSAGE_TYPE.HELLO,
-    tenant: "t",
-    agentId: "agent",
-    instanceId: "instance",
-    bootId: "boot",
-    nonce: "nonce",
-    resume: null,
-    capabilities: [],
-    clientTime: new Date().toISOString(),
-  };
+  return makeWireHello();
 }
 
 function makeAttest(pins: string[]): Attest {
-  // The version the Hub would embed: a peer built by this Hub attests its own
-  // product version, so a hardcoded one here would age into a false mismatch.
-  return { type: MESSAGE_TYPE.ATTEST, pins, posture: {}, binaryVersion: PRODUCT_VERSION };
+  return makeWireAttest({ pins });
 }
 
 /** The `PeerIdentity` the kernel hands the notify port for an accepted socket. */

@@ -23,12 +23,17 @@ import {
   WireFrameReader,
   type WireMessage,
 } from "@muzzle/wire";
-import { loadConfig, type ServerConfig } from "../../core/config";
-import { openDatabase } from "../../core/db";
+import {
+  createHubCore,
+  insertExclaveRow,
+  makeWireAttest,
+  makeWireHello,
+} from "../../../test/hub-test-support";
+import type { ServerConfig } from "../../core/config";
 import { generateSelfSignedCert } from "../../core/tls";
-import { Auth } from "../auth";
+import type { Auth } from "../auth";
 import type { ExclaveOpsHandler } from "./ports";
-import { Hub } from "./service";
+import type { Hub } from "./service";
 import { ExclaveTcpTransport, type ExclaveTcpTransportDeps } from "./transport-tcp-exclave";
 
 /**
@@ -67,13 +72,18 @@ function makeHarness(
   /** Step 0.3 hooks under test: sudo resolver and event-ack subscriber. */
   hooks: Pick<ExclaveTcpTransportDeps, "resolveSudoEnabled" | "onEventAck"> = {},
 ): Harness {
-  const db = openDatabase(":memory:");
-  const config = loadConfig({
-    port: 0,
-    exclaveTcpPort: 0,
-    dbPath: ":memory:",
-    ...overrides,
+  // The historical single-argument loadConfig call read process.env; the
+  // explicit env keeps that behavior.
+  const core = createHubCore({
+    overrides: { port: 0, exclaveTcpPort: 0, dbPath: ":memory:", ...overrides },
+    env: process.env,
   });
+  const { config, db } = core;
+  const auth = core.auth;
+  const hub = core.hub;
+  if (auth === undefined || hub === undefined) {
+    throw new Error("makeHarness requires the core's Auth and Hub");
+  }
   // The cert algorithm is irrelevant to the adapter (any valid pair works);
   // ed25519 keeps the test keygen fast.
   const cert = generateSelfSignedCert({
@@ -82,8 +92,6 @@ function makeHarness(
     sans: ["DNS:localhost", "IP:127.0.0.1"],
     algorithm: "ed25519",
   });
-  const auth = new Auth(db, config);
-  const hub = new Hub(db, config);
   const transport = new ExclaveTcpTransport({
     auth,
     db,
@@ -109,22 +117,24 @@ function makeHarness(
     serverCertPem: cert.certPem,
     stop: async () => {
       await transport.shutdown();
-      hub.shutdown();
-      db.close();
+      core.cleanup();
     },
   };
 }
 
 /** The mTLS identity row: the exclaves table is the certificate registry. */
 function seedExclaveRow(db: Database, id: string, certFingerprint: string): void {
-  // A raw insert keeps the test free of a deep feature import (the
-  // architecture rule); the exclaves row is the mTLS identity registry.
-  db.query(
-    `INSERT INTO exclaves
-      (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
-       artifact_path, artifact_size, downloads, created_at, revoked_at)
-     VALUES (?, ?, ?, ?, ?, 'http://127.0.0.1', 'bun-linux-x64', NULL, 0, 0, ?, NULL)`,
-  ).run(id, id, "token-hash", "tok", certFingerprint, new Date().toISOString());
+  // This suite's own column shape (naming/token/base-url); the raw SQL lives
+  // in the shared helper to keep the file free of deep feature imports.
+  insertExclaveRow(db, {
+    id,
+    certFingerprint,
+    name: id,
+    tokenHash: "token-hash",
+    tokenPrefix: "tok",
+    baseUrl: "http://127.0.0.1",
+    artifactPath: null,
+  });
 }
 
 function countRows(db: Database, table: "exclaves" | "sessions"): number {
@@ -279,21 +289,19 @@ function tlsConnect(
 }
 
 function makeHello(): WireMessage {
-  return {
-    type: MESSAGE_TYPE.HELLO,
+  return makeWireHello({
     tenant: "test-tenant",
     agentId: "agent-1",
     instanceId: "instance-1",
     bootId: "boot-1",
     nonce: "nonce-1",
-    resume: null,
-    capabilities: [],
-    clientTime: new Date().toISOString(),
-  };
+  });
 }
 
 function makeAttest(): WireMessage {
-  return { type: MESSAGE_TYPE.ATTEST, pins: [], posture: {}, binaryVersion: "1.0.0" };
+  // This suite pins its historical hardcoded version instead of the shared
+  // helper's PRODUCT_VERSION default.
+  return makeWireAttest({ binaryVersion: "1.0.0" });
 }
 
 async function waitForCondition(check: () => boolean, timeoutMs = 2_000): Promise<void> {

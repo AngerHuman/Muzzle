@@ -1,8 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { AdminEvent } from "@muzzle/protocol";
-import { loadConfig } from "../../core/config";
-import { openDatabase } from "../../core/db";
-import { Auth, SESSION_COOKIE } from "../auth";
+import { createHubCore, type HubCore } from "../../../test/hub-test-support";
+import { type Auth, SESSION_COOKIE } from "../auth";
 import type { AdminChannel, AdminNotifications } from "./ports";
 import { AdminWsTransport } from "./transport-ws-admin";
 import type { SocketData } from "./types";
@@ -33,10 +32,20 @@ interface Harness {
   server: Bun.Server<SocketData>;
 }
 
+let activeCore: HubCore | undefined;
+
+afterEach(() => {
+  // These transport rigs never closed their db locally; the shared core's
+  // idempotent cleanup closes it (no Hub is built here, so no heartbeat).
+  activeCore?.cleanup();
+  activeCore = undefined;
+});
+
 async function makeHarness(corsOrigins: readonly string[] = []): Promise<Harness> {
-  const db = openDatabase(":memory:");
-  const config = loadConfig({ dbPath: ":memory:" }, {});
-  const auth = new Auth(db, config);
+  const core = createHubCore({ overrides: { dbPath: ":memory:" }, hub: false });
+  activeCore = core;
+  const auth = core.auth;
+  if (auth === undefined) throw new Error("makeHarness requires the core's Auth");
   const { token } = await auth.createSession();
   const harness = { upgraded: false } as Harness;
   const server = {
@@ -246,9 +255,13 @@ describe("admin WS transport: session lifecycle", () => {
   }
 
   async function makeLifecycleHarness(): Promise<LifecycleHarness> {
-    const db = openDatabase(":memory:");
-    const config = loadConfig({ dbPath: ":memory:", password: "secret" }, {});
-    const auth = new Auth(db, config);
+    const core = createHubCore({
+      overrides: { dbPath: ":memory:", password: "secret" },
+      hub: false,
+    });
+    activeCore = core;
+    const auth = core.auth;
+    if (auth === undefined) throw new Error("makeLifecycleHarness requires the core's Auth");
     const { token } = await auth.createSession();
     const harness: LifecycleHarness = {
       transport: undefined as unknown as AdminWsTransport,
