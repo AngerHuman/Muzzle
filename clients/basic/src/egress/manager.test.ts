@@ -410,12 +410,12 @@ function makeManager(overrides: {
 type ManagerOverrides = Parameters<typeof makeManager>[0];
 
 /**
- * [PROPOSED, counted in budget] CR16-10: the lifecycle prelude repeated across
- * the pool/CONNECT tests — makeManager + start() + waitReady resolving true.
- * The grant defaults to the shared ctx.grant with the given session id and
- * `overrides` wins; the manager is returned so tests keep direct access to
- * readyCount/isStopped and the stop reason. Tests with a different waitReady
- * outcome or a hand-built grant keep their handwritten setup.
+ * The lifecycle prelude repeated across the pool/CONNECT tests — makeManager
+ * + start() + waitReady resolving true. The grant defaults to the shared
+ * ctx.grant with the given session id and `overrides` wins; the manager is
+ * returned so tests keep direct access to readyCount/isStopped and the stop
+ * reason. Tests with a different waitReady outcome or a hand-built grant keep
+ * their handwritten setup.
  */
 async function readyManager(
   sessionId: string,
@@ -431,10 +431,10 @@ async function readyManager(
 }
 
 /**
- * [PROPOSED, counted in budget] CR16-10: the fatal phase-1 rejection shape
- * shared by the 401/410 tests — handler installed and restored, waitReady
- * false, isStopped true, onStop fired exactly once with the mapped reason.
- * Each test keeps its own declaration and parameters.
+ * The fatal phase-1 rejection shape shared by the 401/410 tests — handler
+ * installed and restored, waitReady false, isStopped true, onStop fired
+ * exactly once with the mapped reason. Each test keeps its own declaration
+ * and parameters.
  */
 async function expectFatalPhase1(
   status: number,
@@ -459,9 +459,9 @@ async function expectFatalPhase1(
 }
 
 /**
- * [PROPOSED, counted in budget] CR16-10: the pin-acceptance shape shared by
- * the current/next-pin rotation tests — a manager whose grant carries the
- * given pin list starts, becomes ready and keeps running.
+ * The pin-acceptance shape shared by the current/next-pin rotation tests — a
+ * manager whose grant carries the given pin list starts, becomes ready and
+ * keeps running.
  */
 async function acceptsPin(sessionId: string, ingressSpkiPins: string[]): Promise<void> {
   const manager = makeManager({ grant: { ...ctx.grant, sessionId, ingressSpkiPins } });
@@ -471,19 +471,16 @@ async function acceptsPin(sessionId: string, ingressSpkiPins: string[]): Promise
   manager.stop("test done");
 }
 
-/** [PROPOSED, counted in budget] CR16-10: the session's phase-1 requests. */
 function phase1For(sessionId: string): Phase1Request[] {
   return ctx.ingress.phase1Requests.filter(
     (r) => r.headers[EGRESS_HEADER_SESSION_ID] === sessionId,
   );
 }
 
-/** [PROPOSED, counted in budget] CR16-10: the session's parked READY conns. */
 function parkedCount(sessionId: string): number {
   return ctx.ingress.parked.filter((p) => p.sessionId === sessionId).length;
 }
 
-/** [PROPOSED, counted in budget] CR16-10: claim a parked conn for the echo target. */
 function claimTarget(sessionId: string) {
   return ctx.ingress.claimConnect(sessionId, `example.com:${ctx.targetPort}`);
 }
