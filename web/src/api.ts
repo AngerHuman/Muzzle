@@ -132,7 +132,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /**
- * [PROPOSED, counted in budget] List URL with its query string: absent and
+ * List URL with its query string: absent and
  * empty-string fields are skipped, `?` appears only when a field is set.
  * Field order follows the object literal, so callers pin the wire order.
  */
@@ -147,7 +147,7 @@ function withQuery(path: string, fields: Record<string, string | number | undefi
 }
 
 /**
- * [PROPOSED, counted in budget] Unwraps a list envelope; a missing or
+ * Unwraps a list envelope; a missing or
  * non-array key is MalformedReply, not an empty list (T15).
  */
 async function listEnvelope<T>(path: string, key: string): Promise<T[]> {
@@ -160,7 +160,7 @@ async function listEnvelope<T>(path: string, key: string): Promise<T[]> {
 }
 
 /**
- * [PROPOSED, counted in budget] A mutation with a JSON body; no-body
+ * A mutation with a JSON body; no-body
  * mutations (logout, syncSource, updateExclave, updateAllExclaves) keep
  * calling request() directly rather than sending a fake empty body.
  */
