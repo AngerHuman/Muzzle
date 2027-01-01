@@ -132,6 +132,43 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /**
+ * [PROPOSED, counted in budget] List URL with its query string: absent and
+ * empty-string fields are skipped, `?` appears only when a field is set.
+ * Field order follows the object literal, so callers pin the wire order.
+ */
+function withQuery(path: string, fields: Record<string, string | number | undefined>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined || value === "") continue;
+    params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return qs === "" ? path : `${path}?${qs}`;
+}
+
+/**
+ * [PROPOSED, counted in budget] Unwraps a list envelope; a missing or
+ * non-array key is MalformedReply, not an empty list (T15).
+ */
+async function listEnvelope<T>(path: string, key: string): Promise<T[]> {
+  const payload = await request<Record<string, unknown>>(path);
+  const rows = payload?.[key];
+  if (!Array.isArray(rows)) {
+    throw new MalformedReply(`GET ${path} did not answer a \`${key}\` array.`);
+  }
+  return rows as T[];
+}
+
+/**
+ * [PROPOSED, counted in budget] A mutation with a JSON body; no-body
+ * mutations (logout, syncSource, updateExclave, updateAllExclaves) keep
+ * calling request() directly rather than sending a fake empty body.
+ */
+function sendJson<T>(path: string, method: "POST" | "PATCH", payload: unknown): Promise<T> {
+  return request<T>(path, { method, body: JSON.stringify(payload) });
+}
+
+/**
  * Cheap auth probe for long-lived sockets: a `GET /api/auth/session` with a
  * 401 dispatches `UNAUTHORIZED_EVENT`, which is the only way the app learns
  * that a live socket's upgrade is being refused because the session expired
@@ -214,13 +251,10 @@ export interface LogsQuery {
  * dead socket and needs no protocol correlation.
  */
 export function listLogs(query: LogsQuery = {}): Promise<OpLogEntry[]> {
-  const params = new URLSearchParams();
-  if (query.exclaveId) params.set("exclaveId", query.exclaveId);
-  if (query.method) params.set("method", query.method);
-  if (query.status) params.set("status", query.status);
-  if (query.before !== undefined) params.set("before", String(query.before));
-  params.set("limit", String(query.limit ?? 200));
-  return request<OpLogEntry[]>(`/api/logs?${params.toString()}`);
+  const { exclaveId, method, status, before } = query;
+  return request<OpLogEntry[]>(
+    withQuery("/api/logs", { exclaveId, method, status, before, limit: query.limit ?? 200 }),
+  );
 }
 
 /** Session history for one exclave, newest first (limit 100, same as the hub). */
@@ -229,10 +263,7 @@ export function listExclaveSessions(id: string): Promise<ExclaveSession[]> {
 }
 
 export function createSecret(draft: SecretDraft): Promise<SecretRecord> {
-  return request<SecretRecord>("/api/secrets", {
-    method: "POST",
-    body: JSON.stringify(draftToCreateBody(draft)),
-  });
+  return sendJson<SecretRecord>("/api/secrets", "POST", draftToCreateBody(draft));
 }
 
 /**
@@ -246,10 +277,8 @@ export function updateSecret(
   draft: SecretDraft,
   options: { bound?: boolean } = {},
 ): Promise<SecretRecord> {
-  return request<SecretRecord>(`/api/secrets/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: JSON.stringify(options.bound ? draftToPolicyPatchBody(draft) : draftToPatchBody(draft)),
-  });
+  const body = options.bound ? draftToPolicyPatchBody(draft) : draftToPatchBody(draft);
+  return sendJson<SecretRecord>(`/api/secrets/${encodeURIComponent(id)}`, "PATCH", body);
 }
 
 /**
@@ -261,12 +290,8 @@ export function updateSecret(
  * page must state the failure as its own kind of wrong instead of degrading
  * into "no sources configured".
  */
-export async function listSources(): Promise<SourceSummary[]> {
-  const payload = await request<{ sources?: unknown }>("/api/sources");
-  if (!Array.isArray(payload?.sources)) {
-    throw new MalformedReply("GET /api/sources did not answer a `sources` array.");
-  }
-  return payload.sources as SourceSummary[];
+export function listSources(): Promise<SourceSummary[]> {
+  return listEnvelope<SourceSummary>("/api/sources", "sources");
 }
 
 /**
@@ -274,12 +299,8 @@ export async function listSources(): Promise<SourceSummary[]> {
  * form from this, so the SPA holds no provider-specific field lists. A reply
  * whose `kinds` is not an array is malformed, not an empty form (T15).
  */
-export async function listSourceKinds(): Promise<SourceKindDescriptor[]> {
-  const payload = await request<{ kinds?: unknown }>("/api/sources/kinds");
-  if (!Array.isArray(payload?.kinds)) {
-    throw new MalformedReply("GET /api/sources/kinds did not answer a `kinds` array.");
-  }
-  return payload.kinds as SourceKindDescriptor[];
+export function listSourceKinds(): Promise<SourceKindDescriptor[]> {
+  return listEnvelope<SourceKindDescriptor>("/api/sources/kinds", "kinds");
 }
 
 export interface CreateSourceInput {
@@ -292,15 +313,12 @@ export interface CreateSourceInput {
 }
 
 export function createSource(input: CreateSourceInput): Promise<SourceSummary> {
-  return request<SourceSummary>("/api/sources", {
-    method: "POST",
-    body: JSON.stringify({
-      name: input.name,
-      kind: input.kind,
-      ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
-      config: input.config,
-      ...(input.defaultModes ? { defaultModes: input.defaultModes } : {}),
-    }),
+  return sendJson<SourceSummary>("/api/sources", "POST", {
+    name: input.name,
+    kind: input.kind,
+    ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+    config: input.config,
+    ...(input.defaultModes ? { defaultModes: input.defaultModes } : {}),
   });
 }
 
@@ -312,12 +330,9 @@ export interface UpdateSourceInput {
 }
 
 export function updateSource(id: string, input: UpdateSourceInput): Promise<SourceSummary> {
-  return request<SourceSummary>(`/api/sources/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: JSON.stringify({
-      ...(input.name !== undefined ? { name: input.name } : {}),
-      ...(input.defaultModes !== undefined ? { defaultModes: input.defaultModes } : {}),
-    }),
+  return sendJson<SourceSummary>(`/api/sources/${encodeURIComponent(id)}`, "PATCH", {
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    ...(input.defaultModes !== undefined ? { defaultModes: input.defaultModes } : {}),
   });
 }
 
@@ -336,12 +351,10 @@ export function deleteSecret(id: string): Promise<void> {
 }
 
 export async function buildExclave(input: BuildExclaveInput): Promise<BuildExclaveResponse> {
-  const response = await request<{ exclave: ExclaveRecord; fileName: string }>(
+  const response = await sendJson<{ exclave: ExclaveRecord; fileName: string }>(
     "/api/exclaves/build",
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
+    "POST",
+    input,
   );
 
   return { exclave: response.exclave, fileName: response.fileName };
@@ -380,9 +393,8 @@ export function updateAllExclaves(): Promise<{
  * install something older.
  */
 export function rollbackExclave(id: string): Promise<ExclaveRecord> {
-  return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/rollback`, {
-    method: "POST",
-    body: JSON.stringify({ allowDowngrade: true }),
+  return sendJson<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/rollback`, "POST", {
+    allowDowngrade: true,
   });
 }
 
@@ -433,10 +445,7 @@ export function updateExclaveSudo(
   id: string,
   patch: { enabled?: boolean; policy?: SudoPolicy },
 ): Promise<ExclaveRecord> {
-  return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/sudo`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
+  return sendJson<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/sudo`, "PATCH", patch);
 }
 
 /**
@@ -453,10 +462,13 @@ export function fetchExecdLatest(): Promise<ExecdLatestResponse> {
  * `pushed` is honest about whether the hub's WS delivered the revocation.
  */
 export function revokeExclaveSudo(id: string, killInFlight = true): Promise<SudoRevokeResponse> {
-  return request<SudoRevokeResponse>(`/api/exclaves/${encodeURIComponent(id)}/sudo/revoke`, {
-    method: "POST",
-    body: JSON.stringify({ killInFlight }),
-  });
+  return sendJson<SudoRevokeResponse>(
+    `/api/exclaves/${encodeURIComponent(id)}/sudo/revoke`,
+    "POST",
+    {
+      killInFlight,
+    },
+  );
 }
 
 export interface SudoRequestsQuery {
@@ -476,15 +488,9 @@ export interface SudoRequestsQuery {
  * defaults and validates the rest.
  */
 export function listSudoRequests(query: SudoRequestsQuery = {}): Promise<SudoRequestsResponse> {
-  const params = new URLSearchParams();
-  if (query.exclaveId) params.set("exclaveId", query.exclaveId);
-  if (query.status) params.set("status", query.status);
-  if (query.before) params.set("before", query.before);
-  if (query.limit !== undefined) params.set("limit", String(query.limit));
-  if (query.requestId) params.set("requestId", query.requestId);
-  const qs = params.toString();
+  const { exclaveId, status, before, limit, requestId } = query;
   return request<SudoRequestsResponse>(
-    qs === "" ? "/api/sudo/requests" : `/api/sudo/requests?${qs}`,
+    withQuery("/api/sudo/requests", { exclaveId, status, before, limit, requestId }),
   );
 }
 
@@ -504,12 +510,8 @@ export interface ApprovalsQuery {
  * projection. Paging is cursor-based like the sudo audit list.
  */
 export function listApprovals(query: ApprovalsQuery = {}): Promise<ApprovalsListResponse> {
-  const params = new URLSearchParams();
-  if (query.status) params.set("status", query.status);
-  if (query.before) params.set("before", query.before);
-  if (query.limit !== undefined) params.set("limit", String(query.limit));
-  const qs = params.toString();
-  return request<ApprovalsListResponse>(qs === "" ? "/api/approvals" : `/api/approvals?${qs}`);
+  const { status, before, limit } = query;
+  return request<ApprovalsListResponse>(withQuery("/api/approvals", { status, before, limit }));
 }
 
 /**
@@ -537,11 +539,12 @@ export function decideApproval(
   operationId: string,
   input: DecideApprovalInput,
 ): Promise<OperationSnapshot> {
-  return request<OperationSnapshot>(`/api/approvals/${encodeURIComponent(operationId)}/decide`, {
-    method: "POST",
-    body: JSON.stringify({
+  return sendJson<OperationSnapshot>(
+    `/api/approvals/${encodeURIComponent(operationId)}/decide`,
+    "POST",
+    {
       decision: input.decision,
       ...(input.note !== undefined && input.note !== "" ? { note: input.note } : {}),
-    }),
-  });
+    },
+  );
 }
