@@ -46,11 +46,14 @@ import {
   registerAuthRoutes,
 } from "./features/auth";
 import {
+  BrowserLiveRelay,
+  BrowserLiveWsTransport,
   type BrowserPolicyChangeScope,
   BrowserService,
   createBrowserFillMaterializer,
   createBrowserOpsHandler,
   createBrowserTakeoverMaterializer,
+  LiveTicketStore,
   NavigatorClient,
   registerBrowserRoutes,
 } from "./features/browser";
@@ -133,6 +136,10 @@ export interface MuzzleServer {
   operations: OperationsServiceDeps;
   /** POC navigator handles; null when the feature is disabled. Exposed for tests. */
   browserService: BrowserService | null;
+  /** HITP Phase 1 PR 4 live-view handles; null when the feature is disabled. Exposed for tests. */
+  liveRelay: BrowserLiveRelay | null;
+  liveTransport: BrowserLiveWsTransport | null;
+  liveTickets: LiveTicketStore;
   server: Bun.Server<SocketData>;
   stop(): Promise<void>;
 }
@@ -144,6 +151,8 @@ interface AppDeps {
   hub: Hub;
   router: Router;
   adminTransport: AdminWsTransport;
+  /** HITP Phase 1 PR 4: the operator live-view WS transport (null when disabled). */
+  browserLiveTransport: BrowserLiveWsTransport | null;
 }
 
 /**
@@ -224,6 +233,10 @@ interface ServerHandle {
   stopRateLimitSweep: () => void;
   stopSources: () => void;
   browserService: BrowserService | null;
+  /** HITP Phase 1 PR 4 live-view pieces (null when the feature is disabled). */
+  liveRelay: BrowserLiveRelay | null;
+  liveTransport: BrowserLiveWsTransport | null;
+  liveTickets: LiveTicketStore;
 }
 
 async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {
@@ -234,6 +247,11 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopSources();
   handle.stopAdminWsSweep();
   handle.stopRateLimitSweep();
+  // HITP Phase 1 PR 4: the live-view channels close before the browser
+  // sessions teardown (their close events would otherwise race the relay).
+  handle.liveTransport?.stop();
+  handle.liveRelay?.stop();
+  handle.liveTickets.stop();
   // Browser sessions first: their teardown closes navigator contexts (and
   // with them the ingress pools) while the rest of the server is still up.
   await handle.browserService?.stop();
@@ -307,6 +325,26 @@ class MuzzleApp {
     if (url.pathname === "/ws/admin") {
       return runWithRequestContext(requestId, edge, () =>
         this.deps.adminTransport.upgrade(req, server),
+      );
+    }
+    // HITP Phase 1 PR 4: the operator live-view channel
+    // (`/ws/browser/sessions/:sessionId/live`). The transport re-validates the
+    // session id (DTO) and answers 404 for an unknown/inactive session or a
+    // disabled feature; other unknown /ws paths keep the 400 behavior.
+    const liveMatch = /^\/ws\/browser\/sessions\/([^/]+)\/live$/.exec(url.pathname);
+    if (liveMatch !== null) {
+      const transport = this.deps.browserLiveTransport;
+      if (transport === null) {
+        return runWithRequestContext(requestId, edge, () => errorJson("Not found.", 404));
+      }
+      let sessionId: string;
+      try {
+        sessionId = decodeURIComponent(liveMatch[1] ?? "");
+      } catch {
+        return runWithRequestContext(requestId, edge, () => errorJson("Malformed URL.", 400));
+      }
+      return runWithRequestContext(requestId, edge, () =>
+        transport.upgrade(req, server, sessionId),
       );
     }
     // Exclave channels moved to the dedicated mTLS TCP port (muzzle-tcp-v2).
@@ -449,6 +487,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // onOperationCancelled hook closure can reach the browser service (built
   // later in this same pass) at call time.
   let browserService: BrowserService | null = null;
+  // HITP Phase 1 PR 4: the live-view relay/transport are declared here so the
+  // BrowserService lifecycle hook (wired at construction, below) can reach
+  // them at call time; they are built right after the service.
+  let liveRelay: BrowserLiveRelay | null = null;
+  let liveTransport: BrowserLiveWsTransport | null = null;
+  const liveTickets = new LiveTicketStore();
   const adminEvents = { broadcast: (event: AdminEvent) => hub?.broadcast(event) };
   const eventPort: ExclaveEventPort = {
     sendEvent: (id, kind, payload) => exclaveTransport?.sendEvent(id, kind, payload) ?? null,
@@ -595,6 +639,48 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         caCertPath: config.navigatorCaCert,
         allowInsecure: config.browserAllowInsecureNavigator,
       }),
+      // HITP Phase 1 PR 4: the lifecycle hook fans takeover transitions out to
+      // the /ws/admin broadcast (browser.takeover.updated) and the live
+      // subscribers (takeover_state), and tears the live-view state down when
+      // a session closes or is terminated. Metadata only — the projection
+      // carries no lease ids, input, pixels or tickets.
+      onLifecycle: (event, session) => {
+        if (event === "session.takeover") {
+          const projection = browserService?.takeoverProjection(session) ?? null;
+          if (projection !== null) {
+            adminEvents.broadcast({
+              type: "browser.takeover.updated",
+              takeover: {
+                sessionId: session.sessionId,
+                status: projection.status,
+                operationId: projection.operationId,
+                reason: projection.reason,
+                claimedBy: projection.claimedBy,
+                expiresAt: projection.expiresAt,
+              },
+            });
+          }
+          liveRelay?.handleTakeoverEvent(session);
+          return;
+        }
+        if (event === "session.close" || event === "session.terminated") {
+          liveTickets.revokeSession(session.sessionId);
+          liveRelay?.handleSessionEnded(session.sessionId);
+        }
+      },
+    });
+    // HITP Phase 1 PR 4: the live-view relay and its WS transport.
+    liveRelay = new BrowserLiveRelay({
+      navigator: browserService.navigator,
+      service: browserService,
+    });
+    liveTransport = new BrowserLiveWsTransport({
+      auth,
+      service: browserService,
+      relay: liveRelay,
+      tickets: liveTickets,
+      corsOrigins: config.corsOrigins,
+      trustProxy: config.trustProxy,
     });
   }
   // 0.10.0 PR 3: the secret.browser claim materializer — an approved fill
@@ -659,9 +745,15 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // PR 2: the hub's admin bus projects the pending-approvals queue into every
   // snapshot through the approvals feature.
   const approvalsDeps = { db, operations: operationsDeps };
-  hub = new Hub(db, config, {
-    listPendingApprovals: (limit) => listPendingApprovals(approvalsDeps, limit),
-  });
+  hub = new Hub(
+    db,
+    config,
+    {
+      listPendingApprovals: (limit) => listPendingApprovals(approvalsDeps, limit),
+    },
+    // HITP Phase 1 PR 4: the active-takeover count rides the admin snapshot.
+    () => browserService?.activeTakeoverCount() ?? 0,
+  );
   exclaveTransport = new ExclaveTcpTransport({
     auth,
     db,
@@ -735,10 +827,17 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerSessionRoutes(router, { db, auth });
-  // Phase 1 Web-UI artifact relay (browser feature): operator-authenticated
-  // Range-aware proxy of the navigator control-API artifact route. Registered
-  // unconditionally; the handler fail-closes to 404 when the feature is off.
-  registerBrowserRoutes(router, { auth, service: browserService });
+  // Phase 1 Web-UI artifact relay + HITP Phase 1 PR 4 operator live-view
+  // admin surfaces (browser feature): operator-authenticated routes.
+  // Registered unconditionally; the handlers fail-close to 404 when the
+  // feature is off.
+  registerBrowserRoutes(router, {
+    auth,
+    service: browserService,
+    config,
+    tickets: liveTickets,
+    viewerCount: (sessionId) => liveRelay?.viewerCount(sessionId) ?? 0,
+  });
   registerLogRoutes(router, { db, auth });
   // PR 2: the admin approvals surface (list / detail / decide).
   registerApprovalsRoutes(router, { db, auth, config, operations: operationsDeps });
@@ -755,6 +854,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     hub,
     router,
     adminTransport,
+    browserLiveTransport: liveTransport,
   });
   // ensureServerCertificate already read both files (readKeyPair); passing the
   // contents avoids Bun re-reading them from disk.
@@ -772,7 +872,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
       hostname: config.host,
       tls,
       fetch: (req, socketServer) => app.handle(req, socketServer),
-      websocket: createHubWsHandler({ admin: adminTransport }),
+      websocket: createHubWsHandler({
+        admin: adminTransport,
+        browserLive: liveTransport ?? undefined,
+      }),
       error(error) {
         console.error(`[muzzle-server] unhandled server error: ${error.message}`);
         // No request pipeline ran here, so the id is minted for the header.
@@ -819,10 +922,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   operationsExpiryTimer.unref?.();
   // Admin WS session sweep (0.10.5 RC-1): on the heartbeat interval, close
   // admin channels whose session expired — logout revocation closes them
-  // immediately through the Auth event; this catches silent expiry.
+  // immediately through the Auth event; this catches silent expiry. HITP
+  // Phase 1 PR 4: the same sweep covers the browser-live channels.
   const adminWsSweepTimer = setInterval(() => {
     try {
       adminTransport.sweepExpiredSessions();
+      liveTransport?.sweepExpiredSessions();
     } catch (error) {
       console.warn(
         `[muzzle-server] admin WS session sweep failed: ${
@@ -995,6 +1100,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     exclaveTransport,
     operations: operationsDeps,
     browserService,
+    liveRelay,
+    liveTransport,
+    liveTickets,
     server,
     stop: () =>
       stopMuzzleServer(
@@ -1019,6 +1127,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
             providers.dispose();
           },
           browserService,
+          liveRelay,
+          liveTransport,
+          liveTickets,
         },
         stopFlag,
       ),

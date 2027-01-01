@@ -12,8 +12,4 @@ export {
   SESSION_COOKIE,
   withAdmin,
 } from "./service";
-export type {
-  LoginResponse,
-  SessionResponse,
-  SessionUser,
-} from "./types";
+export type { AdminIdentity, LoginResponse, SessionResponse, SessionUser } from "./types";

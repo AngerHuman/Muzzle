@@ -476,6 +476,12 @@ export type AdminEvent =
        * 'waiting_human'), bounded value-free projection (0.10.0 PR 2).
        */
       pendingApprovals?: AdminOperationProjection[];
+      /**
+       * The number of browser sessions with an ACTIVE operator takeover
+       * (HITP Phase 1 PR 4). Present only when the composition root wires the
+       * count source; unwired hubs keep the exact legacy snapshot shape.
+       */
+      activeTakeovers?: number;
       /** Present when this snapshot answers a `resync`. */
       reqId?: AdminReqId;
     }
