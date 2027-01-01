@@ -1,41 +1,16 @@
 /**
- * Integration tests for the 0.7.14 navigator fix tickets, using a fake
- * browser launcher (the configureBrowserLaunch seam) against a real egress
- * ingress and loopback proxy — the same pattern as sessions-open.test.ts.
+ * Integration tests for the navigator fix tickets, using a fake browser
+ * launcher (the configureBrowserLaunch seam) against a real egress ingress
+ * and loopback proxy — the same pattern as sessions-open.test.ts.
  *
- * Covered tickets:
- * - T4: fill_secret refuses cross-origin iframe targets (ref and generic);
- *   same-origin iframe targets still fill.
- * - T5: fill targets are ElementHandles bound to one document — a navigation
- *   between resolution and injection detaches the handle and fails the fill
- *   closed, and the password is never armed.
- * - T6: generic fill inspects every match (hidden honeypot no longer shadows
- *   the visible field), searches same-origin frames, and prefers same-form
- *   username/password pairs.
- * - T8: SPA pushState route transitions reconcile the injected-password set
- *   via a prove-it-is-gone scan (fail-closed when the secret is still
- *   present); real navigations clear via the host-side driver 'load'
- *   event (0.10.4 T1) — page JS cannot forge or suppress it.
- * - T9: browser_act fill refuses non-fillable targets (button, heading, file
- *   input) with a sanitized error instead of silent no-op success.
- * - T12: popups opened during an action are followed (adopted) and reported;
- *   spontaneous popups are closed; JS dialogs are auto-dismissed and turn
- *   the action into an explicit error; a closed active page reverts.
- * - T19: non-HTML/bodiless documents snapshot via ":root" and capture
- *   failures are sanitized.
- * - Round-3 E02/E04/E23: browser-chrome shortcuts (press) and native picker
- *   controls (click) are refused FAST with structured codes before any
- *   input dispatch; ordinary keys/clicks are unchanged.
- * - 0.9.1: a stale/missing/unresolvable act ref fails FAST with the
- *   structured act_target_unresolvable code (single and batch, trailing
- *   batch items not executed) instead of wedging the op past the host op
- *   deadline; frame-qualified refs and post-navigation refs still resolve.
- * - Round-3 E38: while injected passwords are armed, the snapshot runs the
- *   reveal scan (pre/post capture) plus a string-level backstop and refuses
- *   closed with snapshot_blocked_sensitive on any plain-text reveal —
- *   including a password that reached the capture through an accessible
- *   name; no false positives for a password only inside its own password
- *   input, for unarmed sessions, or for a stale set after a real navigation.
+ * Coverage: fill_secret cross-origin iframe refusal and handle detachment;
+ * generic-fill match inspection (honeypots, same-origin frames, same-form
+ * pairs); SPA pushState reconcile vs real-navigation clear of the injected-
+ * password set; act fill refusal of non-fillable targets; popup adoption,
+ * spontaneous-popup close, dialog auto-dismiss; non-HTML/bodiless snapshot
+ * via ":root"; fast structured refusal of browser-chrome shortcuts and
+ * native picker controls; stale/unresolvable act refs; and the reveal-scan
+ * backstop that refuses snapshots while injected passwords are armed.
  *
  * The fake browser runs the REAL in-page functions (reveal scan,
  * challenge scan, target checks) inside per-frame node:vm contexts — each
@@ -43,11 +18,8 @@
  * document and fires the driver 'load' event, exactly like a real browser.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import vm from "node:vm";
-import { EgressIngress } from "./egress-ingress";
+import { createSessionFixture, type SessionFixture } from "../test/harness";
 import { SessionService } from "./session-service";
 import {
   NavigatorError,
@@ -57,10 +29,11 @@ import {
 } from "./sessions";
 
 // ---------------------------------------------------------------------------
-// SessionService wiring (ticket 6f274): the stateful session operations are
-// bound instance properties of a constructor-injected SessionService; the
-// shared bindings below are re-pointed by useService() where a test needs a
-// differently-configured service.
+// SessionService wiring: the stateful session operations are bound instance
+// properties of a constructor-injected SessionService; the shared bindings
+// below are re-pointed by useService() where a test needs a
+// differently-configured service. The baseline service, the ingress and the
+// TLS material come from the shared session harness (navigator/test/harness.ts).
 // ---------------------------------------------------------------------------
 
 let act: SessionService["act"];
@@ -89,53 +62,26 @@ function useService(next: SessionService): void {
   } = next);
 }
 
-const hasOpenssl = Bun.which("openssl") !== null;
-
 const TOKEN = "a".repeat(64);
 const BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
 const SESSION = "bs_ticket-test";
 const PASSWORD = "s3cret-ticket-pass";
 
-let dir: string;
-let ingress: EgressIngress;
+let fixture: SessionFixture;
+let openInput: SessionFixture["openInput"];
 
 beforeAll(async () => {
-  if (!hasOpenssl) throw new Error("openssl is required for these tests");
-  dir = mkdtempSync(join(tmpdir(), "muzzle-navigator-tickets-"));
-  const result = Bun.spawnSync({
-    cmd: [
-      "openssl",
-      "req",
-      "-x509",
-      "-newkey",
-      "rsa:2048",
-      "-keyout",
-      "ingress.key",
-      "-out",
-      "ingress.crt",
-      "-days",
-      "1",
-      "-nodes",
-      "-subj",
-      "/CN=localhost",
-    ],
-    cwd: dir,
-    stdout: "pipe",
-    stderr: "pipe",
+  fixture = await createSessionFixture({
+    openInputDefaults: {
+      sessionId: SESSION,
+      exclaveId: "ex_ticket-test",
+      token: TOKEN,
+      hubBootId: BOOT_ID,
+      maxResultBytes: 100_000,
+    },
   });
-  if (result.exitCode !== 0) {
-    throw new Error(`openssl failed: ${result.stderr.toString()}`);
-  }
-  ingress = new EgressIngress({
-    host: "127.0.0.1",
-    port: 0,
-    tlsKeyPath: join(dir, "ingress.key"),
-    tlsCertPath: join(dir, "ingress.crt"),
-  });
-  await ingress.start();
-  useService(
-    new SessionService({ egressIngress: ingress, artifactStore: null, profileStore: null }),
-  );
+  openInput = fixture.openInput;
+  useService(fixture.service);
 });
 
 afterEach(async () => {
@@ -144,8 +90,7 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
-  await ingress.stop().catch(() => {});
-  rmSync(dir, { recursive: true, force: true });
+  await fixture.dispose();
 });
 
 // ---------------------------------------------------------------------------
@@ -164,18 +109,6 @@ import {
   type TicketFrameSpec,
   type TicketPageSpec,
 } from "../test/fake-browser";
-
-function openInput(overrides: Record<string, unknown> = {}) {
-  return {
-    sessionId: SESSION,
-    exclaveId: "ex_ticket-test",
-    token: TOKEN,
-    grantExpiresAt: Date.now() + 60_000,
-    hubBootId: BOOT_ID,
-    maxResultBytes: 100_000,
-    ...overrides,
-  };
-}
 
 const USERNAME_SELECTOR = 'input[autocomplete="username"]';
 const PASSWORD_SELECTOR = 'input[type="password"]';
@@ -1232,7 +1165,7 @@ describe("round-3 E23: native picker control clicks are refused fast", () => {
       const ok = await act(SESSION, { action: "click", ref: "e1" });
       expect(ok.urlChanged).toBe(false);
       expect(harness.state.actions).toEqual(["click"]);
-      // 0.9.1: a ref the bounded resolution cannot resolve fails fast with
+      // A ref the bounded resolution cannot resolve fails fast with
       // the structured code instead of falling through to the full
       // actionability wait past the host op deadline.
       harness.state.actions.length = 0;
@@ -1719,7 +1652,7 @@ describe("SpeedUp Phase 1+2: navigate options, includeSnapshot, batched actions"
 });
 
 // ---------------------------------------------------------------------------
-// 0.9.1: stale/missing act ref fails fast (act_target_unresolvable)
+// Stale/missing act ref fails fast (act_target_unresolvable)
 // ---------------------------------------------------------------------------
 
 describe("0.9.1: stale/missing act ref fails fast with act_target_unresolvable", () => {
@@ -1871,7 +1804,7 @@ describe("0.9.1: stale/missing act ref fails fast with act_target_unresolvable",
 });
 
 // ---------------------------------------------------------------------------
-// 0.9.1: the included snapshot is bounded by the overall snapshot timeout
+// The included snapshot is bounded by the overall snapshot timeout
 // ---------------------------------------------------------------------------
 
 describe("0.9.1: included snapshot degrades to snapshot_timeout omission on the overall bound", () => {
@@ -2648,7 +2581,7 @@ describe("0.9.3 inline visual feedback", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 0.9.21 diff baseline: a security refusal clears the slot (defense in depth).
+// Diff baseline: a security refusal clears the slot (defense in depth).
 // ---------------------------------------------------------------------------
 
 describe("0.9.21 diff baseline: security refusal clears the slot", () => {
