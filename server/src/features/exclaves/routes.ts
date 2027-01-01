@@ -14,7 +14,7 @@ import type { ServerCertificate } from "../../core/tls";
 import { PRODUCT_VERSION } from "../../core/version";
 import { type Auth, withAdmin } from "../auth";
 import { listSessions } from "../sessions";
-import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
+import { artifactIdentity, BuildQueue, buildArtifact, removeIfPresent } from "./build";
 import { enrollExclaveCertificate } from "./enrollment";
 import {
   createExclaveCredentials,
@@ -311,9 +311,7 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       exclaveTcpPort: deps.exclaveTcpPort,
       // 0.10.10 T24b: legacy-embed builds carry the minted client cert/key;
       // enrollment-era builds carry the enrollment token instead — never both.
-      ...(credentials.clientCert !== undefined && credentials.clientKey !== undefined
-        ? { clientCert: credentials.clientCert, clientKey: credentials.clientKey }
-        : { enrollToken: credentials.token }),
+      ...artifactIdentity(credentials.clientCert, credentials.clientKey, credentials.token),
       serverCertPem: deps.serverCertificate.certPem,
       fileName: credentials.fileName,
       createdAt,

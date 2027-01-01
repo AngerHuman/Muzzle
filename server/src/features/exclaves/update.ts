@@ -33,7 +33,7 @@ import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
 import type { ServerCertificate } from "../../core/tls";
 import { PRODUCT_VERSION } from "../../core/version";
-import { type BuildQueue, buildArtifact, removeIfPresent } from "./build";
+import { artifactIdentity, type BuildQueue, buildArtifact, removeIfPresent } from "./build";
 import {
   artifactFileName,
   createExclaveCredentials,
@@ -190,9 +190,7 @@ export async function updateExclave(
         target,
         baseUrl: row.base_url,
         exclaveTcpPort: deps.exclaveTcpPort,
-        ...(credentials.clientCert !== undefined && credentials.clientKey !== undefined
-          ? { clientCert: credentials.clientCert, clientKey: credentials.clientKey }
-          : { enrollToken: credentials.token }),
+        ...artifactIdentity(credentials.clientCert, credentials.clientKey, credentials.token),
         serverCertPem: deps.serverCertificate.certPem,
         fileName,
         createdAt: new Date().toISOString(),

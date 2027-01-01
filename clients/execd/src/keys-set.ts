@@ -76,9 +76,10 @@ export function runKeysSet(options: KeysSetOptions, deps: KeysSetDeps = {}): num
   }
 
   const kids = keys.keys.map((key) => key.kid);
-  const body = grantKeysJson(
-    keys.keys.map((key) => ({ kid: key.kid, alg: key.alg, pubPem: key.pubPem })),
-  );
+  // grantKeysJson is the single whitelist projection (kid/alg/pubPem, order
+  // preserved); the validated entries also carry spkiSha256 and the parsed
+  // key, which it strips — no second mapping here.
+  const body = grantKeysJson(keys.keys);
 
   try {
     writeAtomicRootOwned(options.targetPath, body, { mode: 0o644 });
