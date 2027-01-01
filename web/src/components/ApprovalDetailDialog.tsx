@@ -1,3 +1,4 @@
+import { DECISION_NOTE_MAX_CHARS } from "@muzzle/protocol/admin";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
   apiErrorMessage,
@@ -21,9 +22,6 @@ import {
 } from "../shared/types";
 import { Button } from "./Button";
 import { DialogShell, MetaItem } from "./Ui";
-
-/** The server's bound for the optional decision note (`DECISION_NOTE_MAX_CHARS`). */
-const NOTE_MAX_CHARS = 512;
 
 interface Props {
   /** The operation under review; `null` keeps the dialog closed. */
@@ -68,50 +66,14 @@ function detailString(snapshot: OperationSnapshot, key: string): string | null {
  * summary, so the title is never blank.
  */
 function approvalTitle(snapshot: OperationSnapshot): ReactNode {
-  switch (snapshot.kind) {
-    case "sudo.exec": {
-      const command = detailString(snapshot, "command");
-      return command === null ? (
-        snapshot.summary
-      ) : (
-        <>
-          Sudo: <code>{command}</code>
-        </>
-      );
-    }
-    case "secret.plain": {
-      const key = detailString(snapshot, "key");
-      return key === null ? (
-        snapshot.summary
-      ) : (
-        <>
-          Plain read of secret <code>{key}</code>
-        </>
-      );
-    }
-    case "secret.inject": {
-      const key = detailString(snapshot, "key");
-      return key === null ? (
-        snapshot.summary
-      ) : (
-        <>
-          Inject of secret <code>{key}</code>
-        </>
-      );
-    }
-    case "secret.browser": {
-      const key = detailString(snapshot, "secretKey");
-      return key === null ? (
-        snapshot.summary
-      ) : (
-        <>
-          Browser fill of secret <code>{key}</code>
-        </>
-      );
-    }
-    default:
-      return snapshot.summary;
-  }
+  const { title } = approvalKindInfo(snapshot.kind);
+  const detail = title === null ? null : detailString(snapshot, title.detailKey);
+  if (title === null || detail === null) return snapshot.summary;
+  return (
+    <>
+      {title.prefix} <code>{detail}</code>
+    </>
+  );
 }
 
 /**
@@ -475,14 +437,14 @@ export function ApprovalDetailDialog({
                 id="approval-note"
                 className="input input--area"
                 value={note}
-                maxLength={NOTE_MAX_CHARS}
+                maxLength={DECISION_NOTE_MAX_CHARS}
                 rows={2}
                 placeholder="Why this decision…"
                 onChange={(event) => setNote(event.target.value)}
                 disabled={deciding !== null}
               />
               <span className="field__hint">
-                Stored with the decision and shown in the history. At most {NOTE_MAX_CHARS}{" "}
+                Stored with the decision and shown in the history. At most {DECISION_NOTE_MAX_CHARS}{" "}
                 characters.
               </span>
             </div>

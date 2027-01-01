@@ -552,6 +552,9 @@ export interface SudoRequestsResponse {
   nextBefore: string | null;
 }
 
+/** Bound of the optional human decision note (`decision_note`) on the decide route. */
+export const DECISION_NOTE_MAX_CHARS = 512;
+
 /**
  * The `GET /api/approvals` envelope (0.10.0 PR 2): one page of the approval
  * queue or history. Items carry the bounded value-free projection; the

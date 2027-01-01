@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { DECISION_NOTE_MAX_CHARS } from "@muzzle/protocol/admin";
 import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { json, settle, sudoRequest } from "../../test/fixtures";
@@ -258,6 +259,16 @@ describe("ApprovalDetailDialog details", () => {
     await settle();
 
     expect(dialogText()).toContain("Operation not found.");
+  });
+
+  test("the decision note uses the shared protocol max-length bound", async () => {
+    stubApi();
+    mountDialog();
+    await settle();
+
+    const note = document.querySelector<HTMLTextAreaElement>("#approval-note");
+    expect(note?.maxLength).toBe(DECISION_NOTE_MAX_CHARS);
+    expect(dialogText()).toContain(`At most ${DECISION_NOTE_MAX_CHARS} characters.`);
   });
 });
 
