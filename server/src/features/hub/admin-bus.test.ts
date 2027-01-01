@@ -218,3 +218,52 @@ describe("admin bus frame budget (T20)", () => {
     }
   });
 });
+
+describe("admin bus snapshot: activeTakeovers (HITP Phase 1 PR 4)", () => {
+  function makeBusWithTakeovers(count: () => number): { bus: AdminBus; db: Database } {
+    const core = createHubCore({ auth: false, hub: false });
+    const db = core.db;
+    const presence = new Presence(db, new SlotRegistry());
+    return { bus: new AdminBus(db, presence, undefined, count), db };
+  }
+
+  test("a wired bus carries the source's active takeover count", () => {
+    const { bus, db } = makeBusWithTakeovers(() => 3);
+    try {
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+      const snapshot = channel.frames[0] as Record<string, unknown>;
+      expect(snapshot.type).toBe("snapshot");
+      expect(snapshot.activeTakeovers).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("an unwired bus keeps the legacy snapshot shape (no activeTakeovers key)", () => {
+    const { bus, db } = makeBus();
+    try {
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+      const snapshot = channel.frames[0] as Record<string, unknown>;
+      expect("activeTakeovers" in snapshot).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("the count is read fresh on every snapshot (a resync re-reads the source)", () => {
+    let count = 1;
+    const { bus, db } = makeBusWithTakeovers(() => count);
+    try {
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+      count = 2;
+      bus.request(channel, { type: "resync" });
+      const snapshots = channel.ofType("snapshot");
+      expect(snapshots[snapshots.length - 1]).toMatchObject({ activeTakeovers: 2 });
+    } finally {
+      db.close();
+    }
+  });
+});

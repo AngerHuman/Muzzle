@@ -205,6 +205,41 @@ export interface BrowserTakeoverClaimResult {
   claimedBy: string;
 }
 
+/**
+ * HITP Phase 1 PR 4: the compact, metadata-only takeover projection the
+ * admin surfaces carry (sessions list, claim/release answers, the
+ * browser.takeover.updated admin event). Never lease ids, input, pixels or
+ * coordinates. `expiresAt` is the ISO deadline of the current state, null
+ * when no deadline applies.
+ */
+export interface BrowserTakeoverAdminProjection {
+  status: BrowserTakeoverStatus;
+  operationId: string | null;
+  reason: string | null;
+  claimedBy: string | null;
+  expiresAt: string | null;
+}
+
+/**
+ * HITP Phase 1 PR 4: the safe admin projection of one live browser session
+ * (`GET /api/browser/sessions`). Metadata only — `urlHost` is a hostname
+ * (never a full URL, query, fragment, token or cookie); the raw
+ * BrowserSession never leaves the service. The route layer adds the
+ * relay-sourced viewerCount to the takeover projection.
+ */
+export interface BrowserSessionAdminProjection {
+  sessionId: string;
+  exclaveId: string;
+  status: BrowserSessionStatus;
+  /** Hostname of the last completed navigation; null when none completed. */
+  urlHost: string | null;
+  /** ISO creation timestamp. */
+  createdAt: string;
+  /** ISO grant expiry (the session lifetime bound). */
+  grantExpiresAt: string;
+  takeover: BrowserTakeoverAdminProjection;
+}
+
 export interface BrowserSession {
   sessionId: string;
   exclaveId: string;
@@ -1641,6 +1676,84 @@ export class BrowserService {
   /** Introspection seam (PR 4 routes/tests): the live takeover state. */
   getTakeover(sessionId: string): BrowserTakeoverState | null {
     return this.sessions.get(sessionId)?.takeover ?? null;
+  }
+
+  /**
+   * HITP Phase 1 PR 4: the number of sessions with an ACTIVE operator
+   * takeover — the count the admin snapshot carries (wired by the
+   * composition root through the hub's generic source port).
+   */
+  activeTakeoverCount(): number {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.takeover.status === "active") count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * HITP Phase 1 PR 4: the safe admin projection of every live browser
+   * session for `GET /api/browser/sessions`. Metadata ONLY — the raw
+   * BrowserSession (grant material, hub session binding, timers) never
+   * leaves the service:
+   * - `urlHost` is the hostname of the last completed navigation
+   *   (session.currentHost is recorded through ops.ts urlHost(), which
+   *   returns parsed.hostname only) — never a full URL, query, fragment,
+   *   token or cookie;
+   * - the takeover projection carries status/operationId/reason/claimedBy
+   *   and the current state's ISO deadline — never lease ids, input,
+   *   pixels or coordinates (the viewerCount is added by the route layer
+   *   from the live relay's accessor).
+   */
+  listAdminProjections(): BrowserSessionAdminProjection[] {
+    const projections: BrowserSessionAdminProjection[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.status !== "active") continue;
+      projections.push({
+        sessionId: session.sessionId,
+        exclaveId: session.exclaveId,
+        status: session.status,
+        urlHost: session.currentHost,
+        createdAt: new Date(session.createdAt).toISOString(),
+        grantExpiresAt: new Date(session.grantExpiresAt).toISOString(),
+        takeover: this.takeoverProjection(session),
+      });
+    }
+    return projections;
+  }
+
+  /**
+   * The compact takeover projection shared by the sessions list, the claim/
+   * release answers and the admin event broadcast. `expiresAt` is the ISO
+   * deadline of the CURRENT state (request TTL while requested; the
+   * disconnect grace while it runs, else the active max while active; null
+   * when no deadline applies).
+   */
+  takeoverProjection(session: BrowserSession): BrowserTakeoverAdminProjection {
+    const t = session.takeover;
+    let expiresAtMs: number | null = null;
+    if (t.status === "requested") {
+      expiresAtMs = t.requestExpiresAt;
+    } else if (t.status === "active") {
+      expiresAtMs = t.disconnectGraceUntil ?? t.activeMaxExpiresAt;
+    }
+    return {
+      status: t.status,
+      operationId: t.operationId,
+      reason: t.reason,
+      claimedBy: t.claimedBy,
+      expiresAt: expiresAtMs === null ? null : new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  /**
+   * The takeover projection of one session by id (the live relay and the
+   * composition-root admin-event hook hold session ids, not session
+   * objects). Null when the session is unknown.
+   */
+  takeoverProjectionFor(sessionId: string): BrowserTakeoverAdminProjection | null {
+    const session = this.sessions.get(sessionId);
+    return session === undefined ? null : this.takeoverProjection(session);
   }
 
   /** Creates the linked browser.takeover operation (generic lifecycle only). */

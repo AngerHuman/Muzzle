@@ -26,6 +26,14 @@ export interface AdminApprovalsSource {
 }
 
 /**
+ * HITP Phase 1 PR 4: the active-takeover count seam. The composition root
+ * injects a reader over the browser feature's in-memory takeover state, so
+ * the hub stays generic — it never imports the browser feature and never
+ * sees a session, only the finished count.
+ */
+export type AdminActiveTakeoversSource = () => number;
+
+/**
  * Row cap of the snapshot's `pendingApprovals` (0.10.0 PR 2). The byte budget
  * below is the real bound; this cap keeps the common case a single cheap
  * indexed read.
@@ -62,6 +70,7 @@ export class AdminBus {
     private readonly db: Database,
     private readonly presence: Presence,
     private readonly approvals?: AdminApprovalsSource,
+    private readonly activeTakeovers?: AdminActiveTakeoversSource,
   ) {}
 
   subscribe(channel: AdminChannel, reqId?: AdminReqId): void {
@@ -223,12 +232,18 @@ export class AdminBus {
     // wired the approvals source (0.10.0 PR 2); unwired hubs (PR 1 tests,
     // headless uses) keep the exact legacy snapshot shape.
     let approvals = this.approvals === undefined ? undefined : this.pendingApprovalsForSnapshot();
+    // HITP Phase 1 PR 4: the active-takeover count rides along only when the
+    // composition root wired the source; unwired hubs keep the exact legacy
+    // snapshot shape. A single small integer — it cannot push the frame over
+    // the budget, so it does not participate in the trimming loop.
+    const takeoverCount = this.activeTakeovers === undefined ? undefined : this.activeTakeovers();
     const assemble = () => ({
       type: "snapshot",
       stats,
       exclaves,
       sessions,
       ...(approvals === undefined ? {} : { pendingApprovals: approvals }),
+      ...(takeoverCount === undefined ? {} : { activeTakeovers: takeoverCount }),
       ...(reqId === undefined ? {} : { reqId }),
     });
     let payload = assemble();

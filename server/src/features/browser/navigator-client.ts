@@ -25,6 +25,7 @@
  */
 
 import type { BrowserProfileStatus, BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
+import { LiveFrameDto, OperatorInputDto } from "@muzzle/protocol/browser-dto";
 import { MediaArtifactDescriptorDto, MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
   type DownloadArtifactDescriptor,
@@ -34,6 +35,7 @@ import type { ValidatorClass } from "@muzzle/validator";
 import { isRecord } from "../../core/validation";
 import {
   ArtifactIdPathDto,
+  LiveFrameHeadersDto,
   type NavigatorAct,
   NavigatorActAnswerDto,
   type NavigatorActResult,
@@ -46,9 +48,14 @@ import {
   type NavigatorFillSecretResult,
   type NavigatorHealth,
   NavigatorHealthDto,
+  NavigatorLiveFrameKindDto,
+  type NavigatorLiveFrameResult,
+  NavigatorLiveFrameSuppressedDto,
+  NavigatorLiveFrameUnchangedDto,
   NavigatorNavigateAnswerDto,
   type NavigatorNavigateResult,
   NavigatorOpenAnswerDto,
+  NavigatorOperatorInputAnswerDto,
   NavigatorReloadAnswerDto,
   NavigatorRemovedAnswerDto,
   NavigatorRevokedAnswerDto,
@@ -73,6 +80,14 @@ export class NavigatorError extends Error {
   }
 }
 
+/**
+ * The bound on one binary live-frame answer (HITP Phase 1 PR 4): a JPEG
+ * frame is tens to low-hundreds of KiB; 8 MiB is generous headroom that still
+ * fails closed on a garbage or malicious answer instead of buffering without
+ * limit.
+ */
+const LIVE_FRAME_MAX_BYTES = 8 * 1024 * 1024;
+
 // The navigator control-API wire contract (request/response shapes, DTO
 // classes, type guards) lives in navigator-dto.ts; re-exported here so this
 // module's existing import paths keep working unchanged (ticket 8e4e5).
@@ -89,6 +104,7 @@ export type {
   NavigatorHealth,
   NavigatorInlineScreenshot,
   NavigatorInlineScreenshotFields,
+  NavigatorLiveFrameResult,
   NavigatorNavigateResult,
   NavigatorScreenshot,
   NavigatorScreenshotArtifact,
@@ -625,6 +641,268 @@ export class NavigatorClient {
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/takeover-state`,
       { active: state.active },
+      undefined,
+      opts.signal,
+    );
+  }
+
+  /**
+   * HITP Phase 1 PR 2/4: one operator live-view frame
+   * (POST /sessions/:id/live-frame). Three answer shapes:
+   * - a new frame: `200 image/jpeg` with the raw JPEG bytes and the
+   *   `X-Frame-Sha256/Width/Height` metadata headers;
+   * - `unchanged`: a JSON answer — the request's `lastSha256` matched the
+   *   current frame, so the navigator returns metadata only (zero pixel
+   *   bytes);
+   * - `suppressed`: a JSON answer — the disclosure protection refused the
+   *   capture; the reason only, never an error, never pixels.
+   *
+   * The request body is DTO-validated (the shared protocol LiveFrameDto) and
+   * every answer shape is DTO-validated here — a malformed known field fails
+   * closed (malformed_response) instead of reaching the relay as an
+   * unchecked cast. The binary body is bounded (LIVE_FRAME_MAX_BYTES) WITHOUT
+   * buffering an arbitrarily large answer first: the declared content-length
+   * is prechecked and the body is then streamed through a running byte cap
+   * that cancels the stream on exceed (readLiveFrameBody), all inside the
+   * request deadline. Pixel bytes never appear in any log — this client logs
+   * nothing.
+   */
+  async liveFrame(
+    sessionId: string,
+    request: { quality?: number; lastSha256?: string },
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<NavigatorLiveFrameResult> {
+    SessionIdPathDto.validateOrThrow(
+      { sessionId },
+      () => new NavigatorError("malformed session id", 0, "bad_request"),
+    );
+    const body = LiveFrameDto.validateOrThrow(
+      request,
+      () => new NavigatorError("malformed live-frame request", 0, "bad_request"),
+    );
+    this.assertTransportAllowed();
+    const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const downstream = opts.signal;
+    const onDownstreamAbort = (): void => controller.abort();
+    if (downstream !== undefined) {
+      if (downstream.aborted) controller.abort();
+      else downstream.addEventListener("abort", onDownstreamAbort, { once: true });
+    }
+    try {
+      const response = await fetch(
+        `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/live-frame`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${this.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            ...(body.quality !== undefined ? { quality: body.quality } : {}),
+            ...(body.lastSha256 !== undefined ? { lastSha256: body.lastSha256 } : {}),
+          }),
+          signal: controller.signal,
+          ...(this.tlsOptions !== undefined ? { tls: this.tlsOptions } : {}),
+        } as RequestInit,
+      );
+      if (!response.ok) {
+        // The same structured-error extraction call() applies: the
+        // navigator's error code rides the NavigatorError, the raw body never
+        // propagates.
+        const text = await response.text().catch(() => "");
+        let record: Record<string, unknown> = {};
+        try {
+          const parsed: unknown = text === "" ? undefined : JSON.parse(text);
+          if (isRecord(parsed)) record = parsed;
+        } catch {
+          // Non-JSON error body: the status code below carries the outcome.
+        }
+        const code = typeof record.error === "string" ? record.error : `http_${response.status}`;
+        throw new NavigatorError(`navigator answered ${response.status}`, response.status, code);
+      }
+      const contentType = (response.headers.get("content-type") ?? "")
+        .split(";")[0]
+        ?.trim()
+        .toLowerCase();
+      if (contentType === "image/jpeg") {
+        return await this.readLiveFrameBody(response);
+      }
+      // The JSON answers (unchanged / suppressed) — metadata only.
+      const text = await response.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new NavigatorError(
+          "navigator answered a malformed live-frame answer",
+          502,
+          "malformed_response",
+        );
+      }
+      const kind = NavigatorLiveFrameKindDto.validate(isRecord(parsed) ? parsed : {});
+      if (!kind.ok) {
+        throw new NavigatorError(
+          "navigator answered a malformed live-frame answer",
+          502,
+          "malformed_response",
+        );
+      }
+      if (kind.value.kind === "unchanged") {
+        const answer = NavigatorLiveFrameUnchangedDto.validate(parsed);
+        if (!answer.ok) {
+          throw new NavigatorError(
+            "navigator answered a malformed live-frame answer",
+            502,
+            "malformed_response",
+          );
+        }
+        return {
+          kind: "unchanged",
+          sha256: answer.value.sha256,
+          width: answer.value.width,
+          height: answer.value.height,
+        };
+      }
+      const answer = NavigatorLiveFrameSuppressedDto.validate(parsed);
+      if (!answer.ok) {
+        throw new NavigatorError(
+          "navigator answered a malformed live-frame answer",
+          502,
+          "malformed_response",
+        );
+      }
+      return { kind: "suppressed", reason: answer.value.reason };
+    } catch (error) {
+      // The same outcome mapping call() applies: a NavigatorError (structured
+      // answer failure) propagates as-is; a downstream abort is its own
+      // outcome, our own timeout is "timeout", anything else is
+      // "unreachable" — the session must not be marked terminated for the
+      // first two.
+      if (error instanceof NavigatorError) throw error;
+      if (downstream?.aborted === true) {
+        throw new NavigatorError("the Hub op deadline aborted the navigator request", 0, "aborted");
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new NavigatorError(`navigator request timed out after ${timeoutMs}ms`, 0, "timeout");
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      throw new NavigatorError(`navigator unreachable: ${message}`, 0, "unreachable");
+    } finally {
+      clearTimeout(timer);
+      if (downstream !== undefined) downstream.removeEventListener("abort", onDownstreamAbort);
+    }
+  }
+
+  /**
+   * Reads one binary (image/jpeg) live-frame answer WITHOUT buffering an
+   * arbitrarily large response first: the declared content-length is
+   * prechecked, the X-Frame-* headers are DTO-validated before any pixel byte
+   * is read, and the body is then streamed through a running byte cap that
+   * cancels the stream the moment it is exceeded (a lying or missing
+   * content-length cannot defeat the bound). The whole read stays inside the
+   * caller's deadline (the abort signal covers the stream reads).
+   */
+  private async readLiveFrameBody(response: Response): Promise<NavigatorLiveFrameResult> {
+    const declared = response.headers.get("content-length");
+    if (declared !== null) {
+      const declaredBytes = Number(declared);
+      if (Number.isFinite(declaredBytes) && declaredBytes > LIVE_FRAME_MAX_BYTES) {
+        await response.body?.cancel().catch(() => {});
+        throw new NavigatorError(
+          "navigator answered an oversized live frame",
+          502,
+          "malformed_response",
+        );
+      }
+    }
+    const headers = LiveFrameHeadersDto.validate({
+      sha256: response.headers.get("x-frame-sha256") ?? undefined,
+      width: response.headers.get("x-frame-width") ?? undefined,
+      height: response.headers.get("x-frame-height") ?? undefined,
+    });
+    if (!headers.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new NavigatorError(
+        "navigator answered a malformed live-frame header",
+        502,
+        "malformed_response",
+      );
+    }
+    const body = response.body;
+    if (body === null) {
+      throw new NavigatorError("navigator answered an empty live frame", 502, "malformed_response");
+    }
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      let done = false;
+      while (!done) {
+        const read = await reader.read();
+        done = read.done === true;
+        if (done) break;
+        // Explicit undefined check: some lib typings do not discriminate the
+        // read result on `done`, so the chunk is not narrowed by the branch.
+        const chunk: Uint8Array | undefined = read.value;
+        if (chunk === undefined) break;
+        total += chunk.byteLength;
+        if (total > LIVE_FRAME_MAX_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new NavigatorError(
+            "navigator answered an oversized live frame",
+            502,
+            "malformed_response",
+          );
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const jpeg = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      jpeg.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return {
+      kind: "frame",
+      jpeg,
+      sha256: headers.value.sha256,
+      width: headers.value.width,
+      height: headers.value.height,
+    };
+  }
+
+  /**
+   * HITP Phase 1 PR 2/4: one raw low-level operator input
+   * (POST /sessions/:id/operator-input) through the navigator's shared input
+   * gate. The event is DTO-validated here (defense in depth behind the
+   * relay's own validation) and the answer is DTO-validated; a refused
+   * browser-chrome combo surfaces as a NavigatorError carrying the
+   * navigator's structured code (shortcut_blocked), which the live relay
+   * maps to a control error frame — the raw navigator text never propagates.
+   */
+  operatorInput(
+    sessionId: string,
+    event: OperatorInputDto,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean }> {
+    SessionIdPathDto.validateOrThrow(
+      { sessionId },
+      () => new NavigatorError("malformed session id", 0, "bad_request"),
+    );
+    const body = OperatorInputDto.validateOrThrow(
+      event,
+      () => new NavigatorError("malformed operator input", 0, "bad_request"),
+    );
+    return this.callDto(
+      NavigatorOperatorInputAnswerDto,
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/operator-input`,
+      { ...body },
       undefined,
       opts.signal,
     );
