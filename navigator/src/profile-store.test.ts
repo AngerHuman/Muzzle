@@ -10,8 +10,8 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { createTempDir, removeTempDir } from "../test/temp";
 import {
   PROFILE_SCHEMA_VERSION,
   ProfileStore,
@@ -23,15 +23,14 @@ import {
 const tempDirs: string[] = [];
 
 function makeRootDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-profiles-"));
+  const dir = createTempDir("muzzle-profiles-");
   tempDirs.push(dir);
   return dir;
 }
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop() as string;
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(tempDirs.pop() as string);
   }
 });
 
@@ -85,8 +84,8 @@ function expectStoreError(fn: () => void, code: ProfileStoreErrorCode): ProfileS
 }
 
 /**
- * Async variant of expectStoreError for the async commit path (0.10.9 T31:
- * commit accounts usage with an async walk before the swap).
+ * Async variant of expectStoreError for the async commit path (commit
+ * accounts usage with an async walk before the swap).
  */
 async function expectStoreErrorAsync(
   fn: () => Promise<unknown>,
@@ -350,7 +349,7 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expect(err.message).toBe("profile contains an unsafe entry");
   });
 
-  // Round-5 finding 1: special files and hardlinks are refused alongside
+  // Special files and hardlinks are refused alongside
   // symlinks — the tree walk rejects ANY entry that is not a plain regular
   // file or directory, plus regular files with link count > 1.
   test("a hardlinked regular file inside the saved profile tree is refused (round-5 finding 1)", async () => {
@@ -439,7 +438,7 @@ describe("ProfileStore prepare refusals (profile_unrestorable)", () => {
     expect(fs.existsSync(path.join(rootDir, "prof-1", "profile", "emptydir"))).toBe(true);
   });
 
-  // Round-5 finding 5: malformed-tree validation — empty fingerprint and
+  // Malformed-tree validation — empty fingerprint and
   // empty profile/ dir are refused as profile_unrestorable.
   test("an empty fingerprint object in meta.json is refused (round-5 finding 5)", async () => {
     const rootDir = makeRootDir();
@@ -803,7 +802,7 @@ describe("ProfileStore logging", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Round-4 finding 2: crash recovery for interrupted commits
+// Crash recovery for interrupted commits
 // ---------------------------------------------------------------------------
 
 /**
@@ -969,7 +968,7 @@ describe("ProfileStore crash recovery for interrupted commits (round-4 finding 2
 });
 
 // ---------------------------------------------------------------------------
-// Round-4 finding 3: revocation tombstones
+// Revocation tombstones
 // ---------------------------------------------------------------------------
 
 describe("ProfileStore revocation tombstones (round-4 finding 3)", () => {
@@ -1013,7 +1012,7 @@ describe("ProfileStore revocation tombstones (round-4 finding 3)", () => {
   });
 });
 
-// --- 0.9.18 egress identity: additive locale/timezone in meta.json -------------
+// --- Egress identity: additive locale/timezone in meta.json -------------------
 
 describe("profile-store egress identity (0.9.18)", () => {
   test("commit freezes the resolved locale/timezone additively into meta.json", async () => {
@@ -1137,7 +1136,7 @@ describe("profile-store egress identity (0.9.18)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// R09 diagnostics: profile.prepare_rejected structured logging for every
+// profile.prepare_rejected structured logging for every
 // silent profile_unrestorable refusal branch, and commit-time meta validation.
 // ---------------------------------------------------------------------------
 
