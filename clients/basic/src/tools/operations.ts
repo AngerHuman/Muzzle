@@ -557,11 +557,10 @@ export async function claimOperationOnce(
 // claim union's open member leaves every payload field `unknown`, so each
 // known kind gets a strict reader here instead of a cast.
 //
-// [PROPOSED, counted in budget] CR16-04: the payload checks are
-// @muzzle/validator DTOs (AGENTS.md) with the DEFAULT tolerant options — the
-// claim union is open, so extra fields from a newer Hub are stripped, never
-// rejected. Every failure throws the exact malformedClaim error, so issue
-// precedence inside a reader is not observable.
+// The payload checks are @muzzle/validator DTOs (AGENTS.md) with the DEFAULT
+// tolerant options — the claim union is open, so extra fields from a newer Hub
+// are stripped, never rejected. Every failure throws the exact malformedClaim
+// error, so issue precedence inside a reader is not observable.
 
 function malformedClaim(): Error {
   return new Error("muzzle: operations.claim returned a malformed result");
