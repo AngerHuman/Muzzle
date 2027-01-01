@@ -153,6 +153,11 @@ function detailRows(
       }
       return rows;
     }
+    case "browser.takeover": {
+      push("Session ID", "sessionId");
+      push("Reason", "reason");
+      return rows;
+    }
     default:
       return rows;
   }

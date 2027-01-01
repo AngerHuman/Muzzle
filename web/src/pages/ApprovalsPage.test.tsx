@@ -176,6 +176,7 @@ describe("ApprovalsPage queue", () => {
       ["secret.plain", "Secret read", "type-badge--violet"],
       ["secret.inject", "Secret inject", "type-badge--violet"],
       ["secret.browser", "Browser fill", "type-badge--blue"],
+      ["browser.takeover", "Browser takeover", "type-badge--blue"],
       ["custom.kind", "custom.kind", null],
     ] as const;
     const rows = kinds.map(([kind]) => projection({ operationId: `op_${kind}`, kind }));

@@ -231,6 +231,32 @@ describe("ApprovalDetailDialog details", () => {
     expect(text).toContain("fills a browser login form");
   });
 
+  test("a browser takeover shows the session id in the title", async () => {
+    stubApi({
+      detail: () =>
+        json(
+          snapshot({
+            kind: "browser.takeover",
+            summary: "Operator takeover requested for browser session bs_123",
+            details: { sessionId: "bs_123", reason: "Complete the checkout" },
+          }),
+        ),
+    });
+    mountDialog();
+    await settle();
+
+    const text = dialogText();
+    expect(text).toContain("bs_123");
+    expect(text).toContain("Complete the checkout");
+    const title = document.querySelector("#approval-detail-title");
+    expect(title?.textContent).toBe("Browser takeover of session bs_123");
+    expect(title?.querySelector("code")?.textContent).toBe("bs_123");
+    const badge = document.querySelector(".approval-kind .type-badge");
+    expect(badge?.textContent).toBe("Browser takeover");
+    expect(badge?.className).toContain("type-badge--blue");
+    expect(text).toContain("exclusive operator control");
+  });
+
   test("an unknown kind falls back to the summary title and the wire name", async () => {
     stubApi({
       detail: () =>

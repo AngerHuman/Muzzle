@@ -53,6 +53,13 @@ const APPROVAL_KINDS: Record<OperationKind, ApprovalKindInfo> = {
       "The Hub fills a browser login form on the allowed host and returns no secret value.",
     title: { prefix: "Browser fill of secret", detailKey: "secretKey" },
   },
+  "browser.takeover": {
+    label: "Browser takeover",
+    tone: "blue",
+    description:
+      "The agent requests exclusive operator control of a browser session; no secret value is returned.",
+    title: { prefix: "Browser takeover of session", detailKey: "sessionId" },
+  },
 };
 
 function isOperationKind(kind: string): kind is OperationKind {
