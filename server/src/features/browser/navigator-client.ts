@@ -57,6 +57,7 @@ import {
   type NavigatorScreenshotArtifact,
   type NavigatorSessionOpen,
   NavigatorSnapshotAnswerDto,
+  NavigatorTakeoverStateAnswerDto,
   NavigatorUrlAnswerDto,
   SessionIdPathDto,
 } from "./navigator-dto";
@@ -601,6 +602,32 @@ export class NavigatorClient {
         ),
     );
     return { ok: true, recording, ...profileSaved };
+  }
+
+  /**
+   * HITP Phase 1 PR 2/3: set the session's takeover state
+   * (POST /sessions/:id/takeover-state). `active: true` suppresses recording
+   * fail-closed for the rest of the session (irreversible navigator-side);
+   * `active: false` releases every held key/button (stuck-input release).
+   * The answer is DTO-validated — a malformed answer fails closed.
+   */
+  setTakeoverState(
+    sessionId: string,
+    state: { active: boolean },
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean; active: boolean }> {
+    SessionIdPathDto.validateOrThrow(
+      { sessionId },
+      () => new NavigatorError("malformed session id", 0, "bad_request"),
+    );
+    return this.callDto(
+      NavigatorTakeoverStateAnswerDto,
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/takeover-state`,
+      { active: state.active },
+      undefined,
+      opts.signal,
+    );
   }
 
   /**

@@ -48,6 +48,7 @@ import type {
   BrowserNavigateResult,
   BrowserProfileSummary,
   BrowserProfilesListResult,
+  BrowserRequestTakeoverResult,
   BrowserScreenshotOmittedReason,
   BrowserSnapshotResult,
   InjectResult,
@@ -637,5 +638,36 @@ class BrowserProfileDeleteResultDto extends Validator {
 export function readBrowserProfileDeleteResult(result: Record<string, unknown>): { ok: boolean } {
   return BrowserProfileDeleteResultDto.validateOrThrow(result, (issues) =>
     malformedBrowserResult("profile.delete", issues),
+  );
+}
+
+/**
+ * The `browser.request_takeover` answer (HITP Phase 1 PR 3): the uniform
+ * waiting_human shape — operationId, status, expiresAt, sessionId. Metadata
+ * only, never input or page content. Tolerant default options (version
+ * skew); every known field is shape-validated.
+ */
+class BrowserRequestTakeoverResultDto extends Validator {
+  @Matches(/^op_[0-9a-f]{48}$/)
+  @IsString()
+  operationId: string;
+
+  @IsIn(["waiting_human"])
+  @IsString()
+  status: "waiting_human";
+
+  @IsString()
+  expiresAt: string;
+
+  @Matches(ID_SEGMENT_RE)
+  @IsString()
+  sessionId: string;
+}
+
+export function readBrowserRequestTakeoverResult(
+  result: Record<string, unknown>,
+): BrowserRequestTakeoverResult {
+  return BrowserRequestTakeoverResultDto.validateOrThrow(result, (issues) =>
+    malformedBrowserResult("request_takeover", issues),
   );
 }

@@ -174,6 +174,21 @@ export function createOperationsOpsHandler(deps: OperationsServiceDeps): Exclave
     "operations.cancel": async (conn, opId, params) => {
       const validated = validateOperationsCancelParams(params);
       const result = handleOperationsCancel(deps, conn.identity.exclaveId, validated.operationId);
+      // HITP Phase 1 PR 3: cancelling a browser.takeover operation releases
+      // the adapter's live takeover state (the row is already cancelled;
+      // the hook only cleans up in-memory state). Hook failures are logged
+      // and swallowed — the cancel itself already committed.
+      if (result.kind === "browser.takeover" && deps.onOperationCancelled !== undefined) {
+        try {
+          deps.onOperationCancelled(result);
+        } catch (error) {
+          console.warn(
+            `[operations] onOperationCancelled hook failed for ${result.operationId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
       return sendOpsOk(conn, opId, result);
     },
   };

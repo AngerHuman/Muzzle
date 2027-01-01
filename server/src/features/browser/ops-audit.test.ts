@@ -13,7 +13,12 @@ import { OPS_PARAMS_BYTES } from "@muzzle/protocol/admin";
 import { MAX_BATCH_ACTIONS } from "@muzzle/protocol/browser-dto";
 import type { MediaArtifactDescriptor } from "@muzzle/protocol/egress-policy";
 import type { OpAuditContext, OpAuditRow, OpOutcome } from "../../core/ops";
-import { ArtifactObservation, BrowserAuditPolicy, BrowserResultObservation } from "./ops-audit";
+import {
+  ArtifactObservation,
+  BrowserAuditPolicy,
+  BrowserResultObservation,
+  TakeoverRequestObservation,
+} from "./ops-audit";
 
 const EXCLAVE_ID = "ex_ops-audit-1";
 const SESSION_ID = "bs_ops-audit-1";
@@ -625,5 +630,56 @@ describe("artifact observation path (unchanged by 0.9.13)", () => {
       }),
     );
     expect(row.params).toEqual(raw);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HITP Phase 1 PR 3: the browser.request_takeover audit whitelist.
+// ---------------------------------------------------------------------------
+
+describe("browser.request_takeover audit whitelist (HITP PR 3)", () => {
+  test("records sessionId, the bounded reason and the operation id — nothing else", () => {
+    const ctx = makeCtx(
+      "browser.request_takeover",
+      { sessionId: SESSION_ID, reason: "please solve the captcha" },
+      {
+        status: "ok",
+        audit: new TakeoverRequestObservation(`op_${"a".repeat(48)}`),
+      },
+    );
+    const params = rowParams(runPolicy(ctx));
+    expect(params).toEqual({
+      sessionId: SESSION_ID,
+      reason: "please solve the captcha",
+      operationId: `op_${"a".repeat(48)}`,
+    });
+  });
+
+  test("a rejected request never echoes arbitrary keys or oversized/malformed values", () => {
+    const ctx = makeCtx(
+      "browser.request_takeover",
+      {
+        sessionId: "not-a-valid-session-id!",
+        reason: "x".repeat(500),
+        secret: "SENTINEL-never-log-this",
+        nested: { input: "SENTINEL" },
+      },
+      { status: "err", errorCode: "bad_request" },
+    );
+    const params = rowParams(runPolicy(ctx));
+    // The malformed session id and the oversized reason are dropped; the
+    // arbitrary keys never ride the row — the sanitized params are empty.
+    expect(params).toEqual({});
+    expect(JSON.stringify(params)).not.toContain("SENTINEL");
+  });
+
+  test("an error row without the observation records only the whitelisted params", () => {
+    const ctx = makeCtx(
+      "browser.request_takeover",
+      { sessionId: SESSION_ID, reason: "help" },
+      { status: "err", errorCode: "takeover_active" },
+    );
+    const params = rowParams(runPolicy(ctx));
+    expect(params).toEqual({ sessionId: SESSION_ID, reason: "help" });
   });
 });

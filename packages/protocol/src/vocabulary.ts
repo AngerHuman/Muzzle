@@ -96,6 +96,11 @@ export const OPS_METHOD_NAMES = [
   // pins the two catalogs together.
   "browser.profiles.list",
   "browser.profile.delete",
+  // HITP Phase 1 PR 3: the agent-facing operator-takeover request. Hub-local
+  // (no navigator I/O): creates a waiting_human browser.takeover operation
+  // the agent waits on through the operations plane. Gated on the
+  // operations.v1 capability; exempt from the takeover_active gate.
+  "browser.request_takeover",
   // 0.10.0 PR 1: the unified async-operations plane. The Hub owns the
   // operation lifecycle; MCP tools wait for and cancel operations through
   // these methods. The `operations.v1` capability token

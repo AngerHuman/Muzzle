@@ -10,7 +10,7 @@ import {
 } from "../operations";
 import { insertSecretRow, validateSecretCreate } from "../secrets";
 import { createBrowserOpsHandler } from "./ops";
-import type { BrowserService, BrowserSession } from "./service";
+import { type BrowserService, type BrowserSession, freshBrowserTakeoverState } from "./service";
 
 /**
  * The browser.fill_secret secret.browser approval flow at the ops-handler
@@ -64,6 +64,8 @@ function makeFakeService(
     sessionId: SESSION_ID,
     grantExpiresAt: options.grantExpiresAt ?? Date.now() + 60_000,
     status: "active",
+    // HITP PR 3: the session gate reads the takeover status.
+    takeover: freshBrowserTakeoverState(),
   } as unknown as BrowserSession;
   const fake = {
     ready: () => ({ ok: true }),

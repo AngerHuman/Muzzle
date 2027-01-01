@@ -50,6 +50,7 @@ import {
   BrowserService,
   createBrowserFillMaterializer,
   createBrowserOpsHandler,
+  createBrowserTakeoverMaterializer,
   NavigatorClient,
   registerBrowserRoutes,
 } from "./features/browser";
@@ -444,6 +445,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const sudoSigner = ensureSudoSigningKeys(config);
   let hub: Hub;
   let exclaveTransport: ExclaveTcpTransport;
+  // HITP Phase 1 PR 3: declared before the operations deps so the
+  // onOperationCancelled hook closure can reach the browser service (built
+  // later in this same pass) at call time.
+  let browserService: BrowserService | null = null;
   const adminEvents = { broadcast: (event: AdminEvent) => hub?.broadcast(event) };
   const eventPort: ExclaveEventPort = {
     sendEvent: (id, kind, payload) => exclaveTransport?.sendEvent(id, kind, payload) ?? null,
@@ -465,6 +470,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     materializers: operationMaterializers,
     adminEvents,
     projectOperation: (row) => projectOperationForAdmin(db, row),
+    // HITP Phase 1 PR 3: a wire operations.cancel of a browser.takeover
+    // operation releases the live takeover state (the row is already
+    // cancelled; the hook only clears in-memory state and the navigator
+    // side). Resolves the service at call time — it is built later in this
+    // same composition pass.
+    onOperationCancelled: (snapshot) => {
+      if (snapshot.kind === "browser.takeover") {
+        browserService?.releaseTakeoverForCancelledOperation(snapshot.operationId);
+      }
+    },
   };
   const operationsOps = createOperationsOpsHandler(operationsDeps);
 
@@ -517,7 +532,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // browser.* capability and answers browser_disabled (fail-closed). Present
   // URL but missing its mandatory pieces (token, egress ingress endpoint +
   // SPKI pins) fails startup loudly instead of failing at op time.
-  let browserService: BrowserService | null = null;
   if (config.navigatorUrl) {
     const navigatorUrl = config.navigatorUrl;
     const navigatorToken = config.navigatorToken;
@@ -573,6 +587,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     browserService = new BrowserService({
       config,
       db,
+      // HITP Phase 1 PR 3: the takeover state machine drives the operations
+      // plane (creation, expiry extension, release decision, cancel,
+      // expiry/failure transitions) through these deps.
+      operations: operationsDeps,
       navigator: new NavigatorClient(navigatorUrl, navigatorToken, 60_000, {
         caCertPath: config.navigatorCaCert,
         allowInsecure: config.browserAllowInsecureNavigator,
@@ -596,6 +614,11 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         flight: revealFlight,
       }),
     );
+    // HITP Phase 1 PR 3: the browser.takeover claim materializer — a
+    // released takeover claims VALUE-FREE release metadata (sessionId,
+    // releasedBy, releasedAt); control was already released before the row
+    // became ready, so there is no pre-consume re-verification.
+    operationMaterializers.register(createBrowserTakeoverMaterializer());
   }
   // PR 3: the browser handler carries the approval plane (operations deps +
   // policy evaluator) for the require_approval secrets path.

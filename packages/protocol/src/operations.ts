@@ -309,17 +309,34 @@ export interface SecretBrowserClaimResult extends OperationClaimResultBase {
 }
 
 /**
- * The `operations.claim` answer. The four known kinds are the PR 2/3
- * materializer contracts; the open base member is the extension seam — a
- * future kind materializes through the same atomic consume and returns its
- * own payload next to `operationId`/`kind`, without changing this union's
- * known members.
+ * `browser.takeover` claim (HITP Phase 1 PR 3 materializer): value-free
+ * release metadata. The operator already released control before the
+ * operation became ready, so the claim carries no artifact — only the
+ * session id and who/when released (the decision actor/timestamp the
+ * release stamped on the row).
+ */
+export interface BrowserTakeoverClaimResult extends OperationClaimResultBase {
+  kind: "browser.takeover";
+  /** The browser session the takeover controlled (null when unreadable). */
+  sessionId: string | null;
+  /** The operator identity that released control (the decision actor). */
+  releasedBy: string | null;
+  /** When control was released (the decision timestamp). */
+  releasedAt: string | null;
+}
+
+/**
+ * The `operations.claim` answer. The known kinds are the PR 2/3 materializer
+ * contracts; the open base member is the extension seam — a future kind
+ * materializes through the same atomic consume and returns its own payload
+ * next to `operationId`/`kind`, without changing this union's known members.
  */
 export type OperationClaimResult =
   | SudoExecClaimResult
   | SecretPlainClaimResult
   | SecretInjectClaimResult
   | SecretBrowserClaimResult
+  | BrowserTakeoverClaimResult
   | (OperationClaimResultBase & Record<string, unknown>);
 
 // --- runtime guards ----------------------------------------------------------------------------

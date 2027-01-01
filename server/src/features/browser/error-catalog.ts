@@ -139,6 +139,18 @@ export const BROWSER_ERROR_MESSAGES = {
   artifact_quota_exceeded:
     "Session artifact quota (25 MiB) exceeded; close the session or wait for artifacts to expire.",
   download_unsupported: "File downloads require a client that supports direct media artifacts.",
+  // HITP Phase 1 PR 3: the takeover gate and lease vocabulary. takeover_active
+  // answers every non-close agent op while an operator holds (or is being
+  // asked to hold) the session; takeover_already_claimed answers a second
+  // concurrent operator claim; takeover_not_active answers a release or
+  // input relay that names no live lease. None of these texts may contain
+  // the dead-transport marker substrings scanned by
+  // server/test/browser-error-messages.test.ts.
+  takeover_active:
+    "An operator is controlling this browser session; agent operations are paused until the operator releases control.",
+  takeover_already_claimed:
+    "This takeover is already claimed by an operator; wait for the current lease to end before claiming again.",
+  takeover_not_active: "No active takeover lease matches this request.",
 } as const;
 
 /**

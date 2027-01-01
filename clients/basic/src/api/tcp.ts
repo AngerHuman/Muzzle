@@ -37,6 +37,7 @@ import {
   type BrowserOpenResult,
   type BrowserProfilesListResult,
   type BrowserReloadParams,
+  type BrowserRequestTakeoverResult,
   type BrowserScreenshotResult,
   type BrowserSnapshotOptions,
   type BrowserSnapshotResult,
@@ -55,6 +56,7 @@ import {
   readBrowserProfileDeleteResult,
   readBrowserProfilesListResult,
   readBrowserReloadResult,
+  readBrowserRequestTakeoverResult,
   readBrowserScreenshotResult,
   readBrowserSnapshotResult,
   readInjectResult,
@@ -545,6 +547,45 @@ export class TcpApi extends Api implements UpdateTransport {
   async browserProfileDelete(profile: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
     const result = await this.transport.request("browser.profile.delete", { profile }, { signal });
     return readBrowserProfileDeleteResult(result);
+  }
+
+  /**
+   * `browser.request_takeover` (HITP Phase 1 PR 3): ask a human operator to
+   * take over the session. Mixed-version guard: a Hub that has the browser
+   * feature but predates the takeover op (or the operations.v1 plane the
+   * wait/claim ride on) fails fast with a clear hub_upgrade_required before
+   * any round-trip; a Hub without the browser feature at all keeps the
+   * transport's own typed deny (ApiUnsupportedMethodError).
+   */
+  async browserRequestTakeover(
+    sessionId: string,
+    reason?: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserRequestTakeoverResult> {
+    const capabilities = this.session.capabilities();
+    if (capabilities.includes("browser.open")) {
+      if (
+        !capabilities.includes("browser.request_takeover") ||
+        !this.session.hasCapability(OPERATIONS_CAPABILITY)
+      ) {
+        throw new Error(
+          "muzzle: hub_upgrade_required: the Hub predates browser takeover support " +
+            "(browser.request_takeover needs the operations.v1 plane); upgrade the Hub first, " +
+            "then the exclave binaries and the local MCP",
+        );
+      }
+    }
+    const params: Record<string, unknown> = { sessionId };
+    if (reason !== undefined) params.reason = reason;
+    // A fresh per-call idempotencyKey (same pattern as browser.fill_secret):
+    // the Hub dedupes a transport retry of this frame on the operations
+    // plane's own matrix; the primary dedupe of duplicate calls is the
+    // Hub's in-memory takeover state.
+    const result = await this.transport.request("browser.request_takeover", params, {
+      idempotencyKey: freshIdempotencyKey("takeover"),
+      signal,
+    });
+    return readBrowserRequestTakeoverResult(result);
   }
 
   /**

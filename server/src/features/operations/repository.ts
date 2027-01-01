@@ -346,6 +346,30 @@ export function denyOperationAtomic(
 }
 
 /**
+ * The atomic expiry extension (HITP Phase 1 PR 3): moves a `waiting_human`
+ * row's `expires_at` to a new deadline in ONE guarded statement —
+ * `WHERE status = 'waiting_human' AND expires_at > now` — so a terminal row
+ * or a row that already expired is NEVER revived (a takeover claim must not
+ * resurrect an operation the sweeper already reaped). `changes === 1` is
+ * the single winner; anything else means the row left the extendable state
+ * and the caller re-reads the honest current status.
+ */
+export function extendOperationExpiryAtomic(
+  db: Database,
+  id: string,
+  newExpiresAtIso: string,
+  nowIso: string,
+): number {
+  return db
+    .query(
+      `UPDATE operations
+       SET expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'waiting_human' AND expires_at > ?`,
+    )
+    .run(newExpiresAtIso, nowIso, id, nowIso).changes;
+}
+
+/**
  * The exclave-revocation cascade: every active operation of the exclave
  * becomes `revoked` in one statement. Returns the affected ids so the caller
  * can wake their waiters AFTER the commit.
