@@ -96,6 +96,7 @@
       "name": "@muzzle/web",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
+        "@muzzle/validator": "workspace:*",
         "react": "^19",
         "react-dom": "^19",
       },
