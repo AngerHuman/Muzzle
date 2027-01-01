@@ -250,9 +250,9 @@ class MockBrowserApi extends Api {
 }
 
 /**
- * [PROPOSED, counted in budget] CR16-08: the repeated MockBrowserApi + tool
- * setup pair (93 adjacent sites). Returns both bindings so every test keeps
- * direct access to the api's call log and the tool under test.
+ * The repeated MockBrowserApi + tool setup pair, collapsed to one helper.
+ * Returns both bindings so every test keeps direct access to the api's call
+ * log and the tool under test.
  */
 function setup<T>(ToolClass: new (api: Api) => T): { api: MockBrowserApi; tool: T } {
   const api = new MockBrowserApi();
