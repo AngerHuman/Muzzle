@@ -54,7 +54,7 @@ import {
 import {
   BROWSER_ERROR_MESSAGES,
   type BrowserErrorCode,
-  NAVIGATOR_ERROR_CODE_MAP,
+  lookupNavigatorHubCode,
 } from "./error-catalog";
 import { preflightBrowserFill, resolveBrowserFill } from "./fill-policy";
 import {
@@ -1071,7 +1071,7 @@ function buildMethods(
         // can never disagree about which navigator codes keep their
         // structured meaning.
         if (error instanceof NavigatorError) {
-          const mapped = NAVIGATOR_ERROR_CODE_MAP[error.code];
+          const mapped = lookupNavigatorHubCode(error.code);
           if (mapped === "screenshot_blocked_sensitive") {
             // The navigator refused the capture: a filled password is visible
             // in plain text (Show-password toggle, page JS copying the value

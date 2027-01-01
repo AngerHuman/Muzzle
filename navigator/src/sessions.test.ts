@@ -400,9 +400,9 @@ describe("UnknownSessionError paths", () => {
 
 describe("NavigatorError", () => {
   test("carries a sanitized message and optional code", () => {
-    const err = new NavigatorError("sanitized message", "some_code");
+    const err = new NavigatorError("sanitized message", "snapshot_timeout");
     expect(err.message).toBe("sanitized message");
-    expect(err.code).toBe("some_code");
+    expect(err.code).toBe("snapshot_timeout");
     expect(err.name).toBe("NavigatorError");
   });
 

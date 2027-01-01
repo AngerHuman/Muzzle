@@ -3,6 +3,7 @@ import {
   BROWSER_CHALLENGE_KINDS,
   BROWSER_FILL_STATUSES,
   BROWSER_PROFILE_STATUSES,
+  NAVIGATOR_ERROR_CODES,
 } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_ERROR_MESSAGES,
@@ -42,6 +43,31 @@ describe("browser error-code vocabulary (SSOT-08)", () => {
     for (const [navigatorCode, hubCode] of Object.entries(NAVIGATOR_ERROR_CODE_MAP)) {
       expect(Object.keys(BROWSER_ERROR_MESSAGES)).toContain(hubCode);
       expect(typeof navigatorCode).toBe("string");
+    }
+  });
+
+  test("the mapping table is exhaustive over the protocol vocabulary (both directions)", () => {
+    // CR22-01: NAVIGATOR_ERROR_CODE_MAP is typed Record<NavigatorErrorCode, ...>
+    // so this holds at compile time; the runtime check pins it against drift.
+    // Sorted-array equality proves both directions: every protocol vocabulary
+    // code is classified in the map, and every map key is a vocabulary member.
+    const mapKeys = Object.keys(NAVIGATOR_ERROR_CODE_MAP).sort();
+    const vocab = [...NAVIGATOR_ERROR_CODES].sort();
+    expect(mapKeys).toEqual(vocab);
+  });
+
+  test("the previously unmapped session/grant codes are explicitly classified", () => {
+    // CR22-01: these navigator codes had no NAVIGATOR_ERROR_CODE_MAP entry and
+    // silently flattened to navigator_error; they now keep that behavior via an
+    // explicit entry so a future Hub code requires a conscious decision.
+    for (const code of [
+      "profile_flush_timeout",
+      "grant_expired",
+      "ingress_not_configured",
+    ] as const) {
+      expect(NAVIGATOR_ERROR_CODE_MAP[code]).toBe("navigator_error");
+      const mapped = asBrowserServiceError(new NavigatorError("raw", 500, code));
+      expect(mapped.code).toBe("navigator_error");
     }
   });
 

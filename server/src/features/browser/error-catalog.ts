@@ -1,3 +1,4 @@
+import { type NavigatorErrorCode } from "@muzzle/protocol/browser-dto";
 import { COMPOSE_ERROR_MESSAGES } from "../../core/ops";
 
 /**
@@ -159,8 +160,15 @@ export type BrowserErrorCode = keyof typeof BROWSER_ERROR_MESSAGES;
  * a fixed whitelist). The Record annotation compile-checks every Hub code
  * against the catalog; the contract test re-checks it at runtime and drives
  * `asBrowserServiceError` over every entry.
+ *
+ * CR22-01: the key type is the shared protocol `NavigatorErrorCode`
+ * vocabulary, so the table is EXHAUSTIVE — every navigator wire code must be
+ * classified here (a new code added to `@muzzle/protocol` fails compile until
+ * it gets an entry), and no entry may name a code outside the vocabulary.
+ * Codes with no distinct Hub meaning keep their current flattening via an
+ * explicit `navigator_error` entry (never by silence).
  */
-export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<string, BrowserErrorCode>> = {
+export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<NavigatorErrorCode, BrowserErrorCode>> = {
   // Session and policy codes with their own Hub meaning.
   unknown_session: "session_not_found",
   not_allowed: "not_allowed",
@@ -221,7 +229,47 @@ export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<string, BrowserErrorCode>
   download_timeout: "download_timeout",
   download_failed: "download_failed",
   artifact_quota_exceeded: "artifact_quota_exceeded",
+  // CR22-01: explicit classification of vocabulary codes that have no distinct
+  // Hub meaning — they keep their current flattening to the generic
+  // navigator_error, but now by an explicit entry (the exhaustive Record
+  // above forces every vocabulary code to be classified here). Session/grant
+  // boundary codes the Hub deliberately does not surface with their own text:
+  profile_flush_timeout: "navigator_error",
+  grant_expired: "navigator_error",
+  ingress_not_configured: "navigator_error",
+  // Navigator-internal codes (probe/backstop/title-read timeouts and the
+  // unconfigured artifact store) that never carried a Hub-specific meaning:
+  artifact_store_unconfigured: "navigator_error",
+  fill_timeout: "navigator_error",
+  frame_mask_probe_timeout: "navigator_error",
+  frame_probe_timeout: "navigator_error",
+  navigate_timeout: "navigator_error",
+  profile_storage_quota_exceeded: "navigator_error",
+  // Control-API transport-level literals (HTTP-status-driven answers, not
+  // structured NavigatorError codes); the Hub answers its own text for these:
+  bad_request: "navigator_error",
+  media_stream_cap: "navigator_error",
+  method_not_allowed: "navigator_error",
+  navigator_error: "navigator_error",
+  not_found: "navigator_error",
+  payload_too_large: "navigator_error",
+  unauthorized: "navigator_error",
 };
+
+/**
+ * Look up the Hub code for a navigator error code (CR22-01). The mapping
+ * table is exhaustive over the protocol `NavigatorErrorCode` vocabulary at
+ * compile time; this helper is the single runtime lookup both the service
+ * layer (`asBrowserServiceError`) and the ops layer (the screenshot artifact
+ * codes) read, so the two surfaces can never disagree. It admits arbitrary
+ * strings because the Hub-side client also mints transport codes that are not
+ * navigator wire codes ("aborted", "insecure_transport", "http_500", …);
+ * those are not vocabulary members and return undefined so callers fail closed
+ * to `navigator_error` — identical to the pre-CR22 flat-Record lookup.
+ */
+export function lookupNavigatorHubCode(code: string): BrowserErrorCode | undefined {
+  return (NAVIGATOR_ERROR_CODE_MAP as Readonly<Record<string, BrowserErrorCode>>)[code];
+}
 
 /**
  * 0.9.17: the same-caller `profile_in_use` recovery text. When the profile

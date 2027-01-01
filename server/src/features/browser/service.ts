@@ -39,7 +39,7 @@ import {
   BrowserServiceError,
   type BrowserServiceErrorCode,
   type BrowserSessionCapKind,
-  NAVIGATOR_ERROR_CODE_MAP,
+  lookupNavigatorHubCode,
 } from "./error-catalog";
 import { type NavigatorChallengeState, NavigatorClient, NavigatorError } from "./navigator-client";
 import { BrowserProfileCoordinator } from "./profile-coordinator";
@@ -1331,7 +1331,7 @@ function sessionCapDetails(
 export function asBrowserServiceError(error: unknown): BrowserServiceError {
   if (error instanceof BrowserServiceError) return error;
   if (error instanceof NavigatorError) {
-    const mapped = NAVIGATOR_ERROR_CODE_MAP[error.code];
+    const mapped = lookupNavigatorHubCode(error.code);
     if (mapped !== undefined) {
       return new BrowserServiceError(mapped, BROWSER_ERROR_MESSAGES[mapped]);
     }

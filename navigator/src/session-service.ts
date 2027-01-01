@@ -22,7 +22,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { join } from "node:path";
-import { type BrowserProfileStatus, type BrowserSnapshotMode } from "@muzzle/protocol/browser-dto";
+import {
+  type BrowserProfileStatus,
+  type BrowserSnapshotMode,
+  type NavigatorErrorCode,
+} from "@muzzle/protocol/browser-dto";
 import {
   DOWNLOAD_ARTIFACT_MIME_TYPE,
   type DownloadArtifactDescriptor,
@@ -237,7 +241,7 @@ interface NavigationOpHooks {
     waiter: DownloadWaiter,
   ) => Promise<void>;
   /** Structured code for the bounded title read (the op's timeout code). */
-  timeoutCode: string;
+  timeoutCode: NavigatorErrorCode;
   /**
    * 0.9.19: absolute op-deadline timestamp (epoch ms) capping the opt-in
    * captures to the REMAINING op budget (reload). Absent keeps the standalone

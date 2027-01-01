@@ -183,6 +183,104 @@ export type BrowserFillStatus = (typeof BROWSER_FILL_STATUSES)[number];
 export const BROWSER_CHALLENGE_KINDS = ["cloudflare", "anubis", "generic"] as const;
 export type BrowserChallengeKind = (typeof BROWSER_CHALLENGE_KINDS)[number];
 
+// --- navigator -> Hub error-code vocabulary (SSOT, CR22-01) -------------------
+
+/**
+ * The canonical list of every structured error code that can appear in the
+ * `error` field of a navigator control-API error response — the wire boundary
+ * the Hub's NAVIGATOR_ERROR_CODE_MAP (server/src/features/browser/error-catalog.ts)
+ * classifies exhaustively. Declared ONCE here so the producer (the navigator's
+ * NavigatorError / withTimeout / ArtifactStoreError codes) and the consumer
+ * (the Hub mapping table) cannot drift: a new navigator code fails compile on
+ * the producer side until it is added here, and fails compile on the Hub side
+ * until NAVIGATOR_ERROR_CODE_MAP classifies it.
+ *
+ * The list spans every code channel that reaches the Hub's `record.error`:
+ * NavigatorError.code literals, withTimeout timeout codes, the reveal-scan
+ * gate and drag act codes, the ProfileStoreError / ArtifactStoreError codes
+ * re-thrown as NavigatorError codes, the control-API's direct error literals,
+ * and the Hub-side transport codes (timeout, unreachable) the mapping table
+ * already classifies. Codes the Hub does not map keep their current behavior
+ * by an explicit `navigator_error` entry in the mapping table — never by
+ * silence.
+ */
+export const NAVIGATOR_ERROR_CODES = [
+  // Agent-actionable structured codes (keep their meaning through the Hub).
+  "act_dialog_auto_dismissed",
+  "act_fill_disabled",
+  "act_fill_not_fillable",
+  "act_native_control",
+  "act_native_shortcut",
+  "act_target_unresolvable",
+  "act_timeout",
+  "click_at_out_of_viewport",
+  "drag_failed",
+  "drag_out_of_viewport",
+  "drag_timeout",
+  "fill_cross_origin_target",
+  "fill_target_unresolvable",
+  "not_allowed",
+  "record_video_unavailable",
+  "reload_failed",
+  "reload_timeout",
+  "screenshot_blocked_sensitive",
+  "screenshot_timeout",
+  "screenshot_too_large",
+  "screenshot_unmaskable",
+  "snapshot_blocked_sensitive",
+  "snapshot_capture_failed",
+  "snapshot_not_settled",
+  "snapshot_timeout",
+  "snapshot_too_large",
+  "snapshot_unredactable",
+  // Open/lifecycle timeout codes (mapped to navigator_timeout).
+  "browser_close_timeout",
+  "close_lock_timeout",
+  "context_close_timeout",
+  "context_create_timeout",
+  "launch_timeout",
+  "page_create_timeout",
+  "proxy_stop_timeout",
+  // Launch/setup/unavailability codes.
+  "launch_failed",
+  "setup_failed",
+  "unreachable",
+  "timeout",
+  // Persistent-profile codes.
+  "profile_io",
+  "profile_storage_disabled",
+  "profile_storage_quota_exceeded",
+  "profile_unrestorable",
+  // Media artifact / download codes.
+  "artifact_quota_exceeded",
+  "artifact_too_large",
+  "download_failed",
+  "download_timeout",
+  "download_too_large",
+  // Session / grant boundary codes.
+  "unknown_session",
+  "grant_expired",
+  "ingress_not_configured",
+  // Navigator-internal codes that currently flatten to navigator_error; listed
+  // so the Hub mapping classifies them explicitly instead of by silence.
+  "artifact_store_unconfigured",
+  "fill_timeout",
+  "frame_mask_probe_timeout",
+  "frame_probe_timeout",
+  "navigate_timeout",
+  "profile_flush_timeout",
+  // Control-API direct error literals (transport-level answers).
+  "bad_request",
+  "media_stream_cap",
+  "method_not_allowed",
+  "navigator_error",
+  "not_found",
+  "payload_too_large",
+  "unauthorized",
+] as const;
+
+export type NavigatorErrorCode = (typeof NAVIGATOR_ERROR_CODES)[number];
+
 /**
  * The optional `profile` field of `browser.open`, shared as a base class:
  * the Hub's open params DTO and the exclave client's tool input DTO both

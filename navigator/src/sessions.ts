@@ -7,6 +7,7 @@ import {
   type BrowserProfileStatus,
   type BrowserSnapshotMode,
   MAX_DRAG_STEPS,
+  type NavigatorErrorCode,
 } from "@muzzle/protocol/browser-dto";
 import {
   type DownloadArtifactDescriptor,
@@ -471,7 +472,7 @@ export function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
-  timeoutCode?: string,
+  timeoutCode?: NavigatorErrorCode,
   onTimeout?: () => void,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -650,7 +651,7 @@ export class UnknownSessionError extends Error {
 export class NavigatorError extends Error {
   constructor(
     message: string,
-    readonly code?: string,
+    readonly code?: NavigatorErrorCode,
   ) {
     super(message);
     this.name = "NavigatorError";
@@ -2233,8 +2234,8 @@ function actTargetUnresolvableMessage(action: string): string {
  * act_timeout / codeless failure.
  */
 export interface ActRunCodes {
-  timeoutCode?: string;
-  failureCode?: string;
+  timeoutCode?: NavigatorErrorCode;
+  failureCode?: NavigatorErrorCode;
 }
 
 /**
@@ -3969,10 +3970,10 @@ function frameOrigin(url: string, mainOrigin: string): string | null {
 interface RevealScanGate {
   /** Error thrown when the scan cannot run or finds a reveal (fail-closed). */
   blockedMessage: string;
-  blockedCode: string;
+  blockedCode: NavigatorErrorCode;
   /** Error thrown when one frame's scan evaluation exceeds timeoutMs. */
   timeoutMessage: string;
-  timeoutCode: string;
+  timeoutCode: NavigatorErrorCode;
 }
 
 const SCREENSHOT_REVEAL_GATE: RevealScanGate = {
