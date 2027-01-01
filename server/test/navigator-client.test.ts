@@ -732,3 +732,35 @@ describe("NavigatorClient CR19-01: nested challenge DTO + validateOrThrow parity
     }
   });
 });
+
+describe("NavigatorNavigateAnswerDto emitted schema admits null challenge.kind (CR22-04 follow-up)", () => {
+  test("the emitted challenge.kind schema matches runtime validation for null", () => {
+    // Runtime accepts `kind: null` (the UNVERIFIABLE state); the advertised
+    // schema must not reject it through the @IsIn enum (JSON Schema applies
+    // type and enum conjunctively).
+    const schema = NavigatorNavigateAnswerDto.toJsonSchema() as {
+      properties: Record<string, { properties: Record<string, Record<string, unknown>> }>;
+    };
+    const kind = schema.properties.challenge?.properties.kind;
+    expect(kind).toBeDefined();
+    expect(kind?.type).toEqual(["string", "null"]);
+    expect(kind?.enum).toEqual(["cloudflare", "anubis", "generic", null]);
+
+    expect(
+      NavigatorNavigateAnswerDto.validate({
+        ok: true,
+        url: "https://example.com/",
+        title: "T",
+        challenge: { detected: true, kind: null },
+      }).ok,
+    ).toBe(true);
+    expect(
+      NavigatorNavigateAnswerDto.validate({
+        ok: true,
+        url: "https://example.com/",
+        title: "T",
+        challenge: { detected: true, kind: "bogus" },
+      }).ok,
+    ).toBe(false);
+  });
+});

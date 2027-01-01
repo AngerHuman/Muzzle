@@ -64,7 +64,7 @@ export interface FieldSchemaHint {
   maximum?: number;
   /** `@IsOptional()` — the field is not in the emitted `required` list. */
   optional?: boolean;
-  /** `@IsNullable()` — the emitted type admits null (a type union with "null"). */
+  /** `@IsNullable()` — the emitted schema admits null (type union with "null"; enum widened with the null value). */
   nullable?: boolean;
   /** `@IsArrayOf` item shape: a primitive type name or a nested DTO class. */
   items?: { type?: "string" | "number" | "boolean"; nested?: () => Constructor };

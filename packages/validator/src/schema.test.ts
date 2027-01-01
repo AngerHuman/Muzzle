@@ -270,4 +270,59 @@ describe("toJsonSchema emitter (CR16-12)", () => {
     expect(NullableDto.validate({ note: "x" }).ok).toBe(true);
     expect(NullableDto.validate({ note: 42 }).ok).toBe(false);
   });
+
+  test("@IsIn + @IsNullable widens the enum too, so the schema cannot reject null (CR22-04)", () => {
+    class NullableEnumDto extends Validator {
+      @IsIn(["a", "b"])
+      @IsString()
+      @IsNullable()
+      kind: string | null;
+    }
+
+    // JSON Schema applies type and enum conjunctively: the enum must admit
+    // null as well (the JSON null VALUE — not the string "null"), or the
+    // emitted schema rejects what validation accepts.
+    expect(
+      (NullableEnumDto.toJsonSchema().properties as Record<string, Record<string, unknown>>).kind,
+    ).toEqual({ type: ["string", "null"], enum: ["a", "b", null] });
+    expect(NullableEnumDto.validate({ kind: null }).ok).toBe(true);
+    expect(NullableEnumDto.validate({ kind: "a" }).ok).toBe(true);
+    expect(NullableEnumDto.validate({ kind: "c" }).ok).toBe(false);
+    expect(NullableEnumDto.validate({ kind: 42 }).ok).toBe(false);
+    // The widening admits JSON null, not the literal string "null".
+    expect(NullableEnumDto.validate({ kind: "null" }).ok).toBe(false);
+  });
+
+  test("@IsIn + @IsNullable without a type hint still emits a null-admitting schema (CR22-04)", () => {
+    class NoTypeHintDto extends Validator {
+      @IsIn(["a", "b"])
+      @IsNullable()
+      kind: string | null;
+    }
+
+    const kind =
+      (NoTypeHintDto.toJsonSchema().properties as Record<string, Record<string, unknown>>).kind ??
+      {};
+    expect(kind).toEqual({ enum: ["a", "b", null] });
+    expect("type" in kind).toBe(false);
+    expect(NoTypeHintDto.validate({ kind: null }).ok).toBe(true);
+    expect(NoTypeHintDto.validate({ kind: "b" }).ok).toBe(true);
+    expect(NoTypeHintDto.validate({ kind: "c" }).ok).toBe(false);
+  });
+
+  test("@IsNullable never duplicates an existing null in the emitted enum or type (CR22-04)", () => {
+    class AlreadyNullDto extends Validator {
+      @IsIn(["a", null])
+      @IsString()
+      @IsNullable()
+      kind: string | null;
+    }
+
+    const kind = (
+      AlreadyNullDto.toJsonSchema().properties as Record<string, Record<string, unknown>>
+    ).kind;
+    expect(kind).toEqual({ type: ["string", "null"], enum: ["a", null] });
+    expect(AlreadyNullDto.validate({ kind: null }).ok).toBe(true);
+    expect(AlreadyNullDto.validate({ kind: "a" }).ok).toBe(true);
+  });
 });

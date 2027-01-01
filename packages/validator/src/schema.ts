@@ -191,11 +191,22 @@ export function emitJsonSchema(
             ? { type: hint.items.type }
             : {};
     }
-    // CR22-04: @IsNullable() advertises a nullable type union so the emitted
-    // schema cannot silently lie to MCP clients about null. Applied to the
-    // hint-derived type; @JsonSchema metadata still wins per keyword below.
-    if (hint.nullable === true && prop.type !== undefined) {
-      prop.type = Array.isArray(prop.type) ? [...prop.type, "null"] : [prop.type, "null"];
+    // CR22-04: @IsNullable() must make the WHOLE emitted fragment admit null.
+    // JSON Schema applies `type` and `enum` conjunctively, so widening only
+    // `type` still lets an enum without null reject it, and an enum-only
+    // field (no type hint) was skipped entirely. Widen both keywords without
+    // duplicating an existing null (the enum takes the JSON null VALUE — the
+    // string "null" would wrongly admit that literal string); with neither
+    // keyword present nothing rejects null, so there is nothing to widen.
+    // @JsonSchema metadata still wins per keyword below.
+    if (hint.nullable === true) {
+      if (prop.type !== undefined) {
+        const types = Array.isArray(prop.type) ? prop.type : [prop.type];
+        if (!types.includes("null")) prop.type = [...types, "null"];
+      }
+      if (Array.isArray(prop.enum) && !prop.enum.includes(null)) {
+        prop.enum = [...prop.enum, null];
+      }
     }
     for (const [keyword, value] of Object.entries(fieldMeta)) {
       if (EMITTER_CONSUMED_KEYS.has(keyword)) continue;
