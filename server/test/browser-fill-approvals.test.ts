@@ -1,20 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config";
-import { openDatabase } from "../src/core/db";
-import type {
-  ExternalRef,
-  ProviderRegistry,
-  ProviderReveal,
-  SecretProvider,
-} from "../src/core/providers/port";
+import type { ProviderRegistry } from "../src/core/providers/port";
 import { RegistryError } from "../src/core/providers/port";
 import { StaticCapabilityPolicyEvaluator } from "../src/features/approvals";
 import { createBrowserFillMaterializer } from "../src/features/browser/fill-approvals";
 import { NavigatorError } from "../src/features/browser/navigator-client";
 import { createBrowserOpsHandler } from "../src/features/browser/ops";
 import type { BrowserService, BrowserSession } from "../src/features/browser/service";
-import { insertBindingRow } from "../src/features/external/repository";
 import {
   createOperation,
   decideOperation,
@@ -25,10 +18,14 @@ import {
   type OperationsServiceDeps,
   WaiterHub,
 } from "../src/features/operations";
-import { insertSecretRow } from "../src/features/secrets/repository";
-import { validateSecretCreate } from "../src/features/secrets/validation";
-import { insertSourceRow } from "../src/features/sources/repository";
-import { validateSourceCreate } from "../src/features/sources/validation";
+import {
+  createMemoryDb,
+  insertExternalLogin as insertExternalLoginRow,
+  insertLocalLogin as insertLocalLoginRow,
+  mockProvider,
+  okReveal,
+  spyRegistry,
+} from "./browser-fixtures";
 
 /**
  * The secret.browser claim materializer (0.10.0 PR 3) against a real
@@ -48,68 +45,29 @@ const EXTERNAL_PASSWORD = "ext-claim-password";
 
 // --- helpers ----------------------------------------------------------------------------
 
-function createTestDb(): Database {
-  return openDatabase(":memory:");
-}
-
 /** Inserts a local login secret (browser mode on by default); returns its row id. */
 function insertLocalLogin(db: Database, key: string, gated: boolean): string {
-  const row = insertSecretRow(db, {
-    ...validateSecretCreate({
-      key,
-      type: "login",
-      data: { type: "login", username: "alice", password: SECRET_PASSWORD },
-      // 0.10.8 T22: new secrets default to all modes off, approval ON,
-      // deny-all ACL and empty-domain deny. These tests exercise the claim
-      // flow, so they opt in explicitly: browser mode on, the test host
-      // allowed, approval only when gated, legacy-style exclave access.
-      modes: { plain: false, inject: false, browser: true },
-      allowedDomains: [HOST],
-      requireApproval: gated,
-    }),
-    exclaveScope: "all",
-  });
-  return row.id;
+  // 0.10.8 T22: new secrets default to all modes off, approval ON, deny-all
+  // ACL and empty-domain deny. These tests exercise the claim flow, so they
+  // opt in explicitly: browser mode on (the fixture default), the test host
+  // allowed via the create DTO, approval only when gated, legacy-style
+  // exclave access (the fixture default).
+  return insertLocalLoginRow(db, key, {
+    username: "alice",
+    password: SECRET_PASSWORD,
+    requireApproval: gated,
+    allowedDomainsVia: "dto",
+  }).id;
 }
 
 /** Inserts a source + external login secret + binding; returns ids. */
 function insertExternalLogin(db: Database, key: string, gated: boolean): { secretId: string } {
-  const source = insertSourceRow(
-    db,
-    validateSourceCreate({
-      name: "vw",
-      kind: "vaultwarden",
-      baseUrl: "https://vault.example.com",
-      config: { email: "ops@example.com", masterPassword: "test-master-password" },
-    }),
-  );
-  const row = insertSecretRow(db, {
-    ...validateSecretCreate({
-      key,
-      type: "login",
-      data: { type: "login", username: "alice", password: "local-placeholder" },
-      // 0.10.8 T22: see insertLocalLogin — explicit opt-in.
-      modes: { plain: false, inject: false, browser: true },
-      allowedDomains: [HOST],
-      requireApproval: gated,
-    }),
-    exclaveScope: "all",
+  // 0.10.8 T22: see insertLocalLogin — explicit opt-in.
+  const { secretId } = insertExternalLoginRow(db, key, {
+    requireApproval: gated,
+    allowedDomainsVia: "dto",
   });
-  // A pure external secret carries no local value payload.
-  db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
-  insertBindingRow(db, {
-    secretId: row.id,
-    sourceId: source.id,
-    externalRef: "item-1",
-    itemType: "login" as never,
-    providerItemType: "login",
-    presenceJson: JSON.stringify({ username: true, password: true }),
-    urisJson: "[]",
-    revision: "rev-1",
-    updatedAt: null,
-    decryptable: 1,
-  });
-  return { secretId: row.id };
+  return { secretId };
 }
 
 interface FakeServiceState {
@@ -210,53 +168,6 @@ function makeState(overrides: Partial<FakeServiceState> = {}): FakeServiceState 
   };
 }
 
-interface MockProvider {
-  provider: SecretProvider;
-  calls: ExternalRef[];
-}
-
-function mockProvider(answer: () => ProviderReveal | Promise<ProviderReveal>): MockProvider {
-  const calls: ExternalRef[] = [];
-  const provider: SecretProvider = {
-    async probe() {
-      return { ok: true };
-    },
-    async list() {
-      return { items: [] };
-    },
-    async reveal(ref: ExternalRef): Promise<ProviderReveal> {
-      calls.push(ref);
-      return answer();
-    },
-  };
-  return { provider, calls };
-}
-
-const okReveal = (fields: Record<string, string>): ProviderReveal => ({
-  fields,
-  freshness: "op",
-});
-
-/** A spy registry around the mock provider, with injectable failures. */
-function spyRegistry(
-  mock: MockProvider,
-  counter: { calls: number },
-  opts: { registryError?: RegistryError } = {},
-): ProviderRegistry {
-  return {
-    async withProvider<T>(
-      _sourceId: string,
-      fn: (provider: SecretProvider) => Promise<T>,
-    ): Promise<T> {
-      counter.calls += 1;
-      if (opts.registryError) throw opts.registryError;
-      return fn(mock.provider);
-    },
-    invalidate: () => {},
-    dispose: () => {},
-  };
-}
-
 interface TestRig {
   db: Database;
   deps: OperationsServiceDeps;
@@ -345,7 +256,7 @@ async function claimExpectError(
 
 describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   test("approve → claim executes the fill on the Hub and returns the value-free result", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -374,7 +285,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("provider I/O happens ONLY at claim time, never at request or approve time", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const { secretId } = insertExternalLogin(db, "vault_login", true);
     const state = makeState();
     const counter = { calls: 0 };
@@ -398,7 +309,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("host_changed: a page that navigated after the approval fails pre-consume (ready → failed)", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -421,7 +332,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("a non-HTTPS live URL at claim time fails pre-consume", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState({ liveUrl: "http://login.test/" });
     const { deps } = makeRig(db, state);
@@ -438,7 +349,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("session_expired: the grant expiring during the approval wait fails pre-consume", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -460,7 +371,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("a terminated session fails pre-consume with session_terminated", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState({ status: "terminated" });
     const { deps } = makeRig(db, state);
@@ -476,7 +387,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("deny → claim answers operation_terminal and never fills", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -492,7 +403,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("expiry → claim answers operation_terminal and never fills", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps, now } = makeRig(db, state);
@@ -510,7 +421,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("browser mode turned off after the approval fails pre-consume", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -528,7 +439,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("a secret deleted after the approval fails pre-consume with secret_missing", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -546,7 +457,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("corrupt details_json fails closed pre-consume with details_corrupt", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -564,7 +475,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("post-consume provider failure NEVER reverts consumed (error stamped, operation_failed)", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const { secretId } = insertExternalLogin(db, "vault_login", true);
     const state = makeState();
     const counter = { calls: 0 };
@@ -590,7 +501,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("post-consume navigator failure (stale ref) NEVER reverts consumed", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState({
       fillError: new NavigatorError("stale ref", 0, "stale_ref"),
@@ -614,7 +525,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("a pre-aborted ctx.signal fails the claim at the pre-consume live-URL fetch", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const { secretId } = insertExternalLogin(db, "vault_login", true);
     const state = makeState();
     const counter = { calls: 0 };
@@ -639,7 +550,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("a field-targeted fill sends ONLY that field to the navigator", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -660,7 +571,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
   });
 
   test("end-to-end: handler waiting_human → approve → claim fills (details shape contract)", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState();
     const { deps } = makeRig(db, state);
@@ -716,7 +627,7 @@ describe("secret.browser claim materializer (0.10.0 PR 3)", () => {
 
 describe("secret.browser claim — abort and navigator-failure boundaries (review follow-up)", () => {
   test("an unreachable navigator at fill time marks the session terminated and stamps only a catalog message", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const state = makeState({
       // A raw transport string that must NEVER reach operations.error_message
@@ -749,7 +660,7 @@ describe("secret.browser claim — abort and navigator-failure boundaries (revie
   });
 
   test("an abort during the pre-consume live-URL fetch fails the claim pre-consume", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const controller = new AbortController();
     // The Hub deadline fires while the live-URL fetch is in flight.
@@ -768,7 +679,7 @@ describe("secret.browser claim — abort and navigator-failure boundaries (revie
   });
 
   test("an abort during the post-consume fillSecret never reverts consumed and stamps a catalog message", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const secretId = insertLocalLogin(db, "site_login", true);
     const controller = new AbortController();
     // The Hub deadline fires while the navigator fill is in flight.
@@ -790,7 +701,7 @@ describe("secret.browser claim — abort and navigator-failure boundaries (revie
   });
 
   test("an abort during the provider resolve discards the reveal and keeps consumed", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const { secretId } = insertExternalLogin(db, "vault_login", true);
     const controller = new AbortController();
     const state = makeState();
@@ -820,7 +731,7 @@ describe("secret.browser claim — abort and navigator-failure boundaries (revie
   });
 
   test("a session that expires while the provider resolve is pending fails the post-consume re-check", async () => {
-    const db = createTestDb();
+    const db = createMemoryDb();
     const { secretId } = insertExternalLogin(db, "vault_login", true);
     const state = makeState();
     const counter = { calls: 0 };

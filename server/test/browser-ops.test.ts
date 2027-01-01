@@ -5,10 +5,7 @@
  * consumption, READY pool, policy dialer) is covered by the navigator and
  * clients/basic unit tests and the compose e2e suite.
  */
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { describe, expect, spyOn, test } from "bun:test";
 import { MAX_BATCH_ACTIONS } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
@@ -16,120 +13,34 @@ import {
   type EgressGrant,
 } from "@muzzle/protocol/egress-policy";
 import { MESSAGE_TYPE } from "@muzzle/wire";
-import type { ServerConfig } from "../src/core/config";
 import { NavigatorError } from "../src/features/browser/navigator-client";
 import {
   asBrowserServiceError,
   type BrowserServiceErrorCode,
 } from "../src/features/browser/service";
-import { insertBindingRow } from "../src/features/external/repository";
-import { insertSecretRow } from "../src/features/secrets/repository";
-import { validateSecretCreate } from "../src/features/secrets/validation";
-import { insertSourceRow } from "../src/features/sources/repository";
-import { validateSourceCreate } from "../src/features/sources/validation";
-import { type FakeNavigator, startFakeNavigator } from "./browser-helpers";
+import { insertExternalLogin } from "./browser-fixtures";
+import { startFakeNavigator } from "./browser-helpers";
 import {
-  type MockExclaveCredentials,
-  makeTestServer,
-  openExclave,
-  opResponse,
-  sendOp,
-  type TcpConnection,
-  type TestContext,
-} from "./helpers";
+  type BrowserStack,
+  createBrowserStackHarness,
+  TEST_INGRESS_HOST,
+  TEST_INGRESS_PORT,
+  TEST_INGRESS_SPKI_PINS,
+} from "./browser-stack";
+import { makeTestServer, openExclave, opResponse, sendOp, type TcpConnection } from "./helpers";
 
 const NAVIGATOR_TOKEN = "test-navigator-token";
 const SECRET_PASSWORD = "s3cret-poc-password";
-const INGRESS_HOST = "navigator.test";
-const INGRESS_PORT = 9444;
-const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cyE="];
 
 /** The fake navigator's default snapshot body (browser-helpers.ts) and its UTF-8 byte length. */
 const FAKE_SNAPSHOT_TEXT = '- heading "Fake"\n- textbox "user" [ref=e1]';
 const FAKE_SNAPSHOT_BYTES = Buffer.byteLength(FAKE_SNAPSHOT_TEXT, "utf8");
 
-interface BrowserStack {
-  ctx: TestContext;
-  navigator: FakeNavigator;
-  dir: string;
-  creds: MockExclaveCredentials;
-  conn: TcpConnection;
-  welcome: { capabilities: readonly string[]; sessionId: string };
-  cleanup: () => Promise<void>;
-}
-
-const stacks: BrowserStack[] = [];
-
-afterEach(async () => {
-  while (stacks.length > 0) {
-    const stack = stacks.pop();
-    await stack?.cleanup();
-  }
+const stackHarness = createBrowserStackHarness({
+  navigatorToken: NAVIGATOR_TOKEN,
+  tempPrefix: "muzzle-browser-ops-",
 });
-
-let opIdCounter = 1;
-
-/** A settled op frame; error frames carry code/message/details, result frames carry result. */
-interface OpReply {
-  type: number;
-  opId: number | null;
-  result: Record<string, unknown>;
-  code?: string;
-  message?: string;
-  details?: Record<string, unknown>;
-}
-
-async function callOp(
-  conn: TcpConnection,
-  method: string,
-  params: Record<string, unknown> = {},
-): Promise<OpReply> {
-  const opId = opIdCounter++;
-  sendOp(conn, opId, method, params);
-  const frame = (await opResponse(conn, opId, 8000)) as Record<string, unknown>;
-  return { result: {}, ...frame } as unknown as OpReply;
-}
-
-async function setupBrowserStack(
-  overrides: Partial<ServerConfig> = {},
-  connectOpts: { helloCapabilities?: readonly string[] } = {},
-): Promise<BrowserStack> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-browser-ops-"));
-  const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
-  const ctx = await makeTestServer({
-    navigatorUrl: navigator.url,
-    navigatorToken: NAVIGATOR_TOKEN,
-    // The fake navigator serves plain HTTP — explicit dev opt-in.
-    browserAllowInsecureNavigator: true,
-    browserEgressIngressHost: INGRESS_HOST,
-    browserEgressIngressPort: INGRESS_PORT,
-    browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
-    browserSessionIdleMs: 600_000,
-    browserHealthMs: 60_000,
-    ...overrides,
-  });
-  await ctx.login();
-  const built = await ctx.buildMockExclave();
-  const creds = built.credentials;
-  const { connection, welcome } = await openExclave(ctx, creds, connectOpts);
-  const stack: BrowserStack = {
-    ctx,
-    navigator,
-    dir,
-    creds,
-    conn: connection,
-    welcome,
-    cleanup: async () => {
-      connection.close();
-      await connection.closed.catch(() => {});
-      await ctx.cleanup();
-      await navigator.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
-    },
-  };
-  stacks.push(stack);
-  return stack;
-}
+const { callOp, setupBrowserStack } = stackHarness;
 
 /** Creates a login secret through the REST API (operator contour). */
 async function createLoginSecret(
@@ -156,69 +67,6 @@ async function createLoginSecret(
   stack.ctx.instance.db.query("UPDATE secrets SET exclave_scope = 'all' WHERE key = ?").run(key);
 }
 
-/**
- * Inserts a provider-bound (external) login secret straight into the test DB:
- * source row + policy row (no local value payload) + binding row. The app's
- * real provider registry resolves the source through `loadProviderSlot`.
- */
-function insertExternalLoginSecret(
-  stack: BrowserStack,
-  key: string,
-  opts: {
-    presence?: Record<string, boolean>;
-    allowedDomains?: string[];
-    breakDriver?: boolean;
-  } = {},
-): void {
-  const db = stack.ctx.instance.db;
-  const source = insertSourceRow(
-    db,
-    validateSourceCreate({
-      name: "vw",
-      kind: "vaultwarden",
-      baseUrl: "https://vault.example.com",
-      config: { email: "ops@example.com", masterPassword: "test-master-password" },
-    }),
-  );
-  if (opts.breakDriver) {
-    // A stored kind no driver claims: loadProviderSlot returns undefined and
-    // the registry answers RegistryError("disabled"). The kind must be
-    // registered in the reference table first (FK), like a restored DB row.
-    db.query("INSERT OR IGNORE INTO source_kinds (kind) VALUES (?)").run("no-such-driver");
-    db.query("UPDATE secret_sources SET kind = ? WHERE id = ?").run("no-such-driver", source.id);
-  }
-  const row = insertSecretRow(db, {
-    ...validateSecretCreate({
-      key,
-      type: "login",
-      data: { type: "login", username: "alice", password: SECRET_PASSWORD },
-      // 0.10.8 T22: see createLoginSecret — explicit browser mode, approval
-      // off and legacy-style exclave access; the domain policy defaults to
-      // the test host (empty now means deny-all).
-      modes: { plain: false, inject: false, browser: true },
-      requireApproval: false,
-    }),
-    exclaveScope: "all",
-  });
-  // A pure external secret carries no local value payload.
-  db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
-  db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
-    JSON.stringify(opts.allowedDomains ?? ["login.test"]),
-    row.id,
-  );
-  insertBindingRow(db, {
-    secretId: row.id,
-    sourceId: source.id,
-    externalRef: "item-1",
-    itemType: "login",
-    providerItemType: "login",
-    presenceJson: JSON.stringify(opts.presence ?? { username: true, password: true }),
-    urisJson: "[]",
-    revision: "rev-1",
-    updatedAt: null,
-  });
-}
-
 interface OpenedSession {
   sessionId: string;
   grant: EgressGrant;
@@ -239,9 +87,9 @@ async function openSession(stack: BrowserStack): Promise<OpenedSession> {
   expect(grant.token).toMatch(/^[0-9a-f]{64}$/);
   expect(grant.grantExpiresAt).toBeGreaterThan(Date.now());
   expect(grant.hubBootId).toBe(stack.ctx.instance.browserService?.bootId ?? "");
-  expect(grant.ingressHost).toBe(INGRESS_HOST);
-  expect(grant.ingressPort).toBe(INGRESS_PORT);
-  expect(grant.ingressSpkiPins).toEqual(INGRESS_SPKI_PINS);
+  expect(grant.ingressHost).toBe(TEST_INGRESS_HOST);
+  expect(grant.ingressPort).toBe(TEST_INGRESS_PORT);
+  expect(grant.ingressSpkiPins).toEqual(TEST_INGRESS_SPKI_PINS);
   expect(grant.allowedPorts).toEqual([443]);
   // The navigator received the matching egress registration (same token,
   // expiry and boot id) — and no proxy URL anymore.
@@ -288,20 +136,25 @@ function paramsContainNumber(value: unknown, targets: readonly number[]): boolea
   return false;
 }
 
+/** The fake inline screenshot the visual-feedback and telemetry describes inject. */
+const fakeShot = () => ({
+  imageBase64: Buffer.from("fake-jpeg").toString("base64"),
+  mimeType: "image/jpeg",
+  bytes: 9,
+});
+
+/** The params_truncated flag of the latest ops_log row for a method (-1 when absent). */
+function lastParamsTruncated(stack: BrowserStack, method: string): number {
+  const row = stack.ctx.instance.db
+    .query("SELECT params_truncated FROM ops_log WHERE method = ? ORDER BY id DESC LIMIT 1")
+    .get(method) as { params_truncated: number } | null;
+  return row?.params_truncated ?? -1;
+}
+
 describe("fail-closed defaults", () => {
   test("a default server advertises no browser.* capability and answers unknown_op", async () => {
     const ctx = await makeTestServer();
-    stacks.push({
-      ctx,
-      navigator: null as unknown as FakeNavigator,
-      dir: "",
-      creds: null as unknown as MockExclaveCredentials,
-      conn: null as unknown as TcpConnection,
-      welcome: { capabilities: [], sessionId: "" },
-      cleanup: async () => {
-        await ctx.cleanup();
-      },
-    });
+    stackHarness.track(() => ctx.cleanup());
     await ctx.login();
     const built = await ctx.buildMockExclave();
     const { connection, welcome } = await openExclave(ctx, built.credentials);
@@ -317,8 +170,8 @@ describe("fail-closed defaults", () => {
     await expect(
       makeTestServer({
         navigatorUrl: "https://navigator.test:9300",
-        browserEgressIngressHost: INGRESS_HOST,
-        browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+        browserEgressIngressHost: TEST_INGRESS_HOST,
+        browserEgressIngressSpkiPins: TEST_INGRESS_SPKI_PINS,
       }),
     ).rejects.toThrow(/MUZZLE_NAVIGATOR_URL/);
   });
@@ -345,8 +198,8 @@ describe("fail-closed defaults", () => {
         makeTestServer({
           navigatorUrl: navigator.url, // http:// — insecure mode NOT opted in
           navigatorToken: NAVIGATOR_TOKEN,
-          browserEgressIngressHost: INGRESS_HOST,
-          browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+          browserEgressIngressHost: TEST_INGRESS_HOST,
+          browserEgressIngressSpkiPins: TEST_INGRESS_SPKI_PINS,
         }),
       ).rejects.toThrow(/MUZZLE_NAVIGATOR_URL must be https:\/\//);
       // Startup refused before the service sent its first authenticated request.
@@ -361,8 +214,8 @@ describe("fail-closed defaults", () => {
       makeTestServer({
         navigatorUrl: "https://navigator.test:9300",
         navigatorToken: NAVIGATOR_TOKEN,
-        browserEgressIngressHost: INGRESS_HOST,
-        browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+        browserEgressIngressHost: TEST_INGRESS_HOST,
+        browserEgressIngressSpkiPins: TEST_INGRESS_SPKI_PINS,
       }),
     ).rejects.toThrow(/MUZZLE_NAVIGATOR_CA_CERT/);
   });
@@ -373,8 +226,8 @@ describe("fail-closed defaults", () => {
         navigatorUrl: "https://navigator.test:9300",
         navigatorToken: NAVIGATOR_TOKEN,
         navigatorCaCert: "/nonexistent/muzzle-test-ca.pem",
-        browserEgressIngressHost: INGRESS_HOST,
-        browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+        browserEgressIngressHost: TEST_INGRESS_HOST,
+        browserEgressIngressSpkiPins: TEST_INGRESS_SPKI_PINS,
       }),
     ).rejects.toThrow(/missing or unreadable/);
   });
@@ -1370,8 +1223,9 @@ describe("browser.fill_secret", () => {
 describe("browser.fill_secret — external (provider-bound) secrets", () => {
   test("external TOTP presence fails as human_required before any provider call", async () => {
     const stack = await setupBrowserStack();
-    insertExternalLoginSecret(stack, "poc-login", {
+    insertExternalLogin(stack.ctx.instance.db, "poc-login", {
       presence: { username: true, password: true, totp: true },
+      requireApproval: false,
     });
     const opened = await openSession(stack);
     await callOp(stack.conn, "browser.navigate", {
@@ -1389,7 +1243,10 @@ describe("browser.fill_secret — external (provider-bound) secrets", () => {
 
   test("external secret whose source has no driver fails closed upstream_unavailable", async () => {
     const stack = await setupBrowserStack();
-    insertExternalLoginSecret(stack, "poc-login", { breakDriver: true });
+    insertExternalLogin(stack.ctx.instance.db, "poc-login", {
+      breakDriver: true,
+      requireApproval: false,
+    });
     const opened = await openSession(stack);
     await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
@@ -1408,7 +1265,10 @@ describe("browser.fill_secret — external (provider-bound) secrets", () => {
 
   test("external secret denied by its allowed_domains → not_allowed", async () => {
     const stack = await setupBrowserStack();
-    insertExternalLoginSecret(stack, "poc-login", { allowedDomains: ["other.test"] });
+    insertExternalLogin(stack.ctx.instance.db, "poc-login", {
+      allowedDomains: ["other.test"],
+      requireApproval: false,
+    });
     const opened = await openSession(stack);
     await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
@@ -2327,7 +2187,7 @@ describe("in-flight open lifecycle", () => {
       release = r;
     });
     try {
-      const opId = opIdCounter++;
+      const opId = stackHarness.nextOpId();
       sendOp(stack.conn, opId, "browser.open", {});
       await waitForCondition(() => stack.navigator.openBodies.length === 1, 5000, "open request");
       const sessionId = (stack.navigator.openBodies[0] as Record<string, unknown>)
@@ -2625,7 +2485,7 @@ describe("forced termination on policy/credential changes", () => {
       release = r;
     });
     try {
-      const opId = opIdCounter++;
+      const opId = stackHarness.nextOpId();
       sendOp(stack.conn, opId, "browser.open", {});
       await waitForCondition(() => stack.navigator.openBodies.length === 1, 5000, "open request");
       const sessionId = (stack.navigator.openBodies[0] as Record<string, unknown>)
@@ -2863,12 +2723,6 @@ describe("challenge state and post-action feedback pass-through", () => {
 // ---------------------------------------------------------------------------
 
 describe("0.9.3 inline visual feedback (Hub contour)", () => {
-  const fakeShot = () => ({
-    imageBase64: Buffer.from("fake-jpeg").toString("base64"),
-    mimeType: "image/jpeg",
-    bytes: 9,
-  });
-
   test("browser.open forwards an explicit autoScreenshot and omits the default", async () => {
     const stack = await setupBrowserStack();
     // Default config ("off"): the open body carries NO autoScreenshot key —
@@ -3094,19 +2948,6 @@ describe("0.9.3 inline visual feedback (Hub contour)", () => {
 // ---------------------------------------------------------------------------
 
 describe("0.9.13 browser result telemetry (ops_log audit rows)", () => {
-  const fakeShot = () => ({
-    imageBase64: Buffer.from("fake-jpeg").toString("base64"),
-    mimeType: "image/jpeg",
-    bytes: 9,
-  });
-
-  function lastParamsTruncated(stack: BrowserStack, method: string): number {
-    const row = stack.ctx.instance.db
-      .query("SELECT params_truncated FROM ops_log WHERE method = ? ORDER BY id DESC LIMIT 1")
-      .get(method) as { params_truncated: number } | null;
-    return row?.params_truncated ?? -1;
-  }
-
   test("browser.navigate records inline snapshot telemetry and never the snapshot text", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
@@ -3388,13 +3229,6 @@ describe("0.9.21 effective snapshot mode telemetry (ops_log audit rows)", () => 
     challenge: { detected: false, kind: null },
     ...extra,
   });
-
-  function lastParamsTruncated(stack: BrowserStack, method: string): number {
-    const row = stack.ctx.instance.db
-      .query("SELECT params_truncated FROM ops_log WHERE method = ? ORDER BY id DESC LIMIT 1")
-      .get(method) as { params_truncated: number } | null;
-    return row?.params_truncated ?? -1;
-  }
 
   test("browser.navigate records modeEffective diff when the navigator emitted a diff", async () => {
     const stack = await setupBrowserStack();
